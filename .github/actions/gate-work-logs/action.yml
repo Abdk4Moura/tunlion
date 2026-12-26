@@ -1,0 +1,43 @@
+name: Upload failing gate work logs
+description: >-
+  On a failed gate job, upload the logs of the gate work directories the job
+  left behind (a gate keeps its work dir only when it fails), compressed, under
+  a size cap, kept 7 days. The one shared step every gate job uses
+  (scripts/check_gate_work_logs.py enforces it); call it with `if: failure()`.
+inputs:
+  name:
+    description: Artifact name, unique per job and matrix leg
+    required: true
+  max-bytes:
+    description: Cap on the compressed archive, in bytes
+    required: false
+    default: '52428800'
+runs:
+  using: composite
+  steps:
+    - name: Collect the failing gates' logs
+      id: collect
+      shell: bash
+      run: |
+        set -uo pipefail
+        out="$RUNNER_TEMP/gate-work-logs.tar.gz"
+        rm -f "$out"
+        # Gates run under sudo (netns, kernel L3) leave root-owned 0600 logs.
+        run=(python3 -I "$GITHUB_WORKSPACE/scripts/collect_gate_logs.py" --out "$out" --max-bytes "${{ inputs.max-bytes }}")
+        if sudo -n true 2>/dev/null; then
+          sudo -n env "TMPDIR=${TMPDIR:-}" "RUNNER_TEMP=$RUNNER_TEMP" "${run[@]}" || true
+          sudo -n chown "$(id -u):$(id -g)" "$out" 2>/dev/null || true
+        else
+          "${run[@]}" || true
+        fi
+        if [ -s "$out" ]; then echo "path=$out" >> "$GITHUB_OUTPUT"; fi
+
+    - name: Upload the failing gates' logs
+      if: steps.collect.outputs.path != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ steps.collect.outputs.path }}
+        retention-days: 7
+        compression-level: 0
+        if-no-files-found: ignore

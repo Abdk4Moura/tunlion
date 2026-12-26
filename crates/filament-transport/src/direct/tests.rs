@@ -139,6 +139,35 @@ async fn primary_datagram_reader_echoes_heartbeat_without_consuming_ip() {
     assert_eq!(packet.as_ref(), ip);
 }
 
+/// A heartbeat ack means the daemon behind the transport is alive. The
+/// datagram reader runs on a task of its own, so before the loop's pass was
+/// tied to it a daemon whose receive loop was wedged kept acking and read Up
+/// for as long as its process lived.
+#[tokio::test]
+async fn a_wedged_receive_loop_stops_its_transport_acking_heartbeats() {
+    let ((a_conn, a_send, a_recv), (b_conn, b_send, b_recv)) = connected_pair().await;
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, true, None);
+    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, true, None);
+    assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
+    // b's loop makes a pass: it answers.
+    b.note_loop_progress();
+    a.send_heartbeat(1).expect("send probe");
+    assert!(within(|| a.take_heartbeat_ack().is_some(), 2_000).await, "a live loop's transport did not ack");
+    // b's loop wedges: its transport stays connected and silent.
+    tokio::time::sleep(std::time::Duration::from_millis(crate::heartbeat::LOOP_ANSWER_BOUND_MS + 300)).await;
+    a.send_heartbeat(2).expect("send probe");
+    assert!(
+        !within(|| a.take_heartbeat_ack().is_some(), 1_000).await,
+        "a transport whose loop made no pass for the bound still acked"
+    );
+    // The loop recovers: the next probe is answered again.
+    b.note_loop_progress();
+    a.send_heartbeat(3).expect("send probe");
+    assert!(within(|| a.take_heartbeat_ack().is_some(), 2_000).await, "a recovered loop's transport did not ack");
+}
+
 /// A peer that stays connected but stops reading must not freeze every
 /// other write on the link. Before the bound, the data writer parked on flow
 /// control holding the send lock, and a control send (what the daemon's event
@@ -162,16 +191,23 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
             false
         });
         // Let the flood fill the peer's receive window and park.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Restated 2026-12-23 for the control/data lanes (`frame_lane`): a
+        // control send is no longer behind the data lane, so it does not wait
+        // for the wedged flood at all; it used to fail at its lock bound.
         let t0 = crate::clock::Instant::now();
-        let r = ours.send_control(&serde_json::json!({"type": "liveness-pong"})).await;
-        assert!(r.is_err(), "a control send behind a wedged peer must fail, not succeed silently");
+        ours.send_control(&serde_json::json!({"type": "liveness-pong"}))
+            .await
+            .expect("a control send must not wait behind a wedged data lane");
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(10),
-            "the control send must give up within its bound, took {:?}",
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "the control send waited behind the data lane: {:?}",
             t0.elapsed()
         );
-        assert!(ours.is_dead(), "a link whose peer stopped reading must be marked dead");
+        assert!(
+            within(|| ours.is_dead(), 10_000).await,
+            "a link whose peer stopped reading its data must be marked dead"
+        );
         let flood_failed = tokio::time::timeout(std::time::Duration::from_secs(10), flood)
             .await
             .expect("the parked data writer must be woken when the link is closed")
@@ -181,6 +217,282 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
     .await
     .expect("a control send behind a peer that stopped reading HUNG (the daemon-wedge bug)");
     TEST_STALL_MS.with(|c| c.set(0));
+}
+
+/// Control never queues behind bulk data: a control frame sent after a data
+/// frame is the next frame on the link's control stream, whatever the data
+/// lane still holds. (Slow-link gate, 1 Mbit/s: exec opens and their acks
+/// waited behind 2 MB of exec output on the one stream the link shared, and
+/// every warm exec placed during the output failed.)
+#[tokio::test]
+async fn a_control_frame_is_not_queued_behind_data() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, mut recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        ours.send_frame(0x8000_0001, 0, &vec![7u8; 60 * 1024]).await.expect("data frame");
+        ours.send_control(&serde_json::json!({"type": "exec-open"})).await.expect("control frame");
+        let mut hdr = [0u8; 5];
+        recv_a.read_exact(&mut hdr).await.expect("a frame on the control stream");
+        assert_eq!(hdr[0], KIND_CONTROL, "the control frame queued behind the data frame");
+    })
+    .await
+    .expect("the control frame never arrived");
+}
+
+/// The one-stream direct protocol, as a build before the data lane offers it.
+const ONE_STREAM_ALPN: &[u8] = b"filament-direct/1";
+
+/// A peer on a build before the data lane reads only the link's first stream.
+/// Linked, it lost every frame this build sent on the data lane: mesh-matrix
+/// fleet_mixed, all three lanes, an exec from a device on the previous build
+/// to one on this build was refused, the refusal (`l2-close`) rode the data
+/// lane the old build never reads, and the exec said "offline" while the
+/// devices list and `reach` said online. The owner retired the one-stream
+/// protocol (2026-12-24, no compatibility): such a peer is refused at the
+/// handshake, from either role, and both ends say it is a version refusal.
+/// Where the handshake still completes (the build before this one), the test
+/// shows what the old end then sees: the data frame never reaches its only
+/// stream.
+#[tokio::test]
+async fn an_older_build_is_refused_at_the_handshake_with_a_version_reason() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let old_listener = || handshake::server_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap();
+        let old_dialer = || handshake::client_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap();
+        for (role, server, client, new_dials) in [
+            ("this build dials", old_listener(), client_config().unwrap(), true),
+            ("this build listens", server_config().unwrap(), old_dialer(), false),
+        ] {
+            let (d, a) = dial_once(server.clone(), client.clone()).await;
+            if d.is_ok() && a.is_ok() {
+                let what = silent_loss_on_a_completed_link(server, client, new_dials).await;
+                panic!("{role}: linked with a build of the one-stream protocol: {what}");
+            }
+            let (ours, theirs) = if new_dials { (d, a) } else { (a, d) };
+            let ours = ours.expect_err("this build's end fails the handshake");
+            let theirs = theirs.expect_err("the old build's end fails the handshake");
+            assert!(version_refusal(&ours), "{role}: this end: {ours:?}");
+            assert!(version_refusal(&theirs), "{role}: the old end: {theirs:?}");
+            assert!(!kx_refusal(&ours), "{role}: a version refusal is not a key exchange refusal");
+            let said = handshake_error(ours, "handshake").to_string();
+            assert!(
+                said.contains("DIRECT-VERSION-REFUSED") && said.contains("another version of the direct link protocol"),
+                "{role}: {said}"
+            );
+        }
+    })
+    .await
+    .expect("an older build: the exchange did not finish within 60s");
+}
+
+/// On a link that completed with a one-stream peer: send it a data frame and
+/// the close that follows it, and say whether its only stream got them.
+async fn silent_loss_on_a_completed_link(server: quinn::ServerConfig, client: quinn::ClientConfig, new_dials: bool) -> String {
+    let (d, a) = connected_pair_with(server, client).await;
+    let (ours, theirs) = if new_dials { (d, a) } else { (a, d) };
+    let (conn_o, send_o, recv_o) = ours;
+    let (_conn_t, _send_t, mut recv_t) = theirs;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, true, None);
+    new.send_frame(0x8000_0001, 0, &[7u8; 100]).await.expect("data frame");
+    new.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+    match tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t)).await {
+        Err(_) => "the data frame never reached the old end's only stream (silent loss)".to_string(),
+        Ok((kind, _)) => format!("the old end's only stream got a frame of kind {kind}"),
+    }
+}
+
+/// One authenticated pair as `connected_pair` makes it, from the listener and
+/// dialer configs given, so a test can stand one end in for another build.
+async fn connected_pair_with(
+    server: quinn::ServerConfig,
+    client: quinn::ClientConfig,
+) -> (
+    (quinn::Connection, SendStream, RecvStream),
+    (quinn::Connection, SendStream, RecvStream),
+) {
+    let exchange = async {
+        let acc_ep = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).expect("acceptor endpoint");
+        let addr = acc_ep.local_addr().unwrap();
+        let dial_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("dialer endpoint");
+        let dialing = dial_ep.connect_with(client, addr, "filament-direct").expect("connect");
+        let tkey = transport_key("lanes-secret");
+        let (conn, incoming) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (dial_auth, acc_auth) = tokio::join!(
+            authenticate(&conn, &tkey, true),
+            authenticate(&incoming, &tkey, false),
+        );
+        let (send_d, recv_d) = dial_auth.expect("dialer auth");
+        let (send_a, recv_a) = acc_auth.expect("acceptor auth");
+        ((conn, send_d, recv_d), (incoming, send_a, recv_a))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("connected_pair_with: the handshake/authenticate exchange did not complete within 20s")
+}
+
+/// Read one frame `[kind][len][body]` off a raw stream, as a build that reads
+/// only the link's first stream reads it.
+async fn read_raw_frame(recv: &mut RecvStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 5];
+    recv.read_exact(&mut hdr).await.expect("a frame header on the first stream");
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.expect("a frame body on the first stream");
+    (hdr[0], body)
+}
+
+/// A race that dials a peer of another direct protocol loses, and keeps the
+/// version sentence for its caller to hold as that peer's refusal: the new
+/// end that offered the WebRTC key exchange to an old answerer sees only a
+/// closed channel, and without this its `exec` said "offline".
+#[tokio::test]
+async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
+    let old = Endpoint::server(handshake::server_config_with_alpn(&[ONE_STREAM_ALPN]).unwrap(), "127.0.0.1:0".parse().unwrap())
+        .expect("old listener");
+    let addr = old.local_addr().unwrap();
+    let listening = tokio::spawn(async move {
+        while let Some(incoming) = old.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let (ep, _) = bind_endpoint().expect("our endpoint");
+    #[cfg(feature = "sim")]
+    let ep = BoundEndpoint::Real(ep);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let refused = RefusalSlot::default();
+    let ctx = crate::TransportContext::default();
+    let won = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        race_connect_legs(
+            &ctx,
+            ep,
+            vec![addr.to_string()],
+            "secret",
+            "pid-old".to_string(),
+            AttemptId::next(),
+            "uid-new".to_string(),
+            "uid-old".to_string(),
+            "id-new".to_string(),
+            tx,
+            "direct-quic",
+            true,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            refused.clone(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("the race ends at its budget");
+    assert!(won.is_none(), "no link with a peer of another version");
+    assert_eq!(refused.lock().unwrap().as_deref(), Some(handshake::VERSION_REFUSAL_LINE));
+    listening.abort();
+}
+
+/// Both ends of a direct link offer and accept one ALPN: there is no other
+/// protocol to fall back to, so no build of another protocol can link.
+#[tokio::test]
+async fn a_direct_link_offers_and_accepts_one_protocol() {
+    let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert_eq!(crate::lan::negotiated_alpn(&d).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&a).as_deref(), Some(ALPN));
+    let (d, a) = dial_once(server_config_lan().unwrap(), client_config().unwrap()).await;
+    assert_eq!(crate::lan::negotiated_alpn(&d.expect("lan dialer")).as_deref(), Some(ALPN));
+    assert_eq!(crate::lan::negotiated_alpn(&a.expect("lan acceptor")).as_deref(), Some(ALPN));
+}
+
+/// Source guard: which lane a frame rides rests on `lanes`, the one value
+/// `lane::has_data_lane` decides, and the direct configs name one ALPN. The
+/// one-stream mode chose on what the peer negotiated; a peer that never reads
+/// a second stream is now refused at the handshake instead.
+#[test]
+fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
+    let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
+    for line in body.lines().filter(|l| l.contains("frame_lane(") || l.contains("control_lane(")) {
+        if line.trim_start().starts_with("//") || line.contains("use crate::lane") {
+            continue;
+        }
+        assert!(line.contains("self.lanes"), "a lane is chosen on something other than `lanes`: {line}");
+    }
+    assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
+    assert!(body.contains("let lanes = has_data_lane(primary);"));
+    assert!(body.contains("if !lanes {\n                return;\n            }\n            let Ok(recv) = conn.accept_uni()"),
+        "the data lane is read only on a link that has one");
+    let hs = tunlion_source_scan::production(&tunlion_source_scan::source!("handshake.rs"));
+    assert!(hs.contains("server_config_with_alpn(&[ALPN])") && hs.contains("client_config_with_alpn(&[ALPN])"),
+        "a direct listener and dialer name the one ALPN");
+    assert!(hs.contains("server_config_with_alpn(&[ALPN, PAIR_ALPN])"), "the LAN listener adds only the pairing carrier");
+}
+
+/// Data sent on a primary link arrives at the peer's transport as chunks,
+/// whole and in order, whichever lane carried them.
+#[tokio::test]
+async fn data_on_a_primary_link_reaches_the_peers_reader() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        for i in 0..3u64 {
+            ours.send_frame(0x8000_0001, i, &[i as u8; 1000]).await.expect("data frame");
+        }
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            match rx_a.recv().await.expect("the peer's reader is gone") {
+                crate::net::Ev::Sourced { inner, .. } => {
+                    if let crate::net::Ev::Chunk(_, sid, Some(off), bytes) = *inner {
+                        got.push((sid, off, bytes.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(got, vec![(0x8000_0001, 0, 1000), (0x8000_0001, 1, 1000), (0x8000_0001, 2, 1000)]);
+    })
+    .await
+    .expect("the data never reached the peer's reader");
+}
+
+/// A control frame that ends a stream never overtakes that stream's data:
+/// the peer drops a closed stream's pipe, so data arriving after its close is
+/// lost. (Slow-link gate, 64 kbit/s, data on its own lane: exec output
+/// crossed the path but none reached the caller, as the `exec-close` and the
+/// streams' `l2-close` arrived first.)
+#[tokio::test]
+async fn a_streams_close_arrives_after_its_data() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_frame(0x8000_0001, i, &chunk).await.expect("data frame");
+        }
+        ours.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+        let mut chunks = 0;
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(..) => chunks += 1,
+                crate::net::Ev::Control(_, v) if v["type"] == "l2-close" => {
+                    assert_eq!(chunks, 8, "the close arrived before its stream's data");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the stream's data or close never arrived");
 }
 
 /// The data path's own bound. `send_frame`'s production path wrote under
@@ -239,12 +551,13 @@ async fn a_slow_but_progressing_reader_keeps_the_link() {
     const SID: u32 = 0x8000_0001;
     TEST_STALL_MS.with(|c| c.set(BUDGET_MS));
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, recv_a)) = connected_pair().await;
+        let ((conn_d, send_d, recv_d), (conn_a, _send_a, _recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
         let total = FRAMES as usize * (5 + 4 + 8 + FRAME);
         let reader = tokio::spawn(async move {
-            let mut recv = recv_a;
+            // Data rides the link's data lane (`frame_lane`).
+            let mut recv = conn_a.accept_uni().await.expect("the data lane");
             let mut got: Vec<u8> = Vec::with_capacity(total);
             let mut burst = 0usize;
             let mut buf = vec![0u8; 256 * 1024];
@@ -324,7 +637,9 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
             .expect("make_transport builds a DirectTransport");
         let data_bound = send_lock_budget(KIND_DATA);
         let control_bound = send_lock_budget(KIND_CONTROL);
-        // Another writer holds the lock for longer than either bound.
+        // Another writer holds each lane's lock for longer than either bound
+        // (data rides its own lane on a primary link, `frame_lane`).
+        let held_data = dt.bulk_lane().await.expect("data lane").lock().await;
         let held = dt.send.lock().await;
         let t0 = crate::clock::Instant::now();
         let r = ours.send_frame(0x8000_0001, 0, b"queued").await;
@@ -345,6 +660,7 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
         );
         assert!(!ours.is_dead(), "lock contention must not mark the link dead");
         drop(held);
+        drop(held_data);
         ours.send_frame(0x8000_0001, 0, b"after")
             .await
             .expect("once the lock is free the same link must carry data again");
@@ -581,38 +897,38 @@ async fn a_slow_handshake_still_wins_the_race() {
     let bound = std::time::Duration::from_secs(5);
     // One connection, arriving well past the grace: it is the winner.
     let mut set: FuturesUnordered<Fut> = vec![after(200, 1, false)].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1), "a slow sole connection was dropped");
     // A preferred one inside the grace after a non-preferred one beats it.
     let mut set: FuturesUnordered<Fut> =
         vec![after(10, 1, false), after(40, 2, true)].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(2));
     // Past the grace, the non-preferred one held is taken; the race does
     // not wait for a preferred one that is still far off.
     let mut set: FuturesUnordered<Fut> =
         vec![after(10, 1, false), after(3_000, 2, true)].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
     assert!(t0.elapsed() < std::time::Duration::from_millis(1_500), "waited past the grace");
     // Nothing at all within the budget: no direct path.
     let mut set: FuturesUnordered<Fut> = vec![after(3_000, 1, true)].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_millis(100), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_millis(100))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_millis(100), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_millis(100))).await;
     assert!(got.expect("race bounded").is_none() && t0.elapsed() < std::time::Duration::from_millis(1_500));
     // A connection held when the budget runs out is kept, not dropped.
     let mut set: FuturesUnordered<Fut> =
         vec![after(80, 1, false), after(3_000, 2, true)].into_iter().collect();
     let long = |_: &(u32, bool)| std::time::Duration::from_secs(2);
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, long, std::time::Duration::from_millis(300), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_millis(300))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), long, std::time::Duration::from_millis(300), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_millis(300))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
     assert!(t0.elapsed() < std::time::Duration::from_millis(1_500), "the grace ran past the budget");
     // Only errors: nothing, once the set is exhausted.
     let mut set: FuturesUnordered<Fut> =
         vec![Box::pin(async { Err(anyhow!("unreachable")) }) as Fut].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicU8::new(u8::MAX), std::time::Duration::from_secs(2))).await;
     assert!(got.expect("race bounded").is_none());
 }
 
@@ -640,7 +956,7 @@ async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
     let answered = Arc::new(AtomicBool::new(false));
     let mut set: FuturesUnordered<Fut> =
         vec![auth_after(answered.clone(), 100, 400)].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &answered, &AtomicU8::new(u8::MAX), ms(2_000))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1), "an answered path was given up");
     // Never answered: ends at the base budget, not the answered one.
     let answered = Arc::new(AtomicBool::new(false));
@@ -650,7 +966,7 @@ async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
     });
     let mut set: FuturesUnordered<Fut> = vec![never].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &answered, &AtomicU8::new(u8::MAX), ms(2_000))).await;
     assert!(got.expect("race bounded").is_none());
     assert!(t0.elapsed() < ms(1_000), "a path that never answered waited for the answered budget");
     // Answered but the authentication never completes: still bounded.
@@ -658,7 +974,7 @@ async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
     let mut set: FuturesUnordered<Fut> =
         vec![auth_after(answered.clone(), 50, 60_000)].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(800))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &answered, &AtomicU8::new(u8::MAX), ms(800))).await;
     assert!(got.expect("race bounded").is_none());
     assert!(t0.elapsed() < ms(1_500), "the answered budget did not bound the race");
 }
@@ -680,17 +996,17 @@ async fn a_preferred_connection_that_answered_is_waited_for() {
         tokio::time::sleep(ms(10)).await;
         Ok((1, false))
     });
-    let pref = Arc::new(AtomicBool::new(false));
+    let pref = Arc::new(AtomicU8::new(u8::MAX));
     let p = pref.clone();
     let preferred: Fut = Box::pin(async move {
         tokio::time::sleep(ms(30)).await;
-        p.store(true, Ordering::Relaxed); // its handshake completed
+        p.store(0, Ordering::Relaxed); // its handshake completed
         tokio::time::sleep(ms(400)).await; // the authentication is slow
         Ok((2, true))
     });
     let any = AtomicBool::new(true);
     let mut set: FuturesUnordered<Fut> = vec![held, preferred].into_iter().collect();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &any, &pref, ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &any, &pref, ms(2_000))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(2), "the answered preferred connection was dropped");
     // The preferred one never answered: the held one at its grace.
     let held: Fut = Box::pin(async move {
@@ -703,7 +1019,7 @@ async fn a_preferred_connection_that_answered_is_waited_for() {
     });
     let mut set: FuturesUnordered<Fut> = vec![held, silent].into_iter().collect();
     let t0 = std::time::Instant::now();
-    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &any, &AtomicBool::new(false), ms(2_000))).await;
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| u8::from(!w.1), grace, ms(300), &any, &AtomicU8::new(u8::MAX), ms(2_000))).await;
     assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
     assert!(t0.elapsed() < ms(250), "waited for a preferred connection that never answered");
 }
@@ -714,6 +1030,82 @@ fn the_preferred_grace_covers_a_slow_path() {
     assert_eq!(preferred_grace(ms(1)), DIRECT_BUDGET / 4);
     assert_eq!(preferred_grace(ms(800)), ms(3_200));
     assert!(preferred_grace(ms(800)) < DIRECT_BUDGET);
+}
+
+/// The relay races beside rung 1 (design 4.4): a direct connection beats a
+/// relayed one held inside its grace, in either direction; a relayed one is
+/// taken at its grace when no direct one came; and a direct one whose
+/// handshake completed is waited for past that grace, so both ends take it.
+#[tokio::test]
+async fn a_relayed_connection_yields_to_a_direct_one() {
+    use futures_util::stream::FuturesUnordered;
+    // (id, path, preferred direction)
+    type W = (u32, RacePath, bool);
+    type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<W>> + Send>>;
+    let ms = std::time::Duration::from_millis;
+    let after = |t: u64, w: W| -> Fut {
+        Box::pin(async move {
+            tokio::time::sleep(ms(t)).await;
+            Ok(w)
+        })
+    };
+    let rank = |w: &W| race_rank(w.1, w.2);
+    let grace = |w: &W| if w.1.relayed() { ms(200) } else { ms(50) };
+    let bound = std::time::Duration::from_secs(5);
+    let pick = |set: FuturesUnordered<Fut>, best: Arc<AtomicU8>| async move {
+        let mut set = set;
+        tokio::time::timeout(bound, pick_preferred(&mut set, rank, grace, ms(1_000), &AtomicBool::new(true), &best, ms(3_000)))
+            .await
+            .expect("race bounded")
+            .map(|w| w.0)
+    };
+    // A non-preferred direct connection inside the relay's grace wins over
+    // the preferred relayed one held first.
+    let set = vec![after(10, (1, RacePath::Relay, true)), after(60, (2, RacePath::Direct, false))].into_iter().collect();
+    assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(2));
+    // No direct connection: the relayed one at its grace, not the budget.
+    let set = vec![after(10, (1, RacePath::Relay, false)), after(60_000, (2, RacePath::Direct, true))].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(1));
+    assert!(t0.elapsed() < ms(800), "the relayed connection waited for the budget");
+    // Of two relayed connections the preferred direction wins.
+    let set = vec![after(10, (1, RacePath::Relay, false)), after(40, (2, RacePath::Relay, true))].into_iter().collect();
+    assert_eq!(pick(set, Arc::new(AtomicU8::new(u8::MAX))).await, Some(2));
+    // A direct connection whose handshake completed is waited for past the
+    // relay's grace (its authentication is slow).
+    let best = Arc::new(AtomicU8::new(u8::MAX));
+    let b = best.clone();
+    let direct: Fut = Box::pin(async move {
+        tokio::time::sleep(ms(30)).await;
+        b.fetch_min(race_rank(RacePath::Direct, false), Ordering::Relaxed);
+        tokio::time::sleep(ms(600)).await;
+        Ok((2, RacePath::Direct, false))
+    });
+    let set = vec![after(10, (1, RacePath::Relay, true)), direct].into_iter().collect();
+    assert_eq!(pick(set, best).await, Some(2), "an answered direct connection was dropped for a relayed one");
+}
+
+/// Both ends rank every connection the same, and every direct connection
+/// above every relayed one.
+#[test]
+fn race_rank_puts_every_direct_connection_above_every_relayed_one() {
+    for d in [true, false] {
+        for r in [true, false] {
+            assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::Relay, r));
+        }
+        assert!(race_rank(RacePath::Direct, true) < race_rank(RacePath::Direct, false));
+    }
+    for d in [true, false] {
+        for r in [true, false] {
+            assert!(race_rank(RacePath::Direct, d) < race_rank(RacePath::Punched, r));
+            assert!(race_rank(RacePath::Punched, d) < race_rank(RacePath::Relay, r), "a punched path is direct");
+        }
+    }
+    assert_eq!(race_rank(RacePath::Direct, true), 0, "the one connection taken at once");
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(hold_grace(RacePath::Relay, ms(1)), RELAY_GRACE);
+    assert_eq!(hold_grace(RacePath::Relay, ms(400)), ms(1_600));
+    assert_eq!(hold_grace(RacePath::Direct, ms(1)), preferred_grace(ms(1)));
 }
 
 #[test]
@@ -878,4 +1270,103 @@ fn kx_refusal_is_only_the_handshake_failure() {
     };
     assert!(kx_refusal(&closed(40)));
     assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
+    assert!(version_refusal(&closed(120)), "no_application_protocol is a version refusal");
+    assert!(!version_refusal(&closed(40)) && !version_refusal(&other));
+}
+
+/// A direct link carries a full-size overlay packet (1280 bytes, the TUN MTU)
+/// from the moment its handshake completes, not only once path MTU discovery
+/// has raised it: until then every full-size packet was dropped. Read at
+/// handshake completion, before any further round trip lets discovery run.
+#[tokio::test]
+async fn a_direct_link_carries_a_full_size_overlay_packet_from_the_start() {
+    let (dial_ep, _) = bind_endpoint().expect("dialer endpoint");
+    let (acc_ep, acc_port) = bind_endpoint().expect("acceptor endpoint");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], acc_port));
+    let dialing = dial_ep.connect(addr, "filament-direct").expect("connect");
+    let ((dialer, dial_max), (acceptor, acc_max)) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(
+            async {
+                let c = dialing.await.expect("dial handshake");
+                let m = c.max_datagram_size();
+                (c, m)
+            },
+            async {
+                let c = acc_ep.accept().await.expect("accept").await.expect("handshake");
+                let m = c.max_datagram_size();
+                (c, m)
+            },
+        )
+    })
+    .await
+    .expect("handshake within 20 s");
+    for (end, max) in [("dialer", dial_max), ("acceptor", acc_max)] {
+        let max = max.expect("datagrams negotiated");
+        assert!(max >= 1280, "{end}: the link starts at {max}-byte datagrams, under the 1280-byte TUN MTU");
+    }
+    let mut packet = vec![0u8; 1280];
+    packet[0] = 0x60;
+    dialer.send_datagram(packet.clone().into()).expect("a full-size packet is accepted");
+    let got = tokio::time::timeout(std::time::Duration::from_secs(2), acceptor.read_datagram())
+        .await
+        .expect("the full-size packet did not arrive")
+        .expect("receive lane closed");
+    assert_eq!(&got[..], &packet[..]);
+}
+
+/// An endpoint lives exactly as long as the connection it was kept for. When
+/// that connection ends, the endpoint closes, and every other connection on it
+/// with it: one left open (here a second connection the peer dialed into the
+/// same endpoint, as a race leg can) kept the endpoint and its UDP socket
+/// until that connection idled out, one socket per rebuilt link while a peer
+/// came and went (idle-cpu gate I3).
+#[tokio::test]
+async fn a_kept_endpoint_closes_with_its_connection() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let (ours, port) = bind_endpoint().expect("our endpoint");
+        let (theirs, _) = bind_endpoint().expect("their endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let dial = |ep: &Endpoint| ep.connect(addr, "filament-direct").expect("connect");
+        let (link_theirs, link_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("dial handshake") },
+            async { ours.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (_other_theirs, other_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("second dial handshake") },
+            async { ours.accept().await.expect("second accept").await.expect("second handshake") },
+        );
+        keep_endpoint_alive(ours, &link_ours, "test");
+        drop(link_ours);
+        link_theirs.close(0u32.into(), b"dropped");
+        let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
+            .await
+            .expect("a connection on the endpoint outlived the connection the endpoint was kept for");
+        assert!(matches!(why, quinn::ConnectionError::LocallyClosed), "{why:?}");
+    })
+    .await
+    .expect("the kept-endpoint test did not finish");
+}
+
+/// The release rule, pinned in literals: a closed link's socket is released
+/// within the close grace (2 s) plus three probe timeouts (RFC 9000 10.2) at
+/// quinn's PTO (smoothed RTT + max(4 x RTT variance, 1 ms) + max_ack_delay
+/// 25 ms, the variance at its initial RTT/2), or, for the race's losing
+/// connections, three PTOs at the initial RTT (333 ms) counted from the race.
+/// The idle-cpu gate's ordering checks mean something only while this holds.
+#[test]
+fn release_bound_is_the_grace_plus_three_ptos() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    // A measured RTT of 10 ms, long after the race: 2 s + 3 x (10 + 20 + 25) ms.
+    assert_eq!(release_bound(ms(10), Duration::from_secs(60)), ms(2000) + 3 * ms(55));
+    // 200 us on loopback: the 1 ms granularity floors the variance term.
+    assert_eq!(release_bound(us(200), Duration::from_secs(60)), ms(2000) + 3 * (us(200) + ms(1) + ms(25)));
+    // Right after the race the losing connections bound it: 3 x (333 + 666 + 25) ms.
+    assert_eq!(release_bound(ms(10), Duration::ZERO), 3 * ms(1024));
+    // 100 ms after the race, 100 ms less of their drain is left.
+    assert_eq!(release_bound(ms(10), ms(100)), 3 * ms(1024) - ms(100));
+    // The constants the rule is built from.
+    assert_eq!(DROP_CLOSE_GRACE, ms(2000));
+    assert_eq!(INITIAL_RTT, ms(333));
 }

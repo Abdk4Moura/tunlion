@@ -14,6 +14,9 @@
 //!   - A / AAAA for a device name, bare or under the mesh name;
 //!   - a served name with no record of the asked type: NOERROR, no answer;
 //!   - any other name under the mesh name: NXDOMAIN with the zone's SOA;
+//!   - a withheld bare name (shadowed or not yet served): REFUSED with no SOA
+//!     in both `label` and `label.b.<mesh>` forms, so resolvers never
+//!     negative-cache it before the device name is served;
 //!   - everything else: REFUSED. It never recurses and never forwards.
 //!
 //! NAMES NEVER WIN BY ORDER. A name two devices answer to resolves to nothing
@@ -197,18 +200,16 @@ pub fn domain_taken<'a>(label: &str, domains: &'a [String]) -> Option<&'a str> {
         })
 }
 
-/// Every link's domains from `resolvectl domain` output, except link `skip`'s
-/// (ours). Routing-only domains keep no `~`. Pure.
-pub fn resolvectl_domains(text: &str, skip: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Some((head, doms)) = line.split_once(':') else { continue };
-        if !skip.is_empty() && head.contains(&format!("({skip})")) {
-            continue;
-        }
-        out.extend(doms.split_whitespace().map(|d| canonical(d.trim_start_matches('~'))).filter(|d| !d.is_empty()));
-    }
-    out
+/// Every domain systemd-resolved holds, from its Manager `Domains` property
+/// (`(ifindex, domain, routing_only)`; index 0 is global), except those of
+/// link `skip` (ours; 0 skips nothing). Routing-only domains keep no `~`.
+/// The root route `.` is no domain. Pure.
+pub fn resolved_domains(rows: &[(i32, String, bool)], skip: i32) -> Vec<String> {
+    rows.iter()
+        .filter(|(i, _, _)| skip == 0 || *i != skip)
+        .map(|(_, d, _)| canonical(d.trim_start_matches('~')))
+        .filter(|d| !d.is_empty())
+        .collect()
 }
 
 /// Fold verdicts about one name's forms: any form resolving means it
@@ -332,6 +333,18 @@ impl Zone {
             (Some(e), None) => Lookup::Found(e),
             (Some(_), Some(_)) => Lookup::Ambiguous,
         }
+    }
+
+    /// The device names the bare form resolves to now: not shadowed or ambiguous.
+    pub fn served_names(&self) -> BTreeSet<String> {
+        let mut names: Vec<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .filter(|n| matches!(self.lookup(n), Lookup::Found(_)))
+            .map(str::to_string)
+            .collect()
     }
 
     /// The one device `name` means, or nothing.
@@ -495,11 +508,19 @@ pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answe
             }
             if out.is_empty() { Answer::negative(NOERROR, apex) } else { Answer::found(out) }
         }
-        // A bare name we do not serve is not ours to deny: the host's other
-        // resolvers may know it. Under the mesh name we are the authority.
-        Lookup::Shadowed | Lookup::Ambiguous | Lookup::Unknown if !qname.contains('.') => Answer::refused(),
-        Lookup::Shadowed | Lookup::Ambiguous | Lookup::Unknown => Answer::negative(NXDOMAIN, apex),
+        // A withheld bare name is not ours to deny: the host's other
+        // resolvers may know it, and refusing without a SOA keeps the
+        // resolver from negative-caching a name we may serve moments later.
+        Lookup::Shadowed => Answer::refused(),
+        Lookup::Ambiguous | Lookup::Unknown if is_bare_form(&qname, apex) => Answer::refused(),
+        Lookup::Ambiguous | Lookup::Unknown => Answer::negative(NXDOMAIN, apex),
     }
+}
+
+/// Is `qname` in a bare-name form: a single label, or `<label>.b.<mesh>`?
+/// Those are the forms a withheld device name must refuse, never deny. Pure.
+fn is_bare_form(qname: &str, apex: Option<&str>) -> bool {
+    !qname.contains('.') || apex.is_some_and(|a| qname.ends_with(&format!(".{}", bare_domain(a))))
 }
 
 fn header_only(id: u16, rd: u16, rcode: u8) -> Vec<u8> {
@@ -703,10 +724,10 @@ fn udp6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, udp: &[u8]) -> u16 {
     }
 }
 
-/// If `pkt` is an IPv6 UDP datagram to the responder's port 53, the IPv6
-/// packet that answers it. `None` for anything else, extension headers and
-/// malformed UDP included: a stub resolver sends neither.
-pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
+/// A DNS datagram addressed to the responder: its client, source port and
+/// query bytes. `None` for anything that is not an IPv6 UDP/53 packet to the
+/// responder with a well-formed UDP header.
+fn parse_udp6_query(pkt: &[u8]) -> Option<(Ipv6Addr, u16, &[u8])> {
     if pkt.len() < 48 || pkt[0] >> 4 != 6 || pkt[6] != 17 {
         return None;
     }
@@ -728,14 +749,18 @@ pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
     if dport != DNS_PORT || ulen < 8 || ulen > payload_len {
         return None;
     }
-    let dns = respond(&udp[8..ulen], zone)?;
+    Some((client, sport, &udp[8..ulen]))
+}
+
+/// Wrap one DNS reply in an IPv6 UDP packet from the responder to `client`.
+pub fn wrap_udp6_response(client: Ipv6Addr, sport: u16, dns: &[u8]) -> Vec<u8> {
     let ulen_out = 8 + dns.len();
     let mut out_udp = Vec::with_capacity(ulen_out);
     out_udp.extend_from_slice(&DNS_PORT.to_be_bytes());
     out_udp.extend_from_slice(&sport.to_be_bytes());
     out_udp.extend_from_slice(&(ulen_out as u16).to_be_bytes());
     out_udp.extend_from_slice(&[0, 0]);
-    out_udp.extend_from_slice(&dns);
+    out_udp.extend_from_slice(dns);
     let ck = udp6_checksum(&RESPONDER_V6, &client, &out_udp);
     out_udp[6..8].copy_from_slice(&ck.to_be_bytes());
 
@@ -747,7 +772,40 @@ pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
     out.extend_from_slice(&RESPONDER_V6.octets());
     out.extend_from_slice(&client.octets());
     out.extend_from_slice(&out_udp);
-    Some(out)
+    out
+}
+
+/// What the responder does with a query on the VPN path. Android has no split
+/// DNS: the VPN server sees every lookup. Names the zone refuses (anything not
+/// ours, and a bare name the host may resolve itself) are forwarded to the
+/// phone's own upstream DNS so normal DNS keeps working; authoritative answers
+/// (including NXDOMAIN under a mesh apex) are answered locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VpnQuery {
+    Reply(Vec<u8>),
+    Forward { client: Ipv6Addr, sport: u16, query: Vec<u8> },
+}
+
+/// Decide one VPN DNS packet. `None` when the packet is not a query the
+/// responder should handle.
+pub fn vpn_query(pkt: &[u8], zone: &Zone) -> Option<VpnQuery> {
+    let (client, sport, query) = parse_udp6_query(pkt)?;
+    let reply = respond(query, zone)?;
+    let rcode = reply.get(3).copied().unwrap_or(0) as u16 & 0x0F;
+    if rcode == REFUSED as u16 {
+        Some(VpnQuery::Forward { client, sport, query: query.to_vec() })
+    } else {
+        Some(VpnQuery::Reply(wrap_udp6_response(client, sport, &reply)))
+    }
+}
+
+/// If `pkt` is an IPv6 UDP datagram to the responder's port 53, the IPv6
+/// packet that answers it. `None` for anything else, extension headers and
+/// malformed UDP included: a stub resolver sends neither.
+pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
+    let (client, sport, query) = parse_udp6_query(pkt)?;
+    let dns = respond(query, zone)?;
+    Some(wrap_udp6_response(client, sport, &dns))
 }
 
 // --------------------------------------------------------- upstream checks --
@@ -835,6 +893,14 @@ mod tests {
         assert_eq!(mesh_name_problem(&mesh_label(&root)), None);
     }
 
+    /// Only names whose bare form resolves now are served: shadowed and
+    /// ambiguous ones are left out, so an announcement never precedes them.
+    #[test]
+    fn served_names_skips_shadowed_and_ambiguous() {
+        let z = zone(Some("homelab"), &[("dvps", 1), ("printer", 2), ("laptop", 3), ("laptop", 4)], &["printer"]);
+        assert_eq!(z.served_names().into_iter().collect::<Vec<_>>(), vec!["dvps"]);
+    }
+
     /// Both the label and the local mesh name resolve; the local mesh name never replaces it.
     #[test]
     fn the_local_name_resolves_alongside_the_label() {
@@ -860,6 +926,66 @@ mod tests {
         assert_eq!(vpn_dns(None), VpnDns { server: RESPONDER_V6, search: vec![] });
         for bad in ["local", "a.b", "~.", "123"] {
             assert_eq!(vpn_dns(Some(bad)).search, Vec::<String>::new(), "{bad}");
+        }
+    }
+
+    fn vpn_query_pkt(client: Ipv6Addr, sport: u16, dns: &[u8]) -> Vec<u8> {
+        let ulen = 8 + dns.len();
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&sport.to_be_bytes());
+        udp.extend_from_slice(&DNS_PORT.to_be_bytes());
+        udp.extend_from_slice(&(ulen as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(dns);
+        let ck = udp6_checksum(&client, &RESPONDER_V6, &udp);
+        udp[6..8].copy_from_slice(&ck.to_be_bytes());
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+        pkt.extend_from_slice(&(ulen as u16).to_be_bytes());
+        pkt.push(17);
+        pkt.push(64);
+        pkt.extend_from_slice(&client.octets());
+        pkt.extend_from_slice(&RESPONDER_V6.octets());
+        pkt.extend_from_slice(&udp);
+        pkt
+    }
+
+    /// On the VPN path, mesh names are answered locally and everything else is
+    /// forwarded to the phone's upstream DNS instead of being refused.
+    #[test]
+    fn the_vpn_responder_answers_mesh_names_and_forwards_the_rest() {
+        let z = zone(Some("homelab"), &[("dvps", 1)], &["printer"]);
+        let client: Ipv6Addr = "fdf1:1af7:c30d:1::99".parse().unwrap();
+        let local = build_query(9, "dvps.homelab", TYPE_AAAA).unwrap();
+        match vpn_query(&vpn_query_pkt(client, 40000, &local), &z).unwrap() {
+            VpnQuery::Reply(pkt) => {
+                assert_eq!(&pkt[8..24], &RESPONDER_V6.octets(), "reply comes from the responder");
+                assert_eq!(&pkt[24..40], &client.octets(), "reply goes to the client");
+                let ulen = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+                let dns = &pkt[48..40 + ulen];
+                let r = parse_response(dns).unwrap();
+                assert_eq!(r.rcode, NOERROR);
+                assert!(r.answers.contains(&Rdata::Aaaa(v6(1))));
+            }
+            VpnQuery::Forward { .. } => panic!("a mesh name must not leave the phone"),
+        }
+        let outside = build_query(10, "example.com", TYPE_A).unwrap();
+        assert_eq!(
+            vpn_query(&vpn_query_pkt(client, 40001, &outside), &z),
+            Some(VpnQuery::Forward { client, sport: 40001, query: outside })
+        );
+        let shadowed = build_query(11, "printer", TYPE_A).unwrap();
+        assert!(matches!(
+            vpn_query(&vpn_query_pkt(client, 40002, &shadowed), &z),
+            Some(VpnQuery::Forward { .. })
+        ));
+        let unknown_mesh = build_query(12, "nope.homelab", TYPE_A).unwrap();
+        match vpn_query(&vpn_query_pkt(client, 40003, &unknown_mesh), &z).unwrap() {
+            VpnQuery::Reply(pkt) => {
+                let ulen = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+                assert_eq!(parse_response(&pkt[48..40 + ulen]).unwrap().rcode, NXDOMAIN);
+            }
+            VpnQuery::Forward { .. } => panic!("an unknown name under the mesh apex is ours to deny"),
         }
     }
 
@@ -896,7 +1022,7 @@ mod tests {
         assert_eq!(z.lookup("printer.b.homelab"), Lookup::Shadowed);
         assert_eq!(z.resolve("printer.homelab").map(|e| e.v6), Some(v6(1)));
         let r = ask(&z, "printer.b.homelab", TYPE_A);
-        assert_eq!((r.rcode, r.answers.len()), (NXDOMAIN, 0), "the host's printer wins: we never answer it");
+        assert_eq!((r.rcode, r.answers.len(), r.soa.as_deref()), (REFUSED, 0, None), "the host's printer wins: we never cache a refusal");
         assert_eq!(ask(&z, "dvps.b.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
         assert_eq!(ask(&z, "b.homelab", TYPE_A).rcode, NOERROR);
         assert_eq!(z.lookup("b.homelab"), Lookup::Unknown, "no device is named b");
@@ -906,6 +1032,26 @@ mod tests {
         assert_eq!(ask(&z, "x.c.homelab", TYPE_A).rcode, NXDOMAIN);
         assert_eq!(ask(&z, "x.y.b.homelab", TYPE_A).rcode, NXDOMAIN);
         assert_eq!(shadow_queries("printer", &["lan".into(), "homelab".into(), "b.homelab".into()], Some("homelab")), vec!["printer", "printer.lan"]);
+    }
+
+    /// A withheld bare name (shadowed by the host or not checked/served yet)
+    /// is refused in both its bare and search-expanded forms with no SOA, so
+    /// the resolver never negative-caches it before the device name is served.
+    #[test]
+    fn a_withheld_bare_name_is_refused_without_negative_cache() {
+        let shadowed = zone(Some("homelab"), &[("printer", 1)], &["printer"]);
+        let pending = zone(Some("homelab"), &[], &[]);
+        for (z, names) in [(&shadowed, ["printer", "printer.b.homelab"]), (&pending, ["peer", "peer.b.homelab"])] {
+            for name in names {
+                let r = ask(z, name, TYPE_AAAA);
+                assert_eq!(r.rcode, REFUSED, "{name}");
+                assert_eq!(r.soa, None, "{name} must carry no SOA");
+                assert!(!r.authoritative && r.answers.is_empty(), "{name}");
+            }
+        }
+        // Once the name is served, the next lookup succeeds at once.
+        let served = zone(Some("homelab"), &[("printer", 1)], &[]);
+        assert_eq!(ask(&served, "printer.b.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
     }
 
     #[test]
@@ -1066,8 +1212,11 @@ mod tests {
         assert_eq!(domain_taken("net", &doms), Some("eu.internal.cloudapp.net"));
         assert_eq!(domain_taken("meshlab", &doms), None);
         assert_eq!(domain_taken("ple", &doms), None, "a suffix that is not a whole label is not taken");
-        let rc = "Global: corp.example\nLink 2 (eth0): lan ~office.lan\nLink 6 (tunlion0): meshlab\n";
-        assert_eq!(resolvectl_domains(rc, "tunlion0"), vec!["corp.example", "lan", "office.lan"]);
+        let rows: Vec<(i32, String, bool)> = [(0, "corp.example", false), (2, "lan", false), (2, "office.lan", true), (2, ".", true), (6, "meshlab", true)]
+            .iter()
+            .map(|(i, d, r)| (*i, d.to_string(), *r))
+            .collect();
+        assert_eq!(resolved_domains(&rows, 6), vec!["corp.example", "lan", "office.lan"]);
         assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Resolves]), Upstream::Resolves);
         assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Absent]), Upstream::Absent);
         assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Unknown]), Upstream::Unknown);

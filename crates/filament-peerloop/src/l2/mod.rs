@@ -16,7 +16,6 @@ pub mod forward;
 pub mod mux;
 pub mod policy;
 pub mod warm;
-#[cfg(unix)]
 pub mod warm_exec;
 pub mod warm_send;
 
@@ -40,6 +39,24 @@ pub fn no_answer_message(peer: &str) -> String {
 }
 
 
+/// The `ProxyCommand` option an ssh client runs to reach `peer`'s port
+/// through tunlion. One builder for every call site (ssh, mount, rsync).
+pub fn ssh_proxy_command(
+    exe: &std::path::Path,
+    server: &str,
+    relay: bool,
+    peer: &str,
+    rport: u16,
+) -> String {
+    let exe = exe.to_string_lossy();
+    let mut command = format!("{exe} --server {server}");
+    if relay {
+        command.push_str(" --relay");
+    }
+    command.push_str(&format!(" nc {peer} {rport}"));
+    format!("ProxyCommand={command}")
+}
+
 /// The per-peer mux table the receive driver owns. Every L2 sector (mount,
 /// forward, pty, exec, sync) receives THIS map: one SID namespace and one
 /// close/ack path per link, never a private mux.
@@ -48,13 +65,74 @@ mod peer_sid_tests;
 
 pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 
+/// How long to wait for a peer's answer on a link whose measured round trip
+/// is `rtt_ms`: `floor`, what a fast link keeps for the peer's own work, plus
+/// three round trips, the probe timeout QUIC starts a path with (RFC 9002:
+/// smoothed RTT plus four times its variation, the variation half the first
+/// sample). A slow path is slow, not failed: every request/answer wait on a
+/// link is this one function (exec open, exec tail; cold and warm).
+pub fn answer_wait(floor: std::time::Duration, rtt_ms: Option<u64>) -> std::time::Duration {
+    floor + std::time::Duration::from_millis(rtt_ms.unwrap_or(0).saturating_mul(3))
+}
+
+#[cfg(test)]
+#[test]
+fn an_answer_wait_grows_with_the_links_round_trip() {
+    use std::time::Duration;
+    assert_eq!(answer_wait(Duration::from_secs(10), None), Duration::from_secs(10));
+    assert_eq!(answer_wait(Duration::from_secs(10), Some(8_600)), Duration::from_millis(35_800));
+}
+
+/// The mux a verb opens a stream on over `t`, the link `warm_link_for` chose
+/// for `pid`. The map's mux is that link's only while it rides THAT transport:
+/// a link replaced under the same peer id (a new generation, a direct path
+/// that took over) leaves the old mux holding the old transport, and every
+/// open sent on it went into a link the peer had already closed. The daemon
+/// saw no answer, read the live link as a zombie, and a member's shell could
+/// never come back over its daemon's new link. Here a mux on another
+/// transport is replaced by one on `t`; the old one is shut down when its
+/// transport is dead (its streams went with it). The new mux numbers its
+/// streams on from the old one: the peer retires every sid it saw.
+pub fn mux_for_link(
+    muxes: &mut MuxMap,
+    pid: &str,
+    t: &Arc<dyn filament_transport::net::Transport>,
+    host: Arc<dyn crate::host::HostServices>,
+    log: &Arc<dyn crate::host::LogSink>,
+) -> Arc<mux::Mux> {
+    if let Some(m) = muxes.get(pid) {
+        if same_transport(&m.transport(), t) {
+            return m.clone();
+        }
+    }
+    let fresh = mux::Mux::new(t.clone(), host);
+    if let Some(old) = muxes.get(pid) {
+        // The peer fences every sid it already saw on this peer id.
+        fresh.continue_sids_from(old);
+    }
+    if let Some(old) = muxes.insert(pid.to_string(), fresh.clone()) {
+        log.say(&format!("l2: the mux for {pid} rode a replaced link; opens now ride the live one"));
+        if !old.transport().is_alive() {
+            tokio::spawn(async move { old.shutdown_all().await });
+        }
+    }
+    fresh
+}
+
+/// Whether two handles name the same transport object. Pure.
+pub fn same_transport(
+    a: &Arc<dyn filament_transport::net::Transport>,
+    b: &Arc<dyn filament_transport::net::Transport>,
+) -> bool {
+    std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
+}
+
 pub use mux::{
     ExecCtl, L2_SID_BASE, MAX_STREAMS_PER_LINK, Mux, OpenOutcome, OpenVerdict, PipeItem,
     StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, note_inbound_sid, our_half_sid_opens,
     serve_stream, wire_sid,
 };
-pub use warm::{open_stream, open_stream_verified_reason, WarmOpen};
-#[cfg(unix)]
+pub use warm::{open_member_stream, open_stream, open_stream_verified_reason, MemberOpen, WarmOpen};
 pub use warm::{
     open_pty_stream_verified, serve_opened_stream, serve_verified_stream,
     serve_verified_stream_until_close, warm_verify_window, WarmPtyVerdict,

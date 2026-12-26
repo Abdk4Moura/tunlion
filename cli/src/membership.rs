@@ -10,7 +10,7 @@
 //! SystemRandom};`, which travels with it.
 use crate::net::{self, Ev};
 use crate::{
-    AdoptSource, Conn, channel_of, device_cert_for, devices_load, direct, display_name,
+    AdoptSource, Conn, channel_of, direct, display_name,
     fresh_secret, is_self_uid, joined_owner_record, mk_uid, overlay, proof_for, session, ui,
 };
 use anyhow::{Result, anyhow, bail};
@@ -51,12 +51,8 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.room = Some(format!("depart-{}", fresh_secret()));
     sess.channels = vec![owner_chan.clone()];
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": sess.room.as_ref().unwrap(), "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    let room = sess.room.clone().expect("room set above");
+    sess.join(&sio, &room).await;
     sess.emit(&sio, "subscribe", json!({ "channels": [owner_chan] }))
         .await;
 
@@ -90,10 +86,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
         sess.tick(&sio).await;
         if !sent {
             let goodbye = conn.links.iter().find_map(|(pid, l)| {
-                if !matches!(
-                    conn.link_liveness(pid),
-                    filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-                ) {
+                if !conn.link_liveness(pid).usable_for_continuity() {
                     return None;
                 }
                 l.transport.as_ref().map(|t| (pid.clone(), t.clone()))
@@ -118,6 +111,7 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, false).await?;
@@ -230,21 +224,18 @@ pub(crate) fn vouch_decision(a: Option<&VouchSide>, b: Option<&VouchSide>) -> Vo
 /// The vouch side for a known device name, or `None` when the name is not
 /// known here.
 fn vouch_side(name: &str) -> Option<VouchSide> {
-    let key = crate::device_cert_for(name).map(|c| c.device_pub)?;
-    let dir = crate::settings::config_dir();
+    let key = crate::device_names::cert_named(name).map(|c| c.device_pub)?;
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let enrolled = filament_peerloop::access_store::PersistentAccessStore::open(&dir)
-        .ok()
-        .filter(|_| filament_peerloop::access_store::PersistentAccessStore::exists(&dir))
-        .is_some_and(|ps| {
-            filament_peerloop::access_store::is_owner_enrolled(
-                ps.store(),
-                me.as_ref(),
-                ps.local_state(),
-                &key,
-                crate::capability::now_secs(),
-            )
-        });
+    let enrolled = crate::access_book::read_active(|ps| {
+        filament_peerloop::access_store::is_owner_enrolled(
+            ps.store(),
+            me.as_ref(),
+            ps.local_state(),
+            &key,
+            crate::capability::now_secs(),
+        )
+    })
+    .unwrap_or(false);
     Some(VouchSide { name: name.to_string(), enrolled })
 }
 
@@ -254,7 +245,7 @@ pub(crate) fn vouch_needs_consent_msg(who: &str, a: &str, b: &str) -> String {
     let w = crate::refusal::word(who);
     format!(
         "{who} is not enrolled in your mesh right now (someone else's, only paired, or frozen), so nothing was introduced: an introduction adds a device it never agreed to.\n  \
-         If {who} is yours, enrol it first:  tunlion owner join-code, then  tunlion join <code>  on {w}\n  \
+         If {who} is yours, enrol it first:  tunlion add --for device, then  tunlion join <code>  on {w}\n  \
          If it is someone else's, its person agrees by pairing with a code (files only): on {other} run  tunlion add --for person --name {w}  and on {who}  tunlion join <code>"
     )
 }
@@ -285,13 +276,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
             ));
         }
     }
-    let store = devices_load();
-    let find = |n: &str| {
-        store
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(n))
-            .cloned()
-    };
+    let find = |n: &str| crate::device_names::pairing_of(n);
     let (a_name, a_sec) =
         find(a).ok_or_else(|| anyhow!("'{a}' is not a known device (see: tunlion devices)"))?;
     let (b_name, b_sec) = find(b).ok_or_else(|| anyhow!("'{b}' is not a known device"))?;
@@ -306,12 +291,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
     let mut sess = session::Session::new(&display_name(), &my_uid);
     sess.room = Some(solo.clone());
     sess.channels = vec![channel_of(&a_sec), channel_of(&b_sec)];
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": solo, "name": display_name(), "uid": my_uid }),
-    )
-    .await;
+    sess.join(&sio, &solo).await;
     sess.emit(
         &sio,
         "subscribe",
@@ -359,6 +339,7 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 // C30 (dissolves the C28 belt): fresh sid, re-assert via session.
                 sess.invalidate();
             }
@@ -516,12 +497,12 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
                             // TURN relay is fine (DTLS-blind, still E2E), hub-bridging is NOT (introducer would see cleartext and property breaks).
                             // This comment guards future refactors from silently opening a hub-bridged path.
                             // Sealing with HKDF(fresh_secret) would make introducer able to read (since it minted secret), while direct DTLS keeps introducer BLIND (stronger).
-                            let a_device_pub = device_cert_for(&a_name)
+                            let a_device_pub = crate::device_names::cert_named(&a_name)
                                 .map(|c| c.device_pub)
                                 .unwrap_or_else(|| {
                                     overlay::overlay_pubkey_bytes().unwrap_or([0u8; 32])
                                 });
-                            let b_device_pub = device_cert_for(&b_name)
+                            let b_device_pub = crate::device_names::cert_named(&b_name)
                                 .map(|c| c.device_pub)
                                 .unwrap_or_else(|| {
                                     overlay::overlay_pubkey_bytes().unwrap_or([0u8; 32])
@@ -600,7 +581,7 @@ mod depart_tests {
         assert!(msg.contains("certificates stay what makes them yours"), "{msg}");
         let msg = vouch_needs_consent_msg("carol", "laptop", "carol");
         assert!(msg.contains("tunlion add --for person --name carol"), "{msg}");
-        assert!(msg.contains("tunlion owner join-code"), "{msg}");
+        assert!(msg.contains("tunlion add --for device"), "{msg}");
     }
 
     use super::*;

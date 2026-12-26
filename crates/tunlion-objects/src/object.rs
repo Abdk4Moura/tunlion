@@ -16,6 +16,17 @@ use crate::{PublicKey, Refusal};
 pub type DeviceKey = [u8; 32];
 pub type Hash = [u8; 32];
 pub type KeyId = [u8; 8];
+/// A group's id: chosen at random by the record that makes the group, and
+/// what every membership and rule names. The name is a label on it.
+pub type GroupId = [u8; 16];
+
+/// What an [`Object::Untag`] ends: one `Tag` (by its nonce), or the
+/// membership the device's join key gives it in that group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Ends {
+    Tag([u8; 16]),
+    Key,
+}
 pub type Time = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -121,25 +132,86 @@ pub enum GrantVerb {
     Route(Prefix),
 }
 
-/// Who a grant is from.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Who a rule is about (a grant's `from`, a never's `who`): a selector,
+/// stored as its kind and its name or pattern, never as a device list.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Grantee {
     Device(DeviceKey),
-    Group(String),
-    /// Everyone: the devices enrolled with owner proof.
+    Group(GroupId),
+    /// Everyone (`@all`, `*`): every live member of the mesh (devices
+    /// enrolled with owner proof and devices joined with a join key).
     All,
     /// A mesh by its owner's fingerprint.
     Mesh(Hash),
+    /// `@default`: the live members in no named group. Computed when asked,
+    /// never stored as members.
+    Default,
+    /// Every device whose name, or one of whose groups' names, matches the
+    /// pattern (`web-*`), recomputed when asked.
+    Pattern(String),
 }
 
-/// What a grant is on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// What a rule is on: a selector of devices, or a service.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Target {
     Device(DeviceKey),
     All,
-    Group(String),
+    Group(GroupId),
     Service(DeviceKey, String),
-    ServiceGroup(String),
+    ServiceGroup(GroupId),
+    /// `@default`, as [`Grantee::Default`].
+    Default,
+    /// A name pattern, as [`Grantee::Pattern`].
+    Pattern(String),
+}
+
+/// Is `p` a pattern a rule may store: 1 to 64 characters of letters, digits,
+/// `-`, `_`, `.` and at least one `*` (which matches any run of characters).
+pub fn pattern_ok(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 64
+        && p.contains('*')
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*'))
+}
+
+
+/// The local accounts a shell grant lets its grantee log in as, beside the
+/// device's lend set (the machine's own say; the owner's say is this). A grant
+/// that names none is for the device's default account only.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Accounts {
+    /// Exactly these accounts: sorted, no duplicates, never empty.
+    Named(Vec<String>),
+    /// Any lent account but root. Root is only ever allowed by name.
+    Any,
+}
+
+/// May `s` name a local account? What a login name looks like on the machines
+/// tunlion runs on, and never anything an option parser or a path could read as
+/// more: no leading `-`, no `/`, no `:`, no space, no control byte.
+pub fn account_name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'$'))
+}
+
+impl Accounts {
+    /// The named accounts, sorted and without repeats; `None` when there is no
+    /// name or one is not a possible account name.
+    pub fn named<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Option<Accounts> {
+        let mut v: Vec<String> = names.into_iter().map(Into::into).collect();
+        v.sort();
+        v.dedup();
+        (!v.is_empty() && v.iter().all(|n| account_name_ok(n))).then_some(Accounts::Named(v))
+    }
+    /// Does this grant cover `account`? A wildcard never covers root.
+    pub fn covers(&self, account: &str) -> bool {
+        match self {
+            Accounts::Named(v) => v.iter().any(|n| n == account),
+            Accounts::Any => account != "root",
+        }
+    }
 }
 
 /// A grant's terms: the body of a `Grant`, a request's proposal, an answer's
@@ -155,6 +227,9 @@ pub struct Grant {
     /// A `Grant` object and an answer's scope (the grant it makes) carry it;
     /// a request's proposal never does.
     pub intro: Option<Hash>,
+    /// For a shell grant: the accounts it covers (`None` = the device's
+    /// default account only). Never on another verb.
+    pub accounts: Option<Accounts>,
 }
 
 /// What an [`Object::OwnerAsk`] asks a receiver to sign: never display text,
@@ -193,13 +268,33 @@ pub enum Object {
     /// else distinct keys in canonical order, never `key`, at most
     /// [`MAX_KEEP`].
     CredRm { key: PublicKey, keep: Vec<PublicKey> },
-    Enrol { device: DeviceKey, until: Option<Time> },
+    /// Makes `device` one of the owner's devices. `name` is the name the owner
+    /// gave it when approving it: the one name every device shows for it, read
+    /// from this signed object and never from what the device says of itself.
+    /// On the wire `name` is absent when `None`.
+    Enrol { device: DeviceKey, until: Option<Time>, name: Option<String> },
+    /// The owner renames `device`. The newest `at` holds over the name its
+    /// `Enrol` gave (ties by hash).
+    Rename { device: DeviceKey, name: String, at: Time },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },
     /// Names the freeze it undoes by hash.
     Unfreeze { freeze: Hash },
-    Tag { device: DeviceKey, group: String },
-    SvcTag { device: DeviceKey, service: String, group: String },
+    /// Makes the group `group` (a random id) and names it.
+    GroupMake { group: GroupId, name: String },
+    /// Renames `group`. `prev` names every record it replaces (sorted, never
+    /// empty): the current name is the one record nothing replaces, and two
+    /// such records are a dispute a later rename settles. No clock decides.
+    GroupRename { group: GroupId, prev: Vec<Hash>, name: String },
+    /// Puts `device` in `group`; `nonce` makes each such record its own, so
+    /// an [`Object::Untag`] ends exactly it. A device is in a group while a
+    /// `Tag` of it there stands (or its join key put it there) that no
+    /// `Untag` ends: a set, no clock. A move between groups is one `Batch` of
+    /// an `Untag` and a `Tag`, so no view holds it in both or neither.
+    Tag { device: DeviceKey, group: GroupId, nonce: [u8; 16] },
+    /// Ends `device`'s membership of `group` that `of` names.
+    Untag { device: DeviceKey, group: GroupId, of: Ends },
+    SvcTag { device: DeviceKey, service: String, group: GroupId },
     /// A link to another mesh, by its owner fingerprint.
     Link { mesh: Hash, petname: String, until: Option<Time> },
     /// An introduction, device layer: the signer paired `subject`.
@@ -209,7 +304,9 @@ pub enum Object {
     Grant(Grant),
     /// Names the grant, or the allowance (an `Exception`), it revokes by hash.
     Revoke { grant: Hash },
-    Never { device: DeviceKey, verb: Verb },
+    /// `who` never `verb` `on`: wins over every grant. Selectors on both
+    /// sides, stored as structure.
+    Never { who: Grantee, verb: Verb, on: Target },
     /// An allowance: opens `verb` on `device` to `subject` (section 10).
     /// `until: None` stands until it is revoked.
     Exception { device: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<Time> },
@@ -218,11 +315,22 @@ pub enum Object {
         /// The Ed25519 public key derived from the key's secret ([`crate::authkey_seed`]).
         public: [u8; 32],
         /// Sorted, no duplicates.
-        groups: Vec<String>,
+        groups: Vec<GroupId>,
         /// `None` is reusable.
         uses: Option<u64>,
         expires: Time,
         ephemeral: bool,
+    },
+    /// A key that admits ONE device as an owner device under `name`. The owner
+    /// signs it when the key is made, so the choice (own devices, not a group)
+    /// and the name are bound then; redeeming it needs no owner online.
+    OwnedKey {
+        key_id: KeyId,
+        /// The Ed25519 public key derived from the key's secret.
+        public: [u8; 32],
+        /// The name the device is given.
+        name: String,
+        expires: Time,
     },
     /// A redemption, recorded (signed) by the admitting member. `proof` is the
     /// joiner's Ed25519 signature over [`crate::redeem_bytes`] with the key
@@ -273,10 +381,14 @@ kinds! {
     CredAdd "cred_add" Owner,
     CredRm "cred_rm" Owner,
     Enrol "enrol" Owner,
+    Rename "rename" Owner,
     Remove "remove" Owner,
     Freeze "freeze" Owner,
     Unfreeze "unfreeze" Owner,
+    GroupMake "groupmake" Owner,
+    GroupRename "grouprename" Owner,
     Tag "tag" Owner,
+    Untag "untag" Owner,
     SvcTag "svctag" Owner,
     Link "link" Owner,
     Pair "pair" Device,
@@ -286,6 +398,7 @@ kinds! {
     Never "never" Owner,
     Exception "exception" Owner,
     AuthKey "authkey" Owner,
+    OwnedKey "ownedkey" Owner,
     Redeem "redeem" Device,
     KeyRevoke "keyrevoke" Owner,
     Left "left" Device,
@@ -319,10 +432,14 @@ impl Object {
             Object::CredAdd { .. } => Kind::CredAdd,
             Object::CredRm { .. } => Kind::CredRm,
             Object::Enrol { .. } => Kind::Enrol,
+            Object::Rename { .. } => Kind::Rename,
             Object::Remove { .. } => Kind::Remove,
             Object::Freeze { .. } => Kind::Freeze,
             Object::Unfreeze { .. } => Kind::Unfreeze,
+            Object::GroupMake { .. } => Kind::GroupMake,
+            Object::GroupRename { .. } => Kind::GroupRename,
             Object::Tag { .. } => Kind::Tag,
+            Object::Untag { .. } => Kind::Untag,
             Object::SvcTag { .. } => Kind::SvcTag,
             Object::Link { .. } => Kind::Link,
             Object::Pair { .. } => Kind::Pair,
@@ -332,6 +449,7 @@ impl Object {
             Object::Never { .. } => Kind::Never,
             Object::Exception { .. } => Kind::Exception,
             Object::AuthKey { .. } => Kind::AuthKey,
+            Object::OwnedKey { .. } => Kind::OwnedKey,
             Object::Redeem { .. } => Kind::Redeem,
             Object::KeyRevoke { .. } => Kind::KeyRevoke,
             Object::Left { .. } => Kind::Left,
@@ -351,12 +469,29 @@ impl Object {
             Object::Mesh { window, until } => m.put("window", uint(*window)).opt("until", until.map(uint)),
             Object::MeshName { name, at } => m.put("name", text(name)).put("at", uint(*at)),
             Object::CredRm { key, keep } => m.put("key", key.value()).opt("keep", keep_value(keep)),
-            Object::Enrol { device, until } => m.put("device", bytes(device)).opt("until", until.map(uint)),
+            Object::Enrol { device, until, name } => {
+                m.put("device", bytes(device)).opt("until", until.map(uint)).opt("name", name.as_deref().map(text))
+            }
+            Object::Rename { device, name, at } => m.put("device", bytes(device)).put("name", text(name)).put("at", uint(*at)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
             Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
-            Object::Tag { device, group } => m.put("device", bytes(device)).put("group", text(group)),
+            Object::GroupMake { group, name } => m.put("group", bytes(group)).put("name", text(name)),
+            Object::GroupRename { group, prev, name } => m
+                .put("group", bytes(group))
+                .put("prev", Value::Array(prev.iter().map(|h| bytes(h)).collect()))
+                .put("name", text(name)),
+            Object::Tag { device, group, nonce } => {
+                m.put("device", bytes(device)).put("group", bytes(group)).put("nonce", bytes(nonce))
+            }
+            Object::Untag { device, group, of } => m.put("device", bytes(device)).put("group", bytes(group)).put(
+                "of",
+                match of {
+                    Ends::Tag(n) => Value::Array(vec![text("tag"), bytes(n)]),
+                    Ends::Key => Value::Array(vec![text("key")]),
+                },
+            ),
             Object::SvcTag { device, service, group } => {
-                m.put("device", bytes(device)).put("service", text(service)).put("group", text(group))
+                m.put("device", bytes(device)).put("service", text(service)).put("group", bytes(group))
             }
             Object::Link { mesh, petname, until } => {
                 m.put("mesh", bytes(mesh)).put("petname", text(petname)).opt("until", until.map(uint))
@@ -368,7 +503,9 @@ impl Object {
             Object::Publish { service, port } => m.put("service", text(service)).put("port", uint(*port as u64)),
             Object::Grant(g) => return grant_value(g),
             Object::Revoke { grant } => m.put("grant", bytes(grant)),
-            Object::Never { device, verb } => m.put("device", bytes(device)).put("verb", text(verb.name())),
+            Object::Never { who, verb, on } => {
+                m.put("who", grantee_value(who)).put("verb", text(verb.name())).put("on", target_value(on))
+            }
             Object::Exception { device, subject, verb, until } => m
                 .put("device", bytes(device))
                 .put("subject", bytes(subject))
@@ -377,10 +514,15 @@ impl Object {
             Object::AuthKey { key_id, public, groups, uses, expires, ephemeral } => m
                 .put("key_id", bytes(key_id))
                 .put("public", bytes(public))
-                .put("groups", Value::Array(groups.iter().map(|g| text(g)).collect()))
+                .put("groups", Value::Array(groups.iter().map(|g| bytes(g)).collect()))
                 .opt("uses", uses.map(uint))
                 .put("expires", uint(*expires))
                 .put("ephemeral", Value::Bool(*ephemeral)),
+            Object::OwnedKey { key_id, public, name, expires } => m
+                .put("key_id", bytes(key_id))
+                .put("public", bytes(public))
+                .put("name", text(name))
+                .put("expires", uint(*expires)),
             Object::Redeem { key_id, device, nonce, at, proof } => m
                 .put("key_id", bytes(key_id))
                 .put("device", bytes(device))
@@ -446,15 +588,46 @@ impl Object {
                 }
                 Object::CredRm { key, keep }
             }
-            Kind::Enrol => Object::Enrol { device: arr(f.req("device")?)?, until: f.opt("until", get_uint)? },
+            Kind::Enrol => Object::Enrol {
+                device: arr(f.req("device")?)?,
+                until: f.opt("until", get_uint)?,
+                name: f.opt("name", get_text)?,
+            },
+            Kind::Rename => Object::Rename {
+                device: arr(f.req("device")?)?,
+                name: get_text(f.req("name")?)?,
+                at: get_uint(f.req("at")?)?,
+            },
             Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },
             Kind::Freeze => Object::Freeze { device: arr(f.req("device")?)? },
             Kind::Unfreeze => Object::Unfreeze { freeze: arr(f.req("freeze")?)? },
-            Kind::Tag => Object::Tag { device: arr(f.req("device")?)?, group: get_text(f.req("group")?)? },
+            Kind::GroupMake => Object::GroupMake { group: arr(f.req("group")?)?, name: get_text(f.req("name")?)? },
+            Kind::GroupRename => Object::GroupRename {
+                group: arr(f.req("group")?)?,
+                prev: hashes(f.req("prev")?)?,
+                name: get_text(f.req("name")?)?,
+            },
+            Kind::Tag => Object::Tag {
+                device: arr(f.req("device")?)?,
+                group: arr(f.req("group")?)?,
+                nonce: arr(f.req("nonce")?)?,
+            },
+            Kind::Untag => Object::Untag {
+                device: arr(f.req("device")?)?,
+                group: arr(f.req("group")?)?,
+                of: match f.req("of")? {
+                    Value::Array(xs) => match xs.as_slice() {
+                        [Value::Text(t), n] if t == "tag" => Ends::Tag(arr(n)?),
+                        [Value::Text(t)] if t == "key" => Ends::Key,
+                        _ => return Err(Refusal::Malformed),
+                    },
+                    _ => return Err(Refusal::Malformed),
+                },
+            },
             Kind::SvcTag => Object::SvcTag {
                 device: arr(f.req("device")?)?,
                 service: get_text(f.req("service")?)?,
-                group: get_text(f.req("group")?)?,
+                group: arr(f.req("group")?)?,
             },
             Kind::Link => Object::Link {
                 mesh: arr(f.req("mesh")?)?,
@@ -475,7 +648,18 @@ impl Object {
             },
             Kind::Grant => unreachable!("parsed above"),
             Kind::Revoke => Object::Revoke { grant: arr(f.req("grant")?)? },
-            Kind::Never => Object::Never { device: arr(f.req("device")?)?, verb: verb(f.req("verb")?)? },
+            Kind::Never => {
+                let o = Object::Never {
+                    who: grantee_of(f.req("who")?)?,
+                    verb: verb(f.req("verb")?)?,
+                    on: target_of(f.req("on")?)?,
+                };
+                // A never is about devices: never a service or a service group.
+                if matches!(&o, Object::Never { on: Target::Service(..) | Target::ServiceGroup(_), .. }) {
+                    return Err(Refusal::Malformed);
+                }
+                o
+            }
             Kind::Exception => Object::Exception {
                 device: arr(f.req("device")?)?,
                 subject: arr(f.req("subject")?)?,
@@ -492,6 +676,12 @@ impl Object {
                     Value::Bool(b) => *b,
                     _ => return Err(Refusal::Malformed),
                 },
+            },
+            Kind::OwnedKey => Object::OwnedKey {
+                key_id: arr(f.req("key_id")?)?,
+                public: arr(f.req("public")?)?,
+                name: get_text(f.req("name")?)?,
+                expires: get_uint(f.req("expires")?)?,
             },
             Kind::Redeem => Object::Redeem {
                 key_id: arr(f.req("key_id")?)?,
@@ -578,13 +768,30 @@ fn terms_value(g: &Grant) -> Value {
     grant_value(&Grant { intro: None, ..g.clone() })
 }
 
-fn grant_value(g: &Grant) -> Value {
-    let from = match &g.from {
+fn grantee_value(g: &Grantee) -> Value {
+    Value::Array(match g {
         Grantee::Device(d) => vec![text("device"), bytes(d)],
-        Grantee::Group(n) => vec![text("group"), text(n)],
+        Grantee::Group(n) => vec![text("group"), bytes(n)],
         Grantee::All => vec![text("all")],
         Grantee::Mesh(fp) => vec![text("mesh"), bytes(fp)],
-    };
+        Grantee::Default => vec![text("default")],
+        Grantee::Pattern(p) => vec![text("pattern"), text(p)],
+    })
+}
+
+fn target_value(t: &Target) -> Value {
+    Value::Array(match t {
+        Target::Device(d) => vec![text("device"), bytes(d)],
+        Target::All => vec![text("all")],
+        Target::Group(n) => vec![text("group"), bytes(n)],
+        Target::Service(d, s) => vec![text("service"), bytes(d), text(s)],
+        Target::ServiceGroup(n) => vec![text("svcgroup"), bytes(n)],
+        Target::Default => vec![text("default")],
+        Target::Pattern(p) => vec![text("pattern"), text(p)],
+    })
+}
+
+fn grant_value(g: &Grant) -> Value {
     let verb = match &g.verb {
         GrantVerb::Use(v) => vec![text(v.name())],
         GrantVerb::Connect => vec![text("connect")],
@@ -596,20 +803,33 @@ fn grant_value(g: &Grant) -> Value {
             vec![text("route"), Value::Bytes(addr), uint(p.len as u64)]
         }
     };
-    let target = match &g.target {
-        Target::Device(d) => vec![text("device"), bytes(d)],
-        Target::All => vec![text("all")],
-        Target::Group(n) => vec![text("group"), text(n)],
-        Target::Service(d, s) => vec![text("service"), bytes(d), text(s)],
-        Target::ServiceGroup(n) => vec![text("svcgroup"), text(n)],
-    };
     let mut m = Map::default();
-    m.put("from", Value::Array(from))
+    m.put("from", grantee_value(&g.from))
         .put("verb", Value::Array(verb))
-        .put("target", Value::Array(target))
+        .put("target", target_value(&g.target))
         .opt("until", g.until.map(uint))
-        .opt("intro", g.intro.as_ref().map(|h| bytes(h)));
+        .opt("intro", g.intro.as_ref().map(|h| bytes(h)))
+        .opt("as", g.accounts.as_ref().map(accounts_value));
     Value::Map(m.0)
+}
+
+fn accounts_value(a: &Accounts) -> Value {
+    match a {
+        Accounts::Any => Value::Array(vec![text("*")]),
+        Accounts::Named(v) => Value::Array(v.iter().map(|n| text(n)).collect()),
+    }
+}
+
+fn get_accounts(v: &Value) -> Result<Accounts, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    let names: Vec<String> = xs.iter().map(get_text).collect::<Result<_, _>>()?;
+    if names.as_slice() == ["*"] {
+        return Ok(Accounts::Any);
+    }
+    if !names.windows(2).all(|w| w[0] < w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    Accounts::named(names).ok_or(Refusal::Malformed)
 }
 
 // --- reading values ------------------------------------------------------------
@@ -727,9 +947,22 @@ fn keep_list(v: &Value) -> Result<Vec<PublicKey>, Refusal> {
 }
 
 /// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
-fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
+/// Hashes: sorted, distinct, never empty.
+fn hashes(v: &Value) -> Result<Vec<Hash>, Refusal> {
     let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
-    let gs = xs.iter().map(get_text).collect::<Result<Vec<_>, _>>()?;
+    let hs = xs.iter().map(arr).collect::<Result<Vec<Hash>, _>>()?;
+    if hs.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    if hs.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    Ok(hs)
+}
+
+fn groups(v: &Value) -> Result<Vec<GroupId>, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    let gs = xs.iter().map(arr).collect::<Result<Vec<GroupId>, _>>()?;
     let enc: Vec<Vec<u8>> = xs.iter().map(crate::cbor::encode).collect();
     if enc.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Refusal::NonCanonical);
@@ -742,18 +975,38 @@ fn grant(v: &Value) -> Result<Grant, Refusal> {
     grant_with(v, false)
 }
 
+/// A selector's `[kind, name]`. A pattern that is not one ([`pattern_ok`]) is
+/// malformed.
+fn grantee_of(v: &Value) -> Result<Grantee, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    Ok(match xs.as_slice() {
+        [Value::Text(t)] if t == "all" => Grantee::All,
+        [Value::Text(t)] if t == "default" => Grantee::Default,
+        [Value::Text(t), x] if t == "device" => Grantee::Device(arr(x)?),
+        [Value::Text(t), x] if t == "mesh" => Grantee::Mesh(arr(x)?),
+        [Value::Text(t), x] if t == "group" => Grantee::Group(arr(x)?),
+        [Value::Text(t), Value::Text(p)] if t == "pattern" && pattern_ok(p) => Grantee::Pattern(p.clone()),
+        _ => return Err(Refusal::Malformed),
+    })
+}
+
+fn target_of(v: &Value) -> Result<Target, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    Ok(match xs.as_slice() {
+        [Value::Text(t)] if t == "all" => Target::All,
+        [Value::Text(t)] if t == "default" => Target::Default,
+        [Value::Text(t), x] if t == "device" => Target::Device(arr(x)?),
+        [Value::Text(t), x] if t == "group" => Target::Group(arr(x)?),
+        [Value::Text(t), x] if t == "svcgroup" => Target::ServiceGroup(arr(x)?),
+        [Value::Text(t), x, Value::Text(s)] if t == "service" => Target::Service(arr(x)?, s.clone()),
+        [Value::Text(t), Value::Text(p)] if t == "pattern" && pattern_ok(p) => Target::Pattern(p.clone()),
+        _ => return Err(Refusal::Malformed),
+    })
+}
+
 fn grant_with(v: &Value, with_intro: bool) -> Result<Grant, Refusal> {
     let mut f = Fields::new(v)?;
-    let from = match f.req("from")? {
-        Value::Array(xs) => match xs.as_slice() {
-            [Value::Text(t)] if t == "all" => Grantee::All,
-            [Value::Text(t), x] if t == "device" => Grantee::Device(arr(x)?),
-            [Value::Text(t), x] if t == "mesh" => Grantee::Mesh(arr(x)?),
-            [Value::Text(t), Value::Text(n)] if t == "group" => Grantee::Group(n.clone()),
-            _ => return Err(Refusal::Malformed),
-        },
-        _ => return Err(Refusal::Malformed),
-    };
+    let from = grantee_of(f.req("from")?)?;
     let verb = match f.req("verb")? {
         Value::Array(xs) => match xs.as_slice() {
             [Value::Text(t)] if t == "connect" => GrantVerb::Connect,
@@ -771,20 +1024,14 @@ fn grant_with(v: &Value, with_intro: bool) -> Result<Grant, Refusal> {
         },
         _ => return Err(Refusal::Malformed),
     };
-    let target = match f.req("target")? {
-        Value::Array(xs) => match xs.as_slice() {
-            [Value::Text(t)] if t == "all" => Target::All,
-            [Value::Text(t), x] if t == "device" => Target::Device(arr(x)?),
-            [Value::Text(t), Value::Text(n)] if t == "group" => Target::Group(n.clone()),
-            [Value::Text(t), Value::Text(n)] if t == "svcgroup" => Target::ServiceGroup(n.clone()),
-            [Value::Text(t), x, Value::Text(s)] if t == "service" => Target::Service(arr(x)?, s.clone()),
-            _ => return Err(Refusal::Malformed),
-        },
-        _ => return Err(Refusal::Malformed),
-    };
+    let target = target_of(f.req("target")?)?;
     let until = f.opt("until", get_uint)?;
     let intro = if with_intro { f.opt("intro", arr)? } else { None };
-    let g = Grant { from, verb, target, until, intro };
+    let accounts = f.opt("as", get_accounts)?;
+    if accounts.is_some() && verb != GrantVerb::Use(Verb::Shell) {
+        return Err(Refusal::Malformed);
+    }
+    let g = Grant { from, verb, target, until, intro, accounts };
     f.done()?;
     Ok(g)
 }
@@ -837,6 +1084,81 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    /// Rules are stored as structure: each selector kind round-trips through
+    /// its body as its kind and its name or pattern, and nothing else.
+    #[test]
+    fn rules_store_selectors_as_structure() {
+        let whos = [
+            Grantee::Device([3; 32]),
+            Grantee::Group([7; 16]),
+            Grantee::All,
+            Grantee::Default,
+            Grantee::Pattern("web-*".into()),
+            Grantee::Mesh([4; 32]),
+        ];
+        let ons = [
+            Target::Device([5; 32]),
+            Target::Group([7; 16]),
+            Target::All,
+            Target::Default,
+            Target::Pattern("*-db".into()),
+        ];
+        for who in &whos {
+            for on in &ons {
+                let n = Object::Never { who: who.clone(), verb: Verb::Shell, on: on.clone() };
+                assert_eq!(Object::from_body(Kind::Never, &n.body()), Ok(n.clone()), "{n:?}");
+                let g = Object::Grant(Grant {
+                    from: who.clone(),
+                    verb: GrantVerb::Use(Verb::Files),
+                    target: on.clone(),
+                    until: None,
+                    intro: None,
+                    accounts: None,
+                });
+                assert_eq!(Object::from_body(Kind::Grant, &g.body()), Ok(g.clone()), "{g:?}");
+            }
+        }
+        // The stored body of a pattern is the pattern, never what it matched.
+        let n = Object::Never { who: Grantee::Pattern("web-*".into()), verb: Verb::Shell, on: Target::Default };
+        let Value::Map(m) = n.body() else { panic!() };
+        let keys: Vec<&str> = m.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["who", "verb", "on"]);
+        assert_eq!(m[0].1, Value::Array(vec![text("pattern"), text("web-*")]));
+        assert_eq!(m[2].1, Value::Array(vec![text("default")]));
+    }
+
+    #[test]
+    fn a_never_on_a_service_and_a_bad_pattern_are_malformed() {
+        let n = Object::Never { who: Grantee::All, verb: Verb::Shell, on: Target::ServiceGroup([8; 16]) };
+        assert_eq!(Object::from_body(Kind::Never, &n.body()), Err(Refusal::Malformed));
+        for bad in ["", "web", "web-*/x", "a b*", &"x*".repeat(40)] {
+            let n = Object::Never { who: Grantee::Pattern(bad.into()), verb: Verb::Shell, on: Target::All };
+            assert_eq!(Object::from_body(Kind::Never, &n.body()), Err(Refusal::Malformed), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn group_records_name_what_they_change_not_when() {
+        for o in [
+            Object::GroupMake { group: [7; 16], name: "servers".into() },
+            Object::GroupRename { group: [7; 16], prev: vec![[1; 32], [2; 32]], name: "hosts".into() },
+            Object::Tag { device: [1; 32], group: [7; 16], nonce: [3; 16] },
+            Object::Untag { device: [1; 32], group: [7; 16], of: Ends::Tag([3; 16]) },
+            Object::Untag { device: [1; 32], group: [7; 16], of: Ends::Key },
+        ] {
+            assert_eq!(Object::from_body(o.kind(), &o.body()), Ok(o.clone()));
+        }
+        for k in ["groupmake", "grouprename", "untag"] {
+            assert_eq!(Kind::parse(k).map(Kind::signed_by), Some(SignedBy::Owner), "{k}");
+        }
+        // A rename names what it replaces: never nothing, never out of order.
+        let empty = Object::GroupRename { group: [7; 16], prev: vec![], name: "x".into() };
+        assert_eq!(Object::from_body(Kind::GroupRename, &empty.body()), Err(Refusal::Malformed));
+        let unsorted = Object::GroupRename { group: [7; 16], prev: vec![[2; 32], [1; 32]], name: "x".into() };
+        assert_eq!(Object::from_body(Kind::GroupRename, &unsorted.body()), Err(Refusal::NonCanonical));
+    }
+
+
     #[test]
     fn prefixes_refuse_host_bits_at_every_length() {
         for len in 0..=32u8 {
@@ -851,5 +1173,57 @@ mod tests {
         }
         assert!(Prefix::new(Ipv4Addr::UNSPECIFIED.into(), 33).is_none());
         assert!(Prefix::new(Ipv6Addr::UNSPECIFIED.into(), 129).is_none());
+    }
+
+    fn shell_grant(accounts: Option<Accounts>) -> Object {
+        Object::Grant(Grant {
+            from: Grantee::Device([1; 32]),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device([2; 32]),
+            until: None,
+            intro: None,
+            accounts,
+        })
+    }
+
+    #[test]
+    fn a_grants_accounts_round_trip_and_never_widen_to_root() {
+        for a in [None, Some(Accounts::Any), Accounts::named(["builder", "root"])] {
+            let o = shell_grant(a);
+            assert_eq!(Object::from_body(Kind::Grant, &o.body()), Ok(o));
+        }
+        assert!(Accounts::Any.covers("builder"));
+        assert!(!Accounts::Any.covers("root"), "a wildcard never covers root");
+        assert!(Accounts::named(["root"]).unwrap().covers("root"), "root by name");
+        assert!(!Accounts::named(["builder"]).unwrap().covers("root"));
+    }
+
+    #[test]
+    fn an_account_name_that_an_option_parser_or_a_path_could_read_is_refused() {
+        for bad in ["", "-u", "--help", "a/b", "../x", "a:b", "a b", "a\nb", "x\0y", &"x".repeat(65)] {
+            assert!(!account_name_ok(bad), "{bad:?}");
+            assert!(Accounts::named([bad]).is_none(), "{bad:?}");
+        }
+        for ok in ["builder", "root", "svc_1", "a.b-c", "user$"] {
+            assert!(account_name_ok(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn only_a_shell_grant_names_accounts_and_the_names_are_canonical() {
+        let mut files = shell_grant(Accounts::named(["builder"]));
+        if let Object::Grant(g) = &mut files {
+            g.verb = GrantVerb::Use(Verb::Files);
+        }
+        assert!(Object::from_body(Kind::Grant, &files.body()).is_err(), "accounts ride the shell verb only");
+        // Unsorted or repeated names are not canonical.
+        let body = shell_grant(Accounts::named(["a", "b"])).body();
+        let Value::Map(mut m) = body else { panic!() };
+        for (k, v) in m.iter_mut() {
+            if k == "as" {
+                *v = Value::Array(vec![text("b"), text("a")]);
+            }
+        }
+        assert!(Object::from_body(Kind::Grant, &Value::Map(m)).is_err());
     }
 }

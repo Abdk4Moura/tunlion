@@ -36,6 +36,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::consent::{PendingRequest, RequestBar};
+pub use crate::recv::store::Pairing;
 use crate::control::Req;
 #[cfg(feature = "mesh")]
 use crate::mesh::{L3Mode, MeshTunnel};
@@ -75,6 +76,14 @@ pub trait LogSink: Send + Sync + 'static {
     fn trace(&self, line: &str);
     /// INFO (the default): the normal useful lines.
     fn say(&self, line: &str);
+    /// INFO for the LOG, not for a person: a diagnostic (a link opened, its
+    /// verdict changed, it closed) the daemon's log keeps at the default
+    /// level. A foreground command's terminal shows only sentences meant for
+    /// its user, so a host that runs foreground commands sends these to its
+    /// verbose log there. The default says it.
+    fn note(&self, line: &str) {
+        self.say(line);
+    }
     /// INFO with the host's repeat folding: one line per distinct text per
     /// window, the copies counted. Hosts that do not fold just say it.
     fn say_folded(&self, line: &str) {
@@ -250,10 +259,6 @@ pub struct MountTransport {
 /// The non-terminal host facts `Conn` reads. Same rationale as [`LogSink`]: one
 /// owned object per session, implemented by the CLI over its own modules.
 ///
-/// `roster_snapshot_json` deliberately returns JSON TEXT, not a `serde_json`
-/// `Value`, so this crate keeps no serde dependency and the returned blob's
-/// ownership is unambiguous; the caller parses it exactly once.
-///
 /// The mesh and overlay-key methods exist only with the `mesh` Cargo feature
 /// (enabled by default). Disabling it removes those ports and the mesh module,
 /// not common identity, authorization or stream multiplexing.
@@ -270,20 +275,38 @@ pub trait HostServices: Send + Sync + 'static {
     fn now_secs(&self) -> u64 {
         0
     }
-    /// The stored device certificate for `name`, valid or not. The peer loop
-    /// runs `verify` itself so the expiry rule stays in one place.
-    fn device_cert_for(&self, _name: &str) -> Option<DeviceCert> {
+    /// The stored certificate of the pairing bound to `key`, valid or not.
+    fn cert_for_key(&self, _key: &[u8; 32]) -> Option<DeviceCert> {
         None
     }
-    /// Whether the device recorded as `name` proves its key on every link,
-    /// so its record's certificate is never inferred for a link (a browser).
-    fn device_proves_key(&self, _name: &str) -> bool {
+    /// Whether the record holding pair secret `secret` proves its key on every
+    /// link (a browser), bound to a key yet or not. A link on such a record
+    /// is gated shut until its key is proved.
+    fn proves_key_for_secret(&self, _secret: &str) -> bool {
         false
     }
-    /// The persisted auth-key ceiling for `name`, when that record is a
+    /// Whether the pairing bound to `key` proves its key on every link.
+    fn pairing_proves_key(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// Is the pairing bound to `key` revoked (see `device_record_revoked`)?
+    fn pairing_revoked(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// The keys of the revoked pairings, from one read.
+    fn revoked_keys(&self) -> std::collections::HashSet<[u8; 32]> {
+        std::collections::HashSet::new()
+    }
+    /// The persisted ceiling of the pairing bound to `key`, when it is a
     /// delegated (joined) device.
-    fn principal_ceiling_for(&self, _name: &str) -> Option<Vec<String>> {
+    fn principal_ceiling_for_key(&self, _key: &[u8; 32]) -> Option<Vec<String>> {
         None
+    }
+    /// The pairing that holds pair secret `secret`: what a link that proved
+    /// the secret is paired as. A record whose key no link has proven is not
+    /// a pairing, so a link on it has no key to infer.
+    fn pairing_by_secret(&self, secret: &str) -> Option<Pairing> {
+        self.pairings().into_iter().find(|p| p.secret == secret)
     }
     /// The persisted principal record for a device certificate.
     fn persisted_principal_for_cert(&self, _cert: &DeviceCert) -> PersistedPrincipal {
@@ -386,8 +409,26 @@ pub trait HostServices: Send + Sync + 'static {
     /// Append one line to the daemon's upload log, if it keeps one.
     #[cfg(feature = "dispatch")]
     fn append_receive_log(&self, _line: &str) {}
-    /// Every known device as `(petname, rendezvous secret)`.
-    fn devices_load(&self) -> Vec<(String, String)>;
+    /// Every pairing this device holds: the peer's device key, the secret
+    /// both sides share, and the label shown for it. A record whose key is
+    /// not yet proven is not one; see `pending_records`.
+    fn pairings(&self) -> Vec<Pairing>;
+    /// The pairing for `key`, whatever its label is now.
+    fn pairing_for_key(&self, key: &[u8; 32]) -> Option<Pairing> {
+        self.pairings().into_iter().find(|p| &p.key() == key)
+    }
+    /// `(label, secret)` of records whose key no link has proven yet.
+    fn pending_records(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Every record that holds a pair secret, keyed or not, as `(label,
+    /// secret)`. The first link that proves a key finds its record through
+    /// this; it is not a lookup of who a peer is.
+    fn secret_holders(&self) -> Vec<(String, String)> {
+        let mut all: Vec<(String, String)> = self.pairings().into_iter().map(|p| (p.label, p.secret)).collect();
+        all.extend(self.pending_records());
+        all
+    }
     /// Same install (our own daemon / another process of this device)?
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool;
     /// The reconnect window for an unannounced vanish (env-overridable).
@@ -398,9 +439,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn relay_forbidden(&self) -> bool;
     /// The rendezvous channel for a pair secret (frozen protocol derivation).
     fn channel_of(&self, secret: &str) -> String;
-    /// The owner-signed roster blob, serialized, or `None` when this device has
-    /// no owner key or minting fails.
-    fn roster_snapshot_json(&self) -> Option<String>;
     /// Is there a fleet rendezvous value on this machine at all?
     fn fleet_rv_present(&self) -> bool;
     /// This machine's short host label, as the mesh uses it for its device name.
@@ -411,6 +449,18 @@ pub trait HostServices: Send + Sync + 'static {
     #[cfg(feature = "mesh")]
     fn hostname(&self) -> String {
         String::new()
+    }
+    /// The name this device goes by, for a refusal that speaks as the machine
+    /// ("build-1 lends only builder"). Not the mesh hostname: that one needs
+    /// the mesh feature, this one does not.
+    fn machine_label(&self) -> String {
+        "this device".to_string()
+    }
+    /// The account this daemon runs as and whether it is root (the only kind
+    /// that can switch accounts). A host that cannot tell reports a plain,
+    /// non-root `daemon`.
+    fn daemon_account(&self) -> (String, bool) {
+        ("daemon".to_string(), false)
     }
     /// Load, and on first use create, this machine's overlay identity key.
     ///
@@ -563,25 +613,10 @@ pub trait HostServices: Send + Sync + 'static {
     fn delegated_access_for(&self, _device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
         None
     }
-    /// Is this device's store record REVOKED (the durable `certRevoked` /
-    /// terminal `principalState` decision), even though the record may retain
-    /// its pair secret? `devices_load` deliberately keeps such rows so the
-    /// device can be displayed and re-enabled; every LAN name resolution and
-    /// baseline transfer consent must fail closed on them without waiting for
-    /// the next revocation sweep. An inert host records no revocations.
-    fn device_record_revoked(&self, _name: &str) -> bool {
-        false
-    }
-    /// The names of the revoked device records, what `device_record_revoked`
-    /// answers name by name, for a read made once (`conn::StoreView`). The
-    /// default asks it for each of `devices`; a host with a store answers
-    /// from one read of it.
-    fn revoked_record_names(&self, devices: &[(String, String)]) -> std::collections::HashSet<String> {
-        devices
-            .iter()
-            .filter(|(n, _)| self.device_record_revoked(n))
-            .map(|(n, _)| n.clone())
-            .collect()
+    /// The pair secrets of the revoked device records, for a read made once
+    /// (`conn::StoreView`): a secret in it authorizes nothing.
+    fn revoked_secrets(&self) -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
     }
     /// Is this device key present in the host's device store at all? Used by
     /// the settle-then-evaluate park: a key with no record can never become
@@ -629,7 +664,7 @@ pub trait HostServices: Send + Sync + 'static {
     /// inert host records no devices, so it answers `None`; an approval it
     /// cannot act on still fails explicitly at
     /// [`device_set_cap`](HostServices::device_set_cap).
-    fn request_bar(&self, _peer: &str) -> Option<RequestBar> {
+    fn request_bar(&self, _peer: &str, _device: Option<&[u8; 32]>) -> Option<RequestBar> {
         None
     }
     /// Record one pending consent request for a refused open.
@@ -789,7 +824,7 @@ impl HostServices for NoHost {
     fn settings_get_str(&self, _key: &str) -> Option<String> {
         None
     }
-    fn devices_load(&self) -> Vec<(String, String)> {
+    fn pairings(&self) -> Vec<Pairing> {
         Vec::new()
     }
     fn is_self_uid(&self, _my_uid: &str, _peer_uid: Option<&str>) -> bool {
@@ -806,9 +841,6 @@ impl HostServices for NoHost {
     }
     fn channel_of(&self, _secret: &str) -> String {
         String::new()
-    }
-    fn roster_snapshot_json(&self) -> Option<String> {
-        None
     }
     fn fleet_rv_present(&self) -> bool {
         false
@@ -923,11 +955,10 @@ mod tests {
         assert!(host
             .storage_failure(&std::io::Error::from(std::io::ErrorKind::StorageFull))
             .is_none());
-        assert!(host.devices_load().is_empty());
+        assert!(host.pairings().is_empty());
         assert!(!host.is_self_uid("me", Some("me-1")));
         assert!(!host.relay_forbidden());
         assert!(!host.fleet_rv_present());
-        assert_eq!(host.roster_snapshot_json(), None);
         // The store reads answer inertly: no revocation, no delegated guest,
         // no device key and no store. None of them can turn a refusal into an
         // allow.
@@ -977,7 +1008,7 @@ mod tests {
         let mut requests = Vec::new();
         host.requests_expire(&mut requests);
         assert!(requests.is_empty());
-        assert_eq!(host.request_bar("alpha"), None);
+        assert_eq!(host.request_bar("alpha", None), None);
         // A grant is never recorded on a host with no device key or store.
         let cache = crate::access_store::SharedAccessStore::new();
         let granted = crate::access_gate::grant_here(&host, &cache, [1; 32], tunlion_access::Verb::Shell, Some(1));

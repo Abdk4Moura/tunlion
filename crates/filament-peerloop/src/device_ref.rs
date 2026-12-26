@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 use tunlion_objects::DeviceKey;
 
-use crate::petname::{is_key_name, key_name, key_name_matches};
+use crate::petname::{is_key_name, key_name, key_name_matches, typed_key_matches};
 
 /// A key's short form for a label: `"key 55f0 0019"`. Pure.
 pub fn short_key(device: &DeviceKey) -> String {
@@ -51,6 +51,14 @@ impl DeviceRef {
     /// True when `input` is a valid key name or longer hex prefix matching `key`.
     pub fn matches_key(input: &str, key: &DeviceKey) -> bool {
         key_name_matches(input, key)
+    }
+
+    /// True when what a PERSON typed names `key`: the listing's own label
+    /// (`key 3d0d 9df3`), its unspaced form, or any hex prefix of at least 4
+    /// characters. Only for typed arguments; the daemon and the wire keep
+    /// [`DeviceRef::matches_key`] (20 hex or more).
+    pub fn typed_matches_key(input: &str, key: &DeviceKey) -> bool {
+        typed_key_matches(input, key)
     }
 
     /// True when `name` is a 20-to-64-hex key name / prefix.

@@ -408,6 +408,25 @@ This changed what a `fleet-hello` / `l3-announce` signs on WebRTC links (it was
 the bare nonce). Pre-launch, so a mixed-version pair over WebRTC simply fails
 fleet verification until both ends upgrade; direct-QUIC links are unaffected.
 
+### Link protocol version
+
+Two builds link only when they run the same link protocol, on every path:
+direct QUIC (ALPN `filament-direct/2`, one value offered and accepted) and
+WebRTC (the channel key exchange, `filament_pair::channel::VERSION` 2, one
+value accepted). There is no compatibility mode (owner decision 2026-12-24:
+the fleet is migrated, not mixed). A peer of another version is refused at the
+handshake, visibly: the direct handshake fails with `no_application_protocol`
+(`DIRECT-VERSION-REFUSED`, said on the end that detects it), and the end of
+the channel key exchange that reads the other version's message refuses with
+"the other device runs version N of the link key exchange, this one runs 2;
+update both devices" and holds that refusal under the peer's name. An
+answerer that refuses an offer of another version first writes an answer
+header carrying its own version, so the offerer says the same sentence. A
+pairing ceremony refuses a peer of another build at its first frame: PAKE
+frames carry `v: 4` (`filament_pair::WIRE_VERSION`), and any other is
+refused with "the other device runs a tunlion version without the current
+pairing key exchange; update both devices, then pair again".
+
 ### Transport eligibility and first contact
 
 Direct QUIC is an authenticated transport, not discovery or trust bootstrap.
@@ -701,7 +720,12 @@ them). What a client must honour on the link and on the network:
   the `b=` TXT string of `_tunlion._udp.local`. They carry no name, key or
   stable id. A recognized beacon is an address hint only.
 - **The lan listener** (UDP 47821 by default) is the direct-QUIC endpoint of
-  `direct.rs` (ALPN `filament-direct/1`, exporter MAC over the pair secret).
+  `direct.rs` (ALPN `filament-direct/2` only; exporter MAC over the pair
+  secret). On a primary link, data frames and the control frame that ends a
+  stream ride a second, lower-priority unidirectional stream. There is no
+  one-stream mode: a build of `filament-direct/1` offers no ALPN in common and
+  fails the handshake (`no_application_protocol`), said as a version refusal
+  on this end (see "Link protocol version").
   The dialer writes its tag first; the listener finds the secret by trying
   each it holds and then answers. No identifier precedes the tag. The
   observed-address exchange of the signaled path is not run on it.
@@ -1005,7 +1029,7 @@ stream kinds are refused, never misinterpreted.
   named-pipe claim.
 - WARM EXEC STANDBY: the daemon, not each CLI, owns warm-link lifetime. A warm
   exec feeds the daemon's existing warm-hold LRU (`note_warm_use`); the
-  default `auto-warm` tier and `warm-max` cap remain the only pool, so exec
+  auto tier and `warm-max` cap remain the only pool, so exec
   never creates an unbounded background fleet. A per-exec idle TTL/drop is a
   follow-up, not part of this rule.
 - WARM SEND (sender side, Unix): `send --to <paired device>` first asks the
@@ -1263,7 +1287,7 @@ Stated so nobody implements a guess and calls it the contract:
   signal inside the card, so a compromised device key is reachable
   until every published card expires.
 
-## ssh (`tunlion shell --ssh`): no system ssh changes
+## ssh (`tunlion ssh`): no system ssh changes
 
 tunlion never modifies the system ssh setup on any device: no write under
 `/etc/ssh`, no `sshd_config`, `TrustedUserCAKeys` or principals edit, no
@@ -1280,13 +1304,13 @@ line in any `authorized_keys`, and no sshd reload or restart.
 - `ssh-sign-request` is retired: B refuses it with an `l2-close` naming the
   removal. No ssh certificate is issued.
 
-## Warm forward + ssh session reuse (`forward --stdio`, `shell --ssh`)
+## Warm forward + ssh session reuse (`nc`, `ssh`)
 
-Every `shell --ssh` invocation pays for a link and an ssh handshake. These
+Every `tunlion ssh` invocation pays for a link and an ssh handshake. These
 rules make the second invocation cheaper. Additive: a peer that does not
 implement them behaves exactly as before, only slower.
 
-- WARM FIRST: `forward --stdio` (the ssh ProxyCommand shape) asks the local
+- WARM FIRST: `tunlion nc` (the ssh ProxyCommand shape) asks the local
   daemon for a stream first (control socket, unix). On a hit, stdio bridges
   the daemon-opened stream with no new signaling and no new establishment;
   on a miss it falls back to a fresh establish with the existing clear
@@ -1295,18 +1319,18 @@ implement them behaves exactly as before, only slower.
   refusal.
 - B-SIDE ENFORCEMENT, as implemented (the security property). Revocation
   happens in B's store and A may never learn of it, so the guarantee lives on B. What ends an
-  established `shell --ssh` session:
+  established `tunlion ssh` session:
   - Forgetting A, revoking A's device certificate, and A's delegated
     deadline passing all close it. B's L2 revoke ticker calls
     `live_session_cut` for every daemon-served stream, including the one
-    `forward --stdio B:22` opens, and that check covers exactly these
+    `tunlion nc B 22` opens, and that check covers exactly these
     three.
   - Revoking A's shell grant (`tunlion revoke <A> shell`) also closes it:
     the same ticker calls `live_capability_cut` for the stream's shell
     capability, so an established ssh stream ends once B no longer grants
     A shell.
   - Live PTY and exec sessions end through their own rechecks.
-  - `shell --ssh` prefers L3, so this L2 ticker governs only the tunnel
+  - `tunlion ssh` prefers L3, so this L2 ticker governs only the tunnel
     fallback.
   There is no ControlMaster or ControlPersist use, so no multiplexed
   session exists to outlive its authorization.
@@ -1363,7 +1387,7 @@ device's local settings or switches.
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
   word for people, not a rule), owner keys rank 1. On macOS the CLI
-  creates that key with `owner add-passkey` (no key argument) in the Secure
+  creates that key with `owner add --passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
   writes, not an attestation (docs/design-access.md section 4). A key held on a
@@ -1498,19 +1522,15 @@ device's local settings or switches.
   does not age a stamp kept at that floor, so its departures wait until the
   floor moves (liveness only). Use counts are settled in the order each device first held
   the redemptions, so a redemption held later never displaces a device already
-  admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
-  carries owner powers. A key-joined device whose person chose "one of my
-  devices" at the join stays a temporary member and signs one `OwnerAsk`
-  carrying exactly `Enrol { itself, until: None }` (a join ask: bound to its
-  own signer, gossiped only to and among owner-enrolled devices, one hour).
-  It becomes one of the owner's devices only by that `Enrol` signed with owner
-  proof after a person approved the open ask on one of the owner's devices,
-  entering the number the device shows (terminal or phone alike); the ask is
-  checked against a fresh read after the answer and again after the owner
-  proof, before publishing. A decline (an owner device's `Answer` with no
-  scope) sticks to the device for its membership: it does not ask again. An
-  expiry or silence leaves it temporary. Every device lists the owner's
-  devices from their signed `Enrol`s, record or not (model: KEYMINE).
+  admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A group
+  key never carries owner powers: a device that joined with one stays a
+  temporary member, and there is no ask to become more. The one way a key makes
+  an own device is an OWNED key, an owner-signed `OwnedKey` (own devices, the
+  name, the expiry, all signed at creation): exactly one device, the earliest
+  valid redemption before the expiry and any revoke, becomes one of the owner's
+  devices under that name, with no owner online; an owner device then signs its
+  `Enrol` on its own, with no prompt (model: OWNEDKEY, WITNESS). Every device
+  lists the owner's devices from their signed `Enrol`s, record or not.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is

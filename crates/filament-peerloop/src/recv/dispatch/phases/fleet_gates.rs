@@ -8,6 +8,7 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) async fn fleet_gates(&mut self) -> Result<()> {
         let RecvLoop {
             ref log,
+            ref host,
             ref mut ports,
             ref mut conn,
             ref mut st,
@@ -34,6 +35,11 @@ impl RecvLoop<'_> {
                 ref mut fleet_verified,
                 ref mut fleet_deferred_offers,
                 ref mut fleet_standing,
+                ref mut provisional_held,
+                ..
+            },
+            reads: StoreReads {
+                ref priority_lane,
                 ..
             },
             ..
@@ -72,10 +78,21 @@ impl RecvLoop<'_> {
         bind_challenge.retain(|p, _| conn.links.contains_key(p));
         bind_retired.retain(|p, _| conn.links.contains_key(p));
         fleet_unverified_said.retain(|(p, _)| conn.links.contains_key(p));
+        // The provisional identity record a link's proof wrote ends with the
+        // link, on the same pass that retires its other per-link state.
+        for pid in provisional_records_to_clear(provisional_held, |p| conn.links.contains_key(p)) {
+            provisional_held.remove(&pid);
+            let identity = ports.identity.clone();
+            priority_lane.write("clear provisional identity", move || {
+                identity.forget_exposed_identity(&pid);
+                StoreDone::ProvisionalCleared
+            });
+        }
         // Unverified watchdog, once per link: a fleet-shaped link that has been
         // up this long without a verified hello says what it is still waiting
         // on. Diagnostic only; it changes no state the handshake reads.
-        if let Some(rv) = ports.identity.fleet_rv() {
+        if ports.identity.fleet_rv().is_some() {
+            let pairings = host.pairings();
             let stale: Vec<(String, u32, u64)> = conn
                 .links
                 .iter()
@@ -88,12 +105,12 @@ impl RecvLoop<'_> {
                 })
                 .collect();
             for (p, generation, age) in stale {
-                if !crate::recv::fleet::shaped_link(&conn, &p, Some(rv.as_str())) {
+                if !crate::recv::fleet::shaped_link(&conn, &p, &pairings) {
                     continue;
                 }
                 fleet_unverified_said.insert((p.clone(), generation));
                 let t = conn.transport_of(&p);
-                let exporter = t.as_ref().is_some_and(|t| t.channel_binding().is_some());
+                let exporter = t.as_ref().is_some_and(|t| t.proof_exporter().is_some());
                 let dc = t
                     .as_ref()
                     .is_some_and(|t| t.as_any().is::<net::DataChannelTransport>());

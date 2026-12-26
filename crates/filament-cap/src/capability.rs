@@ -57,6 +57,19 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// A route ceiling must name its prefixes, and prefixes without the capability
+/// are meaningless: the two halves of one rule, said once for every place that
+/// mints or previews an invitation.
+pub fn check_route_scope(wants_route: bool, has_prefixes: bool) -> Result<()> {
+    if wants_route && !has_prefixes {
+        bail!("a 'route' invitation must name the prefixes it allows, e.g. --allow route:10.0.0.0/24");
+    }
+    if has_prefixes && !wants_route {
+        bail!("route prefixes were given without the 'route' capability");
+    }
+    Ok(())
+}
+
 pub fn normalize_cidr(cidr: &str) -> Result<String> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let t = cidr.trim();

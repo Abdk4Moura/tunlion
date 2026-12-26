@@ -14,9 +14,12 @@
 //! system terminal running `tl shell NAME` (Q4). No daemon API, no second
 //! reader of tunlion's files, no second signer.
 
+#[path = "access_ui.rs"]
+mod access_ui;
+
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, JoinRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -106,8 +109,6 @@ pub struct State {
     /// This device's own asks (`requests --json` owner_asks), and whether a
     /// phone can be asked here.
     asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
-    /// Devices asking to be one of yours (`requests --json` join_asks).
-    joins: Vec<bridge::join_ask::JoinAsk>,
     phone_ok: bool,
     /// Where the asking row shows ("lock:NAME", "lock:" for this device,
     /// "key").
@@ -147,6 +148,9 @@ pub struct State {
     home: Option<String>,
     /// Make a code's `tunlion add`, while it runs.
     code: Option<CodeJob>,
+    /// Rules and groups (`rules --json`, `groups --json`), the composer and
+    /// a membership change waiting for Save.
+    access: access_ui::AccessState,
     /// A fresh read moved a card: a press before this does nothing.
     guard_until: Instant,
 }
@@ -191,10 +195,8 @@ enum ProofFor {
     Lock(Option<String>),
     /// A join key: its argv, and whether any number of devices may use it.
     Key { argv: Vec<String>, group: String, many: bool },
-    /// Approving a join ask (a device that joined with a key and asks to be
-    /// one of yours): its id, how a sentence names it, and the one stdin line
-    /// (id and typed number) the run reads. The number lives only here.
-    Join { id: String, label: String, answer: String },
+    /// Freeze or remove a lost device: the CLI's own verb and argv.
+    Cut { action: &'static str, argv: Vec<String>, name: String },
 }
 
 impl ProofFor {
@@ -202,7 +204,7 @@ impl ProofFor {
         match self {
             ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
             ProofFor::Key { .. } => "key".into(),
-            ProofFor::Join { id, .. } => format!("join:{id}"),
+            ProofFor::Cut { name, .. } => format!("cut:{name}"),
         }
     }
 }
@@ -254,7 +256,6 @@ impl State {
             proof: None,
             last_proof: None,
             asks_mine: vec![],
-            joins: vec![],
             phone_ok: false,
             phone_for: String::new(),
             phone_ask: None,
@@ -277,6 +278,7 @@ impl State {
             preview: None,
             home: home(),
             code: None,
+            access: Default::default(),
             guard_until: Instant::now(),
         }
     }
@@ -302,7 +304,7 @@ impl State {
     }
 
     fn is_device(&self) -> bool {
-        !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
+        !matches!(self.sel.as_str(), "requests" | "rules" | "groups" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
     /// The device or group on show is gone from the list (removed or revoked
@@ -332,7 +334,7 @@ impl State {
     /// The sidebar's order, for Up and Down: what is shown, folds included
     /// only when open (a filter opens them).
     fn order(&self) -> Vec<String> {
-        let mut o: Vec<String> = ["requests", "activity", "this"].map(String::from).to_vec();
+        let mut o: Vec<String> = ["requests", "rules", "groups", "activity", "this"].map(String::from).to_vec();
         let all = !self.filter.is_empty();
         o.extend(self.sidebar().order(self.off_open || all, self.temp_open || all));
         if self.fleet.here {
@@ -387,25 +389,19 @@ fn fact((label, value): &(String, String)) -> Fact {
 }
 
 fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
-    let status = wm::status_line(d, now);
-    let line = wm::row_line(d);
+    // One row builder (`window_model::side_row`); this only converts types.
+    let r = wm::side_row(d, now);
     DeviceItem {
-        // The key addresses the device by its whole name; the drawn name is
-        // cleaned, and a marked row says why it may look like another.
-        key: d.name.clone().into(),
-        name: d.shown().into(),
-        online: match d.online {
-            Some(true) => 1,
-            Some(false) => 0,
-            None => -1,
-        },
-        person: !wm::is_mine(d),
-        kind: if wm::is_mine(d) { 0 } else { 1 },
-        warn: d.lockdown == Some(true),
-        spoken: format!("{}, {status}, {line}", d.shown()).into(),
-        line: d.mark.clone().unwrap_or(line).into(),
-        right: wm::short_status(d, now).into(),
-        chip: wm::end_chip(d, now).into(),
+        key: r.key.into(),
+        name: r.name.into(),
+        online: r.online,
+        person: r.kind == 1,
+        kind: r.kind,
+        warn: r.warn,
+        spoken: r.spoken.into(),
+        line: r.line.into(),
+        right: r.right.into(),
+        chip: r.chip.into(),
     }
 }
 
@@ -604,13 +600,7 @@ fn render_asks(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
     ui.set_requests_failed(s.requests_failed);
     let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none() && r.req.card_here()).count();
-    ui.set_waiting((waiting + s.joins.len()) as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
-    sync(ui.get_joins(), s.joins.iter().map(|j| JoinRow { id: j.id.clone().into(), title: j.title.clone().into(), detail: j.detail.clone().into() }).collect(), |m| ui.set_joins(m));
-    ui.set_join_busy(match s.proof.as_ref().map(|p| &p.what) {
-        Some(ProofFor::Join { id, .. }) => id.clone().into(),
-        _ => "".into(),
-    });
-    ui.set_join_approve_label(if s.phone_ok { "Ask your phone".to_string() } else { format!("Approve with {}", wm::proof_word()) }.into());
+    ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
     sync_model(&s.asks, card_rows(s));
     let ending = s.report.as_ref().map(|r| r.ending_soon.as_slice()).unwrap_or_default();
     sync(
@@ -649,14 +639,17 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
         Some(_) => 0,
         None => -1,
     });
-    let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| wm::is_mine(d)).collect();
-    let online = mine_all.iter().filter(|d| d.online == Some(true)).count();
     let mut sub = vec![os_word().to_string()];
     if s.fleet.here {
         sub.push("primary device".into());
     }
-    if !mine_all.is_empty() {
-        sub.push(format!("{} devices, {online} online", mine_all.len()));
+    // The headline is the CLI's own count (the owner's own devices), read
+    // from the report: the window counts nothing.
+    if let Some(d) = s.report.as_ref().map(|r| &r.devices).filter(|d| d.total > 0) {
+        sub.push(match d.online {
+            Some(on) => format!("{} devices, {on} online", d.total),
+            None => format!("{} devices", d.total),
+        });
     }
     ui.set_me_sub(sub.join(" · ").into());
     ui.set_fleet_here(s.fleet.here);
@@ -713,12 +706,14 @@ fn render_device(ui: &AppWindow, s: &State) {
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
-    // Its groups: its own view (#964) where there is one, else what the join
-    // key it used says (`devices --json` membership, `join-keys --json`).
-    let groups = view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| {
-        let g = if d.groups.is_empty() { s.fleet.groups_of(&d.name) } else { d.groups.clone() };
-        g.join(", ")
-    });
+    // Its groups: `groups --json` (the groups whose members list it), the
+    // one membership tunlion computes; where the CLI has no `groups` yet, its
+    // own view (#964), else `devices --json` membership. Never the join keys
+    // it used: a device can leave a group its key named.
+    let groups = match s.access.groups.as_deref() {
+        Some(all) => tunlion_desktop_common::access::groups_of(all, &d.name).join(", "),
+        None => view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| d.groups.join(", ")),
+    };
     ui.set_device(device_item(&d, s.now));
     ui.set_device_status(wm::status_line(&d, s.now).into());
     let rtt = s.rtt.get(&d.name).copied();
@@ -726,6 +721,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     sync(ui.get_device_addrs(), wm::addresses(&d).iter().map(fact).collect(), |m| ui.set_device_addrs(m));
     ui.set_device_lock(d.lockdown == Some(true));
     ui.set_lock_busy(s.lock_busy.as_ref().is_some_and(|x| x.as_deref() == Some(d.name.as_str())));
+    ui.set_cut_busy(s.proof.as_ref().is_some_and(|p| matches!(&p.what, ProofFor::Cut { name, .. } if name == &d.name)));
     let their_device = s.preview_str(&format!("/people/{}", d.name));
     ui.set_device_sub(
         if person {
@@ -981,6 +977,7 @@ fn render(ui: &AppWindow, s: &State) {
     ui.set_proof(wm::proof_word().into());
     ui.set_me_lock_busy(s.lock_busy.as_ref().is_some_and(Option::is_none));
     render_settings(ui, s);
+    access_ui::render(ui, s);
 }
 
 /// One read of what the window shows (None: that verb did not answer).
@@ -997,6 +994,8 @@ struct Read {
     /// such command.
     grants: Option<Option<Value>>,
     view: Option<(String, Option<Value>)>,
+    /// `rules --json` and `groups --json`, when asked.
+    access: Option<(Option<Value>, Option<Value>)>,
 }
 
 struct Want {
@@ -1005,6 +1004,7 @@ struct Want {
     fleet: bool,
     grants: bool,
     view: Option<String>,
+    access: bool,
 }
 
 fn read(w: Want) -> Read {
@@ -1025,6 +1025,7 @@ fn read(w: Want) -> Read {
             let v = common::run_json(&["devices", &n, "--json"], READ).filter(|v| v.get("lines").is_some());
             (n, v)
         }),
+        access: w.access.then(access_ui::read),
     }
 }
 
@@ -1059,7 +1060,6 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     match r.requests {
         Some(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
-            s.joins = bridge::join_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
             let signed = wm::signed_requests(&raw);
             let now = s.now;
@@ -1108,6 +1108,9 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some(g) = r.grants {
         s.grants = g.as_ref().and_then(common::grants::parse);
     }
+    if let Some((rules, groups)) = r.access {
+        access_ui::apply(&mut s, rules, groups);
+    }
     // A read that moved a card holds presses briefly, so a click aimed at
     // the row that was there never answers the one that replaced it.
     if changed && !first {
@@ -1126,7 +1129,7 @@ struct Ctx {
 impl Ctx {
     fn load(&self, me: bool, settings: bool, fleet: bool) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let (generation, view, grants) = {
+        let (generation, view, grants, access) = {
             let mut s = self.st.borrow_mut();
             s.loading = true;
             // A device page reads that device's own view; This Mac its own.
@@ -1138,14 +1141,15 @@ impl Ctx {
                 None
             };
             let grants = s.is_device() || s.sel == "requests";
-            (s.begin(), view, grants)
+            let access = s.is_device() || matches!(s.sel.as_str(), "rules" | "groups" | "this");
+            (s.begin(), view, grants, access)
         };
         // This Mac shows its own lockdown, from `set --json`.
         let settings = settings || ui.get_sel() == "settings" || ui.get_sel() == "this";
         let fleet = fleet || ui.get_sel() == "fleet";
         let c = self.clone();
         crate::off_thread(
-            move || read(Want { me, settings, fleet, grants, view }),
+            move || read(Want { me, settings, fleet, grants, view, access }),
             move |r| {
                 c.st.borrow_mut().loading = false;
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1191,7 +1195,7 @@ impl Ctx {
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let r = common::run_cli_said(&a, limit);
-                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None }))
+                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None, access: false }))
             },
             move |out| {
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1234,7 +1238,7 @@ impl Ctx {
                         break;
                     }
                 }
-                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
             },
             move |out| {
                 c.st.borrow_mut().grant_busy = false;
@@ -1271,7 +1275,7 @@ impl Ctx {
         render(&ui, &self.st.borrow());
         // A device page reads its own view; Settings and Fleet theirs.
         let s = self.st.borrow();
-        let need = s.is_device() || sel == "settings" || sel == "fleet";
+        let need = s.is_device() || matches!(sel, "settings" | "fleet" | "rules" | "groups" | "this");
         drop(s);
         if need && self.st.borrow().preview.is_none() {
             self.load(false, false, false);
@@ -1606,7 +1610,7 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
                 Err(r) => r,
             };
             let ok = matches!(r.outcome, Outcome::Applied | Outcome::Declined);
-            (ok, r.text, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+            (ok, r.text, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
         },
         move |out| {
             let Some(ui) = c2.ui.upgrade() else { return };
@@ -1727,6 +1731,21 @@ fn lockdown_off(c: &Ctx, device: Option<String>) {
     start_proof(c, ProofFor::Lock(device), false);
 }
 
+/// Freeze or remove a lost device: the CLI's own `freeze` / `remove` verb
+/// with `--json`, where the CLI performs the owner unlock (Touch ID or the OS
+/// password on this device, or the owner's phone) and refuses without one.
+/// The window only waits and reports what the CLI said.
+fn cut_device(c: &Ctx, action: &'static str, name: String) {
+    if c.st.borrow().proof.is_some() {
+        return;
+    }
+    if !c.st.borrow().device(&name).is_some_and(wm::is_mine) {
+        return;
+    }
+    let argv = bridge::cut::argv(action, &name);
+    start_proof(c, ProofFor::Cut { action, argv, name }, false);
+}
+
 /// The asking row: the ask the running action itself announced, in the
 /// core's words (10.5). Nothing shows before that announcement, and no
 /// number at all while another ask from this device is open (any process
@@ -1774,7 +1793,7 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
         ProofFor::Key { argv, .. } => argv.clone(),
-        ProofFor::Join { id, .. } => bridge::join_ask::approve_argv(id).unwrap_or_default(),
+        ProofFor::Cut { argv, .. } => argv.clone(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -1783,9 +1802,6 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
             return;
         }
     };
-    if let ProofFor::Join { answer, .. } = &what {
-        run.send_line(answer);
-    }
     // Touch ID chosen over the phone: the person's own choice goes to the run
     // on its stdin, so it withdraws its ask and goes on to Touch ID itself.
     // (A withdraw sent over the wire, `requests deny`, ends the run.)
@@ -1881,18 +1897,17 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
-        ProofFor::Join { label, id, .. } => {
-            c.st.borrow_mut().phone_for.clear();
-            match bridge::join_ask::outcome(code, &said) {
-                bridge::join_ask::Outcome::Done => {
-                    c.say(1, format!("{label} is one of your devices now."));
+        ProofFor::Cut { action, name, .. } => {
+            use bridge::cut::Outcome;
+            match bridge::cut::outcome(action, &name, Some((code.unwrap_or(-1), said))) {
+                Outcome::Frozen(line) | Outcome::Removed(line) => {
+                    c.say(1, line);
                     c.load(false, false, false);
                 }
-                _ if asked && code == Some(130) => {}
-                bridge::join_ask::Outcome::NeedsTerminal => {
-                    c.say(2, format!("Approving needs your phone or {} on this device. Or in a terminal: tunlion requests approve {id}", wm::proof_word()));
-                }
-                bridge::join_ask::Outcome::Said(why) => c.say(2, wm::said_line(&why)),
+                Outcome::Cancelled if !asked => c.say(3, if action == "freeze" { format!("Not approved. {name} was not frozen.") } else { format!("Not approved. {name} was not removed.") }),
+                Outcome::Refused(why) if !asked => c.say(2, why),
+                Outcome::Unknown if !asked => c.say(2, if action == "freeze" { format!("Couldn't confirm whether {name} is frozen; check tunlion devices.") } else { format!("Couldn't confirm whether {name} was removed; check tunlion devices.") }),
+                _ => {}
             }
         }
         ProofFor::Key { group, many, .. } => {
@@ -1933,10 +1948,19 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
-        ProofFor::Join { id, .. } => {
+        ProofFor::Cut { action, name, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &["requests", "approve", id.as_str()], "", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
-            if !spawn_first(&cmds) {
+            let chosen = common::prefs().terminal;
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &[action, "--", name], name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if spawn_first(&cmds) {
+                let marked = c.st.borrow().device(name).is_none_or(|d| d.mark.is_some());
+                let line = if marked {
+                    "Approve in the terminal that opened.".to_string()
+                } else {
+                    format!("Approve in the terminal that opened (tunlion {action} {})", wm::sh_quote(name))
+                };
+                c.say(3, line);
+            } else {
                 c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
             }
         }
@@ -1975,6 +1999,7 @@ fn lockdown_off_in_terminal(c: &Ctx, device: Option<&str>) {
 
 fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     let c = Ctx { ui: ui.as_weak(), st: st.clone() };
+    access_ui::wire(ui, &c);
     ui.set_asks(ModelRc::from(st.borrow().asks.clone()));
     {
         let c = c.clone();
@@ -2188,41 +2213,6 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_join_approve(move |id, typed| {
-            let id = id.to_string();
-            let Some(answer) = bridge::join_ask::answer_line(&id, &typed) else {
-                c.say(2, "Type the two-digit number the device shows.");
-                return;
-            };
-            let label = {
-                let s = c.st.borrow();
-                if s.proof.is_some() {
-                    drop(s);
-                    c.say(3, "Another approval is open. Finish or cancel it first.");
-                    return;
-                }
-                match s.joins.iter().find(|j| j.id == id) {
-                    Some(j) => j.label.clone(),
-                    None => return,
-                }
-            };
-            start_proof(&c, ProofFor::Join { id, label, answer }, false);
-        });
-    }
-    {
-        let c = c.clone();
-        ui.on_join_decline(move |id| {
-            let Some(argv) = bridge::join_ask::decline_argv(&id) else { return };
-            let label = c.st.borrow().joins.iter().find(|j| j.id == id.as_str()).map(|j| j.label.clone()).unwrap_or_default();
-            c.run(argv, move |c, r| match r {
-                Some((0, _)) => c.say(1, format!("Declined. {label} stays temporary.")),
-                Some((_, said)) => c.say(2, wm::said_line(&said)),
-                None => c.say(2, "Couldn't confirm the decline; check the Requests page."),
-            });
-        });
-    }
-    {
-        let c = c.clone();
         ui.on_make_key(move || make_key(&c));
     }
     {
@@ -2246,7 +2236,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
-                Some(w @ ProofFor::Join { .. }) => start_proof(&c, w, false),
+                Some(w @ ProofFor::Cut { .. }) => start_proof(&c, w, false),
                 None => {}
             }
         });
@@ -2348,6 +2338,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        ui.on_freeze_device(move |name| cut_device(&c, "freeze", name.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_remove_device(move |name| cut_device(&c, "remove", name.to_string()));
+    }
+    {
+        let c = c.clone();
         ui.on_lockdown_on(move || {
             if c.st.borrow().lock_on_busy {
                 return;
@@ -2420,6 +2418,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             "Rename…" => {
                 let name = c.st.borrow().sel.clone();
                 open_sheet(&c, "rename", &name);
+            }
+            "Lost or stolen…" | "Remove…" => {
+                let name = c.st.borrow().sel.clone();
+                cut_device(&c, if item == "Lost or stolen…" { "freeze" } else { "remove" }, name);
             }
             _ => {}
         });
@@ -2830,6 +2832,7 @@ pub fn route(r: &str) -> (String, Option<i32>) {
     match r {
         "requests" | "asks" => ("requests".into(), None),
         "activity" | "history" => ("activity".into(), None),
+        "rules" | "groups" => (r.to_string(), None),
         "settings" | "fleet" | "this" => (r.to_string(), None),
         // Make a code (the tray's menu, the popover) is This Mac's sheet.
         "code" => ("this".into(), None),
@@ -2937,7 +2940,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         let generation = st.borrow_mut().begin();
         let st2 = st.clone();
         crate::off_thread(
-            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true, view: None }),
+            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true, view: None, access: false }),
             move |r| {
                 let Some(ui) = c.ui.upgrade() else { return };
                 if let Some(r) = r {
@@ -3045,7 +3048,6 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/answered", false),
     ("B/ending", false),
     ("B/empty", false),
-    ("B/joinask", false),
     ("B/loading", false),
     ("B/error", false),
     ("A/ask", true),
@@ -3068,6 +3070,14 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/cancelled", false),
     ("A/join", false),
     ("A/rename", false),
+    // Rules and groups (the access brief, 7), from desktop/common/access-contract:
+    // `rules`, `groups` and `--preview` have not landed in the CLI.
+    ("R/rules", true),
+    ("R/open", true),
+    ("R/compose", true),
+    ("R/groups", true),
+    ("R/default", true),
+    ("R/device", true),
 ];
 
 #[cfg(feature = "renders")]
@@ -3089,7 +3099,7 @@ pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<Sta
     }
     let generation = st.borrow_mut().begin();
     let view = (!matches!(sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !sel.starts_with("group:")).then(|| sel.clone());
-    let r = read(Want { me: true, settings: true, fleet: true, grants: true, view });
+    let r = read(Want { me: true, settings: true, fleet: true, grants: true, view, access: true });
     apply(ui, &st, generation, r);
     ui.set_addrs_open(open.contains("addrs"));
     ui.set_group_open(open.contains("group"));
@@ -3150,16 +3160,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 *d = Value::String("the-render-farm-machine-in-the-basement-rack-three.example.internal".into());
             }
         }
-        // A device that joined with a key and asks to be one of yours.
-        "joinask" => {
-            requests["join_asks"] = serde_json::json!([
-                {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make \"jane-laptop\" one of your devices",
-                 "detail": ["A device joined with a join key for ci and is temporary now. It shows the key 81eb37bf.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
-            ]);
-            requests["asks"] = Value::Array(vec![]);
-            requests["access_requests"] = Value::Array(vec![]);
-            requests["ending_soon"] = Value::Array(vec![]);
-        }
         // First run: no device but this one, nothing waiting, nothing sent.
         "first" => {
             devices["data"]["devices"] = Value::Array(vec![]);
@@ -3212,7 +3212,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             let ago = |h: u64| serde_json::json!(now - h * 3600);
             d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
             d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
-            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "ephemeral": true, "caps": ["transfer"]}));
+            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "routeShown": "direct", "ephemeral": true, "caps": ["transfer"]}));
             d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
             for (i, on) in [true, true, true, true, true, true, true, false].iter().enumerate() {
                 d.push(serde_json::json!({"name": format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i as u128 * 0x1111), "tier": "KEY", "online": on, "ephemeral": true, "membership": {"groups": ["ci"]}, "caps": []}));
@@ -3247,6 +3247,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             keys: Some(v["keys"].clone()),
             grants: Some(grants),
             view: None,
+            access: None,
         },
     );
     {
@@ -3390,7 +3391,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "this", false);
             ui.set_lock_confirm(key == "thisconfirm");
         }
+        "rules" | "open" | "compose" => sel(&c, "rules", false),
+        "groups" => sel(&c, "groups", false),
+        "default" => {
+            sel(&c, "groups", false);
+            c.st.borrow_mut().access.group = "@default".into();
+        }
+        "device" => sel(&c, "studio", true),
         _ => {}
+    }
+    if preview {
+        let (rules, groups) = access_ui::contract();
+        access_ui::apply(&mut c.st.borrow_mut(), Some(rules), Some(groups));
+        access_ui::fixture_state(ui, &mut c.st.borrow_mut(), key);
     }
     match key {
         "choosing" => {

@@ -446,7 +446,7 @@ pub(crate) fn report_holder(h: Holder, lock_path: &Path) -> Result<()> {
             Ok(())
         }
         Holder::Stopped(pid) => bail!(
-            "a daemon (pid {pid}) holds the lock but is suspended (SIGSTOP), so nothing is serving. `tunlion down` stops it (or `kill -CONT {pid}` resumes it); then `tunlion up`."
+            "a daemon (pid {pid}) holds the lock but is suspended (SIGSTOP), so nothing is serving. `tunlion down` stops it (or `kill -CONT {pid}` resumes it), and then the daemon starts again."
         ),
         Holder::Unknown => bail!(
             "another process holds the daemon lock {} but no running daemon could be identified. If `tunlion status` says not running, find the holder with `fuser {}` and stop it, then `tunlion up`.",

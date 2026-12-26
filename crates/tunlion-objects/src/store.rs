@@ -151,10 +151,15 @@ impl Store {
             Object::Genesis { cred } | Object::CredAdd { cred } => {
                 self.credentials.entry(cred.key.clone()).or_default().insert(cred.kind);
             }
-            Object::AuthKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
+            Object::AuthKey { key_id, public, .. } | Object::OwnedKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
             Object::Batch { items } => {
                 for (i, it) in items.iter().enumerate() {
                     self.items.entry(Signed::item_name(&it.object, &s.signer)).or_insert((h, i));
+                    // A key signed with the group it makes is a key a
+                    // redemption verifies against like any other.
+                    if let Object::AuthKey { key_id, public, .. } | Object::OwnedKey { key_id, public, .. } = &it.object {
+                        self.authkeys.entry(*key_id).or_default().push(*public);
+                    }
                 }
             }
             _ => {}
@@ -162,7 +167,20 @@ impl Store {
         self.objects.insert(h, s);
     }
 
-    pub fn root(&self) -> &Hash {
+    /// The objects `keep` names, as a store of their own, without checking
+    /// them again: each was checked when this store took it. What a peer
+    /// would hold of this store (gossip judges a shown set as the peer will).
+    pub fn subset(&self, keep: impl Fn(&Hash) -> bool) -> Store {
+        let mut out = Store::new(self.root);
+        for (h, s) in &self.objects {
+            if keep(h) {
+                out.append(*h, s.clone());
+            }
+        }
+        out
+    }
+
+        pub fn root(&self) -> &Hash {
         &self.root
     }
     pub fn len(&self) -> usize {
@@ -199,6 +217,22 @@ impl Store {
     /// Objects of one kind, in arrival order.
     pub fn of_kind(&self, kind: Kind) -> impl Iterator<Item = (&Hash, &Signed)> {
         self.lookup(self.by_kind.get(&kind))
+    }
+
+    /// Every object of `kind` held, signed alone or as an item of a batch:
+    /// the object, and the signed envelope that carries it (whose signer is
+    /// the object's). A record made in one signature with others (a join key
+    /// with the group it names) is still a record of its kind.
+    pub fn items_of_kind(&self, kind: Kind) -> impl Iterator<Item = (&Signed, &Object)> {
+        let alone = self.of_kind(kind).map(|(_, s)| (s, &s.object));
+        let batched = self.of_kind(Kind::Batch).flat_map(move |(_, s)| {
+            let items: &[crate::BatchItem] = match &s.object {
+                Object::Batch { items } => items,
+                _ => &[],
+            };
+            items.iter().filter(move |i| i.object.kind() == kind).map(move |i| (s, &i.object))
+        });
+        alone.chain(batched)
     }
 
     /// Objects about `r`, in arrival order.
@@ -244,21 +278,25 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         Object::Genesis { cred } | Object::CredAdd { cred } => vec![Ref::Credential(cred.key.clone())],
         Object::CredRm { key, keep } => std::iter::once(key).chain(keep).map(|k| Ref::Credential(k.clone())).collect(),
         Object::Enrol { device, .. }
+        | Object::Rename { device, .. }
         | Object::Remove { device }
         | Object::Freeze { device }
         | Object::Tag { device, .. }
+        | Object::Untag { device, .. }
         | Object::SvcTag { device, .. }
-        | Object::Never { device, .. }
         | Object::Exception { device, .. }
         | Object::Left { device, .. } => vec![Ref::Device(*device)],
         Object::Unfreeze { freeze: h } | Object::Revoke { grant: h } | Object::Answer { request: h, .. } => {
             vec![Ref::Object(*h)]
         }
+        Object::GroupRename { prev, .. } => prev.iter().map(|h| Ref::Object(*h)).collect(),
+        Object::GroupMake { .. } => vec![],
         Object::Pair { .. } | Object::Publish { .. } | Object::History { .. } | Object::OwnerAsk { .. } => {
             me().into_iter().collect()
         }
         Object::Grant(g) | Object::Request { grant: g, .. } => grant_target(&g.target).into_iter().collect(),
-        Object::AuthKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
+        Object::Never { on, .. } => grant_target(on).into_iter().collect(),
+        Object::AuthKey { key_id, .. } | Object::OwnedKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
             vec![Ref::AuthKey(*key_id)]
         }
         Object::Batch { items } => items.iter().flat_map(|i| refs(&i.object, signer)).collect(),

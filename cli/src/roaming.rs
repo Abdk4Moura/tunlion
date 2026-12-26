@@ -376,7 +376,7 @@ pub(crate) fn available() -> bool {
     fido::available()
 }
 
-/// `owner add-passkey`, security key: create a discoverable credential on
+/// `owner add --passkey`, security key: create a discoverable credential on
 /// the key (its PIN required, credProtect 3 so the key refuses to sign
 /// without it), then the recovery phrase approves `CredAdd { held_on: None }`.
 pub(crate) async fn add_cmd(
@@ -389,7 +389,7 @@ pub(crate) async fn add_cmd(
 ) -> Result<()> {
     crate::owner_proof::foreign_add_needs_phrase(auth, "security key")?;
     if auth.phrase_file.is_none() && !crate::policy::interactive_allowed() {
-        crate::bail_usage!("adding a security key needs a person at a terminal: run it in a terminal (tunlion owner add-passkey)");
+        crate::bail_usage!("adding a security key needs a person at a terminal: run it in a terminal (tunlion owner add --passkey)");
     }
     if !available() {
         crate::bail_usage!("this device cannot reach a security key: the {} helper is not installed beside tunlion", fido::HELPER_NAME);
@@ -433,7 +433,7 @@ pub(crate) async fn add_cmd(
     if !json_output {
         crate::render::roaming_ready_for_phrase(kind_word);
     }
-    let signed = crate::owner_proof::sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)
+    let signed = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, verifier)
         .and_then(|(signed, _)| crate::owner_proof::require_phrase_signed(ps.store(), &signed).map(|()| signed))
         .map_err(|e| {
             err(
@@ -442,7 +442,7 @@ pub(crate) async fn add_cmd(
             )
         })?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     if json_output {
         ui::json_out(&json!({
             "ok": true,

@@ -29,6 +29,26 @@ impl Gate {
     }
 }
 
+
+/// The lane's writer: every frame queued is written, in order, however long
+/// the association takes to admit it. The association's send queue is shared
+/// with the application channel, so on a slow path a probe or an answer waits
+/// behind bulk data; it is late, not lost, and the verdict counts a late
+/// answer. Dropping it here (a 300 ms admission bound, and a skip while the
+/// lane's own frames were unacknowledged) turned a slow path into a silent
+/// one. Ends when a write fails: the channel closed.
+async fn write_frames<W, F>(mut queue: mpsc::Receiver<Frame>, mut write: W)
+where
+    W: FnMut(Frame) -> F,
+    F: std::future::Future<Output = Result<()>>,
+{
+    while let Some(frame) = queue.recv().await {
+        if write(frame).await.is_err() {
+            break;
+        }
+    }
+}
+
 pub(super) const LABEL: &str = "tunlion-heartbeat-v1";
 pub(super) const CAPABILITY: &str = "heartbeat-lane-v1";
 const PACKET_LEN: usize = LEN + HeartbeatKeys::TAG_LEN;
@@ -41,6 +61,8 @@ pub(super) struct Sidecar {
     outgoing: OnceLock<mpsc::Sender<Frame>>,
     ack_tx: mpsc::Sender<HeartbeatAck>,
     ack_rx: Mutex<mpsc::Receiver<HeartbeatAck>>,
+    /// The owning loop's last pass; probes are answered only while it is fresh.
+    progress: crate::heartbeat::LoopProgress,
 }
 
 impl Sidecar {
@@ -53,7 +75,12 @@ impl Sidecar {
             outgoing: OnceLock::new(),
             ack_tx,
             ack_rx: Mutex::new(ack_rx),
+            progress: crate::heartbeat::LoopProgress::default(),
         }
+    }
+
+    pub(super) fn note_progress(&self) {
+        self.progress.note();
     }
 
     pub(super) fn claim(&self) -> bool {
@@ -93,12 +120,13 @@ impl Sidecar {
                 let Ok(raw) = channel.detach().await else {
                     return;
                 };
-                let (out, mut queue) = mpsc::channel(4);
+                let (out, queue) = mpsc::channel(4);
                 if self.outgoing.set(out.clone()).is_err() {
                     return;
                 }
                 let keys = self.keys.clone();
                 let acks = self.ack_tx.clone();
+                let progress = self.progress.clone();
                 let chan_state = Arc::downgrade(&channel);
                 let gate = Arc::new(Gate(tokio::sync::Mutex::new(())));
                 // Neither task retains the sidecar or the parent peer connection.
@@ -116,7 +144,9 @@ impl Sidecar {
                                     }
                                     match keys.open(&packet).and_then(Frame::decode) {
                                         Some(Frame::Probe(nonce)) => {
-                                            let _ = out.try_send(Frame::Ack(nonce));
+                                            if progress.answers() {
+                                                let _ = out.try_send(Frame::Ack(nonce));
+                                            }
                                         }
                                         Some(Frame::Ack(nonce)) => {
                                             let _ = acks.try_send(HeartbeatAck {
@@ -145,22 +175,12 @@ impl Sidecar {
                             }
                         }
                     };
-                    let writer = async {
-                        while let Some(frame) = queue.recv().await {
-                            if raw.buffered_amount() > PACKET_LEN * 4 {
-                                continue;
-                            }
-                            let packet = keys.seal(&frame.encode());
-                            let send = gate.send(packet.into(), |m| super::write_raw(&raw, m));
-                            if matches!(
-                                tokio::time::timeout(std::time::Duration::from_millis(300), send)
-                                    .await,
-                                Ok(Err(_))
-                            ) {
-                                break;
-                            }
-                        }
-                    };
+                    let (lane, sealer) = (raw.clone(), keys.clone());
+                    let writer = write_frames(queue, move |frame: Frame| {
+                        let (raw, gate) = (lane.clone(), gate.clone());
+                        let packet = sealer.seal(&frame.encode());
+                        async move { gate.send(packet.into(), |m| super::write_raw(&raw, m)).await }
+                    });
                     tokio::select! { _ = reader => {}, _ = writer => {} }
                 });
             })
@@ -181,5 +201,32 @@ impl Sidecar {
 
     pub(super) fn take_ack(&self) -> Option<HeartbeatAck> {
         self.ack_rx.lock().ok()?.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame the association admits only after seconds (bulk data ahead of
+    /// it on a slow path) is still written, and so is the one behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_admitted_late_is_written_not_dropped() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(Frame::Probe(1)).unwrap();
+        tx.try_send(Frame::Ack(2)).unwrap();
+        drop(tx);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = written.clone();
+        write_frames(rx, move |frame| {
+            let sink = sink.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                sink.lock().unwrap().push(frame);
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(*written.lock().unwrap(), vec![Frame::Probe(1), Frame::Ack(2)]);
     }
 }

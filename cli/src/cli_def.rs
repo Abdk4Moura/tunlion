@@ -18,20 +18,21 @@ const VERSION: &str = env!("TUNLION_BUILD_INFO"); // stamped by build.rs
 pub(crate) const EXAMPLES: &str = "\
 COMMANDS
   Start
-    init                   create your Tunlion identity and first device
-    setup                  set up your mesh access root, owner keys, and posture
+    setup                  create your mesh and become its owner (first device)
     add                    offer: a code, or an invitation file with --out
-    add --for device       ...and enrol them into your mesh (--for person to not)
+    add --for device       ...and make it one of your devices (--for person to not)
     join                   accept: join <code>, or join --invite-file <path>
     id                     show your identity and certified devices
   Share
     send <file>            send files (mints a one-time code, or --to <device>)
     receive [code]         receive from a code or your nearby network
-    shell <device>         open a shell on a device (native PTY; --ssh for your own ssh)
+    shell <device>         open a shell on a device (native PTY)
+    ssh <device> [args]    run your own ssh client over tunlion
     exec <device> [--] cmd run a command on a device (argv crosses exactly)
     sync <dir> <device>:<dir>  update a directory on a device (one-way; only changes move)
     reach <device>         check if a device is reachable (direct/relay + rtt)
     forward <device>:<port>  tunnel to a peer's port   (--socks for a local proxy)
+    nc <device> <port>     pipe stdio to a peer's port (ssh ProxyCommand)
     expose <port>          publish a local port on your mesh address
     mount <device> <dir> [local]  mount a remote folder over the mesh
   Serve
@@ -39,18 +40,21 @@ COMMANDS
     up --install           the same, always-on (autostart at logon)
     up --detach            the same, detached in the background (no service manager)
     down                   stop the daemon
+    restart                stop and start the daemon in the mode it runs
     uninstall              remove the autostart (and the macOS network helper)
     logs                   follow the daemon's log (-f follows, ctrl-c detaches)
     reset                  wipe this machine's state (destructive)
   Devices
     devices                list your known devices
-    owner                  inspect or manage owner credentials (passkeys, phrase)
+    owner                  list or manage owner keys (`owner add`, `owner list`)
     pending                review and confirm queued owner changes
-    grant <from> <verb>    allow it on this device (--on elsewhere, with owner proof)
+    grant <who> <verb>     allow it on this device (--on elsewhere, with owner proof)
     grants                 list grants by the name revoke takes
-    revoke <grant>         end a grant
-    never <device> <verb>  a switch that wins over every grant
-    enrol <device>         enrol a device into your mesh (owner proof)
+    revoke <grant>         end a grant or a never
+    never <who> <verb>     a rule that wins over every grant (--on <what>)
+    rules                  every grant and never, with who they reach now
+    group <g> add <device> put devices in a group (remove takes them out)
+    groups                 every group, its members and the rules that name it
     freeze <device>        a lost device: its sessions close everywhere (owner proof)
     unfreeze <device>      undo a freeze you did not make
     remove <device>        remove it for good, keeping what you choose of what it added
@@ -78,8 +82,10 @@ EXAMPLES
                                     up to five boxes claim it, each runs `tunlion join ci.key`
   tunlion up --install              always-on receiver (the daemon, autostart)
   tunlion shell laptop              open a shell on a known device
+  tunlion ssh laptop                run your own ssh client over tunlion
   tunlion reach laptop              check if a device is reachable
   tunlion forward laptop:5432       tunnel to a peer's localhost port
+  tunlion nc laptop 22              pipe stdio to a peer's port (ProxyCommand)
 
   The other end never needs anything installed: https://tunlion.autumated.com
   Run `tunlion <command> --help` for details.
@@ -95,7 +101,7 @@ EXIT CODES
        (status: the daemon runs but did not answer)
   7    can't reach the tunlion server (no internet or DNS)
   8    partial: some files moved and some did not
-  9    this device has no identity yet (init, or join an invitation),
+  9    this device has no identity yet (setup, or join an invitation),
        or this device's own key could not be read
   10   up: a daemon is already running with different settings (not applied)
   11   status: no daemon is running for this config directory
@@ -108,7 +114,7 @@ EXIT CODES
        `tunlion down` stops it)
   16   up: a daemon is already running for this config directory; nothing
        was started (`tunlion status`, `tunlion down --yes`, `tunlion logs -f`)
-  17   grant, revoke, never, enrol, freeze, unfreeze, remove: queued for owner
+  17   grant, revoke, never, group, freeze, unfreeze, remove: queued for owner
        proof, not signed; a person confirms with `tunlion pending confirm`
   130  interrupted (SIGINT); 143 terminated (SIGTERM)
   exec passes the remote command's own exit status through; 127 when the
@@ -191,23 +197,25 @@ pub(crate) struct Cli {
     /// overrides NO_COLOR/TERM. Equivalent to TUNLION_COLOR.
     #[arg(long, global = true, value_name = "WHEN", value_parser = ["auto", "always", "never"])]
     pub(crate) color: Option<String>,
-    /// JSON output (structured, parseable) where a command supports it: init,
+    /// JSON output (structured, parseable) where a command supports it:
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
     /// devices, skill, requests, setup, owner, pending, join-key, join-keys, grant, grants, revoke,
-    /// never, enrol, freeze, unfreeze, remove, history and update. Any other command refuses
+    /// never, freeze, unfreeze, remove, history and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
     #[arg(long, global = true)]
     pub(crate) json: bool,
-    /// Auto-confirm prompts: down, reset, devices
+    /// Auto-confirm prompts: down, restart, reset, devices
     /// forget, unmount, unexpose, set --reset, add --for with remote
-    /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
+    /// authority, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
     /// prompts instead. On join it means no questions at all: join now and
     /// leave the background service off, as a script would. On grant, revoke,
-    /// never, enrol, freeze, unfreeze and remove with owner proof, skipping the prompt
+    /// never, freeze, unfreeze and remove with owner proof, skipping the prompt
     /// queues the change for `pending confirm`: it is never signed without a
-    /// person.
+    /// person. On freeze and remove, `--json` without `--yes` asks for the
+    /// owner unlock (phone, then Touch ID or the OS password) and refuses
+    /// without one.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]
@@ -217,33 +225,6 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
     // ── Start ───────────────────────────────────────────────────────
-    /// Create your Tunlion identity and configure this first device.
-    ///
-    /// Without a terminal (a script, CI, or TUNLION_NONINTERACTIVE=1) it asks
-    /// nothing, so it needs `--yes`, `--name <device>` and `--recovery-file
-    /// <path>` (or `--recovery-fd <fd>`), and names every one that is missing
-    /// in a single usage error (exit 2):
-    ///   tunlion init --name ci-box --recovery-file ./recovery.txt --yes
-    Init {
-        /// Name this device (default: hostname).
-        #[arg(long)]
-        name: Option<String>,
-        /// Directory where received files land (default: ~/Tunlion).
-        #[arg(long)]
-        inbox: Option<PathBuf>,
-        /// Write the recovery phrase to a new owner-only file for automation.
-        #[arg(long, value_name = "PATH", conflicts_with = "recovery_fd")]
-        recovery_file: Option<PathBuf>,
-        /// Write the recovery phrase to an already-open file descriptor.
-        #[arg(long, value_name = "FD", conflicts_with = "recovery_file")]
-        recovery_fd: Option<i32>,
-        /// Install the always-on receive service without prompting.
-        #[arg(long, conflicts_with = "no_background")]
-        background: bool,
-        /// Leave the always-on receive service off.
-        #[arg(long, conflicts_with = "background")]
-        no_background: bool,
-    },
     /// Create your mesh access root, initial credentials, and sharing posture.
     ///
     /// Never stores the recovery phrase on disk. Without a terminal it asks
@@ -282,9 +263,6 @@ pub(crate) enum Cmd {
         /// Optional label for the passkey added via --add-passkey.
         #[arg(long, default_value = "passkey")]
         passkey_label: String,
-        /// Number of single-use join codes to generate (defaults to detected legacy devices).
-        #[arg(long, value_name = "N")]
-        join_codes: Option<usize>,
     },
     /// Inspect and manage owner credentials (passkeys, primary devices, recovery phrase).
     Owner {
@@ -496,6 +474,17 @@ pub(crate) enum Cmd {
         /// broadcast LAN. Each side lets the other send it files for 24 hours.
         #[arg(long)]
         nearby: bool,
+        /// With `--for device` and no terminal (a script, --json): the key of
+        /// the device you expect, as `tunlion join` prints it there (64 hex,
+        /// repeatable). Nothing is signed without a person: the Enrol is
+        /// queued for `tunlion pending confirm`, and the device joins when you
+        /// run `add --for device` and `join` again after confirming.
+        #[arg(long = "expect-key", value_name = "HEX")]
+        expect_key: Vec<String>,
+        /// With `--for device`: the groups it joins (repeatable), signed with
+        /// its enrolment. Without it the device is in no group (@default).
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
         /// Withdraw an outstanding invitation so it can never be claimed
         /// again, here or by the running receiver: the name it was made for,
         /// or its id from `tunlion devices --json`. At a terminal with no name,
@@ -530,9 +519,9 @@ pub(crate) enum Cmd {
         invite_fd: Option<i32>,
         /// With a pairing code: what to call the device that showed the code
         /// (default: the name it announces); that device names this one. With
-        /// a mesh join code (`tljoin1-...`) or an invitation file: the name
-        /// this device proposes for itself (default: hostname), which the
-        /// owner sees beside this device's key when it confirms.
+        /// an invitation file: the name this device proposes for itself
+        /// (default: hostname), which the owner sees beside this device's key
+        /// when it confirms.
         #[arg(long)]
         name: Option<String>,
         /// Primary device display name when several owners are present.
@@ -543,9 +532,6 @@ pub(crate) enum Cmd {
         /// without this flag when stdin is not a terminal.
         #[arg(long)]
         nearby: bool,
-        /// Timeout in seconds when claiming a mesh join code (`tljoin1-...`).
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
     },
     /// Tell the owner you are shutting down so it frees your slot now.
     /// Advisory only: if the owner is unreachable, the offline budget still
@@ -593,8 +579,9 @@ pub(crate) enum Cmd {
         /// Force the ZERO-PRIVILEGE userspace overlay (an in-process smoltcp netstack
         /// instead of a kernel TUN): no CAP_NET_ADMIN, no /dev/net/tun, works in a
         /// container. Note: host firewall rules do not apply and native tools reach
-        /// a device by name only via `tunlion forward <device>:<port> --socks`. Default is auto (kernel TUN
-        /// when available, userspace otherwise).
+        /// a device by name only via `tunlion forward <device>:<port> --socks`. Default is auto:
+        /// kernel TUN when the platform and rights allow it (up installs the one-time right), and
+        /// userspace only when declined or unavailable.
         #[arg(long)]
         userspace: bool,
         /// Drop directory (default: `tunlion config dir`, else ~/Tunlion)
@@ -618,10 +605,12 @@ pub(crate) enum Cmd {
         /// Env: `TUNLION_SHELL`.
         #[arg(long, value_name = "PROGRAM")]
         shell_program: Option<String>,
-        /// Drop the web-shell / ssh PTY and `exec` commands to this non-root
-        /// account (via `runuser`). STRONGLY recommended when `up` runs as root:
-        /// without it, a granted device gets a shell as the up-process user
-        /// (often root). Requires `up` to run as root (runuser is setuid).
+        /// The accounts this machine lends to shells and `exec`, comma
+        /// separated (via `runuser`). A shell opens as the first one unless
+        /// the caller names another with `account@device`; a grant must cover
+        /// the account too. Only a daemon running as root can switch accounts
+        /// (runuser needs root); `up --install --system` runs the service as
+        /// root when more than one is lent, and as the one account otherwise.
         /// Exec uses this account's own HOME/USER/SHELL/XDG defaults; PATH
         /// remains the daemon's search path unless overridden per exec.
         /// Not implemented on Windows: `up` refuses it rather than serving the
@@ -656,6 +645,17 @@ pub(crate) enum Cmd {
     /// TUNLION_NONINTERACTIVE=1) there is nobody to ask, so pass `--yes`:
     ///   tunlion down --yes
     Down,
+    /// Restart the daemon, keeping how it runs
+    ///
+    /// Stops the running daemon and starts it again: an installed service
+    /// through its service manager, a `--detach` daemon with its flags, or
+    /// an attached `tunlion up`, which it leaves running and explains why
+    /// it cannot start that terminal's process for you. Waits for the new
+    /// daemon to be serving and prints its pid and version. It asks first,
+    /// like `down`: without a terminal (a script, CI, or
+    /// TUNLION_NONINTERACTIVE=1) pass `--yes`:
+    ///   tunlion restart --yes
+    Restart,
     /// Remove what `up --install` set up: the autostart service and, on
     /// macOS, the network helper (one sudo prompt; without a terminal, pass
     /// --yes and it uses `sudo -n`).
@@ -780,14 +780,10 @@ pub(crate) enum Cmd {
         /// `<device>:<port>` to tunnel to (e.g. laptop:5432); the local port is
         /// the same as the remote one unless --lport says otherwise.
         target: String,
-        /// Override the local listen port.
+        /// Override the local listen port (0: any free port; the forward
+        /// prints the one it took).
         #[arg(long)]
         lport: Option<u16>,
-        /// Pipe instead of listen: attach stdin/stdout to the peer's port (the
-        /// `netcat` shape, used as an ssh ProxyCommand). This is the transport
-        /// an external process expects on its own stdio.
-        #[arg(long)]
-        stdio: bool,
         /// Run a local SOCKS5 proxy for mesh access from any app.
         #[arg(long)]
         socks: bool,
@@ -827,13 +823,16 @@ pub(crate) enum Cmd {
         #[arg(long, default_value = "owner-equivalent")]
         mode: String,
     },
-    /// (hidden for one release) The netcat shape moved into `forward --stdio`.
-    #[command(hide = true)]
-    Netcat {
-        /// Known device (petname) whose port to reach
+    /// Pipe stdin/stdout to a port on a device (ssh ProxyCommand shape).
+    ///
+    /// Accepts `<device>` or `<device>.tl`, so an ssh config can say:
+    /// Host *.tl
+    ///   ProxyCommand tunlion nc %n %p
+    Nc {
+        /// Known device (petname), or <device>.tl
         peer: String,
-        /// Remote port on the peer's localhost
-        rport: u16,
+        /// Remote port on the device's localhost
+        port: u16,
     },
     /// Publish a local port on this device's mesh address (peers reach it at
     /// <this-device>:<port>), like a Tailscale-served port.
@@ -851,9 +850,10 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
         /// Who can reach it (comma-separated): device names or device keys,
-        /// `mine` (every device of yours, no runners) or `all` (everyone in
-        /// this mesh, CI runners included). A device named `mine` or `all` is
-        /// named as `name:mine` (or by its key). A name with no known key is
+        /// or `mine` (every live member of your mesh, owner-enrolled or
+        /// key-joined, as the mesh counts them when it connects, so one that
+        /// joins later reaches it too).
+        /// A device named `mine` is named as `name:mine` (or by its key). A name with no known key is
         /// refused. Required without a terminal; at a terminal, omit it to pick.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]
         peer: Vec<String>,
@@ -907,32 +907,72 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Allow: from <who> may <verb> on <target> until <when>. On this device
+    /// Allow: <who> may <verb> on <what> until <when>. On this device
     /// (the default target) this device signs it; anywhere else it needs
     /// owner proof, and a run without a person at the prompt queues it for
     /// `tunlion pending confirm`.
     ///
+    /// Who and what are a device, a group, @all (or '*', quoted), @default
+    /// (devices in no group) or a pattern such as 'web-*' (groups and
+    /// devices whose name matches, now and later).
+    ///
     ///   tunlion grant laptop shell                    on this device
-    ///   tunlion grant group:laptops shell --on group:servers
+    ///   tunlion grant laptops shell --on servers
+    ///   tunlion grant '*' shell --on servers --preview
     ///   tunlion grant phone route:192.168.1.0/24 --on studio
     ///   tunlion grant mesh:<id> connect --on studio/jellyfin --until 2026-12-31
     Grant {
-        /// Who: a device, group:<name>, everyone, or mesh:<id>
-        #[arg(value_name = "FROM")]
+        /// Who: a device, a group (group:<name> for one with no members
+        /// yet), @all or '*', @default, a pattern, or mesh:<id>
+        #[arg(value_name = "WHO")]
         from: String,
         /// files, folders, shell, connect, or route:<cidr>
         #[arg(value_name = "VERB")]
         verb: String,
-        /// On what: a device, <device>/<service>, group:<name>,
-        /// svcgroup:<name> or all (default: this device)
-        #[arg(long, value_name = "TARGET")]
+        /// Words a shell made of an unquoted '*' (refused with what to type)
+        #[arg(hide = true, value_name = "MORE")]
+        more: Vec<String>,
+        /// On what: a device, <device>/<service>, a group, svcgroup:<name>,
+        /// @all, @default or a pattern (default: this device)
+        #[arg(long, value_name = "WHAT")]
         on: Option<String>,
         /// When it ends: never (default), a duration (7d, 2h) or a date (UTC)
         #[arg(long, value_name = "WHEN")]
         until: Option<String>,
+        /// Show who gains what, and sign nothing
+        #[arg(long)]
+        preview: bool,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
+    /// Every grant and never, with the devices each reaches now, the nevers
+    /// that cut a grant, and its state.
+    Rules,
+    /// Put devices in a group, or take them out (owner proof). A group is
+    /// made by its first member.
+    ///
+    ///   tunlion group servers add dovm build-1
+    ///   tunlion group servers remove build-1
+    ///   tunlion group laptops add mac --preview
+    Group {
+        /// The group
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// add, remove, or rename (one new name)
+        #[arg(value_name = "ACTION", value_parser = ["add", "remove", "rename"])]
+        action: String,
+        /// The devices
+        #[arg(value_name = "DEVICE", required = true, num_args = 1..)]
+        devices: Vec<String>,
+        /// Show who gains and loses what, and sign nothing
+        #[arg(long)]
+        preview: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Every group with its kind, its members and the rules that name it,
+    /// and the computed @default and @all.
+    Groups,
     /// List the grants that count now (all with -v), by the name the revoke
     /// command takes.
     Grants,
@@ -946,17 +986,32 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Switch a device's never on for a verb: it wins over every rule. On
-    /// this device it is a local switch (`--off` turns it off); on another it
-    /// needs owner proof and can only be switched on.
+    /// A never: <who> never <verb> on <what>. It wins over every grant.
+    /// `never @all <verb>` on this device (no --on) is this device's own
+    /// switch (`--off` turns it off); any other never needs owner proof and
+    /// is ended with `tunlion revoke <name>` (names in `tunlion rules`).
+    ///
+    ///   tunlion never guests shell --on servers
+    ///   tunlion never @all shell                   this device's own switch
     Never {
-        /// The device (this one, or another of yours)
-        device: String,
+        /// Who: a device, a group, @all or '*', @default or a pattern
+        #[arg(value_name = "WHO")]
+        who: String,
         /// files, folders or shell
         verb: String,
+        /// Words a shell made of an unquoted '*' (refused with what to type)
+        #[arg(hide = true, value_name = "MORE")]
+        more: Vec<String>,
+        /// On what: a device, a group, @all, @default or a pattern
+        /// (default: this device)
+        #[arg(long, value_name = "WHAT")]
+        on: Option<String>,
         /// Switch this device's own never off
         #[arg(long)]
         off: bool,
+        /// Show who loses what, and sign nothing
+        #[arg(long)]
+        preview: bool,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
@@ -968,18 +1023,6 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Enrol a device into your mesh (owner proof): by a name you gave it,
-    /// or by its full key as `tunlion join` prints it there.
-    Enrol {
-        /// The device: a name you gave it, or its key (64 hex characters; a
-        /// unique prefix at a prompt)
-        device: String,
-        /// When the enrolment ends: never (default), a duration or a date
-        #[arg(long, value_name = "WHEN")]
-        until: Option<String>,
-        #[command(flatten)]
-        auth: OwnerAuthArgs,
-    },
     /// Undo a freeze you did not make (owner proof, not from the frozen
     /// device). A freeze made with a passkey or the phrase is final.
     Unfreeze {
@@ -987,8 +1030,9 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Remove a device for good (owner proof), choosing keep or remove for
-    /// each thing its owner key added. Without a prompt, only what --keep
+    /// Remove a device from your mesh for good, for every device (an owner-signed
+    /// object; `devices forget` is the local-only version). You choose keep or
+    /// remove for each thing its owner key added. Without a prompt, only what --keep
     /// names is kept.
     Remove {
         device: String,
@@ -1060,7 +1104,7 @@ pub(crate) enum Cmd {
     /// Sync files to/from a peer via rsync over the mesh.
     ///
     /// Requires rsync on both ends. Uses your own ssh client over the tunnel, as
-    /// `tunlion shell --ssh` does, so your key must be authorized on the device.
+    /// `tunlion ssh` does, so your key must be authorized on the device.
     #[command(hide = true)]
     Backup {
         /// Known device (petname) to back up from/to
@@ -1138,15 +1182,23 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json_lines: bool,
     },
+    /// Run your own ssh client to a device over tunlion.
+    ///
+    /// Runs ssh with tunlion as its ProxyCommand, with your keys, agent and
+    /// ~/.ssh/config. tunlion installs nothing on the device (no key, no sshd
+    /// change), so your key must already be authorized there. Host keys are
+    /// fetched over tunlion and pinned in tunlion's own known_hosts.
+    Ssh {
+        /// Known device (petname) to connect to
+        peer: String,
+        /// Arguments passed through to ssh
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Open a shell on a device.
     ///
     /// Default: Tunlion's native PTY. The peer must hold a grant to open a
     /// shell there (a primary device too).
-    /// With `--ssh`: runs your own ssh client over the data channel via
-    /// ProxyCommand, with your keys, agent and ~/.ssh/config. tunlion installs
-    /// nothing on the device (no key, no sshd change), so your key must
-    /// already be authorized there. Host keys are fetched over tunlion and
-    /// pinned in tunlion's own known_hosts.
     ///
     /// Closing the terminal ends the remote shell. A dropped connection keeps
     /// it for up to 10 minutes and the client reattaches. To keep a shell
@@ -1156,9 +1208,6 @@ pub(crate) enum Cmd {
     Shell {
         /// Known device (petname) to open a shell on
         peer: Option<String>,
-        /// Use your own ssh client (ProxyCommand over tunlion) instead of the native PTY
-        #[arg(long, hide = true)]
-        ssh: bool,
         /// If refused, ask the device's owner for shell access and wait up to
         /// 2 minutes for the answer (a terminal offers this as a menu)
         #[arg(long)]
@@ -1167,7 +1216,7 @@ pub(crate) enum Cmd {
         /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
         #[arg(long = "for", value_name = "WINDOW", requires = "request")]
         for_: Option<String>,
-        /// Extra args passed through to ssh (only with --ssh)
+        /// Command and arguments to run instead of the default shell (trailing)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1198,7 +1247,7 @@ pub(crate) enum Cmd {
     /// The skill is a SKILL.md that tells an agent (Claude Code, or any tool
     /// reading ~/.agents/skills) which tunlion commands to run and how to read
     /// their exit codes. This binary carries the copy that matches it. Nothing
-    /// installs it but this command: not init, not up, not the install scripts.
+    /// installs it but this command: not setup, not up, not the install scripts.
     #[command(next_help_heading = "Agents")]
     Skill {
         #[command(subcommand)]
@@ -1329,9 +1378,12 @@ pub(crate) enum RequestsAction {
 /// secret is the identity, the name is yours to fix when you mislabel one.
 #[derive(Subcommand)]
 pub(crate) enum DevicesAction {
-    /// Forget a device: deletes the secret; it can no longer find you
+    /// Forget a device on THIS device only: deletes the pairing secret here, so it
+    /// can no longer find you. The mesh is not told; to take a device out of your
+    /// mesh for everyone, use `tunlion remove <device>` (signed by the owner).
     Forget { name: String },
-    /// Rename your local alias (the other side is unaffected)
+    /// Rename a device (a member of your mesh: the owner's device signs it, no other
+    /// device names devices)
     Rename { old: String, new: String },
     /// Vouch between two known devices: mints a fresh secret and delivers it
     /// to both over verified channels (run on the device that knows both)
@@ -1360,9 +1412,10 @@ pub(crate) struct OwnerAuthArgs {
     /// Print the WebAuthn challenge for this action without modifying the store.
     #[arg(long)]
     pub(crate) challenge: bool,
-    /// Passkey P-256 public key (33-byte SEC1 compressed hex) when computing --challenge.
-    #[arg(long, value_name = "HEX")]
-    pub(crate) passkey: Option<String>,
+    /// The signing passkey's P-256 public key (33-byte SEC1 compressed hex)
+    /// when computing --challenge.
+    #[arg(long = "signing-passkey", value_name = "HEX")]
+    pub(crate) signing_passkey: Option<String>,
 }
 
 /// `tunlion join-key ...`: join keys (owner proof).
@@ -1371,9 +1424,19 @@ pub(crate) enum KeyAction {
     /// Create a join key with owner proof. Prints its tlk_ token once.
     Create {
         /// A group the joining devices go into (repeatable). Key-joined
-        /// devices are in these groups only, never in Everyone.
+        /// devices belong to these groups, while the owner's default files
+        /// grant (`all`) also covers them.
         #[arg(long = "group", value_name = "NAME")]
         groups: Vec<String>,
+        /// Make the key for ONE OF YOUR OWN devices instead of a group: the
+        /// device that joins with it becomes one of your devices (it lists and
+        /// reaches everything yours do), named NAME, with no owner online at
+        /// 3 a.m. Single use, shown once, 1h by default (7d at most).
+        #[arg(long = "own-devices", conflicts_with_all = ["groups", "uses", "reusable", "ephemeral"], requires = "name")]
+        own_devices: bool,
+        /// The name the device that joins is given (with --own-devices).
+        #[arg(long, value_name = "NAME", requires = "own_devices")]
+        name: Option<String>,
         /// How many devices may join with it (default 1).
         #[arg(long, value_name = "N")]
         uses: Option<u64>,
@@ -1381,7 +1444,7 @@ pub(crate) enum KeyAction {
         #[arg(long)]
         reusable: bool,
         /// When it stops admitting: a duration (30d, 12h) or a UTC date
-        /// (2026-12-31). Default 90d.
+        /// (2026-12-31). Default 90d (1h with --own-devices).
         #[arg(long, value_name = "WHEN")]
         expires: Option<String>,
         /// A joined device's membership ends on `tunlion down`, or after 30
@@ -1405,28 +1468,24 @@ pub(crate) enum KeyAction {
 /// `tunlion owner ...`: credential management (never batched).
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum OwnerAction {
-    /// List owner credentials and whether the recovery phrase can be removed.
+    /// List owner credentials, with the access store's status: whether the
+    /// recovery phrase can be removed, history capacity, when it last heard.
     List,
-    /// Show access store status, credentials summary, and history capacity.
-    Status,
     /// Scan and rewrite the local access object log, dropping corrupt frames.
     Repair,
-    /// Add a rank-2 P-256 passkey or security key credential (requires rank-2 proof).
-    AddPasskey {
-        /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars). On macOS, leave it out to create and add this Mac's Touch ID key.
-        #[arg(value_name = "HEX")]
-        public_key: Option<String>,
-        /// Human label for this passkey or security key (defaults to "passkey", or "Touch ID" for this Mac's key).
+    /// Add an owner key: a primary device (rank 1, the default; this device,
+    /// or another with `--device-key`), or with `--passkey` a rank-2 P-256
+    /// passkey or security key (requires rank-2 proof).
+    Add {
+        /// Add a passkey or security key instead of a primary device: its
+        /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars). On
+        /// macOS, leave the value out to create and add this Mac's Touch ID key.
+        #[arg(long, value_name = "HEX", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["device_key", "public_key"])]
+        passkey: Option<String>,
+        /// Human label for the key (default: "primary-device", or "passkey",
+        /// or "Touch ID" for this Mac's key).
         #[arg(long)]
         label: Option<String>,
-        #[command(flatten)]
-        auth: OwnerAuthArgs,
-    },
-    /// Add a rank-1 owner key.
-    AddDevice {
-        /// Human label for this primary device.
-        #[arg(long, default_value = "primary-device")]
-        label: String,
         /// Target device Ed25519 key (64 hex chars; defaults to this device).
         #[arg(long, value_name = "HEX")]
         device_key: Option<String>,
@@ -1446,37 +1505,6 @@ pub(crate) enum OwnerAction {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Generate a single-use per-device join code (`tljoin1-...`) for this mesh.
-    JoinCode {
-        /// Human label for the device joining with this code.
-        #[arg(long = "for")]
-        label: Option<String>,
-        /// Validity period in seconds (default: 300).
-        #[arg(long, default_value_t = 300)]
-        expires_secs: u64,
-    },
-    /// Wait for devices running `tunlion join <code>`, enrol them, and deliver the mesh bundle.
-    ///
-    /// At a terminal it shows each device's name and full key and signs the
-    /// Enrol(s) once you confirm. Without the prompt (no terminal, --json or
-    /// --yes) it signs nothing: it needs --expect-key for every device, queues
-    /// the Enrol(s) for `tunlion pending confirm`, and delivers the bundle on a
-    /// later run once the enrolment is confirmed.
-    AcceptJoin {
-        #[command(flatten)]
-        auth: OwnerAuthArgs,
-        /// Wait until N devices verify (defaults to all currently active codes).
-        #[arg(long, value_name = "N")]
-        expect: Option<usize>,
-        /// Expected joining device key fingerprint (64-hex, repeatable), as
-        /// `tunlion join` prints it. Required whenever the confirmation prompt
-        /// is not shown, including with --yes (which skips only the prompt).
-        #[arg(long = "expect-key", value_name = "HEX")]
-        expect_keys: Vec<String>,
-        /// Seconds to listen before timing out (default: 300).
-        #[arg(long, default_value_t = 300)]
-        timeout_secs: u64,
-    },
 }
 
 /// `tunlion pending ...`: queued owner changes signed together as a batch.
@@ -1484,8 +1512,12 @@ pub(crate) enum OwnerAction {
 pub(crate) enum PendingAction {
     /// List queued owner changes and whether remote review is default.
     List,
-    /// Review and confirm queued changes together as one signed batch.
+    /// Review and confirm queued changes together as one signed batch, or
+    /// only the one named (its name in `tunlion pending` or `tunlion rules`).
     Confirm {
+        /// One queued change, by its name or its first characters
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
         #[command(flatten)]
         auth: OwnerAuthArgs,
         /// Inspect every item individually before confirming.
@@ -1494,6 +1526,11 @@ pub(crate) enum PendingAction {
     },
     /// Discard all queued pending changes.
     Clear,
+    /// Discard one queued change, by its name or its first characters.
+    Discard {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 #[cfg(test)]
@@ -1634,7 +1671,7 @@ mod tests {
                 "grant" => vec!["grant", "laptop", "shell"],
                 "revoke" => vec!["revoke", "abcdef12"],
                 "never" => vec!["never", "studio", "shell"],
-                "freeze" | "unfreeze" | "remove" | "enrol" => vec![name, "laptop"],
+                "freeze" | "unfreeze" | "remove" => vec![name, "laptop"],
                 other => vec![other],
             }
         }
@@ -1650,6 +1687,9 @@ mod tests {
         let down = parse(&["down"]).unwrap().cmd.unwrap();
         assert!(!crate::dispatch::json_supported(&down));
         assert!(!names.iter().any(|n| n == "down"));
+        let restart = parse(&["restart"]).unwrap().cmd.unwrap();
+        assert!(!crate::dispatch::json_supported(&restart));
+        assert!(!names.iter().any(|n| n == "restart"));
     }
 
     /// `grant <from> <verb>` takes its target with --on (default: this
@@ -1680,7 +1720,7 @@ mod tests {
             .and_then(|a| a.get_long_help().or(a.get_help()))
             .expect("--yes has help")
             .to_string();
-        for verb in ["down", "reset", "unmount", "unexpose", "set --reset"] {
+        for verb in ["down", "restart", "reset", "unmount", "unexpose", "set --reset"] {
             assert!(help.contains(verb), "-y help does not mention {verb}: {help}");
         }
     }
@@ -1688,7 +1728,7 @@ mod tests {
     /// The pairing-timeout hint names the verbs the two sides actually run.
     #[test]
     fn pairing_timeout_hint_names_add_and_join() {
-        let src = include_str!("pair_cmd.rs");
+        let src = tunlion_source_scan::source!("pair_cmd.rs");
         assert!(!src.contains("make sure both run `tunlion add`"));
         assert!(src.contains("while the other runs `tunlion join <code>`"));
     }
@@ -1759,5 +1799,36 @@ mod tests {
         assert!(!help.contains("__win-pty-relay"), "--help exposes the relay:\n{help}");
         // And an ordinary command still parses with the relay in the enum.
         assert!(parse(&["status"]).is_ok());
+    }
+
+    #[test]
+    fn ssh_and_nc_parse_their_arguments_exactly() {
+        for words in [
+            vec!["ssh", "laptop", "-o", "BatchMode=yes", "true"],
+            vec!["ssh", "laptop", "--", "-o", "BatchMode=yes", "true"],
+        ] {
+            match parse(&words).expect("ssh parses").cmd {
+                Some(crate::Cmd::Ssh { peer, args }) => {
+                    assert_eq!(peer, "laptop");
+                    assert_eq!(args, ["-o", "BatchMode=yes", "true"]);
+                }
+                _ => panic!("ssh did not parse as Cmd::Ssh"),
+            }
+        }
+        match parse(&["nc", "laptop.tl", "22"]).expect("nc parses").cmd {
+            Some(crate::Cmd::Nc { peer, port }) => {
+                assert_eq!(peer, "laptop.tl");
+                assert_eq!(port, 22);
+            }
+            _ => panic!("nc did not parse as Cmd::Nc"),
+        }
+        assert!(parse(&["netcat", "laptop", "22"]).is_err(), "netcat is gone");
+        assert!(parse(&["forward", "laptop:22", "--stdio"]).is_err(), "forward --stdio is gone");
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("shell").unwrap().render_help().to_string();
+        assert!(!help.contains("--ssh"), "shell still offers --ssh:\n{help}");
+        let help = cmd.find_subcommand_mut("forward").unwrap().render_help().to_string();
+        assert!(!help.contains("--stdio"), "forward still offers --stdio:\n{help}");
     }
 }

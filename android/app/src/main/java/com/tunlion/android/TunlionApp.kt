@@ -47,7 +47,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun TunlionTheme(content: @Composable () -> Unit) = TlTheme(content)
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY, WHOSE }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONNECT, INVITE, OWNER_KEY, WHOSE, RULES, GROUPS }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -72,19 +72,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var loadFailed by remember { mutableStateOf(false) }
     var removalOutcome by remember { mutableStateOf<CoreRemovalNotice?>(null) }
     var capabilityOutcome by remember { mutableStateOf<CoreCapabilityNotice?>(null) }
-    // The core's consent question after an own-device join, and the person's answer.
-    var ownerQuestion by rememberSaveable { mutableStateOf<String?>(null) }
-    // The join the question belongs to: the answer counts only for it.
-    var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
-    var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
+    // The core's one line after an own-device join: whose devices this phone joined. Shown, not asked.
+    var joiningLine by rememberSaveable { mutableStateOf<String?>(null) }
     var showActions by rememberSaveable { mutableStateOf(false) }
-    // A code or key join as one of the owner's devices, waiting on the owner's approval.
-    var joinWaiting by rememberSaveable { mutableStateOf(false) }
-    // The core's waiting state for that ask (the number, the short key, the line), polled.
-    var approval by remember { mutableStateOf<CoreJoinApproval?>(null) }
     // A join that finished with no question: the joined state, then Home.
     var joinedDone by rememberSaveable { mutableStateOf(false) }
-    var joinedAs by rememberSaveable { mutableStateOf<JoinAs?>(null) }
+    var setupName by rememberSaveable { mutableStateOf("") }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
     // This phone's security chip as an owner key: the core's word (a live owner credential in this
@@ -95,48 +88,33 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { CoreOwnerKeyState.UNAVAILABLE }
     }
     val role = phoneRole(status, ownerKey)
-    // While an ask to be one of the owner's devices waits, read where it stands every few seconds
-    // (local). Approved goes to the joined state; any other end stays on the card with its line.
-    // An ask still waiting from before (the app was closed or left the card): pick it up again.
-    LaunchedEffect(core) {
-        val waiting = try { core.joinApproval() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
-        if (waiting?.state == CoreApprovalState.WAITING) { approval = waiting; joinWaiting = true }
-    }
-    LaunchedEffect(joinWaiting) {
-        while (joinWaiting) {
-            delay(3_000)
-            val now = try { core.joinApproval() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
-            if (now != null) approval = now
-            if (now?.state == CoreApprovalState.APPROVED) {
-                joinWaiting = false; approval = null; joinedAs = JoinAs.OWN_DEVICE; joinedDone = true
-                // The moment the person was waiting for: show it wherever they are.
-                navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
-                try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
-            }
-            if (now != null && now.state != CoreApprovalState.WAITING) break
-        }
-    }
     // A join link opened the app: land on the join screen with its code filled.
     LaunchedEffect(openedJoinCode) {
         if (openedJoinCode != null) navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
     }
+    // Debug demo only: the Rules screen opens on its composer.
+    var composeOnOpen by remember { mutableStateOf(false) }
+    // A rule to show expanded when Rules opens (a device's "From:" line).
+    var ruleOnOpen by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
-            "consent" -> core.demoConsentQuestion?.let { sample ->
-                ownerQuestion = sample
-                ownerJoin = "00".repeat(32)
-                navigation.navigate(Screen.CONSENT.name)
-            }
             "send-code" -> navigation.navigate(Screen.SEND.name)
             "setup" -> navigation.navigate(Screen.SETUP.name)
             "files" -> navigation.navigate(Screen.FILES.name)
             "connect" -> navigation.navigate(Screen.CONNECT.name)
             "join" -> navigation.navigate(Screen.PAIR.name)
-            "joined" -> { joinedAs = JoinAs.OWN_DEVICE; joinedDone = true; navigation.navigate(Screen.PAIR.name) }
+            "joined" -> { joinedDone = true; navigation.navigate(Screen.PAIR.name) }
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
             "whose" -> navigation.navigate(Screen.WHOSE.name)
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
+            "rules" -> navigation.navigate(Screen.RULES.name)
+            "rules-composer" -> { composeOnOpen = true; navigation.navigate(Screen.RULES.name) }
+            "groups" -> navigation.navigate(Screen.GROUPS.name)
+            "device-access" -> {
+                selectedDevice = status.devices.firstOrNull { it.name == "build-1" } ?: status.devices.firstOrNull()
+                navigation.navigate(Screen.DEVICE.name)
+            }
             "device" -> {
                 selectedDevice = status.devices.firstOrNull { it.name == "nas" } ?: status.devices.firstOrNull()
                 navigation.navigate(Screen.DEVICE.name)
@@ -167,17 +145,6 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         notice = null
         CurrentScreen.name = currentEntry?.destination?.route ?: "HOME"
     }
-    // A join's owner question left unanswered (closed, or failed after the join) is asked again.
-    LaunchedEffect(core) {
-        val pending = try { core.pendingOwnerConsent() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
-        if (pending != null && ownerQuestion == null) {
-            ownerQuestion = pending.question
-            ownerJoin = pending.devicePub
-            consentOutcome = null
-            navigation.navigate(Screen.CONSENT.name) { launchSingleTop = true }
-        }
-    }
-
     fun navigate(to: Screen) {
         if (to == Screen.HOME) {
             navigation.popBackStack(Screen.HOME.name, inclusive = false)
@@ -233,9 +200,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
     }
 
-    // A join that may carry the core's owner question. The question comes
-    // first: nothing else is shown until the person answers it.
-    fun performJoin(joinAs: JoinAs? = null, join: suspend () -> CoreJoinOutcome) {
+    // A join, shown as the core reports it: the joined state with the core's line.
+    fun performJoin(join: suspend () -> CoreJoinOutcome) {
         if (busy) return
         busy = true
         notice = null
@@ -246,21 +212,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 // call came back on.
                 withContext(Dispatchers.Main.immediate) { when (val result = outcome) {
                     is CoreJoinOutcome.Joined -> {
-                        // The question first: a failing refresh must not lose it.
-                        val question = result.ownerConsent
-                        if (question != null) {
-                            ownerQuestion = question
-                            ownerJoin = result.devicePub
-                            consentOutcome = null
-                            navigate(Screen.CONSENT)
-                        }
-                        try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
-                        if (question == null) { joinedAs = if (result.owned) joinAs else null; joinedDone = true }
-                    }
-                    is CoreJoinOutcome.AwaitingApproval -> {
-                        approval = result.approval
-                        joinedAs = joinAs
-                        joinWaiting = true
+                        joiningLine = result.joiningLine
+                        joinedDone = true
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
                     }
                     is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = honestFailureLine(result.failure, "Nothing was joined") }
@@ -273,35 +226,19 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
     }
 
-    // Only the Yes button sends yes. A failed answer keeps the question.
-    fun answerOwner(yes: Boolean) {
-        val join = ownerJoin
-        if (busy || ownerQuestion == null || join == null) return
-        busy = true
-        scope.launch {
-            consentOutcome = try {
-                when (val answer = core.answerOwner(join, yes)) {
-                    is CoreOwnerAnswer.Answered -> consentOutcomeOf(answer.outcome)
-                    is CoreOwnerAnswer.Failed -> ConsentOutcome.FAILED
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) { ConsentOutcome.FAILED }
-            finally { busy = false }
-            if (consentOutcome != ConsentOutcome.FAILED) { ownerQuestion = null; ownerJoin = null }
+    // Android's one-time VPN consent. Platform plumbing only: the core's plan
+    // still decides what the interface carries once the system grants it.
+    val vpnConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            perform({ core.start() })
+        } else {
+            notice = "VPN permission is required to make this phone available."
         }
     }
-
-    // Leaving an unanswered question answers No (the default). After an
-    // answer, Back goes home rather than to the join screen.
-    fun leaveConsent() {
-        if (busy) return
-        if (ownerQuestion != null && ownerJoin != null) answerOwner(false) else {
-            ownerQuestion = null
-            ownerJoin = null
-            consentOutcome = null
-            navigate(Screen.HOME)
-        }
+    fun startAvailable() {
+        requestNotifications()
+        val consent = android.net.VpnService.prepare(context)
+        if (consent != null) vpnConsent.launch(consent) else perform({ core.start() })
     }
 
     // The main menu's entries this phone can do, in its order and words
@@ -410,8 +347,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 BarButton(Icons.Outlined.Menu, "Actions") { showActions = true }
             } else {
                 BarButton(Icons.Outlined.ArrowBack, "Back", enabled = !busy) {
-                    if (destination == Screen.CONSENT) leaveConsent()
-                    else if (!busy) { notice = null; navigation.popBackStack() }
+                    if (!busy) { notice = null; navigation.popBackStack() }
                 }
                 Spacer(Modifier.width(4.dp))
                 Text(when (destination) {
@@ -422,9 +358,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.SEND -> "Send a file"
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
-                    Screen.CONSENT -> ConsentStrings.TITLE
                     Screen.CONNECT, Screen.INVITE, Screen.WHOSE -> ""
                     Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
+                    Screen.RULES -> AccessWords.TITLE
+                    Screen.GROUPS -> "Groups"
                     else -> "Tunlion"
                 }, style = TlType.heading, color = LocalTl.current.ink)
             }
@@ -468,17 +405,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 WelcomeScreen(onJoin = { navigate(Screen.PAIR) }, onSetup = { navigate(Screen.SETUP) })
                             } else {
                             StatusHero(status, enginePhase, busy, onChange = { turnOn ->
-                                if (turnOn) requestNotifications()
-                                perform({ if (turnOn) core.start() else core.stop() })
+                                if (turnOn) startAvailable() else perform({ core.stop() })
                             })
-                            // An ask to be one of the owner's devices, still waiting: one row back to its card.
-                            approval?.takeIf { joinWaiting && it.state == CoreApprovalState.WAITING }?.let { waiting ->
-                                Column(Modifier.fillMaxWidth().panel()) {
-                                    IntentRow(Icons.Outlined.HourglassTop, JoinStrings.WAITING_TITLE,
-                                        JoinStrings.homeWaiting(waiting.number), onClick = { navigate(Screen.PAIR) })
+                            status.engineError?.let { SecondaryText(it) }
+                            if (status.vpnExitNodes.isNotEmpty() || status.vpnExitNode != null) {
+                                ExitNodeRow(status.vpnExitNode, status.vpnExitNodes, busy) { name ->
+                                    perform({ core.setExitNode(name) })
                                 }
                             }
-                            status.engineError?.let { SecondaryText(it) }
                             if (enginePhase == EnginePhase.FAILED) {
                                 SecondaryButton("Confirm receiver is off", enabled = !busy) { perform({ core.stop() }) }
                             }
@@ -495,27 +429,27 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             })
                             Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
                                 ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
+                                ActionRow(Icons.Outlined.Rule, AccessWords.TITLE, "Who can do what on your devices") { navigate(Screen.RULES) }
+                                ActionRow(Icons.Outlined.Workspaces, "Groups", "Which devices are in which group") { navigate(Screen.GROUPS) }
                             }
                             }
                         }
-                        Screen.PAIR, Screen.CONNECT -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
+                        Screen.PAIR, Screen.CONNECT -> if (joinedDone) JoinedState(joiningLine) { joinedDone = false; joiningLine = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval,
+                            status.deviceName, openedInvitation,
                             initialText = openedJoinCode.orEmpty(),
-                            available = enginePhase == EnginePhase.AVAILABLE,
-                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) },
                             connectTail = if (destination != Screen.CONNECT) null else { pickFile ->
                                 ConnectTail(incomingOffer(role, ownerKey, core.canInvite), busy, status.enrollmentSupported, pickFile,
                                     onShowCode = { navigate(Screen.WHOSE) },
                                     onUnattended = { inviteKind = CoreInviteKind.JOIN_KEY; inviteLength = null; navigate(Screen.INVITE) },
                                     onSetUpKey = { navigate(Screen.OWNER_KEY) },
                                     onSetUpPhone = { navigate(Screen.SETUP) })
-                            }, onJoinCode = { code, name, joinAs ->
+                            }, onJoinCode = { code, name ->
                                 requestNotifications()
-                                performJoin(joinAs) { core.joinCode(code, name, joinAs) }
-                            }, onJoinKey = { token, name, joinAs ->
+                                performJoin { core.joinCode(code, name) }
+                            }, onJoinKey = { token, name ->
                                 requestNotifications()
-                                performJoin(joinAs) { core.joinWithKey(token, name, joinAs) }
+                                performJoin { core.joinWithKey(token, name) }
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
@@ -523,12 +457,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }, onReceiveFile = { code ->
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
-                            }, onWaitingDone = {
-                                // Leaving the card keeps the ask and its polling; only an ended ask is cleared.
-                                if (approval?.state != null && approval?.state != CoreApprovalState.WAITING) { joinWaiting = false; approval = null }
-                                navigate(Screen.HOME)
                             })
-                        Screen.SETUP -> SetupIntro(busy, onCreate = {
+                        Screen.SETUP -> {
+                            LaunchedEffect(Unit) { if (setupName.isBlank()) setupName = core.suggestDeviceName() }
+                            SetupIntro(busy, setupName, { setupName = it }, onCreate = {
                             if (!busy) scope.launch {
                                 busy = true
                                 try {
@@ -540,22 +472,15 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 } finally { busy = false }
                             }
                         }, onHaveCode = { navigate(Screen.PAIR) })
+                        }
                         Screen.RECOVERY -> {
                             val phrase = recoveryWords
                             if (phrase == null) {
                                 SecondaryText("Setup was interrupted. No identity has been saved.")
                                 PrimaryButton("Start again", onClick = { navigate(Screen.SETUP) })
                             } else RecoveryScreen(phrase, busy) {
-                                perform({ core.confirmIdentity(phrase) }) { navigate(Screen.HOME) }
+                                perform({ core.confirmIdentity(phrase, setupName) }) { navigate(Screen.HOME) }
                             }
-                        }
-                        Screen.CONSENT -> {
-                            // Back answers No; while an answer is under way it is held, so the
-                            // screen never leaves before the core's result is shown.
-                            BackHandler(enabled = true) { if (!busy) leaveConsent() }
-                            OwnerConsentScreen(ownerQuestion.takeIf { ownerJoin != null }, consentOutcome, busy,
-                                onAnswer = { yes -> answerOwner(yes) },
-                                onDone = { consentOutcome = null; navigate(Screen.HOME) })
                         }
                         Screen.WHOSE -> WhoseScreen(
                             onMine = { inviteKind = CoreInviteKind.OWN_DEVICE; inviteLength = null; navigate(Screen.INVITE) },
@@ -571,6 +496,24 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 selectedDevice?.let { selected -> status.devices.firstOrNull { it.id == selected.id } }
                             }
                             var pendingRemoval by remember { mutableStateOf<CoreRemovalMode?>(null) }
+                            var ownerAction by remember { mutableStateOf<CoreOwnerActionRequest?>(null) }
+                            var asking by remember { mutableStateOf<CoreOwnerActionKind?>(null) }
+                            var grants by remember { mutableStateOf<List<CoreOwnerGrant>>(emptyList()) }
+                            var offered by remember { mutableStateOf<Set<CoreOwnerActionKind>>(emptySet()) }
+                            LaunchedEffect(device?.id, ownerKey, ownerAction) {
+                                offered = device?.deviceKey?.takeIf { ownerKey == CoreOwnerKeyState.READY }?.let { core.ownerActionsFor(it) } ?: emptySet()
+                                grants = if (ownerKey == CoreOwnerKeyState.READY) core.ownerGrants() else emptyList()
+                            }
+                            if (device != null) asking?.let { kind ->
+                                OwnerActionAsk(core, kind, device, status.devices,
+                                    onRequest = { asking = null; ownerAction = it }, onDismiss = { asking = null })
+                            }
+                            ownerAction?.let { request ->
+                                OwnerActionSheet(core, request, onFinished = {
+                                    ownerAction = null
+                                    scope.launch { status = core.refresh() }
+                                })
+                            }
                             removalOutcome?.let { notice ->
                                 RemovalOutcome(notice, busy,
                                     onRestore = { name -> performRemoval { core.restoreDevice(name) } },
@@ -581,10 +524,22 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onCutOff = { pendingRemoval = CoreRemovalMode.CUT_OFF },
                                     onDismiss = { capabilityOutcome = null })
                             }
-                            if (device != null) DeviceHeader(device)
+                            if (device != null) DeviceHeader(device,
+                                onRename = if (CoreOwnerActionKind.RENAME in offered) ({ asking = CoreOwnerActionKind.RENAME }) else null)
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
+                                ownerActions = if (ownerKey == CoreOwnerKeyState.READY) device.deviceKey else null,
+                                grants = grants,
+                                offered = offered,
+                                onOwnerAction = { kind ->
+                                    device.deviceKey?.let {
+                                        when (kind) {
+                                            CoreOwnerActionKind.RENAME, CoreOwnerActionKind.NEVER, CoreOwnerActionKind.GRANT, CoreOwnerActionKind.REVOKE -> asking = kind
+                                            else -> ownerAction = CoreOwnerActionRequest(kind, it)
+                                        }
+                                    }
+                                },
                                 onRequestForget = { pendingRemoval = CoreRemovalMode.FORGET },
                                 onRequestCutOff = { pendingRemoval = CoreRemovalMode.CUT_OFF },
                                 onRevoke = { action ->
@@ -592,6 +547,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                         core.revokeCapability(device.name, action)
                                     }
                                 })
+                            if (device != null) DeviceAccessSection(core, device.name, onRule = { ruleOnOpen = it; navigate(Screen.RULES) })
                             pendingRemoval?.let { mode ->
                                 RemovalConfirmDialog(mode, device?.name ?: selectedDevice?.name.orEmpty(), busy,
                                     onDismiss = { pendingRemoval = null },
@@ -608,6 +564,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             requestNotifications()
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
+                        Screen.RULES -> {
+                            RulesScreen(core, onGroups = { navigate(Screen.GROUPS) }, openComposer = composeOnOpen, openRule = ruleOnOpen)
+                            LaunchedEffect(Unit) { composeOnOpen = false; ruleOnOpen = null }
+                        }
+                        Screen.GROUPS -> GroupsScreen(core, onDevice = { name ->
+                            status.devices.firstOrNull { it.name == name }?.let { selectedDevice = it; removalOutcome = null; capabilityOutcome = null; navigate(Screen.DEVICE) }
+                        })
                         Screen.OWNER_KEY -> OwnerKeyScreen(core, onSensitiveScreen,
                             onChanged = { scope.launch { ownerKey = core.ownerKey() } })
                         Screen.SETTINGS -> {
@@ -616,7 +579,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
                             }
                             SettingGroup("This phone") {
-                                SettingRow("Name", status.deviceName ?: android.os.Build.MODEL)
+                                SettingRow("Name", status.deviceName ?: "This phone")
                                 Hairline()
                                 SettingRow("Identity", identitySetting(role))
                                 Hairline()
@@ -702,7 +665,7 @@ private fun FilesScreen(status: CoreStatus, busy: Boolean, onReceive: (String) -
     var code by rememberSaveable { mutableStateOf("") }
     val tl = LocalTl.current
     Text("Send to a device, or with a one-time code anyone can use.", style = TlType.body, color = tl.sub)
-    val recipients = status.devices.filter { it.canSendFiles || it.canAttemptSend }
+    val recipients = status.devices.filter { it.canSendFiles }
     if (recipients.isEmpty()) {
         Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             SecondaryText("Connect another device to send your first file.")
@@ -794,6 +757,10 @@ private fun DeviceDetails(
     device: CoreDevice,
     busy: Boolean,
     onSend: () -> Unit,
+    ownerActions: String?,
+    offered: Set<CoreOwnerActionKind>,
+    grants: List<CoreOwnerGrant>,
+    onOwnerAction: (CoreOwnerActionKind) -> Unit,
     onRequestForget: () -> Unit,
     onRequestCutOff: () -> Unit,
     onRevoke: (CoreActionKind) -> Unit,
@@ -817,10 +784,7 @@ private fun DeviceDetails(
     if ((device.link as? LinkState.Online)?.route?.let { routeWordForStatus(it) } == "relayed")
         SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
     if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
-    else if (device.canAttemptSend) {
-        SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
-        SecondaryButton("Try sending a file", enabled = !busy) { onSend() }
-    } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
+    else SecondaryText(device.actions.firstOrNull { it.kind == CoreActionKind.SEND }?.reason.orEmpty())
     if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
     }
     // How it is doing, its addresses and keys: progressive disclosure, calm by default.
@@ -872,7 +836,7 @@ private fun DeviceDetails(
             // short labelled form (and copy-full) lives in Addresses and keys.
             policy.expires?.let { DetailRow("Core policy expiry", instantText(it)) }
             val actions = policy.actions
-            actionGroup("Effective", actions.filter { isEffective(it.state) }, emptyNote = EFFECTIVE_GROUP_NOTE)
+            actionGroup("Effective", actions.filter { it.state == CoreAccessState.AVAILABLE }, emptyNote = EFFECTIVE_GROUP_NOTE)
             actionGroup("Pending", actions.filter { it.state == CoreAccessState.PENDING }, groupNote = PENDING_GROUP_NOTE)
             actionGroup("Blocked", actions.filter { it.state == CoreAccessState.BLOCKED })
             actionGroup("Unknown", actions.filter { it.state == CoreAccessState.UNKNOWN })
@@ -895,14 +859,26 @@ private fun DeviceDetails(
             }
         }
     }
-    SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
-    SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
+    if (ownerActions == null) {
+        SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
+        SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
     }
     }
     }
+    }
+    // The owner's one Access section: who may use what, from the core's grants.
+    if (ownerActions != null) AccessFold(device, grants, busy, onOwnerAction)
+    // The two destructive actions, and nothing else, as in the design.
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
-    SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }
+    if (ownerActions != null) {
+        // Freeze, or Unfreeze when the core says it is cut: never both.
+        if (CoreOwnerActionKind.UNFREEZE in offered) SecondaryButton("Unfreeze this device…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
+        if (CoreOwnerActionKind.FREEZE in offered) SecondaryButton("Freeze this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
+        if (CoreOwnerActionKind.REMOVE in offered) SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, quiet = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
+    } else {
+        SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
+        SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }
+    }
     }
     pendingRevoke?.let { kind ->
         TlConfirmDialog("Revoke ${actionShortLabel(kind)}?",
@@ -1028,12 +1004,10 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
             finally { reading = false }
         }
     }
-    val sendable = device == null || device.canSendFiles || device.canAttemptSend
-    Title(if (device == null) "Send with a code" else if (device.canSendFiles) "Send to ${device.name}"
-        else if (device.canAttemptSend) "Try sending to ${device.name}" else "Sending unavailable",
+    val sendable = device == null || device.canSendFiles
+    Title(if (device == null) "Send with a code" else if (device.canSendFiles) "Send to ${device.name}" else "Sending unavailable",
         "Choose files with Android's file picker. They stay on this phone until you send them.")
-    if (device != null && !device.canSendFiles && device.canAttemptSend) SecondaryText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.")
-    if (!sendable) SecondaryText("The current core snapshot does not allow a send attempt to this device. Nothing will be sent.")
+    if (!sendable) SecondaryText(device?.actions?.firstOrNull { it.kind == CoreActionKind.SEND }?.reason.orEmpty())
     val tl = LocalTl.current
     AnimatedVisibility(sendCode != null, enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)), exit = fadeOut() + shrinkVertically()) {
         val code = sendCode.orEmpty()
@@ -1154,3 +1128,30 @@ private fun SendFab(expanded: Boolean, modifier: Modifier = Modifier, onClick: (
 
 
 
+
+/** The owner's Access fold: the core's grant sentences for this device and the three ways to change them. */
+@Composable
+private fun AccessFold(device: CoreDevice, grants: List<CoreOwnerGrant>, busy: Boolean, onOwnerAction: (CoreOwnerActionKind) -> Unit) {
+    val tl = LocalTl.current
+    val here = grants.filter { it.counts && it.targetKey != null && it.targetKey == device.deviceKey }
+    var open by rememberSaveable(device.name) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().panel().testTag("owner-access")) {
+        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 16.dp, vertical = 14.dp)
+            .semantics { stateDescription = if (open) "shown" else "hidden" }, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Access", style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
+                Text(if (here.size == 1) "1 grant on ${device.name}" else "${here.size} grants on ${device.name}", style = TlType.small, color = tl.sub)
+            }
+            val turn by animateFloatAsState(if (open) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "access")
+            Icon(Icons.Outlined.ExpandMore, null, tint = tl.sub, modifier = Modifier.graphicsLayer { rotationZ = turn })
+        }
+        AnimatedVisibility(open, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                here.forEach { Text(it.sentence, style = TlType.body, color = tl.ink) }
+                SecondaryButton("Let another device use ${device.name}…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-grant")) { onOwnerAction(CoreOwnerActionKind.GRANT) }
+                if (here.isNotEmpty()) SecondaryButton("Revoke a grant…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-revoke")) { onOwnerAction(CoreOwnerActionKind.REVOKE) }
+                SecondaryButton("Never allow a verb on ${device.name}…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-never")) { onOwnerAction(CoreOwnerActionKind.NEVER) }
+            }
+        }
+    }
+}

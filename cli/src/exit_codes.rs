@@ -97,7 +97,7 @@ pub(crate) enum ExitKind {
     TlsCertificate,
     /// Some of the work landed and some did not.
     Partial,
-    /// This device has no identity yet (`tunlion init` or `tunlion join`), or
+    /// This device has no identity yet (`tunlion setup` or `tunlion join`), or
     /// its own device key cannot be read for a fleet send or dial.
     NoIdentity,
     /// A resource on THIS machine ran out: its disk (or quota) is full, it
@@ -464,6 +464,7 @@ const DOCTOR_CODES: &[i32] = &[0, 1, 2, 3, 6, 7, 9, 13, 130, 143];
 const UP_CODES: &[i32] = &[0, 1, 2, 4, 7, 9, 10, 12, 13, 14, 15, 16, 130, 143];
 const LOGS_CODES: &[i32] = &[0, 1, 2, 130, 143];
 const DOWN_CODES: &[i32] = &[0, 1, 2, 6];
+const RESTART_CODES: &[i32] = &[0, 1, 2, 7, 13, 130, 143];
 const PAIRING_CODES: &[i32] = &[0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 130, 143];
 const ACCESS_CODES: &[i32] = &[0, 1, 2, 3, 4, 9, 12, 130, 143];
 /// The access commands that need owner proof for another device: they queue
@@ -491,6 +492,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "up" => UP_CODES,
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
+        "restart" => RESTART_CODES,
         "init" | "add" | "join" | "pair" | "depart" | "enroll" => PAIRING_CODES,
         "setup" | "owner" | "pending" | "join-key" | "join-keys" | "grants" | "history" => ACCESS_CODES,
         "grant" | "revoke" | "never" | "enrol" | "freeze" | "unfreeze" | "remove" => OWNER_CHANGE_CODES,
@@ -742,12 +744,31 @@ fn verb() -> Option<String> {
     VERB.lock().ok().and_then(|v| v.clone())
 }
 
+/// The rule an access refusal of this command named: `Some(Some(name))` for
+/// the never that refused it, `Some(None)` for a refusal no rule allows (no
+/// grant), `None` when the command met no access refusal.
+static REFUSAL_RULE: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// Note the rule an access refusal named, for the `--json` envelope's
+/// `error.rule`.
+pub(crate) fn note_refusal_rule(rule: Option<String>) {
+    if let Ok(mut g) = REFUSAL_RULE.lock() {
+        *g = Some(rule);
+    }
+}
+
 /// The `--json` failure envelope: `{"ok":false,"verb":..,"error":{code,exit,message}}`.
+/// An access refusal adds `rule`: the never that refused it, or null.
 /// `detail` carries the raw error chain when it differs from the message.
 pub(crate) fn json_error(kind: ExitKind, message: &str, detail: Option<&str>) -> Value {
     let mut error = json!({ "code": kind.token(), "exit": kind.code(), "message": message });
     if let Some(d) = detail.filter(|d| *d != message) {
         error["detail"] = json!(d);
+    }
+    if kind == ExitKind::Denied {
+        if let Some(rule) = REFUSAL_RULE.lock().ok().and_then(|g| g.clone()) {
+            error["rule"] = json!(rule);
+        }
     }
     let mut v = json!({ "ok": false, "error": error });
     if let Some(verb) = verb() {
@@ -816,9 +837,12 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
     if e.chain().any(|c| c.downcast_ref::<Reported>().is_some()) {
         return kind.code();
     }
+    // Requests go by key; every sentence names the device.
+    let known = crate::device_names::known_shown();
+    let shown = |t: String| crate::device_names::named_for_display(&t, &known);
     let raw = format!("{e:#}");
-    let line = one_line(e);
-    let message = human_message(e);
+    let line = one_line(e).map(|l| shown(l.to_string()));
+    let message = shown(human_message(e));
     if json_mode() && !JSON_ANSWERED.swap(true, Ordering::SeqCst) {
         let mut v = json_error(kind, &message, Some(&raw));
         v["error"]["code"] = json!(json_code(e));
@@ -828,7 +852,7 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
         ui::critical(&format!("{} {line}", ui::error_label()));
         ui::debug(&format!("  cause: {raw}"));
     } else {
-        ui::critical(&format!("{} {}", ui::error_label(), error_with_causes(e)));
+        ui::critical(&format!("{} {}", ui::error_label(), shown(error_with_causes(e))));
     }
     kind.code()
 }
@@ -995,7 +1019,7 @@ mod tests {
     /// exit code does not depend on the wording.
     #[test]
     fn offline_is_6_and_unconfirmed_delivery_is_8() {
-        let off = err(ExitKind::Unreachable, crate::send_cmd::offline_message("laptop", std::time::Duration::from_secs(10)));
+        let off = err(ExitKind::Unreachable, crate::send_cmd::offline_message(&crate::device_names::DeviceAddr::new("laptop"), std::time::Duration::from_secs(10)));
         assert_eq!(classify(&off).code(), 6);
         let unconfirmed = err(
             ExitKind::Partial,
@@ -1063,6 +1087,7 @@ mod tests {
         for c in [
             "refusing to include deliberate remote authority in this invitation ceiling without --yes (non-interactive)",
             "refusing to shut down the daemon without --yes (non-interactive)",
+            "refusing to restart the daemon without --yes (non-interactive)",
         ] {
             assert_eq!(classify_text(c), ExitKind::Usage, "{c}");
             assert_eq!(classify_text(c).code(), 2, "{c}");
@@ -1086,24 +1111,24 @@ mod tests {
         // (the network verdict for a daemon that died starting), which are
         // up's codes. status's own codes are decided in one function,
         // status_exit_code, and asserted below.
-        let sources: [(&str, &str); 7] = [
+        let sources: [(&str, String); 7] = [
             (
                 "send",
-                concat!(
-                    include_str!("send_cmd.rs"),
-                    include_str!("send_cmd/policy.rs"),
-                    include_str!("send_cmd/spool.rs"),
-                    include_str!("send_cmd/wording.rs"),
-                    include_str!("send_report.rs"),
-                    include_str!("send_source.rs")
-                ),
+                [
+tunlion_source_scan::source!("send_cmd.rs"),
+tunlion_source_scan::source!("send_cmd/policy.rs"),
+tunlion_source_scan::source!("send_cmd/spool.rs"),
+tunlion_source_scan::source!("send_cmd/wording.rs"),
+tunlion_source_scan::source!("send_report.rs"),
+tunlion_source_scan::source!("send_source.rs")
+].concat(),
             ),
-            ("sync", include_str!("sync_cmd.rs")),
-            ("exec", include_str!("exec_send.rs")),
-            ("reach", include_str!("ping.rs")),
-            ("receive", include_str!("recv_cmd.rs")),
-            ("skill", include_str!("skill.rs")),
-            ("demo", include_str!("demo.rs")),
+            ("sync", tunlion_source_scan::source!("sync_cmd.rs")),
+            ("exec", tunlion_source_scan::source!("exec_send.rs")),
+            ("reach", tunlion_source_scan::source!("ping.rs")),
+            ("receive", tunlion_source_scan::source!("recv_cmd.rs")),
+            ("skill", tunlion_source_scan::source!("skill.rs")),
+            ("demo", tunlion_source_scan::source!("demo.rs")),
         ];
         for (verb, src) in sources {
             let allowed = verb_exit_codes(verb);

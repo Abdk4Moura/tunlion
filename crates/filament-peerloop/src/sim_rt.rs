@@ -95,6 +95,25 @@ where
     }
 }
 
+/// Execute a blocking operation that returns a `std::io::Result`. Under the
+/// simulation's inline-blocking mode it runs on the current thread, so the
+/// paused clock and task order do not depend on OS blocking-pool latency; in
+/// production (and outside inline mode) it uses `tokio::task::spawn_blocking`.
+pub async fn run_io<F, R>(f: F) -> std::io::Result<R>
+where
+    F: FnOnce() -> std::io::Result<R> + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(feature = "sim")]
+    if is_sim_blocking_inline() {
+        return f();
+    }
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
 #[cfg(feature = "sim")]
 thread_local! {
     static SIM_PRNG_STATE: std::cell::Cell<u64> =
@@ -183,6 +202,23 @@ thread_local! {
 }
 
 #[cfg(feature = "sim")]
+thread_local! {
+    static SIM_FLAP_PARAMS: std::cell::Cell<Option<crate::link_manager::FlapParams>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override the direct flap clock for one simulated world.
+#[cfg(feature = "sim")]
+pub fn set_sim_flap_params(params: Option<crate::link_manager::FlapParams>) {
+    SIM_FLAP_PARAMS.with(|cell| cell.set(params));
+}
+
+#[cfg(feature = "sim")]
+pub fn sim_flap_params() -> Option<crate::link_manager::FlapParams> {
+    SIM_FLAP_PARAMS.with(|cell| cell.get())
+}
+
+#[cfg(feature = "sim")]
 pub fn reset_sim_telemetry() {
     SIM_TELEMETRY.with(|cell| *cell.borrow_mut() = SimTelemetry::default());
 }
@@ -260,6 +296,20 @@ pub(crate) fn loop_charged_ms() -> u64 {
             .as_ref()
             .map_or(0, |t| t.load(std::sync::atomic::Ordering::Relaxed))
     })
+}
+
+/// Whether a simulated daemon's loop is being polled on this thread: its time
+/// is the sim clock's, and nothing the host's scheduler decides (a thread's
+/// CPU time) is an input to it.
+pub(crate) fn in_sim_loop() -> bool {
+    #[cfg(feature = "sim")]
+    {
+        SIM_LOOP_SCOPE.with(|cell| cell.borrow().is_some())
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        false
+    }
 }
 
 /// A future that marks every poll of `inner` as "the daemon loop is running on

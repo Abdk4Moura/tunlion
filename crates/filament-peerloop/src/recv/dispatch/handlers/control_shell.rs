@@ -56,6 +56,16 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// `Some("mount-open-ack") | Some("sync-open-ack") | Some("pty-open-ack")`.
+    pub(in crate::recv::dispatch) async fn on_stream_open_ack(&mut self, pid: String, v: Value) {
+        let RecvLoop { ref mut l2_muxes, .. } = *self;
+        if let Some(sid) = l2::wire_sid(&v) {
+            if let Some(mux) = l2_muxes.get(&pid) {
+                mux.on_stream_open_ack(sid, v).await;
+            }
+        }
+    }
+
     /// `Some("l2-close") | Some("l2-open")`.
     pub(in crate::recv::dispatch) async fn on_l2_frame(
         &mut self,
@@ -158,9 +168,14 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // The acceptor's refusal, whole: the client shows it, it is not a miss.
         let reply = json!({
             "ok": false,
+            "denied": true,
             "err": v["reason"].as_str().unwrap_or("shell bootstrap denied"),
+            "reason": v["reason"],
+            "code": v["code"],
+            "as": v["as"],
         });
         ports
             .daemon
@@ -226,6 +241,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut st,
             ref tx,
+            run: RunArgs { ref shell_user, .. },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -248,7 +264,7 @@ impl RecvLoop<'_> {
                 st.pending_proven.lock().unwrap().contains_key(&pid);
             let proven = conn
                 .link(&pid)
-                .map(|l| l.identity_binding == cap::BindingStrength::Proven)
+                .map(|l| l.is_proven())
                 .unwrap_or(false);
             if challenge_in_flight && !proven {
                 let rtx = tx.clone();
@@ -290,11 +306,23 @@ impl RecvLoop<'_> {
         });
         // The bootstrap only REPORTS: this device's ssh host keys (read, so the
         // initiator can pin them), the serving account and whether an sshd
-        // listens on the port `tunlion shell --ssh` will dial. Nothing is
+        // listens on the port `tunlion ssh` will dial. Nothing is
         // written: tunlion never edits authorized_keys or the sshd config.
         // The initiator's ssh authenticates with the user's own keys.
         let hostkeys = host.ssh_host_pubkeys();
-        let login = host.serving_user().unwrap_or_else(|| "root".into());
+        // The account ssh logs in as is the one resolver's answer, the same
+        // as for a shell or exec: refused with the lock named, never guessed.
+        let who = host.machine_label();
+        let login = match crate::shell::admit::login_for(&host.daemon_account(), v["as"].as_str(), &gate, shell_user, &who) {
+            Ok(l) => l.account,
+            Err(refusal) => {
+                log.say(&format!("l2: shell bootstrap refused: {device}: {}", refusal.reason));
+                let mut f = json!({ "type": "shell-bootstrap-deny", "reason": refusal.reason });
+                refusal.annotate(&mut f);
+                let _ = t.send_control(&f).await;
+                return Ok(Step::NextPass);
+            }
+        };
         let ssh_port = v["ssh_port"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
@@ -432,6 +460,34 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        #[cfg(feature = "sim")]
+        crate::sim::link_trace::record(crate::sim::LinkEvent::CloseReceived {
+            at_ms: filament_transport::clock::now_ms(),
+            uid: self.conn.my_uid.clone(),
+            pid: pid.clone(),
+            nonce: v["nonce"].as_str().map(str::to_string),
+            reason: crate::conn::PathRefusal::from_frame(&v)
+                .map(|r| r.wire().to_string())
+                .or_else(|| v["reason"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "link-revoked".to_string()),
+            source: event_source.map(|s| format!("{s:?}")),
+        });
+        if let Some(reason) = crate::conn::PathRefusal::from_frame(&v) {
+            let answer = l2::mux::answer_link_revoked(
+                self.l2_muxes.get(&pid),
+                self.conn.reply_transports(&pid, event_source),
+                &v,
+            ).await;
+            self.log.debug(&format!("path refusal from {pid} ({}): {}", reason.wire(), answer.describe()));
+            return Ok(Step::NextPass);
+        }
+        // The refusal carries the signed objects that cut this device, when the
+        // peer holds them: record them as gossip from that peer (the same
+        // verified insert), so this device knows its own standing and not only
+        // that a link closed.
+        if let Some(notice) = v.get("notice").filter(|n| n.is_object()) {
+            self.on_cut_notice(pid.clone(), notice.clone());
+        }
         let RecvLoop {
             ref log,
             ref mut conn,
@@ -447,6 +503,25 @@ impl RecvLoop<'_> {
             &v,
         )
         .await;
+        // The peer cut this device and said why: keep it where `status` and the
+        // verbs read refusals, so the person is told, not left with a dead link.
+        if let Some(why) = v["reason"].as_str().filter(|w| !w.is_empty()) {
+            let name = conn
+                .link(&pid)
+                .map(|l| crate::conn::refused_name(l, &pid))
+                .unwrap_or_else(|| pid.clone());
+            let code = v["code"].as_str().and_then(crate::refusal::Code::from_wire);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let owner = conn.refusal_owner(&pid, None);
+            let rule = v["rule"].as_str().filter(|r| !r.is_empty()).map(str::to_string);
+            let held = crate::conn::HeldRefusal::on(conn.link(&pid), None, why.to_string(), now, code)
+                .owned_by(owner)
+                .by_rule(rule);
+            conn.hold_refusal(name, held);
+        }
         log.debug(&format!(
             "link-revoked from {pid}: {} (nonce {})",
             answer.describe(),
@@ -499,6 +574,8 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) -> Result<Step> {
+        crate::test_hooks::latmark("exec acceptor-rx");
+        crate::test_hooks::exec_open_hold();
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
         if let Some(cut) = self.cut_key(&pid) {
@@ -545,6 +622,7 @@ impl RecvLoop<'_> {
                 &mut *parked_opens,
             )
             .await;
+        crate::test_hooks::latmark("exec acceptor-opened");
         let parked = !opened && self.parked_opens.len() > parked_before;
         if let Some(dk) = peer_dk {
             if opened {

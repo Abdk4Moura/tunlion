@@ -24,9 +24,9 @@ impl RecvLoop<'_> {
         // link; a paired device must still hold its record when the write runs.
         let who = conn
             .link(&pid)
-            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted)));
+            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted, crate::access_gate::peer_device_key(l))));
         match (conn.lan.clone(), who) {
-            (Some(svc), Some((name, sibling))) => {
+            (Some(svc), Some((name, sibling, key))) => {
                 // Answer a sibling once per link: our own hello may have
                 // reached it before it had proven us, and been dropped.
                 if sibling && conn.lan_hello_answered.insert(pid.clone()) {
@@ -41,17 +41,16 @@ impl RecvLoop<'_> {
                 store_lane.write("lan-hello learn", move || {
                     // Rechecked when the write runs: a record revoked since
                     // the hello arrived is not stored to.
-                    let paired = !host.device_record_revoked(&name)
-                        && (sibling
-                            || host
-                                .devices_load()
-                                .iter()
-                                .any(|(n, _)| n.eq_ignore_ascii_case(&name)));
+                    // By the key the link holds: a record's label can change,
+                    // and a record whose key no link has proven is no pairing.
+                    let paired = key.is_some_and(|k| {
+                        !host.pairing_revoked(&k) && (sibling || host.pairing_for_key(&k).is_some())
+                    });
                     let learned = paired && svc.learn(&name, &v);
                     StoreDone::LanLearned { pid, name, paired, learned }
                 });
             }
-            _ => log.debug(&format!("lan: hello from {pid} ignored (identity not proven)")),
+            _ => log.debug(&crate::liveness::lan_hello_ignored_line(&pid)),
         }
     }
 
@@ -69,49 +68,6 @@ impl RecvLoop<'_> {
         let _ = conn.on_promote_control(&pid, &v).await;
     }
 
-
-    /// `Some("reach-ping")`.
-    pub(in crate::recv::dispatch) async fn on_reach_ping(
-        &mut self,
-        pid: String,
-        v: Value,
-        event_source: Option<net::SourceId>,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        if let Some(t) = conn.transport_of(&pid) {
-            log.debug(&format!(
-                "reach-pong start pid={pid} incoming={event_source:?} outgoing={:?}",
-                t.source_id(),
-            ));
-            let result = t.send_control(&crate::daemon_ctl::liveness_pong(&v)).await;
-            log.debug(&format!("reach-pong sent pid={pid} result={result:?}"));
-        } else {
-            log.debug(&format!("reach-pong not sent pid={pid}: no current transport"));
-        }
-    }
-
-    /// `Some("reach-pong")`.
-    pub(in crate::recv::dispatch) async fn on_reach_pong(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Only THIS loop's registry, bound to the link the pong
-        // actually arrived on and the peer that link names. A pong
-        // on another engine's link cannot complete this probe.
-        ports.daemon.reach_pong(&conn, &pid, &v).await;
-    }
 
     /// `Some("brb")`.
     pub(in crate::recv::dispatch) fn on_brb(
@@ -304,7 +260,7 @@ impl RecvLoop<'_> {
         let Some(link) = self.conn.link(&pid) else {
             return;
         };
-        let Some(sender) = link.identity_device_pub.or_else(|| self.gossip_peer_key(&pid)) else {
+        let Some(sender) = self.gossip_peer_key(&pid) else {
             return;
         };
         // The fleet key the link proved the sender's certificate under; only
@@ -380,14 +336,37 @@ impl RecvLoop<'_> {
 
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
+        self.take_object_gossip(pid, v, false)
+    }
+
+    /// The signed objects a member sent with its refusal of this device
+    /// (`link-revoked` `notice`): taken for what they say about this device
+    /// alone ([`crate::access_store::cut_notice_takes`]), off the loop.
+    pub(in crate::recv::dispatch) fn on_cut_notice(&mut self, pid: String, v: Value) {
+        self.take_object_gossip(pid, v, true)
+    }
+
+    fn take_object_gossip(&mut self, pid: String, v: Value, cut_notice: bool) {
+        if let Some(line) = crate::access_store::gossip_trace_line("recv", &pid, &v) {
+            self.log.debug(&line);
+        }
         let Some(peer_key) = self.gossip_peer_key(&pid) else {
             return;
         };
         let Some(mut msg) = crate::access_store::GossipMsg::from_json(&v) else {
             return;
         };
+        // The peer spoke: a fingerprint sent to it before is worth sending again.
+        self.reads.gossip_sent_fp.remove(&pid);
         let mut rate_exempt_candidate: Option<Vec<u8>> = None;
-        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
+        let cache = self.reads.access_cache.clone();
+        let new_state = gossip_carries_new_state(&msg, &mut self.reads.gossip_last_fp, &pid, |objects| {
+            cache.carries_unheld(objects)
+        });
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid)
+            && !new_state
+            && !take_gossip_reply(&mut self.reads.gossip_owed, &pid)
+        {
             let Some(candidate) = self
                 .reads
                 .access_cache
@@ -441,8 +420,11 @@ impl RecvLoop<'_> {
                 }
                 let live: std::collections::BTreeMap<[u8; 32], u64> =
                     connected.iter().map(|(_, key)| (*key, now)).collect();
-                let (step, audit, _) =
-                    ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?;
+                let (step, audit, _) = if cut_notice {
+                    ps.apply_cut_notice(self_key.as_ref(), msg)?
+                } else {
+                    ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?
+                };
                 if ps.last_truncated_bytes() > 0 {
                     log.say(&format!(
                         "access store: trimmed {} trailing bytes in {}",
@@ -451,6 +433,15 @@ impl RecvLoop<'_> {
                     ));
                 }
                 let inserted = step.inserted.len();
+                let changed_decisions = crate::access_store::any_changes_decisions(ps.store(), &step.inserted);
+                // A redemption this gossip brought is enrolled here at once
+                // when this is an owner device (the key carried the consent).
+                if changed_decisions {
+                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                        log.say(&crate::authkey_access::owned_enrol_line(&dk));
+                    }
+                }
+                let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
                     let cuts = crate::access_store::all_cut_devices(
@@ -466,12 +457,7 @@ impl RecvLoop<'_> {
                         now,
                     );
                     let held = crate::access_store::held_hashes_from_store(ps.store());
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(
                             cuts.iter().copied().collect(),
@@ -495,6 +481,12 @@ impl RecvLoop<'_> {
                 } else {
                     Vec::new()
                 };
+                // The store on disk now holds what this message carried: the
+                // line a gate waits on (cli/tests/lib/access.sh
+                // access_store_reached) instead of polling the store.
+                if inserted > 0 {
+                    log.note(&format!("access store: {inserted} object(s) applied from {pid}"));
+                }
                 let tamper_alert = match audit {
                     Some(crate::access_store::HistoryAudit::Tampered { seq, kind }) => Some((
                         crate::access_store::device_id(&peer_key),
@@ -507,9 +499,11 @@ impl RecvLoop<'_> {
                     pid: pid.clone(),
                     outgoing,
                     inserted,
+                    changed_decisions,
                     newly_cut_devices,
                     tamper_alert,
                     propagate_to,
+                    covers,
                 })
             });
             match res {
@@ -531,7 +525,7 @@ impl RecvLoop<'_> {
         if !self.reads.access_cache.is_peer_cut(peer_key) {
             return false;
         }
-        drop_cut_link_on_bind(self.conn, pid, self.log.as_ref());
+        self.conn.cut_link(pid, None);
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(
             &self.ports,
@@ -621,6 +615,7 @@ impl RecvLoop<'_> {
         let transport = self.conn.transport_of(&pid);
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
         let admitter = self.reads.authkey_admitter.clone();
         self.reads.store_lane.write("auth-key proof", move || {
             let now = crate::access_store::now_utc_secs();
@@ -642,6 +637,12 @@ impl RecvLoop<'_> {
                 if reply.get("type").and_then(|x| x.as_str())
                     == Some(crate::authkey_access::AUTHKEY_ACK_TYPE)
                 {
+                    // An owned key's device is enrolled the moment its
+                    // redemption is recorded here, not on the next tick: every
+                    // member then counts it as the owner's at once.
+                    for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, Some(&self_key), now) {
+                        log.say(&crate::authkey_access::owned_enrol_line(&dk));
+                    }
                     let cuts = crate::access_store::all_cut_devices(
                         ps.store(),
                         Some(&self_key),
@@ -652,12 +653,7 @@ impl RecvLoop<'_> {
                         cuts.iter().copied().collect(),
                     ));
                     // The member just admitted is vouched for at once.
-                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                        ps.store(),
-                        Some(&self_key),
-                        ps.local_state(),
-                        now,
-                    )));
+                    cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                     newly_cut_devices = cuts;
                     let live: Vec<(String, [u8; 32])> = connected
                         .into_iter()
@@ -770,12 +766,7 @@ impl RecvLoop<'_> {
                     cuts.iter().copied().collect(),
                 ));
                 // The departed device is no longer vouched for.
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    Some(&self_key),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
                 newly_cut_devices = cuts;
                 let live: Vec<(String, [u8; 32])> = connected
                     .into_iter()
@@ -817,28 +808,75 @@ impl RecvLoop<'_> {
     }
 }
 
-pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
-    conn: &mut Conn,
-    pid: &str,
-    log: &dyn LogSink,
-) {
-    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-    refusal.annotate(&mut f);
-    let shown = conn.link(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
-    if conn.drop_link_after_refusal(pid, f) {
-        conn.cut_senders.push((pid.to_string(), shown));
-    }
-    log.say(&format!(
-        "closed the link to '{pid}': frozen or removed in access store (device revoked)"
-    ));
-}
-
 pub(in crate::recv::dispatch) fn check_peer_cut(
     access_cache: &crate::access_store::SharedAccessStore,
     peer_key: &[u8; 32],
 ) -> bool {
     access_cache.is_peer_cut(peer_key)
+}
+
+/// Whether a gossip message carries state this peer has not sent before: a
+/// fingerprint that differs from the last one this link sent (a change, or a
+/// member confirming one), or objects this store does not hold yet. Such a
+/// message is never held behind the gossip rate limit: a new owner-signed
+/// change's first push goes at once, and the limit applies only to repeated
+/// gossip of unchanged state. Records the fingerprint. `unheld` says whether
+/// an objects message carries anything not held here.
+pub(in crate::recv::dispatch) fn gossip_carries_new_state(
+    msg: &crate::access_store::GossipMsg,
+    last_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    pid: &str,
+    unheld: impl FnOnce(&[Vec<u8>]) -> bool,
+) -> bool {
+    use crate::access_store::GossipMsg;
+    match msg {
+        GossipMsg::Fingerprint { fp, .. } => last_fp.insert(pid.to_string(), *fp) != Some(*fp),
+        GossipMsg::Objects { objects, .. } => unheld(objects),
+        _ => false,
+    }
+}
+
+/// Whether to send `msg` to `pid`: a fingerprint this end already sent the
+/// link, unasked for, since the peer last said anything is not sent again
+/// (two store changes, or a change and an answered apply, pushed the same
+/// fingerprint twice and spent the peer's rate limit on repeats). Anything
+/// else goes, and is recorded. `heard_from` clears a link's entry. Pure.
+pub(in crate::recv::dispatch) fn gossip_worth_sending(
+    sent_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    pid: &str,
+    msg: &Value,
+) -> bool {
+    match crate::access_store::GossipMsg::from_json(msg) {
+        Some(crate::access_store::GossipMsg::Fingerprint { fp, want_fp: false, .. }) => {
+            sent_fp.insert(pid.to_string(), fp) != Some(fp)
+        }
+        _ => true,
+    }
+}
+
+/// Most replies a link can be owed: a bound on what an exchange this end
+/// opened lets the peer send past the rate limit.
+const GOSSIP_OWED_MAX: u32 = 64;
+
+/// This end sent `pid` a gossip message: the peer is owed one reply. Pure.
+pub(in crate::recv::dispatch) fn note_gossip_sent(owed: &mut HashMap<String, u32>, pid: &str) {
+    let n = owed.entry(pid.to_string()).or_insert(0);
+    *n = n.saturating_add(1).min(GOSSIP_OWED_MAX);
+}
+
+/// Whether a message from `pid` answers one this end sent it (and counts it
+/// answered). The rate limit is for unsolicited repeats: a reply to an
+/// exchange this end opened is never dropped by it, or the exchange stalls
+/// until the periodic round (a member's admission waited 10 s at the owner's
+/// other devices). One reply per message sent, so nothing is amplified. Pure.
+pub(in crate::recv::dispatch) fn take_gossip_reply(owed: &mut HashMap<String, u32>, pid: &str) -> bool {
+    match owed.get_mut(pid) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    }
 }
 
 pub(in crate::recv::dispatch) fn allow_gossip_rate(
@@ -981,6 +1019,12 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
             if res?.is_none() {
                 return Ok(Vec::new());
             }
+            // A record that changes no decision rides the periodic gossip
+            // tick (`object_gossip`); only a change of decisions is offered
+            // at once.
+            if !crate::access_store::changes_decisions(tunlion_objects::Kind::History) {
+                return Ok(Vec::new());
+            }
             let owner_peers: Vec<(String, [u8; 32])> = connected
                 .into_iter()
                 .filter(|(_, k)| {
@@ -1007,7 +1051,7 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
                 Vec::new()
             }
         };
-        StoreDone::GossipOutbound { messages }
+        StoreDone::Recorded { kind: tunlion_objects::Kind::History, messages }
     });
 }
 
@@ -1036,6 +1080,144 @@ pub(crate) fn resolve_peer_device_key(
     l3_verified_pub: Option<[u8; 32]>,
 ) -> Option<[u8; 32]> {
     identity_pub.or(l3_verified_pub)
+}
+
+#[cfg(test)]
+mod audit_record_tests {
+    use super::*;
+
+    /// The History record appended for every command the daemon serves is
+    /// audit only (`access_store::changes_decisions`): it does not make the
+    /// loop rebuild its facts. It did, after every warm exec: a full reread
+    /// of the store and the wanted files on the daemon that served it.
+    /// This device, with a key it signs with.
+    struct SigningHost {
+        dir: std::path::PathBuf,
+        key: tunlion_owner_proof::phrase::PhraseKey,
+    }
+
+    impl HostServices for SigningHost {
+        fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { crate::host::NoHost.pairings() }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+        fn rejoin_unwarned(&self) -> std::time::Duration { crate::host::NoHost.rejoin_unwarned() }
+        fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+        fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
+        fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn config_dir(&self) -> std::path::PathBuf { self.dir.clone() }
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { self.key.public_key().device_key() }
+        fn device_sign_bytes(&self, msg: &[u8]) -> Result<[u8; 64], String> { Ok(self.key.sign(msg)) }
+        fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
+    }
+
+    #[tokio::test]
+    async fn an_audit_record_does_not_make_the_facts_due() {
+        use crate::access_gate::test_store::TestMesh;
+        const PEER: [u8; 32] = [0x52; 32];
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let key = phrase.signing_key();
+        let me = key.public_key().device_key().unwrap();
+        let m = TestMesh::new(me, &[PEER]);
+        let mut ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        let objects = ps.store().iter().count();
+        drop(ps);
+        let host: Arc<dyn HostServices> = Arc::new(SigningHost { dir: m.dir.clone(), key });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lane = StoreLane::start(tx);
+        let cache = crate::access_store::SharedAccessStore::new();
+        let log: Arc<dyn LogSink> = Arc::new(crate::host::NoLog);
+        record_access_history_with(&host, &lane, &cache, &log, Vec::new(), PEER, "shell", "allowed");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("the job finished");
+        let done = lane.take_done();
+        let after = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().store().iter().count();
+        assert_eq!(after, objects + 1, "a History record was appended");
+        assert_eq!(done.len(), 1, "one result");
+        assert!(!done[0].marks_facts_due(), "an audit record made the loop's facts due");
+    }
+
+    /// Audit records applied from gossip change no decision: what a change
+    /// of decisions sets in motion on the loop (a revocation sweep, dialing
+    /// new members, the mesh's access refresh) is not set off by them. It
+    /// was, by any object inserted: a member's loop spent over its budget on
+    /// the History records gossiped to it during warm execs.
+    #[tokio::test]
+    async fn applied_audit_records_change_no_decision() {
+        use crate::access_gate::test_store::TestMesh;
+        const PEER: [u8; 32] = [0x53; 32];
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let key = phrase.signing_key();
+        let me = key.public_key().device_key().unwrap();
+        let m = TestMesh::new(me, &[PEER]);
+        let grant = m.grant(PEER, tunlion_objects::Verb::Shell);
+        let mut ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        ps.append_history(&me, crate::access_store::now_utc_secs(), PEER, "shell", "allowed", |msg| key.sign(msg).to_vec())
+            .unwrap()
+            .expect("a history record was appended");
+        let history: Vec<tunlion_objects::Hash> = ps
+            .store()
+            .iter()
+            .filter(|(_, s)| s.object.kind() == tunlion_objects::Kind::History)
+            .map(|(h, _)| *h)
+            .collect();
+        assert!(!history.is_empty());
+        assert!(!crate::access_store::any_changes_decisions(ps.store(), &history), "an audit record counted as a change of decisions");
+        assert!(crate::access_store::any_changes_decisions(ps.store(), &[grant]), "a grant is a change of decisions");
+        assert!(crate::access_store::any_changes_decisions(ps.store(), &[history[0], grant]));
+    }
+
+    /// Gossip that brought only audit records changed nothing the loop's
+    /// facts are drawn from for a decision: it does not make them due. It
+    /// did, after every gossip message applied, so each daemon rebuilt its
+    /// facts a dozen times per warm exec on a two-CPU runner.
+    #[test]
+    fn gossip_that_changed_no_decision_does_not_make_the_facts_due() {
+        let done = |changed_decisions| StoreDone::GossipApplied {
+            pid: "peer".into(),
+            outgoing: Vec::new(),
+            inserted: 1,
+            changed_decisions,
+            newly_cut_devices: Vec::new(),
+            tamper_alert: None,
+            propagate_to: Vec::new(),
+            covers: crate::access_store::PeerCovers::default(),
+        };
+        assert!(!done(false).marks_facts_due(), "audit-only gossip made the facts due");
+        assert!(done(true).marks_facts_due(), "a change of decisions makes the facts due");
+    }
+
+    /// The record changes no decision (`access_store::changes_decisions`):
+    /// it rides the periodic gossip tick and starts no round of its own. A
+    /// round per served exec (fingerprints, buckets, hashes, objects on both
+    /// ends) held the daemons' loops on a two-CPU runner.
+    #[tokio::test]
+    async fn an_audit_record_starts_no_gossip_round() {
+        use crate::access_gate::test_store::TestMesh;
+        const PEER: [u8; 32] = [0x52; 32];
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let key = phrase.signing_key();
+        let me = key.public_key().device_key().unwrap();
+        let m = TestMesh::new(me, &[PEER]);
+        let mut ps = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        let objects = ps.store().iter().count();
+        drop(ps);
+        let host: Arc<dyn HostServices> = Arc::new(SigningHost { dir: m.dir.clone(), key });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lane = StoreLane::start(tx);
+        let cache = crate::access_store::SharedAccessStore::new();
+        let log: Arc<dyn LogSink> = Arc::new(crate::host::NoLog);
+        record_access_history_with(&host, &lane, &cache, &log, vec![("owner-peer".to_string(), PEER)], PEER, "shell", "allowed");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("the job finished");
+        let done = lane.take_done();
+        let after = crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().store().iter().count();
+        assert_eq!(after, objects + 1, "a History record was appended");
+        assert_eq!(done.len(), 1, "one result");
+        let StoreDone::Recorded { messages, .. } = &done[0] else { panic!("not a record") };
+        assert!(messages.is_empty(), "an audit record started a gossip round with {} message(s)", messages.len());
+    }
 }
 
 #[cfg(test)]
@@ -1148,11 +1330,11 @@ mod tests {
     #[test]
     fn every_handler_cut_check_reads_the_wide_key_set() {
         let files = [
-            ("control.rs", include_str!("control.rs")),
-            ("channel_ready.rs", include_str!("channel_ready.rs")),
-            ("control_identity.rs", include_str!("control_identity.rs")),
-            ("control_shell.rs", include_str!("control_shell.rs")),
-            ("control_files.rs", include_str!("control_files.rs")),
+            ("control.rs", tunlion_source_scan::source!("control.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("channel_ready.rs")),
+            ("control_identity.rs", tunlion_source_scan::source!("control_identity.rs")),
+            ("control_shell.rs", tunlion_source_scan::source!("control_shell.rs")),
+            ("control_files.rs", tunlion_source_scan::source!("control_files.rs")),
         ];
         let mut sites = 0;
         for (name, text) in files {
@@ -1174,5 +1356,78 @@ mod tests {
         assert_eq!(resolve_peer_device_key(None, None), None);
         assert_eq!(resolve_peer_device_key(Some(member_key), None), Some(member_key));
         assert_eq!(resolve_peer_device_key(None, Some(member_key)), Some(member_key));
+    }
+}
+
+#[cfg(test)]
+mod gossip_limit_tests {
+    use super::*;
+    use crate::access_store::GossipMsg;
+
+    fn fp(byte: u8, want_fp: bool) -> GossipMsg {
+        GossipMsg::Fingerprint { root: [1; 32], fp: [byte; 32], count: 1, history_head: None, want_fp }
+    }
+
+    /// An owner change reaches a live member at once: with the link's gossip
+    /// budget spent, a fingerprint of NEW state (a change, or its confirming
+    /// ask) and objects not held here still pass, while repeated gossip of
+    /// unchanged state stays limited.
+    #[test]
+    fn a_new_change_passes_the_spent_gossip_limit_and_unchanged_state_does_not() {
+        let (mut rate, mut last) = (HashMap::new(), HashMap::new());
+        let admitted = |rate: &mut HashMap<String, (Instant, u32)>, last: &mut HashMap<String, tunlion_objects::Hash>, m: &GossipMsg, unheld: bool| {
+            let new_state = gossip_carries_new_state(m, last, "pid", |_| unheld);
+            allow_gossip_rate(rate, "pid") || new_state
+        };
+        for _ in 0..16 {
+            assert!(admitted(&mut rate, &mut last, &fp(1, false), false));
+        }
+        assert!(!admitted(&mut rate, &mut last, &fp(1, false), false), "unchanged state, budget spent: limited");
+        assert!(admitted(&mut rate, &mut last, &fp(2, true), false), "a changed fingerprint (the change's confirming ask) passes at once");
+        assert!(!admitted(&mut rate, &mut last, &fp(2, true), false), "the same fingerprint again is unchanged state");
+        let objs = GossipMsg::Objects { root: [1; 32], objects: vec![vec![0]] };
+        assert!(admitted(&mut rate, &mut last, &objs, true), "objects not held here pass");
+        assert!(!admitted(&mut rate, &mut last, &objs, false), "objects all held here are limited");
+    }
+}
+
+#[cfg(test)]
+mod gossip_owed_tests {
+    use super::*;
+
+    /// A peer's replies to the messages this end sent are not held behind the
+    /// rate limit; one each, and an unsolicited message gets none.
+    #[test]
+    fn a_reply_to_what_this_end_sent_is_owed_one_for_one() {
+        let mut owed = HashMap::new();
+        assert!(!take_gossip_reply(&mut owed, "p"), "nothing sent: unsolicited");
+        note_gossip_sent(&mut owed, "p");
+        note_gossip_sent(&mut owed, "p");
+        assert!(take_gossip_reply(&mut owed, "p"));
+        assert!(take_gossip_reply(&mut owed, "p"));
+        assert!(!take_gossip_reply(&mut owed, "p"), "one reply per message sent");
+        assert!(!take_gossip_reply(&mut owed, "q"), "per link");
+        for _ in 0..1000 {
+            note_gossip_sent(&mut owed, "p");
+        }
+        assert_eq!(owed["p"], GOSSIP_OWED_MAX, "bounded");
+    }
+
+    /// The same unasked fingerprint is sent a link once until the peer speaks;
+    /// a changed one, or one asking for the peer's, always goes.
+    #[test]
+    fn a_repeated_fingerprint_is_not_sent_until_the_peer_speaks() {
+        use crate::access_store::GossipMsg;
+        let fp = |b: u8, want_fp: bool| {
+            GossipMsg::Fingerprint { root: [0; 32], fp: [b; 32], count: 1, history_head: None, want_fp }.to_json()
+        };
+        let mut sent = HashMap::new();
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(1, false)));
+        assert!(!gossip_worth_sending(&mut sent, "p", &fp(1, false)), "a repeat");
+        assert!(gossip_worth_sending(&mut sent, "q", &fp(1, false)), "per link");
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(1, true)), "an ask always goes");
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(2, false)), "a change goes");
+        sent.remove("p");
+        assert!(gossip_worth_sending(&mut sent, "p", &fp(2, false)), "the peer spoke: again");
     }
 }

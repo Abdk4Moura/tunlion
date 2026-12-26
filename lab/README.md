@@ -174,7 +174,7 @@ You can drive the lab three ways: the **`lab` CLI** (`lab/lab`), the
 **Native `tunlion serve_tun` (L3) does not exist yet — building it is the whole
 point of this lab.** So the `tunlion` provider today is a **first
 approximation**: it tunnels the TUN's IP packets over an existing tunlion **L2
-forward/netcat stream** between two isolated tunlion identities.
+forward/nc stream** between two isolated tunlion identities.
 
 Datapath today (`a → b`):
 

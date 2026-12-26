@@ -30,11 +30,19 @@ pub struct Verdict {
     /// ended (UTC seconds), so the refusal says it ended rather than that
     /// there never was any. `None` otherwise.
     pub ended: Option<u64>,
+    /// With `ended`: the verb of the grant that ended, when the ask rested on
+    /// a verb's grant other than its own (a forward to a loopback port nothing
+    /// published rides the shell grant). The refusal names that grant, so its
+    /// remedy is that grant's. `None` otherwise.
+    pub ended_on: Option<tunlion_access::Verb>,
+    /// For a refusal by a never: that never's name, so the refusal can link
+    /// to the rule (`error.rule`). `None` otherwise.
+    pub rule: Option<tunlion_objects::Hash>,
 }
 
 impl Verdict {
     pub fn refused(reason: Reason) -> Self {
-        Verdict { allowed: false, reason, until: None, ended: None }
+        Verdict { allowed: false, reason, until: None, ended: None, ended_on: None, rule: None }
     }
 
     /// The refusal as one plain sentence for the initiator. Pure.
@@ -51,6 +59,7 @@ impl Verdict {
             Reason::Never => "switched off on this device",
             Reason::OwnerShell => "this is a primary device, and it opens a shell only to a device granted one on it",
             Reason::Lockdown => "this device is in lockdown",
+            Reason::Busy => crate::refusal::BUSY_REASON,
         };
         format!("{what} refused: {why}")
     }
@@ -540,6 +549,40 @@ pub fn lockdown() -> bool {
     })
 }
 
+/// Whether lockdown refuses `verb` now: every verb but files, and a port
+/// (`None`). The one rule for "lockdown refuses this"; the engine applies the
+/// same rule through `apply_lockdown`, and the places that cannot ask the
+/// engine (a live sync, a request being filed, temporary access before a
+/// store exists) ask here. A guard fails on a hand-written check.
+pub fn lockdown_refuses(verb: Option<tunlion_access::Verb>) -> bool {
+    lockdown() && verb != Some(tunlion_access::Verb::Files)
+}
+
+/// What becomes of a file offer the engine refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Refuse it, without asking anyone.
+    Decline,
+    /// Take it exactly when the person consented (`-y`, a code, a pair).
+    OnConsent,
+}
+
+/// The one rule for a person's consent over an engine refusal of a file offer.
+/// A daemon has nobody to ask; a frozen or removed device is never asked about;
+/// and this device's own `never files` switch is not something a consent flag
+/// lifts (the person switched it off here, for every sender). Every other
+/// refusal (no grant, an outsider, a mesh not heard from) is a sender nobody
+/// has said yes to, and the person present may. Pure.
+pub fn offer_after_refusal(reason: tunlion_access::Reason, daemon: bool, consent: bool) -> Offer {
+    use tunlion_access::Reason;
+    let _ = consent;
+    if daemon || matches!(reason, Reason::Freeze | Reason::Never) {
+        Offer::Decline
+    } else {
+        Offer::OnConsent
+    }
+}
+
 /// Moves whenever this device's lockdown changes.
 pub fn lockdown_generation() -> u64 {
     with_lock(|l| {
@@ -689,11 +732,23 @@ pub fn with_decider<R>(
             .flatten()
             .filter(|t| *t != tunlion_access::FOREVER)
             .map(|t| t.max(0) as u64);
-        let ended = (!allowed && reason == Reason::NoGrant)
+        // An owner device with no shell grant is refused as `OwnerShell`: a
+        // grant it held that ended is an end for it too.
+        let ended = (!allowed && matches!(reason, Reason::NoGrant | Reason::OwnerShell))
             .then(|| engine.ended_at(&me, &them, ask))
             .flatten()
             .map(|t| t.max(0) as u64);
-        Verdict { allowed, reason, until, ended }
+        let ended_on = ended.and_then(|_| match engine.basis(&me, &them, ask) {
+            Ask::Use(verb) if Ask::Use(verb) != *ask => Some(verb),
+            _ => None,
+        });
+        let rule = match (allowed, reason, ask) {
+            (false, Reason::Never, Ask::Use(verb)) => {
+                engine.never_rules(&me, &them, *verb).find_map(|n| crate::rules_view::name_of_never(store, n))
+            }
+            _ => None,
+        };
+        Verdict { allowed, reason, until, ended, ended_on, rule }
     })
 }
 
@@ -793,6 +848,61 @@ pub fn route_via_in(
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
+/// What the overlay gives a peer that announces itself: the one answer to "is
+/// this peer one of ours, and of which kind".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAdmission {
+    /// Not a member of this mesh (or this device is itself cut): no route.
+    NotMember,
+    /// A member that joined with a group key and nothing more: it is one of
+    /// the mesh, its announce is no refusal, but it gets no overlay route (a
+    /// temporary runner must not reach the owner's devices by address).
+    MemberNoRoute,
+    /// One of the owner's devices: an overlay route.
+    Route,
+}
+
+/// [`OverlayAdmission`] of `peer`, by the engine's kind of membership. Pure
+/// over a store snapshot.
+pub fn peer_overlay_in(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> OverlayAdmission {
+    // A device the owner removed or froze is itself outside the mesh: it has
+    // no members to route to, whoever it still holds a link to.
+    if access_store::standing_of(store, Some(self_key), local, self_key, clock_now).is_cut() {
+        return OverlayAdmission::NotMember;
+    }
+    use access_store::GossipPeerScope::{OwnerEnrolled, Outsider};
+    let scope = |who: &DeviceKey| access_store::classify_peer_scope(store, Some(self_key), local, who, clock_now);
+    match (scope(peer), scope(self_key)) {
+        (Outsider(_), _) => OverlayAdmission::NotMember,
+        // A route needs an owner's device on BOTH ends: a device that is
+        // itself only key-joined holds none, whoever it is linked to.
+        (OwnerEnrolled, OwnerEnrolled) => OverlayAdmission::Route,
+        _ => OverlayAdmission::MemberNoRoute,
+    }
+}
+
+/// [`peer_overlay_in`] against the store this device holds. No store, no
+/// device key or an unreadable store: not a member. `Err(StoreBusy)` when the
+/// store was not free: that is no answer.
+pub fn peer_overlay(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> std::result::Result<OverlayAdmission, StoreBusy> {
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return Ok(OverlayAdmission::NotMember) };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return Ok(OverlayAdmission::NotMember);
+    }
+    let now = host.now_secs();
+    if let Some(snap) = cache.decision_snapshot(&dir) {
+        return Ok(peer_overlay_in(&snap.store, &snap.local, &self_key, &peer, now));
+    }
+    match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+        Ok(peer_overlay_in(ps.store(), ps.local_state(), &self_key, &peer, now))
+    }) {
+        Ok(m) => Ok(m),
+        Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
+        Err(_) => Ok(OverlayAdmission::NotMember),
+    }
+}
+
 /// [`route_via_in`] against the store this device holds. No store or no
 /// authenticated key for `via`: not allowed.
 pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option<DeviceKey>, cidr: &str) -> bool {
@@ -846,7 +956,54 @@ pub fn decide_for(
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::NoChain))
+    // A busy store is refused as busy, in its own words: it says nothing about
+    // the peer, and "does not know yours" sent the owner after a sound enrolment.
+    decide_or_busy(host, cache, peer, ask, true).unwrap_or(Verdict::refused(Reason::Busy))
+}
+
+/// What the owner's grants say about the accounts `peer` may log in as for a
+/// shell here (see `tunlion_access::Engine::shell_cover`), read from the same
+/// snapshot a decision is. An unreadable store or no store covers nothing: the
+/// default account only, and the shell gate has already decided whether there
+/// is a shell at all.
+pub fn shell_cover_for(host: &dyn HostServices, cache: &SharedAccessStore, peer: Option<DeviceKey>) -> tunlion_access::ShellCover {
+    let none = tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    let (Some(peer), Some(self_key)) = (peer, host.device_pubkey_bytes()) else { return none };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return none;
+    }
+    let now = host.now_secs();
+    // The same store the admission decided over (see `decide_or_busy`).
+    if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
+        return shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now);
+    }
+    match cache.decision_snapshot(&dir) {
+        Some(snap) => shell_cover_in_at(&snap.store, &snap.local, &self_key, &peer, now),
+        None => cache
+            .with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+                Ok(shell_cover_in_at(ps.store(), ps.local_state(), &self_key, &peer, now))
+            })
+            .unwrap_or(none),
+    }
+}
+
+/// [`shell_cover_for`] over a held store. Pure.
+pub fn shell_cover_in_at(store: &Store, local: &LocalState, self_key: &DeviceKey, peer: &DeviceKey, clock_now: u64) -> tunlion_access::ShellCover {
+    let none = tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return none };
+    let me = access_store::device_id(self_key);
+    let mut b = access_store::bridge_store(
+        store,
+        Some(self_key),
+        local,
+        BTreeMap::from([(me.clone(), Ports::Any)]),
+        BTreeMap::from([(me.clone(), Interfaces { addrs: Vec::new(), subnets: Vec::new() })]),
+        overlay_prefixes(),
+        now,
+    );
+    apply_lockdown(&mut b.local, &me);
+    b.engine(now).shell_cover(&me, &access_store::device_id(peer))
 }
 
 /// A RECHECK of something already admitted, against the published
@@ -871,14 +1028,71 @@ fn decide_or_busy(
     ask: &Ask,
     admission: bool,
 ) -> std::result::Result<Verdict, StoreBusy> {
-    let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
+    decide_over(host, cache, peer, ask, admission, |v| v, |store, local, self_key, peer, now, own| {
+        decide_in_at(store, local, self_key, peer, ask, now, own)
+    })
+}
+
+/// A shell-class admission: the decision, and the accounts it covers when it
+/// allows, from one store snapshot and one translation of it for the engine
+/// ([`decide_with_cover_in_at`]). Deciding and then asking
+/// [`shell_cover_for`] translated the store twice on the daemon's loop for
+/// every open. A busy store is refused as busy, as [`decide_for`] refuses it.
+pub fn shell_decision_for(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+) -> (Verdict, tunlion_access::ShellCover) {
+    let none = || tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false };
+    decide_over(host, cache, peer, &use_ask(Verb::Shell), true, |v| (v, none()), |store, local, self_key, peer, now, _| {
+        decide_with_cover_in_at(store, local, self_key, peer, now)
+    })
+    .unwrap_or_else(|StoreBusy| (Verdict::refused(Reason::Busy), none()))
+}
+
+/// [`shell_decision_for`] over a held store. Pure.
+pub fn decide_with_cover_in_at(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> (Verdict, tunlion_access::ShellCover) {
+    access_store::with_bridge_memo(|| {
+        let verdict = decide_in_at(store, local, self_key, peer, &use_ask(Verb::Shell), clock_now, &OwnAddrs::default());
+        let cover = if verdict.allowed {
+            shell_cover_in_at(store, local, self_key, peer, clock_now)
+        } else {
+            tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false }
+        };
+        (verdict, cover)
+    })
+}
+
+/// The one way a daemon picks the store an access question is answered over
+/// (see the comments in the body), and the refusals made before any store is
+/// read; `decide` answers over the store picked, `refused` maps a refusal
+/// made before it.
+#[allow(clippy::type_complexity)]
+fn decide_over<R>(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+    ask: &Ask,
+    admission: bool,
+    refused: impl Fn(Verdict) -> R,
+    decide: impl FnOnce(&Store, &LocalState, &DeviceKey, &DeviceKey, u64, &OwnAddrs) -> R,
+) -> std::result::Result<R, StoreBusy> {
+    #[cfg(test)]
+    DECISIONS.with(|n| n.set(n.get() + 1));
+    let Some(peer) = peer else { return Ok(refused(Verdict::refused(Reason::NoChain))) };
     if locally_refused(host, &peer) {
-        return Ok(Verdict::refused(Reason::Freeze));
+        return Ok(refused(Verdict::refused(Reason::Freeze)));
     }
-    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(Verdict::refused(Reason::NoChain)) };
+    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(refused(Verdict::refused(Reason::NoChain))) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return Ok(Verdict::refused(Reason::NoChain));
+        return Ok(refused(Verdict::refused(Reason::NoChain)));
     }
     let now = host.now_secs();
     // Only a Route ask needs this host's addresses; enumerate them live.
@@ -890,21 +1104,54 @@ fn decide_or_busy(
     // snapshot (or a stale one) means this handle has not published
     // yet: open and reload here, which publishes for the next caller. In
     // the daemon that cold path is unreachable after startup.
+    // On the daemon, on any task, the decision is made over its loop's
+    // facts: the store as the shared reader holds it, refreshed every pass a
+    // write finished and every `FACTS_EVERY`, and before any access change
+    // made by another process is acknowledged (`access-sync`, which every
+    // command that changed the store sends before it returns). One way to
+    // decide, and it never waits on the store's lock or on a write queued
+    // behind it.
+    // Except an admission while ANOTHER process holds the store's lock: it
+    // may be writing a revoke or a freeze the daemon has not been told of
+    // (the access-sync it sends comes after the write). Refused at once,
+    // as busy: fail closed, bounded, and it never waits for the lock.
+    if admission && access_store::held_by_another_process(&dir) {
+        return Err(StoreBusy);
+    }
+    if let Some(ps) = crate::recv::store::loop_facts::decision_store(&dir) {
+        return Ok(decide(ps.store(), ps.local_state(), &self_key, &peer, now, &own));
+    }
     let snap = if admission && !cache.lock_free(&dir) {
         None
     } else {
         cache.decision_snapshot(&dir)
     };
     if let Some(snap) = snap {
-        return Ok(decide_in_at(&snap.store, &snap.local, &self_key, &peer, ask, now, &own));
+        return Ok(decide(&snap.store, &snap.local, &self_key, &peer, now, &own));
     }
+    let mut decide = Some(decide);
+    let mut answer = None;
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own))
+        if let Some(decide) = decide.take() {
+            answer = Some(decide(ps.store(), ps.local_state(), &self_key, &peer, now, &own));
+        }
+        Ok(())
     }) {
-        Ok(v) => Ok(v),
+        Ok(()) => Ok(answer.unwrap_or_else(|| refused(Verdict::refused(Reason::NoChain)))),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
-        Err(_) => Ok(Verdict::refused(Reason::NoChain)),
+        Err(_) => Ok(refused(Verdict::refused(Reason::NoChain))),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECISIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many access decisions the calling thread made.
+#[cfg(test)]
+pub(crate) fn decisions_in_thread() -> u64 {
+    DECISIONS.with(|n| n.get())
 }
 
 /// The access store was not free within `DECISION_WAIT`.
@@ -944,7 +1191,7 @@ fn object_verb(verb: Verb) -> tunlion_objects::Verb {
 
 /// The grant on `self_key` to `subject` for `verb`, as this device writes it.
 fn here_grant(self_key: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<u64>) -> tunlion_objects::Grant {
-    tunlion_objects::Grant {
+    tunlion_objects::Grant { accounts: None,
         intro: None,
         from: tunlion_objects::Grantee::Device(subject),
         verb: tunlion_objects::GrantVerb::Use(object_verb(verb)),
@@ -984,7 +1231,7 @@ pub fn held_until_in_dir(
     if !PersistentAccessStore::has_files(config_dir) {
         return None;
     }
-    let ps = PersistentAccessStore::open(config_dir).ok()?;
+    let ps = PersistentAccessStore::open_shared(config_dir).ok()?;
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
 }
@@ -1018,7 +1265,7 @@ pub fn may_serve_shells(config_dir: &std::path::Path, self_key: DeviceKey) -> bo
     if !PersistentAccessStore::has_files(config_dir) {
         return false;
     }
-    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
+    let Ok(ps) = PersistentAccessStore::open_shared(config_dir) else { return false };
     // An owner grant arrives inside a confirmed batch; look in those too.
     fn shell_grant_here(o: &tunlion_objects::Object, self_key: &DeviceKey) -> bool {
         match o {
@@ -1323,9 +1570,9 @@ pub(crate) mod test_store {
             };
             m.owner(Object::Genesis { cred });
             m.owner(Object::Mesh { window: 24 * 3600, until: None });
-            m.owner(Object::Enrol { device: me, until: None });
+            m.owner(Object::Enrol { device: me, until: None, name: None });
             for d in members {
-                m.owner(Object::Enrol { device: *d, until: None });
+                m.owner(Object::Enrol { device: *d, until: None, name: None });
             }
             PersistentAccessStore::open(&m.dir)
                 .unwrap()
@@ -1344,7 +1591,12 @@ pub(crate) mod test_store {
 
         /// An owner-signed grant on this device to `subject` for `verb`.
         pub(crate) fn grant(&self, subject: DeviceKey, verb: tunlion_objects::Verb) -> tunlion_objects::Hash {
-            self.owner(Object::Grant(Grant {
+            self.grant_as(subject, verb, None)
+        }
+
+        /// A shell grant that names accounts.
+        pub(crate) fn grant_as(&self, subject: DeviceKey, verb: tunlion_objects::Verb, accounts: Option<tunlion_objects::Accounts>) -> tunlion_objects::Hash {
+            self.owner(Object::Grant(Grant { accounts,
                 intro: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
@@ -1452,8 +1704,8 @@ mod tests {
             };
             m.owner(Object::Genesis { cred });
             m.owner(Object::Mesh { window: 24 * 3600, until: None });
-            m.owner(Object::Enrol { device: m.me, until: None });
-            m.owner(Object::Enrol { device: m.peer, until: None });
+            m.owner(Object::Enrol { device: m.me, until: None, name: None });
+            m.owner(Object::Enrol { device: m.peer, until: None, name: None });
             m
         }
         fn owner(&mut self, o: Object) {
@@ -1462,7 +1714,7 @@ mod tests {
             self.store.insert(&raw, &OwnerVerifier::tunlion()).unwrap();
         }
         fn grant(&mut self, verb: GrantVerb) {
-            self.owner(Object::Grant(Grant {
+            self.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(self.peer),
                 verb,
@@ -1480,11 +1732,166 @@ mod tests {
         access_store::now_utc_secs()
     }
 
+    /// Questions about an unchanged store, one after another and not inside
+    /// one listing (a daemon's gossip messages, admissions and listings),
+    /// translate it once; a new object, a moved local state or another
+    /// second translates it again and answers from what changed.
+    #[test]
+    fn an_unchanged_store_is_translated_once_across_questions() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let local = LocalState { last_heard: now(), ..LocalState::default() };
+        let at = now();
+        let ask = |m: &Mesh, local: &LocalState, at: u64| decide_in(&m.store, local, &m.me, &m.peer, &use_ask(Verb::Shell), at);
+        let before = access_store::bridges_in_process();
+        assert!(ask(&m, &local, at).allowed);
+        assert!(ask(&m, &local, at).allowed);
+        let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), &local, &m.peer, at);
+        assert_eq!(scope, access_store::GossipPeerScope::OwnerEnrolled);
+        assert_eq!(access_store::bridges_in_process() - before, 1, "three questions about one store translated it more than once");
+        // Something the answers are drawn from changed: translated again.
+        m.owner(Object::Freeze { device: m.peer });
+        assert!(!ask(&m, &local, at).allowed, "the freeze is seen");
+        let moved = LocalState { last_heard: at + 1, ..local.clone() };
+        let _ = ask(&m, &moved, at);
+        let _ = ask(&m, &local, at + 1);
+        assert_eq!(access_store::bridges_in_process() - before, 4, "each change translates once");
+    }
+
+    /// A held translation answers exactly as a fresh one, for every
+    /// question, before and after every kind of change: a grant revoked, a
+    /// device frozen, a never (signed, and this device's own), a group made
+    /// and a device tagged into a granted group, a departure (signed, heard
+    /// stamps, this device leaving), and the clock crossing a grant's end.
+    /// Randomized stores and change orders; each question is asked twice
+    /// over the held translations (the second reads a held one, which unit
+    /// tests also check against a fresh one on every use) and once with
+    /// none held.
+    #[test]
+    fn a_held_translation_answers_as_a_fresh_one_across_every_kind_of_change() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let sign = |m: &mut Mesh, o: Object| -> tunlion_objects::Hash {
+            let sk = m.phrase.signing_key();
+            let signed = Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec());
+            let h = signed.hash();
+            m.store.insert(&signed.encode(), &OwnerVerifier::tunlion()).unwrap();
+            h
+        };
+        let t0 = now();
+        let mut asked = 0usize;
+        for seed in 0..24u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed);
+            let mut m = Mesh::new();
+            let me = m.me;
+            let others: Vec<DeviceKey> = (0..2).map(|_| key()).collect();
+            for d in &others {
+                sign(&mut m, Object::Enrol { device: *d, until: None, name: None });
+            }
+            // Facts the translation itself judges at its time (not only the
+            // engine asked of it): a named device whose enrolment ends as the
+            // clock crosses, and a mesh whose own end may be crossed.
+            let ending = key();
+            sign(&mut m, Object::Enrol { device: ending, until: Some(t0 + 1), name: Some(format!("ending-{seed}")) });
+            if rng.below(2) == 0 {
+                sign(&mut m, Object::Mesh { window: 24 * 3600, until: Some(t0 + 1) });
+            }
+            let mut subjects = vec![m.peer, ending];
+            subjects.extend(others.iter().copied());
+            let verbs = [ObjVerb::Shell, ObjVerb::Files, ObjVerb::Folders];
+            let mut grants = Vec::new();
+            for _ in 0..(2 + rng.below(4)) {
+                let from = subjects[rng.below(subjects.len() as u64) as usize];
+                let verb = verbs[rng.below(3) as usize];
+                // Some end one or two seconds from now: the clock crosses them.
+                let until = match rng.below(3) {
+                    0 => None,
+                    1 => Some(t0 + 1),
+                    _ => Some(t0 + 2 + rng.below(3)),
+                };
+                grants.push(sign(&mut m, Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(from), verb: GrantVerb::Use(verb), target: Target::Device(me), until })));
+            }
+            let mut local = LocalState { last_heard: t0, ..LocalState::default() };
+            let mut at = t0;
+            let check = |m: &Mesh, local: &LocalState, at: u64, asked: &mut usize| {
+                for subject in &subjects {
+                    for verb in [Verb::Shell, Verb::Files, Verb::Folders] {
+                        let ask = use_ask(verb);
+                        let held = decide_in(&m.store, local, &m.me, subject, &ask, at);
+                        let again = decide_in(&m.store, local, &m.me, subject, &ask, at);
+                        let fresh = access_store::without_held_translations(|| decide_in(&m.store, local, &m.me, subject, &ask, at));
+                        assert_eq!(held, fresh, "seed {seed}: a held answer differs from a fresh one");
+                        assert_eq!(again, fresh, "seed {seed}: a held answer differs from a fresh one");
+                        *asked += 1;
+                    }
+                    let cover = shell_cover_in_at(&m.store, local, &m.me, subject, at);
+                    let fresh = access_store::without_held_translations(|| shell_cover_in_at(&m.store, local, &m.me, subject, at));
+                    assert_eq!(cover, fresh, "seed {seed}: a held cover differs from a fresh one");
+                    let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), local, subject, at);
+                    let fresh = access_store::without_held_translations(|| access_store::classify_peer_scope(&m.store, Some(&m.me), local, subject, at));
+                    assert_eq!(scope, fresh, "seed {seed}: a held scope differs from a fresh one");
+                }
+            };
+            check(&m, &local, at, &mut asked);
+            let mut kinds: Vec<u8> = (0..8).collect();
+            for i in (1..kinds.len()).rev() {
+                kinds.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            for kind in kinds {
+                let subject = subjects[rng.below(subjects.len() as u64) as usize];
+                match kind {
+                    0 => {
+                        let g = grants[rng.below(grants.len() as u64) as usize];
+                        sign(&mut m, Object::Revoke { grant: g });
+                    }
+                    1 => {
+                        sign(&mut m, Object::Freeze { device: subject });
+                    }
+                    2 => {
+                        sign(&mut m, Object::Never { who: Grantee::Device(subject), verb: ObjVerb::Files, on: Target::Device(me) });
+                    }
+                    3 => {
+                        local.never.insert("shell".into());
+                    }
+                    4 => {
+                        let group = tunlion_objects::test_group(&format!("g{seed}"));
+                        sign(&mut m, Object::GroupMake { group, name: format!("g{seed}") });
+                        sign(&mut m, Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Group(group), verb: GrantVerb::Use(ObjVerb::Folders), target: Target::Device(me), until: None }));
+                        sign(&mut m, Object::Tag { device: subject, group, nonce: [seed as u8; 16] });
+                    }
+                    5 => {
+                        sign(&mut m, Object::Left { device: subject, at });
+                        local.seen.insert(access_store::device_id(&subject), at);
+                    }
+                    6 => {
+                        local.departed_at = Some(at);
+                    }
+                    _ => {
+                        // The clock crosses a grant's end: asked in the same
+                        // second again, then in the next.
+                        check(&m, &local, at, &mut asked);
+                        at += 1;
+                    }
+                }
+                check(&m, &local, at, &mut asked);
+            }
+        }
+        assert!(asked > 1000, "{asked} questions");
+    }
+
     #[test]
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None, ended_on: None, rule: None });
         assert!(!m.ask(&use_ask(Verb::Folders)).allowed);
         assert!(!m.ask(&use_ask(Verb::Files)).allowed);
     }
@@ -1746,7 +2153,7 @@ mod tests {
         let mut m = Mesh::new();
         let end = now() + 3600;
         let (peer, me) = (m.peer, m.me);
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
@@ -1765,7 +2172,7 @@ mod tests {
         let local = LocalState { last_heard: now(), ..LocalState::default() };
         // `me` installs routes `peer` advertises.
         assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(me),
             verb: GrantVerb::Route(tunlion_objects::Prefix::new("10.0.0.0".parse().unwrap(), 8).unwrap()),
@@ -1818,7 +2225,7 @@ mod tests {
         // grant would look live forever, so the decision fails closed.
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
-        m.owner(Object::Grant(Grant {
+        m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
@@ -1843,9 +2250,9 @@ mod tests {
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
         let end = now() + 3600;
-        m.owner(Object::Never { device: me, verb: ObjVerb::Shell });
+        m.owner(Object::Never { who: tunlion_objects::Grantee::All, verb: ObjVerb::Shell, on: tunlion_objects::Target::Device(me) });
         m.owner(Object::Exception { device: me, subject: peer, verb: ObjVerb::Shell, until: Some(end) });
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None, ended_on: None, rule: None });
     }
 
     #[test]
@@ -1857,7 +2264,7 @@ mod tests {
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
         for (a, l) in [("0.0.0.0", 0), ("::", 0)] {
-            m.owner(Object::Grant(Grant {
+            m.owner(Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Route(tunlion_objects::Prefix::new(a.parse().unwrap(), l).unwrap()),
@@ -1932,6 +2339,178 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// On the daemon's loop an admission decides over the loop's facts and
+    /// never waits for the store: a write holding the store's lock (the
+    /// history record of an exec it admitted, a liveness stamp) does not make
+    /// the next exec-open wait. It waited up to `DECISION_WAIT`, which was
+    /// every outlier of a warm exec on a busy disk.
+    #[tokio::test]
+    async fn an_admission_on_the_loop_does_not_wait_for_the_store() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x41; 32];
+        const PEER: [u8; 32] = [0x42; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.want_store(&m.dir);
+        facts.refresh();
+        let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
+        let (v, took) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let at = std::time::Instant::now();
+            let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+            (v, at.elapsed())
+        })
+        .await;
+        drop(held);
+        assert!(v.allowed, "admitted over the loop's facts");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
+    }
+
+    /// A write the daemon makes through its cache (an approval's grant,
+    /// signed on the loop) is decided over by the next admission or approval.
+    /// The loop's facts held the store as of their last refresh, so an
+    /// approval just after another read no grant at all: approving 30m under a
+    /// 1d end signed a new 30m grant instead of saying nothing changed.
+    #[tokio::test]
+    async fn a_write_through_the_cache_is_decided_over_at_once() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x45; 32];
+        const PEER: [u8; 32] = [0x46; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
+        let sk = m.phrase.signing_key();
+        let grant = Object::Grant(Grant { accounts: None,
+            intro: None,
+            from: Grantee::Device(PEER),
+            verb: GrantVerb::Use(ObjVerb::Shell),
+            target: Target::Device(ME),
+            until: None,
+        });
+        let signed = Signed::sign(grant, sk.public_key(), |b| sk.sign(b).to_vec());
+        let (before, after) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let before = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed;
+            cache
+                .with_store_within(&m.dir, access_store::DECISION_WAIT, |ps| {
+                    ps.insert_signed(&signed).map(|_| ()).map_err(|e| anyhow::anyhow!(e.to_string()))
+                })
+                .unwrap();
+            (before, decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)).allowed)
+        })
+        .await;
+        assert!(!before, "no grant yet");
+        assert!(after, "the grant written through the cache was not decided over");
+    }
+
+    /// While ANOTHER process holds the store's lock it may be writing a
+    /// change (a revoke, a freeze) the daemon has not been told of yet: an
+    /// admission then refuses at once rather than admit on the facts from
+    /// before it. Fail closed, bounded, and it never waits for the lock. (The
+    /// daemon's own writes hold the lock too, and do not stop admissions:
+    /// `an_admission_on_the_loop_does_not_wait_for_the_store`.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_admission_while_another_process_holds_the_lock_refuses_at_once() {
+        use super::test_store::TestMesh;
+        use std::io::BufRead;
+        const ME: [u8; 32] = [0x47; 32];
+        const PEER: [u8; 32] = [0x48; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
+        let lock = m.dir.join("access").join("access.lock");
+        // One process holds the lock and is the one killed (flock(1) would
+        // leave its command holding the inherited descriptor).
+        let mut holder = crate::process::command("sh")
+            .arg("-c")
+            .arg("exec 9>\"$0\"; flock 9; echo held; exec sleep 60")
+            .arg(&lock)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh and flock(1)");
+        let mut line = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "held");
+        let (v, took) = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            let at = std::time::Instant::now();
+            let v = decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell));
+            (v, at.elapsed())
+        })
+        .await;
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(!v.allowed, "admitted while another process held the store's lock");
+        assert!(took < std::time::Duration::from_millis(500), "the refusal waited {took:?}");
+        let v = crate::recv::store::loop_facts::scope(facts.clone(), async {
+            decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell))
+        })
+        .await;
+        assert!(v.allowed, "admitted again once the lock is free");
+    }
+
+    /// An admission made off the loop on the daemon (the exec-open and
+    /// pty-open of a warm link are decided on their own tasks) decides over
+    /// the same facts and does not wait for the store either. It waited up
+    /// to `DECISION_WAIT` behind the history record of the exec before it.
+    #[tokio::test]
+    async fn an_admission_off_the_loop_on_the_daemon_does_not_wait_for_the_store() {
+        use super::test_store::TestMesh;
+        const ME: [u8; 32] = [0x43; 32];
+        const PEER: [u8; 32] = [0x44; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME };
+        let cache = SharedAccessStore::new();
+        let facts = crate::recv::store::loop_facts::LoopFacts::new();
+        facts.serve_decisions(&m.dir);
+        facts.refresh();
+        let held = access_store::AccessLock::acquire(&m.dir.join("access").join("access.lock")).unwrap();
+        let at = std::time::Instant::now();
+        let v = tokio::task::spawn_blocking(move || decide_for(&host, &cache, Some(PEER), &use_ask(Verb::Shell)))
+            .await
+            .unwrap();
+        let took = at.elapsed();
+        drop(held);
+        assert!(v.allowed, "admitted over the daemon's facts");
+        assert!(took < std::time::Duration::from_millis(100), "the admission waited {took:?} for the store");
+    }
+
+    /// Time alone changes a standing only where an enrolment ends:
+    /// `standings_until` says the earliest such end among the keys asked
+    /// about, and at that moment the key is no longer in the mesh.
+    #[test]
+    fn standings_hold_until_the_earliest_enrolment_end() {
+        use super::test_store::TestMesh;
+        use crate::access_store::{standings_until, PersistentAccessStore, Standing};
+        const ME: [u8; 32] = [0x45; 32];
+        const FOREVER_M: [u8; 32] = [0x46; 32];
+        const BOUNDED: [u8; 32] = [0x47; 32];
+        const STRANGER: [u8; 32] = [0x48; 32];
+        let m = TestMesh::new(ME, &[FOREVER_M]);
+        let now = access_store::now_utc_secs();
+        m.owner(tunlion_objects::Object::Enrol { device: BOUNDED, until: Some(now + 3600), name: None });
+        let ps = PersistentAccessStore::open(&m.dir).unwrap();
+        let keys = [ME, FOREVER_M, BOUNDED, STRANGER];
+        let (at_now, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys, now);
+        assert_eq!(at_now, vec![Standing::InMesh, Standing::InMesh, Standing::InMesh, Standing::Outside]);
+        assert_eq!(until, Some(now + 3600), "the bounded enrolment's end");
+        let (after, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys, now + 3600);
+        assert_eq!(after[2], Standing::Outside, "lapsed at its end");
+        assert_eq!(until, None, "nothing left that ends");
+        let (unbounded, until) = standings_until(ps.store(), Some(&ME), ps.local_state(), &keys[..2], now);
+        assert_eq!(unbounded, vec![Standing::InMesh, Standing::InMesh]);
+        assert_eq!(until, None);
+    }
+
     #[test]
     fn no_store_refuses() {
         // A host with no access store (NoHost has no config dir) refuses a
@@ -1952,7 +2531,7 @@ mod may_serve_shells_tests {
     const PEER: [u8; 32] = [0x32; 32];
 
     fn shell_grant() -> Object {
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(PEER),
             verb: GrantVerb::Use(Verb::Shell),
@@ -2026,7 +2605,7 @@ mod introduction_tests {
         /// A grant this device signs by hand (an older build, or a bug), made
         /// under `intro` with its own `until`.
         fn grant_under(&self, subject: DeviceKey, verb: ObjVerb, intro: Option<tunlion_objects::Hash>, until: Option<u64>) {
-            let g = Object::Grant(Grant {
+            let g = Object::Grant(Grant { accounts: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
                 target: Target::Device(self.me),
@@ -2146,4 +2725,19 @@ mod introduction_tests {
         assert!(!d.ask(&browser, Verb::Folders, t + 3601).allowed);
         assert!(introduce_in(&mut d.store(), d.me, &d.sign(), d.me, t + 1, &[Verb::Shell]).is_err(), "no self pair");
     }
+
+    /// Consent lifts a refusal for want of a grant, never this device's own
+    /// `never files`, a freeze, or a daemon with nobody to ask.
+    #[test]
+    fn consent_lifts_a_missing_grant_and_nothing_the_person_switched_off() {
+        use tunlion_access::Reason::*;
+        for r in [NoGrant, NoChain, Outsider, FailClosed, Cascade] {
+            assert_eq!(offer_after_refusal(r, false, true), Offer::OnConsent, "{r:?}");
+        }
+        for r in [Freeze, Never] {
+            assert_eq!(offer_after_refusal(r, false, true), Offer::Decline, "{r:?}");
+        }
+        assert_eq!(offer_after_refusal(NoGrant, true, true), Offer::Decline, "a daemon asks nobody");
+    }
 }
+

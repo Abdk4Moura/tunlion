@@ -1,0 +1,8 @@
+{
+ "ok": false,
+ "error": {
+  "code": "denied",
+  "exit": 4,
+  "message": "refused: that rule was signed by another device and needs owner proof (tunlion pending confirm)"
+ }
+}

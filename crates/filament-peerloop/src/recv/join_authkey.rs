@@ -76,16 +76,8 @@ pub async fn join_with_authkey(
     let mut sess = Session::new(display_name, &join_uid());
     sess.room = Some(format!("akjoin-{}", crate::secret::fresh_secret()));
     sess.channels = vec![ak_chan.clone()];
-    sess.emit(
-        &sio,
-        "join",
-        json!({
-            "room": sess.room.as_ref().expect("room set above"),
-            "name": display_name,
-            "uid": sess.uid,
-        }),
-    )
-    .await;
+    let room = sess.room.clone().expect("room set above");
+    sess.join(&sio, &room).await;
     sess.emit(&sio, "subscribe", json!({ "channels": [ak_chan] }))
         .await;
 
@@ -167,6 +159,7 @@ pub async fn join_with_authkey(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
             }
             Ev::Synced(v) => {
                 if let Some(roster) = sess.on_synced(&v) {

@@ -294,6 +294,50 @@ pub fn partner_for(
     }
 }
 
+/// Who may run this send's code ceremony. Decided per PAKE message.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PakePartner {
+    /// From the peer already running our ceremony: feed it.
+    Ours,
+    /// The first peer to open OUR ceremony: it becomes the partner.
+    Latch,
+    /// Anyone else: ignore it entirely. It may not feed, latch or abort.
+    NotOurs,
+}
+
+/// Concurrent `send --code` on one device share the sender's auto room (the
+/// server moves a claimer into its creator's CURRENT room), so a receiver that
+/// claimed another code meets this sender as well and runs its ceremony here.
+/// The sender used to latch whoever spoke first and abort the whole transfer on
+/// that peer's (necessarily) failed confirmation: code 2's sender refused its
+/// own, never-claimed code, and code 1's sender could lock onto code 2's
+/// receiver. A message is ours when it names our nameplate (`np`), or, from a
+/// build that names none, once our code has actually been claimed. Only a
+/// `pake-msg` opens a ceremony; a confirm cannot come first. Pure.
+pub fn pake_partner(
+    latched: Option<&str>,
+    from: &str,
+    is_msg: bool,
+    addressed: Option<bool>,
+    code_claimed: bool,
+) -> PakePartner {
+    match latched {
+        Some(p) if p == from => PakePartner::Ours,
+        Some(_) => PakePartner::NotOurs,
+        None => {
+            let ours = match addressed {
+                Some(mine) => mine,
+                None => code_claimed,
+            };
+            if ours && is_msg {
+                PakePartner::Latch
+            } else {
+                PakePartner::NotOurs
+            }
+        }
+    }
+}
+
 /// Is this PAKE payload for the ceremony on `nameplate`? `Some(true)` when the
 /// payload names our nameplate, `Some(false)` when it names a DIFFERENT one
 /// (another code's ceremony sharing the room: never ours to answer or to fail
@@ -1093,36 +1137,6 @@ pub fn build_identity_expose(
     Some(json!({"type": "identity-expose", "v": 2, "nonce": hex::encode(n), "sealed": hex::encode(sealed)}))
 }
 
-// PROTOCOL LITERAL: frozen, do not rename (sealed body of identity-expose-ack).
-const EXPOSE_ACK_PLAIN: &str = "tunlion-identity-expose-ack-v1:";
-
-/// The acknowledgement of the peer's `identity-expose` whose nonce is `of`,
-/// sealed under this ceremony's key so only the peer can read it and the
-/// server cannot make one up. Built once per pairing.
-pub fn seal_expose_ack(k: &[u8], of: &str) -> Option<Value> {
-    let (n, sealed) = filament_id::seal_plaintext(
-        &filament_id::sealing_key_from_k(k),
-        format!("{EXPOSE_ACK_PLAIN}{of}").as_bytes(),
-    )
-    .ok()?;
-    Some(json!({
-        "type": crate::expose::ACK_TYPE,
-        "v": 1,
-        "nonce": hex::encode(n),
-        "sealed": hex::encode(sealed),
-    }))
-}
-
-/// Open an `identity-expose-ack`: the nonce of the frame it acknowledges, or
-/// `None` when it does not open under this ceremony's key.
-pub fn open_expose_ack(k: &[u8], data: &Value) -> Option<String> {
-    let nonce: [u8; 12] = hex::decode(data["nonce"].as_str()?).ok()?.as_slice().try_into().ok()?;
-    let sealed = hex::decode(data["sealed"].as_str()?).ok()?;
-    let plain = filament_id::open_sealed(&filament_id::sealing_key_from_k(k), &nonce, &sealed).ok()?;
-    String::from_utf8(plain).ok()?.strip_prefix(EXPOSE_ACK_PLAIN).map(str::to_string)
-}
-
-
 #[cfg(test)]
 pub(crate) fn confirm_pair(a: &mut Ceremony, a_fps: (&str, &str), b: &mut Ceremony, b_fps: (&str, &str)) {
     let (first, first_fps, second, second_fps) = if a.k().is_some() { (a, a_fps, b, b_fps) } else { (b, b_fps, a, a_fps) };
@@ -1243,7 +1257,7 @@ mod tests {
         let mut stripped = root.clone();
         stripped.spec.shell_as_root = false;
         assert_eq!(review.review_revision(stripped, root_sig, now).err(), Some(AccessError::InvalidProof));
-        let revised = review.review_revision(root, root_sig, now).unwrap();
+        let Ok(crate::access::Revision::Review(revised)) = review.review_revision(root, root_sig, now) else { panic!("an in-time revision is reviewed") };
         assert!(revised.snapshot().spec.shell_as_root, "a signed revision that adds root reaches the guest's review");
     }
 
@@ -2098,4 +2112,31 @@ mod tests {
         assert_eq!(b.confirmed_fingerprints(), Some(B_FPS));
         assert!(!b.confirmed_transport(b_view.0, b_view.1));
     }
+}
+
+#[cfg(test)]
+mod pake_partner_tests {
+    use super::*;
+
+    #[test]
+    fn another_codes_receiver_never_runs_this_ceremony() {
+        // Run B: code 2's sender, never claimed, met code 1's receiver in the
+        // shared room. Tagged with code 1's nameplate: not ours.
+        assert_eq!(pake_partner(None, "r1", true, Some(false), false), PakePartner::NotOurs);
+        // Even after our code is claimed, a message for another nameplate is
+        // not ours (Run A: code 1's sender latched code 2's receiver).
+        assert_eq!(pake_partner(None, "r2", true, Some(false), true), PakePartner::NotOurs);
+        // Our claimer's tagged message opens the ceremony.
+        assert_eq!(pake_partner(None, "r1", true, Some(true), true), PakePartner::Latch);
+        assert_eq!(pake_partner(None, "r1", true, Some(true), false), PakePartner::Latch);
+        // An untagged build counts only once our code was claimed.
+        assert_eq!(pake_partner(None, "r1", true, None, false), PakePartner::NotOurs);
+        assert_eq!(pake_partner(None, "r1", true, None, true), PakePartner::Latch);
+        // A confirm cannot open a ceremony.
+        assert_eq!(pake_partner(None, "r1", false, Some(true), true), PakePartner::NotOurs);
+        // Once latched: only that peer, and nobody else, even with our tag.
+        assert_eq!(pake_partner(Some("r1"), "r1", false, Some(true), true), PakePartner::Ours);
+        assert_eq!(pake_partner(Some("r1"), "r2", true, Some(true), true), PakePartner::NotOurs);
+    }
+
 }

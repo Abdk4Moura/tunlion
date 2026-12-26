@@ -40,11 +40,23 @@ mod signed;
 mod store;
 
 pub use object::*;
+#[cfg(feature = "hash-count")]
+pub use signed::hash_count;
 pub use signed::{Alg, Ed25519, PublicKey, Signed, Verifier, MAX_OBJECT, OBJECT_DOMAIN, VERSION};
 pub use store::{Inserted, Ref, Store};
 
 use cbor::Value;
 use signed::sha256;
+
+/// A group id fixed by a name, for tests and fixtures only: the product makes
+/// ids at random ([`Object::GroupMake`]).
+#[doc(hidden)]
+pub fn test_group(name: &str) -> GroupId {
+    let h = sha256(&[name.as_bytes()]);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&h[..16]);
+    id
+}
 
 pub const REDEEM_DOMAIN: &[u8] = b"tunlion/redeem/v1\0";
 pub const AUTHKEY_SEED_DOMAIN: &[u8] = b"tunlion/authkey-seed/v1\0";

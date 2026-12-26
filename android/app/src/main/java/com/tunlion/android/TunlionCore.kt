@@ -7,8 +7,16 @@ package com.tunlion.android
 interface TunlionCore {
     fun status(): CoreStatus
     suspend fun refresh(): CoreStatus
+    /** The core's VPN interface plan; null until the core has this phone's identity. */
+    suspend fun vpnPlan(): CoreVpnPlan? = null
+    /** Choose an exit node by device name, or clear it with null. Core decides the routes. */
+    suspend fun setExitNode(name: String?): CoreResult =
+        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build has no VPN")
     suspend fun prepareIdentity(): String
-    suspend fun confirmIdentity(phrase: String): CoreResult
+    /** A servable name for this phone to start from, from the core. The person may edit it. */
+    suspend fun suggestDeviceName(): String = ""
+    /** Save the identity; [name] is the name the person gave this phone, which the core checks and records. */
+    suspend fun confirmIdentity(phrase: String, name: String): CoreResult
     fun discardIdentity()
     suspend fun start(): CoreResult
     suspend fun stop(): CoreResult
@@ -18,7 +26,7 @@ interface TunlionCore {
      * for itself where the ceremony asks; [joinAs] is the person's choice
      * at join time (null where the credential decides).
      */
-    suspend fun joinCode(code: String, name: String, joinAs: JoinAs?): CoreJoinOutcome =
+    suspend fun joinCode(code: String, name: String): CoreJoinOutcome =
         CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED,
             "Joining with a code is not available in this build yet. Nothing was joined."))
     suspend fun receiveCode(code: String): CoreResult
@@ -26,42 +34,18 @@ interface TunlionCore {
     suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult
     /**
      * Join with the exact bytes the core previewed. Blocking work runs off the main thread.
-     * A signed own-device invitation returns the core's consent question, which the UI must
-     * put to this phone's person before anything else (see [answerOwner]).
+     * A signed own-device invitation returns the core's one `joining_line`, shown as information:
+     * the join is the person's consent, so nothing is asked.
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
     /** Whether [joinWithKey] joins in this build. The join screen still recognises a key when it doesn't, and says so. */
     val canJoinWithKey: Boolean get() = false
     /**
-     * Whether the core takes "One of my devices" or "Temporary" for a code or a key join. Until it
-     * does, the join screen doesn't offer the choice: offering one the core ignores would be a lie.
-     */
-    val joinAsChoice: Boolean get() = false
-    /**
-     * A key join as the person chose ([joinAsChoice]). One of my devices joins as a temporary
-     * member and asks the owner: the outcome is [CoreJoinOutcome.AwaitingApproval], then poll
-     * [joinApproval]. Until a core takes the choice, the key alone decides.
-     */
-    suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome = joinWithKey(key, name)
-    /** Where this phone's ask to be one of the owner's devices stands; null when it never asked. Local. */
-    suspend fun joinApproval(): CoreJoinApproval? = null
-    /**
      * Join a mesh with a join key (`tlk_...`), given as bytes so the caller's copy can be wiped.
-     * The same outcome as [joinInvitation]; a key join never carries an owner question.
+     * The same outcome as [joinInvitation].
      */
     suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome =
         CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't join with a key"))
-    /**
-     * The person's answer to the join's consent question, bound to that join by its
-     * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything
-     * else, including leaving the screen, is a no.
-     */
-    suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer
-    /**
-     * A join's owner question still waiting for the person (the app was closed, or failed,
-     * after the join): the app asks it again on launch. Null when nothing is waiting.
-     */
-    suspend fun pendingOwnerConsent(): CorePendingConsent? = null
     /** One device's typed local policy. Local read only; no network work. */
     suspend fun devicePolicy(name: String): CoreDevicePolicyResult
     /** Remove one device record on this phone. The core writes the key block first. Local only. */
@@ -77,8 +61,6 @@ interface TunlionCore {
     suspend fun sendFiles(deviceId: String?, files: List<android.net.Uri>, onCode: (String) -> Unit): CoreResult
     /** Whether [probe] reads a real link in this build. The UI offers "Check connection" only when it does. */
     val canProbe: Boolean get() = false
-    /** The design demo's sample consent question (debug builds only); null in every real core. */
-    val demoConsentQuestion: String? get() = null
     /** One look at the running engine's link to a device (route, rtt), never a new connection. */
     suspend fun probe(name: String): CoreProbe = CoreProbe.Unavailable
     /** What the core knows about a device beyond its policy: addresses, kind, keys. Null when it knows nothing more. */
@@ -92,6 +74,8 @@ interface TunlionCore {
     suspend fun waitInvite(): CoreInviteEnd = CoreInviteEnd.Expired
     /** Take the current code back so it can never be claimed (Stop sharing). Who joined keeps their access. */
     suspend fun endInvite() = Unit
+    /** The person's answer to [CoreInviteEnd.Asking]: yes signs the device in with the owner key, no adds nothing. */
+    suspend fun answerInvite(yes: Boolean) = Unit
     /** Where this phone's security chip stands as an owner key. The core decides; local read only. */
     suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.UNAVAILABLE
     /**
@@ -129,11 +113,35 @@ interface TunlionCore {
     suspend fun ownerAskHistory(utcOffsetMinutes: Int): List<CoreOwnerAskHistoryRow> = emptyList()
     /** The flood row's freeze, signed with this phone's owner key. Returns the core's result line. */
     suspend fun ownerFreezeDevice(deviceKey: String): String? = null
+    /** The core's screen for an owner action (remove, rename, freeze...). Signs nothing. */
+    suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
+        CoreOwnerActionResult.Failed("this build can't do owner actions")
+    /** The owner actions the core offers for a device, by its key: the page shows exactly these. */
+    suspend fun ownerActionsFor(deviceKey: String): Set<CoreOwnerActionKind> = emptySet()
+    /** The grants the core lists, for a revoke to pick from. */
+    suspend fun ownerGrants(): List<CoreOwnerGrant> = emptyList()
+    /** The one answer: consent and the kept items. The chip key signs once. Returns the core's result lines. */
+    suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
+        CoreOwnerActionResult.Failed("this build can't do owner actions")
     /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
     suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
     /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
     suspend fun answerRequest(id: String, accept: Boolean): CoreResult =
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "requests are not linked in this build")
+
+    // Groups and rules (access brief, section 6): the same JSON the CLI's `--json` prints, read by
+    // AccessJson. The native core answers them over FFI (AccessCore); a core without them answers the
+    // error shape, and the screens say so. Nothing is computed here.
+    /** `rules --json`. */
+    suspend fun accessRules(): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** `groups --json`. */
+    suspend fun accessGroups(): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** The change's `--preview --json`: who gains and who loses access. Changes nothing. */
+    suspend fun accessPreview(change: AccessChange): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** Make the change. Owner proof is the chip key's fingerprint prompt, asked by the core when it signs. */
+    suspend fun accessApply(change: AccessChange): String = AccessJson.unavailable(AccessWords.NOT_AVAILABLE)
+    /** The last action refused here, in the error shape (with its rule, or null when no rule allows it). */
+    suspend fun accessLastRefusal(): String? = null
 }
 
 enum class CoreInviteKind { OWN_DEVICE, PERSON, JOIN_KEY }
@@ -146,6 +154,10 @@ sealed interface CoreInviteResult {
 sealed interface CoreInviteEnd {
     data class Joined(val device: CoreDevice) : CoreInviteEnd
     data object Expired : CoreInviteEnd
+    /** A device took the code and asks to be one of yours: the core's question lines (its name and full key). */
+    data class Asking(val name: String, val lines: List<String>) : CoreInviteEnd
+    /** It ended without a device joining; the core's words for why. */
+    data class Ended(val message: String) : CoreInviteEnd
 }
 
 /** Mirror of the core's `OwnerAskState` (frozen API v1). */
@@ -232,6 +244,16 @@ data class CoreDeviceFacts(
     val deviceKeyFull: String?,
 )
 
+data class CoreVpnPrefix(val address: String, val prefix: Int)
+data class CoreVpnPlan(
+    val addresses: List<CoreVpnPrefix>,
+    val routes: List<CoreVpnPrefix>,
+    val dnsServer: String,
+    val searchDomains: List<String>,
+    val exitNode: String?,
+    val exitNodes: List<String>,
+)
+
 data class CoreStatus(
     val statusLoaded: Boolean = false,
     val identityLoaded: Boolean = false,
@@ -242,6 +264,9 @@ data class CoreStatus(
     val engineRunning: Boolean = false,
     val engineLinked: Boolean = false,
     val devices: List<CoreDevice> = emptyList(),
+    /** The core's count behind "N of M online"; [devicesOnline] is null while the core cannot tell. */
+    val devicesTotal: Int = 0,
+    val devicesOnline: Int? = null,
     val transfers: List<CoreTransfer> = emptyList(),
     val lastSend: CoreSendReport? = null,
     val engineError: String? = null,
@@ -255,6 +280,9 @@ data class CoreStatus(
     val enrollmentReason: String? = null,
     /** Spoken-code enrollment is linked. Separate from invitations: the core has no code-enrollment surface yet. */
     val codeEnrollmentSupported: Boolean = false,
+    /** The core's chosen exit node and the devices it offers as choices. */
+    val vpnExitNode: String? = null,
+    val vpnExitNodes: List<String> = emptyList(),
 ) {
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING
@@ -279,7 +307,7 @@ data class CoreSentFile(val name: String, val delivered: Boolean, val storedName
  * where the core named it. [Online.route] and [Online.latencyMs] are null
  * whenever the core snapshot did not report them.
  */
-sealed interface LinkState {
+sealed interface LinkState : java.io.Serializable {
     /** Reachable now. [route] is the core's route token, [latencyMs] its last round trip. */
     data class Online(val route: String?, val latencyMs: Long?) : LinkState
     /** A first link is being established. */
@@ -340,9 +368,9 @@ data class CoreDevice(
     val revoked: Boolean = false,
     val actions: List<CoreAction> = emptyList(),
     val link: LinkState = linkFromPresence(online, route, null),
+    /** The core's 64-hex device key; null when the core holds none. */
+    val deviceKey: String? = null,
 ) : java.io.Serializable {
-    // An explicit attempt is not a claim that the remote receiver authorized us.
-    val canAttemptSend: Boolean get() = actions.any { it.kind == CoreActionKind.SEND && it.state == CoreAccessState.UNKNOWN }
 }
 
 enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN }
@@ -477,38 +505,10 @@ sealed interface InvitationPreviewResult {
     data class Failed(val failure: CoreResult.Failure) : InvitationPreviewResult
 }
 
-/**
- * One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none
- * is due. `devicePub` binds the answer to this join (the core's hex public key, never a secret).
- */
-/** How a code or a join key joins this phone: chosen at join time. An invitation carries its own. */
-enum class JoinAs { OWN_DEVICE, TEMPORARY }
-
-/** Where the ask to be one of the owner's devices stands (the core's JoinApprovalState). */
-enum class CoreApprovalState { WAITING, APPROVED, DECLINED, EXPIRED, CLOSED }
-
-/**
- * The "waiting for your approval" state, as the core gives it: the number the owner's screen
- * asks for (0 when no ask was filed), this phone's short key, when the ask ends, and the line
- * to show word for word.
- */
-data class CoreJoinApproval(val number: Int, val deviceShort: String, val expiresAt: Long,
-    val state: CoreApprovalState, val line: String)
-
 sealed interface CoreJoinOutcome {
-    data class Joined(val ownerConsent: String?, val devicePub: String, val owned: Boolean = true) : CoreJoinOutcome
-    /** Joined as a temporary member, asking to be one of the owner's devices: waiting on the owner. */
-    data class AwaitingApproval(val devicePub: String, val approval: CoreJoinApproval) : CoreJoinOutcome
+    /** [joiningLine] is the core's one line saying whose devices this joined, verbatim; null for a person's or a runner's join. */
+    data class Joined(val joiningLine: String?, val devicePub: String, val owned: Boolean = true) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
-}
-
-/** What the core says an owner consent answer did. Each maps to one true result line. */
-enum class CoreOwnerOutcome { RECORDED, ALREADY_RECORDED, DECLINED, NOTHING_WAITING }
-
-/** The core's receipt for an owner consent answer. */
-sealed interface CoreOwnerAnswer {
-    data class Answered(val outcome: CoreOwnerOutcome) : CoreOwnerAnswer
-    data class Failed(val failure: CoreResult.Failure) : CoreOwnerAnswer
 }
 
 sealed interface CoreResult {
@@ -538,9 +538,6 @@ internal fun honestFailureLine(failure: CoreResult.Failure, nothingHappened: Str
             "The other device did not answer in time. ${nothingHappened.trimEnd('.')}. Check that it is on and online, then try again."
         else -> failure.message
     }
-
-/** A join's owner question still waiting, with the join it belongs to. */
-data class CorePendingConsent(val devicePub: String, val question: String)
 
 /** Mirror of the core's `Membership`: what this device is part of, from its own stores. */
 enum class CoreMembership { NONE, JOINED, MEMBER }

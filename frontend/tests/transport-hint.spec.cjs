@@ -62,7 +62,8 @@ function startServer(bundlePath) {
 
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
-  page.on('pageerror', (e) => console.log('[page-error]', String(e).slice(0, 400)));
+  const pageErrors = [];
+  page.on('pageerror', (e) => { pageErrors.push(String(e).slice(0, 400)); console.log('[page-error]', String(e).slice(0, 400)); });
   await page.goto(`http://127.0.0.1:${HARNESS_PORT}/`, { waitUntil: 'load' });
   await page.waitForFunction(() => !!window.__HINT, null, { timeout: 15000 });
   const out = await page.evaluate(() => window.__HINT);
@@ -71,6 +72,9 @@ function startServer(bundlePath) {
   await browser.close();
   cleanup();
 
+  // A link closed from its own status callback must not touch what close()
+  // released: any uncaught page error here is a use of a freed object.
+  if (pageErrors.length) fail(`the page raised ${pageErrors.length} uncaught error(s): ${pageErrors[0]}`);
   if (!out || !Array.isArray(out.sent) || out.sent.length === 0) fail('PeerLink emitted no signals');
   const first = out.first || {};
   if (first.type !== 'transport-hint') fail(`first signal was ${JSON.stringify(first.type)}, expected transport-hint`);
@@ -86,6 +90,18 @@ function startServer(bundlePath) {
   if (!(out.elapsed < 100)) fail(`PeerLink construction took ${out.elapsed}ms before emitting the hint`);
   ok(`first signal is transport-hint{direct:false} at ${out.sent[0].at.toFixed(1)}ms`);
   ok('no SDP precedes the hint');
+
+  // A link answers an offer as soon as it is built (the app makes it when the
+  // offer arrives). With a pre-gathered candidate pool, Chromium hands that
+  // early answer a pool that, on a fresh page, sometimes gathered nothing and
+  // never gathers again: no candidate is sent, ICE never starts and the link
+  // stays "connecting". Measured on fresh pages, answering at once: 13 of 300
+  // answerers gathered nothing with a pool of 1, none of 300 without one.
+  // That is the ready path below timing out, so the configuration is pinned.
+  if (!Array.isArray(out.pcConfigs) || out.pcConfigs.length === 0) fail('PeerLink built no RTCPeerConnection');
+  const pooled = out.pcConfigs.find((c) => (c.iceCandidatePoolSize || 0) > 0);
+  if (pooled) fail(`PeerLink pre-gathers a candidate pool (iceCandidatePoolSize ${pooled.iceCandidatePoolSize}); an early answer can take a pool with no candidates`);
+  ok('no pre-gathered candidate pool');
 
   // Real WebRTC: a CLI that honors the hint must reach ready without waiting
   // the modelled fixed budget. The control (hint ignored) must pay it, which

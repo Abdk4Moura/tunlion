@@ -233,11 +233,14 @@ fn test_oracle_catches_injected_inline_stall() {
     );
 }
 
-#[test]
-fn test_throughput_benchmark() {
-    const RUNS: usize = 100;
-    let t0 = Instant::now();
-    for i in 0..RUNS {
+/// The sim's own speed: how many two-node worlds (5 s of simulated time
+/// each) it runs per second of the time the measuring thread spent, with
+/// `burn_ms` of extra work charged to each run (0 in the benchmark; a test
+/// slows the world with it). Measured on `clock`.
+#[cfg(unix)]
+fn sim_runs_per_sec(runs: usize, burn_ms: u64, clock: fn() -> std::time::Duration) -> f64 {
+    let t0 = clock();
+    for i in 0..runs {
         let cfg = two_node_config(10_000 + i as u64, 5_000);
         let outcome = SimWorld::run(cfg);
         assert!(
@@ -245,16 +248,70 @@ fn test_throughput_benchmark() {
             "run {i} had violations: {:?}",
             outcome.budget_violations
         );
+        let until = clock() + std::time::Duration::from_millis(burn_ms);
+        while clock() < until {
+            std::hint::black_box(0u64);
+        }
     }
-    let elapsed = t0.elapsed();
-    let runs_per_sec = RUNS as f64 / elapsed.as_secs_f64();
-    println!(
-        "DST_BENCHMARK: runs={} wall_ms={} runs_per_sec={:.2}",
-        RUNS,
-        elapsed.as_millis(),
-        runs_per_sec
-    );
-    assert!(runs_per_sec > 5.0, "too slow: {runs_per_sec:.2} runs/sec");
+    runs as f64 / (clock() - t0).as_secs_f64()
+}
+
+/// The clock the benchmark reads: the CPU time of the calling thread, which
+/// runs the whole world (a current-thread runtime, blocking work inline).
+/// Wall time also counted every other process on the host: on a busy build
+/// host the benchmark failed at 4.87 runs/sec with the sim unchanged. CPU
+/// time moves only with the work the sim itself does.
+#[cfg(unix)]
+fn bench_clock() -> std::time::Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes one timespec through a valid pointer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "the thread CPU clock is unavailable");
+    std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// The bound the benchmark holds the sim to, in runs per second.
+#[cfg(unix)]
+const MIN_RUNS_PER_SEC: f64 = 5.0;
+
+#[cfg(unix)]
+#[test]
+fn test_throughput_benchmark() {
+    const RUNS: usize = 100;
+    let runs_per_sec = sim_runs_per_sec(RUNS, 0, bench_clock);
+    println!("DST_BENCHMARK: runs={RUNS} runs_per_sec={runs_per_sec:.2}");
+    assert!(runs_per_sec > MIN_RUNS_PER_SEC, "too slow: {runs_per_sec:.2} runs/sec");
+}
+
+/// The benchmark guards the sim's speed, so other work on the host does not
+/// change its verdict: with every core kept busy by spinning threads, the
+/// sim still measures above the bound. A world made slower than the bound
+/// (each run charged 250 ms of work on the measuring thread) still fails it.
+#[cfg(unix)]
+#[test]
+fn the_throughput_verdict_holds_under_load_and_catches_a_slow_world() {
+    const RUNS: usize = 20;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let spinners: Vec<_> = (0..cores * 30)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::black_box(0u64);
+                }
+            })
+        })
+        .collect();
+    let loaded = sim_runs_per_sec(RUNS, 0, bench_clock);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for s in spinners {
+        let _ = s.join();
+    }
+    println!("DST_BENCHMARK_LOADED: runs={RUNS} runs_per_sec={loaded:.2}");
+    assert!(loaded > MIN_RUNS_PER_SEC, "the verdict changed under load: {loaded:.2} runs/sec");
+    let slowed = sim_runs_per_sec(RUNS, 250, bench_clock);
+    assert!(slowed <= MIN_RUNS_PER_SEC, "a world slower than the bound passed: {slowed:.2} runs/sec");
 }
 
 fn fleet_config(seed: u64, dials: Vec<(u64, &str)>) -> SimConfig {
@@ -342,6 +399,82 @@ fn test_fleet_daemons_verify_each_others_hello() {
     println!("FLEET_HELLO: admitted_lines={verified} refused={refused:?}");
     assert!(refused.is_empty(), "fleet-hello refused: {refused:?}");
     assert!(verified >= 2, "no fleet-hello was verified");
+}
+
+/// A mesh member whose link drops is redialled, within a bound, once it can
+/// be reached again: "which peers this device keeps linked" includes its
+/// fleet members, whatever dial holds them. alpha and bravo are partitioned
+/// for a stretch long enough to retire their link (30 s: past the transport's
+/// 21 s idle timeout, since a Down verdict alone keeps an open transport),
+/// then healed; a fresh admission between them must follow the heal.
+#[test]
+fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
+    let heal_ms = 40_000u64;
+    let bound_ms = 15_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    let out = SimWorld::run(cfg);
+    let admitted = |from: u64, to: u64| {
+        out.events
+            .iter()
+            .filter(|e| e.at_ms >= from && e.at_ms < to)
+            .filter(|e| (e.node == "alpha" || e.node == "bravo") && (e.message.contains("step=admitted") || e.message.contains("step=verified")))
+            .count()
+    };
+    println!("before the partition: {}, after the heal: {}", admitted(0, 10_000), admitted(heal_ms, heal_ms + bound_ms));
+    assert!(admitted(0, 10_000) > 0, "alpha and bravo never linked: the world is vacuous");
+    assert!(
+        admitted(heal_ms, heal_ms + bound_ms) > 0,
+        "the dropped member link was not redialled within {bound_ms} ms of the heal"
+    );
+}
+
+/// A mesh member partitioned for less than the transport's idle timeout
+/// keeps its link: the verdict goes Down, the transport stays open, and the
+/// same link answers again within the bound of the heal, with no rebuild, so
+/// nothing riding it ends. (Restated 2026-12-23 for the approved rule "a
+/// Down verdict retires a link only when its transport ended": it asserted a
+/// fresh admission after this partition, which the rule removes.)
+#[test]
+fn test_a_mesh_members_partitioned_link_survives_and_answers_within_the_bound() {
+    let heal_ms = 22_000u64;
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 40_000;
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 10_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    cfg.schedule.push(ScheduledFault {
+        at_ms: heal_ms,
+        fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
+    });
+    let bound_ms = 15_000u64;
+    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + bound_ms)];
+    let out = SimWorld::run(cfg);
+    let up_pid = |i: usize| -> Option<String> {
+        out.list_warm_results[i].response["links"]
+            .as_array()?
+            .iter()
+            .find(|l| l["name"] == "bravo" && l["state"] == "up")
+            .and_then(|l| l["pid"].as_str().map(str::to_string))
+    };
+    let before = up_pid(0).expect("bravo must be Up before the partition");
+    assert_eq!(up_pid(1).as_deref(), Some(before.as_str()), "the link did not come back after the heal: {:?}", out.list_warm_results[1]);
+    let closed: Vec<String> = out
+        .events
+        .iter()
+        .filter(|e| e.at_ms < 40_000 && e.message.contains("link closed") && (e.message.contains("name=\"bravo\"") || e.message.contains("name=\"alpha\"")))
+        .map(|e| format!("{} {} {}", e.at_ms, e.node, e.message))
+        .collect();
+    assert!(closed.is_empty(), "a link was closed across a short partition: {closed:#?}");
 }
 
 /// A slow disk makes a durable write ON the loop visible to the loop-budget
@@ -490,63 +623,6 @@ fn test_cert_renewal_writes_stay_off_the_loop() {
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
-/// Owner roster push: the primary mints the roster (`mint_roster`), which
-/// writes its owner state durably when the epoch or the validity changes,
-/// and pushes it to every live link; each member stores a newer roster
-/// (`verify_and_store_roster`), also a durable write. With every disk slower
-/// than the loop budget, none of it may run on the event loop: the
-/// loop-budget oracle fires on `roster-push` (owner) or `Control:roster`
-/// (member) if it does. A member must accept the roster only after the
-/// owner wrote its state, and the epoch must not move or repeat across an
-/// owner restart.
-#[test]
-fn test_roster_push_writes_stay_off_the_loop() {
-    let mut cfg = fleet_config(3, vec![]);
-    cfg.duration_ms = 45_000;
-    cfg.fleet_primary = Some("alpha".to_string());
-    cfg.restart_node = Some(("alpha".to_string(), 20_000, 23_000));
-    cfg.schedule = ["alpha", "bravo", "charlie"]
-        .iter()
-        .map(|n| ScheduledFault {
-            at_ms: 0,
-            fault: Fault::SlowDisk { node: n.to_string(), write_ms: 1_500 },
-        })
-        .collect();
-    let out = SimWorld::run(cfg.clone());
-    let again = SimWorld::run(cfg);
-    let lines: Vec<(usize, &str, u64, &str)> = out
-        .events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.message.contains("roster: "))
-        .map(|(i, e)| (i, e.node.as_str(), e.at_ms, e.message.as_str()))
-        .collect();
-    println!("ROSTER: {lines:?}");
-    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
-    let written: Vec<usize> = lines
-        .iter()
-        .filter(|(_, n, _, m)| *n == "alpha" && m.contains("owner state written"))
-        .map(|(i, ..)| *i)
-        .collect();
-    // The first mint writes epoch 1; the restarted owner reads it back and
-    // does not write (or reissue) an epoch again.
-    assert_eq!(written.len(), 1, "owner state writes: {lines:?}");
-    for member in ["bravo", "charlie"] {
-        let accepted: Vec<(usize, &str)> = lines
-            .iter()
-            .filter(|(_, n, _, m)| *n == member && m.contains("accepted epoch"))
-            .map(|(i, _, _, m)| (*i, *m))
-            .collect();
-        // Not vacuous: the roster reached the member, under the slow disk.
-        assert_eq!(accepted.len(), 1, "{member} accepted: {accepted:?}");
-        assert!(accepted[0].1.contains("accepted epoch 1 "), "{member}: {accepted:?}");
-        // Pushed only after the owner's durable write.
-        assert!(accepted[0].0 > written[0], "{member} accepted before the owner wrote its state");
-    }
-    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
-    assert_eq!(out.trace_hash, again.trace_hash, "did not replay");
-}
-
 /// Receive completion: the fsync of the received file, the whole-file check
 /// and the rename. With the receiver's disk slower than the loop budget,
 /// none of it may run on the event loop: the loop-budget oracle fires on
@@ -609,7 +685,7 @@ fn test_receive_completion_stays_off_the_loop() {
     let verified = verified.expect("bravo never verified the file");
     // The ack follows the receiver's check and store, never precedes it.
     assert!(verified <= acked, "acked at {acked} ms before bravo verified at {verified} ms");
-    let stored = std::fs::metadata("/tmp/sim-send-inbox-bravo/sim-send-1.bin").map(|m| m.len());
+    let stored = std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -682,7 +758,6 @@ fn test_identity_expose_record_stays_off_the_loop() {
 fn test_parked_stream_fsync_stays_off_the_loop() {
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
-    cfg.inbox_tag = "park".to_string();
     cfg.schedule = slow_disks(&["bravo"], 1_500);
     cfg.sends = vec![SimSend {
         at_ms: 10_000,
@@ -715,18 +790,16 @@ fn test_parked_stream_fsync_stays_off_the_loop() {
         sends.iter().any(|e| e.starts_with("send:acked:alpha:bravo")),
         "not acked: {sends:?}"
     );
-    let stored =
-        std::fs::metadata("/tmp/sim-send-inbox-park-bravo/sim-send-1.bin").map(|m| m.len());
+    let stored = std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
 /// A 64 MiB send from alpha to bravo at 10 s, bravo's disk slower than the
-/// loop budget, inboxes named `tag`.
-fn sender_gone_config(tag: &str, bytes: u64, skip_end: bool) -> SimConfig {
+/// loop budget.
+fn sender_gone_config(bytes: u64, skip_end: bool) -> SimConfig {
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
-    cfg.inbox_tag = tag.to_string();
     cfg.schedule = slow_disks(&["bravo"], 1_500);
     cfg.sends = vec![SimSend {
         at_ms: 10_000,
@@ -740,8 +813,8 @@ fn sender_gone_config(tag: &str, bytes: u64, skip_end: bool) -> SimConfig {
 }
 
 /// The length of bravo's partial of the send, if one is on disk.
-fn partial_len(tag: &str) -> Option<u64> {
-    std::fs::metadata(format!("/tmp/sim-send-inbox-{tag}-bravo/sim-send-1.bin.part"))
+fn partial_len(out: &filament_peerloop::sim::SimOutcome) -> Option<u64> {
+    std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin.part"))
         .map(|m| m.len())
         .ok()
 }
@@ -752,7 +825,7 @@ fn partial_len(tag: &str) -> Option<u64> {
 /// on `PeerLeft`). The partial must still be kept.
 #[test]
 fn test_peer_left_park_stays_off_the_loop() {
-    let mut cfg = sender_gone_config("peerleft", 64 << 20, false);
+    let mut cfg = sender_gone_config(64 << 20, false);
     cfg.restart_node = Some(("alpha".to_string(), 13_000, 25_000));
     let out = run_replayed(cfg);
     let parked = lines(&out, "bravo", "sender disconnected mid-transfer");
@@ -760,7 +833,7 @@ fn test_peer_left_park_stays_off_the_loop() {
     println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
     // Not vacuous: bravo parked the stream when the sender left.
     assert!(!parked.is_empty(), "bravo never parked the stream on peer-left");
-    let kept = partial_len("peerleft");
+    let kept = partial_len(&out);
     assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -772,7 +845,7 @@ fn test_peer_left_park_stays_off_the_loop() {
 /// `TransferStalled`). The partial must still be kept.
 #[test]
 fn test_stalled_stream_park_stays_off_the_loop() {
-    let mut cfg = sender_gone_config("stalled", 64 << 20, false);
+    let mut cfg = sender_gone_config(64 << 20, false);
     cfg.schedule.push(ScheduledFault {
         at_ms: 13_000,
         fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
@@ -791,7 +864,7 @@ fn test_stalled_stream_park_stays_off_the_loop() {
         !parked.is_empty() || !peer_left_parked.is_empty(),
         "bravo never parked the stalled stream"
     );
-    let kept = partial_len("stalled");
+    let kept = partial_len(&out);
     assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -804,7 +877,7 @@ fn test_stalled_stream_park_stays_off_the_loop() {
 /// stored whole.
 #[test]
 fn test_completion_sweep_finalize_stays_off_the_loop() {
-    let mut cfg = sender_gone_config("sweep", 1 << 20, true);
+    let mut cfg = sender_gone_config(1 << 20, true);
     cfg.schedule.push(ScheduledFault {
         at_ms: 0,
         fault: Fault::LosePeerLeft { node: "bravo".into(), active: true },
@@ -816,10 +889,9 @@ fn test_completion_sweep_finalize_stays_off_the_loop() {
     println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
     // Not vacuous: the sweep finalized the stream.
     assert!(!swept.is_empty(), "bravo never swept the stream");
-    let stored =
-        std::fs::metadata("/tmp/sim-send-inbox-sweep-bravo/sim-send-1.bin").map(|m| m.len());
+    let stored = std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
-    assert_eq!(partial_len("sweep"), None, "the partial was left behind");
+    assert_eq!(partial_len(&out), None, "the partial was left behind");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
@@ -890,7 +962,6 @@ fn test_relay_establishes_under_direct_churn() {
         });
     }
     cfg.schedule = schedule;
-    cfg.inbox_tag = "churn".to_string();
     cfg.cap_status_queries = vec![
         ("alpha".to_string(), 12_000),
         ("bravo".to_string(), 40_000),
@@ -945,6 +1016,58 @@ fn test_relay_establishes_under_direct_churn() {
     // the simulator lane; the product proposal path is unit-pinned.
 }
 
+/// The direct data path goes dark while the heartbeat keeps answering: the
+/// link verdict stays Up, so only the stall ladder can see it. The session
+/// must still reach the peer over the relay and complete byte-exact, with
+/// both ends holding the direct link until the relay is proven and neither
+/// closing it alone. (CI relay upgrade gate: the relay was never built,
+/// then built and installed unproven on one end only.)
+#[test]
+fn test_relay_rescues_a_blackholed_direct_data_path() {
+    let mut cfg = fleet_config(2_026_122, vec![]);
+    cfg.duration_ms = 90_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 16 << 20,
+        ..Default::default()
+    }];
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: 11_000,
+        fault: Fault::BlackholeData {
+            a: "alpha".to_string(),
+            b: "bravo".to_string(),
+            active: true,
+        },
+    }];
+    let outcome = SimWorld::run(cfg);
+    let joined = outcome
+        .events
+        .iter()
+        .filter(|e| {
+            ["stall", "relay", "verified", "send", "big", "sim-send", "upgrade", "link verdict", "drop_link", "ESTABLISH"]
+                .iter()
+                .any(|k| e.message.contains(k))
+        })
+        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        outcome.budget_violations.is_empty(),
+        "budget violations: {:?}",
+        outcome.budget_violations
+    );
+    assert!(
+        joined.contains("transfer stalled, cutting over to the warm relay standby"),
+        "the black hole was never seen by the stall ladder; events: {joined}"
+    );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "the transfer did not complete over the relay; events: {joined}"
+    );
+}
+
 /// Completion fidelity: a transfer whose link partitions mid-send must
 /// not complete until the partition heals. The sender cannot call
 /// itself done on bytes the impaired network is still holding, and
@@ -958,7 +1081,6 @@ fn test_relay_establishes_under_direct_churn() {
 fn test_transfer_completes_only_after_partition_heals() {
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
-    cfg.inbox_tag = "partition-heal".to_string();
     cfg.schedule = vec![
         ScheduledFault {
             at_ms: 10_200,
@@ -1003,7 +1125,7 @@ fn test_transfer_completes_only_after_partition_heals() {
     );
     assert!(verified >= 13_200, "verified at {verified} during the partition (heals at 13200)");
     let stored =
-        std::fs::metadata("/tmp/sim-send-inbox-partition-heal-bravo/sim-send-1.bin").map(|m| m.len());
+        std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(4 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -1068,4 +1190,391 @@ fn test_lan_peer_restart_link_down_exec_reconnects() {
         "exec after restart did not reconnect: {:?}",
         out.exec_results[2]
     );
+}
+
+/// A member goes silent (a partition drops every packet, nothing closes): every
+/// viewer reads its link as not Up within the bound and never reads Up again
+/// without an answer. Up must mean the peer answered on this link recently.
+#[test]
+fn test_silent_partition_of_a_member_reads_not_up_within_the_bound() {
+    let cut = 8_000;
+    let mut cfg = fleet_config(11, vec![]);
+    cfg.duration_ms = 40_000;
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: cut,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    }];
+    // Just before the cut (Up, so the test is not vacuous), then every second
+    // from the Suspect bound (6 s) plus one beat (2 s) onward.
+    let mut at = vec![cut - 1_000];
+    at.extend((8..=30).map(|s| cut + s * 1_000));
+    cfg.list_warm_queries = at.iter().map(|t| ("alpha".to_string(), *t)).collect();
+    let out = SimWorld::run(cfg);
+    let up = |i: usize| -> bool {
+        out.list_warm_results[i].response["links"]
+            .as_array()
+            .map(|ls| ls.iter().any(|l| l["name"] == "bravo" && l["state"] == "up"))
+            .unwrap_or(false)
+    };
+    assert!(up(0), "bravo must be Up before the partition: {:?}", out.list_warm_results[0]);
+    for (i, t) in at.iter().enumerate().skip(1) {
+        assert!(
+            !up(i),
+            "alpha still reads bravo Up {} ms after the partition (bound: 6 s Suspect + one beat): {:?}",
+            t - cut,
+            out.list_warm_results[i]
+        );
+    }
+}
+
+/// A device that was down when the owner acted has the object as soon as its
+/// link to a holder is up again: the link's own hello (one decision, once per
+/// link instance) carries it, not the periodic gossip, which is only the
+/// backstop and comes every ten seconds.
+#[test]
+fn test_a_replaced_link_syncs_on_link_up_not_on_the_gossip_tick() {
+    let (ab, node) = ("s-ab".to_string(), |n: &str, u: &str, p: &str, s: &String| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: vec![(p.to_string(), s.clone())],
+    });
+    let (kill, restart, sign) = (10_000u64, 12_000u64, 11_000u64);
+    let mut cfg = SimConfig {
+        seed: 21,
+        duration_ms: 60_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
+        reach: true,
+        fleet: true,
+        restart_node: Some(("bravo".into(), kill, restart)),
+        owner_signs: vec![("alpha".into(), sign)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.store_probes = (0..=40).map(|i| ("bravo".to_string(), restart + i * 500)).collect();
+    let out = SimWorld::run(cfg);
+    let first = out.store_probe_results.iter().find(|(_, _, held)| *held).map(|(_, at, _)| *at);
+    eprintln!("bravo holds the rename from {first:?} (restart at {restart})");
+    let at = first.expect("bravo never received the owner's object");
+    assert!(
+        at - restart <= 6_000,
+        "bravo got the object {} ms after its restart; the link's hello must carry it within the push bound, the 10 s gossip is the backstop",
+        at - restart
+    );
+}
+
+/// A device the owner removed is TOLD, as signed state, before its link is
+/// refused. Without the notice the removed device never holds its own removal,
+/// so it never knows its standing and its responder keeps serving the mesh's
+/// names. Two cases, each its own test: online at the cut, and offline at the
+/// cut then back (told at the first refusal after it returns).
+fn removal_config(restart: Option<(String, u64, u64)>) -> SimConfig {
+    let node = |n: &str, u: &str, p: &str, s: &String| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: vec![(p.to_string(), s.clone())],
+    };
+    let ab = "s-ab".to_string();
+    let mut cfg = SimConfig {
+        seed: 23,
+        duration_ms: 60_000,
+        nodes: vec![node("alpha", "uid-alpha", "bravo", &ab), node("bravo", "uid-bravo", "alpha", &ab)],
+        reach: true,
+        fleet: true,
+        restart_node: restart,
+        owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.removal_probes = (0..=50).map(|i| ("bravo".to_string(), 12_000 + i * 800)).collect();
+    cfg
+}
+
+#[test]
+fn test_a_device_online_at_its_removal_learns_it() {
+    let out = SimWorld::run(removal_config(None));
+    assert!(
+        out.removal_probe_results.iter().any(|(_, _, held)| *held),
+        "bravo was online when alpha removed it and never received the removal"
+    );
+}
+
+#[test]
+fn test_a_device_offline_at_its_removal_learns_it_when_it_returns() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    let first = out.removal_probe_results.iter().find(|(_, _, held)| *held).map(|(_, at, _)| *at);
+    let at = first.expect("bravo came back after its removal and was never told");
+    assert!(at >= 20_000, "told before it was back: {at}");
+}
+
+/// A removed device that comes back claiming another device's name is a
+/// squat, and the owner says so whichever step recognises the removed key
+/// first: the cut before its hello (the link's key) or the refusal of its
+/// hello. The cut refuses at once and records one event that carries the
+/// claimed name, so the transplant refusal is named on either path.
+#[test]
+fn test_a_removed_device_claiming_another_name_is_named_a_squat_on_any_path() {
+    let node = |n: &str, u: &str, p: &[(&str, &str)]| NodeSpec {
+        name: n.to_string(),
+        uid: u.to_string(),
+        peers: p.iter().map(|(p, s)| (p.to_string(), s.to_string())).collect(),
+    };
+    let mut cfg = SimConfig {
+        seed: 23,
+        duration_ms: 60_000,
+        nodes: vec![
+            node("alpha", "uid-alpha", &[("bravo", "s-ab"), ("charlie", "s-ac")]),
+            node("bravo", "uid-bravo", &[("alpha", "s-ab")]),
+            node("charlie", "uid-charlie", &[("alpha", "s-ac")]),
+        ],
+        reach: true,
+        fleet: true,
+        restart_node: Some(("bravo".into(), 10_000, 20_000)),
+        restart_announces: Some("charlie".into()),
+        owner_removes: vec![("alpha".into(), "bravo".into(), 11_000)],
+        identity_proofs: true,
+        ..Default::default()
+    };
+    cfg.quiet_logs = false;
+    let out = SimWorld::run(cfg);
+    let after_return: Vec<&str> =
+        out.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 20_000).map(|e| e.message.as_str()).collect();
+    let cut: Vec<&&str> = after_return.iter().filter(|m| m.contains("closed the link to") || m.contains("refused fleet-hello")).collect();
+    println!("CUT: {cut:?}");
+    assert!(!cut.is_empty(), "alpha never refused the removed bravo after it returned");
+    let squat: Vec<&&str> = after_return.iter().filter(|m| m.contains("reason=name-taken claimed='charlie'")).collect();
+    assert!(!squat.is_empty(), "alpha refused the returning removed key but never named its claim on 'charlie' a squat: {cut:?}");
+}
+
+/// The transplant refusal names a squat on ANOTHER device's record: a
+/// removed device coming back under its own name squats on nothing, whichever
+/// step refuses it.
+#[test]
+fn test_a_removed_device_back_under_its_own_name_is_not_named_a_squat() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    let squat: Vec<&str> = out
+        .events
+        .iter()
+        .filter(|e| e.node == "alpha" && e.message.contains("reason=name-taken"))
+        .map(|e| e.message.as_str())
+        .collect();
+    assert!(squat.is_empty(), "alpha named the removed bravo's own name a squat: {squat:?}");
+}
+
+/// A removed member still holds a valid owner-signed certificate, so the
+/// certificate chain alone can never keep it out: when it comes back and says
+/// hello, the access store (which holds the owner's removal) refuses it by the
+/// key it proves, and no link of it is admitted afterwards.
+#[test]
+fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
+    let out = SimWorld::run(removal_config(Some(("bravo".into(), 10_000, 20_000))));
+    // The outcome: once it is back, alpha never admits the removed bravo, and
+    // says it is revoked or removed. Which step refuses is not the point: the
+    // cut before its hello and the refusal of its hello take the one verdict
+    // (`the_cut_before_hello_and_the_hello_refusal_take_one_verdict`).
+    let after_return = || out.events.iter().filter(|e| e.node == "alpha" && e.at_ms >= 20_000).map(|e| e.message.as_str());
+    let refused: Vec<&str> = after_return()
+        .filter(|m| (m.contains("fleet-hello") || m.contains("closed the link to")) && (m.contains("revoked") || m.contains("removed")))
+        .collect();
+    println!("REFUSALS: {refused:?}");
+    assert!(!refused.is_empty(), "alpha never refused the removed bravo after it returned");
+    let admitted: Vec<&str> = after_return().filter(|m| m.contains("fleet device 'bravo' joined the mesh")).collect();
+    assert!(admitted.is_empty(), "alpha admitted the removed bravo: {admitted:?}");
+}
+
+/// The sim's direct transport models the real one's unacknowledged data
+/// (sim/net.rs `SimAcks`). A small send that fits the window but is never
+/// acknowledged (a data black hole) ends the connection at QUIC's idle
+/// timeout, the same bound the real transport sets, while the far end keeps
+/// talking; one that is acknowledged leaves the link up.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_unacknowledged_data_ends_the_link_at_the_idle_timeout() {
+    use filament_transport::direct::IDLE_TIMEOUT;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    for blackholed in [false, true] {
+        let net = filament_peerloop::sim::SimNetwork::new(7);
+        if blackholed {
+            net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
+        }
+        let (a, b) = net.direct_pair("alpha", "bravo");
+        a.send_frame(1, 0, &[0u8; 1024]).await.expect("a small send fits the window");
+        // The far end keeps talking (control is not black-holed), so only
+        // the unacknowledged data can end the link.
+        let mut waited = Duration::ZERO;
+        while waited < IDLE_TIMEOUT - Duration::from_secs(1) {
+            b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
+            // allowance: time (the idle timeout lapsing is the subject; paused sim clock)
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            waited += Duration::from_secs(1);
+        }
+        assert!(!a.is_dead(), "blackholed={blackholed}: the link ended before the idle timeout");
+        for _ in 0..2 {
+            b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
+            // allowance: time (past the idle timeout is the subject; paused sim clock)
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(a.is_dead(), blackholed, "blackholed={blackholed}: past the idle timeout");
+    }
+}
+
+/// A send that fills the direct link's flow-control window and makes no
+/// progress for the data write-stall budget latches the link dead, as the real
+/// transport's `write_stalled` does; the same bounds as the real transport.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_send_blocked_on_the_window_latches_dead_after_the_write_budget() {
+    use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(8);
+    net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
+    let (a, _b) = net.direct_pair("alpha", "bravo");
+    let frame = vec![0u8; a.max_payload()];
+    let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
+    for i in 0..fit {
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("within the window");
+    }
+    assert!(!a.is_dead(), "premise: a full window alone is no failure");
+    let started = tokio::time::Instant::now();
+    let err = a.send_frame(1, fit * frame.len() as u64, &frame).await.expect_err("a write past the window never progresses");
+    assert!(started.elapsed() >= data_write_stall_budget(), "gave up before the write budget: {:?}", started.elapsed());
+    assert!(err.to_string().contains("made no progress"), "{err}");
+    assert!(a.is_dead(), "the stalled write did not latch the link dead");
+}
+
+/// Slow is not stalled (exec-stream W3 shape: 2 MB over a slow data path).
+/// Every frame is acknowledged, slowly; the far end keeps talking. However
+/// long the whole send takes, a link whose data keeps getting acknowledged
+/// never latches dead: QUIC's idle timer is reset by every ACK it receives.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_slow_but_acknowledged_send_never_latches_dead() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(9);
+    // About 400 ms per frame one way: 2 MB in 16 KiB frames takes longer
+    // than the idle timeout end to end.
+    net.apply_fault(Fault::Impair { node: "alpha".into(), delay_ms: 400, jitter_ms: 0, loss_pct: 0 });
+    let (a, b) = net.direct_pair("alpha", "bravo");
+    let done = Arc::new(AtomicBool::new(false));
+    let talker = {
+        let (b, done) = (b.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                let _ = b.send_control(&serde_json::json!({ "t": "ping" })).await;
+                // allowance: time (the far end's periodic chatter, on the paused sim clock)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let frame = vec![0u8; a.max_payload()];
+    let total = 2 * 1024 * 1024 / frame.len() as u64;
+    let started = tokio::time::Instant::now();
+    for i in 0..total {
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("a slow send still progresses");
+        assert!(!a.is_dead(), "frame {i}: a slow, acknowledged link latched dead");
+    }
+    assert!(started.elapsed() > filament_transport::direct::IDLE_TIMEOUT, "premise: the send outlasts the idle timeout");
+    for _ in 0..40 {
+        // allowance: time (the last frames' acknowledgements arriving on the paused sim clock)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!a.is_dead(), "a slow, acknowledged link latched dead while its last frames landed");
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = talker.await;
+}
+
+/// The window fills on a slow path, and acknowledgements keep arriving well
+/// inside the write budget: every write waits for room and gets it, and the
+/// link never latches dead, though the oldest frame in flight is older than
+/// the idle timeout by the time it is acknowledged.
+#[tokio::test(start_paused = true)]
+async fn sim_direct_window_full_but_acknowledged_never_latches_dead() {
+    use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    filament_transport::clock::reset_sim_epoch();
+    let net = filament_peerloop::sim::SimNetwork::new(10);
+    net.apply_fault(Fault::Impair { node: "alpha".into(), delay_ms: 2_000, jitter_ms: 0, loss_pct: 0 });
+    let (a, b) = net.direct_pair("alpha", "bravo");
+    let done = Arc::new(AtomicBool::new(false));
+    let talker = {
+        let (b, done) = (b.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::Relaxed) {
+                let _ = b.send_control(&serde_json::json!({ "t": "ping" })).await;
+                // allowance: time (the far end's periodic chatter, on the paused sim clock)
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let frame = vec![0u8; 1024 * 1024];
+    let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
+    for i in 0..fit + 16 {
+        let before = tokio::time::Instant::now();
+        a.send_frame(1, i * frame.len() as u64, &frame).await.expect("acks keep making room");
+        assert!(before.elapsed() < data_write_stall_budget(), "frame {i}: a write waited the whole budget");
+        assert!(!a.is_dead(), "frame {i}: a full but acknowledged window latched the link dead");
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = talker.await;
+}
+
+/// One world, run three times at once (as test threads in one process, or
+/// test processes on one host, run it), replays alike: what a run keeps on
+/// the real disk is its own. The inboxes were a fixed path in /tmp, so a run
+/// found another's partial (and resumed from it) or its inbox removed under
+/// it, and logged differently: the dst_sim replay failures seen on a busy
+/// build host.
+#[test]
+fn a_world_run_beside_itself_replays_alike() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 30_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 1 << 20,
+        abandon_at: Some(1 << 19),
+        ..Default::default()
+    }];
+    let alone = SimWorld::run(cfg.clone()).trace_hash;
+    let side_by_side: Vec<u64> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..3).map(|_| {
+            let c = cfg.clone();
+            s.spawn(move || SimWorld::run(c).trace_hash)
+        }).collect();
+        runs.into_iter().map(|h| h.join().expect("a world panicked")).collect()
+    });
+    assert_eq!(side_by_side, vec![alone; 3], "a world run beside itself logged differently");
+}
+
+/// A world gives back what it took from the process: after a warm-up run,
+/// ten more runs of a world with live links leave the open file count
+/// where it was. Every run used to keep its runtime's I/O driver open (an
+/// epoll and an eventfd, through a control writer the process-wide registry
+/// still held), so dst_fuzz_bench ran out of files after about 500 worlds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_world_run_leaves_no_file_open() {
+    let open = || std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count();
+    let mut fleet = fleet_config(3, vec![]);
+    fleet.duration_ms = 30_000;
+    fleet.identity_proofs = true;
+    fleet.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 1 << 20,
+        ..Default::default()
+    }];
+    for (name, cfg) in [("two nodes", two_node_config(7, 5_000)), ("a fleet that sends", fleet)] {
+        let _ = SimWorld::run(cfg.clone());
+        let before = open();
+        for _ in 0..10 {
+            let _ = SimWorld::run(cfg.clone());
+        }
+        let after = open();
+        assert!(after <= before, "{name}: 10 worlds left {} more files open ({before} -> {after})", after as i64 - before as i64);
+    }
 }

@@ -99,8 +99,8 @@ impl ShellHost {
         // operator asked for <user>. Keep the whole drop prefix instead.
         if self.is_user_drop() {
             let mut args = self.argv.clone();
-            args.push("-c".into());
-            args.push(cmd.to_string());
+            let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            args.splice(at..at, ["-c".to_string(), cmd.to_string()]);
             return args;
         }
         let mut args = vec![self.argv[0].clone()];
@@ -161,11 +161,30 @@ mod tests {
     // `runuser -c <cmd>` runs the command as root.
     #[test]
     fn shell_host_exec_keeps_the_shell_user_drop() {
-        let sh = ShellHost::new(&["runuser".into(), "-l".into(), "nobody".into()]);
+        // The account follows `--`: whatever it is, runuser reads it as a name,
+        // never as an option. The command goes before `--` (after it, it
+        // would be a second positional).
+        let sh = ShellHost::new(&["runuser".into(), "-l".into(), "--".into(), "nobody".into()]);
         assert_eq!(
             sh.exec_cmd_args("id -un"),
-            vec!["runuser", "-l", "nobody", "-c", "id -un"]
+            vec!["runuser", "-l", "-c", "id -un", "--", "nobody"]
         );
-        assert_eq!(sh.interactive_args(), vec!["runuser", "-l", "nobody"]);
+        assert_eq!(sh.interactive_args(), vec!["runuser", "-l", "--", "nobody"]);
     }
 }
+
+/// The window a served terminal gets when its client could not tell its own
+/// (a pipe, a terminal that reports 0x0): the classic 80x24.
+pub const UNKNOWN_SIZE: (u16, u16) = (80, 24);
+
+/// The `(cols, rows)` to serve for a requested window: a zero is an unknown
+/// dimension and takes [`UNKNOWN_SIZE`]'s, never one column or row (line
+/// editing in a one-column terminal echoes nothing usable). The one rule for
+/// every side that sizes a terminal.
+pub fn served_size(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        if cols == 0 { UNKNOWN_SIZE.0 } else { cols },
+        if rows == 0 { UNKNOWN_SIZE.1 } else { rows },
+    )
+}
+

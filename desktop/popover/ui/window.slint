@@ -7,6 +7,11 @@
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
 import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
+import { Access, RuleRow, OtherRow, MemberRow } from "access/model.slint";
+import { RulesPage } from "access/rules.slint";
+import { GroupsPage } from "access/groups.slint";
+import { DeviceAccess } from "access/device.slint";
+export { Access, RuleRow, OtherRow, MemberRow }
 
 export struct DeviceItem {
     // What selecting it selects: its name, "this", or a group's `group:...`.
@@ -121,87 +126,6 @@ export struct SettingRow {
 }
 
 // A page's title, and a line under it.
-// A device that joined with a join key and asks to be one of yours
-// (requests --json `join_asks`). The text is the CLI's; the number is read
-// from the joining device and typed here, never shown.
-export struct JoinRow {
-    id: string,
-    title: string,
-    detail: string,
-}
-
-component JoinCard inherits VerticalLayout {
-    in property <JoinRow> item;
-    // An answer for this ask is running (the phone, or the Touch ID prompt).
-    in property <bool> busy;
-    in property <string> approve-label: "Approve";
-    callback approve(string);
-    callback decline();
-    property <string> typed;
-    padding-top: Space.s12;
-    padding-bottom: Space.s12;
-    spacing: Space.s8;
-    accessible-role: list-item;
-    accessible-label: root.item.title + ". " + root.item.detail;
-    Text {
-        text: root.item.title;
-        color: Theme.ink;
-        font-weight: 600;
-        wrap: word-wrap;
-        accessible-role: none;
-    }
-    Text {
-        text: root.item.detail;
-        font-size: TypeSize.small;
-        color: Theme.sub;
-        wrap: word-wrap;
-        accessible-role: none;
-    }
-    Text {
-        text: "Which number does it show?";
-        color: Theme.ink;
-        accessible-role: none;
-    }
-    HorizontalLayout {
-        spacing: Space.s8;
-        TextField {
-            text <=> root.typed;
-            enabled: !root.busy;
-            placeholder: "Two digits";
-            spoken: "The number the device shows";
-            max-width: 160px;
-            accepted => {
-                root.approve(root.typed);
-            }
-        }
-        Rectangle {
-            horizontal-stretch: 1;
-        }
-    }
-    @children
-    HorizontalLayout {
-        spacing: Space.s8;
-        Button {
-            text: "Decline";
-            enabled: !root.busy;
-            clicked => {
-                root.decline();
-            }
-        }
-        Button {
-            text: root.approve-label;
-            kind: ButtonKind.primary;
-            enabled: !root.busy && root.typed != "";
-            clicked => {
-                root.approve(root.typed);
-            }
-        }
-        Rectangle {
-            horizontal-stretch: 1;
-        }
-    }
-}
-
 component PageHead inherits VerticalLayout {
     in property <string> title;
     in property <string> sub;
@@ -1336,6 +1260,8 @@ export component AppWindow inherits Window {
     // The device says it is locked down; turning it off waits for approval.
     in property <bool> device-lock;
     in property <bool> lock-busy;
+    // Freeze or remove a lost device is waiting for the CLI's owner unlock.
+    in property <bool> cut-busy;
     in-out property <bool> details-open;
     // An ask pinned on top of its asker's page (Details from an ask).
     in property <bool> pinned;
@@ -1360,10 +1286,6 @@ export component AppWindow inherits Window {
     in property <[Fact]> here-recent;
 
     in property <[AskRow]> asks;
-    in property <[JoinRow]> joins;
-    // The join ask whose answer is running (its id), else "".
-    in property <string> join-busy;
-    in property <string> join-approve-label: "Approve";
     // The last `requests --json` did not answer: the page says so and
     // offers Try again.
     in property <bool> requests-failed;
@@ -1472,6 +1394,9 @@ export component AppWindow inherits Window {
     // Turn lockdown off on a device of yours ("" for this one), or on here.
     callback lockdown-off(string);
     callback lockdown-on();
+    // Freeze or remove a lost device, by its exact name: the CLI's own verbs.
+    callback freeze-device(string);
+    callback remove-device(string);
     callback phone-cancel();
     callback phone-again();
     callback phone-other(string);
@@ -1480,8 +1405,6 @@ export component AppWindow inherits Window {
     callback pick(int, int);
     callback accept-ask(int);
     callback decline-ask(int);
-    callback join-approve(string, string);
-    callback join-decline(string);
     callback cancel-ask(int);
     callback withdraw(int);
     callback ask-again(int);
@@ -1539,7 +1462,7 @@ export component AppWindow inherits Window {
     property <bool> choosing-dev;
     property <bool> choosing-len;
     property <string> name-draft: set-name;
-    property <bool> is-device: sel != "requests" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings" && !is-group;
+    property <bool> is-device: sel != "requests" && sel != "rules" && sel != "groups" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings" && !is-group;
     property <[string]> what-words: ["ask to send files", "open folders", "open a shell", "connect to a service"];
     property <[string]> what-labels: ["Send files", "Folders", "Shell", "A service…"];
 
@@ -1556,6 +1479,14 @@ export component AppWindow inherits Window {
                 }
                 if (e.text == "2") {
                     root.select("activity");
+                    return accept;
+                }
+                if (e.text == "3") {
+                    root.select("rules");
+                    return accept;
+                }
+                if (e.text == "4") {
+                    root.select("groups");
                     return accept;
                 }
                 if (e.text == "f" || e.text == "k") {
@@ -1583,6 +1514,10 @@ export component AppWindow inherits Window {
                 }
                 if (root.menu-open) {
                     root.menu-open = false;
+                    return accept;
+                }
+                if (Access.composing && root.sel == "rules") {
+                    Access.compose(false);
                     return accept;
                 }
                 if (root.filter != "") {
@@ -1677,6 +1612,24 @@ export component AppWindow inherits Window {
                     selected: root.sel == "requests";
                     clicked => {
                         root.select("requests");
+                    }
+                }
+                // Rules and Groups (the access brief, 7): their counts are
+                // quiet; nothing there waits on the person.
+                NavItem {
+                    text: "Rules";
+                    hint: Access.live ? "" + Access.rules.length : "";
+                    selected: root.sel == "rules";
+                    clicked => {
+                        root.select("rules");
+                    }
+                }
+                NavItem {
+                    text: "Groups";
+                    hint: Access.live ? "" + Access.group-count : "";
+                    selected: root.sel == "groups";
+                    clicked => {
+                        root.select("groups");
                     }
                 }
                 NavItem {
@@ -1871,42 +1824,6 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.joins.length > 0: SectionLabel {
-                                    text: "Asking to be one of your devices";
-                                    spoken: "Asking to be one of your devices";
-                                }
-                                VerticalLayout {
-                                    accessible-role: list;
-                                    accessible-label: "Asking to be one of your devices";
-                                    for j in root.joins: JoinCard {
-                                        item: j;
-                                        busy: root.join-busy == j.id;
-                                        approve-label: root.join-approve-label;
-                                        approve(n) => {
-                                            root.join-approve(j.id, n);
-                                        }
-                                        decline => {
-                                            root.join-decline(j.id);
-                                        }
-                                        if root.join-busy == j.id && root.phone-for == "join:" + j.id: PhoneWait {
-                                            again-button: false;
-                                            state: root.phone-state;
-                                            reason: root.phone-reason;
-                                            phone: root.phone-name;
-                                            number: root.phone-number;
-                                            line: root.phone-line;
-                                            second: root.phone-second;
-                                            ways: root.phone-ways;
-                                            running: root.phone-running;
-                                            cancel => {
-                                                root.phone-cancel();
-                                            }
-                                            ask-again => {
-                                                root.phone-again();
-                                            }
-                                        }
-                                    }
-                                }
                                 if root.ending.length > 0: SectionLabel {
                                     text: "Ending soon";
                                     spoken: "Ending soon";
@@ -1989,7 +1906,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.asks.length == 0 && root.joins.length == 0 && root.ending.length == 0 && !root.loading && !root.requests-failed: VerticalLayout {
+                                if root.asks.length == 0 && root.ending.length == 0 && !root.loading && !root.requests-failed: VerticalLayout {
                                     padding-top: Space.s24;
                                     spacing: Space.s4;
                                     Text {
@@ -2009,6 +1926,8 @@ export component AppWindow inherits Window {
                             }
 
                             // Activity.
+                            if root.sel == "rules": RulesPage { }
+                            if root.sel == "groups": GroupsPage { }
                             if root.sel == "activity": VerticalLayout {
                                 PageHead {
                                     title: "Activity";
@@ -2066,6 +1985,7 @@ export component AppWindow inherits Window {
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
                                 }
+                                if Access.live: DeviceAccess { }
                                 SectionLabel {
                                     text: "WHO CAN DO WHAT HERE";
                                     spoken: "Who can do what here";
@@ -2356,6 +2276,8 @@ export component AppWindow inherits Window {
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
                                 }
+                                // A person is in no group of yours: groups are for your mesh.
+                                if Access.live && !root.device.person: DeviceAccess { }
                                 // Locked down (#1089): one warning line, and
                                 // the way back in place (C4).
                                 if root.device-lock: HorizontalLayout {
@@ -2389,6 +2311,28 @@ export component AppWindow inherits Window {
                                 }
                                 if root.device-lock && root.phone-for == "lock:" + root.device.key: VerticalLayout {
                                     padding-top: Space.s8;
+                                    PhoneWait {
+                                        state: root.phone-state;
+                                        reason: root.phone-reason;
+                                        phone: root.phone-name;
+                                        number: root.phone-number;
+                                        line: root.phone-line;
+                                        second: root.phone-second;
+                                        ways: root.phone-ways;
+                                        running: root.phone-running;
+                                        cancel => {
+                                            root.phone-cancel();
+                                        }
+                                        ask-again => {
+                                            root.phone-again();
+                                        }
+                                        other-way(w) => {
+                                            root.phone-other(w);
+                                        }
+                                    }
+                                }
+                                if root.phone-for == "cut:" + root.device.key: VerticalLayout {
+                                    padding-top: Space.s12;
                                     PhoneWait {
                                         state: root.phone-state;
                                         reason: root.phone-reason;
@@ -2848,6 +2792,53 @@ export component AppWindow inherits Window {
                                         for f in root.device-facts: FactLine {
                                             fact: f;
                                             mono: f.label == "Address";
+                                        }
+                                    }
+                                }
+                                // Lost device: freeze now, or remove it for good.
+                                // Both run the CLI's own verb; the CLI asks for
+                                // the owner unlock (Touch ID or the OS password,
+                                // or the owner's phone) and refuses without one.
+                                if !root.device.person: VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    HorizontalLayout {
+                                        padding-top: Space.s12;
+                                        spacing: Space.s8;
+                                        Button {
+                                            text: "Lost or stolen…";
+                                            enabled: !root.cut-busy;
+                                            spoken: "Freeze " + root.device.name + " because it is lost or stolen";
+                                            clicked => {
+                                                root.freeze-device(root.device.key);
+                                            }
+                                        }
+                                        Button {
+                                            text: "Remove…";
+                                            enabled: !root.cut-busy;
+                                            spoken: "Remove " + root.device.name + " from your mesh for good";
+                                            clicked => {
+                                                root.remove-device(root.device.key);
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.cut-busy && root.phone-for == "": HorizontalLayout {
+                                        padding-top: Space.s8;
+                                        spacing: Space.s8;
+                                        Mark {
+                                            size: 16px;
+                                            pulse: true;
+                                        }
+                                        Text {
+                                            text: "Waiting for " + root.proof + "… Cancel at its prompt to keep " + root.device.name + ".";
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
@@ -3348,7 +3339,7 @@ export component AppWindow inherits Window {
                                 y: 4px;
                             }
                         }
-                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details"]): Row {
+                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details", "Lost or stolen…", "Remove…"]): Row {
                             min-height: Control.item-height;
                             spoken: m;
                             clicked => {
@@ -3361,12 +3352,6 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                         }
-                        // TODO(requests/#1037): "Lost or stolen…" (`tunlion freeze`)
-                        // and "Remove…" (`tunlion remove`) need owner proof, which
-                        // this window cannot give yet. They come back as one-touch
-                        // actions on the device's card once Touch ID (#1037) and the
-                        // requests lane land; until then they are hidden, and
-                        // menu-item has no case for them.
                     }
                 }
                 // A toast: Undo after a narrowing, the first-close note, a

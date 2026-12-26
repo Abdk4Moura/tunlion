@@ -6,6 +6,40 @@ use super::{LinkLiveness, Liveness, Transition};
 
 type Generation = (u64, Option<SourceId>);
 
+/// One link's liveness state and the clock pair at its last observation: the
+/// logical time the loop observed it at, and the real clock then. A query at
+/// real time `now` evaluates the pure verdict at the same elapsed offset, so a
+/// process frozen past the ACK windows reads stale without waiting for the next
+/// observation pass, while tests that drive synthetic times keep working.
+struct Entry {
+    generation: Generation,
+    state: LinkLiveness,
+    logical_now: u64,
+    real_now: u64,
+    /// This generation's transport ending was reported as its retire edge.
+    ended: bool,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            generation: (0, None),
+            state: LinkLiveness::default(),
+            logical_now: 0,
+            real_now: filament_transport::clock::now_ms(),
+            ended: false,
+        }
+    }
+}
+
+impl Entry {
+    fn effective_now(&self) -> u64 {
+        self.logical_now.saturating_add(
+            filament_transport::clock::now_ms().saturating_sub(self.real_now),
+        )
+    }
+}
+
 /// A recovery request is scoped to the transport generation that lost ACKs.
 /// Check it again before starting delayed work, including any fallback.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,15 +56,28 @@ impl RedialIntent {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    links: BTreeMap<String, (Generation, LinkLiveness)>,
+    links: BTreeMap<String, Entry>,
+    /// The verdict last said aloud for each link, so a change is said once.
+    told: BTreeMap<String, (Generation, &'static str)>,
 }
 
 impl Registry {
-    pub(crate) fn retain(
-        &mut self,
-        keep: impl FnMut(&String, &mut (Generation, LinkLiveness)) -> bool,
-    ) {
-        self.links.retain(keep);
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&String, &mut Generation, &mut LinkLiveness) -> bool) {
+        self.links.retain(|pid, entry| keep(pid, &mut entry.generation, &mut entry.state));
+        let links = &self.links;
+        self.told.retain(|pid, _| links.contains_key(pid));
+    }
+
+    /// Record that `pid`'s verdict is now `kind`; the kind it was last said
+    /// to be, when that differs (None the first time too, as `Proving`).
+    pub(crate) fn tell(&mut self, pid: &str, generation_of: Option<Generation>, kind: &'static str) -> Option<&'static str> {
+        let generation = generation_of.or_else(|| self.links.get(pid).map(|e| e.generation))?;
+        let prev = self.told.insert(pid.to_owned(), (generation, kind));
+        match prev {
+            Some((g, k)) if g == generation && k == kind => None,
+            Some((g, k)) if g == generation => Some(k),
+            _ => Some("new"),
+        }
     }
 
     pub(crate) fn observe(
@@ -42,15 +89,29 @@ impl Registry {
         now_ms: u64,
     ) -> Option<RedialIntent> {
         let current = (transport_id, transport.source_id());
-        let (generation, state) = self.links.entry(pid.to_owned()).or_default();
-        if *generation != current {
-            *generation = current;
-            *state = LinkLiveness::default();
+        let entry = self.links.entry(pid.to_owned()).or_default();
+        if entry.generation != current {
+            entry.generation = current;
+            entry.state = LinkLiveness::default();
+            entry.ended = false;
         }
+        entry.logical_now = now_ms;
+        entry.real_now = filament_transport::clock::now_ms();
         if transport.is_dead() || !transport.is_alive() {
-            state.transport_closed();
-            return None;
+            entry.state.transport_closed();
+            // The transport ending is this generation's retire edge, at once
+            // and once: nothing can cross the link again, so the redial
+            // intent retires it (`redial_for_verdict` at Down, where
+            // `down_retires_link` holds because the transport ended) instead
+            // of leaving it to a replacement proving the device or to the
+            // upkeep sweep.
+            let edge = !std::mem::replace(&mut entry.ended, true) && !crate::test_hooks::disable_end_retire();
+            return edge.then(|| RedialIntent {
+                pid: pid.to_owned(),
+                generation: current,
+            });
         }
+        let state = &mut entry.state;
         if transport.is_gathering() {
             // Restart in flight on this generation: ack-age deadlines must
             // not retire a transport that is still being rebuilt (gathering
@@ -72,6 +133,9 @@ impl Registry {
                 break;
             };
             state.record_ack(ack.nonce, ack.received_ms, now_ms);
+        }
+        if let Some(at) = transport.data_received_at_ms() {
+            state.data_received(at, now_ms);
         }
         let edge = state.identity_changed(verified, now_ms);
         if state.probe_due(now_ms) {
@@ -99,10 +163,24 @@ impl Registry {
             && self
                 .links
                 .get(intent.pid())
-                .is_some_and(|(generation, state)| {
-                    *generation == intent.generation
-                        && matches!(state.verdict(), Liveness::Suspect | Liveness::Down)
+                .is_some_and(|entry| {
+                    entry.generation == intent.generation
+                        && matches!(
+                            entry.state.verdict_at(entry.effective_now()),
+                            Liveness::Suspect | Liveness::Down
+                        )
                 })
+    }
+
+    /// The name of a verdict, without its fields.
+    pub(crate) fn kind(verdict: &Liveness) -> &'static str {
+        match verdict {
+            Liveness::Proving => "Proving",
+            Liveness::Dialing => "Dialing",
+            Liveness::Up { .. } => "Up",
+            Liveness::Suspect => "Suspect",
+            Liveness::Down => "Down",
+        }
     }
 
     pub(crate) fn verdict(
@@ -113,8 +191,10 @@ impl Registry {
     ) -> Liveness {
         self.links
             .get(pid)
-            .filter(|(generation, _)| *generation == (transport_id, transport.source_id()))
-            .map_or(Liveness::Proving, |(_, state)| state.verdict())
+            .filter(|entry| entry.generation == (transport_id, transport.source_id()))
+            .map_or(Liveness::Proving, |entry| {
+                entry.state.verdict_at(entry.effective_now())
+            })
     }
 }
 
@@ -128,6 +208,7 @@ mod tests {
         sent: Mutex<Option<u64>>,
         incoming: Mutex<Option<HeartbeatAck>>,
         gathering: Mutex<bool>,
+        ended: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -153,6 +234,9 @@ mod tests {
         fn is_gathering(&self) -> bool {
             *self.gathering.lock().unwrap()
         }
+        fn is_dead(&self) -> bool {
+            *self.ended.lock().unwrap()
+        }
         fn send_heartbeat(&self, nonce: u64) -> anyhow::Result<()> {
             *self.sent.lock().unwrap() = Some(nonce);
             Ok(())
@@ -162,12 +246,43 @@ mod tests {
         }
     }
 
+    /// A transport that ends is a retire edge at once, once per generation:
+    /// the verdict is Down and nothing can cross the link again, so the loop
+    /// retires it through the same redial intent as a missed heartbeat
+    /// (`redial_for_verdict`, `down_retires_link`), instead of leaving it, and
+    /// the socket of a direct link, until a replacement proves the device or
+    /// the upkeep sweep finds it (8 s).
+    #[test]
+    fn an_ended_transport_is_a_retire_edge_once() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
+            ended: Mutex::new(false),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        *carrier.ended.lock().unwrap() = true;
+        let intent = registry
+            .observe("p", 1, &carrier, true, 30)
+            .expect("the transport ending is a retire edge");
+        assert!(registry.redial_is_current(&intent, 1, &carrier));
+        assert!(registry.observe("p", 1, &carrier, true, 40).is_none(), "one edge per generation");
+        assert!(registry.observe("p", 2, &carrier, true, 50).is_some(), "a new generation that ends is an edge again");
+    }
+
     #[test]
     fn observed_incumbent_ack_is_not_evidence_for_replacement() {
         let carrier = Carrier {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -189,11 +304,12 @@ mod tests {
     }
 
     #[test]
-    fn queued_redial_cannot_target_a_replacement_or_retired_generation() {
+    fn a_frozen_ack_reads_down_at_query_time() {
         let carrier = Carrier {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
@@ -202,12 +318,36 @@ mod tests {
             received_ms: 20,
         });
         assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        assert_eq!(registry.verdict("p", 1, &carrier), Liveness::Up { rtt_ms: 20 });
+        // Simulate 35s of freeze after the last observation: the stored state
+        // is still Up, but a query 35s later must read Down.
+        let entry = registry.links.get_mut("p").unwrap();
+        entry.logical_now = entry.logical_now.saturating_add(35_000);
+        assert_eq!(registry.verdict("p", 1, &carrier), Liveness::Down);
+    }
+
+    #[test]
+    fn queued_redial_cannot_target_a_replacement_or_retired_generation() {
+        let carrier = Carrier {
+            sent: Mutex::new(None),
+            incoming: Mutex::new(None),
+            gathering: Mutex::new(false),
+            ended: Mutex::new(false),
+        };
+        let mut registry = Registry::default();
+        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
+        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
+            nonce: carrier.sent.lock().unwrap().unwrap(),
+            received_ms: 20,
+        });
+        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
+        // Suspect 6 s after the answer received at 20 ms.
         let intent = registry
-            .observe("p", 1, &carrier, true, 6000)
+            .observe("p", 1, &carrier, true, 6020)
             .expect("first miss edge");
         assert!(registry.redial_is_current(&intent, 1, &carrier));
         assert!(!registry.redial_is_current(&intent, 2, &carrier));
-        registry.retain(|_, _| false);
+        registry.retain(|_, _, _| false);
         assert!(!registry.redial_is_current(&intent, 1, &carrier));
     }
 
@@ -223,6 +363,7 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
+            ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
         assert!(registry.observe("p", 1, &carrier, true, 0).is_none());

@@ -246,10 +246,7 @@ impl EnrollmentService {
                     ));
                     self.deny(&t, "this device is frozen or removed; enrollment denied")
                         .await;
-                    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                    refusal.annotate(&mut f);
-                    conn.drop_link_after_refusal(&pid, f);
+                    conn.cut_link(&pid, None);
                     return;
                 }
                 // Burn ON SUCCESS only (never-reset live counter).
@@ -334,7 +331,7 @@ impl EnrollmentService {
                     if persistent
                         && prior_record["principalState"].as_str() == Some(PRINCIPAL_STATE_LAPSED)
                     {
-                        if let Some(name) = prior_record["name"].as_str() {
+                        if let Some(name) = crate::recv::store::record_label(&prior_record) {
                             requested_name = name.to_string();
                         }
                     }
@@ -342,7 +339,7 @@ impl EnrollmentService {
 
                 let mut candidate = sanitize_device_name(&requested_name);
                 let allow_reanchor =
-                    prior.as_ref().and_then(|r| r["name"].as_str()) == Some(candidate.as_str());
+                    prior.as_ref().and_then(|r| crate::recv::store::record_label(&r)) == Some(candidate.as_str());
                 if !allow_reanchor {
                     let base = candidate.clone();
                     let key_hex = hex::encode(device_pub);
@@ -439,21 +436,17 @@ impl EnrollmentService {
                 }
                 let invited_kind =
                     crate::recv::store::ArmedStore::open(self.store.root()).invitee_kind(&hex::encode(enroll_pub));
-                // The invited kind, recorded positively. The owner-proof offer
-                // for your own device (`tunlion pending`) trusts only a
-                // "device" record, so a failed write offers nothing.
-                let mut own_recorded = false;
-                if persistent {
-                    if let Some(kind @ ("person" | "device")) = invited_kind.as_deref() {
-                        match self.store.devices_mark_invited_as(&stored_name, kind) {
-                            Ok(()) => own_recorded = kind == "device",
-                            Err(error) => self.log.say(&format!(
-                                "  could not record {stored_name} as invited for a {kind}: {error}"
-                            )),
-                        }
+                // A person's device is recorded as theirs, so no listing
+                // files it with the owner's. Whose device is the owner's is
+                // never recorded here: that is the access store's `Enrol`.
+                if persistent && invited_kind.as_deref() == Some("person") {
+                    if let Err(error) = self.store.devices_mark_invited_as_person(&stored_name) {
+                        self.log.say(&format!("  could not record {stored_name} as invited for a person: {error}"));
                     }
                 }
-                if let Some(link) = conn.link_mut(&pid) {
+                if let Some(why) = crate::identity::binds_another_device(conn, &pid, &device_pub) {
+                    self.log.say(&format!("  the enrolled key was not bound to link {pid}: {why}"));
+                } else if let Some(link) = conn.link_mut(&pid) {
                     link.verified_name = Some(stored_name.clone());
                     link.admit_delegated(owner_pub, device_pub, access_end, ak.caps.clone());
                 }
@@ -464,6 +457,21 @@ impl EnrollmentService {
                 ack["secret"] = json!(secret);
                 ack["device_pub"] = json!(hex::encode(device_pub));
                 ack["max_offline"] = json!(ak.max_offline);
+                // A runner box (an ephemeral device's join) is the owner's to run
+                // jobs on: it gets the mesh's core objects, adopts them, and
+                // grants the owner's devices exactly the invitation's caps
+                // (`own_enrol::adopt_runner`). Without them it serves nobody.
+                if !persistent {
+                    match crate::access_store::PersistentAccessStore::open_shared(self.store.root())
+                        .map_err(|e| e.to_string())
+                        .and_then(|ps| crate::own_enrol::runner_bundle(&ps).map_err(|e| format!("{e:?}")))
+                    {
+                        Ok(bundle) => ack[crate::own_enrol::RUNNER_BUNDLE_FIELD] = bundle,
+                        Err(e) => self.log.say(&format!(
+                            "  the runner {stored_name} gets no access objects ({e}), so it serves none of your devices"
+                        )),
+                    }
+                }
                 let _ = t.send_control(&ack).await;
                 let kind = if persistent {
                     "device"
@@ -478,14 +486,15 @@ impl EnrollmentService {
                 self.log.say(&format!(
                     "  {} {kind} {stored_name} joined (caps: {}{until})",
                     self.log.paint(Tone::Ok, self.log.glyph_ok()),
-                    capability_summary(&ak.caps)
+                    crate::owner_words::capability_summary(&ak.caps)
                 ));
                 // The owner's own device: the join made it a fleet device, not
                 // a member of the mesh. That takes owner proof, which only a
-                // person gives (the pending queue holds its Enrol).
-                if own_device_needs_proof(persistent, own_recorded) {
+                // person gives, in the code flow (nothing is queued for it:
+                // `tunlion pending` names the same flow).
+                if own_device_needs_proof(persistent, invited_kind.as_deref() == Some("device")) {
                     self.log.say(&format!(
-                        "  {stored_name} is not in your mesh until you confirm it with your owner proof:  tunlion pending confirm"
+                        "  {stored_name} is not in your mesh yet. To enrol it:  tunlion add --for device, then `tunlion join <code>` on {stored_name}"
                     ));
                 }
             }
@@ -518,9 +527,9 @@ impl EnrollmentService {
     }
 }
 
-/// Whether a join just accepted was the owner's own device, whose mesh
-/// enrolment still needs owner proof: persistent, and positively recorded as
-/// invited for a device. Pure.
+/// Whether a join just accepted came with an invitation for a device, which
+/// is not in the owner's mesh until a person enrols it with owner proof:
+/// persistent, and invited for a device. Pure.
 pub fn own_device_needs_proof(persistent: bool, recorded_as_device: bool) -> bool {
     persistent && recorded_as_device
 }
@@ -712,6 +721,27 @@ pub fn persist_join_ack(
         } else {
             bail!("this device's key is not the one the join certificate names; nothing was recorded for the introduction");
         }
+        // A runner box: root this store in the owner's mesh and grant the
+        // owner's devices exactly what the invitation lists. The bundle's
+        // mesh must be the one whose owner key signed the invitation.
+        if inv.ephemeral && !inv.person {
+            if let Some(bundle) = ack.get(crate::own_enrol::RUNNER_BUNDLE_FIELD) {
+                let kp = key.keypair().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let sign = |m: &[u8]| kp.sign(m).as_ref().to_vec();
+                let verbs = crate::own_enrol::runner_verbs(&ceiling);
+                crate::own_enrol::adopt_runner_in(
+                    store.root(),
+                    overlay_pub,
+                    &sign,
+                    &owner_cert.user_pub,
+                    &verbs,
+                    expires,
+                    bundle,
+                    now_secs(),
+                )
+                .map_err(|e| anyhow::anyhow!("the runner could not take its owner's mesh: {e}"))?;
+            }
+        }
         // Fleet rendezvous is optional (an older owner, or a non-persistent
         // join). Its absence is not a failed join; a malformed value is ignored
         // exactly as before.
@@ -763,23 +793,12 @@ fn short_secs(s: u64) -> String {
 
 /// The one refusal wording for a device record that cannot re-enroll.
 pub fn enrollment_refusal(prior: &Value) -> Option<String> {
-    let revoked = prior["certRevoked"].as_bool() == Some(true)
-        || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
+    let revoked = crate::recv::store::record_is_revoked(prior);
     revoked.then(|| {
         "this device was revoked; to allow it back the owner must forget its record \
          ('tunlion devices forget <name>') and enrol it again ('tunlion add --for <name>')"
             .to_string()
     })
-}
-
-fn capability_summary(caps: &[String]) -> String {
-    caps.iter()
-        .map(|cap| match cap.as_str() {
-            "shell" => "OWNER-EQUIVALENT shell (can act as you)".to_string(),
-            other => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]
@@ -1149,7 +1168,7 @@ mod tests {
             let self_dev = OverlayKey::new(owner_root.join(crate::recv::store::OVERLAY_KEY_FILE)).public_key_bytes().unwrap();
             let mesh_obj = tunlion_objects::Object::Mesh { window: 3600, until: None };
             ps.insert_signed(&tunlion_objects::Signed::sign(mesh_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
-            let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None };
+            let enrol_obj = tunlion_objects::Object::Enrol { device: self_dev, until: None, name: None };
             ps.insert_signed(&tunlion_objects::Signed::sign(enrol_obj, phrase_pk.clone(), |m| phrase_sk.sign(m).to_vec())).unwrap();
             let pub_bytes: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
             let pk = tunlion_objects::PublicKey::ed25519(pub_bytes);

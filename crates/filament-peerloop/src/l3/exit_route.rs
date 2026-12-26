@@ -53,6 +53,22 @@ pub fn is_default_route(net: IpAddr, len: u8) -> bool {
     len == 0 && net.is_unspecified()
 }
 
+/// The routes a VPN interface carries: the mesh's own addresses, and with an
+/// exit node selected both default routes. Android installs this list on its
+/// VpnService interface, so selecting an exit node adds `0.0.0.0/0` and `::/0`
+/// and clearing it removes them anywhere else.
+pub fn vpn_routes(exit_node: bool) -> Vec<String> {
+    let mut routes = vec![
+        filament_overlay::prefix_cidr(),
+        filament_overlay::prefix_v4_cidr(),
+    ];
+    if exit_node {
+        routes.push("0.0.0.0/0".to_string());
+        routes.push("::/0".to_string());
+    }
+    routes
+}
+
 /// Prefixes that must keep using the ordinary path while a default route is
 /// accepted. `underlay` is every address we must still reach directly: the exit
 /// peer's real endpoint and the signaling server.
@@ -180,6 +196,19 @@ pub fn signaling_addrs_for(server: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vpn_interface_carries_only_the_mesh_until_an_exit_node_is_chosen() {
+        let mesh = vpn_routes(false);
+        assert_eq!(mesh, vec![filament_overlay::prefix_cidr(), filament_overlay::prefix_v4_cidr()]);
+        assert!(!mesh.iter().any(|r| is_default_route(
+            r.split('/').next().unwrap().parse().unwrap(),
+            r.split('/').nth(1).unwrap().parse().unwrap(),
+        )));
+        let exit = vpn_routes(true);
+        assert!(exit.contains(&"0.0.0.0/0".to_string()));
+        assert!(exit.contains(&"::/0".to_string()));
+    }
 
     #[test]
     fn recognises_a_default_route_in_both_families() {

@@ -41,29 +41,9 @@ pub(crate) fn link_nonce() -> Vec<u8> {
     hex::decode(fresh_secret()).unwrap_or_else(|_| fresh_secret().into_bytes())
 }
 
-/// HMAC-SHA256 (manual: avoids a hmac-crate version dance with sha2 0.11).
+/// HMAC-SHA256 as hex: the one implementation (`tunlion_lan::wire`), hex-encoded.
 pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> String {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let mut h = Sha256::new();
-        h.update(key);
-        k[..32].copy_from_slice(&h.finalize());
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(msg);
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(inner.finalize());
-    outer
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(tunlion_lan::wire::hmac_sha256(key, msg))
 }
 
 /// A fresh 32-byte hex secret. Moved to `filament-peerloop::secret`; re-exported

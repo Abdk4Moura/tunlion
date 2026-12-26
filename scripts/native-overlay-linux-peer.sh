@@ -26,7 +26,7 @@ die() { log "FAIL: $*"; tail -60 "$EV/daemon.log" 2>/dev/null; exit 1; }
 
 T --version | tee -a "$EV/peer.log"
 if [ "$MODE" = start ]; then
-T init --name "$PEER_NAME" --recovery-file "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
+T setup --posture files --primary-device --name "$PEER_NAME" --phrase-out "$WORK/rec.txt" --yes >>"$EV/peer.log" 2>&1 || die "init"
 T set l3-mode kernel >>"$EV/peer.log" 2>&1 || die "set l3-mode kernel"
 
 nohup sudo env TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" up --dir "$WORK/drop" \
@@ -59,7 +59,7 @@ curl -fsS --max-time 5 "http://$V4:8766/token.txt" >/dev/null || die "local HTTP
 curl -fsS --max-time 5 -g "http://[$V6]:8766/token.txt" >/dev/null || die "local HTTP on $V6 not answering"
 
 # One claim, two hours: the Windows box is the only intended holder.
-T add --for device --name "$WIN_NAME" --expires 2h --out "$INV/win.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
+T add --for "$WIN_NAME" --expires 2h --out "$INV/win.key" --yes >>"$EV/peer.log" 2>&1 || die "add --for device"
 printf '%s\n' "$V4" > "$INV/peer-v4.txt"; printf '%s\n' "$V6" > "$INV/peer-v6.txt"
 printf '%s\n' "$PEER_NAME" > "$INV/peer-name.txt"
 sha256sum "$WWW/token.txt" | cut -d' ' -f1 > "$INV/token.sha256"

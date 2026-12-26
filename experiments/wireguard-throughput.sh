@@ -146,7 +146,7 @@ RW=$(rsh "command -v wg >/dev/null && echo OK || echo FAIL" 90 | tail -1)
 [ "$RW" = "OK" ] && ok "remote has wireguard-tools" || { echo "SETUP: remote lacks wireguard-tools"; exit 2; }
 
 say "2. owner up, with the WireGuard plane on"
-own init --yes --name "$MYNAME" --recovery-file "$W/rec" 2>&1 | tail -1
+own setup --posture files --primary-device --yes --name "$MYNAME" --phrase-out "$W/rec" 2>&1 | tail -1
 own set wireguard "${WG_FIRST:-off}" 2>&1 | tail -1
 ip netns exec srr env TUNLION_CONFIG_DIR="$W/rtr" TUNLION_LOG="${FLOG:-info}" setsid nohup "$BIN" up --name-as "$MYNAME" >"$W/rtr.log" 2>&1 &
 for i in $(seq 1 45); do grep -q "L3 overlay" "$W/rtr.log" 2>/dev/null && break; sleep 2; done

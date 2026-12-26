@@ -61,21 +61,16 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: Boolean, unsupportedReason: String?,
     codeSupported: Boolean, deviceName: String?, openedInvitation: ByteArray?,
-    onJoinCode: (String, String, JoinAs?) -> Unit, onJoinKey: (ByteArray, String, JoinAs?) -> Unit,
+    onJoinCode: (String, String) -> Unit, onJoinKey: (ByteArray, String) -> Unit,
     onJoinInvitation: (ByteArray, String) -> Unit, onReceiveFile: (String) -> Unit,
-    /** A code or key join as one of the owner's devices is waiting on the owner's approval. */
-    waitingForApproval: Boolean = false, approval: CoreJoinApproval? = null, onWaitingDone: () -> Unit = {},
-    /** Whether this phone is reachable now: the owner's approval reaches it only then. */
-    available: Boolean = true, onMakeAvailable: () -> Unit = {},
-    /** Capture tests start the field with text and a choice; the app never does. */
-    initialText: String = "", initialJoinAs: JoinAs? = null,
+    /** Capture tests start the field with text; the app never does. */
+    initialText: String = "",
     /**
      * Connect: the same field under Connect's title, and, while the field is empty, Connect's
      * other way (show a code for another device) in place of the file row. Takes the file picker.
      */
     connectTail: (@Composable (pickFile: () -> Unit) -> Unit)? = null) {
     val tl = LocalTl.current
-    if (waitingForApproval) { WaitingForApproval(approval, available, busy, onMakeAvailable, onWaitingDone); return }
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -130,7 +125,7 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
         else -> when (input) {
             JoinEntry.Input.Empty -> Hint(JoinStrings.EMPTY_HINT, HintTone.QUIET)
             is JoinEntry.Input.Partial -> Hint(input.hint,
-                if (input.hint == JoinStrings.TOO_LONG || input.hint == JoinStrings.KEY_CUT) HintTone.BAD else HintTone.QUIET)
+                if (input.problem) HintTone.BAD else HintTone.QUIET)
             is JoinEntry.Input.PairingCode -> if (codeSupported) Hint(JoinStrings.READY, HintTone.OK)
                 else Hint(JoinTextStrings.CODE_NOT_YET, HintTone.WARN)
             is JoinEntry.Input.FileCode -> Hint(JoinStrings.FILE_CODE, HintTone.QUIET)
@@ -140,19 +135,14 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
                 else Hint(JoinStrings.INVITATION_OFF, HintTone.BAD)
         }
     }
-    // How a code or a key joins: the person chooses, each time, before Join is offered. Nothing is preselected.
-    var joinAs by rememberSaveable(input.javaClass) { mutableStateOf(initialJoinAs) }
     var name by rememberSaveable { mutableStateOf(deviceName.orEmpty()) }
     val submitCode = (input as? JoinEntry.Input.PairingCode)?.code?.takeIf { codeSupported && fileBytes == null }
-    // The choice is offered only where the core takes it; elsewhere the credential decides.
-    val choosing = core.joinAsChoice
-    fun joinCode() { val code = submitCode; if (code != null && (!choosing || joinAs != null)) onJoinCode(code, name, joinAs) }
+    fun joinCode() { val code = submitCode; if (code != null) onJoinCode(code, name) }
     fun joinKey(token: String) {
-        if (choosing && joinAs == null) return
         // As bytes, which the core wipes once it has its copy; the field lets go of the key at once.
         val key = token.toByteArray(Charsets.UTF_8)
         setText("")
-        onJoinKey(key, name, joinAs)
+        onJoinKey(key, name)
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -162,7 +152,7 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
                 secret != null -> JoinEntry.heldLabel(secret!!)
                 else -> null
             },
-            heldIsKey = secret?.startsWith(JoinEntry.KEY_PREFIX) == true && fileBytes == null,
+            heldIsKey = secret?.let { !JoinEntry.isInvitation(it) } == true && fileBytes == null,
             tone = hint.tone, enabled = !busy, shakeKey = shake,
             canPaste = clipboard && text.isEmpty() && fileBytes == null,
             onPaste = {
@@ -184,14 +174,12 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
         invitation != null && invitationsSupported -> InvitationReview(core, invitation, deviceName, busy, onJoin = onJoinInvitation)
         invitation != null -> unsupportedReason?.let { Details(it) }
         input is JoinEntry.Input.JoinKey && core.canJoinWithKey -> {
-            if (choosing) JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
             NameField(name, { name = it }, enabled = !busy)
-            PrimaryButton(JoinStrings.JOIN_KEY, busy, enabled = !choosing || joinAs != null) { joinKey(input.token) }
+            PrimaryButton(JoinStrings.JOIN_KEY, busy) { joinKey(input.token) }
         }
         input is JoinEntry.Input.PairingCode && codeSupported -> {
-            if (choosing) JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
             NameField(name, { name = it }, enabled = !busy)
-            PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = submitCode != null && (!choosing || joinAs != null), onClick = ::joinCode)
+            PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = submitCode != null, onClick = ::joinCode)
         }
         // What the field holds can't join here (its hint says why): nothing more to offer, no dead button.
         input is JoinEntry.Input.JoinKey || input is JoinEntry.Input.PairingCode -> Unit
@@ -494,108 +482,6 @@ private fun Details(text: String) {
 }
 
 /**
- * How this phone joins, chosen at join time: one of my devices, or temporary,
- * each with its one line. Two cards of equal weight, nothing preselected for a
- * code or a key. An invitation that says which shows it, set and not changeable
- * ([locked]), since the signature carries it.
- */
-@Composable
-internal fun JoinAsChoice(selected: JoinAs?, enabled: Boolean, locked: Boolean = false, onSelect: (JoinAs) -> Unit) {
-    val tl = LocalTl.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(if (locked) JoinStrings.SET_BY_INVITATION else JoinStrings.JOIN_AS, style = TlType.small, color = tl.sub,
-            modifier = Modifier.padding(start = 4.dp))
-        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            JoinAsCard(Icons.Outlined.Devices, JoinStrings.AS_MINE, JoinStrings.AS_MINE_SUB, selected == JoinAs.OWN_DEVICE, enabled, locked) { onSelect(JoinAs.OWN_DEVICE) }
-            JoinAsCard(Icons.Outlined.Schedule, JoinStrings.AS_TEMP, JoinStrings.AS_TEMP_SUB, selected == JoinAs.TEMPORARY, enabled, locked) { onSelect(JoinAs.TEMPORARY) }
-        }
-    }
-}
-
-@Composable
-private fun JoinAsCard(icon: ImageVector, title: String, sub: String, on: Boolean, enabled: Boolean, locked: Boolean, onClick: () -> Unit) {
-    val tl = LocalTl.current
-    val view = LocalView.current
-    val border by animateColorAsState(if (on) tl.ink else tl.rule, tween(160), label = "as-border")
-    val dot by animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium), label = "as-dot")
-    val press = remember { MutableInteractionSource() }
-    val pressed by press.collectIsPressedAsState()
-    Row(Modifier.fillMaxWidth().pressScale(pressed && !locked).clip(Radii.card).background(tl.surf, Radii.card)
-        .border(if (on) 1.5.dp else 1.dp, border, Radii.card)
-        .selectable(on, interactionSource = press, indication = indication(), enabled = enabled && !locked,
-            role = androidx.compose.ui.semantics.Role.RadioButton) { tick(view); onClick() }
-        .heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)
-        .alpha(if (locked && !on) 0.45f else 1f),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        // The intent row's face: a soft tile with the kind's icon, filled ink when chosen.
-        Box(Modifier.size(40.dp).clip(Radii.control).background(if (on) tl.ink else tl.soft, Radii.control),
-            contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = if (on) tl.inv else tl.ink, modifier = Modifier.size(21.dp))
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink)
-            Text(sub, style = TlType.small, color = tl.sub)
-        }
-        // The chosen mark at the right: a ring, and an ink dot that springs in when chosen.
-        Box(Modifier.size(20.dp).border(1.5.dp, if (on) tl.ink else tl.sub, androidx.compose.foundation.shape.CircleShape),
-            contentAlignment = Alignment.Center) {
-            Box(Modifier.size(10.dp).graphicsLayer { scaleX = dot; scaleY = dot }
-                .background(tl.ink, androidx.compose.foundation.shape.CircleShape))
-        }
-    }
-}
-
-/**
- * Joined as a temporary member and asking to be one of the owner's devices: the core's number
- * and this phone's short key, large, to match on the owner's screen, and the core's line word
- * for word. When the ask ends any other way than approved, the line says so and it stays temporary.
- */
-@Composable
-internal fun WaitingForApproval(approval: CoreJoinApproval?, available: Boolean = true, busy: Boolean = false,
-    onMakeAvailable: () -> Unit = {}, onDone: () -> Unit) {
-    val tl = LocalTl.current
-    val waiting = approval == null || approval.state == CoreApprovalState.WAITING
-    Column(Modifier.fillMaxWidth().panel().testTag("join-waiting")) {
-        // The core's line leads, word for word; it already names the state, so a title is drawn
-        // only when there is no line, or when the ask has ended.
-        val line = approval?.line?.takeIf { it.isNotBlank() }
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (line == null || !waiting) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatusDot(online = null, pulsing = waiting, size = 9.dp)
-                Text(if (waiting) JoinStrings.WAITING_TITLE else JoinStrings.WAITING_ENDED, style = TlType.title, color = tl.ink,
-                    modifier = Modifier.semantics { heading() })
-            }
-            if (line != null) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (waiting) StatusDot(online = null, pulsing = true, size = 9.dp)
-                Text(line, style = if (waiting) TlType.heading else TlType.body, color = tl.ink,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite; if (waiting) heading() })
-            } else Text(JoinStrings.WAITING_SUB, style = TlType.body, color = tl.ink)
-        }
-        if (waiting && approval != null && approval.number > 0) {
-            HorizontalDivider(color = tl.rule)
-            Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                Text(approval.number.toString(), style = TlType.mono.copy(fontSize = 56.sp, fontWeight = FontWeight.SemiBold),
-                    color = tl.ink, modifier = Modifier.semantics { contentDescription = JoinStrings.numberSpoken(approval.number) })
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(JoinStrings.THIS_PHONE, style = TlType.small, color = tl.sub)
-                    Text(approval.deviceShort, style = TlType.mono.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium), color = tl.ink)
-                    if (approval.expiresAt > 0) Text(JoinStrings.askEnds(whenWords(approval.expiresAt)), style = TlType.small, color = tl.sub)
-                }
-            }
-        }
-        if (waiting) {
-            HorizontalDivider(color = tl.rule)
-            // The approval travels to this phone only while it is available: say so, and offer it.
-            Text(if (available) JoinStrings.WAITING_NOTE else JoinStrings.WAITING_OFF, style = TlType.small,
-                color = if (available) tl.sub else tl.warnText, modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp))
-        }
-    }
-    if (waiting && !available) PrimaryButton(JoinStrings.MAKE_AVAILABLE, busy, onClick = onMakeAvailable)
-    if (waiting && !available) SecondaryButton(JoinStrings.DONE, onClick = onDone) else PrimaryButton(JoinStrings.DONE, onClick = onDone)
-}
-
-/**
  * Preview, then confirm (spec 6.1). Renders only the fields the core returned.
  * Join is offered only after a successful core preview whose `expired` flag is
  * false, and it hands back the very array that was previewed.
@@ -633,12 +519,6 @@ internal fun InvitationReview(core: TunlionCore, invitation: ByteArray, defaultN
     }
     val preview = (result as? InvitationPreviewResult.Previewed)?.preview
     if (preview == null || !preview.expired) {
-        // The signed invitation says how this phone joins: shown as the same choice, set, never changeable here.
-        when (preview?.relationship) {
-            InvitationRelationship.OWN_DEVICE -> JoinAsChoice(JoinAs.OWN_DEVICE, enabled = false, locked = true) { }
-            InvitationRelationship.TEMPORARY_WORKER -> JoinAsChoice(JoinAs.TEMPORARY, enabled = false, locked = true) { }
-            else -> Unit
-        }
         NameField(name, { name = it }, enabled = !busy)
         PrimaryButton(JoinStrings.JOIN, busy, enabled = preview != null && !preview.expired, onClick = {
             if (preview != null && !preview.expired) onJoin(invitation, name)

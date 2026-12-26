@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent check of the link key exchange vectors.
 
-crates/filament-pair/vectors/channel_v1.json is produced by the Rust core
+crates/filament-pair/vectors/channel_v2.json is produced by the Rust core
 (crates/filament-pair/src/channel.rs) and opened by the browser test through
 the wasm module. This recomputes, from the wire bytes and the ML-KEM shared
 secret, everything the key schedule derives: the transcript hash (the link's
@@ -27,7 +27,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 import hmac
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-VECTORS = ROOT / "crates/filament-pair/vectors/channel_v1.json"
+VECTORS = ROOT / "crates/filament-pair/vectors/channel_v2.json"
+VERSION = 2
 
 LABEL = b"tunlion-channel-kex-v1"
 KEM_NAME = b"ML-KEM-768"
@@ -67,8 +68,8 @@ def main():
         if not ok:
             failures.append(label)
 
-    check("offer frame", offer[:6] == MAGIC + bytes([1, 1]) and len(offer) == 6 + EK_LEN)
-    check("answer frame", answer[:6] == MAGIC + bytes([1, 2]) and len(answer) == 6 + CT_LEN)
+    check("offer frame", offer[:6] == MAGIC + bytes([VERSION, 1]) and len(offer) == 6 + EK_LEN)
+    check("answer frame", answer[:6] == MAGIC + bytes([VERSION, 2]) and len(answer) == 6 + CT_LEN)
     ek, ct = offer[6:], answer[6:]
     binding = transcript(v["fp_offerer"], v["fp_answerer"], ek, ct)
     check("binding", binding.hex() == v["binding"])

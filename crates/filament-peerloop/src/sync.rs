@@ -332,19 +332,20 @@ pub struct SyncRecheck {
 impl SyncRecheck {
     /// The reason the sync ends now, or `None` while it may go on (including
     /// while the recheck interval runs).
-    pub async fn ended(&mut self) -> Option<String> {
+    pub async fn ended(&mut self) -> Option<crate::liveness::SessionEnd> {
         if !self.tick.due() {
             return None;
         }
-        if let Some(cut) = self.host.live_session_cut(self.device_pub.as_ref()) {
-            return Some(cut.reason);
-        }
         // Lockdown ends a live sync too, even one that asked only "files".
-        if crate::access_gate::lockdown() {
+        let lockdown = crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)).then(|| {
             let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
-            return Some(crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason);
-        }
-        self.access.withdrawn_off_thread(self.host.clone(), self.device_pub).await
+            crate::refusal::Refusal::from_verdict(v, self.access.what, None)
+        });
+        let withdrawn = match lockdown {
+            Some(r) => Some(r),
+            None => self.access.withdrawn_off_thread(self.host.clone(), self.device_pub).await,
+        };
+        crate::liveness::session_end(self.host.as_ref(), self.device_pub.as_ref(), withdrawn)
     }
 }
 
@@ -357,6 +358,18 @@ pub struct SyncRefusal {
     pub close: Value,
     pub transport: Arc<dyn Transport>,
 }
+
+/// A running sync the live re-check ended: the typed cause its close carries.
+#[derive(Debug)]
+pub(crate) struct SyncCut(pub(crate) crate::refusal::Refused);
+
+impl std::fmt::Display for SyncCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.reason)
+    }
+}
+
+impl std::error::Error for SyncCut {}
 
 impl SyncRefusal {
     fn new(sid: u32, reason: String, transport: Arc<dyn Transport>) -> Self {
@@ -408,7 +421,7 @@ pub async fn admit_sync_open(
     let request = v["root"].as_str().unwrap_or("");
     #[cfg(windows)]
     let (root, pin) = {
-        let outside = || "remote dir is outside this device's drop directory".to_string();
+        let outside = filament_transfer::path_bounds::outside_drop_dir;
         let rel = match windows_root_rel(drop_dir, request) {
             Some(rel) => rel,
             None => return SyncAdmission::Refused(SyncRefusal::new(sid, outside(), t)),
@@ -468,8 +481,7 @@ pub async fn admit_sync_open(
     };
 
     let who = conn
-        .link(pid)
-        .and_then(|l| l.verified_name.clone())
+        .link_peer_name(pid)
         .unwrap_or_else(|| "<unverified>".into());
 
     // Writing files here is the engine's "files" verb, the same question a
@@ -479,7 +491,7 @@ pub async fn admit_sync_open(
     let what = if delete { "folders" } else { "files" };
     // Lockdown refuses every folder sync, with or without delete: a sync is
     // not a file someone sends and this device accepts.
-    let verdict = if crate::access_gate::lockdown() {
+    let verdict = if crate::access_gate::lockdown_refuses(Some(tunlion_access::Verb::Folders)) {
         crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown)
     } else {
         crate::access_gate::decide_link(conn, pid, &ask)
@@ -906,9 +918,12 @@ pub mod serving {
     ) -> Result<()> {
         let result = serve_protocol(&mut cfg, &mut cancel, &commit_state).await;
         if let Err(error) = &result {
-            let _ = cfg.transport.send_control(&json!({
-                "type": "l2-close", "sid": cfg.sid, "err": error.to_string()
-            })).await;
+            // A live cut carries its typed code; any other failure is words only.
+            let close = match error.downcast_ref::<super::SyncCut>() {
+                Some(cut) => cut.0.close_frame(cfg.sid),
+                None => json!({ "type": "l2-close", "sid": cfg.sid, "err": error.to_string() }),
+            };
+            let _ = cfg.transport.send_control(&close).await;
         }
         cfg.mux.drop_stream(cfg.sid).await;
         result
@@ -942,8 +957,8 @@ pub mod serving {
                 Some(r) => r.ended().await,
                 None => None,
             };
-            if let Some(reason) = ended {
-                bail!("{reason}");
+            if let Some(end) = ended {
+                return Err(super::SyncCut(end.refused()).into());
             }
             match record["type"].as_str() {
                 Some("done") => return Ok(()),
@@ -1410,7 +1425,7 @@ pub mod serving {
             withdraw: impl FnOnce(&crate::access_gate::test_store::TestMesh, tunlion_objects::Hash, &crate::mount_proto::tests::EngineHost),
         ) -> (Result<(), String>, bool, Vec<Value>) {
             let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
-            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant { accounts: None,
                 intro: None,
                 from: tunlion_objects::Grantee::Device(PEER),
                 verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),
@@ -1471,7 +1486,13 @@ pub mod serving {
         /// The sync closed with `why`, wrote nothing, and sent exactly that close.
         fn assert_closed(why: String, landed: bool, controls: Vec<Value>) {
             assert!(!landed, "nothing lands after the access ended");
-            assert_eq!(controls, vec![json!({"type":"l2-close", "sid":SID, "err":why})]);
+            // The close carries the words and the code of the cause: the other
+            // side reads the cause from the code, never from the words.
+            assert_eq!(controls.len(), 1, "{controls:?}");
+            assert_eq!(controls[0]["type"], "l2-close");
+            assert_eq!(controls[0]["sid"], SID);
+            assert_eq!(controls[0]["err"], why);
+            assert!(controls[0]["code"].as_str().and_then(crate::refusal::Code::from_wire).is_some(), "{controls:?}");
         }
 
         #[tokio::test]
@@ -1503,7 +1524,7 @@ pub mod serving {
         #[tokio::test]
         async fn the_never_switch_ends_a_running_sync() {
             let (result, landed, controls) = sync_after(None, |mesh, _, _| {
-                mesh.owner(tunlion_objects::Object::Never { device: ME, verb: tunlion_objects::Verb::Files });
+                mesh.owner(tunlion_objects::Object::Never { who: tunlion_objects::Grantee::All, verb: tunlion_objects::Verb::Files, on: tunlion_objects::Target::Device(ME) });
             })
             .await;
             assert_ended(result, landed, controls);
@@ -2378,9 +2399,7 @@ mod tests {
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
-        fn devices_load(&self) -> Vec<(String, String)> {
-            NoHost.devices_load()
-        }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
             NoHost.is_self_uid(a, b)
         }
@@ -2395,9 +2414,6 @@ mod tests {
         }
         fn channel_of(&self, secret: &str) -> String {
             NoHost.channel_of(secret)
-        }
-        fn roster_snapshot_json(&self) -> Option<String> {
-            NoHost.roster_snapshot_json()
         }
         fn fleet_rv_present(&self) -> bool {
             false

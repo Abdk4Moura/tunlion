@@ -15,12 +15,6 @@ class DevicePolicyMappingTest {
         assertEquals("Pending", accessStateChip(CoreAccessState.PENDING))
         assertEquals("pending", accessStateLabel(CoreAccessState.PENDING))
         assertNotEquals("Available", accessStateChip(CoreAccessState.PENDING))
-        assertFalse(isEffective(CoreAccessState.PENDING))
-        // Only an authenticated observation is effective.
-        assertTrue(isEffective(CoreAccessState.AVAILABLE))
-        CoreAccessState.values().filter { it != CoreAccessState.AVAILABLE }.forEach {
-            assertFalse("${accessStateChip(it)} must not be effective", isEffective(it))
-        }
         // Every state has its own chip word: a pending row cannot borrow
         // "Available" by falling through a default branch.
         assertEquals(

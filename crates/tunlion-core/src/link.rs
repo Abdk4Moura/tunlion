@@ -16,6 +16,10 @@ pub enum LinkProbe {
     Link {
         relayed: bool,
         route: String,
+        /// The route in the words the page shows ("local network", "direct",
+        /// "relayed"), or empty when the engine named no route it knows. The
+        /// phone shows this and reads no route word itself.
+        route_shown: String,
         rtt_ms: Option<u64>,
     },
     /// The engine holds no link to that device, or the link did not answer.
@@ -41,11 +45,12 @@ pub struct DeviceFacts {
     pub last_seen: Option<u64>,
     /// The device's public key (hex) from its stored certificate.
     pub device_key: Option<String>,
+    /// The key as the listing writes it: groups of four, the first eight characters.
+    pub device_key_short: Option<String>,
 }
 
 /// How long the engine has to answer a `Ping`: the bound `tunlion reach` puts
 /// on the same request to a CLI daemon (`ctl::try_ping`).
-#[cfg(unix)]
 const PING_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 impl Core {
@@ -62,23 +67,26 @@ impl Core {
     /// by that name is stored here. A corrupt store is an error.
     pub fn device_facts(&self, name: &str) -> Result<Option<DeviceFacts>, CoreError> {
         let store = DeviceStore::open(&self.dir);
-        let records = store.devices_snapshot().map_err(crate::store_err)?;
-        let Some(record) = records.iter().find(|r| r["name"].as_str() == Some(name)) else {
+        let Some(entry) = crate::devices::device_entries(&self.dir, &store, &self.live_links().said)?.into_iter().find(|e| {
+            filament_peerloop::recv::store::record_label(&e.record) == Some(name) || e.record["recordName"].as_str() == Some(name)
+        }) else {
             return Ok(None);
         };
-        let (last_seen, v6, v4) = store.devices_info(name).unwrap_or((0, None, None));
+        // The entry's own record: two records can go by one label.
+        let filament_peerloop::recv::store::RecordFacts { last_seen, v6, v4 } = filament_peerloop::recv::store::record_facts(&entry.record);
         let mesh = filament_peerloop::access_store::mesh_names_in(&self.dir, filament_id::now_secs()).pop();
+        let key = filament_peerloop::recv::store::record_key(&entry.record).or(entry.member_key).map(hex::encode);
         Ok(Some(DeviceFacts {
             mesh_ipv4: v4,
             mesh_ipv6: v6,
             mesh_name: mesh.map(|m| filament_peerloop::dns::device_host(name, Some(&m))),
             os: None,
             last_seen: (last_seen > 0).then_some(last_seen),
-            device_key: DeviceCert::from_json(&record["deviceCert"]).map(|c| hex::encode(c.device_pub)),
+            device_key_short: key.as_ref().map(|k| k.chars().take(8).collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")),
+            device_key: key,
         }))
     }
 
-    #[cfg(unix)]
     fn ping_held_link(&self, name: &str) -> Result<LinkProbe, CoreError> {
         let Some(tx) = self.control.sender() else {
             return Ok(LinkProbe::NotRunning);
@@ -93,13 +101,6 @@ impl Core {
         };
         Ok(ping_through(&tx, &handle, name)?.unwrap_or(LinkProbe::NotRunning))
     }
-
-    #[cfg(not(unix))]
-    fn ping_held_link(&self, _name: &str) -> Result<LinkProbe, CoreError> {
-        // The engine's control channel carries a unix socket; without one
-        // there is no running engine this call can read.
-        Ok(LinkProbe::NotRunning)
-    }
 }
 
 /// How long `devices` waits for the engine's link snapshot: an in-process
@@ -107,116 +108,123 @@ impl Core {
 const LIVE_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The devices the running engine holds a present link to, by authenticated
-/// device key (hex) and by verified name: the engine's passive snapshot
+/// device key (hex): the engine's passive snapshot
 /// (`ListWarm`), the one `tunlion devices` reads for "online". It probes no
 /// peer and sends nothing. Empty when no engine runs or it does not answer
 /// within [`LIVE_SNAPSHOT_WAIT`]: unknown, never offline.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveLinks {
     pub keys: std::collections::BTreeSet<String>,
-    pub names: std::collections::BTreeSet<String>,
+    /// The name each linked device says of itself or proved (display only),
+    /// by device key: what the CLI list reads from the same snapshot.
+    pub said: std::collections::HashMap<[u8; 32], String>,
 }
 
 impl Core {
     pub(crate) fn live_links(&self) -> LiveLinks {
-        #[cfg(unix)]
-        {
-            let Some(tx) = self.control.sender() else { return LiveLinks::default() };
-            let handle = self
-                .runtime
-                .lock()
-                .ok()
-                .and_then(|runtime| runtime.as_ref().map(|runtime| runtime.handle().clone()));
-            let Some(handle) = handle else { return LiveLinks::default() };
-            list_warm_through(&tx, &handle).map(|line| live_links_from_reply(&line)).unwrap_or_default()
-        }
-        #[cfg(not(unix))]
-        {
-            LiveLinks::default()
-        }
+        let Some(tx) = self.control.sender() else { return LiveLinks::default() };
+        let handle = self
+            .runtime
+            .lock()
+            .ok()
+            .and_then(|runtime| runtime.as_ref().map(|runtime| runtime.handle().clone()));
+        let Some(handle) = handle else { return LiveLinks::default() };
+        list_warm_through(&tx, &handle).map(|line| live_links_from_reply(&line)).unwrap_or_default()
     }
 }
 
-#[cfg(unix)]
+/// Hand the engine loop on `tx` one request of `kind` and read the first line
+/// of its reply, waiting at most `wait`. `None` when the loop is gone (the
+/// request could not be handed over); `Some(None)` when it took the request
+/// and did not answer in time. The channel is made, handed over and read on
+/// `handle`, the runtime the loop runs on; this thread only waits for the
+/// outcome, which that task always sends (it bounds itself by `wait`) unless
+/// the runtime drops it, which ends this wait too.
+fn ask_engine(
+    tx: &tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
+    handle: &tokio::runtime::Handle,
+    kind: filament_peerloop::control::ReqKind,
+    wait: std::time::Duration,
+    max: usize,
+) -> Result<Option<Option<String>>, CoreError> {
+    use filament_peerloop::control::{ControlStream, Req};
+    let tx = tx.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    handle.spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let (mine, theirs) = match ControlStream::pair().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = done_tx.send(Err(e));
+                return;
+            }
+        };
+        if tx.send(Req { kind, sock: theirs }).is_err() {
+            let _ = done_tx.send(Ok(None));
+            return;
+        }
+        let mut line = String::new();
+        let mut rd = tokio::io::BufReader::new(mine.take(max as u64));
+        let read = tokio::time::timeout(wait, rd.read_line(&mut line)).await;
+        let _ = done_tx.send(Ok(Some(match read {
+            Ok(Ok(n)) if n > 0 => Some(line),
+            _ => None,
+        })));
+    });
+    match done_rx.recv() {
+        Ok(outcome) => outcome.map_err(crate::io_err),
+        Err(_) => Ok(Some(None)),
+    }
+}
+
 fn list_warm_through(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
     handle: &tokio::runtime::Handle,
 ) -> Option<String> {
-    use filament_peerloop::control::{Req, ReqKind};
-    use std::io::{BufRead, Read};
-
-    let (mine, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
-    theirs.set_nonblocking(true).ok()?;
-    let sock = {
-        let _entered = handle.enter();
-        tokio::net::UnixStream::from_std(theirs).ok()?
-    };
-    tx.send(Req { kind: ReqKind::ListWarm, sock }).ok()?;
-    mine.set_read_timeout(Some(LIVE_SNAPSHOT_WAIT)).ok()?;
-    let mut line = String::new();
-    match std::io::BufReader::new(mine).take(1 << 20).read_line(&mut line) {
-        Ok(n) if n > 0 => Some(line),
-        _ => None,
-    }
+    ask_engine(tx, handle, filament_peerloop::control::ReqKind::ListWarm, LIVE_SNAPSHOT_WAIT, 1 << 20).ok().flatten().flatten()
 }
 
 /// The engine's `ListWarm` reply as the keys and names it lists. Pure.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn live_links_from_reply(line: &str) -> LiveLinks {
-    let mut out = LiveLinks::default();
-    let Ok(v) = serde_json::from_str::<Value>(line) else { return out };
-    if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        return out;
-    }
-    for link in v.get("links").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(k) = link.get("key").and_then(Value::as_str) {
-            out.keys.insert(k.to_ascii_lowercase());
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return LiveLinks::default() };
+    // The one reader of the reply (`WarmView`): a link is a device's by its
+    // key, never by a name.
+    let view = filament_peerloop::warm_view::WarmView::parse(&v);
+    let mut said = std::collections::HashMap::new();
+    for key in view.keys() {
+        // The same name the CLI list shows for a join-key member: the name the
+        // link proved unless it is only the key's name, else what it said.
+        if let Some((name, told)) = view.names_of(key) {
+            let named = Some(name).filter(|n| !n.is_empty() && !filament_peerloop::device_ref::DeviceRef::is_key_name(n));
+            if let Some(n) = named.or(told) {
+                said.insert(*key, n.to_string());
+            }
         }
-        if let Some(n) = link.get("name").and_then(Value::as_str) {
-            out.names.insert(n.to_string());
-        }
     }
-    out
+    LiveLinks { keys: view.keys().map(hex::encode).collect(), said }
 }
 
 /// Hand the engine loop on `tx` one `Ping` for `name` and read its one-line
 /// reply. `None` when the loop is gone. The engine's half of the socket is
 /// registered on `handle`, the runtime the loop runs on.
-#[cfg(unix)]
 fn ping_through(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
     handle: &tokio::runtime::Handle,
     name: &str,
 ) -> Result<Option<LinkProbe>, CoreError> {
-    use filament_peerloop::control::{Req, ReqKind};
-    use std::io::{BufRead, Read};
-
-    let (mine, theirs) = std::os::unix::net::UnixStream::pair().map_err(crate::io_err)?;
-    theirs.set_nonblocking(true).map_err(crate::io_err)?;
-    let sock = {
-        let _entered = handle.enter();
-        tokio::net::UnixStream::from_std(theirs).map_err(crate::io_err)?
-    };
-    let req = Req {
-        kind: ReqKind::Ping { peer: name.to_string() },
-        sock,
-    };
-    if tx.send(req).is_err() {
+    use filament_peerloop::control::ReqKind;
+    let Some(reply) = ask_engine(tx, handle, ReqKind::Ping { peer: name.to_string() }, PING_REPLY_WAIT, 4096)? else {
         return Ok(None);
-    }
-    mine.set_read_timeout(Some(PING_REPLY_WAIT)).map_err(crate::io_err)?;
-    let mut line = String::new();
-    let read = std::io::BufReader::new(mine).take(4096).read_line(&mut line);
+    };
     // No answer in time is no confirmed link, as `tunlion reach` reads it.
-    Ok(Some(match read {
-        Ok(n) if n > 0 => link_probe_from_reply(&line),
-        _ => LinkProbe::NoLink,
+    Ok(Some(match reply {
+        Some(line) => link_probe_from_reply(&line),
+        None => LinkProbe::NoLink,
     }))
 }
 
 /// The engine's `Ping` reply as a `LinkProbe`: `ok: true` is a held link that
 /// answered, anything else (`no warm link`, a silent link) is none. Pure.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn link_probe_from_reply(line: &str) -> LinkProbe {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return LinkProbe::NoLink;
@@ -225,9 +233,13 @@ fn link_probe_from_reply(line: &str) -> LinkProbe {
         return LinkProbe::NoLink;
     }
     let r = filament_peerloop::daemon_ctl::warm_reach(&v);
+    let kind = filament_peerloop::route_kind::RouteKind::parse(&r.route);
     LinkProbe::Link {
         relayed: r.relayed,
-        route: r.route,
+        // The kind (`lan`, `direct`, `relay`), read once by the daemon's rule;
+        // a label it does not know is `unknown`, never a guess.
+        route: kind.map_or("unknown", |k| k.word()).to_string(),
+        route_shown: kind.map_or("", |k| k.shown()).to_string(),
         rtt_ms: r.rtt_ms,
     }
 }
@@ -246,12 +258,24 @@ mod tests {
     }
 
     #[test]
-    fn a_link_snapshot_reads_keys_and_names_and_nothing_else() {
-        let line = r#"{"ok":true,"links":[{"name":"dovm","warm":true,"key":"AB12"},{"name":"nas","warm":true,"key":null}]}"#;
-        let live = live_links_from_reply(line);
-        assert!(live.keys.contains("ab12"));
-        assert!(live.names.contains("dovm") && live.names.contains("nas"));
-        assert_eq!(live.keys.len(), 1);
+    fn a_link_snapshot_reads_keys_and_nothing_else() {
+        let key = hex::encode([0xab; 32]);
+        let line = format!(r#"{{"ok":true,"links":[{{"name":"dovm","warm":true,"key":"{}"}},{{"name":"nas","warm":true,"key":null}}]}}"#, key.to_uppercase());
+        let live = live_links_from_reply(&line);
+        assert!(live.keys.contains(&key));
+        assert_eq!(live.keys.len(), 1, "a link with no key is no device's");
+        // The said-name map: the proved name unless it is a key name, else what
+        // the device said, keyed by the full device key.
+        let k = |b: u8| hex::encode([b; 32]);
+        let line = json!({"ok": true, "links": [
+            {"name": "runner", "key": k(1)},
+            {"name": "0101010101010101010101", "said": "ci-7", "key": k(2)},
+            {"name": "", "key": k(3)},
+        ]}).to_string();
+        let said = live_links_from_reply(&line).said;
+        assert_eq!(said.get(&[1u8; 32]).map(String::as_str), Some("runner"));
+        assert_eq!(said.get(&[2u8; 32]).map(String::as_str), Some("ci-7"));
+        assert_eq!(said.get(&[3u8; 32]), None);
         assert_eq!(live_links_from_reply(r#"{"ok":false,"error":"x"}"#), LiveLinks::default());
         assert_eq!(live_links_from_reply("not json"), LiveLinks::default());
     }
@@ -259,20 +283,27 @@ mod tests {
     #[test]
     fn a_ping_reply_reads_as_the_cli_reads_it() {
         let direct = json!({"ok": true, "warm": true, "direct": true, "route": "direct-quic", "rtt_ms": 12, "path": null});
+        // The route reaches the phone as its kind, read once by the daemon's rule.
         assert_eq!(
             link_probe_from_reply(&direct.to_string()),
-            LinkProbe::Link { relayed: false, route: "direct-quic".into(), rtt_ms: Some(12) }
+            LinkProbe::Link { relayed: false, route: "direct".into(), route_shown: "direct".into(), rtt_ms: Some(12) }
+        );
+        let punched = json!({"ok": true, "direct": true, "route": "holepunched", "rtt_ms": 20});
+        assert_eq!(
+            link_probe_from_reply(&punched.to_string()),
+            LinkProbe::Link { relayed: false, route: "direct".into(), route_shown: "direct".into(), rtt_ms: Some(20) },
+            "a hole-punched link is direct, as on every other surface"
         );
         let relay = json!({"ok": true, "direct": false, "route": "relay", "rtt_ms": null});
         assert_eq!(
             link_probe_from_reply(&relay.to_string()),
-            LinkProbe::Link { relayed: true, route: "relay".into(), rtt_ms: None }
+            LinkProbe::Link { relayed: true, route: "relay".into(), route_shown: "relayed".into(), rtt_ms: None }
         );
         // The ICE pair says relayed even when the label does not.
         let flagged = json!({"ok": true, "route": "unknown", "rtt_ms": 40, "path": {"relay": true}});
         assert_eq!(
             link_probe_from_reply(&flagged.to_string()),
-            LinkProbe::Link { relayed: true, route: "unknown".into(), rtt_ms: Some(40) }
+            LinkProbe::Link { relayed: true, route: "unknown".into(), route_shown: String::new(), rtt_ms: Some(40) }
         );
         for miss in [
             json!({"ok": false, "err": "no warm link"}).to_string(),
@@ -286,7 +317,6 @@ mod tests {
     /// The seam end to end: the Core's slot is handed the loop's sender by
     /// `serve_control`, a `Ping` arrives on the loop's receiver with a socket,
     /// and the loop's one-line reply comes back as a `LinkProbe`.
-    #[cfg(unix)]
     #[test]
     fn a_ping_through_the_served_control_channel_reads_the_reply() {
         use filament_peerloop::control::ReqKind;
@@ -331,7 +361,7 @@ mod tests {
         let probe = ping_through(&tx, runtime.handle(), "beta").unwrap();
         assert_eq!(
             probe,
-            Some(LinkProbe::Link { relayed: false, route: "lan".into(), rtt_ms: Some(3) })
+            Some(LinkProbe::Link { relayed: false, route: "lan".into(), route_shown: "local network".into(), rtt_ms: Some(3) })
         );
         assert_eq!(runtime.block_on(peer).unwrap(), "beta");
 
@@ -351,9 +381,7 @@ mod tests {
             issued: 0,
             sig: [0; 64],
         };
-        std::fs::write(
-            root.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            json!([
+        filament_peerloop::recv::store::write_devices_json(&root.path(), json!([
                 {
                     "name": "beta",
                     "secret": "s".repeat(64),
@@ -364,8 +392,7 @@ mod tests {
                 },
                 {"name": "gamma", "secret": "t".repeat(64)},
             ])
-            .to_string(),
-        )
+            .to_string())
         .unwrap();
 
         assert_eq!(
@@ -378,6 +405,7 @@ mod tests {
                 os: None,
                 last_seen: Some(1_700_000_000),
                 device_key: Some(hex::encode([9u8; 32])),
+                device_key_short: Some("0909 0909".into()),
             })
         );
         // A paired device that never announced an address and has no
@@ -391,6 +419,7 @@ mod tests {
                 os: None,
                 last_seen: None,
                 device_key: None,
+                device_key_short: None,
             })
         );
         assert_eq!(core.device_facts("ghost").unwrap(), None);

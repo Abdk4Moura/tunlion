@@ -106,6 +106,69 @@ pub mod lockdown {
     }
 }
 
+/// `freeze` and `remove` a lost device: the CLI's own verbs, with the owner
+/// unlock the CLI performs without a terminal (Touch ID or the OS password on
+/// this device, or the owner's phone). The window only passes the argv and
+/// reports the CLI's result line; it makes no decision itself.
+pub mod cut {
+    use super::*;
+
+    /// What a freeze or removal came to.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Outcome {
+        Frozen(String),
+        Removed(String),
+        /// The owner cancelled the OS prompt: nothing was signed.
+        Cancelled,
+        Refused(String),
+        /// The CLI did not answer, or claimed nothing.
+        Unknown,
+    }
+
+    /// `tunlion freeze|remove --json -- NAME`. `--` keeps a device name from
+    /// being read as an option. Pure.
+    pub fn argv(action: &str, name: &str) -> Vec<String> {
+        vec![action.into(), "--json".into(), "--".into(), name.into()]
+    }
+
+    /// From the CLI's exit and output. Only `ok: true` for this action claims
+    /// it happened; a refusal is the CLI's own sentence. Pure.
+    pub fn outcome(action: &str, name: &str, r: Option<(i32, String)>) -> Outcome {
+        let Some((code, said)) = r else { return Outcome::Unknown };
+        let v = said
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .or_else(|| serde_json::from_str::<Value>(said.trim()).ok());
+        if code == 0
+            && v.as_ref().is_some_and(|v| v["ok"].as_bool() == Some(true) && v["action"].as_str() == Some(action))
+        {
+            return if action == "freeze" {
+                Outcome::Frozen(format!("{name} is frozen."))
+            } else {
+                Outcome::Removed(format!("{name} is removed."))
+            };
+        }
+        if code == 0 {
+            return Outcome::Unknown;
+        }
+        if said.to_lowercase().contains("cancel") {
+            return Outcome::Cancelled;
+        }
+        let why = v
+            .as_ref()
+            .and_then(|v| v.pointer("/error/message"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::window_model::failure(&said));
+        if why.trim().is_empty() {
+            Outcome::Unknown
+        } else {
+            Outcome::Refused(why)
+        }
+    }
+}
+
 /// `join-key create`: a join key, made with the owner's Touch ID (the CLI asks
 /// for it without a terminal; #1112). The key is a secret: it is shown once,
 /// behind a reveal, and copied on a press.
@@ -209,132 +272,6 @@ pub mod join_key {
 /// `requests --json` carries this device's own asks (`owner_asks`): the
 /// number to match, the phones, the state, and the core's words for it. The
 /// window shows those words and composes none.
-/// A device that joined with a join key and asks to be one of this owner's
-/// devices (`requests --json` `join_asks`). The number it shows is never in
-/// the report: the person reads it there and types it here.
-pub mod join_ask {
-    use serde_json::Value;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct JoinAsk {
-        /// The ask's first 12 hex digits.
-        pub id: String,
-        /// The CLI's title: key first, then the name this device has for it.
-        pub title: String,
-        /// The CLI's sentences, joined.
-        pub detail: String,
-        /// How a sentence names it afterwards: its name, else its key.
-        pub label: String,
-    }
-
-    /// From `requests --json` (absent when there are none). Pure.
-    pub fn rows(report: &Value) -> Vec<JoinAsk> {
-        report["join_asks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| {
-                let id = r["id"].as_str().filter(|i| is_id(i))?.to_string();
-                let key = r["key"].as_str().unwrap_or_default();
-                let key = if key.len() == 8 { format!("{} {}", &key[..4], &key[4..]) } else { key.to_string() };
-                Some(JoinAsk {
-                    id,
-                    title: r["title"].as_str()?.to_string(),
-                    detail: r["detail"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
-                    label: r["device"].as_str().filter(|d| !d.is_empty()).map(str::to_string).unwrap_or_else(|| format!("The device with key {key}")),
-                })
-            })
-            .collect()
-    }
-
-    /// An ask id as the CLI prints it: 12 to 64 hex digits.
-    pub fn is_id(id: &str) -> bool {
-        (12..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit())
-    }
-
-    /// `requests approve <id> --json`: it reads `answer_line` on stdin.
-    pub fn approve_argv(id: &str) -> Option<Vec<String>> {
-        is_id(id).then(|| vec!["requests".into(), "approve".into(), id.into(), "--json".into()])
-    }
-
-    /// `requests deny <id>`: this device's signed decline.
-    pub fn decline_argv(id: &str) -> Option<Vec<String>> {
-        is_id(id).then(|| vec!["requests".into(), "deny".into(), "--".into(), id.into()])
-    }
-
-    /// The one stdin line the CLI reads: the ask's id and the typed number
-    /// (10 to 99). `None` for anything else. Pure.
-    pub fn answer_line(id: &str, typed: &str) -> Option<String> {
-        let n: u8 = typed.trim().parse().ok().filter(|n| (10..=99).contains(n))?;
-        is_id(id).then(|| format!("{id} {n}\n"))
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum Outcome {
-        Done,
-        /// The CLI's own words: a wrong number, a declined or closed ask, a
-        /// refusal.
-        Said(String),
-        /// No phone and no Touch ID here: only a terminal can approve.
-        NeedsTerminal,
-    }
-
-    /// What the approval run ended with. Pure.
-    pub fn outcome(code: Option<i32>, said: &str) -> Outcome {
-        let v: Option<Value> = said.lines().rev().find_map(|l| serde_json::from_str(l.trim()).ok());
-        if code == Some(0) && v.as_ref().is_some_and(|v| v["ok"].as_bool() == Some(true)) {
-            return Outcome::Done;
-        }
-        let msg = v
-            .as_ref()
-            .and_then(|v| v["error"]["message"].as_str().or_else(|| v["error"].as_str()))
-            .map(str::to_string)
-            .unwrap_or_else(|| said.trim().lines().last().unwrap_or_default().to_string());
-        if msg.contains("owner proof required") || msg.contains("needs a person") {
-            return Outcome::NeedsTerminal;
-        }
-        Outcome::Said(msg)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use serde_json::json;
-
-        #[test]
-        fn rows_come_from_the_report_without_a_number() {
-            let r = json!({"join_asks": [{"id": "abababababab", "device": null, "key": "81eb37bf", "title": "Make the new device one of your devices", "detail": ["A device joined with a join key.", "It reaches what yours reach."], "expires_at": 9}, {"id": "zz"}]});
-            let got = rows(&r);
-            assert_eq!(got.len(), 1, "a row with no good id is skipped");
-            assert_eq!(got[0].label, "The device with key 81eb 37bf");
-            assert_eq!(got[0].detail, "A device joined with a join key. It reaches what yours reach.");
-            assert!(rows(&json!({})).is_empty());
-        }
-
-        #[test]
-        fn the_answer_is_one_line_of_id_and_a_two_digit_number() {
-            assert_eq!(answer_line("abababababab", " 42 ").as_deref(), Some("abababababab 42\n"));
-            for no in ["", "9", "100", "4 2", "ab", "-42"] {
-                assert_eq!(answer_line("abababababab", no), None, "{no:?}");
-            }
-            assert_eq!(answer_line("--force", "42"), None, "an id is hex, never a flag");
-            assert_eq!(approve_argv("abababababab").unwrap(), ["requests", "approve", "abababababab", "--json"]);
-            assert_eq!(decline_argv("abababababab").unwrap(), ["requests", "deny", "--", "abababababab"]);
-            assert!(approve_argv("-x").is_none() && decline_argv("-x").is_none());
-        }
-
-        #[test]
-        fn the_outcome_is_the_clis_words_or_a_terminal() {
-            assert_eq!(outcome(Some(0), r#"{"ok":true,"action":"join-approve","id":"ab"}"#), Outcome::Done);
-            let wrong = r#"{"error":{"code":"denied","exit":4,"message":"That isn't the number on that device. Nothing was signed, and it stays temporary."},"ok":false}"#;
-            assert_eq!(outcome(Some(4), wrong), Outcome::Said("That isn't the number on that device. Nothing was signed, and it stays temporary.".into()));
-            let none = r#"{"error":{"code":"usage","exit":2,"message":"owner proof required in non-interactive mode: pipe the phrase"},"ok":false}"#;
-            assert_eq!(outcome(Some(2), none), Outcome::NeedsTerminal);
-            assert_eq!(outcome(Some(1), "boom"), Outcome::Said("boom".into()));
-        }
-    }
-}
-
 pub mod owner_ask {
     use super::*;
 
@@ -431,6 +368,24 @@ pub mod owner_ask {
         report["phone_available"].as_bool() == Some(true)
     }
 
+    /// The integration tests' signal: `ProofRun` reports each result as it
+    /// hands it to the window, so the test can advance Slint's mock clock to
+    /// the window's result timer instead of waiting in real time.
+    #[cfg(feature = "renders")]
+    static RESULT_SIGNAL: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+
+    #[cfg(feature = "renders")]
+    pub fn watch_results(tx: std::sync::mpsc::Sender<()>) {
+        *RESULT_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    #[cfg(feature = "renders")]
+    fn signal_result() {
+        if let Some(tx) = RESULT_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            let _ = tx.send(());
+        }
+    }
+
     /// An owner action that may wait on the phone: running, cancellable.
     /// Cancel closes the CLI's stdin first (on every OS the CLI then
     /// withdraws its ask and exits, v1.2, 4), and ends it only if it is still
@@ -501,6 +456,8 @@ pub mod owner_ask {
                     std::thread::sleep(Duration::from_millis(50));
                 };
                 let _ = tx.send((code, said));
+                #[cfg(feature = "renders")]
+                signal_result();
             });
             Ok(ProofRun { child: slot, stdin, asked, rx })
         }
@@ -633,5 +590,22 @@ mod tests {
         assert!(owner_ask::phone_offered(&report));
         assert!(!owner_ask::phone_offered(&json!({})));
         assert_eq!(join_key::argv("ci", true, true, "30d"), ["join-key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
+        assert_eq!(cut::argv("freeze", "studio"), ["freeze", "--json", "--", "studio"]);
+        assert_eq!(cut::argv("remove", "-odd"), ["remove", "--json", "--", "-odd"], "a name is never an option");
+        assert_eq!(
+            cut::outcome("freeze", "studio", Some((0, "{\"ok\":true,\"action\":\"freeze\"}\n".into()))),
+            cut::Outcome::Frozen("studio is frozen.".into())
+        );
+        assert_eq!(
+            cut::outcome("remove", "studio", Some((0, "{\"ok\":true,\"action\":\"remove\"}\n".into()))),
+            cut::Outcome::Removed("studio is removed.".into())
+        );
+        assert_eq!(
+            cut::outcome("freeze", "studio", Some((4, "{\"ok\":false,\"error\":{\"message\":\"refused: Touch ID needed\"}}".into()))),
+            cut::Outcome::Refused("refused: Touch ID needed".into())
+        );
+        assert_eq!(cut::outcome("freeze", "studio", Some((4, "Touch ID: cancelled".into()))), cut::Outcome::Cancelled);
+        assert_eq!(cut::outcome("freeze", "studio", Some((0, "{\"ok\":true,\"action\":\"remove\"}".into()))), cut::Outcome::Unknown, "another action is not this one");
+        assert_eq!(cut::outcome("remove", "studio", None), cut::Outcome::Unknown);
     }
 }

@@ -23,6 +23,7 @@
 //! and a route that black-holes is worse than no route.
 
 use std::collections::HashMap;
+use filament_proto::link_liveness::Liveness;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,12 +38,105 @@ use filament_overlay::{Announce, Identity};
 use filament_transport::net::Transport;
 
 pub use crate::dns;
+
+/// Packets read from the TUN that were larger than their link could carry,
+/// by what happened to them (`too_big::decide`).
+#[derive(Default)]
+pub struct TooBigCounts {
+    replied: std::sync::atomic::AtomicU64,
+    fragmented: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+/// Packets the datagram-to-TUN pump takes from its link per wake.
+const PUMP_BATCH: usize = 64;
+
+/// One live link in the pump registry: the peer's name, the transport the
+/// pump reads and the count of its failed TUN writes.
+struct PumpLink {
+    name: String,
+    transport: Arc<dyn Transport>,
+    tun_err: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The pump registry, keyed by pid, with the entry lifetime in one owner: an
+/// entry is inserted when its pump starts and removed when that pump ends or
+/// the link is explicitly forgotten. A pump carries the token its insert
+/// returned and can remove only that entry, so a replacement for the same pid
+/// is never removed by the pump it superseded.
+#[derive(Clone)]
+struct PumpLinks {
+    inner: Arc<std::sync::Mutex<HashMap<String, (u64, PumpLink)>>>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for PumpLinks {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
+}
+
+impl PumpLinks {
+    fn insert(
+        &self,
+        pid: &str,
+        name: &str,
+        transport: Arc<dyn Transport>,
+        tun_err: Arc<std::sync::atomic::AtomicU64>,
+    ) -> u64 {
+        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            pid.to_string(),
+            (
+                token,
+                PumpLink { name: name.to_string(), transport, tun_err },
+            ),
+        );
+        token
+    }
+
+    fn remove(&self, pid: &str, token: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.get(pid).is_some_and(|(t, _)| *t == token) {
+            map.remove(pid);
+        }
+    }
+
+    fn forget(&self, pid: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(pid);
+    }
+
+    fn report(&self) -> serde_json::Map<String, serde_json::Value> {
+        let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut links = serde_json::Map::new();
+        for (pid, (_, link)) in map.iter() {
+            let mut r = link.transport.datagram_report().unwrap_or(serde_json::Value::Null);
+            if let Some(o) = r.as_object_mut() {
+                o.insert("pid".into(), pid.clone().into());
+                o.insert(
+                    "tun_write_err".into(),
+                    link.tun_err.load(Ordering::Relaxed).into(),
+                );
+            }
+            links.insert(link.name.clone(), r);
+        }
+        links
+    }
+}
 pub mod exit_route;
+mod health;
 mod names_svc;
+pub mod resolve1;
 pub use crate::access_store::mesh_label_of;
 pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
+pub mod too_big;
 
 pub use gate::HostAccess;
 use gate::Gate;
@@ -51,7 +145,7 @@ use tun::{KernelTun, NetstackListener, NetstackStream, NetstackTun, TunDevice};
 /// How the overlay's packet endpoint is provided.
 pub use crate::mesh::L3Mode;
 /// The pure mesh naming rules, re-exported for callers of this module.
-pub use crate::mesh::{sanitize_host, short_host_label};
+pub use crate::mesh::sanitize_host;
 
 /// Host facts the L3 data plane needs but does not own.
 ///
@@ -77,6 +171,10 @@ pub struct L3Options {
     /// Where the device-name checks' settled verdicts persist, so a daemon
     /// restarted offline still serves the bare names it had cleared.
     pub names_cache: Option<std::path::PathBuf>,
+    /// Upstream DNS resolvers to forward non-mesh VPN queries to and to use for
+    /// bare-name shadow checks. Supplied by the host on Android, where there is
+    /// no resolv.conf to read.
+    pub upstream_dns: Vec<IpAddr>,
 }
 
 impl Default for L3Options {
@@ -89,6 +187,7 @@ impl Default for L3Options {
             next_seq: Arc::new(move || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             access: Arc::new(HostAccess::default),
             names_cache: None,
+            upstream_dns: Vec::new(),
         }
     }
 }
@@ -132,8 +231,8 @@ impl PeerLink {
         })?;
         if !self.tunnel.is_verified_peer(IpAddr::V6(addr)).await {
             return Err(format!(
-                "peer '{name}' resolved to {addr}, but that address is not a live verified \
-                 overlay route; refusing to dial an unverified address"
+                "peer '{name}' resolved to {addr}, but the link to it is not answering (it is \
+                 not at the Up verdict), so there is no live path; not dialling"
             ));
         }
         self.tunnel.dial(addr, port).await
@@ -333,8 +432,73 @@ pub fn ifname() -> &'static str {
     crate::mesh::IFNAME
 }
 
+/// The packet endpoint shared by the TUN reader and the peer pumps. It can be
+/// cleared and replaced in place when the OS device is lost, without replacing
+/// the endpoint, routes, pumps or names that ride it.
+struct Endpoint {
+    tun: tokio::sync::RwLock<Option<Arc<dyn TunDevice>>>,
+    name: std::sync::RwLock<String>,
+}
+
+impl Endpoint {
+    /// `None`: no device yet (a kernel open the device's owner refused);
+    /// overlay health opens it.
+    fn new(tun: Option<Arc<dyn TunDevice>>) -> Endpoint {
+        let name = tun.as_ref().map(|t| t.name().to_string()).unwrap_or_default();
+        Endpoint {
+            tun: tokio::sync::RwLock::new(tun),
+            name: std::sync::RwLock::new(name),
+        }
+    }
+
+    fn name(&self) -> String {
+        self.name.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+        // Clone the device out of the slot: no lock is held across device I/O,
+        // so a stale reader or send can never hold up an in-place reopen.
+        let tun = self.tun.read().await.clone();
+        let Some(tun) = tun else { return Err(anyhow!("overlay endpoint closed")) };
+        tun.recv(buf).await
+    }
+
+    /// Every TUN send failure wakes overlay health, so no write path is silent.
+    async fn send_tun(&self, packet: &[u8], health: &health::Health) -> bool {
+        let tun = self.tun.read().await.clone();
+        let sent = match tun {
+            Some(tun) => tun.send(packet).await.is_ok(),
+            None => false,
+        };
+        if !sent {
+            health.request();
+        }
+        sent
+    }
+
+    async fn clear(&self) {
+        self.tun.write().await.take();
+    }
+
+    async fn replace(&self, tun: Arc<dyn TunDevice>) {
+        *self.name.write().unwrap_or_else(|e| e.into_inner()) = tun.name().to_string();
+        *self.tun.write().await = Some(tun);
+    }
+}
+
 pub struct L3 {
-    tun: Arc<dyn TunDevice>,
+    endpoint: Arc<Endpoint>,
+    /// The single TUN -> datagram reader; aborted and replaced when the device
+    /// is reopened.
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Parameters needed to reopen the kernel device in place.
+    cidr: String,
+    mtu: u32,
+    crypto: bool,
+    address_v4: Option<Ipv4Addr>,
+    v4_required: bool,
+    /// The endpoint's single serialized health owner.
+    health: health::Health,
     /// overlay dest IP -> the transport that peer's packets ride. Read on the TUN hot
     /// path, written as links come and go. A dual-stack peer has TWO entries here (its
     /// v6 ULA and its v4 address) both pointing at the same transport. The hot path
@@ -347,6 +511,17 @@ pub struct L3 {
     /// pid -> every overlay IP that link installed (v6 always; v4 in dual-stack), so a
     /// link drop or re-key (keyed by pid in main.rs) can retract exactly those routes.
     by_pid: Mutex<HashMap<String, Vec<IpAddr>>>,
+    /// Every link's registry verdict, as the receive loop last said
+    /// (`note_link_verdicts`): the one liveness this plane reads. A route
+    /// outlives its link on purpose (continuity), so a route alone is not a
+    /// reachable peer: that is Up; a route is kept until the verdict is Down
+    /// ([`Liveness::usable_for_continuity`]).
+    verdicts: Arc<std::sync::Mutex<HashMap<String, Liveness>>>,
+    /// Oversize packets and what was done with each (`access_report`).
+    too_big: Arc<TooBigCounts>,
+    /// The link each pump reads, by pid, with the peer's name and the pump's
+    /// failed TUN writes: what `datagram_report` reads.
+    pump_links: PumpLinks,
     /// This node's overlay identity (crypto mode) for signing announces; `None` in
     /// manual/PSK addressing mode (no announce, routes added out of band).
     identity: Option<Identity>,
@@ -393,6 +568,8 @@ pub struct L3 {
     _gate_refresher: Option<tokio::task::JoinHandle<()>>,
     /// The host's access inputs, for a refresh on demand.
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
+    /// Upstream resolvers for forwarded VPN DNS queries.
+    upstream_dns: Vec<IpAddr>,
 }
 
 type ExitRoutePlan = Vec<Vec<String>>;
@@ -501,7 +678,7 @@ impl L3 {
         mode: L3Mode,
         opts: L3Options,
     ) -> Result<Arc<L3>> {
-        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache } = opts;
+        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache, upstream_dns } = opts;
         cidr.split('/')
             .next()
             .and_then(|a| a.parse::<IpAddr>().ok())
@@ -512,6 +689,7 @@ impl L3 {
             mode
         };
         let crypto = identity.is_some();
+        let v4_required = mode == L3Mode::Kernel;
         // This node's v4 overlay address (crypto mode), derived from its identity key.
         // Passed to the kernel path so the TUN also carries our v4 address + route.
         let my_v4 = identity.as_ref().map(|id| id.addr_v4());
@@ -527,11 +705,20 @@ impl L3 {
             )?);
             Ok((ns.clone() as Arc<dyn TunDevice>, Some(ns)))
         };
-        let (tun, netstack): (Arc<dyn TunDevice>, Option<Arc<NetstackTun>>) = match mode {
-            L3Mode::Userspace => open_netstack()?,
-            L3Mode::Kernel => (open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await?, None),
+        let (tun, netstack): (Option<Arc<dyn TunDevice>>, Option<Arc<NetstackTun>>) = match mode {
+            L3Mode::Userspace => open_netstack().map(|(t, ns)| (Some(t), ns))?,
+            L3Mode::Kernel => match open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await {
+                Ok(t) => (Some(t), None),
+                Err(e) if kernel_open_failure_is_final(tun::device_from_helper()) => return Err(e),
+                Err(e) => {
+                    log.critical(&format!(
+                        "  ! no kernel overlay yet: {e:#}. It opens when the network helper serves it."
+                    ));
+                    (None, None)
+                }
+            },
             L3Mode::Auto => match open_kernel(cidr, mtu, crypto, my_v4, false, log.as_ref()).await {
-                Ok(t) => (t, None),
+                Ok(t) => (Some(t), None),
                 Err(e) => {
                     log.say(&format!(
                         "  {} no kernel TUN: {}",
@@ -543,20 +730,21 @@ impl L3 {
                          no host firewall, and WireGuard cannot be used",
                         log.paint(Tone::Dim, "·")
                     ));
-                    open_netstack()?
+                    open_netstack().map(|(t, ns)| (Some(t), ns))?
                 }
             },
         };
         let userspace = netstack.is_some();
-        let endpoint_alive = Arc::new(AtomicBool::new(true));
-        let pump_alive = endpoint_alive.clone();
+        let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
+        let endpoint = Arc::new(Endpoint::new(tun));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
         let names_svc = Arc::new(names_svc::NameService::new(
-            if userspace { None } else { Some(tun.name().to_string()) },
+            if userspace { None } else { Some(endpoint.name()) },
             access.clone(),
             log.clone(),
             names_cache,
-        ));
+        ).with_upstream(upstream_dns.clone()));
+        let (health, health_owner) = health::channel(log.clone());
         // The inbound gate. Our overlay addresses are ours even where no
         // interface carries them (the userspace netstack).
         let overlay: Vec<IpAddr> = identity
@@ -583,10 +771,20 @@ impl L3 {
             })
         };
         let l3 = Arc::new(L3 {
-            tun: tun.clone(),
+            endpoint: endpoint.clone(),
+            reader: Mutex::new(None),
+            cidr: cidr.to_string(),
+            mtu,
+            crypto,
+            address_v4: my_v4,
+            v4_required,
+            health: health.clone(),
             routes: routes.clone(),
             readers: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
+            verdicts: Default::default(),
+            too_big: Default::default(),
+            pump_links: Default::default(),
             identity,
             kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
@@ -602,32 +800,81 @@ impl L3 {
             gate: gate.clone(),
             _gate_refresher: Some(gate_refresher),
             access,
+            upstream_dns,
         });
         let _ = names_svc.spawn_rebuilder();
+        l3.start_reader().await;
+        // The single health owner lives only as long as the endpoint (weak
+        // backend); the startup check runs after the endpoint is built.
+        let _ = health_owner.spawn(Arc::downgrade(&l3));
+        #[cfg(target_os = "macos")]
+        if !userspace && tun::device_from_helper() {
+            let weak = Arc::downgrade(&l3);
+            let watched = tun::utun_helper::watch_serving(move || weak.upgrade().map(|l3| l3.helper_serving()).is_some());
+            if let Err(e) = watched {
+                l3.log.critical(&format!("  ! the overlay cannot watch for the network helper: {e:#}"));
+            }
+        }
+        l3.health.request();
+        Ok(l3)
+    }
 
-        // TUN -> datagram: one reader for the whole node. Each packet's dest IP
-        // selects the peer link (cryptokey-routing style). A miss (no route) or a
-        // send error is a silent drop, correct for a lossy datagram plane.
+    /// Spawn the one TUN -> datagram reader for the current endpoint. Each
+    /// packet's dest IP selects the peer link (cryptokey-routing style); a miss
+    /// is counted by the gate, an oversize packet gets the router answer
+    /// (too_big.rs), and a send error on the TUN wakes overlay health.
+    fn spawn_reader(&self) -> tokio::task::JoinHandle<()> {
+        let endpoint = self.endpoint.clone();
+        let routes = self.routes.clone();
+        let gate = self.gate.clone();
+        let names_svc = self.names_svc.clone();
+        let size_counts = self.too_big.clone();
+        let endpoint_alive = self.endpoint_alive.clone();
+        let health = self.health.clone();
+        let upstream_dns = self.upstream_dns.clone();
+        let log = self.log.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
-                let n = match tun.recv(&mut buf).await {
+                let n = match endpoint.recv(&mut buf).await {
                     Ok(0) => {
-                        pump_alive.store(false, Ordering::Relaxed);
+                        endpoint_alive.store(false, Ordering::Relaxed);
+                        health.request();
                         break; // endpoint closed
                     }
                     Ok(n) => n,
                     Err(_) => {
-                        pump_alive.store(false, Ordering::Relaxed);
+                        endpoint_alive.store(false, Ordering::Relaxed);
+                        health.request();
                         break; // TUN/netstack dead -> endpoint is gone
                     }
                 };
                 let Some(dst) = dest_ip(&buf[..n]) else { continue };
                 // A name query to the responder is answered right here, back
-                // into the TUN; it never reaches a peer.
+                // into the TUN; it never reaches a peer. On a VPN with no split
+                // DNS, names outside the mesh go to the phone's own upstream.
                 if dst == IpAddr::V6(dns::RESPONDER_V6) {
-                    if let Some(reply) = dns::udp6_reply(&buf[..n], &names_svc.zone()) {
-                        let _ = tun.send(&reply).await;
+                    match dns::vpn_query(&buf[..n], &names_svc.zone()) {
+                        Some(dns::VpnQuery::Reply(reply)) => {
+                            log.debug(&format!("  dns: local reply {} bytes to the VPN resolver client", reply.len()));
+                            let _ = endpoint.send_tun(&reply, &health).await;
+                        }
+                        Some(dns::VpnQuery::Forward { client, sport, query }) => {
+                            log.debug(&format!("  dns: forward {} byte query from {client}#{sport} to {} upstream(s)", query.len(), upstream_dns.len()));
+                            let endpoint = endpoint.clone();
+                            let health = health.clone();
+                            let upstreams = upstream_dns.clone();
+                            tokio::spawn(async move {
+                                match forward_dns(&query, &upstreams).await {
+                                    Some(response) => {
+                                        let pkt = dns::wrap_udp6_response(client, sport, &response);
+                                        let _ = endpoint.send_tun(&pkt, &health).await;
+                                    }
+                                    None => {}
+                                }
+                            });
+                        }
+                        None => log.debug("  dns: ignored a packet to the responder that was not a query"),
                     }
                     continue;
                 }
@@ -635,11 +882,69 @@ impl L3 {
                 if let Some((t, pid)) = peer {
                     // Recorded first, so the reply to it is recognised.
                     gate.outbound(&pid, &buf[..n]);
-                    let _ = t.send_datagram(&buf[..n]);
+                    // Never a silent drop for size: a packet the link cannot
+                    // carry gets the answer a router gives (too_big.rs).
+                    match too_big::decide(&buf[..n], t.max_datagram_size()) {
+                        too_big::Fit::Send => {
+                            let _ = t.send_datagram(&buf[..n]);
+                        }
+                        too_big::Fit::Reply(r) => {
+                            size_counts.replied.fetch_add(1, Ordering::Relaxed);
+                            let _ = endpoint.send_tun(&r, &health).await;
+                        }
+                        too_big::Fit::Fragments(fs) => {
+                            size_counts.fragmented.fetch_add(1, Ordering::Relaxed);
+                            for f in fs {
+                                let _ = t.send_datagram(&f);
+                            }
+                        }
+                        too_big::Fit::Drop => {
+                            size_counts.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    gate.unrouted();
                 }
             }
-        });
-        Ok(l3)
+        })
+    }
+
+    async fn start_reader(&self) {
+        let handle = self.spawn_reader();
+        if let Some(old) = self.reader.lock().await.replace(handle) {
+            old.abort();
+        }
+    }
+
+    /// Replace the live kernel endpoint with a fresh descriptor-backed TUN
+    /// (Android VpnService re-establishing the interface for a new route set).
+    /// Routes, peers, pumps and names stay; only the packet endpoint and its
+    /// reader are swapped.
+    #[cfg(target_os = "android")]
+    pub async fn replace_fd_tun(&self) -> Result<()> {
+        let tun: Arc<dyn TunDevice> = Arc::new(tun::open_kernel_tun_async(IFNAME, &self.cidr, self.mtu).await?);
+        self.endpoint.replace(tun).await;
+        self.endpoint_alive.store(true, Ordering::Relaxed);
+        self.start_reader().await;
+        Ok(())
+    }
+
+    /// Where every datagram went, per peer link (`Transport::datagram_report`
+    /// plus the pump's failed TUN writes), and the kernel TUN's own counters:
+    /// `tx_dropped` there is packets the host sent into the overlay that the
+    /// daemon did not read in time.
+    pub fn datagram_report(&self) -> serde_json::Value {
+        let links = self.pump_links.report();
+        let mut tun = serde_json::Map::new();
+        if self.netstack.is_none() {
+            for k in ["tx_packets", "tx_dropped", "rx_packets", "rx_dropped"] {
+                let p = format!("/sys/class/net/{}/statistics/{k}", self.endpoint.name());
+                if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                    tun.insert(k.into(), v.into());
+                }
+            }
+        }
+        serde_json::json!({ "links": links, "tun": tun })
     }
 
     /// Re-read the host's access inputs and interface addresses now.
@@ -677,7 +982,21 @@ impl L3 {
     /// means a published `ready` must be downgraded, not kept forever.
     pub fn l3_live(&self) -> bool {
         self.endpoint_alive.load(Ordering::Relaxed)
-            && self.netstack.as_ref().map_or(true, |ns| ns.is_alive())
+            && self.netstack.as_ref().map_or(true, |ns| ns.poll_task_running())
+    }
+
+    /// The network helper is serving (its socket appeared): an overlay
+    /// without a live endpoint asks health to open it.
+    pub fn helper_serving(&self) {
+        if !self.l3_live() {
+            self.health.request();
+        }
+    }
+
+    /// Queue the single overlay health owner to re-check owned OS state.
+    /// Non-blocking: the event worker and signal paths only wake the owner.
+    pub fn check_overlay(&self) {
+        self.health.request();
     }
 
     /// Access the overlay identity (crypto mode only).
@@ -762,9 +1081,27 @@ impl L3 {
         }
     }
 
-    /// True if `addr` is a currently-routed (verified) peer on the overlay.
-    pub async fn is_verified_peer(&self, addr: IpAddr) -> bool {
+    /// True if a route to `addr` is installed. Says nothing about the link:
+    /// a route outlives it on purpose.
+    pub async fn has_route(&self, addr: IpAddr) -> bool {
         self.routes.lock().await.contains_host(&addr)
+    }
+
+    /// Every link's verdict now. The receive loop says it every pass
+    /// (`Conn::link_verdicts`); this plane keeps no liveness of its own.
+    pub fn note_link_verdicts(&self, verdicts: Vec<(String, Liveness)>) {
+        *self.verdicts.lock().unwrap_or_else(|e| e.into_inner()) = verdicts.into_iter().collect();
+    }
+
+    fn link_is_up(&self, pid: &str) -> bool {
+        self.verdicts.lock().unwrap_or_else(|e| e.into_inner()).get(pid).is_some_and(|v| v.answering())
+    }
+
+    /// True if `addr` is a verified overlay peer: a route is installed for it
+    /// AND the link that carries it is at the registry's Up verdict.
+    pub async fn is_verified_peer(&self, addr: IpAddr) -> bool {
+        let Some(pid) = self.routes.lock().await.pid_of_host(&addr) else { return false };
+        self.link_is_up(&pid)
     }
 
     /// Resolve a device name (`dvps` or `dvps.<mesh>`) to its overlay address,
@@ -839,6 +1176,11 @@ impl L3 {
     ///
     /// Strictly increasing, not contiguous: the persisted counter may skip
     /// numbers after a crash and that is fine.
+    ///
+    /// This RECORDS the sequence: call it where the announce takes effect. A
+    /// check that may still refuse (not a member yet, superseded, mismatch)
+    /// uses [`L3::seq_is_fresh`] first and records here only once it installs,
+    /// or the next genuine announce reads as a replay and the route never comes.
     pub async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         let mut seen = self.seen_seq.lock().await;
         if !filament_overlay::seq_is_fresh(seen.get(pubkey).copied(), seq) {
@@ -848,15 +1190,38 @@ impl L3 {
         true
     }
 
-    /// Attach a VERIFIED peer to the overlay: route its overlay addresses (already
-    /// checked to match the announcing key + link, see main.rs) to `t`, keyed by
-    /// `pid` so a link drop can retract them, and register `petname` for MagicDNS.
-    /// `peer_ip` is the v6 ULA (always); `peer_ip_v4` is the peer's v4 address in
-    /// dual-stack mode (both derive from the same verified key). Both families point
-    /// at ONE transport with ONE datagram pump. Aborts any prior pump for this pid,
-    /// so a repair/supersede never leaks the old reader or its connection (fix #2).
-    /// Skips links that can't carry datagrams.
+    /// Whether `seq` would be accepted, without recording it.
+    pub async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
+        filament_overlay::seq_is_fresh(self.seen_seq.lock().await.get(pubkey).copied(), seq)
+    }
+
+    /// [`L3::attach_peer`] then [`L3::route_host`] on the same link: a test
+    /// fixture. The daemon attaches each bound link and routes only the one
+    /// `link_manager::route_link` names.
+    #[cfg(test)]
     pub async fn add_peer(
+        &self,
+        pid: &str,
+        petname: &str,
+        peer_ip: IpAddr,
+        peer_ip_v4: Option<IpAddr>,
+        device_key: Option<[u8; 32]>,
+        t: Arc<dyn Transport>,
+    ) {
+        self.attach_peer(pid, petname, peer_ip, peer_ip_v4, device_key, t.clone()).await;
+        self.route_host(pid, peer_ip, peer_ip_v4, t).await;
+    }
+
+    /// Attach a VERIFIED link of a peer to the overlay, without routing to it:
+    /// its datagrams reach the TUN through the inbound gate (ONE pump per link),
+    /// its overlay addresses are recorded under `pid` so a link drop can retract
+    /// them, and `petname` is registered for MagicDNS. `peer_ip` is the v6 ULA
+    /// (always); `peer_ip_v4` is the peer's v4 address in dual-stack mode (both
+    /// derive from the same verified key). Aborts any prior pump for this pid,
+    /// so a repair/supersede never leaks the old reader or its connection (fix
+    /// #2). Skips links that can't carry datagrams. Which link the host route
+    /// rides is [`L3::route_host`]'s, decided by `link_manager::route_link`.
+    pub async fn attach_peer(
         &self,
         pid: &str,
         petname: &str,
@@ -906,28 +1271,52 @@ impl L3 {
         self.gate.peer_up(pid, petname, ips.clone(), device_key);
         // ONE datagram->TUN pump per link (a peer's datagrams carry both families;
         // each packet passes the inbound gate, then the TUN demuxes by dest).
-        let tun = self.tun.clone();
+        let endpoint = self.endpoint.clone();
+        let health = self.health.clone();
         let t_reader = t.clone();
         let gate = self.gate.clone();
         let pump_pid = pid.to_string();
+        let pump_verdicts = self.verdicts.clone();
+        let tun_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone());
+        let pumps = self.pump_links.clone();
         let handle = tokio::spawn(async move {
+            // One timer for the pump's life. A `sleep` inside the select was a
+            // new timer registered and cancelled for every packet, on the
+            // runtime's shared timer wheel.
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut batch: Vec<bytes::Bytes> = Vec::with_capacity(PUMP_BATCH);
             loop {
                 tokio::select! {
-                    r = t_reader.recv_datagram() => match r {
-                        Ok(pkt) => {
-                            if gate.inbound(&pump_pid, &pkt) {
-                                let _ = tun.send(&pkt).await;
+                    r = t_reader.recv_datagrams(&mut batch, PUMP_BATCH) => match r {
+                        Ok(()) => {
+                            for pkt in batch.drain(..) {
+                                gate.received(&pump_pid);
+                                if gate.inbound(&pump_pid, &pkt) {
+                                    if endpoint.send_tun(&pkt, &health).await {
+                                        gate.delivered(&pump_pid);
+                                    } else {
+                                        tun_err.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             }
                         }
                         Err(_) => break, // link closed
                     },
                     // Wake periodically so a zombie link (alive at QUIC but dead
                     // for datagrams) is noticed even if read_datagram never errors.
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                        if !t_reader.is_alive() { break; }
+                    _ = tick.tick() => {
+                        if link_lost(&pump_verdicts, &pump_pid) { break; }
                     }
                 }
             }
+            // The pump and its link end together: the registry entry goes
+            // with the pump, and only if a replacement did not already take
+            // this pid. The route stays (continuity, below); the map tracks
+            // only the live pump and its transport.
+            pumps.remove(&pump_pid, pump_token);
             // CONTINUITY: on transport death we do NOT retract the routes. The
             // overlay IPs stay in the table pointing at the (now dead) transport,
             // so datagrams merely drop (the inner TCP pauses, like WireGuard) until
@@ -938,10 +1327,19 @@ impl L3 {
         if let Some(old) = self.readers.lock().await.insert(pid.to_string(), handle.abort_handle()) {
             old.abort(); // stop the superseded pump now
         }
-        // Install/replace every route for this peer, all pointing at the fresh transport.
+    }
+
+    /// Point the peer's host routes (`peer_ip`, and `peer_ip_v4` in dual-stack)
+    /// at link `pid`'s transport. THE one place a host route is installed or
+    /// moved; the receive loop calls it only with `link_manager::route_link`'s
+    /// answer (guarded in `recv::l3_route`).
+    pub async fn route_host(&self, pid: &str, peer_ip: IpAddr, peer_ip_v4: Option<IpAddr>, t: Arc<dyn Transport>) {
+        if !t.supports_datagrams() || peer_ip == IpAddr::V6(dns::RESPONDER_V6) {
+            return;
+        }
         let mut map = self.routes.lock().await;
-        for ip in &ips {
-            map.insert_host(*ip, t.clone(), pid);
+        for ip in std::iter::once(peer_ip).chain(peer_ip_v4) {
+            map.insert_host(ip, t.clone(), pid);
         }
     }
 
@@ -1014,7 +1412,7 @@ impl L3 {
         self.sync_kernel_subnets().await;
     }
 
-    /// Of the advertised default routes, those whose transport is still alive.
+    /// Of the advertised default routes, those whose link is at the Up verdict.
     ///
     /// A default route pointing into a dead tunnel is indistinguishable from
     /// having lost the internet, so a peer that has gone away must stop being an
@@ -1031,7 +1429,7 @@ impl L3 {
                 table
                     .subnets
                     .iter()
-                    .any(|(sn, sl, t, _)| sn == n && sl == l && t.is_alive())
+                    .any(|(sn, sl, _, pid)| sn == n && sl == l && self.link_is_up(pid))
             })
             .copied()
             .collect()
@@ -1082,6 +1480,15 @@ impl L3 {
     /// Install or withdraw an accepted DEFAULT route, using policy routing so it
     /// cannot capture the traffic that carries it. See `exit_route`.
     async fn sync_exit_route(&self, defaults: &[(IpAddr, u8)]) {
+        // On Android the VPN interface's route set is the one decision: the
+        // app installs `0.0.0.0/0` and `::/0` from the core plan when an exit
+        // node is chosen, and its own sockets are disallowed from the VPN so
+        // the route cannot capture the link carrying it.
+        #[cfg(target_os = "android")]
+        {
+            let _ = defaults;
+            return;
+        }
         if !policy_route::supported() {
             if !defaults.is_empty() {
                 self.log.say(&format!(
@@ -1201,7 +1608,7 @@ impl L3 {
         self.sync_exit_route(&live_defaults).await;
         let desired: std::collections::HashSet<String> =
             subnets.into_iter().map(|(n, l)| format!("{n}/{l}")).collect();
-        let dev = self.tun.name().to_string();
+        let dev = self.endpoint.name();
         self.sync_kernel_subnets_with(
             desired,
             move |cidr| {
@@ -1209,7 +1616,7 @@ impl L3 {
                 async move { tun::add_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
             },
             {
-                let dev = self.tun.name().to_string();
+                let dev = self.endpoint.name();
                 move |cidr| {
                     let dev = dev.clone();
                     async move { tun::del_route_async(&cidr, &dev).await.map_err(|e| e.to_string()) }
@@ -1244,6 +1651,17 @@ impl L3 {
         });
     }
 
+    /// Stop a link's datagram pump and drop its registry entry, keeping its
+    /// routes and admitted-key binding for continuity until a replacement
+    /// announces. The pump's transport handle is released; a retired link's
+    /// socket goes with it once the route table stops naming it.
+    pub async fn end_link_pump(&self, pid: &str) {
+        self.pump_links.forget(pid);
+        if let Some(r) = self.readers.lock().await.remove(pid) {
+            r.abort();
+        }
+    }
+
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
     /// on a transient link drop (that would break continuity across a repair);
     /// reserved for an explicit device-forget path. Kept for that use.
@@ -1256,6 +1674,7 @@ impl L3 {
                 map.remove_host_owned_by(&ip, pid);
             }
         }
+        self.pump_links.forget(pid);
         if let Some(r) = self.readers.lock().await.remove(pid) {
             r.abort();
         }
@@ -1299,6 +1718,9 @@ impl MeshTunnel for L3 {
     fn l3_live(&self) -> bool {
         L3::l3_live(self)
     }
+    fn check_overlay(&self) {
+        L3::check_overlay(self)
+    }
     fn native_v4_problem(&self) -> Option<String> {
         if L3::is_userspace(self) {
             None
@@ -1330,10 +1752,16 @@ impl MeshTunnel for L3 {
     async fn remove_by_pid(&self, pid: &str) {
         L3::remove_by_pid(self, pid).await
     }
+    async fn end_link_pump(&self, pid: &str) {
+        L3::end_link_pump(self, pid).await
+    }
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         L3::accept_seq(self, pubkey, seq).await
     }
-    async fn add_peer(
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
+        L3::seq_is_fresh(self, pubkey, seq).await
+    }
+    async fn attach_peer(
         &self,
         pid: &str,
         who: &str,
@@ -1342,10 +1770,28 @@ impl MeshTunnel for L3 {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
-        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
+        L3::attach_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
+    }
+    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>) {
+        L3::route_host(self, pid, v6, v4.map(IpAddr::V4), t).await
     }
     fn access_report(&self) -> serde_json::Value {
-        self.gate.report()
+        let mut r = self.gate.report();
+        if let Some(o) = r.as_object_mut() {
+            let c = &self.too_big;
+            o.insert(
+                "too_big".into(),
+                serde_json::json!({
+                    "replied": c.replied.load(Ordering::Relaxed),
+                    "fragmented": c.fragmented.load(Ordering::Relaxed),
+                    "dropped": c.dropped.load(Ordering::Relaxed),
+                }),
+            );
+        }
+        r
+    }
+    fn datagram_report(&self) -> serde_json::Value {
+        L3::datagram_report(self)
     }
     async fn refresh_access(&self) {
         L3::refresh_access(self).await
@@ -1382,6 +1828,9 @@ impl MeshTunnel for L3 {
     }
     async fn is_verified_peer(&self, addr: IpAddr) -> bool {
         L3::is_verified_peer(self, addr).await
+    }
+    fn note_link_verdicts(&self, verdicts: Vec<(String, Liveness)>) {
+        L3::note_link_verdicts(self, verdicts)
     }
 }
 
@@ -1428,6 +1877,15 @@ fn native_v4_outcome(required: bool, problem: Option<String>) -> Result<Option<S
 /// no `ip`, locked netns); doing them together lets `L3Mode::Auto` catch ANY failure
 /// and fall back to the userspace netstack instead of dropping off the overlay.
 /// `v4_required` (explicit kernel mode) makes a missing native IPv4 fatal too.
+/// Is a refused kernel open final for this daemon's life? Where the daemon
+/// creates the device itself, its own rights decide, and they do not change
+/// while it runs. Where the macOS network helper hands it over, what the
+/// helper refused (it was not loaded, being replaced, still detaching an old
+/// utun) clears when the helper serves again. Pure.
+fn kernel_open_failure_is_final(device_from_helper: bool) -> bool {
+    !device_from_helper
+}
+
 async fn open_kernel(
     cidr: &str,
     mtu: u32,
@@ -1468,10 +1926,43 @@ async fn open_kernel(
     Ok(tun)
 }
 
+/// Ask each upstream DNS server in turn for one forwarded query. Bounded per
+/// server; the first valid DNS response with the query's id wins.
+async fn forward_dns(query: &[u8], upstreams: &[IpAddr]) -> Option<Vec<u8>> {
+    if query.len() < 12 || upstreams.is_empty() {
+        return None;
+    }
+    let id = [query[0], query[1]];
+    for server in upstreams {
+        let bind = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let Ok(sock) = tokio::net::UdpSocket::bind(bind).await else { continue };
+        if sock.connect((*server, dns::DNS_PORT)).await.is_err() {
+            continue;
+        }
+        if sock.send(query).await.is_err() {
+            continue;
+        }
+        let mut buf = vec![0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Ok(Ok(n)) = tokio::time::timeout(left, sock.recv(&mut buf)).await else { break };
+            if n >= 12 && buf[0] == id[0] && buf[1] == id[1] && (buf[2] & 0x80) != 0 {
+                buf.truncate(n);
+                return Some(buf);
+            }
+        }
+    }
+    None
+}
+
 /// Turn the OS hostname (when the host has one) into the short mesh label.
 /// Pure: the host supplies the name, this crate never reads the machine itself.
 pub fn hostname_from(os_hostname: Option<&str>) -> String {
-    short_host_label(os_hostname.unwrap_or_default())
+    crate::device_name::host_name(os_hostname.unwrap_or_default())
 }
 
 /// Standalone point-to-point serve_tun (no signaling): open `dev` with `tun_addr`
@@ -1565,6 +2056,19 @@ fn prefix_contains(net: IpAddr, len: u8, addr: IpAddr) -> bool {
 /// Precedence is host-before-prefix, then longest prefix. A host route is just a
 /// /32 or /128, so "most specific wins" is the single rule; keeping hosts separate
 /// is a performance and blast-radius choice, not a semantic one.
+/// Has the registry given the link up (Down)? The one question the datagram
+/// pump asks to end itself: a connected transport that delivers no datagrams
+/// is a zombie the verdict calls Down. A link no verdict was said of is not
+/// judged, and Suspect keeps its routes for the peer's repair
+/// ([`Liveness::usable_for_continuity`]).
+fn link_lost(verdicts: &std::sync::Mutex<HashMap<String, Liveness>>, pid: &str) -> bool {
+    verdicts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pid)
+        .is_some_and(|v| !v.usable_for_continuity())
+}
+
 #[derive(Default)]
 struct RouteTable {
     /// overlay address -> (transport, the pid that installed it).
@@ -1609,6 +2113,10 @@ impl RouteTable {
 
     fn contains_host(&self, ip: &IpAddr) -> bool {
         self.hosts.contains_key(ip)
+    }
+
+    fn pid_of_host(&self, ip: &IpAddr) -> Option<String> {
+        self.hosts.get(ip).map(|(_, pid)| pid.clone())
     }
 
     /// Test-only, and marked so rather than `allow(dead_code)`: an unused method
@@ -1919,6 +2427,7 @@ mod route_reconcile_tests {
 
 #[cfg(test)]
 mod tests {
+    use filament_proto::link_liveness::Liveness;
 
     /// A routing command gets the original open-file limit back, like every
     /// other child (fd_limit): it goes through the crate's spawn helper.
@@ -1931,7 +2440,7 @@ mod tests {
         if let Some(original) = crate::fd_limit::child_soft_limit() {
             assert_eq!(got, original.to_string());
         }
-        let src = include_str!("mod.rs");
+        let src = tunlion_source_scan::source!("mod.rs");
         let bare = ["std::process::Command", "::new("].concat();
         assert!(!src.contains(&bare), "a bare spawn in l3 skips the helper");
     }
@@ -2082,7 +2591,7 @@ mod tests {
 
     #[test]
     fn hostname_is_the_short_os_label() {
-        use super::short_host_label as l;
+        use crate::device_name::host_name as l;
         assert_eq!(l("laptop"), "laptop");
         assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
         assert_eq!(l("box123.example.net"), "box123");
@@ -2270,28 +2779,86 @@ mod tests {
         }
     }
 
+    /// A datagram transport whose read side has closed: the pump sees the
+    /// link end at once.
+    struct ClosedDgramTransport;
+    #[async_trait::async_trait]
+    impl super::Transport for ClosedDgramTransport {
+        async fn send_control(&self, _m: &serde_json::Value) -> super::Result<()> {
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _p: &[u8]) -> super::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> super::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1200
+        }
+        fn supports_datagrams(&self) -> bool {
+            true
+        }
+        fn is_alive(&self) -> bool {
+            false
+        }
+        fn send_datagram(&self, _p: &[u8]) -> super::Result<()> {
+            Err(anyhow::anyhow!("link closed"))
+        }
+        async fn recv_datagram(&self) -> super::Result<bytes::Bytes> {
+            Err(anyhow::anyhow!("link closed"))
+        }
+        fn is_dead(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     // Build an L3 backed by the userspace netstack (no privilege, and no OS name
     // registration). Routing bookkeeping is the
     // same in kernel and userspace mode - it is a RouteTable: exact host routes
     // plus advertised prefixes, consulted in that order.
+    use super::{NetstackTun, TunDevice, IFNAME};
+
     fn test_l3() -> std::sync::Arc<super::L3> {
-        use super::*;
         let ns = std::sync::Arc::new(NetstackTun::open(IFNAME, "fdf1:1af7:c30d::1/128", 1280).unwrap());
+        test_l3_with_tun(ns.clone() as std::sync::Arc<dyn TunDevice>, Some(ns))
+    }
+
+    fn test_l3_with_tun(
+        tun: std::sync::Arc<dyn TunDevice>,
+        netstack: Option<std::sync::Arc<NetstackTun>>,
+    ) -> std::sync::Arc<super::L3> {
+        use super::*;
+        let (health, _owner) = health::channel(std::sync::Arc::new(crate::host::NoLog));
         std::sync::Arc::new(L3 {
-            tun: ns.clone() as std::sync::Arc<dyn TunDevice>,
+            endpoint: std::sync::Arc::new(Endpoint::new(Some(tun))),
+            reader: tokio::sync::Mutex::new(None),
+            cidr: "fdf1:1af7:c30d::1/128".into(),
+            mtu: 1280,
+            crypto: false,
+            address_v4: None,
+            v4_required: false,
+            health,
             routes: std::sync::Arc::new(tokio::sync::Mutex::new(RouteTable::default())),
             readers: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
+            verdicts: Default::default(),
+            too_big: Default::default(),
+            pump_links: Default::default(),
             identity: None,
             kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: tokio::sync::Mutex::new(HashMap::new()),
-            netstack: Some(ns),
+            netstack,
             log: std::sync::Arc::new(crate::host::NoLog),
             advertised: Vec::new(),
             signaling: Vec::new(),
             next_seq: std::sync::Arc::new(|| 1),
+            upstream_dns: Vec::new(),
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
                 None,
                 std::sync::Arc::new(super::HostAccess::default),
@@ -2305,8 +2872,141 @@ mod tests {
         })
     }
 
+    /// A kernel open refused at start is final only where the daemon creates
+    /// the device with rights that do not change while it runs. Where the
+    /// macOS network helper hands it over, the helper restarting, being
+    /// replaced or still detaching an old utun clears the cause: the overlay
+    /// starts without an endpoint instead of being disabled for the daemon's
+    /// life.
+    #[test]
+    fn a_refused_kernel_open_is_final_only_where_the_daemon_owns_the_device() {
+        assert!(super::kernel_open_failure_is_final(false));
+        assert!(!super::kernel_open_failure_is_final(true));
+    }
+
+    /// The helper starting to serve is the event that clears a refusal: an
+    /// overlay without a live endpoint asks overlay health to open it, and a
+    /// live one is left alone.
+    #[tokio::test]
+    async fn the_helper_serving_wakes_health_only_for_a_missing_endpoint() {
+        let l3 = test_l3_with_tun(std::sync::Arc::new(DeadTun), None);
+        let before = l3.health.requests();
+        l3.helper_serving();
+        assert_eq!(l3.health.requests(), before, "a live endpoint is not reopened");
+        l3.endpoint_alive.store(false, std::sync::atomic::Ordering::Relaxed);
+        l3.helper_serving();
+        assert_eq!(l3.health.requests(), before + 1, "the missing endpoint was not opened when the helper came up");
+    }
+
+    struct DeadTun;
+    #[async_trait::async_trait]
+    impl TunDevice for DeadTun {
+        fn name(&self) -> &str {
+            "dead0"
+        }
+        async fn recv(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+            Err(anyhow::anyhow!("device gone"))
+        }
+        async fn send(&self, _packet: &[u8]) -> anyhow::Result<usize> {
+            Err(anyhow::anyhow!("send failed"))
+        }
+    }
+
+    struct HangingSendTun {
+        started: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl TunDevice for HangingSendTun {
+        fn name(&self) -> &str {
+            "hang0"
+        }
+        async fn recv(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+            std::future::pending().await
+        }
+        async fn send(&self, _packet: &[u8]) -> anyhow::Result<usize> {
+            self.started.store(true, std::sync::atomic::Ordering::Release);
+            std::future::pending().await
+        }
+    }
+
+    /// A send stuck on a stale device must not hold the endpoint slot lock and
+    /// block an in-place reopen.
+    #[tokio::test]
+    async fn a_hanging_tun_send_does_not_hold_the_endpoint_lock() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let l3 = test_l3_with_tun(Arc::new(HangingSendTun { started: started.clone() }), None);
+        let send = {
+            let endpoint = l3.endpoint.clone();
+            let health = l3.health.clone();
+            tokio::spawn(async move { endpoint.send_tun(b"\x45", &health).await })
+        };
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), l3.endpoint.clear())
+            .await
+            .expect("a hanging send held the endpoint lock across reopen");
+        send.abort();
+    }
+
+    /// Every failed TUN write and the reader's loss wake the one health owner,
+    /// while the public check is synchronous and forwards through MeshTunnel.
+    #[tokio::test]
+    async fn failed_tun_sends_reader_loss_and_check_overlay_wake_health() {
+        let l3 = test_l3_with_tun(std::sync::Arc::new(DeadTun), None);
+        let before = l3.health.requests();
+        assert!(!l3.endpoint.send_tun(b"\x45", &l3.health).await, "dead TUN send fails");
+        assert_eq!(l3.health.requests(), before + 1, "failed TUN send wakes health");
+
+        l3.check_overlay();
+        assert_eq!(l3.health.requests(), before + 2, "event worker's check wakes health");
+        let tunnel: std::sync::Arc<dyn super::MeshTunnel> = l3.clone();
+        tunnel.check_overlay();
+        assert_eq!(l3.health.requests(), before + 3, "MeshTunnel forwards check_overlay");
+
+        let before_reader = l3.health.requests();
+        l3.start_reader().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while l3.health.requests() == before_reader {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader loss did not wake health");
+        assert!(!l3.l3_live(), "a dead reader is not live");
+    }
+
+    /// The endpoint's first health check is queued by startup, not by a caller.
+    #[tokio::test]
+    async fn startup_queues_a_health_check() {
+        use super::{Identity, L3, L3Mode};
+        let rng = ring::rand::SystemRandom::new();
+        let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let id = Identity::from_pkcs8(doc.as_ref()).unwrap();
+        let l3 = L3::start(&format!("{}/128", id.addr()), 1280, Some(id), L3Mode::Userspace)
+            .await
+            .unwrap();
+        assert!(l3.health.requests() >= 1, "startup must queue a health check after construction");
+    }
+
     /// A published `ready` is not immortal: when the endpoint pump dies, the
     /// daemon's liveness check must be able to downgrade it.
+    /// An announce that is checked but refused (the sender is not a member YET)
+    /// does not use up its sequence: the same announce, accepted once the
+    /// device is a member, must still install. Recording happens where the
+    /// route takes effect, never at the first look.
+    #[tokio::test]
+    async fn a_refused_announce_does_not_spend_its_sequence() {
+        let l3 = test_l3();
+        let key = [7u8; 32];
+        assert!(l3.seq_is_fresh(&key, 5).await);
+        assert!(l3.seq_is_fresh(&key, 5).await, "looking is not recording");
+        // The check refused: nothing was recorded, the same sequence is fresh.
+        assert!(l3.accept_seq(&key, 5).await, "the same announce installs once the device is a member");
+        assert!(!l3.seq_is_fresh(&key, 5).await, "installed: a replay of it is stale");
+        assert!(!l3.accept_seq(&key, 4).await, "an older one stays refused");
+    }
+
     #[tokio::test]
     async fn a_dead_endpoint_is_not_live() {
         let l3 = test_l3();
@@ -2350,6 +3050,47 @@ mod tests {
         l3.remove_by_pid("pidA").await;
         assert!(l3.routes.lock().await.is_empty(), "all routes gone");
         assert!(l3.readers.lock().await.is_empty(), "pump aborted");
+    }
+
+    /// A pump's link entry lives exactly as long as the link: when the pump
+    /// ends because its transport closed, the entry must be gone and must not
+    /// keep the transport alive.
+    #[tokio::test]
+    async fn a_pump_links_entry_ends_with_its_link() {
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::91".parse().unwrap();
+        let t: Arc<dyn Transport> = Arc::new(ClosedDgramTransport);
+        let weak = Arc::downgrade(&t);
+        l3.attach_peer("pid-end", "ended", v6, None, None, t).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the closed link stayed alive in pump_links");
+        assert!(
+            l3.datagram_report()["links"].get("ended").is_none(),
+            "the pump ended but its link entry stayed"
+        );
+    }
+
+    /// Explicit forget drops the pump's link entry with the routes it owned.
+    #[tokio::test]
+    async fn remove_by_pid_drops_the_pump_links_entry() {
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::92".parse().unwrap();
+        let t: Arc<dyn Transport> = Arc::new(DgramTransport);
+        l3.attach_peer("pid-forget", "forgotten", v6, None, None, t).await;
+        assert!(
+            l3.datagram_report()["links"].get("forgotten").is_some(),
+            "fixture: the pump was never registered"
+        );
+        l3.remove_by_pid("pid-forget").await;
+        assert!(
+            l3.datagram_report()["links"].get("forgotten").is_none(),
+            "remove_by_pid left the pump_links entry behind"
+        );
     }
 
     #[test]
@@ -2464,14 +3205,14 @@ mod tests {
         let helper = super::tun::utun_helper::HelperClient::spawn_with(|op| {
             if let super::tun::utun_helper::HelperOp::Open { reply, .. } = op {
                 let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-                let _ = reply.send(Ok((sock.into(), "utun99".to_string())));
+                let _ = reply.send(Ok(super::tun::utun_helper::Opened::unended(sock.into(), "utun99")));
             }
         });
-        let (_fd, name) = helper
+        let opened = helper
             .open("fd00::1/128", 1280)
             .await
             .expect("helper open inside tokio runtime");
-        assert_eq!(name, "utun99");
+        assert_eq!(opened.name, "utun99");
     }
 
     #[cfg(unix)]
@@ -2480,6 +3221,48 @@ mod tests {
     async fn helper_blocking_panics_inside_tokio_runtime() {
         let helper = super::tun::utun_helper::HelperClient::spawn_with(|_| {});
         let _ = helper.open_blocking("fd00::1/128", 1280);
+    }
+
+    /// A route is not a verified peer: the overlay says a peer is reachable only
+    /// while the link's verdict is Up (the registry's, pushed by the loop), so
+    /// a dead or silent link is refused by name before a dial blackholes.
+    #[test]
+    fn a_route_is_verified_only_while_the_links_verdict_is_up() {
+        use super::Transport;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let l3 = test_l3();
+            let v6: IpAddr = "fdf1:1af7:c30d::aa".parse().unwrap();
+            let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
+            l3.add_peer("pidA", "host1", v6, None, None, t).await;
+            assert!(l3.has_route(v6).await, "the route is installed");
+            assert!(!l3.is_verified_peer(v6).await, "no verdict yet: not verified");
+            l3.note_link_verdicts(vec![("pidA".to_string(), Liveness::Up { rtt_ms: 1 })]);
+            assert!(l3.is_verified_peer(v6).await, "Up: verified");
+            l3.note_link_verdicts(vec![("pidA".to_string(), Liveness::Suspect), ("pidB".to_string(), Liveness::Up { rtt_ms: 1 })]);
+            assert!(l3.has_route(v6).await, "the route stays, for continuity");
+            assert!(!l3.is_verified_peer(v6).await, "the link is no longer Up: not verified");
+        });
+    }
+
+    /// A route's datagram pump follows the registry's verdict, not a probe of
+    /// its own transport: a Suspect link keeps pumping (the peer's repair swaps
+    /// a fresh transport under the same routes), a Down one stops, even though
+    /// its transport still reports alive (a zombie: connected, no datagrams).
+    /// A link no verdict has been said of yet is not judged.
+    #[tokio::test]
+    async fn the_datagram_pump_ends_on_a_down_verdict_and_not_on_a_suspect_one() {
+        let l3 = test_l3();
+        let said = |v: Liveness| {
+            l3.note_link_verdicts(vec![("pidA".to_string(), v)]);
+            super::link_lost(&l3.verdicts, "pidA")
+        };
+        assert!(!super::link_lost(&l3.verdicts, "pidA"), "no verdict yet: not judged");
+        assert!(!said(Liveness::Proving));
+        assert!(!said(Liveness::Up { rtt_ms: 3 }));
+        assert!(!said(Liveness::Suspect), "Suspect keeps the pump (continuity)");
+        assert!(said(Liveness::Down), "Down ends the pump on its next look");
+        assert!(!super::link_lost(&l3.verdicts, "pidB"), "another link's verdict is not this one's");
     }
 
     #[test]
@@ -2499,10 +3282,10 @@ mod tests {
             l3.add_peer("pidA", "host1", v6a, Some(v4a), None, ta).await;
             l3.add_peer("pidB", "host1", v6b, Some(v4b), None, tb).await;
             // Both addresses are routable
-            assert!(l3.is_verified_peer(v6a).await);
-            assert!(l3.is_verified_peer(v6b).await);
-            assert!(l3.is_verified_peer(v4a).await);
-            assert!(l3.is_verified_peer(v4b).await);
+            assert!(l3.has_route(v6a).await);
+            assert!(l3.has_route(v6b).await);
+            assert!(l3.has_route(v4a).await);
+            assert!(l3.has_route(v4b).await);
             // A name two devices answer to resolves to neither.
             assert_eq!(l3.addr_of("host1").await, None);
         });
@@ -2523,8 +3306,8 @@ mod tests {
             l3.add_peer("pidA", "Host1", v6a, None, None, ta).await;
             l3.add_peer("pidB", "host1", v6b, None, None, tb).await;
             // Both are routable
-            assert!(l3.is_verified_peer(v6a).await);
-            assert!(l3.is_verified_peer(v6b).await);
+            assert!(l3.has_route(v6a).await);
+            assert!(l3.has_route(v6b).await);
             // Names differing only in case are one DNS name: two devices
             // answering to it means neither resolves.
             assert_eq!(l3.addr_of("HOST1").await, None);
@@ -2645,10 +3428,10 @@ mod peerlink_tests {
         for o in [
             owner(Object::Genesis { cred }),
             owner(Object::Mesh { window: 3600, until: None }),
-            owner(Object::Enrol { device: me, until: None }),
+            owner(Object::Enrol { device: me, until: None, name: None }),
             pair,
             here(Object::Publish { service: "web".into(), port }),
-            here(Object::Grant(Grant {
+            here(Object::Grant(Grant { accounts: None,
                 intro: Some(pair_hash),
                 from: Grantee::Device(a),
                 verb: GrantVerb::Connect,
@@ -2705,6 +3488,9 @@ mod peerlink_tests {
         let (ab, ba) = TestLink::pair();
         a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, Some(b_key), ab).await;
         b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, Some(a_key), ba).await;
+        // The links answer heartbeats (the receive loop says so every pass).
+        a.note_link_verdicts(vec![("pid-b".into(), Liveness::Up { rtt_ms: 1 })]);
+        b.note_link_verdicts(vec![("pid-a".into(), Liveness::Up { rtt_ms: 1 })]);
 
         // A real listener on B's overlay address, accepting exactly one request
         // and answering 401 Unauthorized.

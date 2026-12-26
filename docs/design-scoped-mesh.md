@@ -17,7 +17,7 @@ it is bypassed because raw IP transport skips the broker that does the checking.
 
 The bypass is already narrow. A WG-only peer can reach exactly two things at L3:
 the SSH daemon on the overlay address, and any port opened with `tunlion expose`.
-Everything else (forward, netcat, proxy, transfer, mount, PTY) still requires an L2
+Everything else (forward, nc, proxy, transfer, mount, PTY) still requires an L2
 control channel the WG peer lacks, so those stay gated. The WG PSK is currently the
 *sole* authorization for that L3 reach: mesh admission is all-or-nothing.
 

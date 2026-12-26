@@ -42,7 +42,7 @@ default = [
 mesh = ["dep:filament-overlay"]
 # The L3 packet plane: kernel TUN/Wintun and the userspace smoltcp netstack,
 # with the same start/dial/bind API the CLI daemon uses. Implies mesh.
-l3 = ["mesh", "dep:smoltcp", "dep:wintun"]
+l3 = ["mesh", "dep:smoltcp", "dep:wintun", "dep:zbus"]
 # The receive dispatch loop and its host capability traits. Default-on for the
 # CLI; a reduced consumer that only wants the mechanics can omit it.
 dispatch = []
@@ -88,7 +88,7 @@ test-hooks = []
 debug-logs = []
 # The deterministic simulation (src/sim). It models fleet members, so it
 # compiles the fleet and overlay code it exercises.
-sim = ["mesh", "fleet", "filament-transport/sim", "filament-signal/sim", "tokio/test-util"]
+sim = ["mesh", "fleet", "filament-transport/sim", "filament-signal/sim", "tokio/test-util", "tunlion-objects/hash-count", "tunlion-client/sim"]
 
 [dependencies]
 # Wipes key material on every path, including drops and early returns.
@@ -117,6 +117,7 @@ tunlion-lan = { path = "../tunlion-lan", version = "0.1.0" }
 tunlion-access = { path = "../tunlion-access", version = "0.1.0" }
 tunlion-objects = { path = "../tunlion-objects", version = "0.1.0" }
 tunlion-owner-proof = { path = "../tunlion-owner-proof", version = "0.1.0" }
+tunlion-client = { path = "../tunlion-client", version = "0.1.0" }
 ring = "0.17"
 subtle = "2.6"
 getrandom = "0.2"
@@ -140,6 +141,14 @@ smoltcp = { version = "0.12", default-features = false, features = ["std", "medi
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Linux: the one resolver adapter talks to systemd-resolved (org.freedesktop.
+# resolve1) over the system bus. No subprocess, so no dependence on which
+# flags the installed resolvectl knows. Pure Rust, blocking calls.
+[target.'cfg(target_os = "linux")'.dependencies]
+# On the tokio the daemon already runs: no async-io executor stack (34 crates,
+# about 1.4 MB of the Linux CLI) for five blocking resolve1 calls.
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+
 # The receive `.part` open refuses a reparse point (symlink/junction) by reading
 # the handle's attributes, exactly as the CLI's copy did. Same pinned version and
 # features as the CLI, so the moved code compiles here unchanged.
@@ -159,6 +168,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+tempfile = "3"
+tunlion-source-scan = { path = "../tunlion-source-scan" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 # The moved tests: a fake signaling websocket (ring) and capability-store JSON
 # fixtures keyed by hex device keys.

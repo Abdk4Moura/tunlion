@@ -80,9 +80,20 @@ pub struct Exceeded {
     /// Length of the longest single busy stretch.
     pub slowest: Duration,
     pub budget: Duration,
+    /// The loop thread's CPU time over the iteration's busy stretches
+    /// (`CLOCK_THREAD_CPUTIME_ID`), `None` where the platform has no such
+    /// clock. Busy time beyond it was the thread waiting, not working.
+    pub cpu: Option<Duration>,
 }
 
 impl Exceeded {
+    /// Was the over-budget time the loop's own work (the thread's CPU time
+    /// over the budget), rather than waiting: blocked in a call, or the
+    /// thread descheduled on a busy machine? Only the first is a finding.
+    pub fn loop_work(&self) -> bool {
+        self.cpu.is_none_or(|cpu| cpu >= self.budget)
+    }
+
     /// `<phase>/<event>[:<detail>]`, the handler label.
     pub fn label(&self) -> String {
         match &self.detail {
@@ -91,10 +102,12 @@ impl Exceeded {
         }
     }
 
-    /// `LOOP-BUDGET-EXCEEDED <busy_ms> <label> slowest_ms=<n> budget_ms=<n>`.
+    /// `LOOP-BUDGET-EXCEEDED <busy_ms> <label> slowest_ms=<n> budget_ms=<n>
+    /// [cpu_ms=<n>]`: `cpu_ms` is the loop thread's own CPU time.
     pub fn line(&self) -> String {
+        let cpu = self.cpu.map(|c| format!(" cpu_ms={}", c.as_millis())).unwrap_or_default();
         format!(
-            "{MARKER} {} {} slowest_ms={} budget_ms={}",
+            "{MARKER} {} {} slowest_ms={} budget_ms={}{cpu}",
             self.busy.as_millis(),
             self.label(),
             self.slowest.as_millis(),
@@ -104,6 +117,49 @@ impl Exceeded {
 }
 
 const NO_EVENT: &str = "none";
+
+/// The loop thread's CPU time as the budget reads it ([`thread_cpu`]), none
+/// on a simulated daemon's loop: there every duration the budget judges is
+/// sim time, and the host's CPU time is not a sim input. Read there, it put
+/// `cpu_ms=7` in one run's report and `cpu_ms=8` in its replay, so a
+/// loop-budget finding never replayed bit-exact on a loaded host.
+fn loop_thread_cpu() -> Option<Duration> {
+    if crate::sim_rt::in_sim_loop() {
+        return None;
+    }
+    thread_cpu()
+}
+
+/// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID` on Linux and macOS,
+/// `GetThreadTimes` kernel plus user time on Windows). Without it a Windows
+/// report could not say whether an over-budget pass was the loop working or
+/// its thread waiting.
+pub(crate) fn thread_cpu() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid out-pointer to a timespec on this stack.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        (rc == 0).then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        // SAFETY: the current thread's pseudo-handle and four valid
+        // out-pointers to FILETIMEs on this stack.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+        let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        // FILETIME counts 100 ns intervals.
+        (ok != 0).then(|| Duration::from_nanos((ticks(&kernel) + ticks(&user)) * 100))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
 
 /// How often the pause clock beats.
 const BEAT: Duration = Duration::from_millis(50);
@@ -185,6 +241,11 @@ pub struct IterationBudget {
     panic: bool,
     record: Option<std::path::PathBuf>,
     open: Option<(Instant, &'static str, u64)>,
+    /// The thread and its CPU time when the open stretch started.
+    open_cpu: Option<(std::thread::ThreadId, Duration)>,
+    /// The loop thread's CPU time over this iteration's busy stretches;
+    /// `None` once a stretch could not be measured.
+    cpu: Option<Duration>,
     clock: Option<Arc<PauseClock>>,
     /// The iteration overlapped a whole-process pause: not judged.
     paused: bool,
@@ -243,6 +304,8 @@ impl IterationBudget {
             panic,
             record: None,
             open: None,
+            open_cpu: None,
+            cpu: Some(Duration::ZERO),
             clock,
             paused: false,
             busy: Duration::ZERO,
@@ -286,8 +349,14 @@ impl IterationBudget {
         } else {
             PauseClock::global()
         };
+        // A gate can ask for a tighter budget (`TUNLION_TEST_LOOP_BUDGET_MS`)
+        // to name the phase a slow call's loop pass spent its time in.
+        let budget = std::env::var("TUNLION_TEST_LOOP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(BUDGET, Duration::from_millis);
         let mut b = Self::new(
-            BUDGET,
+            budget,
             std::env::var(PANIC_ENV).as_deref() == Ok("1"),
             clock,
         );
@@ -312,6 +381,7 @@ impl IterationBudget {
             self.sim_charge_at_open = crate::sim_rt::loop_charged_ms();
         }
         self.open = Some((self.now(), phase, paused_before));
+        self.open_cpu = loop_thread_cpu().map(|c| (std::thread::current().id(), c));
     }
 
     /// The loop is about to wait for its next event: stop counting.
@@ -344,6 +414,13 @@ impl IterationBudget {
                 }
             }
             self.busy += took;
+            // The thread's own CPU time over the stretch: measurable when it
+            // ended on the thread it started on.
+            let ran = match (self.open_cpu.take(), loop_thread_cpu()) {
+                (Some((thread, at)), Some(now)) if thread == std::thread::current().id() => Some(now.saturating_sub(at)),
+                _ => None,
+            };
+            self.cpu = self.cpu.and_then(|c| ran.map(|r| c + r));
             if took >= self.slowest {
                 self.slowest = took;
                 self.slowest_phase = phase;
@@ -371,7 +448,9 @@ impl IterationBudget {
             detail: self.slowest_detail.take(),
             slowest: self.slowest,
             budget: self.budget,
+            cpu: self.cpu,
         });
+        self.cpu = Some(Duration::ZERO);
         self.busy = Duration::ZERO;
         self.slowest = Duration::ZERO;
         self.slowest_phase = NO_EVENT;
@@ -387,6 +466,7 @@ impl IterationBudget {
     pub fn finish_and_report(&mut self, log: &dyn LogSink) -> Option<Exceeded> {
         let verdict = self.finish()?;
         let line = verdict.line();
+        crate::test_hooks::latmark(&format!("exec {line}"));
         log.critical(&line);
         if let Some(path) = &self.record {
             use std::io::Write;
@@ -603,4 +683,62 @@ mod tests {
         std::thread::sleep(SHORT + Duration::from_millis(50));
         b.finish_and_report(&log);
     }
+
+    /// A simulated daemon's over-budget report is the same however much real
+    /// CPU its thread happened to burn (a loaded host, a slow runner): the
+    /// dst_fuzz_bench finding on seed 6340975404939724238 replayed with
+    /// `cpu_ms=8` where it ran with `cpu_ms=7`, and failed bit-exact replay.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_simulated_loops_report_does_not_read_the_host() {
+        let report = |burn_ms: u64| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(crate::sim_rt::LoopScoped::new(async move {
+                let mut b = IterationBudget::new(BUDGET, false, None);
+                b.event("Signal");
+                b.enter("handler");
+                let start = thread_cpu().expect("a thread CPU clock");
+                while thread_cpu().unwrap().saturating_sub(start) < Duration::from_millis(burn_ms) {
+                    std::hint::black_box(0u64);
+                }
+                // A blocking call charged to the loop, as the sim store charges its fsync.
+                assert!(crate::sim_rt::charge_blocking_ms(1_500));
+                b.finish().expect("1.5 s charged to the loop is over budget").line()
+            }))
+        };
+        let quiet = report(0);
+        assert_eq!(report(40), quiet, "the report read the host's CPU time");
+        assert!(quiet.starts_with("LOOP-BUDGET-EXCEEDED 1500 handler/Signal"), "{quiet}");
+    }
+
+    /// A pass that burns its budget on the loop's thread is loop work; one
+    /// that spends it blocked (a wait, a descheduled thread) is not. A gate
+    /// on a saturated machine must fail the first and only note the second.
+    #[test]
+    fn over_budget_is_loop_work_only_when_the_thread_ran() {
+        const BUDGET: Duration = Duration::from_millis(25);
+        let mut spun = IterationBudget::new(BUDGET, false, None);
+        spun.enter("handler");
+        // 30 ms of the thread's own CPU time, however long the machine
+        // takes to give it.
+        let start = thread_cpu().expect("a thread CPU clock");
+        let mut n = 0u64;
+        while thread_cpu().unwrap().saturating_sub(start) < Duration::from_millis(30) {
+            n = std::hint::black_box(n.wrapping_add(1));
+        }
+        let spun = spun.finish().expect("30 ms of work is over a 25 ms budget");
+        assert!(spun.loop_work(), "a busy spin was not counted as loop work: {}", spun.line());
+
+        let mut blocked = IterationBudget::new(BUDGET, false, None);
+        blocked.enter("handler");
+        let (_keep, rx) = std::sync::mpsc::channel::<()>();
+        let _ = rx.recv_timeout(Duration::from_millis(30));
+        let blocked = blocked.finish().expect("30 ms blocked is over a 25 ms budget by the wall clock");
+        assert!(!blocked.loop_work(), "a blocked wait was counted as loop work: {}", blocked.line());
+    }
+
 }

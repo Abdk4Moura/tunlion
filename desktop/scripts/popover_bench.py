@@ -70,11 +70,58 @@ FIXTURE = {
 }
 
 
+# The fake `tunlion`'s answer (POSIX): under the state lock, log the call,
+# wait the `slow` seconds if asked, drop the ask, and replace requests.json
+# whole.
+FAKE_ANSWER = r"""import fcntl, json, os, sys, time
+d, args = sys.argv[1], sys.argv[2:]
+with open(os.path.join(d, "state.lock"), "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    with open(os.path.join(d, "calls.log"), "a") as f:
+        f.write(" ".join(args) + "\n")
+    try:
+        time.sleep(float(open(os.path.join(d, "slow")).read()))
+    except FileNotFoundError:
+        pass
+    p = os.path.join(d, "requests.json")
+    r = json.load(open(p))
+    r["asks"] = [a for a in r["asks"] if str(a["id"]) != args[2]]
+    with open(p + ".new", "w") as f:
+        json.dump(r, f)
+    os.replace(p + ".new", p)
+"""
+
+
+def replace_file(path, text, mode=None):
+    """Write `path` whole: a reader sees the old file or the new one, never
+    half of either."""
+    with open(path + ".new", "w") as f:
+        f.write(text)
+    if mode is not None:
+        os.chmod(path + ".new", mode)
+    os.replace(path + ".new", path)
+
+
 def write_fake_cli(d, asks=3):
     """A `tunlion` that answers from fixture files, drops an ask once it is
     approved or denied (nothing real changes), and appends each call's
-    arguments to calls.log beside it."""
-    j = lambda name, v: open(os.path.join(d, name), "w").write(json.dumps(v))
+    arguments to calls.log beside it.
+
+    Its state changes one at a time, as the daemon's do: an answer holds the
+    state lock from logging its call until requests.json is replaced, and a
+    fresh fixture written here takes the same lock. So an answer still
+    running when the next fixture is written (the tray finishes it after the
+    popover is gone) lands before that fixture, never inside or after it."""
+    if SYS == "windows":
+        return write_fake_files(d, asks)
+    import fcntl
+    with open(os.path.join(d, "state.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return write_fake_files(d, asks)
+
+
+def write_fake_files(d, asks):
+    j = lambda name, v: replace_file(os.path.join(d, name), json.dumps(v))
     fx = dict(FIXTURE)
     fx["asks"] = FIXTURE["asks"][:asks]
     j("requests.json", fx)
@@ -84,32 +131,30 @@ def write_fake_cli(d, asks=3):
     j("ok.json", {"ok": True})
     if SYS == "windows":
         p = os.path.join(d, "tunlion.cmd")
-        with open(p, "w") as f:
-            f.write("@echo off\r\necho %*>> \"%~dp0calls.log\"\r\n"
-                    "if \"%1\"==\"status\" type \"%~dp0status.json\" & exit /b 0\r\n"
-                    "if \"%1\"==\"set\" type \"%~dp0name.json\" & exit /b 0\r\n"
-                    "if \"%1\"==\"devices\" type \"%~dp0devices.json\" & exit /b 0\r\n"
-                    "if \"%1\"==\"requests\" if \"%2\"==\"--json\" type \"%~dp0requests.json\" & exit /b 0\r\n"
-                    "type \"%~dp0ok.json\"\r\nexit /b 0\r\n")
+        replace_file(p, ("@echo off\r\necho %*>> \"%~dp0calls.log\"\r\n"
+                         "if \"%1\"==\"status\" type \"%~dp0status.json\" & exit /b 0\r\n"
+                         "if \"%1\"==\"set\" type \"%~dp0name.json\" & exit /b 0\r\n"
+                         "if \"%1\"==\"devices\" type \"%~dp0devices.json\" & exit /b 0\r\n"
+                         "if \"%1\"==\"requests\" if \"%2\"==\"--json\" type \"%~dp0requests.json\" & exit /b 0\r\n"
+                         "type \"%~dp0ok.json\"\r\nexit /b 0\r\n"))
         return p
+    replace_file(os.path.join(d, "answer.py"), FAKE_ANSWER)
     p = os.path.join(d, "tunlion")
-    with open(p, "w") as f:
-        f.write("#!/bin/sh\nD=$(dirname \"$0\")\necho \"$*\" >> \"$D/calls.log\"\ncase \"$1 $2\" in\n"
-                "  'status '*) cat \"$D/status.json\";;\n"
-                "  'set '*) cat \"$D/name.json\";;\n"
-                "  'devices '*) cat \"$D/devices.json\";;\n"
-                "  'requests --json') cat \"$D/requests.json\";;\n"
-                # An answered ask leaves the list, as with the real daemon.
-                # A file `slow` beside it (seconds) makes answers that slow.
-                "  'requests approve'|'requests deny')\n"
-                "    [ ! -f \"$D/slow\" ] || sleep \"$(cat \"$D/slow\")\"\n"
-                "    python3 -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); "
-                "r[\"asks\"]=[a for a in r[\"asks\"] if str(a[\"id\"])!=sys.argv[2]]; json.dump(r,open(p,\"w\"))' "
-                "\"$D/requests.json\" \"$3\"\n"
-                "    [ \"$2\" = approve ] && echo \"ok ask $3 granted for $7.\" >&2\n"
-                "    cat \"$D/ok.json\";;\n"
-                "  *) cat \"$D/ok.json\";;\nesac\n")
-    os.chmod(p, 0o755)
+    replace_file(p, "#!/bin/sh\nD=$(dirname \"$0\")\n"
+                 # An answer logs its own call, under the state lock.
+                 "case \"$1 $2\" in 'requests approve'|'requests deny') ;; *) echo \"$*\" >> \"$D/calls.log\";; esac\n"
+                 "case \"$1 $2\" in\n"
+                 "  'status '*) cat \"$D/status.json\";;\n"
+                 "  'set '*) cat \"$D/name.json\";;\n"
+                 "  'devices '*) cat \"$D/devices.json\";;\n"
+                 "  'requests --json') cat \"$D/requests.json\";;\n"
+                 # An answered ask leaves the list, as with the real daemon.
+                 # A file `slow` beside it (seconds) makes answers that slow.
+                 "  'requests approve'|'requests deny')\n"
+                 "    python3 \"$D/answer.py\" \"$D\" \"$@\" || exit 1\n"
+                 "    [ \"$2\" = approve ] && echo \"ok ask $3 granted for $7.\" >&2\n"
+                 "    cat \"$D/ok.json\";;\n"
+                 "  *) cat \"$D/ok.json\";;\nesac\n", 0o755)
     return p
 
 

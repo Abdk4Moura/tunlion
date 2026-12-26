@@ -1,0 +1,191 @@
+// Groups and rules (the access brief, section 7): what the Rules page, the
+// Groups page and a device's access section show, and what they ask for.
+// The Rust side (src/access.rs) fills it from the CLI's `rules --json`,
+// `groups --json` and `--preview --json`; the live preview fills it from
+// desktop/common/access-contract. Nothing here computes who a rule reaches.
+import { Choice } from "@tunlion";
+
+// One rule, as one sentence with its live match counts.
+export struct RuleRow {
+    // The rule's name: what revoke and pending confirm take.
+    key: string,
+    who: string,
+    never: bool,
+    // "may open a shell on"; a never's "open a shell on".
+    middle: string,
+    on: string,
+    // "except guests (never)", or "".
+    except: string,
+    // "until Fri 18:00", or "".
+    until: string,
+    // "5 devices → 2".
+    reach: string,
+    queued: bool,
+    // It has an end: Extend and End now.
+    ends: bool,
+    // Expanded: exactly who and what it matches now.
+    detail: [string],
+    spoken: string,
+    // The matches as names, each side.
+    who-names: [string],
+    on-names: [string],
+    // The devices on the who side a never cuts now.
+    cut: [string],
+    // The first never-rule that cuts it ("" none), by key.
+    cut-by: string,
+    // A never's grants it cuts now, by key, and in words.
+    cuts: [string],
+    cuts-words: string,
+    // "Who", "Pattern web-*", "@all", "@default"; "On" likewise.
+    who-head: string,
+    on-head: string,
+    signed-by: string,
+    // "2 h 15 min left" for a rule with an end.
+    left: string,
+}
+
+// "On this device, others can": one line and the rule it comes from.
+export struct OtherRow {
+    what: string,
+    who: string,
+    from: string,
+    never: bool,
+    rule: string,
+}
+
+export struct MemberRow {
+    name: string,
+    removable: bool,
+}
+
+export global Access {
+    // `rules --json` answered; when not, `missing` says why.
+    in property <bool> live: true;
+    in property <string> missing;
+    in property <[RuleRow]> rules;
+    in property <int> group-count;
+    // The row shown expanded, by its key; the keyboard's row on the list.
+    in-out property <string> open-rule;
+    in-out property <string> focus-rule;
+    // Read the rules and groups again (Try again).
+    callback reload();
+    // A change is with the CLI: buttons wait.
+    in property <bool> busy;
+    // The last action's outcome: 1 done, 2 not done, 3 plain.
+    in property <int> said-kind;
+    in property <string> said;
+
+    // The composer: a sentence of slots. `slot` is the open picker:
+    // 0 who, 1 may or never, 2 verb, 3 on, 4 until; -1 none.
+    in-out property <bool> composing;
+    in-out property <int> slot: -1;
+    in property <[Choice]> who-choices;
+    in property <int> who: -1;
+    in property <[Choice]> kind-choices: [{ value: "may", label: "may" }, { value: "never", label: "never" }];
+    in property <bool> never;
+    in property <[Choice]> verb-choices;
+    in property <int> verb;
+    in property <[Choice]> on-choices;
+    in property <int> on: -1;
+    in property <[Choice]> until-choices;
+    in property <int> until;
+    // The words on each slot ("pick who", "@all").
+    in property <string> who-word: "pick who";
+    // A side has been picked (the words above are only what to draw).
+    in property <bool> who-picked;
+    in property <bool> on-picked;
+    in property <string> verb-word: "open a shell";
+    in property <string> prep: "on";
+    in property <string> on-word: "pick where";
+    in property <string> until-word: "until revoked";
+    // Who is "a pattern…": its text, as typed.
+    in property <bool> patterning;
+    in-out property <string> pattern;
+    // The effect before saving: 0 not yet (a slot is empty), 1 working it
+    // out, 2 ready (Save may run), 3 refused (the CLI's sentence).
+    in property <int> effect-state;
+    in property <string> effect;
+    // "Pattern web-* matches 2 devices now (web-1, web-2).", when the CLI says.
+    in property <string> matches;
+
+    // Type to filter the open slot's choices; a `*` offers it as a pattern.
+    in-out property <string> query;
+    callback query-edited(string);
+    // Each choice's live reach, beside it ("3 devices", "pixel, pop-os").
+    in property <[string]> who-notes;
+    in property <[string]> on-notes;
+    // The picked words do not fit together, in a plain sentence; while it
+    // is set, no effect is asked.
+    in property <string> pick-problem;
+    // The effect's two sides apart ("" when none).
+    in property <string> gains;
+    in property <string> loses;
+    // Save was refused: the CLI's message in full.
+    in property <string> refusal;
+    callback compose(bool);
+    callback pick(int, int);
+    callback pattern-edited(string);
+    callback save();
+    callback revoke(string);
+    callback extend(string);
+    callback end-now(string);
+    callback confirm(string);
+    callback discard(string);
+
+    // The Groups page: named groups, then @default and @all.
+    in property <[Choice]> group-tabs;
+    in property <int> group;
+    in property <string> group-name;
+    in property <string> group-line;
+    // @default and @all: read-only.
+    in property <bool> group-fixed;
+    in property <[MemberRow]> members;
+    in property <[RuleRow]> group-rules;
+    in property <[Choice]> add-choices;
+    in-out property <bool> adding;
+    callback pick-group(int);
+    callback add-member(int);
+    callback remove-member(string);
+
+    // Create a group (groups are made on first use: a name and a first
+    // device).
+    in-out property <bool> creating;
+    in-out property <string> new-name;
+    in property <string> new-problem;
+    in property <[Choice]> new-choices;
+    in property <int> new-pick: -1;
+    callback new-edited(string);
+
+    // Rename the group on show (a disputed name too: the rename settles it).
+    in-out property <bool> renaming;
+    in property <string> rename-problem;
+    callback rename-edited(string);
+    callback new-device(int);
+
+    // A membership change waiting for Save: where it shows ("group",
+    // "device", "create"; "" none), its effect, and 1 working, 2 ready,
+    // 3 refused.
+    in property <string> change-at;
+    // The group a waiting move names ("+ group (laptops)").
+    in property <string> change-group;
+    // The waiting move adds the device to change-group (false: removes it).
+    in property <bool> change-add;
+    in property <string> change-effect;
+    in property <int> change-state;
+    callback save-change();
+    callback cancel-change();
+
+    // A device's view: its groups as chips (none: it is in @default), the
+    // groups it can join, and what others can do on it.
+    in property <string> dev-name;
+    in property <[string]> dev-groups;
+    in property <[Choice]> join-choices;
+    in-out property <bool> joining;
+    in property <[OtherRow]> others;
+    callback join(int);
+    callback leave(string);
+    // Show a rule on the Rules page, expanded.
+    callback show-rule(string);
+    // Open a device's page (a member row on the Groups page).
+    callback open-device(string);
+}

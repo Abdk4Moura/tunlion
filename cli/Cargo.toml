@@ -1,6 +1,6 @@
 [package]
 name = "tunlion"
-version = "0.9.5"
+version = "0.9.6"
 authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2024"
 description = "P2P file transfer between terminals and browsers, no upload, no account. The terminal end of tunlion.autumated.com."
@@ -42,7 +42,7 @@ exec-server = ["filament-peerloop/exec-server", "dispatch"]
 # named refusal.
 pty-server = ["filament-peerloop/pty-server", "dispatch"]
 # Inbound shell-bootstrap (report this device's ssh host keys to a peer that
-# runs `shell --ssh`; nothing is written). Off: the peer receives an explicit deny.
+# runs `tunlion ssh`; nothing is written). Off: the peer receives an explicit deny.
 ssh-bootstrap = ["filament-peerloop/ssh-bootstrap", "dispatch"]
 # Daemon mount control plane (sshfs spawn/store). The wire/admission feature is
 # separate; reduced profiles keep `mount-server` off or omit this.
@@ -229,3 +229,6 @@ windows-sys = { version = "0.59", features = [
 # phone never serves shells (docs/android-app-spec.md), so Android goes without.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.8"
+
+[dev-dependencies]
+tunlion-source-scan = { path = "../crates/tunlion-source-scan" }

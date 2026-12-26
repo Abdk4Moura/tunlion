@@ -35,6 +35,111 @@ pub enum L3Mode {
     Userspace,
 }
 
+/// The OS a kernel-overlay decision is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayPlatform {
+    Linux,
+    Macos,
+    Windows,
+    Android,
+    Other,
+}
+
+impl OverlayPlatform {
+    /// The platform this binary is running on.
+    pub const fn host() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "android") {
+            Self::Android
+        } else {
+            Self::Other
+        }
+    }
+
+    /// These platforms have a kernel TUN backend. Linux, macOS and Windows open
+    /// one through the OS; Android's is the descriptor a `VpnService` hands the
+    /// app, available only while that VPN is up.
+    pub const fn has_kernel_backend(self) -> bool {
+        matches!(self, Self::Linux | Self::Macos | Self::Windows | Self::Android)
+    }
+}
+
+/// The kernel-TUN right this process has now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelRights {
+    /// A kernel TUN can be opened now (root, CAP_NET_ADMIN, helper, elevated).
+    Present,
+    /// The platform can grant the right with one privilege step; it is not in place.
+    Missing,
+    /// No kernel TUN can be opened now (Android before the VPN is up, a blocked host, unknown OS).
+    Unavailable,
+}
+
+/// What the caller asked for, before the platform and rights are applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayPreference {
+    /// Kernel when the platform and rights allow it, userspace otherwise.
+    Auto,
+    /// Require the kernel TUN; start fails if it cannot open.
+    RequireKernel,
+    /// Force the zero-privilege userspace netstack.
+    Userspace,
+}
+
+impl OverlayPreference {
+    /// Resolve the persisted `l3-mode` setting and the `--userspace`/env override.
+    /// The environment override wins over the setting, as it always has.
+    pub fn from_setting(setting: Option<&str>, userspace_env: bool) -> Self {
+        if userspace_env {
+            Self::Userspace
+        } else {
+            match setting {
+                Some("kernel") => Self::RequireKernel,
+                Some("userspace") => Self::Userspace,
+                _ => Self::Auto,
+            }
+        }
+    }
+}
+
+/// The one overlay-mode decision: kernel only where the platform has a kernel
+/// backend and the right is present; userspace elsewhere. Explicit preferences
+/// override the default.
+pub fn overlay_mode(platform: OverlayPlatform, rights: KernelRights, preference: OverlayPreference) -> L3Mode {
+    match preference {
+        OverlayPreference::Userspace => L3Mode::Userspace,
+        OverlayPreference::RequireKernel => L3Mode::Kernel,
+        OverlayPreference::Auto if platform.has_kernel_backend() && rights == KernelRights::Present => L3Mode::Kernel,
+        OverlayPreference::Auto => L3Mode::Userspace,
+    }
+}
+
+/// The mode for this host with the rights it has now. A build without the
+/// l3 data plane has no kernel TUN backend to unlock.
+pub fn host_overlay_mode(preference: OverlayPreference) -> L3Mode {
+    overlay_mode(OverlayPlatform::host(), host_kernel_rights(), preference)
+}
+
+#[cfg(feature = "l3")]
+fn host_kernel_rights() -> KernelRights {
+    crate::l3::tun::kernel_rights()
+}
+
+#[cfg(not(feature = "l3"))]
+fn host_kernel_rights() -> KernelRights {
+    KernelRights::Unavailable
+}
+
+/// The host's platform for callers that make the same decision with injected rights.
+pub const fn host_platform() -> OverlayPlatform {
+    OverlayPlatform::host()
+}
+
 /// Machine-readable health of this node's L3 packet endpoint.
 ///
 /// `state` is deliberately limited to three words so a script can gate on it:
@@ -141,25 +246,24 @@ pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
 }
 
 /// Which verified overlay peer a device-name dial means, from each verified
-/// peer's proved link name (if any) and overlay key: a proved name equal to
-/// `name`, or, for a key name, a key starting with it. A presence name never
-/// matches. `None` when nothing matches or more than one device does.
+/// peer's proved link name (if any) and overlay key. The name is met with the
+/// key by the one resolver ([`crate::device_name::key_named`]) over these
+/// peers: a proved name equal to `name` (DNS names are case-insensitive), or a
+/// key name or prefix. A presence name is never a source. A name two devices
+/// answer is `None`, so the dial refuses it.
 pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
-    let want = sanitize_host(name);
-    let mut hit: Option<[u8; 32]> = None;
-    for (proved, key) in peers {
-        // DNS names are case-insensitive: `NAS` and `nas` are one name.
-        let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
-        let by_key = crate::device_ref::DeviceRef::matches_key(name, key);
-        if !(by_name || by_key) {
-            continue;
-        }
-        match hit {
-            Some(k) if k != *key => return None,
-            _ => hit = Some(*key),
-        }
-    }
-    hit
+    let fold = |n: &str| sanitize_host(n).to_ascii_lowercase();
+    let known: Vec<crate::device_name::Known> = peers
+        .iter()
+        .map(|(proved, key)| crate::device_name::Known {
+            name: proved.as_deref().map(fold).unwrap_or_default(),
+            key: Some(*key),
+            addr: None,
+            is_self: false,
+        })
+        .collect();
+    let want = fold(name);
+    crate::device_name::key_named(&known, &std::collections::HashMap::new(), &want)
 }
 
 /// Device-name sanitizer: keep [a-z0-9.-], strip `user@`, trim dashes.
@@ -179,33 +283,6 @@ pub fn sanitize_host(name: &str) -> String {
         })
         .collect();
     s.trim_matches('-').to_string()
-}
-
-/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
-/// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// DNS label. Falls back to "device" when nothing usable is left.
-pub fn short_host_label(host: &str) -> String {
-    let first = host.trim().split('.').next().unwrap_or("");
-    let mut label = String::new();
-    for c in first.chars() {
-        let c = c.to_ascii_lowercase();
-        let c = if c.is_ascii_alphanumeric() || c == '-' {
-            c
-        } else {
-            '-'
-        };
-        if c == '-' && (label.is_empty() || label.ends_with('-')) {
-            continue;
-        }
-        label.push(c);
-    }
-    let label: String = label.trim_end_matches('-').chars().take(63).collect();
-    let label = label.trim_end_matches('-').to_string();
-    if label.is_empty() {
-        "device".to_string()
-    } else {
-        label
-    }
 }
 
 /// Which advertised prefixes may actually be installed from one peer.
@@ -292,6 +369,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn l3_live(&self) -> bool {
         true
     }
+    /// Re-check the endpoint's owned OS state after an environment change or
+    /// wake. Synchronous and non-blocking: queue or drop work, never await.
+    fn check_overlay(&self) {}
     /// Why the kernel endpoint's native IPv4 address or route is missing, if it
     /// is. A userspace endpoint has no native address to miss.
     fn native_v4_problem(&self) -> Option<String> {
@@ -313,10 +393,16 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn reconcile_routes(&self);
     /// Retract every route a link id installed.
     async fn remove_by_pid(&self, pid: &str);
+    /// Stop this link's datagram pump and drop its registry entry, keeping its
+    /// routes and admitted-key binding until a replacement announces.
+    async fn end_link_pump(&self, pid: &str);
     /// Accept `seq` from `pubkey` if it is strictly fresh.
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
-    /// Attach a verified peer to the overlay.
-    async fn add_peer(
+    /// Whether `seq` from `pubkey` would be accepted, without recording it.
+    async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool;
+    /// Attach a verified link of a peer to the overlay (its datagram pump and
+    /// gate entry), without routing to it.
+    async fn attach_peer(
         &self,
         pid: &str,
         who: &str,
@@ -325,8 +411,14 @@ pub trait MeshTunnel: Send + Sync + 'static {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
+    /// Point the peer's host routes at link `pid`: called only with
+    /// `link_manager::route_link`'s answer (`recv::l3_route`).
+    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>);
     /// The inbound gate's drop counters and tracked flows (`status --json`).
     fn access_report(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    fn datagram_report(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
     /// Re-read the host's access inputs now (after `expose` changed them).
@@ -353,6 +445,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
+    /// Every link's registry verdict now, said by the receive loop every
+    /// pass: a verified peer is a route AND an Up link, and a route is kept
+    /// until its link is Down.
+    fn note_link_verdicts(&self, verdicts: Vec<(String, filament_proto::link_liveness::Liveness)>);
 }
 
 #[cfg(test)]
@@ -372,11 +468,12 @@ mod dial_name_tests {
         // The handlers go through these: no record write or rename keyed by
         // the displayed (possibly claimed) name.
         for (file, src) in [
-            ("channel_ready.rs", include_str!("recv/dispatch/handlers/channel_ready.rs")),
-            ("control_fleet.rs", include_str!("recv/dispatch/handlers/control_fleet.rs")),
-            ("upkeep.rs", include_str!("recv/dispatch/phases/upkeep.rs")),
+            ("channel_ready.rs", tunlion_source_scan::source!("recv/dispatch/handlers/channel_ready.rs")),
+            ("control_fleet.rs", tunlion_source_scan::source!("recv/dispatch/handlers/control_fleet.rs")),
+            ("upkeep.rs", tunlion_source_scan::source!("recv/dispatch/phases/upkeep.rs")),
         ] {
-            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            let code = tunlion_source_scan::production(&src);
+            let code = code.as_str();
             for bad in [
                 concat!("devices_touch(&", "who"),
                 concat!("rename_peer(&pid, &sanitize_host(&", "shown"),
@@ -398,9 +495,11 @@ mod dial_name_tests {
         assert_eq!(l3_peer_name(None, &b), "bbbbbbbbbbbbbbbbbbbb");
         assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbbbbbb", &[(None, b)]), Some(b));
         assert_eq!(resolve_dial_peer(&hex::encode(b), &[(None, b)]), Some(b));
-        // Too short a prefix is not a key name (64 bits is not enough).
-        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), None);
-        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbb", &[(None, b)]), None);
+        // A typed prefix resolves as it does for every verb, to one device only.
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), Some(b));
+        let mut b2 = b;
+        b2[2] = 0xcc;
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b), (None, b2)]), None);
         // Two devices answering one name: refused.
         assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a), (Some("NAS".into()), b)]), None);
         // The same device over two links is not ambiguous.
@@ -444,5 +543,74 @@ mod l3_status_tests {
     fn mode_words_are_the_contract_words() {
         assert_eq!(l3_mode_word(true), "userspace");
         assert_eq!(l3_mode_word(false), "kernel");
+    }
+}
+
+#[cfg(test)]
+mod overlay_mode_tests {
+    use super::*;
+
+    #[test]
+    fn preference_reads_the_setting_and_the_env_override_wins() {
+        use OverlayPreference::{Auto, RequireKernel, Userspace};
+        assert_eq!(OverlayPreference::from_setting(None, false), Auto);
+        assert_eq!(OverlayPreference::from_setting(Some("auto"), false), Auto);
+        assert_eq!(OverlayPreference::from_setting(Some("kernel"), false), RequireKernel);
+        assert_eq!(OverlayPreference::from_setting(Some("userspace"), false), Userspace);
+        assert_eq!(OverlayPreference::from_setting(Some("kernel"), true), Userspace);
+    }
+
+    /// The one overlay mode decision: kernel only where the platform has a
+    /// kernel backend and the right is present, userspace otherwise.
+    #[test]
+    fn overlay_mode_covers_every_platform_and_rights_combination() {
+        use L3Mode::{Kernel, Userspace};
+        use OverlayPreference::{Auto, RequireKernel, Userspace as PrefUserspace};
+        use KernelRights::*;
+        use OverlayPlatform::*;
+        for platform in [Linux, Macos, Windows, Android] {
+            assert_eq!(overlay_mode(platform, Present, Auto), Kernel, "{platform:?}");
+            assert_eq!(overlay_mode(platform, Missing, Auto), Userspace, "{platform:?}");
+            assert_eq!(overlay_mode(platform, Unavailable, Auto), Userspace, "{platform:?}");
+        }
+        for rights in [Present, Missing, Unavailable] {
+            assert_eq!(overlay_mode(Other, rights, Auto), Userspace, "Other {rights:?}");
+        }
+        for platform in [Linux, Macos, Windows, Android, Other] {
+            for rights in [Present, Missing, Unavailable] {
+                assert_eq!(overlay_mode(platform, rights, PrefUserspace), Userspace, "{platform:?} {rights:?}");
+                // An explicit kernel preference is the caller requiring the
+                // kernel backend; only the decision for auto falls back.
+                assert_eq!(overlay_mode(platform, rights, RequireKernel), Kernel, "{platform:?} {rights:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod overlay_check_tests {
+    use tunlion_source_scan::{production, source};
+
+    #[test]
+    fn environment_changes_and_wake_check_the_overlay() {
+        let mesh = production(&source!("mesh.rs"));
+        assert!(mesh.contains("fn check_overlay(&self)"), "trait method");
+        let stub = production(&source!("recv/mesh_stub.rs"));
+        assert!(stub.contains("fn check_overlay(&self)"), "stub method");
+        let ctl = source!("recv/dispatch/phases/ctl.rs");
+        let wake = ctl.split_once("ReqKind::Wake").unwrap().1.split_once("ReqKind::L3State").unwrap().0;
+        assert!(wake.contains(".check_overlay()"), "Wake checks the overlay");
+        let completion = source!("recv/dispatch/phases/completion.rs");
+        let prober = completion.split_once("fn upgrade_prober").unwrap().1;
+        assert!(prober.contains("tick_upgrade_prober().await") && prober.contains(".check_overlay()"), "network change checks");
+        let prelude = source!("recv/dispatch/phases/prelude.rs");
+        let prelude = prelude.split_once("fn prelude").unwrap().1;
+        assert!(prelude.contains("take_wake()") && prelude.contains(".check_overlay()"), "pause/wake checks");
+        let lifecycle = production(&source!("recv/lifecycle.rs"));
+        let observer = lifecycle.split_once("fn observe(").unwrap().1;
+        assert!(observer.contains("wake_seen.store(true") && observer.contains("paused("), "observer hands pause");
+        let l3 = production(&source!("l3/mod.rs"));
+        let concrete = l3.split_once("impl MeshTunnel for L3").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(concrete.contains("fn check_overlay(&self)") && concrete.contains("L3::check_overlay(self)"), "concrete L3 dispatches");
     }
 }

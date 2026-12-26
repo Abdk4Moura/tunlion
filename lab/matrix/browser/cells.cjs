@@ -218,7 +218,7 @@ async function pairWithVpsIn(x, via) {
 
 (async () => {
   lab(`~/matrix/box.sh up ${VPS}`);
-  vps(`tunlion init --name vps --no-background --recovery-file ~/.recovery -y >/dev/null && tunlion up --detach >/dev/null && echo ok`);
+  vps(`tunlion setup --posture files --primary-device --name vps --phrase-out ~/.recovery -y >/dev/null && tunlion up --detach >/dev/null && echo ok`);
   let paired = null;
   // A device paired by a separate CLI process is picked up by the running
   // daemon on its next tick (about 20 s), so a fresh pairing reads OFFLINE

@@ -300,7 +300,7 @@ impl Words<'_, '_> {
     fn one(&self, o: &Object) -> Result<Shown, NotShown> {
         let plain = |title: String, detail: Vec<String>| Shown { title, detail, warn: None, scope: None };
         Ok(match o {
-            Object::Enrol { device, until } => {
+            Object::Enrol { device, until, .. } => {
                 let line = match until {
                     Some(t) => format!("Until {}", self.end(*t)?),
                     None => "Until you remove it".to_string(),
@@ -349,15 +349,34 @@ impl Words<'_, '_> {
             Object::AuthKey { groups, uses, expires, .. } => {
                 // Every group as signed, or no card: a group is never dropped
                 // or rewritten while it stays in the signed object.
-                if groups.is_empty() || !groups.iter().all(|g| shows_as_signed(g)) {
+                // Each group by the one clean name this store settles for it,
+                // else by its id as signed: never a guess, never dropped.
+                if groups.is_empty() {
                     return Err(NotShown::Unsupported);
                 }
+                let labels = crate::access_store::group_labels(self.view.store, &|_| true);
+                let named: Vec<String> = groups
+                    .iter()
+                    .map(|g| match labels.get(g) {
+                        Some((crate::access_store::GroupLabel::Named(n), _)) if shows_as_signed(n) => n.clone(),
+                        _ => format!("group {}", &crate::access_store::group_id(g)[..8]),
+                    })
+                    .collect();
                 let uses = match uses {
                     Some(n) => format!("{n} use{}", if *n == 1 { "" } else { "s" }),
                     None => "reusable".to_string(),
                 };
-                let shown: Vec<String> = groups.iter().map(|g| isolate(g)).collect();
+                let shown: Vec<String> = named.iter().map(|g| isolate(g)).collect();
                 let line = format!("For {}, {uses}, until {}", shown.join(", "), self.end(*expires)?);
+                Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
+            }
+            Object::OwnedKey { name, expires, .. } => {
+                // The name as signed, or no card: it is the name the joining
+                // device is given.
+                if !shows_as_signed(name) {
+                    return Err(NotShown::Unsupported);
+                }
+                let line = format!("For one of your own devices, named {}, 1 use, until {}", isolate(name), self.end(*expires)?);
                 Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
             }
             _ => return Err(NotShown::Unsupported),
@@ -368,11 +387,7 @@ impl Words<'_, '_> {
     /// of requests-ux-spec 2.3.
     fn let_line(&self, who: &DeviceKey, verb: Verb, on: &DeviceKey, until: Time) -> Result<Shown, NotShown> {
         let (g, t) = (self.name(who), self.name(on));
-        let words = match verb {
-            Verb::Shell => "open a shell",
-            Verb::Folders => "open folders",
-            Verb::Files => "send files",
-        };
+        let words = crate::owner_words::verb_action(&verb);
         let line = format!("Until {}", self.end(until)?);
         Ok(Shown {
             title: format!("Let {g} {words} on {t}"),
@@ -542,7 +557,7 @@ mod tests {
     }
 
     fn grant(who: DeviceKey, verb: Verb, on: DeviceKey, until: Option<u64>) -> Object {
-        Object::Grant(Grant {
+        Object::Grant(Grant { accounts: None,
             from: Grantee::Device(who),
             verb: GrantVerb::Use(verb),
             target: Target::Device(on),
@@ -590,12 +605,17 @@ mod tests {
             let k = Object::AuthKey {
                 key_id: [1; 8],
                 public: [2; 32],
-                groups: vec!["build".into(), label.into()],
+                groups: vec![tunlion_objects::test_group("build"), tunlion_objects::test_group(label)],
                 uses: Some(1),
                 expires: THU_1535,
                 ephemeral: false,
             };
-            assert_eq!(card(&ask(k)), Err(NotShown::Unsupported), "group {label:?}");
+            // A group is signed by its id: the card names it by the name this
+            // store settles for it, else by that id, and never shows words
+            // the signed object does not hold.
+            let shown = card(&ask(k)).expect("a key shows by its groups' ids").detail.join(" ");
+            assert!(shown.starts_with("For group "), "{shown}");
+            assert!(label.is_empty() || !shown.contains(label), "group {label:?}: {shown}");
         }
         // A plain label still shows, word for word.
         assert_eq!(card(&ask(cred(Some(ASKER)))).unwrap().title, "Add an owner key on work-laptop: Touch ID");
@@ -617,16 +637,19 @@ mod tests {
     }
 
     fn table2() -> Vec<(&'static str, Signed, Result<AskCardText, NotShown>)> {
+        // A group this store has no name for shows by its id, as signed.
+        let short = |n: &str| crate::access_store::group_id(&tunlion_objects::test_group(n))[..8].to_string();
+        let key_line = format!("For group {}, group {}, 1 use, until Thu 10 Dec 15:35", short("build"), short("ci"));
         let freeze_until = "This is final: to use \"Mac mini\" (44444444) again, you add it back as a new device.";
         vec![
             (
                 "enrol until",
-                ask(Object::Enrol { device: MINI, until: Some(THU_1535) }),
+                ask(Object::Enrol { device: MINI, until: Some(THU_1535), name: None }),
                 golden("Add \"Mac mini\" (44444444) to your devices", &["Until Thu 10 Dec 15:35"], None),
             ),
             (
                 "enrol no end",
-                ask(Object::Enrol { device: MINI, until: None }),
+                ask(Object::Enrol { device: MINI, until: None, name: None }),
                 golden("Add \"Mac mini\" (44444444) to your devices", &["Until you remove it"], None),
             ),
             (
@@ -680,12 +703,12 @@ mod tests {
                 ask(Object::AuthKey {
                     key_id: [1; 8],
                     public: [2; 32],
-                    groups: vec!["build".into(), "ci".into()],
+                    groups: vec![tunlion_objects::test_group("build"), tunlion_objects::test_group("ci")],
                     uses: Some(1),
                     expires: THU_1535,
                     ephemeral: false,
                 }),
-                golden("Make a join key", &["For build, ci, 1 use, until Thu 10 Dec 15:35"], None),
+                golden("Make a join key", &[&key_line], None),
             ),
             (
                 "batch of two",
@@ -781,14 +804,14 @@ mod tests {
     fn the_card_names_the_device_and_end_the_object_carries() {
         // P5: the card is a function of the object; read back what it signs.
         for s in [
-            ask(Object::Enrol { device: MINI, until: Some(THU_1535) }),
+            ask(Object::Enrol { device: MINI, until: Some(THU_1535), name: None }),
             ask(grant(ANA, Verb::Shell, DVPS, Some(TODAY_1535))),
             ask(grant(ANA, Verb::Files, DVPS, Some(NEXT_YEAR))),
         ] {
             let c = card(&s).unwrap();
             let Object::OwnerAsk { ask: AskPayload::Object(o), .. } = &s.object else { unreachable!() };
             let (devices, end) = match o.as_ref() {
-                Object::Enrol { device, until } => (vec![*device], until.unwrap()),
+                Object::Enrol { device, until, .. } => (vec![*device], until.unwrap()),
                 Object::Grant(g) => {
                     let (Grantee::Device(a), Target::Device(b)) = (&g.from, &g.target) else { unreachable!() };
                     (vec![*a, *b], g.until.unwrap())

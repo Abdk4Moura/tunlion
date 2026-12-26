@@ -8,11 +8,29 @@
 # THREE gates (the negative-auth one is the security claim):
 #   1. direct-connect : two known-device CLIs (TUNLION_DIRECT=1) connect over
 #                       QUIC (route: direct-quic, NOT relayed/webrtc) + byte-exact.
-#   2. NEGATIVE auth   : a peer with the WRONG pair secret cannot establish —
-#                       the keying-material MAC fails, peer rejected, ZERO bytes
-#                       (and the WebRTC fallback also can't auto-accept it).
-#   3. fallback        : direct blocked (TUNLION_DIRECT_TEST_BLOCK=1) → WebRTC
+#   2. NEGATIVE auth   : a sender that cannot prove a pairing with the
+#                       receiver is refused with ZERO bytes and is never
+#                       trusted (no MAC, no pair-proof, no WebRTC auto-accept).
+#                         2a  the paired owner device itself, against a
+#                             receiver store whose secret for it is flipped
+#                         2b  a stranger: another owner's primary device that
+#                             calls itself boxa and holds boxb's public record
+#                             with a forged secret
+#                         2c  a device of another mesh: enrolled by another
+#                             owner (a valid certificate, the wrong owner key),
+#                             also called boxa, same forged record
+#                       Each case checks its forgery took effect first, so a
+#                       store schema change fails the gate instead of making
+#                       a case vacuous.
+#   3. fallback        : direct blocked (TUNLION_DIRECT_TEST_BLOCK=1) and
+#                       hole-punching off (TUNLION_HOLEPUNCH=0) → WebRTC
 #                       fallback still completes the transfer with the flag ON.
+#                       Before hole-punching was on by default the block alone
+#                       made every QUIC path fail; now the punched path, raced
+#                       beside rung 1, would win on a host whose STUN view
+#                       reaches itself, so the gate turns it off to keep testing
+#                       the fallback it exists for (relay-quic-gates P1 covers
+#                       the punched path).
 #
 # Port 8098 ONLY for the fixture backend. Run from cli/:
 #   ./tests/transport-gates.sh
@@ -64,6 +82,39 @@ BIG="$WORK/big.bin";     head -c 5000000 /dev/urandom >"$BIG";  H_BIG=$(hashof "
 # Reuse the shipped --remember handshake over a code; this is the prerequisite
 # for the known-device direct path. WebRTC (flag OFF) for the pairing itself.
 DA="$WORK/devA"; DB="$WORK/devB"; DDROP="$WORK/drop"; mkdir -p "$DA" "$DB" "$DDROP"
+# daemon_up LOG FROM SECS: return once the daemon writing LOG says it is up
+# ("tunlion up, ", printed after its control socket is bound), reading the
+# lines after line FROM as they arrive; fail after SECS seconds.
+daemon_up() {
+  local log=$1 from=$2 secs=$3 line tfd tpid rc=1
+  exec {tfd}< <(exec timeout "$secs" tail -n "+$((from + 1))" -F "$log" 2>/dev/null)
+  tpid=$!
+  while IFS= read -r line <&"$tfd"; do
+    if [[ $line == *"tunlion up, "* ]]; then rc=0; break; fi
+  done
+  kill "$tpid" 2>/dev/null; exec {tfd}<&-
+  return $rc
+}
+# stop_daemon PID: end it and return once it has exited.
+stop_daemon() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; return 0; }
+# enrol OWNER_DIR OWNER_NAME JOINER_DIR JOINER_NAME: give OWNER_DIR a primary
+# identity of its own, then enrol JOINER_DIR into its mesh through the bounded
+# invitation ceremony.
+enrol() {
+  local od="$1" on="$2" jd="$3" jn="$4" tag="$2-$4"
+  env TUNLION_CONFIG_DIR="$od" "$BIN" setup --posture files --primary-device --name "$on" --phrase-out "$od.rec.txt" --yes \
+      >"$WORK/enrol-$tag-init.log" 2>&1 || { echo "init $on failed"; cat "$WORK/enrol-$tag-init.log"; return 1; }
+  env TUNLION_CONFIG_DIR="$od" "$BIN" --server "$SERVER" up --dir "$DDROP" \
+      >"$WORK/enrol-$tag-daemon.log" 2>&1 &
+  local daemon=$!
+  daemon_up "$WORK/enrol-$tag-daemon.log" 0 60 \
+    || { echo "$on's daemon never said it was up"; tail -5 "$WORK/enrol-$tag-daemon.log"; stop_daemon "$daemon"; return 1; }
+  env TUNLION_CONFIG_DIR="$od" "$BIN" --server "$SERVER" add --for "$jn" \
+      --out "$WORK/inv-$tag.txt" --yes >"$WORK/enrol-$tag-add.log" 2>&1
+  env TUNLION_CONFIG_DIR="$jd" "$BIN" --server "$SERVER" join --invite-file "$WORK/inv-$tag.txt" \
+      --name "$jn" --no-interactive >"$WORK/enrol-$tag-join.log" 2>&1
+  stop_daemon "$daemon"
+}
 pair() {
   # `tunlion add` without --for is INTERACTIVE and refuses automation outright:
   #   "add is interactive (it needs consent on both ends). For automation,
@@ -72,18 +123,7 @@ pair() {
   # this gate's original setup produced two unpaired stores while reporting a
   # successful transfer. The invitation flow is the supported non-interactive
   # ceremony; the owner's daemon must be UP or `join` only times out.
-  # `add --for` needs an owner identity ("no identity. Run `tunlion init` first").
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes \
-      >"$WORK/pair-a-init.log" 2>&1 || { echo "init failed"; cat "$WORK/pair-a-init.log"; return 1; }
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --dir "$DDROP" \
-      >"$WORK/pair-a-daemon.log" 2>&1 &
-  PAIR_DAEMON=$!
-  sleep 3
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for boxb \
-      --out "$WORK/inv.txt" --yes >"$WORK/pair-a.log" 2>&1
-  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" \
-      --name boxb --no-interactive >"$WORK/pair-b.log" 2>&1
-  kill "$PAIR_DAEMON" 2>/dev/null; sleep 2
+  enrol "$DA" boxa "$DB" boxb || return 1
   # boxa sends to boxb's daemon on an owner grant of files in boxb's store.
   access_allow "$DB" "$DA" files >"$WORK/pair-grant.log" 2>&1 \
     || { echo "files grant on boxb failed"; cat "$WORK/pair-grant.log"; return 1; }
@@ -94,7 +134,7 @@ if TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q 'boxb' \
    && [ -s "$DB/devices.json" ]; then
   ok "paired (A knows boxb by name)"
 else
-  bad "pairing setup"; tail -n 5 "$WORK/pair-a.log" "$WORK/pair-b.log"
+  bad "pairing setup"; tail -n 5 "$WORK/enrol-boxa-boxb-add.log" "$WORK/enrol-boxa-boxb-join.log"
   echo "RESULT: $PASS passed, $FAIL failed"; exit 1
 fi
 
@@ -125,62 +165,133 @@ else
 fi
 
 # ===========================================================================
-say "GATE 2: NEGATIVE auth — WRONG pair secret => no transfer, no trust"
+say "GATE 2: NEGATIVE auth: no provable pairing => no transfer, no trust"
 # The direct-auth MAC primitive (wrong secret -> wrong transport_key -> wrong
 # auth_tag -> ct_eq fail -> DIRECT-AUTH-FAIL) is proven deterministically by the
 # `auth_tags_directional_and_secret_bound` unit test in src/direct.rs. THIS gate
-# is the END-TO-END property: a peer holding the WRONG stored secret transfers
-# ZERO bytes and is NEVER trusted. A wrong secret derives a DIFFERENT known-device
-# rendezvous AND a failing MAC/pair-proof, so the attacker can neither meet nor
-# authenticate on EITHER transport — both defenses point the same way, which is
-# why DIRECT-AUTH-FAIL may not even appear (the peers never reach the handshake).
-# The contrast with GATE 1 — same machinery, CORRECT secret, full byte-exact
-# transfer — is what makes BYTES=0 here meaningful rather than incidental.
-DBX="$WORK/devBwrong"; cp -r "$DB" "$DBX"
-"$PYV" - "$DBX/devices.json" <<'PY'
+# is the END-TO-END property: a sender that cannot prove a pairing with the
+# receiver transfers ZERO bytes and is NEVER trusted, whoever it claims to be
+# and whatever certificate it holds. A wrong secret derives a DIFFERENT
+# known-device rendezvous AND a failing MAC/pair-proof, so the peers may never
+# reach the handshake; DIRECT-AUTH-FAIL is bonus evidence, not required.
+# The contrast with GATE 1 (same machinery, CORRECT secret, byte-exact
+# transfer) is what makes BYTES=0 here meaningful rather than incidental.
+#
+# Every forgery is checked before its case runs. The devices store is keyed by
+# device key and names a record by its `label` field; an earlier version of
+# this gate matched a `name` field that no longer exists, so its tamper changed
+# nothing, the receiver held the CORRECT secret, and the gate failed on its own
+# fixture.
+
+# flip_secret DIR LABEL: rewrite the pair secret of the one record labelled
+# LABEL in DIR's devices store to a valid-length but different 64-hex value.
+flip_secret() {
+  "$PYV" - "$1/devices.json" "$2" <<'PY'
 import json,sys
-p=sys.argv[1]; d=json.load(open(p))
-for e in d:
-    if e.get("name")=="boxa":
-        # flip every hex nibble -> a valid-length but WRONG 64-hex secret
-        e["secret"]="".join("0" if c!="0" else "f" for c in e["secret"])[:64]
+p,label=sys.argv[1],sys.argv[2]; d=json.load(open(p))
+hits=[e for e in d if e.get("label")==label]
+if len(hits)!=1 or len(hits[0].get("secret",""))!=64:
+    sys.exit("forgery not applied: %d record(s) labelled %s" % (len(hits), label))
+old=hits[0]["secret"]
+hits[0]["secret"]="".join("0" if c!="0" else "f" for c in old)[:64]
+assert hits[0]["secret"]!=old
 json.dump(d,open(p,"w"))
-print("tampered boxa secret")
 PY
-DG2="$WORK/g2drop"; mkdir -p "$DG2"
-# B (wrong secret) receives; no -y, stdin from /dev/null => untrusted offer declined.
-TUNLION_CONFIG_DIR="$DBX" TUNLION_REJOIN_SECS=4 timeout 45 \
-  "$BIN" up --dir "$DG2" --server "$SERVER" </dev/null >"$WORK/g2-recv.log" 2>&1 &
-RP=$!; pids+=($RP); sleep 3
-# A (correct secret) tries to send.
-TUNLION_CONFIG_DIR="$DA" timeout 25 \
-  "$BIN" send "$SMALL" --to boxb --server "$SERVER" </dev/null >"$WORK/g2-send.log" 2>&1
-sleep 2; kill $RP 2>/dev/null; wait $RP 2>/dev/null
-# zero bytes: no completed file in the drop dir
-BYTES=0; [ -f "$DG2/small.bin" ] && BYTES=$(stat -c%s "$DG2/small.bin" 2>/dev/null || echo 0)
-# PASS iff zero bytes delivered AND the receiver never trusted the wrong-secret
-# sender. (DIRECT-AUTH-FAIL is printed as bonus evidence when present, but is NOT
-# required — see the header note; the MAC primitive is unit-tested separately.)
-if [ "$BYTES" = "0" ] && ! grep -hq "identity verified" "$WORK/g2-recv.log"; then
-  if grep -hq "DIRECT-AUTH-FAIL" "$WORK/g2-send.log" "$WORK/g2-recv.log"; then
-    echo "  marker: $(grep -h 'DIRECT-AUTH-FAIL' "$WORK/g2-send.log" "$WORK/g2-recv.log" | head -1)"
+}
+# plant_record SRC LABEL DST: copy SRC's record for LABEL (its key and
+# certificate, both public) into DST's store with a forged secret: all that a
+# device which never paired with LABEL can know about it.
+plant_record() {
+  "$PYV" - "$1/devices.json" "$2" "$3/devices.json" <<'PY'
+import json,os,sys
+src,label,dst=sys.argv[1:4]
+recs=[e for e in json.load(open(src)) if e.get("label")==label]
+if len(recs)!=1:
+    sys.exit("forgery not applied: no record labelled %s in the source" % label)
+rec=dict(recs[0]); real=rec["secret"]
+rec["secret"]="".join("0" if c!="0" else "f" for c in real)[:64]
+assert rec["secret"]!=real
+d=json.load(open(dst)) if os.path.exists(dst) else []
+d=[e for e in d if e.get("label")!=label]+[rec]
+json.dump(d,open(dst,"w"))
+PY
+  [ -f "$3/devices.format" ] || cp "$1/devices.format" "$3/devices.format"
+}
+# neg_case ID RECV_DIR SEND_DIR WHAT: RECV_DIR's daemon receives (no -y, stdin
+# /dev/null, so an untrusted offer is declined) and SEND_DIR sends SMALL to
+# boxb. PASS iff zero bytes landed and the receiver never verified, proved or
+# admitted the sender.
+neg_case() {
+  local n="$1" rd="$2" sd="$3" what="$4" drop="$WORK/g2$1drop"
+  mkdir -p "$drop"
+  TUNLION_CONFIG_DIR="$rd" TUNLION_REJOIN_SECS=4 timeout 45 \
+    "$BIN" -v up --dir "$drop" --server "$SERVER" </dev/null >"$WORK/g2$n-recv.log" 2>&1 &
+  local rp=$!; pids+=($rp)
+  # The send needs the receiver online: wait until it says it is up.
+  if ! daemon_up "$WORK/g2$n-recv.log" 0 30; then
+    stop_daemon "$rp"
+    bad "GATE 2$n setup: the receiver never said it was up"; return
   fi
-  echo "  bytes delivered: $BYTES (zero); receiver never trusted the wrong-secret peer"
-  ok "GATE 2 negative-auth: wrong secret -> zero bytes, no trust"
+  TUNLION_CONFIG_DIR="$sd" timeout 25 \
+    "$BIN" -v send "$SMALL" --to boxb --server "$SERVER" </dev/null >"$WORK/g2$n-send.log" 2>&1
+  stop_daemon "$rp"
+  local bytes=0 f
+  for f in "$drop"/*; do [ -f "$f" ] && bytes=$((bytes + $(stat -c%s "$f"))); done
+  local trusted=no
+  grep -hqE "identity verified|identity proven|transfer-gate:.*allowed=true" "$WORK/g2$n-recv.log" && trusted=YES
+  if [ "$bytes" = "0" ] && [ "$trusted" = "no" ]; then
+    if grep -hq "DIRECT-AUTH-FAIL" "$WORK/g2$n-send.log" "$WORK/g2$n-recv.log"; then
+      echo "  marker: $(grep -h 'DIRECT-AUTH-FAIL' "$WORK/g2$n-send.log" "$WORK/g2$n-recv.log" | head -1)"
+    fi
+    echo "  bytes delivered: 0; the receiver never trusted the sender"
+    ok "GATE 2$n negative-auth: $what"
+  else
+    bad "GATE 2$n negative-auth: $what"
+    echo "  bytes=$bytes (expected 0); trusted=$trusted"
+    grep -hE "DIRECT-|identity|verified|transfer-gate|link opened" "$WORK/g2$n-send.log" "$WORK/g2$n-recv.log" | head
+  fi
+}
+
+# 2a: the paired owner device, against a receiver whose secret for it is wrong.
+DBX="$WORK/devBwrong"; cp -r "$DB" "$DBX"
+if flip_secret "$DBX" boxa; then
+  neg_case a "$DBX" "$DA" "paired device, the receiver holds a wrong secret -> zero bytes, no trust"
 else
-  bad "GATE 2 negative-auth"
-  echo "  bytes=$BYTES (expected 0); trusted=$(grep -hq 'identity verified' "$WORK/g2-recv.log" && echo YES-SECURITY-HOLE || echo no)"
-  grep -h "DIRECT-\|identity\|verified\|MAC" "$WORK/g2-send.log" "$WORK/g2-recv.log" | head
+  bad "GATE 2a forgery not applied (devices store shape changed?)"
+fi
+
+# 2b: a stranger. Another owner's primary device that calls itself boxa and
+# holds boxb's public record with a forged secret.
+DC="$WORK/devC"; mkdir -p "$DC"
+env TUNLION_CONFIG_DIR="$DC" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DC.rec.txt" --yes \
+  >"$WORK/g2b-init.log" 2>&1
+if plant_record "$DA" boxb "$DC" \
+   && TUNLION_CONFIG_DIR="$DC" "$BIN" devices 2>/dev/null | grep -q boxb; then
+  neg_case b "$DB" "$DC" "another owner's device with a forged record -> zero bytes, no trust"
+else
+  bad "GATE 2b forgery not applied (the stranger does not list boxb)"
+fi
+
+# 2c: a device of another mesh. Owner boxc enrols a device named boxa: its
+# certificate is valid but chains to boxc's owner key, not to boxb's.
+DO="$WORK/devOther"; DD="$WORK/devD"; mkdir -p "$DO" "$DD"
+if enrol "$DO" boxc "$DD" boxa \
+   && TUNLION_CONFIG_DIR="$DD" "$BIN" devices 2>/dev/null | grep -q boxc \
+   && plant_record "$DA" boxb "$DD" \
+   && TUNLION_CONFIG_DIR="$DD" "$BIN" devices 2>/dev/null | grep -q boxb; then
+  neg_case c "$DB" "$DD" "a device enrolled in another mesh, forged record -> zero bytes, no trust"
+else
+  bad "GATE 2c setup (other mesh enrolment or forged record not in place)"
 fi
 
 # ===========================================================================
 say "GATE 3: fallback — direct blocked (flag ON) -> WebRTC still transfers"
 DG3="$WORK/g3drop"; mkdir -p "$DG3"
-TUNLION_CONFIG_DIR="$DB" TUNLION_DIRECT_TEST_BLOCK=1 timeout 90 \
+TUNLION_CONFIG_DIR="$DB" TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0 timeout 90 \
   "$BIN" up --dir "$DG3" --server "$SERVER" >"$WORK/g3-up.log" 2>&1 &
 UP=$!; pids+=($UP); sleep 3
 G3=0
-TUNLION_CONFIG_DIR="$DA" TUNLION_DIRECT_TEST_BLOCK=1 timeout 75 \
+TUNLION_CONFIG_DIR="$DA" TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0 timeout 75 \
   "$BIN" send "$BIG" --to boxb --server "$SERVER" >"$WORK/g3-send.log" 2>&1 || G3=1
 sleep 1; kill $UP 2>/dev/null; wait $UP 2>/dev/null
 GOT3="$DG3/big.bin"

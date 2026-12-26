@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `tunlion shell --ssh` gates. Standalone, hermetic, fixture port 8098 ONLY.
+# `tunlion ssh` and `tunlion nc` gates. Standalone, hermetic, fixture port 8098 ONLY.
 # tunlion writes NOTHING into the system ssh setup: ssh authenticates with the
 # user's own key (here: a key in the initiator's own ssh-agent, authorized in
 # the throwaway sshd by the fixture, the way a user would set it up).
@@ -9,8 +9,11 @@
 # Gates:
 #   B  NEGATIVE no grant: a paired device (boxc) WITHOUT a shell grant is
 #      refused at the bootstrap; ssh never runs.
-#   A  POSITIVE: boxb's owner granted boxa shell; `tunlion shell --ssh boxb --
-#      hostname` returns boxb's hostname, authenticating with the user's own key.
+#   A0 POSITIVE: `tunlion ssh boxb -o BatchMode=yes true` passes ssh args through.
+#   A  POSITIVE: boxb's owner granted boxa shell; `tunlion ssh boxb hostname`
+#      returns boxb's hostname, authenticating with the user's own key.
+#   NC POSITIVE: plain ssh with `ProxyCommand tunlion nc %n %p` and `Host *.tl`
+#      runs a command (nc accepts boxb.tl).
 #   C  nothing written: the sshd's authorized_keys is byte-identical after the
 #      grant and the ssh session (tunlion installed no key).
 #   D  host-key pin is REAL: a connection with StrictHostKeyChecking=yes (no
@@ -112,6 +115,13 @@ start_acceptor() {
 }
 start_acceptor
 sleep 3
+# boxa and boxc reach boxb over the link their own daemon holds (no cold dial to a member).
+access_daemon_up "$DA" boxa "$WORK/upA.log" || { echo "setup: boxa daemon failed"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
+access_daemon_up "$DC" boxc "$WORK/upC.log" || { echo "setup: boxc daemon failed"; exit 2; }
+pids+=("$ACCESS_DAEMON_PID")
+access_link_up "$DA" "$DB" || echo "## boxa holds no link to boxb"
+access_link_up "$DC" "$DB" || echo "## boxc holds no link to boxb"
 
 # Initiator envs: the user's agent carries the key.
 AHOME="$WORK/Ahome"; mkdir -p "$AHOME"
@@ -125,7 +135,7 @@ C_ENV=(env HOME="$CHOME" TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc SSH_AUTH_SOC
 # NEGATIVE: boxc is enrolled in boxb's mesh but holds no shell grant there.
 # The bootstrap is REFUSED and ssh never runs.
 say B
-OUTB=$(timeout 60 "${C_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb -- 'echo SHOULD-NOT-RUN; hostname' 2>"$WORK/sshB.err" </dev/null)
+OUTB=$(timeout 60 "${C_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb -- 'echo SHOULD-NOT-RUN; hostname' 2>"$WORK/sshB.err" </dev/null)
 rcB=$?
 echo "## (no grant) rc=$rcB out='$OUTB'"
 if [ "$rcB" != "0" ] \
@@ -139,19 +149,58 @@ else
   bad "gateB: no-grant refusal NOT clean (rc=$rcB)"
 fi
 
+# ===================================================================== GATE A0 ==
+# POSITIVE: ssh args pass through exactly. `-o BatchMode=yes true` is an option
+# with its value and then a remote command, which a flag-only split misreads.
+say A0
+timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb -o BatchMode=yes true 2>"$WORK/sshA0.err" </dev/null
+rcA0=$?
+echo "## (args pass through) rc=$rcA0"
+if [ "$rcA0" = "0" ]; then
+  ok "gateA0: tunlion ssh boxb -o BatchMode=yes true passed the args through (rc=0)"
+else
+  echo "-- sshA0.err --"; tail -25 "$WORK/sshA0.err"
+  bad "gateA0: tunlion ssh args pass-through FAILED (rc=$rcA0)"
+fi
+
 # ===================================================================== GATE A ==
-# POSITIVE: granted: `tunlion shell --ssh boxb -- hostname` lands and returns
-# the acceptor's hostname, authenticating with the user's own key.
+# POSITIVE: granted: `tunlion ssh boxb hostname` lands and returns the
+# acceptor's hostname, authenticating with the user's own key.
 say A
 ACCEPTOR_HOST=$(hostname)
-OUTA=$(timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb -- hostname 2>"$WORK/sshA.err" </dev/null)
+OUTA=$(timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb hostname 2>"$WORK/sshA.err" </dev/null)
 rcA=$?
 echo "## (granted) rc=$rcA out='$OUTA' expect-host='$ACCEPTOR_HOST'"
 if [ "$rcA" = "0" ] && echo "$OUTA" | grep -qx "$ACCEPTOR_HOST"; then
-  ok "gateA: shell --ssh returned the peer's hostname with the user's own key (rc=0)"
+  ok "gateA: tunlion ssh returned the peer's hostname with the user's own key (rc=0)"
 else
   echo "-- sshA.err --"; tail -25 "$WORK/sshA.err"; echo "-- up.log tail --"; tail -25 "$WORK/up.log"
-  bad "gateA: shell --ssh FAILED (rc=$rcA)"
+  bad "gateA: tunlion ssh FAILED (rc=$rcA)"
+fi
+
+# ===================================================================== GATE NC ==
+# POSITIVE: a plain ssh client with the documented config line (`Host *.tl`,
+# `ProxyCommand tunlion nc %n %p`) runs a command; nc accepts the .tl name ssh
+# hands it.
+say NC
+cat > "$WORK/ssh_config" <<CFG
+Host *.tl
+    ProxyCommand $BIN --server $SERVER nc %n %p
+    IdentityFile $WORK/userkey
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    BatchMode yes
+CFG
+OUTNC=$(timeout 60 env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
+  ssh -F "$WORK/ssh_config" -p "$SSHD_PORT" "$USERNAME@boxb.tl" 'echo PROXY-NC-OK' 2>"$WORK/sshNC.err")
+rcNC=$?
+echo "## (proxy nc) rc=$rcNC out='$OUTNC'"
+if [ "$rcNC" = "0" ] && echo "$OUTNC" | grep -q "PROXY-NC-OK"; then
+  ok "gateNC: plain ssh with ProxyCommand tunlion nc %n %p ran a command (rc=0)"
+else
+  echo "-- sshNC.err --"; tail -25 "$WORK/sshNC.err"; echo "-- up.log tail --"; tail -25 "$WORK/up.log"
+  bad "gateNC: plain ssh ProxyCommand nc FAILED (rc=$rcNC)"
 fi
 
 # ===================================================================== GATE C ==
@@ -171,7 +220,8 @@ fi
 # against that known_hosts succeeds, with the user's own key.
 say D
 KH="$DA/ssh/known_hosts"
-HOST="tunlion-boxb"
+# A member known only by its key is pinned under its key name (the one name this device has for it).
+HOST="tunlion-$(access_key "$DB" | cut -c1-20)"
 WANT_HK=$(awk '{print $1" "$2}' "$SSHD/hostkey.pub")
 if [ -f "$KH" ] && grep "^$HOST " "$KH" | awk '{print $2" "$3}' | grep -qxF "$WANT_HK"; then
   cp "$AK" "$WORK/ak.before-d"
@@ -196,11 +246,9 @@ else
   bad "gateD: the pinned host key for $HOST is not the sshd's own"
 fi
 
-# Gate E (warm `tunlion ssh` under 5 s with a synthetic L3-down peer) is
-# retired: `tunlion ssh` is now `shell --ssh`, its fixture skipped the L3 branch
-# it meant to exercise (TUNLION_NO_L3_SSH), and it wrote the runner's real
-# /etc/hosts, which bare names no longer go through. No gate times a warm
-# `shell --ssh` bootstrap any more.
+# Gate E (warm ssh bootstrap under 5 s with a synthetic L3-down peer) is not
+# here: its old fixture wrote the runner's real /etc/hosts, which bare names no
+# longer go through.
 
 # ========================================================================= sum =
 echo

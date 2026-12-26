@@ -88,6 +88,25 @@ impl DaemonOpts {
         })
     }
 
+    /// Rebuild the daemon's effective launch options from the running daemon's
+    /// `cap-status` `launch` report, for platforms where its argv cannot be
+    /// read. Every value is what that daemon is serving with now.
+    pub(crate) fn from_launch_report(reply: &serde_json::Value) -> Option<Self> {
+        let l = reply.get("launch")?;
+        let s = |k: &str| l.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
+        Some(DaemonOpts {
+            server: s("server"),
+            relay: l["relay"].as_bool().unwrap_or(false),
+            no_relay: l["no_relay"].as_bool().unwrap_or(false),
+            name_as: s("name"),
+            dir: s("dir").map(PathBuf::from),
+            userspace: l["userspace"].as_bool().unwrap_or(false),
+            shell_program: s("shell_program"),
+            shell_user: s("shell_user"),
+            no_proxy_fallback: l["no_proxy_fallback"].as_bool().unwrap_or(false),
+        })
+    }
+
     /// The argv (without the program) that starts a daemon with these
     /// options: `["up", "--flag", "--key=value", ...]`. Values use the
     /// `--key=value` form so one that starts with `-` cannot be read as a flag.
@@ -259,10 +278,9 @@ pub(crate) async fn up_cmd(
             ));
         }
         let exe = std::env::current_exe()?;
-        // macOS: the user service runs unprivileged, so its kernel overlay
-        // needs the network helper. Offered first, so the service's first
-        // start already finds it.
-        platform::network_helper_offer(caps);
+        // Install the platform's kernel-overlay right first, so the service's
+        // first start already finds it (macOS helper, Linux cap + polkit).
+        let _ = platform::prepare_overlay(caps, true);
         // An Err here names the step that failed and the command to finish by
         // hand; nothing below claims success unless this returned Ok.
         host.install_user(&exe, &daemon_argv)?;
@@ -410,12 +428,19 @@ pub(crate) async fn up_cmd(
         // what runs, how to look at it, and exits with its own code.
         return Err(already_running_exit(pid));
     }
+    // The daemon is not running yet: acquire the kernel-overlay right now,
+    // before a detached child or this attached daemon starts.
+    let overlay_reexec = platform::prepare_overlay(caps, false);
     if detach {
         // --detach: spawn the daemon in the background, redirect its console to
         // {config}/daemon.log, return to the shell. The child writes the pidfile
-        // and serves detached (survives closing this terminal).
+        // and serves detached (survives closing this terminal). It runs the
+        // freshly granted Linux capability on exec, so no re-exec is needed here.
         return detach_up(&daemon_argv).await;
     }
+    // A Linux file capability applies on the next exec of the binary. Replace
+    // this process once so the attached daemon has the kernel TUN right.
+    platform::reexec_after_overlay_grant(overlay_reexec)?;
     // SINGLE-INSTANCE ELECTION, atomic, before anything is written. The pidfile
     // check above is read-then-write: N concurrent starts all read "nobody" and
     // all proceed. The lock is held for this daemon's whole life (the guard
@@ -534,6 +559,7 @@ pub(crate) async fn up_cmd(
     // (daemon.log, the journal, a gate's redirect) every line carries an ISO
     // timestamp: a log with no times cannot be read against anything else.
     ui::set_daemon_log(!std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    ui::set_daemon_process();
     // The daemon serves many senders and ends with none of them, so its
     // report is never emitted; it still owns its own instance rather than
     // sharing a process-global list with any embedded receive.
@@ -792,28 +818,13 @@ pub(crate) fn already_up_verdict(launch: &LaunchAsk, running: Option<&serde_json
     }
 }
 
-/// `tunlion down --yes && tunlion up <flags>`, quoting any flag value that
-/// needs it. The `up` half is pinned by a parse test.
+/// The command that restarts the running daemon with `up_flags`: its
+/// supervisor's (`update_cmd::restart_line`, the one restart advice), or down
+/// then up with the flags, `--detach` being the restart's own. The `up` half
+/// is pinned by a parse test.
 pub(crate) fn restart_command(up_flags: &[String]) -> String {
-    let words: Vec<String> = up_flags
-        .iter()
-        .map(|f| {
-            if f.chars().any(|c| c.is_whitespace()) {
-                format!("'{f}'")
-            } else {
-                f.clone()
-            }
-        })
-        .collect();
-    // Built word by word rather than as `up {}`: the whole command is pinned
-    // by `the_restart_command_parses`, and a `{}` placeholder here reads to the
-    // printed-hint scanner as a positional `up` does not take.
-    let mut cmd = String::from("tunlion down --yes && tunlion up");
-    for w in &words {
-        cmd.push(' ');
-        cmd.push_str(w);
-    }
-    cmd
+    let flags: Vec<String> = up_flags.iter().filter(|f| f.as_str() != "--detach").cloned().collect();
+    crate::update_cmd::restart_line(Some(&flags))
 }
 
 #[cfg(test)]
@@ -935,6 +946,8 @@ mod already_up_tests {
     /// Both halves of the suggested restart are commands the CLI accepts.
     #[test]
     fn the_restart_command_parses() {
+        // The command names the restart for the daemon running now.
+        let _cfg = crate::tests::scratch_config_dir("restart-parses");
         use clap::Parser;
         let flags: Vec<String> = ["--detach", "--shell-program", "bash", "--no-relay"]
             .iter()

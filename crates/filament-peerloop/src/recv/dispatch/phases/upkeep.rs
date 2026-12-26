@@ -13,6 +13,11 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref sync_tasks,
             ref mut loop_budget,
+            fleet: FleetLinks {
+                ref mut fleet_unlisted_hellos,
+                ref fleet_verified,
+                ..
+            },
             #[cfg(feature = "pty-server")]
             ref mut l2_muxes,
             #[cfg(feature = "pty-server")]
@@ -41,14 +46,14 @@ impl RecvLoop<'_> {
             let dead: Vec<String> = conn
                 .links
                 .iter()
-                // The manager verdict only: Down covers a closed transport
-                // and a heartbeat-silent one alike; an open transport the
-                // verdict still holds Up is never reaped here.
+                // Down, and retired by the one rule for that
+                // (`down_retires_link`): a silent peer on an open transport
+                // keeps its link.
                 .filter(|(pid, _)| {
                     matches!(
                         conn.link_liveness(pid),
                         crate::link_manager::liveness::Liveness::Down
-                    )
+                    ) && conn.down_retires_link(pid)
                 })
                 .map(|(pid, _)| pid.clone())
                 .collect();
@@ -56,8 +61,17 @@ impl RecvLoop<'_> {
                 log.debug(&format!(
                     "tunlion: link to '{pid}' died, dropping so it can re-connect"
                 ));
+                // A link that died while its fleet-hello was held as "not a
+                // member" belonged to a device the access store does not know.
+                // Its sid is retired, for much longer each time it comes back, so
+                // the re-announced contact is not redialled every sync tick.
+                let held = fleet_unlisted_hellos.remove(&pid).is_some();
+                let unadmitted = held || (conn.ended_unadmitted(&pid) && !fleet_verified.contains(&pid));
                 // Drop first: its close releases a sync task parked in a write.
                 conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
+                if unadmitted {
+                    conn.retire_sid_unadmitted(&pid);
+                }
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // Removing the mux is not ending its streams: every served
                 // session holds its own Arc, so a bare remove left a remote
@@ -109,10 +123,7 @@ impl RecvLoop<'_> {
                 // At the manager's Up verdict only: identity proven and
                 // heartbeat answering on this generation.
                 .filter(|(pid, _)| {
-                    matches!(
-                        conn.link_liveness(pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    conn.link_liveness(pid).answering()
                 })
                 // Only under a proved name: a name a peer gave itself must
                 // not keep another device's record "last seen".
@@ -144,7 +155,6 @@ impl RecvLoop<'_> {
             ticks: Ticks {
                 ref mut last_sweep,
                 ref mut sweep_job,
-                ref mut delisted_problem_said,
                 ..
             },
             ..
@@ -163,7 +173,7 @@ impl RecvLoop<'_> {
         // that was never paused (chaos finding d5fc523a8b, O11), and 100 to
         // 220 ms per sweep with only the disk loaded.
         if sweep_job.as_ref().is_some_and(|j| j.is_finished()) {
-            if let Some(Ok((lapsed, problem))) = match sweep_job.take() {
+            if let Some(Ok(lapsed)) = match sweep_job.take() {
                 Some(j) => Some(j.await),
                 None => None,
             } {
@@ -173,22 +183,13 @@ impl RecvLoop<'_> {
                         log.paint(Tone::Warn, log.glyph_warn())
                     ));
                 }
-                match problem {
-                    Some(why) if !*delisted_problem_said => {
-                        *delisted_problem_said = true;
-                        log.critical(&format!("fleet: delisted-sibling store: {why}"));
-                    }
-                    Some(_) => {}
-                    None => *delisted_problem_said = false,
-                }
             }
         }
         if daemon && sweep_job.is_none() && last_sweep.elapsed() >= Duration::from_secs(30) {
             *last_sweep = Instant::now();
             let store = ports.store.clone();
             *sweep_job = Some(tokio::task::spawn_blocking(move || {
-                let lapsed = store.devices_sweep_lapsed(filament_id::now_secs());
-                (lapsed, store.delisted_siblings_problem())
+                store.devices_sweep_lapsed(filament_id::now_secs())
             }));
         }
     }
@@ -366,47 +367,13 @@ impl RecvLoop<'_> {
                 .links
                 .keys()
                 .filter(|pid| {
-                    matches!(
-                        conn.link_liveness(pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    conn.link_liveness(pid).answering()
                 })
                 .cloned()
                 .collect();
             for pid in live {
                 ports.identity.maybe_request_cert_renewal(&conn, &pid).await;
             }
-        }
-    }
-
-    /// The roster push to the server (budget phase `roster-push`).
-    pub(in crate::recv::dispatch) fn roster_push(&mut self) {
-        let RecvLoop {
-            ref mut conn,
-            ref mut loop_budget,
-            run: RunArgs {
-                daemon,
-                ..
-            },
-            ticks: Ticks {
-                ref mut last_roster_push,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // ROSTER (v1, owner-only): push the mesh roster over live links on a
-        // membership change, a validity refresh, or a newly-established link.
-        // Runs faster than the sweep so a new link gets the roster promptly.
-        // The mint (a state-file write) and the pushes run off the loop; this
-        // starts a round every 5 s and applies a finished one on any pass.
-        loop_budget.enter("roster-push");
-        if daemon {
-            let due = last_roster_push.elapsed() >= Duration::from_secs(5);
-            if due {
-                *last_roster_push = Instant::now();
-            }
-            conn.roster_maintenance(due);
         }
     }
 
@@ -419,7 +386,7 @@ impl RecvLoop<'_> {
     /// effective one) outlive the entries, so retiring a link sooner never
     /// makes a device that was there look silent. Once per second at most.
     pub(in crate::recv::dispatch) fn note_link_attempts(&mut self) {
-        let now = crate::access_store::now_utc_secs();
+        let now = self.host.now_secs();
         let RecvLoop {
             ref conn,
             reads: StoreReads {
@@ -438,6 +405,78 @@ impl RecvLoop<'_> {
             now,
             ephemeral_last_seen,
         );
+    }
+
+    /// The one place a link is told to sync: see [`links_due_hello`].
+    pub(in crate::recv::dispatch) fn link_sync(&mut self) {
+        let seen: Vec<LinkSeen> = self
+            .conn
+            .links
+            .iter()
+            .map(|(pid, l)| LinkSeen {
+                pid: pid.clone(),
+                transport_id: l.transport_id,
+                up: self.conn.link_liveness(pid).answering(),
+                peer_key: self.gossip_peer_key(pid),
+            })
+            .collect();
+        let objects = self.reads.access_cache.objects_now();
+        let due = links_due_hello(&seen, objects, &mut self.ticks.hello_sent);
+        for (pid, dk) in due {
+            self.queue_gossip_hello(&pid, dk);
+        }
+    }
+
+    /// A device whose fleet hello this member refused for an unknown key is
+    /// greeted again the moment the store vouches for that key (its enrolment
+    /// arrived): dialled when no link holds it, asked for a fresh hello on the
+    /// link that does. Event-driven on the store's state, read lock-free each
+    /// pass; nothing waits for the peer's own redial.
+    pub(in crate::recv::dispatch) async fn regreet_enrolled(&mut self) {
+        if self.fleet.fleet_awaiting_enrol.is_empty() {
+            return;
+        }
+        let (due, gone) = {
+            let cache = &self.reads.access_cache;
+            let conn = &self.conn;
+            let verified = &self.fleet.fleet_verified;
+            crate::recv::fleet::regreet_due(
+                &self.fleet.fleet_awaiting_enrol,
+                |k| cache.mesh_vouches_now(k) || cache.owner_device_now(k),
+                |p| conn.links.contains_key(p),
+                |p| conn.roster.contains_key(p),
+                |p| verified.contains(p),
+            )
+        };
+        for pid in gone {
+            self.fleet.fleet_awaiting_enrol.remove(&pid);
+        }
+        for (pid, how) in due {
+            let Some(key) = self.fleet.fleet_awaiting_enrol.remove(&pid) else { continue };
+            let short = &hex::encode(key)[..16];
+            match how {
+                crate::recv::fleet::Regreet::Dial => {
+                    let Some(presence) = self.conn.roster.get(&pid).cloned() else { continue };
+                    self.log.say(&format!("fleet: device {short} is enrolled now; dialling {pid} again"));
+                    let r = self.conn.maybe_adopt(&presence, true).await;
+                    if let Err(e) = r {
+                        self.log.debug(&format!("fleet: dialling {pid} again failed: {e}"));
+                    }
+                }
+                crate::recv::fleet::Regreet::Hello => {
+                    let (Some(t), Some(nonce)) = (self.conn.transport_of(&pid), self.fleet.bind_ours.get(&pid).cloned()) else {
+                        continue;
+                    };
+                    self.log.say(&format!("fleet: device {short} is enrolled now; asking {pid} for its hello again"));
+                    let _ = t
+                        .send_control(&json!({
+                            "type": "l3-nonce",
+                            "nonce": base64::engine::general_purpose::STANDARD.encode(&nonce),
+                        }))
+                        .await;
+                }
+            }
+        }
     }
 
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
@@ -475,12 +514,13 @@ impl RecvLoop<'_> {
         }
         *last_gossip = Instant::now();
         let config_dir = host.config_dir();
+        let host_now = host.now_secs();
         if config_dir.as_os_str().is_empty()
             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
         {
             return;
         }
-        let now_sec = crate::access_store::now_utc_secs();
+        let now_sec = host.now_secs();
         // Claims made by another device about this one are refused by the
         // runtime guard; say each refusal once, at info.
         for line in crate::self_guard::drain_refusals() {
@@ -490,10 +530,7 @@ impl RecvLoop<'_> {
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
-            if !matches!(
-                conn.link_liveness(pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            ) {
+            if !conn.link_liveness(pid).answering() {
                 continue;
             }
             let dk = crate::access_gate::peer_device_key(l);
@@ -543,7 +580,7 @@ impl RecvLoop<'_> {
         let cache = access_cache.clone();
         store_lane.write("access tick", move || {
             match cache.with_store(&config_dir, |ps| {
-                let raw_now = crate::access_store::now_utc_secs();
+                let raw_now = host_now;
                 // One clock: stamps are judged, and records signed, on this
                 // device's effective clock.
                 let now = crate::access_store::effective_now(raw_now, ps.store(), self_key.as_ref(), ps.local_state());
@@ -553,6 +590,13 @@ impl RecvLoop<'_> {
                 // departure; the two views can differ on an L3-only link. It
                 // covers key-joined members, which never gossip with us.
                 let _ = ps.record_seen(self_key.as_ref(), &last_seen_snap, raw_now);
+                // A device an owned key admitted gets its owner Enrol from any
+                // owner device that sees it, with no prompt (the key carried
+                // the owner's consent). A device with no owner key here does
+                // nothing; another owner device will.
+                for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, self_key.as_ref(), now) {
+                    log_for_lane.say(&crate::authkey_access::owned_enrol_line(&dk));
+                }
                 if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),
@@ -602,12 +646,7 @@ impl RecvLoop<'_> {
                     now,
                 );
                 let held = crate::access_store::held_hashes_from_store(ps.store());
-                cache.set_mesh_members(Some(crate::access_store::mesh_members(
-                    ps.store(),
-                    self_key.as_ref(),
-                    ps.local_state(),
-                    now,
-                )));
+                cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
                 let msgs = if selected.is_empty() {
                     Vec::new()
                 } else {
@@ -774,6 +813,7 @@ impl RecvLoop<'_> {
     /// Warm links held to known peers (budget phase `warm-hold`).
     pub(in crate::recv::dispatch) async fn warm_hold(&mut self) {
         let RecvLoop {
+            ref log,
             ref host,
             ref mut conn,
             ref mut loop_budget,
@@ -786,6 +826,9 @@ impl RecvLoop<'_> {
                 ..
             },
             reads: StoreReads {
+                ref authkey_channels,
+                ref mesh_root_channel,
+                ref mesh_backoff,
                 ref read_lane,
                 ref mut warm_in_flight,
                 ref mut warm_ready,
@@ -814,11 +857,21 @@ impl RecvLoop<'_> {
         // read on the read lane; the tick runs on the pass that applies the
         // read (StoreDone::WarmRead), against that read and nothing else.
         if let Some((_, view, settings)) = warm_ready.take() {
-            // Warm-all is the DEFAULT (auto-warm setting, opt-out). L3 forces it on:
-            // the overlay routes over these links, opting out must not break L3.
-            let auto_warm = l3.is_some() || settings.auto_warm;
+            // Every online paired peer is kept warm (capped by warm-max); the
+            // overlay routes over these links.
             let warm_scope = conn.scope_store_view(Some(Arc::new(view)));
-            let _ = conn.warm_hold_tick_with(&settings, auto_warm).await;
+            let _ = conn.warm_hold_tick_with(&settings).await;
+            // Members the registry vouches for have no pairing record, so the
+            // tick above cannot see them: it asks the same function the registry
+            // does when it learns members.
+            let _ = crate::recv::dispatch::dial_unlinked_members(
+                conn,
+                authkey_channels,
+                mesh_root_channel,
+                mesh_backoff,
+                log.as_ref(),
+            )
+            .await;
             drop(warm_scope);
         }
         if last_warm_hold_tick.elapsed() >= Duration::from_secs(10)
@@ -863,10 +916,7 @@ impl RecvLoop<'_> {
             fleet_arm_owed.iter().map(|(p, a)| (p.clone(), a.clone())).collect();
         owed.sort_by(|a, b| a.0.cmp(&b.0));
         for (pid, arm) in owed {
-            let link_live = matches!(
-                conn.link_liveness(&pid),
-                crate::link_manager::liveness::Liveness::Up { .. }
-            );
+            let link_live = conn.link_liveness(&pid).answering();
             match owed_arm_step(
                 fleet_arm_at.get(&pid).copied(),
                 now,
@@ -874,6 +924,7 @@ impl RecvLoop<'_> {
                 conn.direct_pending.contains_key(&pid),
                 conn.direct.buffered_offers.contains_key(&pid),
                 link_live,
+                conn.peer_is_cut(&pid),
             ) {
                 OwedStep::Wait => {}
                 OwedStep::Drop => {
@@ -884,7 +935,7 @@ impl RecvLoop<'_> {
                     fleet_arm_at.insert(pid.clone(), now);
                     log.debug(&format!("fleet: owed arm for {pid} fired after the cooldown"));
                     match arm {
-                        OwedArm::Pair { name, secret } => conn.start_direct(&pid, &name, &secret).await,
+                        OwedArm::Pair { name, secret } => conn.start_direct(&pid, &secret).await,
                         OwedArm::Fleet { rv } => conn.start_direct_fleet(&pid, &rv).await,
                     }
                 }
@@ -897,6 +948,7 @@ impl RecvLoop<'_> {
         let RecvLoop {
             ref log,
             ref host,
+            ref loop_facts,
             ref mut ports,
             ref mut conn,
             ref mut devices,
@@ -917,6 +969,7 @@ impl RecvLoop<'_> {
                 ref mut revocation_sweep_now,
                 ref mut expired_unrouted,
                 ref mut revocation_waiters,
+                ref mut access_sync_waiters,
                 ref revocation_reads,
                 ..
             },
@@ -934,6 +987,8 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // A link that went before it answered a waiting `access-sync` ends that wait.
+        answer_finished_access_syncs(access_sync_waiters, conn);
         // C12 live-pairing: pick up devices paired AFTER we started (a separate
         // `tunlion pair` writes them into the shared store atomically). Re-read
         // every ~2s, subscribe to any channel we don't already watch, and feed
@@ -971,7 +1026,7 @@ impl RecvLoop<'_> {
             let forced = std::mem::take(revocation_sweep_now);
             let waiters = std::mem::take(revocation_waiters);
             let link_pubs: HashSet<[u8; 32]> =
-                conn.links.values().filter_map(|l| l.identity_device_pub).collect();
+                conn.links.values().filter_map(|l| l.swept_key()).collect();
             let broker_pubs: HashSet<[u8; 32]> = brokered
                 .values()
                 .map(|(_, b)| b.device_pub)
@@ -981,7 +1036,7 @@ impl RecvLoop<'_> {
                 .links
                 .iter()
                 .filter(|(pid, _)| !expired_unrouted.contains(*pid))
-                .filter_map(|(_, l)| l.identity_device_pub)
+                .filter_map(|(_, l)| l.swept_key())
                 .collect();
             let q = devices_scan::ScanQuery {
                 prev_snap: revocation_snap.clone(),
@@ -993,9 +1048,15 @@ impl RecvLoop<'_> {
             };
             let seq = scan_in_flight.start(&mut *read_seqs, (forced, waiters));
             let (host, identity, reads) = (host.clone(), ports.identity.clone(), revocation_reads.clone());
-            read_lane.read(ReadLost::Scan(seq), move || StoreDone::DevicesScanned {
+            let facts = loop_facts.clone();
+            read_lane.read(ReadLost::Scan(seq), move || {
+                // Asked for by a revocation sync: the loop's facts hold the
+                // change before the reply that follows this scan.
+                if forced { facts.refresh(); }
+                StoreDone::DevicesScanned {
                 seq,
                 facts: devices_scan::read(q, host.as_ref(), identity.as_ref(), reads.as_ref()),
+                }
             });
         }
     }
@@ -1005,7 +1066,6 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) fn reap(&mut self) {
         let RecvLoop {
             ref log,
-            #[cfg(unix)]
             ref mut ports,
             ref mut conn,
             ref tx,
@@ -1041,7 +1101,6 @@ impl RecvLoop<'_> {
         }
         // Drop warm-bootstrap waiters whose peer never acked; the client's read
         // hits EOF and falls back to the cold establish.
-        #[cfg(unix)]
         ports.daemon.reap_warm_bootstraps();
     }
 
@@ -1113,7 +1172,11 @@ impl RecvLoop<'_> {
                 #[cfg(feature = "mesh")]
                 ref mut l3_bound,
                 #[cfg(feature = "mesh")]
+                ref mut l3_route,
+                #[cfg(feature = "mesh")]
                 ref mut l3_status,
+                #[cfg(feature = "mesh")]
+                ref mut l3_last_ready,
                 #[cfg(feature = "mesh")]
                 ref mut l3_status_json,
                 #[cfg(feature = "mesh")]
@@ -1129,12 +1192,9 @@ impl RecvLoop<'_> {
         if daemon && last_l3_tick.elapsed() >= Duration::from_secs(1) {
             *last_l3_tick = Instant::now();
             if let Some(m) = l3.as_ref() {
-                if l3_status.is_ready() && !m.l3_live() {
-                    *l3_status = L3Status::down(
-                        l3_mode_word(m.is_userspace()),
-                        "the L3 endpoint stopped after it was reported ready",
-                    );
-                    *l3_status_json = serde_json::to_value(&l3_status).unwrap_or_else(|_| {
+                let mode = l3_mode_word(m.is_userspace());
+                if reconcile_l3_status(l3_status, l3_last_ready, m.l3_live(), mode) {
+                    *l3_status_json = serde_json::to_value(&*l3_status).unwrap_or_else(|_| {
                         json!({"state": "down", "mode": "none", "reason": "L3 endpoint lost"})
                     });
                 }
@@ -1152,9 +1212,10 @@ impl RecvLoop<'_> {
                     }
                 }
                 // Rebind verified peers to their current Up generation:
-                // the route table and datagram pump follow the link state,
-                // so a replacement transport takes over without waiting
-                // for a fresh announce and without a daemon restart. A
+                // the datagram pump follows the link state (and the route
+                // follows `route_link`, recv/l3_route.rs), so a replacement
+                // transport takes over without waiting for a fresh announce
+                // and without a daemon restart. A
                 // peer whose link left Up asks for its redial here too
                 // (the route-miss reaction), coalesced by the dial paths.
                 let verified: Vec<(String, [u8; 32])> =
@@ -1167,8 +1228,7 @@ impl RecvLoop<'_> {
                     };
                     let (transport_id, transport, verified_name, verdict) = bound;
                     match verdict {
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                            if l3_bound.get(&pid) != Some(&transport_id) =>
+                        v if v.answering() && l3_bound.get(&pid) != Some(&transport_id) =>
                         {
                             let (Some(ann), Some(t)) =
                                 (l3_seen.get(&pid).cloned(), transport)
@@ -1190,7 +1250,7 @@ impl RecvLoop<'_> {
                                 let name =
                                     crate::mesh::l3_peer_name(verified_name.as_deref(), &pubkey);
                                 let v4 = ann.addr_v4();
-                                m.add_peer(
+                                m.attach_peer(
                                     &pid,
                                     &name,
                                     ip.into(),
@@ -1200,6 +1260,9 @@ impl RecvLoop<'_> {
                                 )
                                 .await;
                                 l3_bound.insert(pid.clone(), transport_id);
+                                // A new generation of a bound link: its pump is
+                                // attached; the route is route_link's answer.
+                                l3_route.binding_changed();
                                 log.say_folded(&format!(
                                     "  {} L3 peer {name} rebound to the live link",
                                     log.paint(Tone::Ok, log.glyph_ok())
@@ -1214,6 +1277,33 @@ impl RecvLoop<'_> {
                     }
                 }
             }
+        }
+        #[cfg(feature = "mesh")]
+        self.l3_rejudge().await;
+    }
+
+    /// An announce seen from a device that was no member then is judged again
+    /// when the store counts its sender one of the owner's devices now (a
+    /// device that just joined announces once, as the link comes up, before
+    /// its membership reaches this device). One judgement per announce: the
+    /// state decides, nothing is retried. Lock-free reads only.
+    #[cfg(feature = "mesh")]
+    async fn l3_rejudge(&mut self) {
+        let due: Vec<(String, Announce)> = self
+            .mesh
+            .l3_seen
+            .iter()
+            .filter(|(pid, ann)| {
+                !self.mesh.l3_verified.contains_key(*pid)
+                    && self.mesh.l3_rejudged.get(*pid) != Some(&ann.seq)
+                    && self.reads.access_cache.overlay_admission_now(&ann.pubkey)
+                        == crate::access_gate::OverlayAdmission::Route
+            })
+            .map(|(p, a)| (p.clone(), a.clone()))
+            .collect();
+        for (pid, ann) in due {
+            self.mesh.l3_rejudged.insert(pid.clone(), ann.seq);
+            let _ = self.on_l3_announce(pid, ann.to_json(), None).await;
         }
     }
 
@@ -1240,42 +1330,53 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// The C30 state ping on each link, off the loop (budget phase
-    /// `state-ping`).
     /// "Ask my phone": push this device's open asks to the phones that
     /// receive them, withdraws while an ask would have lived, and a phone's
     /// undelivered replies to their asker, over proven same-owner sibling
     /// links only (owner_ask/link.rs). Every 2 s; each frame again only after
-    /// its own interval.
-    pub(in crate::recv::dispatch) async fn owner_ask_push(&mut self) {
-        if !self.run.daemon || !crate::owner_ask::link::push_tick() {
+    /// its own interval. Budget phase `owner-ask-push`.
+    ///
+    /// The loop only picks the links. Reading the ask book (a stat, its file
+    /// lock, a read and an fsynced write when the linked set changed) and the
+    /// sends run in one task off the loop (`spawn_owner_ask_push`); a tick
+    /// while the last push still runs starts none.
+    pub(in crate::recv::dispatch) fn owner_ask_push(&mut self) {
+        self.loop_budget.enter("owner-ask-push");
+        if !self.run.daemon {
+            return;
+        }
+        if self.ticks.owner_ask_push.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        if !crate::owner_ask::link::push_tick() {
             return;
         }
         let dir = self.host.config_dir();
         if dir.as_os_str().is_empty() {
             return;
         }
-        let links: Vec<([u8; 32], String)> = self
+        let links: Vec<([u8; 32], String, Arc<dyn Transport>)> = self
             .conn
             .links
             .iter()
             .filter(|(pid, l)| {
                 self.fleet.fleet_verified.contains(*pid)
                     && l.fleet_admitted()
-                    && matches!(
-                        self.conn.link_liveness(pid),
-                        crate::link_manager::liveness::Liveness::Up { .. }
-                    )
+                    && self.conn.link_liveness(pid).answering()
             })
-            .filter_map(|(pid, l)| crate::access_gate::peer_device_key(l).map(|d| (d, pid.clone())))
+            .filter_map(|(pid, l)| {
+                let device = crate::access_gate::peer_device_key(l)?;
+                Some((device, pid.clone(), l.transport.clone()?))
+            })
             .collect();
-        for (pid, frame) in crate::owner_ask::link::due_frames(&dir, &links) {
-            if let Some(t) = self.conn.transport_of(&pid) {
-                let _ = t.send_control(&frame).await;
-            }
+        if links.is_empty() {
+            return;
         }
+        self.ticks.owner_ask_push = Some(spawn_owner_ask_push(dir, links));
     }
 
+    /// The C30 state ping on each link, off the loop (budget phase
+    /// `state-ping`).
     pub(in crate::recv::dispatch) fn state_ping(&mut self) {
         let RecvLoop {
             ref mut conn,
@@ -1317,5 +1418,217 @@ impl RecvLoop<'_> {
                 }
             }
         }
+    }
+}
+
+/// Reconcile the published endpoint status with liveness: a ready endpoint
+/// that stopped is downgraded and remembered; once live again the exact ready
+/// status (mode, native IPv4 address problem) returns. A status that was never
+/// ready (startup failure or starting) is never promoted. Returns whether the
+/// published status changed.
+#[cfg(feature = "mesh")]
+fn reconcile_l3_status(
+    status: &mut L3Status,
+    last_ready: &mut Option<L3Status>,
+    live: bool,
+    mode: &str,
+) -> bool {
+    if !live {
+        if status.is_ready() {
+            *last_ready = Some(std::mem::replace(
+                status,
+                L3Status::down(mode, "the L3 endpoint is not open"),
+            ));
+            true
+        } else {
+            false
+        }
+    } else if status.is_ready() {
+        false
+    } else if let Some(ready) = last_ready.take() {
+        *status = ready;
+        true
+    } else {
+        false
+    }
+}
+
+/// The status an overlay publishes once it has started: its ready status,
+/// put through [`reconcile_l3_status`] against the endpoint liveness overlay
+/// health acts on, so an overlay that started without an endpoint reads down
+/// and turns ready once the endpoint opens.
+#[cfg(feature = "mesh")]
+pub(in crate::recv::dispatch) fn l3_started_status(
+    ready: L3Status,
+    live: bool,
+    last_ready: &mut Option<L3Status>,
+) -> L3Status {
+    let mode = ready.mode.clone();
+    let mut status = ready;
+    reconcile_l3_status(&mut status, last_ready, live, &mode);
+    status
+}
+
+/// What the loop knows of one link when it decides whether to sync it.
+pub(in crate::recv::dispatch) struct LinkSeen {
+    pub pid: String,
+    pub transport_id: u64,
+    pub up: bool,
+    pub peer_key: Option<[u8; 32]>,
+}
+
+/// THE decision that a link can sync: it is Up and its peer's device key is
+/// known (whichever of the two came last, so a key proven after the channel
+/// opened, or on a replacement link, loses nothing), and it has not been sent
+/// a hello on this transport since the store last changed. One fingerprint
+/// hello per link instance (pid and transport) and per store content
+/// (`objects`, the store's object count: it only grows): an object written
+/// here, or applied from one peer, reaches every other live link at once
+/// instead of on the rotation of the periodic gossip, which is only the
+/// backstop. `sent` is updated and forgets links that are gone. Pure over its
+/// inputs.
+pub(in crate::recv::dispatch) fn links_due_hello(
+    links: &[LinkSeen],
+    objects: u64,
+    sent: &mut std::collections::HashMap<String, (u64, u64)>,
+) -> Vec<(String, [u8; 32])> {
+    sent.retain(|pid, _| links.iter().any(|l| &l.pid == pid));
+    let mut due = Vec::new();
+    for l in links {
+        let Some(key) = l.peer_key.filter(|_| l.up) else { continue };
+        if sent.get(&l.pid) == Some(&(l.transport_id, objects)) {
+            continue;
+        }
+        sent.insert(l.pid.clone(), (l.transport_id, objects));
+        due.push((l.pid.clone(), key));
+    }
+    due
+}
+
+#[cfg(all(test, feature = "mesh"))]
+mod l3_status_tests {
+    use super::*;
+
+    /// An overlay that started without a live endpoint (the macOS helper
+    /// refused the kernel open) is not ready: its status reads the same
+    /// liveness overlay health acts on, and turns ready through the one
+    /// decision once the endpoint opens. A live one is ready at once.
+    #[test]
+    fn a_started_overlay_without_an_endpoint_is_not_ready() {
+        let ready = L3Status::ready("kernel");
+        let mut last_ready = None;
+        let started = l3_started_status(ready.clone(), false, &mut last_ready);
+        assert!(!started.is_ready(), "no endpoint published ready: {started:?}");
+        let mut status = started;
+        assert!(reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, ready, "the opened endpoint is ready");
+        let mut none = None;
+        assert_eq!(l3_started_status(ready.clone(), true, &mut none), ready);
+        assert_eq!(none, None);
+    }
+
+    /// `l3_tick` changes the endpoint status through the one decision, not an
+    /// ad hoc downgrade that cannot be reversed when the endpoint recovers.
+    #[test]
+    fn l3_tick_uses_the_status_decision() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("upkeep.rs"));
+        let start = src.find("async fn l3_tick").expect("l3_tick");
+        let tick = &src[start..];
+        assert!(
+            tick.contains("reconcile_l3_status("),
+            "l3_tick must use reconcile_l3_status"
+        );
+        assert!(
+            tick.contains("l3_last_ready"),
+            "l3_tick must keep the last ready status"
+        );
+        assert_eq!(
+            src.matches("L3Status::down(").count(),
+            1,
+            "only reconcile_l3_status may downgrade the endpoint status"
+        );
+    }
+
+    #[test]
+    fn a_repaired_endpoint_restores_its_ready_status_and_address_problem() {
+        let ready = L3Status::ready("kernel")
+            .with_v4_problem(Some("IPv4 198.18.194.149 not installed on tunlion0: x".into()));
+        let mut status = ready.clone();
+        let mut last_ready = None;
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, ready);
+
+        assert!(reconcile_l3_status(&mut status, &mut last_ready, false, "kernel"));
+        assert_eq!(status.state, "down");
+        assert_eq!(status.mode, "kernel");
+        assert!(status.reason.is_some());
+
+        assert!(reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, ready, "mode and native IPv4 address problem restored");
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+    }
+
+    #[test]
+    fn a_startup_failure_or_starting_status_is_never_promoted() {
+        let down = L3Status::down("none", "no TUN");
+        let mut status = down.clone();
+        let mut last_ready = None;
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status, down, "a startup failure stays down when live flips");
+
+        let mut status = L3Status::starting("kernel");
+        assert!(!reconcile_l3_status(&mut status, &mut last_ready, true, "kernel"));
+        assert_eq!(status.state, "starting", "starting is not a previous ready");
+    }
+}
+
+#[cfg(test)]
+mod link_sync_tests {
+    use super::*;
+
+    fn link(pid: &str, transport_id: u64, up: bool, key: Option<u8>) -> LinkSeen {
+        LinkSeen { pid: pid.into(), transport_id, up, peer_key: key.map(|k| [k; 32]) }
+    }
+
+    /// A link that opened before its peer's key was known syncs the moment the
+    /// key is known, with no second channel-ready needed; and only once.
+    #[test]
+    fn a_link_syncs_when_its_key_is_known_whichever_came_last_and_once() {
+        let mut sent = Default::default();
+        assert!(links_due_hello(&[link("p", 1, true, None)], 1, &mut sent).is_empty(), "no key yet");
+        let due = links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent);
+        assert_eq!(due, vec![("p".to_string(), [7; 32])]);
+        assert!(links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent).is_empty(), "once per link instance");
+        // A link that is not Up yet waits for it.
+        let mut sent = Default::default();
+        assert!(links_due_hello(&[link("q", 1, false, Some(7))], 1, &mut sent).is_empty());
+        assert_eq!(links_due_hello(&[link("q", 1, true, Some(7))], 1, &mut sent).len(), 1);
+    }
+
+    /// A link that has synced is told again when the store gains an object
+    /// (one written here, or applied from another peer), and only then: a
+    /// group member's admission recorded by the owner reached the group's
+    /// other members only on the periodic gossip's rotation, 21 to 158 s
+    /// later (mesh-matrix fuzz, seed 1943).
+    #[test]
+    fn a_synced_link_is_told_again_when_the_store_gains_an_object() {
+        let mut sent = Default::default();
+        let links = [link("p", 1, true, Some(7)), link("q", 1, true, Some(8))];
+        assert_eq!(links_due_hello(&links, 5, &mut sent).len(), 2);
+        assert!(links_due_hello(&links, 5, &mut sent).is_empty(), "nothing new");
+        assert_eq!(links_due_hello(&links, 6, &mut sent).len(), 2, "one object more: every live link");
+        assert!(links_due_hello(&links, 6, &mut sent).is_empty());
+    }
+
+    /// A replacement transport on the same pid is a new link instance: it is
+    /// sent its own hello. A link that went away is forgotten.
+    #[test]
+    fn a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten() {
+        let mut sent = Default::default();
+        assert_eq!(links_due_hello(&[link("p", 1, true, Some(7))], 1, &mut sent).len(), 1);
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "new transport");
+        assert!(links_due_hello(&[], 1, &mut sent).is_empty());
+        assert!(sent.is_empty());
+        assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "back again");
     }
 }

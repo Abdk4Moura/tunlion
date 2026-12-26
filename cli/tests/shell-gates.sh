@@ -74,6 +74,7 @@ access_pair "$DC" boxc "$DB" boxb || { echo "setup: pairing boxc and boxb failed
 access_root "$DB" || { echo "setup: access store on boxb failed"; exit 2; }
 # boxa is enrolled in boxb's mesh (a member it knows), with no grant yet.
 access_allow "$DB" "$DA" >"$WORK/enrol.log" 2>&1 || { echo "setup: enrolling boxa failed"; cat "$WORK/enrol.log"; exit 2; }
+access_allow "$DB" "$DC" >"$WORK/enrol-c.log" 2>&1 || { echo "setup: enrolling boxc failed"; cat "$WORK/enrol-c.log"; exit 2; }
 
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 
@@ -84,12 +85,19 @@ start_acceptor() {
   pids+=($!)
   sleep 3
 }
+# boxa is one of boxb's devices: it reaches boxb over the link its own daemon
+# holds (a member has no cold dial), so that daemon is part of the fixture.
+start_initiator() {
+  access_daemon_up "$DA" boxa "$WORK/upA.log" || { echo "setup: boxa's daemon did not come up"; exit 2; }
+  pids+=("$ACCESS_DAEMON_PID")
+}
 
 # ===================================================================== GATE A ==
 # NEGATIVE: no shell grant yet, acceptor serving shell. Refused, nonzero, reason
 # names the capability.
 say A
 start_acceptor
+start_initiator
 OUTA=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo SHOULD-NOT-RUN' 2>"$WORK/A.err" </dev/null)
 rcA=$?
 echo "## (no-cap) rc=$rcA out='$OUTA'"
@@ -106,10 +114,10 @@ fi
 # The SAME refusal, read for what it tells the user: the cause is the missing
 # grant and the fix is a grant made with owner proof, not "serving is off".
 say A1
-if grep -q "refused a shell: .*no grant allows it" "$WORK/A.err" \
+if grep -q "refused a shell: .*it opens a shell only to a device granted one" "$WORK/A.err" \
    && grep -q "tunlion grant " "$WORK/A.err" \
    && ! grep -qi "serving is off" "$WORK/A.err"; then
-  ok "gateA1: no-cap refusal names the missing grant and the owner-proof fix, not 'serving is off'"
+  ok "gateA1: no-cap refusal names the missing grant and the fix, not 'serving is off'"
 else
   echo "-- A.err --"; cat "$WORK/A.err"
   bad "gateA1: no-cap refusal did not name the precise cause and fix"
@@ -119,18 +127,39 @@ fi
 # No fixture grant: run the grant the refusal PRINTED, exactly as printed, on
 # the device it names. Gate B then proves the shell works through it, so the
 # hint is shown to work as typed (only the binary path is substituted).
+# The refusal says where: on boxb itself (`Or its owner runs on 'boxb'`), or,
+# boxa being a device of boxb's mesh, here on boxa with owner proof (`run here
+# (it asks for owner proof)`): with no person at the prompt it is queued, and
+# the owner's phrase confirms it, as a person confirms a queued change. boxb's
+# daemon then applies it from the link.
 PRINTED=$(sed -n "s/.*Or its owner runs on 'boxb': \(tunlion grant [^ ]* shell\).*/\1/p" "$WORK/A.err" | head -1)
-echo "## printed grant: '$PRINTED'"
+WHERE=boxb
+if [ -z "$PRINTED" ]; then
+  PRINTED=$(sed -n "s/.*Or its owner can grant it: run here (it asks for owner proof): \(tunlion grant [^ ]* shell --on [^ ]*\).*/\1/p" "$WORK/A.err" | head -1)
+  WHERE=boxa
+fi
+echo "## printed grant, to run on $WHERE: '$PRINTED'"
 if [ -n "$PRINTED" ]; then
   read -ra GRANT_ARGV <<<"${PRINTED#tunlion }"
-  if env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; then
-    ok "gateA1b: the grant the refusal printed ran as typed on boxb: $PRINTED"
+  if [ "$WHERE" = boxb ]; then
+    env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; grc=$?
+  else
+    "${A_ENV[@]}" "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; grc=$?
+    if [ "$grc" = 17 ]; then
+      "${A_ENV[@]}" "$BIN" pending confirm --phrase-file - --yes --json <"$(access_phrase "$DB")" >>"$WORK/grant.log" 2>&1; grc=$?
+    fi
+    if [ "$grc" = 0 ]; then
+      access_store_reached "$DA" "$DB" 30 "$WORK/up.log" >>"$WORK/grant.log" 2>&1 || grc=reach
+    fi
+  fi
+  if [ "$grc" = 0 ]; then
+    ok "gateA1b: the grant the refusal printed ran as typed on $WHERE: $PRINTED"
   else
     cat "$WORK/grant.log"
-    bad "gateA1b: the printed grant failed on boxb: $PRINTED"
+    bad "gateA1b: the printed grant failed on $WHERE ($grc): $PRINTED"
   fi
 else
-  bad "gateA1b: the refusal printed no grant to run on boxb"
+  bad "gateA1b: the refusal printed no grant to run"
 fi
 
 # ===================================================================== GATE B ==
@@ -154,16 +183,8 @@ fi
 # (inbound L2 frames misrouted on a non-serving daemon closed the verify
 # pipe). Asserts CLIENT rc/output, never the server log.
 say A2
-# Own PID variable (NOT pids+=): gate E kills pids[-1] expecting the
-# acceptor, and a lingering initiator daemon would also reroute later
-# gates onto the warm path. Clean up at the end of this gate.
-env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa "$BIN" up --dir "$WORK/Adrop" --server "$SERVER" >"$WORK/upA.log" 2>&1 &
-ADPID=$!
-sleep 3
 OUTA2=$(timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo DAEMON-WARM-OK' 2>"$WORK/A2.err" </dev/null)
 rcA2=$?
-kill "$ADPID" 2>/dev/null
-wait "$ADPID" 2>/dev/null
 echo "## (daemon warm) rc=$rcA2 out='$OUTA2'"
 if [ "$rcA2" = "0" ] && echo "$OUTA2" | grep -q "DAEMON-WARM-OK"; then
   ok "gateA2: daemon-mediated one-shot shell ran (rc=0, output)"
@@ -183,9 +204,6 @@ fi
 # Asserts the CLIENT: rc 0, no refusal text, and the tty's modes after the
 # client exits are exactly the modes before it started (`stty -g` equality).
 say G
-env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa "$BIN" up --dir "$WORK/Adrop" --server "$SERVER" >"$WORK/upA-G.log" 2>&1 &
-GDPID=$!
-sleep 3
 GRES=$("$PYV" - "$BIN" "$SERVER" "$DA" "$WORK/G.out" <<'PYEOF'
 import os, select, subprocess, sys, termios, time
 binp, server, cfg, outp = sys.argv[1:5]
@@ -233,8 +251,6 @@ with open(outp, "wb") as f:
 print("attached=%s rc=%s restored=%s" % (attached, rc, before == after))
 PYEOF
 )
-kill "$GDPID" 2>/dev/null
-wait "$GDPID" 2>/dev/null
 echo "## (interactive exit 0) $GRES"
 if [ "$GRES" = "attached=True rc=0 restored=True" ] \
    && ! grep -qi "refused\|no such session" "$WORK/G.out"; then
@@ -265,6 +281,10 @@ access_pending_arm "gateD: revoked shell REFUSED (nonzero + reason)"
 # LIVE: grant on the RUNNING daemon (#219 repro order), no restart. A device
 # that held nothing (boxc) is granted while boxb runs and is served at once.
 say E2
+# boxc is one of boxb's devices too: its own daemon holds the link it uses.
+access_daemon_up "$DC" boxc "$WORK/upC.log" || echo "## boxc daemon did not come up"
+pids+=("$ACCESS_DAEMON_PID")
+access_link_up "$DC" "$DB" || echo "## boxc holds no link to boxb"
 OUTE2P=$(timeout 30 env TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc "$BIN" --server "$SERVER" shell boxb -- 'echo BEFORE-GRANT' 2>"$WORK/E2p.err" </dev/null)
 rcE2P=$?
 access_allow "$DB" "$DC" shell >"$WORK/grant2.log" 2>&1; rcG2=$?

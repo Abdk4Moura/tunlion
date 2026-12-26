@@ -201,7 +201,7 @@ Name the thing that has to happen next, in the words of the command that does
 it. "start `tunlion up`" beats "ensure a receiver is available".
 
 Never print an instruction naming a command that does not exist. Three did:
-`tunlion netcat` from six internal call sites, and `tunlion proxy` and
+`tunlion nc` from the internal ProxyCommand call sites, and `tunlion proxy` and
 `tunlion dial` from a printed hint (#202).
 
 ## Do not offer what cannot work
@@ -263,7 +263,7 @@ test holds to the help text.
 | 6 | `unreachable` | the peer is offline, unreachable, or did not answer in time |
 | 7 | `network` | the tunlion server cannot be reached (no internet, DNS) |
 | 8 | `partial` | some files moved and some did not (`send`, `sync`). A `send` that got no delivery confirmation for ANY file is 6, not 8: the receiver is gone or stopped answering |
-| 9 | `no_identity` | this device has no identity yet: `tunlion init`, or `tunlion join <invitation>`; also a fleet send or dial whose own device key cannot be read (the message names the file) |
+| 9 | `no_identity` | this device has no identity yet: `tunlion setup`, or `tunlion join <invitation>`; also a fleet send or dial whose own device key cannot be read (the message names the file) |
 | 10 | | `up`: a daemon is already running with different settings; nothing was applied, and the message names the restart (`DAEMON_CONFLICT`) |
 | 11 | | `status`: no daemon is running for this config directory (`STATUS_NOT_RUNNING`) |
 | 12 | `local_resource` | a resource on THIS machine ran out: its disk or quota is full, it has no file descriptors or memory left (a full stdin spool, `add --out` onto a full disk). A receiver's full disk is 4 for the sender, the peer refusing, with `error.reason: "no_space"`, and 12 for `receive` itself |
@@ -308,13 +308,13 @@ Rules that go with them:
   `id` (exit 9, the failure envelope under `--json`); a keyless device that
   paired by code lists those devices, prints the hint, and exits 0. (Human
   output with nothing stored still shows the empty list on stdout.)
-- **`init` never replaces an identity.** On a device that holds the owner key,
-  or a device certificate from joining someone else's identity, `init`
-  refuses (exit 1) and names `tunlion down` then `tunlion reset`; `-y` answers
-  init's own prompts and is not consent to replace an identity. It also
-  refuses while a daemon runs, like `reset`.
+- **`setup` never replaces an identity.** On a device that holds the owner key,
+  or a device certificate from joining someone else's identity, replacing it
+  takes `tunlion down` then `tunlion reset`; `-y` is not consent to replace an
+  identity. There is no `init`: a device's own key is created the first time a
+  verb needs it (join, receive, up).
 - **`identity` is always the owner fingerprint or null**, on every verb that
-  reports it (`id`, `init`, `status`, `doctor`). Whether this device holds the
+  reports it (`id`, `setup`, `status`, `doctor`). Whether this device holds the
   owner key or joined someone else's is a separate field, `role`: `"owner"`,
   `"joined-device"`, or null.
 - **Every `--json` success carries `"ok": true`** (and `verb`), the mirror of
@@ -463,7 +463,7 @@ Rules that go with them:
 - **A corrupt state file is an error, never an empty store.** When
   `devices.json`, `revoked-keys.json`, `used-invitations.json`, `caps.json`,
   `peerconf` or `config` does not parse, or exists but is empty (tunlion never
-  writes an empty one, so an empty file is a truncation), every command (except `reset`, `down`, `logs`,
+  writes an empty one, so an empty file is a truncation), every command (except `reset`, `down`, `restart`, `logs`,
   `config`, `completions`, `man`, `update`) exits 2 naming the file and the
   parse error, and no write replaces it. Every write first keeps the previous
   good file as `<name>.bak`, and the error names that copy when it exists. A
@@ -472,6 +472,14 @@ Rules that go with them:
 - **`devices --json` rows carry `status`**, the human row's word for the same
   value: `"online"` (`online: true`), `"idle"` (`online: false`: no answering
   link right now), or null.
+- **`restart` keeps the daemon's mode.** An installed service is restarted by
+  its service manager, a `--detach` daemon by `down`'s stop and `up --detach`'s
+  start with the flags it was running with, and an attached `tunlion up` is
+  left running with a message that `restart` cannot start an attached daemon
+  from here. It asks with `down`'s confirmation (`--yes`; without a terminal it
+  is a usage error, exit 2). It waits on the new daemon's ready edge, not a
+  timer, then prints `restarted and serving (pid N, version V)`, or exits
+  nonzero with the reason. It does not support `--json`.
 - **`up --detach` waits up to 10 s** for the daemon to report it is serving
   (the ready marker it writes beside systemd's READY=1, or its control
   socket). A daemon that exits during startup is reported with its last lines

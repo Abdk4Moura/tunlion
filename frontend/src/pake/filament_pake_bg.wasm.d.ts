@@ -10,8 +10,8 @@ export const linkheartbeat_acknowledge: (a: number, b: bigint, c: bigint, d: big
 export const linkheartbeat_transportRestarting: (a: number) => void;
 export const linkheartbeat_transportReady: (a: number, b: bigint) => void;
 export const linkheartbeat_advance: (a: number, b: number, c: bigint) => number;
-export const linkheartbeat_verdict: (a: number) => [number, number];
-export const linkheartbeat_rttMs: (a: number) => [number, bigint];
+export const linkheartbeat_verdictAt: (a: number, b: bigint) => [number, number];
+export const linkheartbeat_rttMs: (a: number, b: bigint) => [number, bigint];
 export const __wbg_pakesession_free: (a: number, b: number) => void;
 export const pakesession_new: (a: number, b: number, c: number, d: number) => number;
 export const pakesession_fromSeed: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

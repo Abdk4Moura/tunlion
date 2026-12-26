@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -61,8 +62,6 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
     val tl = LocalTl.current
     val view = LocalView.current
     val on = status.engineRunning
-    val online = status.devices.count { it.link is LinkState.Online }
-    val total = status.devices.size
     val moving = phase == EnginePhase.STARTING || phase == EnginePhase.STOPPING
     val word = when (phase) {
         EnginePhase.STARTING -> "Connecting…"
@@ -74,7 +73,7 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
         LiveMark(on = on, busy = moving, modifier = Modifier.size(44.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(status.deviceName ?: android.os.Build.MODEL, style = TlType.title, color = tl.ink)
+            Text(status.deviceName ?: "This phone", style = TlType.title, color = tl.ink)
             // One text, so at large font sizes it wraps as a sentence rather than as two columns.
             AnimatedContent(word, transitionSpec = {
                 (fadeIn(tween(200, 60)) + slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 }) togetherWith
@@ -82,14 +81,45 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
             }, label = "state") { text ->
                 Text(androidx.compose.ui.text.buildAnnotatedString {
                     withStyle(androidx.compose.ui.text.SpanStyle(color = if (on) tl.ok else tl.sub, fontWeight = FontWeight.Medium)) { append(text) }
-                    // Only when the core knows presence for some device: unknown is not offline.
-                    if (total > 0 && status.devices.any { it.online != null })
-                        withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of $total online") }
+                    // The core's count; null online means the core cannot tell, which is not offline.
+                    status.devicesOnline?.takeIf { status.devicesTotal > 0 }?.let { online ->
+                        withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of ${status.devicesTotal} online") }
+                    }
                 }, style = TlType.small, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
         TlSwitch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
             spoken = "Make this phone available")
+    }
+}
+
+/** The exit node choice. The core lists the devices and decides the default routes. */
+@Composable
+internal fun ExitNodeRow(current: String?, choices: List<String>, busy: Boolean, onChoose: (String?) -> Unit) {
+    val tl = LocalTl.current
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
+        SettingRow("Exit node", current ?: "Off", detail = "Send internet traffic through a device", onClick = if (busy) null else ({ open = true }))
+    }
+    if (open) TlSheet(onDismiss = { open = false }) {
+        Column(Modifier.fillMaxWidth().padding(bottom = Sp.s16)) {
+            Row(Modifier.fillMaxWidth().padding(start = Sp.s24, end = Sp.s8, top = Sp.s8),
+                verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("Exit node", Modifier.weight(1f))
+                BarButton(Icons.Outlined.Close, "Close exit node choices") { open = false }
+            }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val options: List<Pair<String?, String>> = listOf(null to "Off") + choices.map { name -> name to name }
+                options.forEach { (value, label) ->
+                    Row(Modifier.fillMaxWidth().clickable { open = false; onChoose(value) }
+                        .padding(horizontal = Sp.s24, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
+                        Text(label, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f))
+                        if (value == current) Icon(Icons.Outlined.Check, "Selected", tint = tl.ok, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -135,9 +165,9 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
 internal fun deviceNote(device: CoreDevice): String? {
     val send = device.actions.firstOrNull { it.kind == CoreActionKind.SEND }?.state
     return when {
-        device.revoked -> "cut off"
+        device.revoked -> "frozen"
         device.expiry != null -> device.expiry
-        send == CoreAccessState.BLOCKED || send == CoreAccessState.PENDING -> "can't send yet"
+        !device.canSendFiles && send != null -> device.actions.first { it.kind == CoreActionKind.SEND }.reason.takeIf { send == CoreAccessState.BLOCKED }
         else -> null
     }
 }
@@ -174,8 +204,7 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
-    val fleetCount = remember(devices) { devices.count { it.relationship == CoreRelationship.FLEET } }
-    LaunchedEffect(fleetCount) { if (fleetCount > 0) android.util.Log.i("TunlionEnrol", "HOME_FLEET count=$fleetCount") }
+    LaunchedEffect(devices.size) { if (devices.isNotEmpty()) android.util.Log.i("TunlionEnrol", "HOME_DEVICES count=${devices.size}") }
     val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
@@ -273,14 +302,18 @@ internal fun relationshipWord(relationship: CoreRelationship): String? = when (r
 
 /** The device page's header: the Home row grown into the page title. */
 @Composable
-internal fun DeviceHeader(device: CoreDevice) {
+internal fun DeviceHeader(device: CoreDevice, onRename: (() -> Unit)? = null) {
     val tl = LocalTl.current
     Row(Modifier.fillMaxWidth().sharedDevice(device.id).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
         DeviceGlyph(device, size = 56.dp)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(device.name, style = TlType.display, color = tl.ink,
-                modifier = Modifier.semantics { heading() })
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
+                Text(device.name, style = TlType.display, color = tl.ink, modifier = Modifier.weight(1f, fill = false).semantics { heading() })
+                // Owner phone only: Rename sits with the name; the core draws the screen.
+                if (onRename != null) Icon(Icons.Outlined.Edit, "Rename", tint = tl.sub,
+                    modifier = Modifier.size(40.dp).clip(Radii.control).clickable(role = Role.Button, onClick = onRename).padding(10.dp).testTag("owner-rename"))
+            }
             Text(listOfNotNull(
                 linkText(device.link),
                 relationshipWord(device.relationship),

@@ -10,9 +10,15 @@
 #               addresses and routes are on that utun
 #   outbound    curl (an ordinary app) reaches the Linux peer's overlay address
 #               through the utun, byte-exact
-#   inbound     from the Linux peer: an exposed port answers; an unshared port
-#               with a live listener is refused by the gate (drops counted);
-#               the same listener answers with explicit-only off (control)
+#   inbound     from the owner's Linux device: an exposed port answers, and so
+#               does an unexposed listener on the tunlion interface (the
+#               owner's own devices need no `expose`, by design). From a
+#               device that is NOT the owner's (a group-key member in a
+#               namespace on the Linux runner): the same listener is
+#               refused, the non-owner's daemon counts the packets as
+#               unrouted (a group-key member has no overlay route) and this
+#               Mac delivers nothing from it; explicit-only off and back on
+#               changes neither side (control)
 #   security    a non-owner uid and root are refused by the socket check; a
 #               second session is refused while the daemon holds one; an idle
 #               connection is closed; after `down` frees the session: public
@@ -20,7 +26,9 @@
 #               existing route elsewhere are refused, that route cannot be
 #               deleted; private and overlay routes are the control; the
 #               default route is untouched
-#   names       the owner-signed mesh name reaches the system resolver
+#   names       the owner-signed mesh label and local mesh name (set and
+#               signed on the Linux owner; this Mac, a member, runs no
+#               `setup`) reach the system resolver
 #               through the helper (`dns set`): `scutil --dns` has a resolver
 #               for it at the responder, and ping by bare name and by
 #               <name>.<mesh> reaches this Mac and the Linux peer; the helper
@@ -34,7 +42,10 @@
 #   $1 = tunlion binary   $2 = work dir   $3 = invite dir (from the Linux job)
 set -uo pipefail
 BIN="$1"; WORK="$2"; INV="$3"
+# shellcheck source=cli/tests/lib/wait_log.sh
+source "$(cd "$(dirname "$0")" && pwd)/../cli/tests/lib/wait_log.sh"
 EV="$WORK/evidence"; CFG="$WORK/config"; H="$WORK/home"
+trap 'cp "$CFG"/daemon.log "$EV/" 2>/dev/null' EXIT
 mkdir -p "$EV" "$CFG" "$H"
 SOCK=/var/run/autumated.tunlion.utun-helper.sock
 HBIN=/Library/PrivilegedHelperTools/autumated.tunlion.utun-helper
@@ -51,6 +62,8 @@ check() { local name="$1" detail="$2"; shift 2; if "$@" >>"$EV/mac.log" 2>&1; th
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 
 PEER_V4=$(cat "$INV/peer-v4.txt"); PEER_V6=$(cat "$INV/peer-v6.txt"); PEER_NAME=$(cat "$INV/peer-name.txt")
+# The owner's mesh label and the local mesh name the owner signed.
+OWNER_LABEL=$(cat "$INV/mesh-label.txt"); MESH=$(cat "$INV/mesh-name.txt")
 log "binary $("$BIN" --version) sha256 $(shasum -a 256 "$BIN" | cut -d' ' -f1); uid $(id -u); peer $PEER_NAME $PEER_V6 $PEER_V4"
 
 wait_l3() { # wait_l3 MODE -> prints the addr json
@@ -69,8 +82,10 @@ start() { T up --detach >>"$EV/mac.log" 2>&1; }
 stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 
 # ---- join ------------------------------------------------------------------
-chmod 600 "$INV/mac.key"   # an artifact download is world-readable; join refuses that
-T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
+# The owner's owned join key: the daemon redeems it on `up` and this Mac is one
+# of the owner's devices, under the name the key carries.
+TUNLION_JOIN_KEY="$(cat "$INV/mac.key")" T up --detach >>"$EV/mac.log" 2>&1 || { rec join FAIL "up with the owned join key"; exit 1; }
+stop
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
 
 # ---- fallback: no helper ----------------------------------------------------
@@ -141,60 +156,75 @@ probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | 
 python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
 python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
 sleep 1
-T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
+# Bounded (macOS has no timeout(1)): a command that hangs fails its check and
+# the run goes on, instead of sitting until the job's 90 minutes run out.
+bounded() { local s=$1; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
+bounded 120 env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" expose 8081 --to 127.0.0.1:9081 --peer mine </dev/null >>"$EV/mac.log" 2>&1
+erc=$?; [ "$erc" -ge 128 ] && rec expose-bounded FAIL "expose 8081 did not return in 120 s (rc $erc)"
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
 # Diagnostic only: whether a local app reaches this Mac's own overlay address.
 { netstat -rn -f inet6 | grep -i "fdf1\|lo0" | head -20; curl -sS -v --max-time 5 -g "http://[$MY_V6]:8082/" ; } > "$EV/local-self.txt" 2>&1
 log "local self-connect to [$MY_V6]:8082 rc=$?"
-drops() { T status --json 2>/dev/null | python3 -c '
+# The same unexposed :8082 listener from both sides. The owner's own device
+# reaches it with no `expose` (services on the tunlion interface are the
+# owner's devices' to reach); a device that is not the owner's must not.
+outsider() { curl -fsS --max-time 40 -g "http://[$PEER_V6]:8766/outsider/$MY_V6/$1" > "$EV/outsider-$2.json" 2>&1; json "d[\"rc\"]" < "$EV/outsider-$2.json"; }
+# What this Mac delivered from devices other than the owner's Linux one.
+others_rx() { T status --json 2>/dev/null | python3 -c '
 import json,sys
-def walk(o):
-    if isinstance(o, dict):
-        for k, v in o.items():
-            if k == "drops" and isinstance(v, dict):
-                yield sum(int(x.get("port", 0)) for x in v.values() if isinstance(x, dict))
-            else:
-                yield from walk(v)
-    elif isinstance(o, list):
-        for v in o: yield from walk(v)
-print(sum(walk(json.load(sys.stdin))))'; }
-d0=$(drops)
-rc=$(probe 8082); d1=$(drops)
-[ "$rc" != 0 ] && [ -n "$rc" ] && rec inbound-denied PASS "peer refused at unshared :8082 (curl rc $rc)" || rec inbound-denied FAIL "curl rc '$rc'"
-[ "${d1:-0}" -gt "${d0:-0}" ] && rec inbound-denied-gate PASS "gate port drops $d0 -> $d1" || rec inbound-denied-gate FAIL "gate port drops $d0 -> $d1"
+rx = ((json.load(sys.stdin).get("l3") or {}).get("access") or {}).get("rx") or {}
+print(sum(int(v.get("delivered", 0)) for k, v in rx.items() if k != sys.argv[1]))' "$PEER_NAME"; }
+rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-owner-unexposed PASS "the owner's device reaches the unexposed :8082 listener (curl rc 0)" || rec inbound-owner-unexposed FAIL "curl rc '$rc'"
+o0=$(others_rx)
+orc=$(outsider 8082 denied)
+# Every refusal below counts only with the non-owner joined and its L3 up:
+# a peer that is simply down is refused by anything.
+OUT_OK=""
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("joined")=="ok" and d.get("state")=="ready" else 1)' "$EV/outsider-denied.json" 2>/dev/null && OUT_OK=1
+[ -n "$OUT_OK" ] \
+  && rec inbound-outsider-ready PASS "the non-owner joined the owner's mesh with a group key, its L3 ready ($(json 'd["mode"], d["role"]' < "$EV/outsider-denied.json"))" \
+  || rec inbound-outsider-ready FAIL "$(head -c 600 "$EV/outsider-denied.json")"
+[ -n "$OUT_OK" ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-denied PASS "the non-owner is refused at the same :8082 listener (curl rc $orc)" || rec inbound-denied FAIL "curl rc '$orc'"
+o1=$(others_rx)
+nr=$(json '"%s %s" % (d["no_route_before"], d["no_route_after"])' < "$EV/outsider-denied.json" 2>/dev/null)
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b,a=d.get("no_route_before"),d.get("no_route_after"); sys.exit(0 if isinstance(b,int) and isinstance(a,int) and a>b else 1)' "$EV/outsider-denied.json" 2>/dev/null \
+  && [ -n "$OUT_OK" ] && [ "${o1:-x}" = "${o0:-y}" ] \
+  && rec inbound-denied-gate PASS "no overlay route between the non-owner and this Mac: its daemon counted the packets unrouted ($nr), this Mac delivered nothing from it ($o0 -> $o1)" \
+  || rec inbound-denied-gate FAIL "non-owner unrouted $nr; this Mac delivered from others $o0 -> $o1"
 T status --json > "$EV/status-after-denied.json" 2>&1
-# Control: the SAME listener, with only the gate's decision changed. Off,
-# the owner's fleet device may reach anything listening here.
+# Control: explicit-only off changes neither answer (it is about the owner's
+# devices' LAN rule; a device that is not the owner's has no route at all).
 T set explicit-only off >>"$EV/mac.log" 2>&1
 sleep 6
-rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
+rc=$(probe 8082); orc=$(outsider 8082 gate-off)
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-control-gate-off PASS "explicit-only off: the owner's device reaches :8082 (rc 0), the non-owner still does not (rc $orc)" || rec inbound-control-gate-off FAIL "owner rc '$rc', non-owner rc '$orc'"
 T set explicit-only on >>"$EV/mac.log" 2>&1
 sleep 6
-rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again once explicit-only is back on (curl rc $rc)" || rec inbound-denied-again FAIL "curl rc $rc"
+rc=$(probe 8082); orc=$(outsider 8082 again); o2=$(others_rx)
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && [ "${o2:-x}" = "${o0:-y}" ] && rec inbound-denied-again PASS "explicit-only back on: the non-owner is refused again (rc $orc, delivered from others $o0 -> $o2), the owner's device still reaches :8082" || rec inbound-denied-again FAIL "owner rc '$rc', non-owner rc '$orc', delivered from others $o0 -> $o2"
 T status --json > "$EV/status-after-controls.json" 2>&1
-kill $S2 2>/dev/null
+kill $S2 2>/dev/null; wait $S2 2>/dev/null  # no job notice in the next file
 
-# ---- names: the mesh label (from the root) and a local mesh name, by the helper -----
-MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
-T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec names-setup FAIL "setup"
+# ---- names: the owner's mesh label and local mesh name, as a member, by the helper ---
+# No `setup` here: this Mac is one of the owner's devices and reads the
+# owner-signed names it was given.
 T status --json > "$EV/status-names.json" 2>&1
 LABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
-[ ${#LABEL} = 10 ] && rec names-label PASS "setup gave the mesh label $LABEL, with nothing asked" || rec names-label FAIL "label '$LABEL'"
-# The label alone, before any local name: names work right after setup.
+[ -n "$OWNER_LABEL" ] && [ "$LABEL" = "$OWNER_LABEL" ] && rec names-label PASS "as a member this Mac has the owner's mesh label $LABEL, with no setup" || rec names-label FAIL "label '$LABEL', the owner's '$OWNER_LABEL'"
+LABEL="$OWNER_LABEL"
 for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $LABEL\$" && break; sleep 2; done
-check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder, with no local name set" \
+check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder" \
   bash -c "scutil --dns | awk '/^resolver/{d=0;n=0} /domain +: $LABEL\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}'"
-T set mesh-name "$MESH" >>"$EV/mac.log" 2>&1 || rec names-set FAIL "set mesh-name $MESH"
-env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
-  <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec names-sign FAIL "pending confirm"
-rm -f "$WORK/phrase.txt"
 for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; sleep 2; done
 scutil --dns > "$EV/scutil-dns.txt"
 for d in "$LABEL" "$MESH"; do
   check "names-registered-$d" "scutil --dns has a resolver for $d at the responder" \
     bash -c "awk '/^resolver/{d=0;n=0} /domain +: $d\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
 done
+T status --json > "$EV/status-names-local.json" 2>&1
+check names-local-name "as a member this Mac has the owner-signed local mesh name $MESH" /usr/bin/python3 -c \
+  'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("names") or {}).get("local_name")==sys.argv[2] else 1)' "$EV/status-names-local.json" "$MESH"
 check names-search "b.$LABEL is a search domain (bare names); neither $LABEL nor $MESH nor b.$MESH is" \
   bash -c "grep -Eq 'search domain.*: b\.$LABEL\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: (b\.)?$MESH\$|search domain.*: $LABEL\$' '$EV/scutil-dns.txt'"
 # ...and the last one: the host's own search domains are tried first.
@@ -211,6 +241,202 @@ for n in "$PEER_NAME.$LABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
   check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
+
+# ---- chaos: SIGKILL with a live remote exec child, and a second address owner --
+# wait_log (cli/tests/lib/wait_log.sh) follows the daemon log over a private
+# FIFO with read -t; no sleep, poll or process-substitution $!.
+chaos_start() {
+  CHAOS_FROM=$(( $(wc -l < "$CFG/daemon.log" 2>/dev/null || echo 0) + 1 ))
+  env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 \
+    "$BIN" up --dir "$WORK/drop" >>"$CFG/daemon.log" 2>&1 </dev/null &
+  CHAOS_DPID=$!
+}
+chaos_ready() { # from-line
+  wait_log "$CFG/daemon.log" "$1" 'L3 overlay .* on tunlion0' 60 \
+    && wait_log "$CFG/daemon.log" "$1" 'L3 route to' 60 \
+    && wait_log "$CFG/daemon.log" "$1" "device names: .*${MESH}.*resolve on this host" 60 \
+    && wait_log "$CFG/daemon.log" "$1" "names: '${PEER_NAME}' served on this host" 60
+}
+chaos_route_live() { # [max seconds]: one HTTP GET by overlay IP, same validated token
+  local secs="${1:-20}" got
+  got=$(env -u http_proxy -u https_proxy -u all_proxy curl -fsS --max-time "$secs" -g "http://[$PEER_V6]:8766/token.txt" | shasum -a 256 | cut -d' ' -f1)
+  [ -n "$got" ] && [ "$got" = "$(cat "$INV/token.sha256")" ]
+}
+chaos_bound_left() { # T0 milliseconds: whole seconds left inside the 30s bound
+  local start="$1"
+  local left=$(( 30000 - ($(monotonic_ms) - start) ))
+  [ "$left" -gt 1000 ] || return 1
+  printf '%s\n' $(( (left + 999) / 1000 ))
+}
+chaos_ping() { # seconds
+  local out rc
+  out=$(bounded "$1" ping6 -c1 -i1 "$PEER_NAME" 2>&1); rc=$?
+  printf '%s\n' "$out" > "$EV/chaos-ping.txt"
+  [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "from $PEER_V6"
+}
+chaos_cleanup() {
+  [ -n "${CHILD_PID:-}" ] && kill -9 "$CHILD_PID" 2>/dev/null || true
+  [ -n "${HOLDER_PID:-}" ] && kill -9 "$HOLDER_PID" 2>/dev/null || true
+  if [ "${CHAOS_DIR_CREATED:-0}" = 1 ]; then rm -rf "$CHAOS_DIR"; fi
+}
+trap 'chaos_cleanup; cp "$CFG"/daemon.log "$EV/" 2>/dev/null' EXIT
+
+# The one-run probe secret comes only from the private invitation artifact.
+# Its hash selects a private temp directory on the Mac; the secret itself is
+# never logged, placed in a URL, or accepted as a request parameter.
+CHAOS_DIR_CREATED=0
+CHAOS_SECRET=$(cat "$INV/chaos.secret" 2>/dev/null || true)
+if [ -z "$CHAOS_SECRET" ]; then
+  rec chaos-secret FAIL "private invitation artifact has no chaos secret"
+  CHAOS_SECRET=unavailable
+else
+  rec chaos-secret PASS "one-run granular secret read from the private invitation artifact"
+fi
+CHAOS_HASH=$(printf '%s' "$CHAOS_SECRET" | shasum -a 256 | cut -c1-32)
+CHAOS_DIR="/private/tmp/tl-chaos-$CHAOS_HASH"
+if (umask 077; mkdir "$CHAOS_DIR" 2>/dev/null); then
+  CHAOS_DIR_CREATED=1
+else
+  rec chaos-private-dir FAIL "could not create private chaos temp directory"
+fi
+
+T down --yes >>"$EV/mac.log" 2>&1 || true
+chaos_start
+if chaos_ready "$CHAOS_FROM" && chaos_route_live 20 && chaos_ping 20; then
+  rec chaos-baseline-ping PASS "ping6 $PEER_NAME by system name answered from $PEER_V6 before SIGKILL"
+else
+  rec chaos-baseline-ping FAIL "before SIGKILL: $(tail -5 "$EV/chaos-ping.txt" 2>/dev/null)"
+fi
+
+CHILD_FIFO="$CHAOS_DIR/fifo"
+mkfifo "$CHILD_FIFO" 2>/dev/null || true
+MAC_KEY=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read()[-32:].hex())' "$CFG/overlay.ed25519")
+gfrom=$(( $(wc -l < "$CFG/daemon.log") + 1 ))
+grant=$(curl -fsS --max-time 15 -H "X-Chaos-Secret: $CHAOS_SECRET" -g "http://[$PEER_V6]:8766/chaos/grant/$MAC_KEY" 2>&1); grc=$?
+if [ "$grc" = 0 ] && [ "$grant" = "ok" ] && wait_log "$CFG/daemon.log" "$gfrom" 'access store: [0-9]+ object\(s\) applied from' 60; then
+  rec chaos-grant PASS "owner signed shell for itself on the Mac; Mac applied the grant"
+else
+  rec chaos-grant FAIL "grant rc=$grc reply='$grant'"
+fi
+exec_reply=$(curl -fsS --max-time 15 -X POST -H "X-Chaos-Secret: $CHAOS_SECRET" -g "http://[$PEER_V6]:8766/chaos/exec" 2>&1); erc=$?
+if [ "$erc" = 0 ]; then
+  CHILD_PID=$(bounded 60 /bin/cat "$CHILD_FIFO" 2>/dev/null | tr -d '\r\n')
+else
+  CHILD_PID=""
+fi
+case "$CHILD_PID" in
+  ''|*[!0-9]*) rec chaos-remote-child FAIL "no remote exec child pid (exec reply '$exec_reply')"; CHILD_PID="";;
+  *) if kill -0 "$CHILD_PID" 2>/dev/null; then
+       lsof -nP -p "$CHILD_PID" > "$EV/chaos-child-fds.txt" 2>&1 || true
+       rec chaos-remote-child PASS "remote exec child $CHILD_PID is alive on the Mac"
+       if grep -qi 'utun_control' "$EV/chaos-child-fds.txt"; then
+         rec chaos-child-no-inherited-fd FAIL "remote exec child $CHILD_PID inherited the utun fd"
+       else
+         rec chaos-child-no-inherited-fd PASS "remote exec child $CHILD_PID has no inherited utun fd"
+       fi
+     else
+       rec chaos-remote-child FAIL "remote exec child $CHILD_PID gone before SIGKILL"
+     fi;;
+esac
+
+if [ -n "$CHILD_PID" ]; then
+  DPID=$(daemon_pid)
+  T0=$(monotonic_ms)
+  kill -9 "$DPID" 2>/dev/null
+  wait "$CHAOS_DPID" 2>/dev/null
+  kill -0 "$CHILD_PID" 2>/dev/null && rec chaos-child-survived-kill PASS "child $CHILD_PID outlived daemon $DPID SIGKILL" || rec chaos-child-survived-kill FAIL "child did not survive daemon SIGKILL"
+  chaos_start
+  if wait_log "$CFG/daemon.log" "$CHAOS_FROM" 'ended [0-9]+ remote command\(s\) a previous daemon left running' 60; then
+    rec chaos-leftover-sweep PASS "the restarted daemon swept the recorded exec leader"
+  else
+    rec chaos-leftover-sweep FAIL "the restarted daemon never logged the leftover sweep: $(tail -10 "$CFG/daemon.log")"
+  fi
+  kill -0 "$CHILD_PID" 2>/dev/null && rec chaos-child-survived-sweep PASS "setsid child $CHILD_PID survived the restart sweep" || rec chaos-child-survived-sweep FAIL "the sweep killed the escaped child"
+  if chaos_ready "$CHAOS_FROM" && left=$(chaos_bound_left "$T0") && chaos_route_live "$left" && chaos_ping 20; then
+    T1=$(monotonic_ms); elapsed=$((T1 - T0))
+    if [ "$elapsed" -le 30000 ]; then
+      rec chaos-ping-by-name PASS "ping6 $PEER_NAME by system name answered from $PEER_V6 ${elapsed}ms after SIGKILL (bound 30000ms)"
+    else
+      rec chaos-ping-by-name FAIL "ping6 $PEER_NAME answered after ${elapsed}ms, past 30000ms"
+    fi
+  else
+    rec chaos-ping-by-name FAIL "no kernel L3/name answer after restart: $(tail -8 "$EV/chaos-ping.txt" 2>/dev/null)"
+  fi
+  kill -9 "$CHILD_PID" 2>/dev/null || true
+  CHILD_PID=""
+fi
+
+# A second interface holds our overlay address after its owner is gone: a
+# holder takes the helper's utun fd, closes the connection, and keeps the fd.
+# Protocol 3 (18926687b) requests: open <v6>/128 1280 -> ok utunN + fd, then
+# addr <v4>/32 -> ok.  The old helper leaves our addresses on that utun, so the
+# next daemon's open is refused ("already on another interface").  The helper
+# that owns its utun destroys it when the connection ends (even while the
+# holder's fd is open), so the restarted daemon gets the address.
+T down --yes >>"$EV/mac.log" 2>&1 || true
+wait "$CHAOS_DPID" 2>/dev/null || true
+cat > "$WORK/chaos-holder.py" <<'PY'
+import array, os, signal, socket, sys
+sock, v6, v4, fifo = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+def line():
+    b = b""
+    while not b.endswith(b"\n"):
+        c = s.recv(1)
+        if not c: break
+        b += c
+    return b.decode().strip()
+s.sendall(("open %s/128 1280\n" % v6).encode())
+msg, anc, _, _ = s.recvmsg(4096, socket.CMSG_SPACE(16))
+fds = [c[2] for c in anc if c[0] == socket.SOL_SOCKET and c[1] == socket.SCM_RIGHTS]
+fd = None
+if fds:
+    a = array.array("i")
+    a.frombytes(fds[0][:len(fds[0]) - len(fds[0]) % a.itemsize])
+    fd = a[0]
+if not msg.startswith(b"ok utun") or fd is None:
+    with open(fifo, "w") as f: f.write("open-failed %r\n" % msg)
+    sys.exit(2)
+s.sendall(("addr %s/32\n" % v4).encode())
+reply = line()
+if reply != "ok":
+    with open(fifo, "w") as f: f.write("addr-failed %s\n" % reply)
+    sys.exit(2)
+s.shutdown(socket.SHUT_WR)
+while s.recv(256):
+    pass
+s.close()
+with open(fifo, "w") as f:
+    f.write(str(os.getpid()) + "\n")
+signal.pause()
+PY
+HOLDER_FIFO="$CHAOS_DIR/holder.fifo"
+mkfifo "$HOLDER_FIFO" 2>/dev/null || true
+python3 "$WORK/chaos-holder.py" "$SOCK" "$MY_V6" "$MY_V4" "$HOLDER_FIFO" >"$EV/holder.log" 2>&1 &
+HOLDER_PID=$!
+HOLD_LINE=$(bounded 30 /bin/cat "$HOLDER_FIFO" 2>/dev/null | tr -d '\r\n')
+case "$HOLD_LINE" in
+  ''|*[!0-9]*) rec chaos-second-owner-hold FAIL "holder did not own a utun: $HOLD_LINE"; HOLDER_PID="";;
+  *) rec chaos-second-owner-hold PASS "holder pid $HOLD_LINE still owns $MY_V6 on a utun after the helper session ended";;
+esac
+if [ -n "${HOLDER_PID:-}" ]; then
+  T0=$(monotonic_ms)
+  chaos_start
+  if chaos_ready "$CHAOS_FROM" && left=$(chaos_bound_left "$T0") && chaos_route_live "$left" && chaos_ping 20; then
+    T1=$(monotonic_ms); elapsed=$((T1 - T0))
+    if [ "$elapsed" -le 30000 ]; then
+      rec chaos-second-owner PASS "ping6 $PEER_NAME by name answered ${elapsed}ms after the second owner existed (bound 30000ms)"
+    else
+      rec chaos-second-owner FAIL "answered after ${elapsed}ms, past 30000ms"
+    fi
+  else
+    rec chaos-second-owner FAIL "daemon did not reclaim the address while the second owner's fd stayed open: $(tail -8 "$CFG/daemon.log")"
+  fi
+  kill -9 "$HOLDER_PID" 2>/dev/null || true
+  wait "$HOLDER_PID" 2>/dev/null || true
+  HOLDER_PID=""
+fi
 
 # ---- security: the helper's socket check and request validation -----------------
 cat > "$WORK/hclient.py" <<'PY'

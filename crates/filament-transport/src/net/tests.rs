@@ -216,6 +216,19 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
     dc_transport(Arc::new(raw), sealed_pair().0)
 }
 
+/// A WebRTC DataChannel names its link by the key-exchange transcript, but
+/// proves `fleet-hello`/`l3-announce` with the DTLS fingerprint pair and the
+/// per-link nonce challenge: its arbitration binding is not a proof exporter.
+#[tokio::test]
+async fn a_data_channels_arbitration_binding_is_not_a_proof_exporter() {
+    let (t, _, _) = real_data_channel_transport().await;
+    assert_eq!(t.channel_binding(), Some(vec![7u8; 32]), "the link arbiter still names every link by its own binding");
+    assert!(
+        t.proof_exporter().is_none(),
+        "a DataChannel's proof binding is the DTLS fingerprint pair plus the challenge nonce"
+    );
+}
+
 /// The production `DataChannelTransport` around a raw channel that the link
 /// key exchange keyed with `sealer`.
 fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>, SourceId, DcLatches) {
@@ -228,6 +241,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
     let (l3_out_tx, _l3_out_rx) = mpsc::channel(1);
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
     let transport: Arc<dyn Transport> = Arc::new(DataChannelTransport {
+        binding: [7; 32],
         heartbeat: None,
         pc: std::sync::Weak::new(),
         raw,
@@ -237,6 +251,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
         last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_heard: latches.last_heard.clone(),
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_heard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         peer_keepalives: latches.peer_keepalives.clone(),
         answerer: false,
         write_gate: Arc::new(WriteGate::new(sealer)),
@@ -779,6 +794,18 @@ fn polite_role_is_antisymmetric_for_all_distinct_tuples() {
     );
 }
 
+/// The native CLI is the polite answerer against a browser peer whatever
+/// the lexical order of their unrelated uid namespaces: a browser tab uid
+/// (often d/e/f...) sorted above `cli-s-...` made the CLI offer and ICE
+/// controller, which settled on the relay-to-relay pair.
+#[test]
+fn polite_role_keeps_the_cli_polite_against_a_browser_in_either_order() {
+    assert!(polite_role("cli-s-1", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "sid-a", "sid-z").unwrap());
+    assert!(!polite_role("f47ac10b-58cc-4372-a567-0e02b2c3d479", "cli-s-1", "sid-z", "sid-a").unwrap());
+    assert!(polite_role("cli-s-1", "0a1b2c3d-0000-4000-8000-000000000000", "sid-z", "sid-a").unwrap());
+    assert!(!polite_role("0a1b2c3d-0000-4000-8000-000000000000", "cli-s-1", "sid-a", "sid-z").unwrap());
+}
+
 #[test]
 fn polite_role_rejects_equal_identity_tuple() {
     assert!(polite_role("same", "same", "sid", "sid").is_err());
@@ -850,6 +877,43 @@ async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio:
         Arc::new(accepted.expect("the accepting end")),
         ticker,
     )
+}
+
+/// Control always gets into a link's send queue: bulk data never fills the
+/// SCTP association's shared send queue, so a control frame written while a
+/// flood waits on a receiver that stopped reading goes out at once, instead
+/// of waiting behind the flood's write (the slow-link gate's exec opens and
+/// acks, and the heartbeat lane, which shares the association's queue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_write_is_not_held_behind_a_bulk_flood() {
+    let (o_raw, _a_raw, ticker) = raw_channel_pair().await;
+    let (t, _, _) = dc_transport(o_raw, sealed_pair().0);
+    let flood = {
+        let t = t.clone();
+        tokio::spawn(async move {
+            let chunk = vec![7u8; 60 * 1024];
+            for i in 0..1000u64 {
+                if t.send_frame(0x8000_0001, i, &chunk).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    // The far end never reads: its receive window fills, then the flood waits.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let t0 = std::time::Instant::now();
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        t.send_control(&serde_json::json!({"type": "exec-open"})),
+    )
+    .await;
+    let took = t0.elapsed();
+    flood.abort();
+    ticker.abort();
+    assert!(
+        matches!(sent, Ok(Ok(()))) && took < Duration::from_millis(500),
+        "a control write waited {took:?} behind the bulk flood ({sent:?})"
+    );
 }
 
 /// The channel carries the key exchange first, and after it only sealed
@@ -931,6 +995,35 @@ async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
     }
 }
 
+/// An offerer of another version of the exchange (the build before VERSION 2
+/// sends version 1) is refused, and is told why before the channel closes:
+/// the answerer writes an answer header carrying its own version, which every
+/// version parses as `Version(ours)` and says. (Mesh-matrix fleet_mixed,
+/// reshaped: the previous build's exec to an upgraded device said "offline",
+/// its daemon having seen only a closed channel.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offerer_of_another_version_hears_which_version_refused_it() {
+    let (ours, theirs, ticker) = raw_channel_pair().await;
+    let (_, mut offer) = kex::Offerer::start();
+    offer[4] = 1;
+    theirs.write_data_channel(&Bytes::from(offer), false).await.unwrap();
+    let mut buf = vec![0u8; READ_BUF];
+    let err = tokio::time::timeout(Duration::from_secs(10), key_channel(&ours, false, FP_O, FP_A, &mut buf))
+        .await
+        .expect("refused at once, not at the deadline")
+        .err()
+        .expect("a version 1 offer is refused");
+    assert!(matches!(err, KexFailure::Refused(kex::ChannelError::Version(1))), "{err:?}");
+    let mut got = vec![0u8; READ_BUF];
+    let (n, is_text) = tokio::time::timeout(Duration::from_secs(5), theirs.read_data_channel(&mut got))
+        .await
+        .expect("the offerer of another version was told nothing: it sees only a closed channel")
+        .unwrap();
+    assert!(!is_text && got[..n].starts_with(b"TLKX"), "{:?}", &got[..n]);
+    assert_eq!(got[4], kex::VERSION, "the reply names this end's version");
+    ticker.abort();
+}
+
 /// The gate's guarantee rests on one fact of the source: a channel is written
 /// only by the key exchange (its two messages) and by `write_raw`, which only
 /// a write gate calls. The crate's sources are discovered by walking `src/`
@@ -954,21 +1047,6 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
                 out.push(path);
             }
         }
-    }
-    // Production text of one file: everything before its trailing
-    // `#[cfg(test)] mod ...`, so test strings cannot trip (or hide) a writer.
-    fn production_text(text: &str) -> &str {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find("#[cfg(test)]") {
-            let at = from + rel;
-            let rest = text[at + "#[cfg(test)]".len()..].trim_start_matches([' ', '\t']);
-            let rest = rest.strip_prefix('\n').unwrap_or(rest).trim_start();
-            if rest.starts_with("mod ") || rest.starts_with("mod\t") {
-                return &text[..at];
-            }
-            from = at + 1;
-        }
-        text
     }
     // One line, comment stripped: a trailing `// gate` must not count.
     fn strip_comment(line: &str) -> &str {
@@ -1035,9 +1113,9 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         let mut enclosing = String::new();
-        for raw_line in production_text(&text).lines() {
+        for raw_line in tunlion_source_scan::production(&text).lines() {
             let line = strip_comment(raw_line.trim());
             if line.starts_with("//") {
                 continue;
@@ -1081,6 +1159,9 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
         [
             "raw.write_data_channel(&message, false).await?;",
             "raw.write_data_channel(&Bytes::from(offer), false).await.map_err(|_| KexFailure::Closed)?;",
+            // The key exchange's refusal of another version: the answer header
+            // naming this end's version (an_offerer_of_another_version_hears_which_version_refused_it).
+            "let _ = raw.write_data_channel(&Bytes::from(kex::version_reply()), false).await;",
             "raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;",
         ],
         "the raw channel primitive escaped write_raw and the key exchange"
@@ -1095,7 +1176,7 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
         if path.starts_with(&transport_src) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = tunlion_source_scan::read_to_string(path) else { continue };
         for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
             assert!(
                 !line.contains("write_data_channel(") && !line.contains("write_raw(&"),
@@ -1126,11 +1207,25 @@ fn a_second_channel_or_a_rekey_is_refused() {
 /// gets, the one it opens and the ones the other end opens.
 #[test]
 fn every_channel_goes_through_admission() {
-    let src = include_str!("../net.rs");
+    let src = tunlion_source_scan::source!("../net.rs");
     let wire = &src[src.find("async fn wire_channel(").expect("wire_channel")..];
     let body = &wire[..wire.find("dc.on_open(").expect("on_open")];
     assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");
     assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
+}
+
+/// Bulk data on a WebRTC link pipelines: the largest data frame, sealed, is a
+/// fraction of the association-queue share bulk may hold, so several are in
+/// flight at once. When one frame was nearly the whole share, the next could
+/// go only once the previous was almost acknowledged: one frame per round
+/// trip (relayed slow-link gate, 1 Mbit/s: 77 KB/s, the 2 MB exec timed out).
+#[test]
+fn bulk_frames_pipeline_within_the_share() {
+    let (mut sealer, _) = sealed_pair();
+    let frame = vec![0u8; 4 + 8 + MAX_DC_PAYLOAD];
+    let sealed = sealer.seal(Kind::Frame, &frame).len();
+    let in_flight = crate::lane::BULK_QUEUE_SHARE / sealed;
+    assert!(in_flight >= 4, "only {in_flight} data frame(s) of {sealed} bytes fit the {} byte share", crate::lane::BULK_QUEUE_SHARE);
 }
 
 /// What the link sends after the key fits one data channel message. A

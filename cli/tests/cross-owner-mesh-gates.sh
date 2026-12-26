@@ -36,7 +36,7 @@ export TUNLION_NONINTERACTIVE=1
 at() { local d="$1"; shift; env TUNLION_CONFIG_DIR="$d" "$BIN" --server "$SERVER" "$@"; }
 own_identity() { # $1 = dir, $2 = name: a device that is the owner of its own fleet
   mkdir -p "$1"
-  at "$1" init --name "$2" --recovery-file "$1/rec.txt" --yes >/dev/null 2>&1 || fixture_die "setup: init $2"
+  at "$1" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 || fixture_die "setup: init $2"
 }
 make_key() { # $1 = output file
   local kj
@@ -78,8 +78,8 @@ PY
 
 start_backend
 own_identity "$DA" alpha
-at "$DA" setup --posture files --phrase-out "$WORK/phrase" --yes --json >"$WORK/setup.log" 2>&1 \
-  || fixture_die "setup: alpha setup: $(tail -3 "$WORK/setup.log" | tr '\n' ' ')"
+# setup wrote the phrase beside the config dir; the gate reads it from there.
+cp "$DA.rec.txt" "$WORK/phrase" || fixture_die "setup: alpha wrote no recovery phrase"
 env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/Adrop" >"$WORK/alpha-up.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 2
@@ -107,11 +107,11 @@ SEND=$(timeout 60 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" send "$
 got=""; for _ in $(seq 1 20); do got=$(find "$WORK/Bdrop" -name 'x1*.txt' 2>/dev/null | head -1); [ -n "$got" ] && break; sleep 1; done
 echo "## send rc=$rcs: $(tail -2 <<<"$SEND" | tr '\n' ' ')"
 if [ -n "$PUB_B" ] && [ "$stable" -ge 10 ] \
-   && grep -q "a device of another owner .* stays connected as a member of the mesh, not as one of your devices" "$WORK/alpha-up.log" \
+   && grep -q "outcome=kept-for-mesh" "$WORK/alpha-up.log" \
    && [ -n "$got" ] && cmp -s "$got" "$WORK/x1.txt"; then
-  ok "X1: another owner's device joined as Temporary stays online, alpha says why in plain words, and a file reaches it"
+  ok "X1: another owner's device joined as Temporary stays online, alpha counts it a member of the mesh and says nothing of another owner, and a file reaches it"
 else
-  grep -E "fleet pid=|another owner" "$WORK/alpha-up.log" | tail -5
+  grep -E "fleet pid=|kept-for-mesh" "$WORK/alpha-up.log" | tail -5
   bad "X1: another owner's Temporary device did not stay connected (stable=$stable, file=${got:-none})"
 fi
 # The daemon's own state, not its log: alpha's live link to bravo carries
@@ -152,7 +152,7 @@ fi
 # ------------------------------------------------- X3 a member cut while its link is live
 say "X3 bravo is frozen while its link is live: the link closes, and its hello is dropped again"
 before=$(grep -c "step=dropped reason=verify-failed" "$WORK/alpha-up.log")
-kept_before=$(grep -c "a device of another owner" "$WORK/alpha-up.log")
+kept_before=$(grep -c "outcome=kept-for-mesh" "$WORK/alpha-up.log")
 [ -n "$(warm_entry "$DA" "$PUB_B")" ] || echo "## (bravo's link was not live before the freeze)"
 fcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$DA" NO_COLOR=1 "$BIN" --server "$SERVER" freeze "$NAME_B")
 { sleep 4; printf 'y\r'; sleep 4; printf '%s\r' "$(cat "$WORK/phrase")"; sleep 40; } \
@@ -167,7 +167,7 @@ for _ in $(seq 1 60); do
   [ "$after" -gt "$before" ] && break
   sleep 1
 done
-kept_after=$(grep -c "a device of another owner" "$WORK/alpha-up.log")
+kept_after=$(grep -c "outcome=kept-for-mesh" "$WORK/alpha-up.log")
 ROW3=$(row_of "$(at "$DA" devices --json 2>/dev/null)" "$PUB_B")
 echo "## after the freeze: link closed=$closed, drops $before -> $after, kept lines $kept_before -> $kept_after, row: ${ROW3:-none}"
 if grep -q "EXIT=0" "$WORK/freeze.out" && [ "$closed" = 1 ] && ! grep -q '"online": true' <<<"$ROW3" \

@@ -21,6 +21,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// What `Conn::start_upgrade_probe` did. `fire_upgrade_probe` sets the
+/// prober's schedule from it.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeArm {
+    /// A probe dial is now in flight.
+    Armed,
+    /// A probe dial was already in flight.
+    InFlight,
+    /// A standby is connected and in its verify window.
+    Verifying,
+    /// No record holds the pairing's secret: nothing to name the dial by.
+    NoRecord,
+    /// The binding was dropped or the pid's authorization revoked; the probe
+    /// is disarmed.
+    Blocked,
+    /// The dial path armed nothing.
+    Refused,
+}
+
+impl ProbeArm {
+    /// A probe is running for the pid: armed now or before, or verifying.
+    pub(crate) fn running(self) -> bool {
+        matches!(self, ProbeArm::Armed | ProbeArm::InFlight | ProbeArm::Verifying)
+    }
+}
+
+/// Is the binding named `name` a fleet binding (the fleet label over the
+/// fleet rendezvous secret) rather than a pairing? Decided by the binding's
+/// name, the one part that says so: no record holds a rendezvous secret, so
+/// the secret alone cannot. The one place a held binding is told apart; every
+/// dial of one asks this.
+pub(crate) fn is_fleet_binding(name: &str) -> bool {
+    name == FLEET_LINK_NAME
+}
+
 /// Grouped direct-QUIC race, offer buffering, and candidate gathering state on `Conn`.
 pub struct DirectRaceState {
     /// rung-1 (TUNLION_DIRECT): retired direct attempts awaiting terminal-drain
@@ -53,6 +89,9 @@ pub struct DirectRaceState {
     pub direct_gathering: HashMap<String, DirectGathering>,
     /// Finished gatherings, drained by `pump_builds`.
     pub direct_gathered: Arc<std::sync::Mutex<Vec<DirectGathered>>>,
+    /// The relay leg's TURN allocation, one per process, kept ahead of time
+    /// (`relay::pool`). Started by the first direct attempt that may relay.
+    pub relay_pool: filament_transport::relay::pool::RelayPool,
 }
 
 impl Default for DirectRaceState {
@@ -60,6 +99,7 @@ impl Default for DirectRaceState {
         Self {
             retired_attempts: SimHashMap::default(),
             webrtc_only: SimHashSet::default(),
+            relay_pool: Default::default(),
             cooldown_hinted: SimHashSet::default(),
             buffered_offers: SimHashMap::default(),
             held_signals: SimHashMap::default(),
@@ -265,6 +305,11 @@ pub struct DirectPending {
     /// loses. Set with the race task finished means it won and its
     /// `DirectReady` is queued. See `direct_race_still_owed`.
     pub answered: Arc<AtomicBool>,
+    /// Set by the rung-1 race when the peer refused a handshake (another link
+    /// protocol version, no hybrid key exchange): the sentence, held as that
+    /// peer's refusal by `hold_direct_refusals`, so a command addressed to it
+    /// says why instead of "offline".
+    pub refused: direct::RefusalSlot,
     /// P5 (GAP-6): this is a relay->direct UPGRADE probe, a direct dial run
     /// ALONGSIDE a live relay link (not the cold establishment path). When the
     /// race wins, `on_transport_offer` posts `Ev::DirectUpgradeReady` (verify-
@@ -278,6 +323,17 @@ pub struct DirectPending {
     /// expiry, replacement) must also stop that task; otherwise it keeps
     /// advertising a direct dial we have already abandoned for several seconds.
     pub cancel: Arc<AtomicBool>,
+    /// The relay leg: the peer's relayed address, from its offer's `relay`
+    /// candidate. A re-emitted offer can carry it after the first one did not
+    /// (trickle), so the race's relay leg reads it when it comes.
+    pub peer_relay: filament_transport::relay::leg::PeerRelay,
+    /// Rung (d) over QUIC (design step 3): this attempt races only the relay.
+    /// The direct path connected but carried nothing through every repair, so
+    /// it must not win again: the offer carries only the relay candidate (and
+    /// says so), and the race dials no direct candidate and punches nothing.
+    /// Always a probe (`UpgradeProbe::relay_only`): it dials beside the
+    /// wedged link and replaces it through the upgrade's make-before-break.
+    pub relay_only: bool,
 }
 
 /// A transport-offer held until its peer has a pending or a link:
@@ -343,18 +399,12 @@ const DIRECT_GATHER_GRACE: Duration = Duration::from_secs(10);
 
 /// The direct ladder's budget, counted from the moment our transport-offer
 /// goes out. The WebRTC fallback reaper (`expired_direct`) fires at its end.
-/// rung-1's race always burns the full DIRECT_BUDGET when it can't win (its
-/// acceptor future never self-completes), so with hole-punch enabled the
-/// deadline MUST cover the WHOLE ladder, rung-1 budget + punch budget + QUIC
-/// handshake slack, or the reaper would race WebRTC against an in-flight punch
-/// and the route would be a coin flip. Flag-gated, so rung-1-only timing is
-/// byte-identical.
+/// The hole-punch and the relay race beside rung 1 in one race bounded by
+/// `DIRECT_BUDGET` (extended only on a path that answered, which the reaper
+/// waits for through `answered`), so the ladder is that one budget. It was
+/// `DIRECT_BUDGET + PUNCH_BUDGET + 3 s` while the punch ran after rung 1.
 pub(super) fn direct_ladder_budget() -> Duration {
-    if holepunch::holepunch_enabled() {
-        direct::DIRECT_BUDGET + holepunch::PUNCH_BUDGET + Duration::from_secs(3)
-    } else {
-        direct::DIRECT_BUDGET
-    }
+    direct::DIRECT_BUDGET
 }
 
 /// How long past its deadline the fallback reaper waits for a rung-1 race
@@ -399,6 +449,52 @@ pub struct DirectGathered {
     pub my_srflx: Option<std::net::SocketAddr>,
 }
 
+/// The `relay` candidate in a transport-offer's `addrs`: a JSON entry, like
+/// the same-machine `tcp-localhost` one, so rung-1 (which dials only
+/// `ip:port` entries) never dials it as a direct candidate. `r2r` says the
+/// relay forwards between two of its own allocations (relay to relay).
+pub(super) fn relay_candidate(path: &filament_transport::relay::path::RelayPath) -> String {
+    json!({
+        "type": "relay",
+        "addr": path.relayed().to_string(),
+        "via": path.route_label(),
+        "r2r": path.server.name.relays_to_itself(),
+    })
+    .to_string()
+}
+
+/// The peer's relay candidate from its offer, if it names one of our relay
+/// labels.
+pub(super) fn peer_relay_cand(cands: &[String]) -> Option<filament_transport::relay::leg::PeerRelayCand> {
+    cands.iter().find_map(|c| {
+        let v: Value = serde_json::from_str(c).ok()?;
+        if v["type"] != "relay" {
+            return None;
+        }
+        Some(filament_transport::relay::leg::PeerRelayCand {
+            addr: v["addr"].as_str()?.parse().ok()?,
+            label: filament_transport::relay::servers::parse_route_label(v["via"].as_str()?)?,
+            to_relay: v["r2r"].as_bool().unwrap_or(false),
+        })
+    })
+}
+
+/// The IPs a peer's plain socket may reach our relayed address from: its
+/// offer's host candidates, server-reflexive and server-asserted addresses.
+/// Our allocation permits them (the half-relay shape). Wire data, but a
+/// permission only lets that IP's packets reach a QUIC endpoint that still
+/// authenticates them.
+fn peer_ips(cands: &[String], srflx: Option<&str>, server_public: Option<&str>) -> Vec<std::net::IpAddr> {
+    cands
+        .iter()
+        .map(String::as_str)
+        .chain(srflx)
+        .chain(server_public)
+        .filter_map(|a| a.parse::<std::net::SocketAddr>().ok())
+        .map(|a| a.ip())
+        .collect()
+}
+
 /// Everything `gather_and_offer` needs, owned, so it runs off the loop.
 struct GatherJob {
     context: filament_transport::TransportContext,
@@ -416,7 +512,26 @@ struct GatherJob {
     cancel: Arc<AtomicBool>,
     done: Arc<std::sync::Mutex<Vec<DirectGathered>>>,
     wake: mpsc::UnboundedSender<Ev>,
+    /// The relay leg: the process's allocation pool, when this attempt may relay.
+    /// Its allocation, if ready, rides the first offer; otherwise a re-emit
+    /// carries it once it is (trickle). The offer never waits for it.
+    relay_pool: Option<filament_transport::relay::pool::RelayPool>,
+    /// rung-2: the STUN URLs from the cached `/api/config`, when there is
+    /// one (STUN servers do not expire, unlike TURN credentials), so a punch
+    /// socket's STUN needs no config fetch first.
+    stun_urls: Option<Vec<String>>,
+    /// Rung (d) over QUIC: offer only the relay candidate
+    /// (`DirectPending::relay_only`).
+    relay_only: bool,
 }
+
+/// How long the offer waits for the punch socket's STUN answer once the
+/// candidates are gathered: one STUN round trip on a slow path. Past it the
+/// offer goes without a srflx (no hole-punch this attempt) rather than hold
+/// up a direct dial, whose cold send must not get slower for hole-punching
+/// being on (relay-quic-gates T4). The STUN runs beside the gathering, so on
+/// a normal path it has answered before the candidates are in.
+const SRFLX_AFTER_CANDIDATES: Duration = Duration::from_millis(200);
 
 /// Gather a direct attempt's candidates, report them to the loop, then send
 /// the transport-offer and its re-emits. Runs on its own task: gathering
@@ -438,6 +553,9 @@ async fn gather_and_offer(job: GatherJob) {
         cancel,
         done,
         wake,
+        relay_pool,
+        stun_urls,
+        relay_only,
     } = job;
     // #1 (parallelism): gather the host/public candidates (incl. the
     // /api/whoami HTTP) and the rung-2 STUN srflx CONCURRENTLY. Both are
@@ -446,11 +564,13 @@ async fn gather_and_offer(job: GatherJob) {
     // waits on exactly that offer, so overlapping them shaves a round-trip off
     // every cold connect.
     //
-    // rung-2 (TUNLION_HOLEPUNCH): bind a SECOND raw socket and STUN it so we
-    // can advertise a server-reflexive candidate. This socket is kept RAW
-    // (not handed to quinn), its NAT mapping is the one we'll punch + run
-    // QUIC on if rung-1's host-candidate race fails. STUN failure is graceful:
-    // no srflx is advertised and rung-2 simply won't fire for this peer.
+    // rung-2 (hole-punching, on by default): bind a SECOND raw socket and
+    // STUN it so we can advertise a server-reflexive candidate. This socket
+    // is kept RAW (not handed to quinn), its NAT mapping is the one we'll
+    // punch + run QUIC on, in the race beside rung-1's candidates. STUN
+    // failure, or an answer later than `SRFLX_AFTER_CANDIDATES` past the
+    // candidates, is graceful: no srflx is advertised and rung-2 simply
+    // won't fire for this peer.
     //
     // #237: gather_candidates is the ONE computation of both the candidate
     // set and the server-asserted address adopted into it (Some exactly
@@ -460,6 +580,9 @@ async fn gather_and_offer(job: GatherJob) {
     // No second copy of the rule exists to desynchronize.
     let (cands, server_public, srflx) = match local_cands {
         Some(cands) => (cands, None, None),
+        // Rung (d) over QUIC: no direct candidate, server-asserted address or
+        // srflx; the relay candidate below is the whole offer.
+        None if relay_only => (Vec::new(), None, None),
         None => {
             let srflx_fut = async {
                 #[cfg(feature = "sim")]
@@ -467,16 +590,34 @@ async fn gather_and_offer(job: GatherJob) {
                     return None;
                 }
                 if holepunch::holepunch_enabled() {
-                    gather_srflx(&context, &server).await
+                    gather_srflx(&context, &server, stun_urls).await
                 } else {
                     None
                 }
             };
-            let ((cands, server_public), srflx) =
-                tokio::join!(direct::gather_candidates(&context, &server, port), srflx_fut);
+            let gather = direct::gather_candidates(&context, &server, port);
+            tokio::pin!(srflx_fut, gather);
+            let mut srflx = None;
+            let (cands, server_public) = tokio::select! {
+                g = &mut gather => {
+                    srflx = tokio::time::timeout(SRFLX_AFTER_CANDIDATES, &mut srflx_fut).await.ok().flatten();
+                    g
+                }
+                got = &mut srflx_fut => {
+                    srflx = got;
+                    (&mut gather).await
+                }
+            };
             (cands, server_public, srflx)
         }
     };
+    // The relay leg: the allocation rides this offer only if it is ready now.
+    let mut cands = cands;
+    let mut relay_offered = false;
+    if let Some(path) = relay_pool.as_ref().and_then(|p| p.current()) {
+        cands.push(relay_candidate(&path));
+        relay_offered = true;
+    }
     let (punch_sock, my_srflx) = match srflx {
         Some((sock, srflx)) => (Some(sock), Some(srflx)),
         None => (None, None),
@@ -530,6 +671,10 @@ async fn gather_and_offer(job: GatherJob) {
     if probe {
         offer["probe"] = json!(true);
     }
+    // Rung (d) over QUIC: the peer races only the relay too.
+    if relay_only {
+        offer["relay_only"] = json!(true);
+    }
     let _ = sio
         .emit("signal", json!({ "to": pid, "data": offer.clone() }))
         .await;
@@ -540,16 +685,33 @@ async fn gather_and_offer(job: GatherJob) {
         port,
         my_srflx.map(|s| s.to_string()).unwrap_or_else(|| "-".into())
     ));
-    // Re-send the offer periodically. The L2 initiator (netcat/ssh) subscribes
+    // Re-send the offer periodically. The L2 initiator (nc/ssh) subscribes
     // to the channel AFTER us, so on a late join it can miss BOTH our single
     // fire-once offer AND its own KnownPeer for us (presence delivery is racy),
     // the cross-machine stall. Re-emitting lets it catch a later offer and
     // dial our (reachable) candidates; the initiator only races the FIRST
     // offer it gets, so the extra emits are harmless once linked.
+    //
+    // Trickle: while our allocation is not in the offer, an allocation that
+    // becomes ready re-emits it at once instead of at the next tick, because
+    // the peer's race is already running and its relay leg waits for it.
+    const RE_EMIT: Duration = Duration::from_millis(1200);
     for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let ready = match relay_pool.as_ref().filter(|_| !relay_offered) {
+            Some(pool) => pool.ready_within(RE_EMIT).await,
+            None => {
+                tokio::time::sleep(RE_EMIT).await;
+                None
+            }
+        };
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if let Some(path) = ready {
+            if let Some(addrs) = offer["addrs"].as_array_mut() {
+                addrs.push(json!(relay_candidate(&path)));
+                relay_offered = true;
+            }
         }
         let _ = sio
             .emit("signal", json!({ "to": pid, "data": offer.clone() }))
@@ -562,13 +724,18 @@ async fn gather_and_offer(job: GatherJob) {
 async fn gather_srflx(
     context: &filament_transport::TransportContext,
     server: &str,
+    cached: Option<Vec<String>>,
 ) -> Option<(std::net::UdpSocket, std::net::SocketAddr)> {
-    let cfg = net::fetch_config(context, server).await.ok()?;
-    let stun_urls: Vec<String> = cfg
-        .ice_servers
-        .iter()
-        .flat_map(|s| s.urls.iter().cloned())
-        .collect();
+    let stun_urls: Vec<String> = match cached {
+        Some(urls) => urls,
+        None => net::fetch_config(context, server)
+            .await
+            .ok()?
+            .ice_servers
+            .iter()
+            .flat_map(|s| s.urls.iter().cloned())
+            .collect(),
+    };
     // #3 (parallelism): race ALL configured STUN servers so a slow/dead one
     // never stalls gathering (the offer the initiator waits on).
     let stun_addrs = holepunch::stun_server_addrs(&stun_urls);
@@ -649,6 +816,19 @@ impl RetiredAttempt {
 /// and unauthenticated, which a finished version would have to answer first.
 const LOCAL_TCP_TRANSPORT: bool = false;
 
+
+/// Does a live link already serving `pid` make another direct attempt for this
+/// intent a duplicate? A Normal dial always yields to a live link; a Fleet
+/// dial yields only to a live DIRECT link (a WebRTC fallback still needs the
+/// fleet direct path); a Probe or Promote deliberately dials alongside one.
+fn live_link_blocks_direct(intent: DirectIntent, live: bool, direct: bool) -> bool {
+    live
+        && match intent {
+            DirectIntent::Normal => true,
+            DirectIntent::Fleet => direct,
+            DirectIntent::Probe | DirectIntent::Promote => false,
+        }
+}
 
 impl Conn {
     /// Hold a WebRTC offer or candidate that cannot be answered yet because our
@@ -864,6 +1044,7 @@ impl Conn {
         let mut pending = self.direct_pending.remove(pid)?;
         pending.cancel.store(true, Ordering::Relaxed);
         self.retire_attempt(pid, pending.attempt, pending.race_task.take());
+        self.answer_upgrade_handoff(pid, false);
         Some(pending)
     }
 
@@ -1191,9 +1372,50 @@ impl Conn {
     /// when an authenticated connection wins (Ev::DirectReady). Idempotent per
     /// peer (a second call while pending is a no-op). The peer's own
     /// transport-offer (Ev::TransportOffer) drives the race.
-    pub async fn start_direct(&mut self, pid: &str, name: &str, secret: &str) {
-        self.start_direct_inner(pid, name, secret, DirectIntent::Normal)
+    pub async fn start_direct(&mut self, pid: &str, secret: &str) {
+        // The dial is keyed by the pair secret; the record that holds it
+        // gives the label the handshake and the link show.
+        let Some(name) = self.label_for_secret(secret) else {
+            self.log.debug(&format!("direct: no record holds the pair secret for {pid}; not dialed"));
+            return;
+        };
+        self.start_direct_inner(pid, &name, secret, DirectIntent::Normal)
             .await
+    }
+
+    /// Dial again the device a link was bound to: the binding it was born with
+    /// (`Link::expected_secret`), which is a pairing's (label, pair secret) or,
+    /// for a same-owner sibling met on the fleet channel, the fleet label and
+    /// the fleet rendezvous secret. No record holds the second, so it goes the
+    /// fleet way; every re-dial of a held binding (heartbeat Down, a wedged
+    /// link's rebuild, a ladder rung) asks this, so a sibling's direct path
+    /// comes back the way it was made.
+    pub(super) async fn redial_direct(&mut self, pid: &str, binding: &(String, String)) {
+        if is_fleet_binding(&binding.0) {
+            self.start_direct_fleet(pid, &binding.1).await;
+        } else {
+            self.start_direct(pid, &binding.1).await;
+        }
+    }
+
+    /// The name a dial of the held `binding` goes by. A fleet binding is
+    /// dialled under the fleet label: no record holds the fleet rendezvous
+    /// secret, so looking it up among the pairings finds nothing. A pairing is
+    /// dialled under the label of the record that holds its secret (None when
+    /// no record does: the store dropped it). Every dial of a held binding asks
+    /// this, with the whole binding, never the secret alone.
+    pub(super) fn dial_name_for_binding(&self, binding: &(String, String)) -> Option<String> {
+        if is_fleet_binding(&binding.0) {
+            Some(FLEET_LINK_NAME.to_string())
+        } else {
+            self.label_for_secret(&binding.1)
+        }
+    }
+
+    /// The label of the record that holds pair secret `secret`: from the
+    /// event's store view when one is set, else the host. Display only.
+    pub(crate) fn label_for_secret(&self, secret: &str) -> Option<String> {
+        self.store_devices().into_iter().find(|(_, s)| s == secret).map(|(n, _)| n)
     }
 
     /// Dial a same-owner device met on the fleet channel. There is no pair
@@ -1213,16 +1435,29 @@ impl Conn {
     /// probe so the winner posts `Ev::DirectUpgradeReady` (verify-before-upgrade)
     /// rather than clobbering the serving relay link. A no-op if a probe is
     /// already in flight for this peer.
-    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, name: &str, secret: &str) {
+    ///
+    /// `binding` is the one this probe dials: the link's, or the fleet dial the
+    /// probe holds. Its name says how it is dialled (`dial_name_for_binding`);
+    /// a fleet binding carried onto a link (a cooldown hint that cancelled a
+    /// pending fleet dial, `accept_transport_hint`) is still a fleet dial.
+    ///
+    /// Answers what it did (`ProbeArm`); only `fire_upgrade_probe` calls it,
+    /// and sets the prober's schedule from that answer.
+    pub(super) async fn start_upgrade_probe(&mut self, pid: &str, binding: &(String, String)) -> ProbeArm {
+        let Some(name) = self.dial_name_for_binding(binding) else {
+            return ProbeArm::NoRecord;
+        };
+        let name = name.as_str();
+        let secret = binding.1.as_str();
         // A probe must not re-arm a binding the store dropped or a pid whose
         // current authorization was revoked. The relay path stays serving.
         if self.intent_blocked(pid, Some(&(name.to_string(), secret.to_string()))) {
             self.resil.upgrade_probe.remove(pid);
-            return;
+            return ProbeArm::Blocked;
         }
         // A probe already in flight (its own DirectPending), don't double-dial.
         if self.direct_pending.contains_key(pid) {
-            return;
+            return ProbeArm::InFlight;
         }
         // A standby is already connected and being verified: its pending was
         // consumed when it won, so the check above cannot see it. The peer's
@@ -1236,20 +1471,39 @@ impl Conn {
             .get(pid)
             .is_some_and(|u| u.standby.is_some())
         {
-            return;
+            return ProbeArm::Verifying;
         }
         self.start_direct_inner(pid, name, secret, DirectIntent::Probe)
             .await;
         // Capture the upstream attempt and authorization BEFORE any readiness can
         // arrive; the probe token is an authorization identity, never inferred
         // from a ready.
-        if let Some(pending) = self.direct_pending.get(pid) {
-            let attempt = pending.attempt;
-            let auth = pending.auth.clone();
-            if let Some(probe) = self.resil.upgrade_probe.get_mut(pid) {
-                probe.token = Some(attempt);
-                probe.auth = Some(auth);
-            }
+        let Some(pending) = self.direct_pending.get(pid).filter(|p| p.probe) else {
+            // The dial path armed nothing (direct off for this session, the
+            // peer cut, a hint that holds back every dial, ...).
+            return ProbeArm::Refused;
+        };
+        let attempt = pending.attempt;
+        let auth = pending.auth.clone();
+        if let Some(probe) = self.resil.upgrade_probe.get_mut(pid) {
+            probe.token = Some(attempt);
+            probe.auth = Some(auth);
+        }
+        ProbeArm::Armed
+    }
+
+    /// Fire an upgrade probe for `pid` over `binding`, and set the prober's
+    /// schedule from what the probe did: the one way a probe is started. A
+    /// probe that armed nothing backs the prober off as a failed one does
+    /// (`mark_probe_failed`), so a due probe is never a silent no-op that
+    /// comes due again on the next pass.
+    pub(super) async fn fire_upgrade_probe(&mut self, pid: &str, binding: &(String, String)) {
+        let arm = self.start_upgrade_probe(pid, binding).await;
+        if !arm.running() && self.resil.upgrade_probe.contains_key(pid) {
+            self.log.debug(&format!(
+                "tunlion: UPGRADE-PROBE for {pid} armed nothing ({arm:?}), backing off"
+            ));
+            self.mark_probe_failed(pid);
         }
     }
 
@@ -1262,6 +1516,25 @@ impl Conn {
         self.local_listener = Some(Arc::new(listener));
         self.local_port = Some(port);
         port
+    }
+
+    /// The relay leg's allocation pool for a new direct attempt: started (once) here,
+    /// from the cached `/api/config` when there is one. None for a
+    /// same-machine peer, under `--no-relay`, or in the simulator.
+    pub(super) fn relay_pool_for(&self, is_local: bool) -> Option<filament_transport::relay::pool::RelayPool> {
+        if is_local || self.host.relay_forbidden() {
+            return None;
+        }
+        #[cfg(feature = "sim")]
+        if self.transport_context.direct_backend().is_some() {
+            return None;
+        }
+        let cached = super::builds::lock_ice(&self.builds.ice_cache)
+            .cfg
+            .clone()
+            .map(|(_, cfg)| filament_transport::relay::servers::relay_servers(&cfg.ice_servers));
+        self.direct.relay_pool.start(self.transport_context.clone(), self.server.clone(), cached);
+        Some(self.direct.relay_pool.clone())
     }
 
     /// No intent tears down a live link here. `Promote` (after PAKE) dials
@@ -1279,12 +1552,21 @@ impl Conn {
         intent: DirectIntent,
     ) {
         let probe = intent == DirectIntent::Probe;
+        // Rung (d) over QUIC: a probe the stall ladder armed to race only the
+        // relay (`UpgradeProbe::relay_only`).
+        let relay_only = probe && self.resil.upgrade_probe.get(pid).is_some_and(|u| u.relay_only);
         // Gate on the per-session flag, not the bare env check: the L2/ssh
         // acceptor (`up --shell`) sets `direct_ok` true even with the env unset,
         // so it answers the initiator's transport-offer (rung-1 direct-QUIC over
         // the reachable host candidate) instead of building a colliding WebRTC
         // peer that glares with the initiator's offer.
         if !self.direct_ok {
+            return;
+        }
+        if self.peer_is_cut(pid) {
+            self.log.debug(&format!(
+                "direct: not dialling {pid}: frozen or removed in access store"
+            ));
             return;
         }
         // Browser peers announced `direct:false` before their SDP. There is no
@@ -1311,12 +1593,18 @@ impl Conn {
         if matches!(intent, DirectIntent::Normal | DirectIntent::Fleet)
             && !self.resil.relay_committed.contains(pid)
         {
-            if let Some(until) = self.direct_cooldown_for(pid, Some(name)) {
+            if let Some(until) = self.direct_cooldown_for(pid, Some(secret)) {
                 // Returns false (no commitment, direct stays first) when this
                 // session cannot run the prober that is the only way back.
-                // The hint to the peer goes out from the relay-committed
-                // branch below, which every dial of a committed sid takes.
-                self.commit_flap_cooldown(pid, until);
+                // The commitment itself tells the peer (`send_cooldown_hint`
+                // inside `commit_flap_cooldown`), however its link to this
+                // sid was built.
+                self.commit_flap_cooldown(pid, until).await;
+                if intent == DirectIntent::Fleet {
+                    if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
+                        up.fleet_dial = Some((name.to_string(), secret.to_string()));
+                    }
+                }
             }
         }
         if !probe && self.resil.relay_committed.contains(pid) {
@@ -1340,32 +1628,20 @@ impl Conn {
                 if intent == DirectIntent::Normal {
                     self.note_binding(pid, (name.to_string(), secret.to_string()));
                 }
-                // Built from the roster entry, which carries the peer's uid:
-                // the pair-proof MAC is keyed on both uids, so a link built
-                // from a bare `{id, name}` fails it on BOTH ends (measured in
-                // the #892 gate). The arrival paths file the entry before
-                // dialling for that reason; the bare form is the last resort.
-                let info = self
-                    .roster
-                    .get(pid)
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "id": pid, "name": name }));
+                // Built from the roster entry only (`roster_info_to_build`).
+                let Some(info) = self.roster_info_to_build(pid) else {
+                    self.log.debug(&format!(
+                        "  not rebuilding toward {pid}: its sid is not in the roster (it left)"
+                    ));
+                    return;
+                };
                 if let Err(e) = self.establish_as(info, None).await {
                     self.log.debug(&format!("  re-establish for {pid} failed: {e}"));
-                }
-                // A re-dial of a sid already committed by a running cooldown:
-                // tell the peer again, so a peer that is not cooling (a fresh
-                // daemon) goes straight to WebRTC instead of paying its direct
-                // budget on every re-dial.
-                if self.resil.flap_committed.contains(pid)
-                    && self.direct_cooldown_for(pid, Some(name)).is_some()
-                {
-                    self.send_cooldown_hint(pid).await;
                 }
                 // The link is rebuilt for a committed pid: give it its
                 // prober back (the tick dropped the entry with the old link),
                 // no earlier than a running flap cooldown's end.
-                let until = self.direct_cooldown_for(pid, Some(name));
+                let until = self.direct_cooldown_for(pid, Some(secret));
                 self.rearm_committed_prober(pid, until);
             }
             return;
@@ -1435,7 +1711,9 @@ impl Conn {
         // bypasses on purpose (it dials ALONGSIDE the serving relay link and
         // never touches `links`, so it cannot disturb an establish it did not
         // create).
-        if intent == DirectIntent::Normal && self.has_live_transport(pid) {
+        let live = self.has_live_transport(pid);
+        let direct = self.links.get(pid).is_some_and(|l| l.direct);
+        if live_link_blocks_direct(intent, live, direct) {
             return; // already linked via a live transport
         }
 
@@ -1522,10 +1800,13 @@ impl Conn {
         let cancel_emitter = Arc::new(AtomicBool::new(false));
         let attempt = net::AttemptId::next();
         self.next_gen += 1;
+        // The auth domain follows the binding being dialled: a probe of a
+        // fleet sibling is a fleet dial, as its link was made.
+        let fleet = intent == DirectIntent::Fleet || (intent == DirectIntent::Probe && is_fleet_binding(name));
         let auth = match intent {
-            DirectIntent::Fleet => DirectAuth::fleet(self.next_gen),
             DirectIntent::Promote => DirectAuth::ephemeral(self.next_gen),
-            DirectIntent::Normal | DirectIntent::Probe => {
+            _ if fleet => DirectAuth::fleet(self.next_gen),
+            DirectIntent::Normal | DirectIntent::Probe | DirectIntent::Fleet => {
                 DirectAuth::device(self.next_gen, name, secret)
             }
         };
@@ -1542,7 +1823,7 @@ impl Conn {
                 attempt,
                 auth,
                 race_task: None,
-                fleet: intent == DirectIntent::Fleet,
+                fleet,
                 lan: false,
                 ephemeral: intent == DirectIntent::Promote,
                 secret: (name.to_string(), secret.to_string()),
@@ -1559,8 +1840,11 @@ impl Conn {
                 peer_server_public: None,
                 server_public_dialed: Arc::new(AtomicBool::new(false)),
                 answered: Arc::new(AtomicBool::new(false)),
+                refused: Default::default(),
                 probe,
                 cancel: cancel_emitter.clone(),
+                peer_relay: Default::default(),
+                relay_only,
             },
         );
         self.direct.direct_gathering
@@ -1583,6 +1867,12 @@ impl Conn {
             cancel: cancel_emitter,
             done: self.direct.direct_gathered.clone(),
             wake: self.tx.clone(),
+            relay_pool: self.relay_pool_for(is_local),
+            relay_only,
+            stun_urls: super::builds::lock_ice(&self.builds.ice_cache)
+                .cfg
+                .as_ref()
+                .map(|(_, cfg)| cfg.ice_servers.iter().flat_map(|s| s.urls.iter().cloned()).collect()),
         }));
     }
 
@@ -1667,9 +1957,13 @@ impl Conn {
             }
             return;
         }
+        let probe_standby = self.probe_winner_is_standby(pid);
         let Some(p) = self.direct_pending.get_mut(pid) else {
             return;
         };
+        // The relay leg: a re-emitted offer may carry the peer's relay candidate the
+        // first one did not (trickle).
+        p.peer_relay.note(peer_relay_cand(&peer_cands));
         if p.racing {
             return;
         }
@@ -1686,6 +1980,7 @@ impl Conn {
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
         let server_public_dialed = p.server_public_dialed.clone();
         let answered = p.answered.clone();
+        let refused = p.refused.clone();
         p.peer_server_public = peer_server_public;
         // #237 (mixed-fleet): a peer running an older build (no `proto` >= 2 in
         // its offer) gets a clear sentence instead of a hang or a mismatch. The
@@ -1708,9 +2003,18 @@ impl Conn {
         // A post-PAKE promotion's winner must not clobber the serving WebRTC
         // link either: it is a standby for the make-before-break handoff, and
         // every loop that promotes routes this event to the same stash.
-        let standby = is_probe || (p.ephemeral && self.promote.entries.contains_key(pid));
+        let standby = (is_probe && probe_standby)
+            || (p.ephemeral && self.promote.entries.contains_key(pid));
         // rung-2: hand the punch socket + peer's srflx to the chained ladder.
         let punch_sock = p.punch_sock.take();
+        // The relay leg: our allocation and the peer's relayed address.
+        let relay_pool = self.direct.relay_pool.clone();
+        let peer_relay = p.peer_relay.clone();
+        let relay_peer_ips = peer_ips(&peer_cands, peer_srflx.as_deref(), p.peer_server_public.as_deref());
+        // Rung (d) over QUIC: the race dials no direct candidate and punches
+        // nothing (`DirectPending::relay_only`).
+        let relay_only = p.relay_only;
+        let peer_cands = if relay_only { Vec::new() } else { peer_cands };
         let peer_srflx_addr = peer_srflx
             .as_deref()
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
@@ -1764,10 +2068,36 @@ impl Conn {
                     }
                 }
             }
-            // rung-1: direct-dial QUIC over host candidates. The answerer role is
-            // derived inside the race from both endpoint identity tuples, so the
-            // connector and offer-receiver cannot drift via caller literals.
-            if let Some(t) = direct::race_connect(
+            // rung-1: direct-dial QUIC over host candidates, with the punched
+            // socket and the relay raced beside them (design 4.4, 8.10): the
+            // relay ranks below every direct connection, so direct wins
+            // whenever it works, and a relayed link is up a grace after it
+            // authenticates instead of after rung 1's whole budget. The answerer role is derived inside the
+            // race from both endpoint identity tuples, so the connector and
+            // offer-receiver cannot drift via caller literals.
+            let mut legs = Vec::new();
+            // rung-2: UDP hole-punch, as a leg of the same race (design 8.10).
+            // Only with a punch socket bound and a peer srflx to punch toward;
+            // on failure (e.g. symmetric NAT) the other legs decide.
+            if holepunch::holepunch_enabled() && !relay_only {
+                if let (Some(sock), Some(peer_srflx)) = (punch_sock, peer_srflx_addr) {
+                    // TRACE, direct/hole-punch detail.
+                    log.trace(&format!("tunlion: hole-punching to {peer_srflx} beside the direct candidates"));
+                    legs.push(holepunch::leg(sock, peer_srflx, log.clone()));
+                }
+            }
+            // An upgrade probe looks for a direct path beside a link that is
+            // already relayed: a relay leg would only win it back. A
+            // relay-only probe (rung d) races nothing else.
+            if relay_pool.started() && (!is_probe || relay_only) {
+                legs.extend(filament_transport::relay::leg::race_legs(
+                    relay_pool,
+                    peer_relay,
+                    relay_peer_ips,
+                    direct::DIRECT_BUDGET,
+                ));
+            }
+            if let Some((t, route)) = direct::race_connect_legs(
                 &context,
                 ep,
                 peer_cands,
@@ -1778,57 +2108,25 @@ impl Conn {
                 peer_uid.clone(),
                 my_id.clone(),
                 tx.clone(),
+                "direct-quic",
                 exchange,
                 peer_claimed,
                 server_public_dialed.clone(),
                 answered.clone(),
+                refused.clone(),
+                legs,
             )
             .await
             {
-                direct::test_setup_delay().await;
-                t.announce(&tx, |t| mk(pid_s, t, "direct-quic"));
+                if !crate::route_kind::RouteKind::is_relay(route) {
+                    direct::test_setup_delay().await;
+                }
+                t.announce(&tx, |t| mk(pid_s, t, route));
                 return;
             }
             // Lost: nothing is owed any more, so the reaper falls back on its
             // next tick instead of waiting out the backstop.
             answered.store(false, Ordering::Relaxed);
-            // rung-2: UDP hole-punch, then rung-1's QUIC race over the punched
-            // socket. Only fires with the flag on, a punch socket bound, and a
-            // peer srflx to punch toward. On failure (e.g. symmetric NAT) we fall
-            // through to the WebRTC step-down via the per-tick reaper.
-            if holepunch::holepunch_enabled() {
-                if let (Some(sock), Some(peer_srflx)) = (punch_sock, peer_srflx_addr) {
-                    // TRACE, direct/hole-punch detail.
-                    log.trace(&format!(
-                        "tunlion: rung-1 failed, attempting hole-punch to {peer_srflx}"
-                    ));
-                    if let Some(t) = holepunch::connect(
-                        &context,
-                        sock,
-                        peer_srflx,
-                        &secret,
-                        pid_s.clone(),
-                        attempt,
-                        my_uid.clone(),
-                        peer_uid.clone(),
-                        my_id.clone(),
-                        tx.clone(),
-                        exchange,
-                        // The punched race dials ONLY the srflx, never the
-                        // claimed server-asserted address, so it cannot set the
-                        // flag that would let the fallback name that address.
-                        None,
-                        server_public_dialed.clone(),
-                        log.clone(),
-                    )
-                    .await
-                    {
-                        direct::test_setup_delay().await;
-                        t.announce(&tx, |t| mk(pid_s, t, "holepunched"));
-                        return;
-                    }
-                }
-            }
             // On None the per-tick reaper handles the WebRTC fallback at deadline.
         });
         if let Some(pending) = self.direct_pending.get_mut(pid) {
@@ -1843,43 +2141,86 @@ impl Conn {
     /// open race). Only fires for a peer we are actually serving on relay
     /// (`relay_committed` + a live link) and only when the prober is enabled and
     /// relay isn't forbidden, otherwise the probe offer is ignored.
-    pub async fn answer_upgrade_probe(&mut self, pid: &str) {
+    ///
+    /// What the answer dials with is the link's pair binding, or, for a fleet
+    /// sibling (a certified device of the owner, never paired here), the fleet
+    /// name and rendezvous secret `fleet_rv` that the dispatch layer holds,
+    /// kept on the probe and never written onto the link. A fleet link counts
+    /// only once its hello proved a device key. This is the answering half of
+    /// the same rule `tick_upgrade_prober` applies to this end's own probes: a
+    /// plain fleet dial is held back by the peer's cooldown hint, so without
+    /// the probe the answer armed nothing and the peer's probe timed out every
+    /// cycle (#892 gate F4-F6).
+    pub async fn answer_upgrade_probe(&mut self, pid: &str, fleet_rv: Option<&str>, relay_only: bool) {
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
         if !self.links.contains_key(pid) {
             return;
         }
+        // The peer's stall ladder moves our direct link to the relay (rung d
+        // over QUIC): answer with a relay-only probe of our own, so both ends
+        // race only the relay and replace the link through the upgrade's
+        // make-before-break.
+        if relay_only {
+            self.arm_relay_rescue(pid);
+        }
         // #892: this end's own flap cooldown holds for answers too; the
         // peer's prober backs off and asks again once it has ended.
         if self.direct_cooldown_for(pid, None).is_some() {
             return;
         }
-        if !self.resil.relay_committed.contains(pid) {
+        // The link's pairing, when its binding is one. A fleet binding on the
+        // link (carried from a fleet dial a cooldown hint cancelled) is not.
+        let pairing = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .filter(|b| !is_fleet_binding(&b.0));
+        // A fleet link's dial: the fleet binding it carries, else the fleet
+        // rendezvous secret, and only once its hello proved a device key.
+        let fleet_dial = self.links.get(pid).and_then(|l| {
+            let proved = l.identity_binding == BindingStrength::Proven && l.identity_device_pub.is_some();
+            if !proved || pairing.is_some() {
+                return None;
+            }
+            l.expected_secret
+                .clone()
+                .or_else(|| fleet_rv.map(|rv| (FLEET_LINK_NAME.to_string(), rv.to_string())))
+        });
+        // Our link to it is a relayed QUIC link: answer as a prober of our
+        // own, with no commitment (a re-dial still races direct first).
+        self.arm_relayed_upgrade(pid);
+        if !self.served_on_relay(pid) {
             // The peer is serving us on WebRTC and probing for direct (its own
             // ladder escalated, or its #892 flap cooldown ended), but this end
             // never committed. Join its upgrade: without our transport-offer
             // the simultaneous-open race cannot complete, and the peer would
             // probe forever. Same commitment and verify window as our own.
-            // Only over a link whose pair-proof verified (`verified_name`):
-            // a binding alone is a hypothesis, and a peer that never proved
-            // it must not be able to commit us, again and again, by probing.
+            // Only over a link whose identity is proven: a pair link whose
+            // pair-proof verified (`verified_name`), or a fleet link whose
+            // hello proved a device key. A binding alone is a hypothesis, and
+            // a peer that never proved it must not be able to commit us, again
+            // and again, by probing.
             let joinable = self.upgrade_eligible()
                 && self.links.get(pid).is_some_and(|l| {
                     !l.direct
-                        && l.expected_secret.is_some()
-                        && l.verified_name.is_some()
                         && l.transport.as_ref().is_some_and(|t| !t.is_dead())
+                        && ((pairing.is_some() && l.verified_name.is_some()) || fleet_dial.is_some())
                 });
             if !joinable {
                 return;
             }
             self.resil.relay_committed.insert(pid.to_string());
-            self.resil
+            let up = self
+                .resil
                 .upgrade_probe
                 .entry(pid.to_string())
-                .or_insert_with(super::stall::UpgradeProbe::armed)
-                .joined = true;
+                .or_insert_with(super::stall::UpgradeProbe::armed);
+            up.joined = true;
+            if up.fleet_dial.is_none() {
+                up.fleet_dial = fleet_dial.clone();
+            }
             self.log.debug(&format!(
                 "tunlion: UPGRADE-JOIN peer={pid}: answering the peer's direct probe beside our WebRTC link"
             ));
@@ -1887,9 +2228,13 @@ impl Conn {
         if self.direct_pending.contains_key(pid) {
             return; // our own probe is already in flight, its race will consume the offer
         }
-        let known = self.links.get(pid).and_then(|l| l.expected_secret.clone());
-        if let Some((name, secret)) = known {
-            self.start_upgrade_probe(pid, &name, &secret).await;
+        let known = self
+            .links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .or_else(|| self.resil.upgrade_probe.get(pid).and_then(|u| u.fleet_dial.clone()));
+        if let Some(binding) = known {
+            self.fire_upgrade_probe(pid, &binding).await;
         }
     }
 
@@ -1959,7 +2304,14 @@ impl Conn {
                 host: self.host.clone(),
             },
         );
+        self.note_link_open(pid, "the daemon's warm link filed");
         true
+    }
+
+    pub(super) fn refuse_direct_adoption(&mut self, pid: &str, t: Arc<dyn Transport>) -> DirectAdoption {
+        self.notify_path_refusal(pid, t, super::PathRefusal::DirectAdoption, true, None);
+        self.answer_upgrade_handoff(pid, false);
+        DirectAdoption::Rejected
     }
 
     /// Create the Link for a direct connection that won the race. `peer: None`
@@ -1970,15 +2322,13 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no source identity"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         };
         let Some(attempt) = t.attempt_id() else {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: transport has no attempt identity"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         };
         // Exact already-owned duplicate: same attempt and same transport Arc.
         if let Some(existing) = self.links.get(pid) {
@@ -1990,57 +2340,50 @@ impl Conn {
                 {
                     return DirectAdoption::Duplicate;
                 }
-                t.force_close();
-                return DirectAdoption::Rejected;
+                return self.refuse_direct_adoption(pid, t);
             }
         }
         if self.direct.retired_attempts.contains_key(&attempt) {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt retired"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         }
         // LAN ownership is carried by the reservation `lan_glue::seed_lan`
         // creates from LanEvent::Linked. It is an ordinary pending here, so
         // adoption matches and consumes only that exact reservation. A LAN
         // ready with no reservation fails closed like every other route.
         // Validate attempt ownership BEFORE reading pending state or mutating
-        // any state. A promotion-held standby is the only no-pending owner.
-        if let Some(pending) = self.direct_pending.get(pid) {
-            if pending.attempt != attempt {
+        // any state. The pending is the only record of which secret
+        // authenticated this transport (device, fleet, ceremony or LAN), so an
+        // attempt without its pending is refused: nothing else may stand in
+        // for it, least of all a name the peer chose. A promotion keeps its
+        // ephemeral pending until this adoption consumes it.
+        match self.direct_pending.get(pid) {
+            Some(pending) if pending.attempt == attempt => {}
+            Some(_) => {
                 self.log.debug(&format!(
                     "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: ready attempt does not match pending"
                 ));
-                t.force_close();
-                return DirectAdoption::Rejected;
+                return self.refuse_direct_adoption(pid, t);
             }
-        } else if !self
-            .promote.entries
-            .get(pid)
-            .is_some_and(|promotion| promotion.attempt == Some(attempt))
-        {
-            self.log.debug(&format!(
-                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no attempt ownership"
-            ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            None => {
+                self.log.debug(&format!(
+                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: no pending for this attempt"
+                ));
+                return self.refuse_direct_adoption(pid, t);
+            }
         }
         // Final side-effect-free authorization gate BEFORE any promotion or link
         // mutation. Unknown provenance fails closed. A revoked old device binding
         // cannot be laundered through a surviving pending or promotion, while a
         // newer same-pid re-pair proven by the current store survives.
-        let auth = self
-            .direct_pending
-            .get(pid)
-            .map(|pending| pending.auth.clone())
-            .or_else(|| self.promote.entries.get(pid).and_then(|promotion| promotion.auth.clone()));
+        let auth = self.direct_pending.get(pid).map(|pending| pending.auth.clone());
         if !self.direct_attempt_authorized(pid, attempt, auth.as_ref()) {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt authorization revoked"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         }
         // A live DIRECT primary with a different attempt is not replaceable
         // through this path. Installing only the new epoch while keeping the old
@@ -2065,8 +2408,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: live primary attempt is different"
             ));
-            t.force_close();
-            return DirectAdoption::Rejected;
+            return self.refuse_direct_adoption(pid, t);
         }
         // A promotion handed over (make-before-break): retire the serving
         // WebRTC link in the same step that installs its successor below, so
@@ -2092,64 +2434,35 @@ impl Conn {
             }
         }
         let lan = route == filament_transport::lan::ROUTE_LAN;
-        let pend = self.take_pending_for_adoption(pid, attempt);
+        // Ownership above guarantees the pending: what authenticated this
+        // transport is read from it, never inferred.
+        let Some(pend) = self.take_pending_for_adoption(pid, attempt) else {
+            return self.refuse_direct_adoption(pid, t);
+        };
         // Only a DEVICE binding may key workers, exactly as the upgrade path
         // does. Deriving this from `pending.secret` handed a fleet rendezvous
         // secret (or an ephemeral ceremony secret) a worker key it must never
         // have.
-        let tkey = pend.as_ref().and_then(|pending| pending.auth.transport_key());
+        let tkey = pend.auth.transport_key();
         // Keep the exact device reservation for revocation/dedup. A fleet LAN
         // reservation carries no device binding; its shared RV must never be
         // stored here as one.
-        let lan_device_binding = pend.as_ref().and_then(|pending| {
-            if pending.auth.domain == DirectAuthDomain::Lan {
-                pending.auth.device_binding.clone()
-            } else {
-                None
-            }
-        });
-        // Read the fleet flag BEFORE the secret moves out of the pending.
-        //
-        // FAIL SAFE WITH NO PENDING. Only the DIALER holds a `DirectPending`, so
-        // `unwrap_or(false)` meant the ACCEPTING side of a fleet dial was born
-        // `trusted: true` + OwnerDevice, which is the exact escalation the Fleet
-        // intent exists to prevent, reachable by anyone holding the fleet secret.
-        // It was caught live: a device whose transfer grant had been REVOKED still
-        // delivered a file, because the acceptor had granted it owner-equivalence
-        // at link birth.
-        //
-        // With no pending we cannot see which secret authenticated the MAC, so we
-        // infer from what we know: a peer we hold a PAIR secret for is a paired
-        // device (only it could have produced that MAC); anything else, while we
-        // have a fleet secret at all, is treated as a fleet link and stays
-        // untrusted until `fleet-hello` names it.
-        let fleet = match pend.as_ref() {
-            Some(p) => {
-                let stale_device_binding = p.auth.domain == DirectAuthDomain::Device
-                    && self.store_fleet_rv_present()
-                    && !p.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
-                        !secret.is_empty()
-                            && !self.store_record_revoked(name)
-                            && self.store_devices().iter().any(|(n, held)| {
-                                n.eq_ignore_ascii_case(name) && held == secret
-                            })
-                    });
-                p.fleet || stale_device_binding
-            }
-            None => {
-                let claimed = self
-                    .roster
-                    .get(pid)
-                    .and_then(|v| v["name"].as_str().map(str::to_string))
-                    .unwrap_or_default();
-                let paired = !claimed.is_empty()
-                    && !self.store_record_revoked(&claimed)
-                    && self.store_devices()
-                        .iter()
-                        .any(|(n, secret)| !secret.is_empty() && n.eq_ignore_ascii_case(&claimed));
-                self.store_fleet_rv_present() && !paired
-            }
+        let lan_device_binding = if pend.auth.domain == DirectAuthDomain::Lan {
+            pend.auth.device_binding.clone()
+        } else {
+            None
         };
+        // Read the fleet flag BEFORE the secret moves out of the pending.
+        let stale_device_binding = pend.auth.domain == DirectAuthDomain::Device
+            && self.store_fleet_rv_present()
+            && !pend.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
+                !secret.is_empty()
+                    && !self.store_secret_revoked(secret)
+                    && self.store_devices().iter().any(|(n, held)| {
+                        n.eq_ignore_ascii_case(name) && held == secret
+                    })
+            });
+        let fleet = pend.fleet || stale_device_binding;
         // A code-path promotion is authenticated by the one-time ceremony
         // secret, which the transfer DISCARDS. On WebRTC that peer is an
         // untrusted link that must be asked for consent; the direct link that
@@ -2158,11 +2471,8 @@ impl Conn {
         // the race (gate 15 measured it the moment same-host promotion started
         // working), and `trusted` is also what admits `pair-intro`, l2 and
         // mount opens. It keeps the trust the WebRTC link had: none.
-        let ephemeral = pend.as_ref().is_some_and(|p| p.ephemeral);
-        let (name, secret) = match pend {
-            Some(p) => p.secret,
-            None => ("peer".to_string(), String::new()),
-        };
+        let ephemeral = pend.ephemeral;
+        let (name, secret) = pend.secret;
         let info = self
             .roster
             .get(pid)
@@ -2197,7 +2507,7 @@ impl Conn {
                 lan_binding.as_ref(),
                 &devices,
                 &self.builds.revoked_bindings,
-                &|n: &str| self.store_record_revoked(n),
+                &|secret: &str| self.store_secret_revoked(secret),
             )
             .map(str::to_string)
         } else {
@@ -2214,6 +2524,7 @@ impl Conn {
         // ownership change; fresh workers arrive through the normal Adopted
         // follow-up.
         let _existing_generation = self.links.get(pid).map(|l| l.generation).unwrap_or(0);
+        let mut retiring = None;
         if let Some(existing) = self.links.get_mut(pid) {
             // A new primary attempt owns a new worker epoch. Old workers were
             // authorized only by the replaced primary, so they must neither
@@ -2225,17 +2536,41 @@ impl Conn {
             for worker in old_workers {
                 worker.force_close();
             }
-            if !existing.direct
-                || existing
-                    .transport
-                    .as_ref()
-                    .map(|t2| t2.is_dead())
-                    .unwrap_or(true)
-            {
-                // A live WebRTC predecessor is not the adopted direct
-                // transport. Retaining it while installing the direct source
-                // drops the incoming connection and leaves a hybrid link.
-                existing.transport = Some(t);
+            // The transport this adoption displaces is retired, not dropped:
+            // a warm send already riding it moves onto the direct path at a
+            // frame boundary while the peer still reads the old path.
+            match existing.transport.take() {
+                Some(old) if !Arc::ptr_eq(&old, &t) => {
+                    retiring = Some(super::stall::RetiringLink {
+                        transport: Some(old),
+                        peer: existing.peer.take(),
+                        direct: existing.direct,
+                        direct_route: existing.direct_route.clone(),
+                        transport_id: existing.transport_id,
+                        generation: existing.generation,
+                        source: existing.source,
+                        attempt: existing.attempt,
+                        identity_binding: existing.identity_binding,
+                        identity_state: existing.identity_state,
+                    });
+                    existing.carry_transport(t.clone());
+                }
+                Some(old) => existing.transport = Some(old),
+                None => {
+                    existing.carry_transport(t.clone());
+                    // A WebRTC attempt that never connected lost the race to
+                    // this direct connection, which both ends adopt alike: it
+                    // is closed here, by each end's own adoption, instead of
+                    // connecting late and running a link key exchange that no
+                    // link uses (both ends waited it out and each recorded a
+                    // refusal for it).
+                    if let Some(loser) = existing.peer.take() {
+                        tokio::spawn(async move {
+                            loser.mark_closed();
+                            loser.close().await;
+                        });
+                    }
+                }
             }
             existing.direct = true;
             existing.direct_route = route.to_string();
@@ -2256,9 +2591,9 @@ impl Conn {
             // "shell not granted".
             if !ephemeral && !fleet {
                 existing.trusted = true;
-                if let Some((n, _)) = &expected_secret {
+                if let Some((n, s)) = &expected_secret {
                     let view = crate::conn::slot_view(&self.store_view);
-                    crate::identity::name_paired_link(existing, n, view.as_deref());
+                    crate::identity::name_paired_link(existing, n, s, view.as_deref());
                 }
             }
             if lan {
@@ -2307,7 +2642,8 @@ impl Conn {
                 // delegated record gets its ceiling.
                 existing.trusted = true;
                 let view = crate::conn::slot_view(&self.store_view);
-                crate::identity::name_paired_link(existing, n, view.as_deref());
+                let lan_secret = lan_binding.as_ref().and_then(|b| b.device.as_ref()).map(|(_, s)| s.clone()).unwrap_or_default();
+                crate::identity::name_paired_link(existing, n, &lan_secret, view.as_deref());
                 existing.principal_kind = PrincipalKind::OwnerDevice;
             } else if lan_untrusted {
                 // A fleet reservation, or a binding the store no longer holds:
@@ -2316,6 +2652,12 @@ impl Conn {
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
             }
+            // The secret and the reservation this link is paired by are in
+            // place before its identity resolves: the record is found by them.
+            if expected_secret.is_some() {
+                existing.expected_secret = expected_secret.clone();
+            }
+            existing.lan_binding = lan_binding.clone();
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if existing
                 .identity_device_pub
@@ -2323,20 +2665,14 @@ impl Conn {
                 .chain(prior_key)
                 .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
-                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                refusal.annotate(&mut f);
-                self.drop_link_after_refusal(pid, f);
+                self.cut_link(pid, None);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
-            if expected_secret.is_some() {
-                existing.expected_secret = expected_secret;
-            }
-            // Unconditional: a non-LAN replacement must not inherit a stale LAN
-            // reservation, and a LAN replacement keeps (or clears, for fleet)
-            // its exact device binding.
-            existing.lan_binding = lan_binding.clone();
+            // (`expected_secret` and `lan_binding` were set above, before the
+            // identity resolved. Unconditional for the reservation: a non-LAN
+            // replacement must not inherit a stale LAN one, and a LAN
+            // replacement keeps, or clears for fleet, its exact device binding.)
         } else {
             // Mesh reuse: spawn accept loop before t moves into Link.
             direct::spawn_mesh_accept(pid.to_string(), &t, self.tx.clone());
@@ -2347,7 +2683,7 @@ impl Conn {
                     info,
                     name,
                     uid,
-                    transport: Some(t),
+                    transport: Some(t.clone()),
                     workers: vec![],
                     generation,
                     source,
@@ -2393,6 +2729,7 @@ impl Conn {
                     host: self.host.clone(),
                 },
             );
+            self.note_link_open(pid, "mesh link reused");
         }
         if lan_pair_name.is_some() {
             // Resolve now, not at the later ready event: a delegated (invited)
@@ -2406,18 +2743,22 @@ impl Conn {
                 .and_then(|l| l.identity_device_pub)
                 .is_some_and(|dk| self.is_peer_cut(&dk))
             {
-                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                refusal.annotate(&mut f);
-                self.drop_link_after_refusal(pid, f);
+                self.cut_link(pid, None);
                 self.discard_held(pid, "peer is frozen or removed");
                 return DirectAdoption::Rejected;
             }
         }
         // Replay anything the standby buffered before adoption. The tags remain,
         // so a second replacement still rejects them at the handler gate.
+        if let Some(old) = retiring {
+            self.retire_replaced_path(pid, old, t.clone());
+        }
+        self.answer_upgrade_handoff(pid, true);
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
+        // A relayed QUIC link is a way-station: it moves to direct when a
+        // direct path appears (step 3b).
+        self.arm_relayed_upgrade(pid);
         DirectAdoption::Adopted { attempt, tkey }
     }
 
@@ -2555,7 +2896,39 @@ impl Conn {
     /// attempts stay pending and are returned by the next call. Also drops any
     /// pending whose Link already exists. LAN reservations are the exception:
     /// they have no signaling peer, so expiry retires them without a fallback.
+    /// Hold each refusal a direct race met (`DirectPending::refused`) as the
+    /// peer's, under the name its link or roster entry gives it, else the name
+    /// its binding dialed. A refused handshake meets the same peer on every
+    /// attempt, so it is held, like a refused link key exchange (`on_pc_state`).
+    fn hold_direct_refusals(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let refused: Vec<(String, String, (String, String))> = self
+            .direct_pending
+            .iter()
+            .filter_map(|(pid, p)| {
+                let why = p.refused.lock().expect("refusal slot").take()?;
+                Some((pid.clone(), why, p.secret.clone()))
+            })
+            .collect();
+        for (pid, why, binding) in refused {
+            let owner = self.refusal_owner(&pid, Some(&binding));
+            let dialed = binding.0;
+            let link = self.links.get(&pid);
+            let name = link
+                .map(|l| crate::conn::refused_name(l, &pid))
+                .or_else(|| self.roster.get(&pid).and_then(|v| v["name"].as_str()).map(str::to_string))
+                .unwrap_or(dialed);
+            let uid = self.roster.get(&pid).and_then(|v| v["uid"].as_str());
+            let held = crate::conn::HeldRefusal::on(link, uid, why, now, None).owned_by(owner);
+            self.hold_refusal(name, held);
+        }
+    }
+
     pub fn expired_direct(&mut self) -> Vec<(String, Value, (String, String))> {
+        self.hold_direct_refusals();
         let now = Instant::now();
         // A hold outlives its direct pending only until the build that takes
         // it. One whose pending ended (fallback, retirement, revocation) with no
@@ -2600,6 +2973,7 @@ impl Conn {
         for pid in expired_lan {
             if let Some(pending) = self.direct_pending.remove(&pid) {
                 self.retire_attempt(&pid, pending.attempt, pending.race_task);
+                self.answer_upgrade_handoff(&pid, false);
             }
             self.log.debug(&format!(
                 "tunlion: LAN reservation for {pid} expired; no WebRTC fallback"
@@ -2629,6 +3003,7 @@ impl Conn {
         for pid in expired.into_iter().take(per_call) {
             if let Some(mut p) = self.direct_pending.remove(&pid) {
                 self.retire_attempt(&pid, p.attempt, p.race_task.take());
+                self.answer_upgrade_handoff(&pid, false);
                 let info = self
                     .roster
                     .get(&pid)
@@ -2672,13 +3047,12 @@ impl Conn {
         // upgrade cutover consuming it.
         // A promotion's pending is EXCLUDED too: it coexists with the serving
         // WebRTC link by design (make-before-break), and its adoption needs it.
-        // A FLEET pending is excluded while its link is still unproven for the
-        // same reason: a fleet-secret WebRTC link exposes no channel binding, so
-        // it can never carry the certificate proof a one-shot dialer must present.
-        // Reaping the direct race here retired the only attempt that could ever
-        // verify that dialer, and adopt_direct then refused the late but valid
-        // QUIC connection as `attempt retired`. The pending still dies at its
-        // deadline (the two filters above/below never leave it parked).
+        // A FLEET pending is excluded while its race is inside budget for the
+        // same reason: a fleet-proven WebRTC link can coexist with the direct
+        // attempt the peer is still adopting, and reaping the pending here made
+        // `adopt_direct` refuse that valid DirectReady as `no pending for this
+        // attempt`. The pending still dies at its deadline (the filters above
+        // and here never leave it parked).
         let linked: Vec<String> = self
             .direct_pending
             .iter()
@@ -2686,10 +3060,10 @@ impl Conn {
                 if p.probe || self.promote.entries.contains_key(*pid) {
                     return false;
                 }
-                let Some(link) = self.links.get(*pid) else {
+                if self.links.get(*pid).is_none() {
                     return false;
-                };
-                !(p.fleet && !link.fleet_proven() && now < p.deadline)
+                }
+                !(p.fleet && now < p.deadline)
             })
             .map(|(pid, _)| pid.clone())
             .collect();
@@ -2697,5 +3071,23 @@ impl Conn {
             let _ = self.take_direct_pending(&pid);
         }
         fell_back
+    }
+}
+
+#[cfg(test)]
+mod live_link_blocks_direct_tests {
+    use super::{DirectIntent, live_link_blocks_direct};
+
+    /// A live direct link stops a duplicate Fleet dial, while a WebRTC
+    /// fallback still lets Fleet arm its direct path; Normal still yields to
+    /// any live link and Probe/Promote still dial alongside it.
+    #[test]
+    fn a_live_direct_link_stops_a_duplicate_fleet_dial() {
+        assert!(live_link_blocks_direct(DirectIntent::Fleet, true, true));
+        assert!(!live_link_blocks_direct(DirectIntent::Fleet, true, false));
+        assert!(!live_link_blocks_direct(DirectIntent::Fleet, false, true));
+        assert!(live_link_blocks_direct(DirectIntent::Normal, true, false));
+        assert!(!live_link_blocks_direct(DirectIntent::Probe, true, true));
+        assert!(!live_link_blocks_direct(DirectIntent::Promote, true, true));
     }
 }

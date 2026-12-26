@@ -106,9 +106,11 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    and that includes a `forward` to a loopback target. A port the device
    relays from its overlay address to such a service (`tl expose`) is the same
    question: `expose <port> --peer a,b` publishes the port and grants exactly
-   the devices it names (`mine` names the owner's own devices, `all`
-   everyone; with no `--peer` it asks at a terminal and refuses elsewhere,
-   and a port saved before that rule stays everyone), and `unexpose`
+   the devices it names (`mine` is every live member of the owner's mesh,
+   owner-enrolled or key-joined, decided when a packet arrives, so a device
+   that joins later reaches it; with no
+   `--peer` it asks at a terminal and refuses elsewhere, and a port saved
+   before that rule is `mine`), and `unexpose`
    revokes those grants. The one exception: a
    device that may open a shell there (a shell grant, or a passkey exception
    for shell, with the same end) may also connect to its localhost ports,
@@ -177,7 +179,7 @@ primary-device key is a passkey like any other, so a passkey on the phone or a
 second Mac ranks 2 too; "primary" names the device you work from, not a rule);
 owner keys rank 1.
 
-- **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
+- **No attestation.** `owner add --passkey HEX` accepts any P-256 public key. The
   rank-2 claim assumes you register hardware keys that need your presence (a
   secure enclave behind Touch ID, a phone passkey, a security key), not a
   software key from a file.
@@ -194,9 +196,9 @@ owner keys rank 1.
   deciding tier poison the key: it counts for nothing. No hash or arrival
   order decides. A key that only other keys declared counts once it declares
   itself. So an enrolment either has the new key sign its own declaration
-  (`owner add-device` on the device that holds it) or is approved with the
+  (`owner add` on the device that holds it) or is approved with the
   phrase (a key the phrase declares needs none); adding a key that is not on
-  this device (`owner add-passkey <HEX>`, `owner add-device --public-key`)
+  this device (`owner add --passkey <HEX>`, `owner add --public-key`)
   therefore asks for the phrase, and refuses any other signer. A key's own
   declaration decides only where it agrees with a live key that added it, so
   it never moves itself off the device its adder named. An owner key
@@ -250,7 +252,7 @@ the phrase, and the phrase and the other passkeys cannot be touched.
 **The primary-device key on macOS.** The Mac's key is a P-256 key in the
 Secure Enclave, created and used by a small helper installed beside the CLI. It
 is a passkey like any other: rank 2, held on that Mac, no protocol change.
-`tunlion owner add-passkey` with no key on macOS creates it (one phrase entry,
+`tunlion owner add --passkey` with no key on macOS creates it (one phrase entry,
 because adding a credential is a credential add) and records the key's own
 declaration with one touch. After that, every routine owner action on that Mac
 asks "Confirm with Touch ID? [Y/n]" before the owner key and the phrase.
@@ -438,9 +440,11 @@ What should your devices be able to do with each other?
 
 **Groups** ("groups" in the UI, `tag` in the CLI) are created on demand, never
 built in, suggested once when useful (at the 4th device: [Make a group] [Not
-now]; "Not now" is final). A device can be in several groups. "Everyone" means
-the devices enrolled with owner proof; key-joined devices are only in their
-key's groups.
+now]; "Not now" is final). A device can be in several groups. "Everyone"
+(the `all` grantee on rules) means every live member of the mesh: devices
+enrolled with owner proof and devices joined with a join key. Key-joined
+devices belong only to the key's groups and stay explicit-only for network
+reach (section 9).
 
 ```
 Who can do what
@@ -637,10 +641,12 @@ devices only once you approve it.
     revocation, or an owner removal or freeze (of it or of its recorder). A
     record dated ahead of the receiver's clock is refused. Cross-member
     liveness (signed "heard" attestations) is not gossiped yet.
-- **Scope.** Key-joined devices belong only to the key's groups: not to
-  Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
-  never count as "heard from the mesh", and get no history gossip. A key never
-  carries owner powers. CI runners are just key-joined devices.
+- **Scope.** Key-joined devices belong only to the key's groups and not to
+  the owner-enrolled mesh group: they never count as "heard from the mesh",
+  and get no history gossip. They are explicit-only peers for network reach
+  (rule 6), while the owner's default files grant (`all`) covers them like
+  owner-enrolled devices. A key never carries owner powers. CI runners are
+  just key-joined devices.
 - **The token** is about 35 characters: `tlk_` plus, in base58, an 8-byte key
   ID and a 16-byte secret. The full signed `AuthKey` record lives in the mesh
   and is gossiped like any object; no server holds it. It carries the groups,

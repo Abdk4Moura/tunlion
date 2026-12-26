@@ -407,7 +407,9 @@ impl RecvLoop<'_> {
         // sender keeps streaming into the parked sid is refused explicitly
         // by the unknown-sid close. With NO inbound transfer in flight this
         // side is the sender (verdict-edge emission): propose via the ladder.
-        if !had_inbound {
+        // A peer with no link has nothing to propose on (a repeat of the
+        // orphaned-transfer park finds its streams already parked).
+        if !had_inbound && conn.links.contains_key(&pid) {
             let rung = conn.correct_stall(&pid).await;
             log.debug(&format!("  outbound stall proposal for {pid}: rung {rung:?}"));
         }

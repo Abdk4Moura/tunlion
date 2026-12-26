@@ -20,6 +20,8 @@ fn world() -> World {
     World {
         own_mesh: "M".into(),
         device_groups: Default::default(),
+        names: Default::default(),
+        group_names: Default::default(),
         listening: Default::default(),
         interfaces: Default::default(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],
@@ -47,7 +49,7 @@ fn base() -> Vec<Object> {
     for d in ["mac", "pop", "dvps"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
-    objs.push(Object::Grant(Grant {
+    objs.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::All,
         verb: GrantVerb::Use(Verb::Files),

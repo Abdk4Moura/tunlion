@@ -52,6 +52,10 @@ pub enum WintunFailure {
     Other,
 }
 
+pub use crate::mesh::{
+    host_overlay_mode, host_platform, overlay_mode, KernelRights, OverlayPlatform, OverlayPreference,
+};
+
 /// Marker in the load error: neither trusted location has a wintun.dll.
 pub const WINTUN_DLL_ABSENT: &str = "wintun.dll not found next to tunlion.exe or in System32";
 /// Marker in the adapter error: Windows refused because the process is not
@@ -177,7 +181,13 @@ mod tests {
         );
         assert_eq!(classify_wintun_failure("TUNSETIFF: Operation not permitted"), None);
     }
+
 }
+
+// Adopt an already-open TUN descriptor (Android VpnService, and testable on
+// any Unix host). Platform-independent bare-IP framing on top of AsyncFd.
+#[cfg(unix)]
+mod fd;
 
 // Userspace (zero-privilege) overlay backend. Platform-independent (pure smoltcp,
 // no OS device). Selected by l3.rs when there is no kernel TUN.
@@ -187,7 +197,7 @@ pub use netstack::{NetstackListener, NetstackStream, NetstackTun};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{add_addr, add_route, del_route, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, KernelTun};
+pub use linux::{add_addr, add_route, del_route, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::raise_net_admin_ambient;
 
@@ -196,8 +206,10 @@ mod macos;
 // The macOS network helper's protocol and policy. Pure parts compile (and are
 // tested) everywhere; the socket and utun shell is macOS-only.
 pub mod utun_helper;
+#[cfg(unix)]
+pub mod label_record;
 #[cfg(target_os = "macos")]
-pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, set_mesh_dns, KernelTun};
+pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, set_mesh_dns, set_mesh_dns_async, KernelTun};
 
 #[cfg(target_os = "macos")]
 pub async fn open_kernel_tun_async(requested: &str, cidr: &str, mtu: u32) -> anyhow::Result<KernelTun> {
@@ -239,9 +251,26 @@ pub async fn add_addr_async(cidr: &str, dev: &str) -> anyhow::Result<()> {
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
-pub use android::{add_addr, add_route, del_route, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, KernelTun};
+pub use android::{add_addr, add_route, clear_vpn_fd, del_route, ensure_net_admin_for_l3, install_vpn_fd, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::{add_addr, add_route, del_route, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, KernelTun};
+pub use windows::{add_addr, add_route, del_route, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
+
+/// Does a separate process (the macOS network helper) hand this daemon its
+/// kernel device, rather than the daemon creating it with its own rights?
+#[cfg(target_os = "macos")]
+pub fn device_from_helper() -> bool {
+    !macos::is_root()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn device_from_helper() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", target_os = "windows")))]
+pub fn kernel_rights() -> KernelRights {
+    KernelRights::Unavailable
+}

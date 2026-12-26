@@ -165,7 +165,8 @@ pub async fn finalize_incoming(
     }
     drop(inc.file);
     let final_path = unique_path(dir, rename_to.unwrap_or(&inc.name));
-    if let Err(e) = tokio::fs::rename(&inc.part_path, &final_path).await {
+    let (part_path, renamed_to) = (inc.part_path.clone(), final_path.clone());
+    if let Err(e) = crate::sim_rt::run_io(move || std::fs::rename(part_path, renamed_to)).await {
         log.say(&log.paint(
             Tone::Dim,
             &format!(
@@ -175,7 +176,8 @@ pub async fn finalize_incoming(
         ));
         return Ok(false);
     }
-    let _ = tokio::fs::remove_file(dir.join(format!("{}.part.meta", inc.name))).await;
+    let meta_path = dir.join(format!("{}.part.meta", inc.name));
+    let _ = crate::sim_rt::run_io(move || std::fs::remove_file(meta_path)).await;
     let recvd = inc.received.load(Ordering::Relaxed);
     let ok = recvd == inc.size;
     inc.bar.done(recvd);
@@ -314,7 +316,3 @@ pub async fn finish_swept_stdout(
     Ok(())
 }
 
-/// The inbox marker the daemon writes beside its pidfile.
-pub fn daemon_inbox_marker() -> PathBuf {
-    PathBuf::from("up.inbox")
-}

@@ -5,6 +5,10 @@
 #   linux-peer   the owner. Kernel L3 (sudo) and a probe server shared on its
 #                overlay port 8766: it serves a token and, on request, runs
 #                curl from Linux to a port on the Mac's overlay address.
+#                A second daemon in a network namespace there is a device
+#                that is NOT the owner's (a group-key member, no overlay
+#                route): the Mac's inbound checks use it as the peer that must
+#                not get in, since the owner's own devices need no expose.
 #   macos        installs the helper with `up --install --yes`, runs the daemon
 #                as the normal user, and asserts the utun handoff, curl to the
 #                peer over the utun, the inbound gate (allowed, denied, and the
@@ -26,6 +30,17 @@ on:
       - "crates/filament-peerloop/src/dns.rs"
       - "crates/filament-peerloop/src/l3/names_svc.rs"
       - "cli/src/platform/utun_helper.rs"
+      - "cli/src/exec_recv.rs"
+      - "cli/src/up_logs.rs"
+      - "crates/filament-peerloop/src/l3/**"
+      - "crates/filament-peerloop/src/recv/**"
+      - "crates/filament-peerloop/src/conn/**"
+      - "crates/filament-peerloop/src/mesh.rs"
+      - "crates/filament-peerloop/src/host.rs"
+      - "cli/src/platform/**"
+      - "cli/tests/overlay-chaos-gates.sh"
+      - "cli/tests/lib/backend.sh"
+      - "cli/tests/lib/wait_log.sh"
       - "scripts/macos-utun-helper-*.sh"
       - ".github/workflows/macos-utun-helper.yml"
   push:
@@ -50,6 +65,41 @@ jobs:
   changes:
     if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
+
+  linux-overlay-chaos:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: overlay-chaos-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: overlay-chaos-linux-
+      - name: Build the CLI (debug)
+        run: cargo build --locked -p tunlion --bin tunlion
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - name: Overlay chaos (SIGKILL + live remote child + second address owner)
+        run: sudo env "PATH=$PATH" "TUNLION_TEST_VENV=$(command -v python3)" bash cli/tests/overlay-chaos-gates.sh "$PWD/target/debug/tunlion" "$PWD/backend" "$PWD/overlay-chaos-evidence"
+      - name: Linux chaos evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlay-chaos-linux-${{ github.run_id }}
+          path: overlay-chaos-evidence
+          if-no-files-found: warn
+          retention-days: 14
 
   linux-peer:
     needs: changes
@@ -127,7 +177,9 @@ jobs:
         with:
           name: macos-utun-invite-${{ github.run_id }}
           path: ${{ runner.temp }}/invite
-      - name: Helper acceptance (install, handoff, L3 arms, security, uninstall)
+      # Existing macOS helper acceptance now includes the chaos arms, so no
+      # separate macOS job is needed here.
+      - name: Helper acceptance (install, handoff, L3 arms, security, chaos, uninstall)
         run: bash scripts/macos-utun-helper-acceptance.sh "$PWD/target/debug/tunlion" "$RUNNER_TEMP/mac" "$RUNNER_TEMP/invite"
       - name: Results
         if: always()

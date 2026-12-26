@@ -22,14 +22,38 @@ use std::time::{Duration, Instant};
 #[allow(dead_code, unused_imports)]
 #[path = "../../../cli/src/api_types.rs"]
 pub mod api_types;
+/// The one version order, from the one shared file.
+pub mod version_order {
+    pub use crate::api_types::Version;
+}
 
 pub use api_types::API_VERSION;
 
+pub mod access;
 pub mod answer;
 pub mod grants;
 pub mod length;
 pub mod request_ux;
 pub mod which_cli;
+
+/// Text another device chose (its name, its mesh name, its groups), made
+/// safe to draw: control and format characters (escapes, carriage returns,
+/// bidi overrides and isolates, zero-width marks) removed, trimmed, at most
+/// 64 characters. The core's `own_enrol::claimed_name` rule. A name that
+/// needed cleaning is addressed by its cleaned form, so it fails safe (no
+/// such device) rather than reaching a look-alike. Pure.
+pub fn safe_text(raw: &str) -> String {
+    clean_line(raw).chars().take(64).collect()
+}
+
+/// A line the CLI said (a refusal, a rule's sentence), with the same
+/// characters removed as [`safe_text`] but never cut short: a refusal is
+/// said in full. Pure.
+pub fn clean_line(raw: &str) -> String {
+    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
+    cleaned.trim().to_string()
+}
 
 /// A CLI sentence made fit to draw: any run of 16 or more hex digits (a whole
 /// device key, as `pending --json` summaries carry them, or the 20-digit key

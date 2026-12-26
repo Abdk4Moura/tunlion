@@ -2,7 +2,7 @@
 //! comes from the shared PAKE proof and AgreementEngine, never a device label.
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
-use filament_peerloop::access::{AccessSpec, AgreementEngine, AgreementSnapshot, AgreementState, AuthenticatedReview, Lifetime, ProvenPeer};
+use filament_peerloop::access::{AccessSpec, AgreementEngine, AgreementSnapshot, AgreementState, AuthenticatedReview, Lifetime, ProvenPeer, Revision};
 use filament_peerloop::l2::{Mux, OpenOutcome, serve_stream};
 use filament_peerloop::send::ceremony::{Ceremony, TemporaryBinding, TemporaryRole};
 use serde_json::{Value, json};
@@ -59,7 +59,7 @@ impl Session {
         session.host_spec = Some(spec);
         session.lifetime = lifetime;
         session.claim_expires = claim_expires;
-        let engine = AgreementEngine::new(local, crate::devices_load().into_iter().map(|(name, _)| name));
+        let engine = AgreementEngine::new(local, crate::devices_store::paired_labels());
         // Root at a terminal, told "as root" in the review: the terminal is root's.
         if crate::access_ui::this_host_serves_root_terminal() {
             engine.allow_root_terminal();
@@ -279,9 +279,18 @@ impl Session {
                 bound_snapshot(&payload["snapshot"])?;
                 let snapshot: AgreementSnapshot = serde_json::from_value(payload["snapshot"].clone())?;
                 let signature = signature(&payload)?;
-                let review = match &self.review {
+                let revision = match &self.review {
                     Some(previous) => previous.review_revision(snapshot, signature, crate::identity::now_secs())?,
-                    None => ceremony.review_temporary_offer(snapshot, signature, local, crate::identity::now_secs())?,
+                    None => Revision::Review(ceremony.review_temporary_offer(snapshot, signature, local, crate::identity::now_secs())?),
+                };
+                let review = match revision {
+                    Revision::Review(review) => review,
+                    Revision::Lapsed => {
+                        // Revoke here and stay: the host's end closes the agreement
+                        // and needs this side's receipt.
+                        self.shutdown().await;
+                        return Ok(());
+                    }
                 };
                 self.folder_controls = None;
                 if !review.snapshot().spec.shell { self.terminal = None; }
@@ -484,7 +493,7 @@ impl Session {
                 }
             }
             "l2-close" => {
-                if let Some(sid) = filament_peerloop::l2::wire_sid(&payload) { mux.on_close(sid, payload["err"].as_str()).await; }
+                if let Some(sid) = filament_peerloop::l2::wire_sid(&payload) { mux.on_close(sid, filament_peerloop::refusal::Refused::from_close(&payload)).await; }
             }
             // Transport liveness probe (see Conn::link_alive). It carries no
             // grant and is never answered with authority; ignoring it keeps a
@@ -544,23 +553,20 @@ impl Session {
 
     async fn advance_end(&mut self, conn: &crate::conn::Conn, pid: &str) -> bool {
         let transport = self.mux.as_ref().map(|mux| mux.transport());
-        let connected = matches!(
-            conn.link_liveness(pid),
-            filament_peerloop::link_manager::liveness::Liveness::Up { .. }
-        );
+        let connected = end_link_connected(conn.link_liveness(pid));
         let step = self.end_exchange.poll(std::time::Instant::now(), connected);
-        let mut failed = false;
+        let deadline = self.end_exchange.deadline();
+        let mut unsent = None;
         for message in step.messages {
-            let Some(transport) = &transport else { failed = true; break; };
             let frame = json!({"type":message.wire(),"v":1,"id":self.binding.offer_id});
-            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), transport.send_control(&frame)).await, Ok(Ok(()))) {
-                failed = true;
-                break;
-            }
+            let sent = send_end_frame(transport.as_ref(), &frame, deadline).await;
+            if sent != EndSend::Sent { unsent = Some(sent); break; }
         }
-        let outcome = step.outcome.or_else(|| if failed {
-            self.end_exchange.poll(std::time::Instant::now(), false).outcome
-        } else { None });
+        let failed = unsent.is_some();
+        // Late: the deadline has passed, so the exchange times out. Closed: the link is gone.
+        let outcome = step.outcome.or_else(|| unsent.and_then(|sent| {
+            self.end_exchange.poll(std::time::Instant::now(), connected && sent != EndSend::Closed).outcome
+        }));
         let Some(outcome) = outcome else { return false; };
         if !failed {
             if let Some(mux) = &self.mux { drain_final_control(mux).await; }
@@ -579,6 +585,94 @@ impl Session {
         self.review_cancel.store(true, Ordering::Release);
         if let Some(thread) = self.review_thread.take() { let _ = thread.join(); }
         self.review_result = None;
+    }
+}
+
+/// Does the link still carry the end exchange? Everything short of Down: a
+/// link that missed a heartbeat (Suspect, a busy box or a Wi-Fi blip) comes
+/// back by itself, and ending the exchange as "peer disconnected" on it threw
+/// away a receipt that was already on its way.
+fn end_link_connected(verdict: filament_peerloop::link_manager::liveness::Liveness) -> bool {
+    verdict.usable_for_continuity()
+}
+
+/// What became of one end-exchange frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndSend {
+    Sent,
+    /// Still pending at the exchange's deadline: the exchange times out.
+    Late,
+    /// The transport refused it: the link is gone.
+    Closed,
+}
+
+/// Send one end-exchange frame. How long a send takes says nothing about the
+/// link: a busy box can take seconds, and calling that a disconnect threw away
+/// a receipt on its way. So a slow send waits, up to the exchange's own
+/// deadline, and only the transport refusing the frame (or having none) is
+/// Closed. Whether the peer is gone is the link's state, never a send's latency.
+async fn send_end_frame(transport: Option<&Arc<dyn filament_transport::net::Transport>>, frame: &Value,
+    deadline: Option<std::time::Instant>) -> EndSend {
+    let Some(transport) = transport else { return EndSend::Closed; };
+    let send = transport.send_control(frame);
+    let sent = match deadline {
+        Some(deadline) => tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), send).await,
+        None => Ok(send.await),
+    };
+    match sent {
+        Ok(Ok(())) => EndSend::Sent,
+        Ok(Err(_)) => EndSend::Closed,
+        Err(_) => EndSend::Late,
+    }
+}
+
+#[cfg(test)]
+mod end_link_tests {
+    use super::{EndSend, end_link_connected, send_end_frame};
+    use filament_peerloop::link_manager::liveness::Liveness;
+    use filament_transport::net::Transport;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A control lane that takes `delay` per send, or refuses it (closed).
+    struct Lane { delay: Duration, closed: bool }
+    #[async_trait::async_trait]
+    impl Transport for Lane {
+        async fn send_control(&self, _msg: &Value) -> anyhow::Result<()> {
+            if self.closed { anyhow::bail!("transport closed"); }
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        async fn flush(&self) -> anyhow::Result<()> { Ok(()) }
+        fn max_payload(&self) -> usize { 64 * 1024 }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+    fn lane(delay_ms: u64, closed: bool) -> Arc<dyn Transport> { Arc::new(Lane { delay: Duration::from_millis(delay_ms), closed }) }
+
+    #[tokio::test]
+    async fn a_slow_end_send_waits_within_the_exchange_and_only_a_closed_link_is_a_disconnect() {
+        let frame = json!({"type":"access-end","v":1,"id":"x"});
+        let budget = Some(Instant::now() + Duration::from_secs(5));
+        // A busy box: the send takes longer than a second, well inside the budget.
+        assert_eq!(send_end_frame(Some(&lane(1_500, false)), &frame, budget).await, EndSend::Sent, "a slow send is not a disconnect");
+        // The transport refusing the frame is the link's own state.
+        assert_eq!(send_end_frame(Some(&lane(0, true)), &frame, budget).await, EndSend::Closed);
+        assert_eq!(send_end_frame(None, &frame, budget).await, EndSend::Closed);
+        // A send still pending at the exchange's deadline stops there, and is
+        // late (the exchange times out), not a disconnect.
+        let started = Instant::now();
+        let near = Some(started + Duration::from_millis(300));
+        assert_eq!(send_end_frame(Some(&lane(10_000, false)), &frame, near).await, EndSend::Late);
+        assert!(started.elapsed() < Duration::from_secs(2), "the wait is bounded by the exchange deadline");
+    }
+
+    #[test]
+    fn a_suspect_link_still_carries_the_end_exchange_and_only_down_ends_it() {
+        assert!(end_link_connected(Liveness::Up { rtt_ms: 5 }));
+        assert!(end_link_connected(Liveness::Suspect), "a missed heartbeat is not a disconnect");
+        assert!(!end_link_connected(Liveness::Down));
     }
 }
 
@@ -740,7 +834,7 @@ async fn read_folder(snapshot: &AgreementSnapshot, request: &crate::folder_acces
             .map_err(|_| anyhow!("folder endpoint activation timed out"))?.map_err(|_| anyhow!("folder activation channel closed"))?;
         let frame = match outcome {
             OpenOutcome::Opened(frame) => frame,
-            OpenOutcome::Refused(reason) => bail!("folder endpoint refused: {}", crate::access_ui::terminal_label(&reason)),
+            OpenOutcome::Refused(reason) => bail!("folder endpoint refused: {}", crate::access_ui::terminal_label(&reason.reason)),
             OpenOutcome::ClosedWithoutAck => bail!("folder endpoint closed without activation"),
         };
         let caps = filament_peerloop::mount_proto::parse_mount_caps(frame["caps"].clone())?;
@@ -800,9 +894,9 @@ async fn reconcile_services(endpoints: &mut Vec<Endpoint>, snapshot: &AgreementS
                                 Ok(Ok(OpenOutcome::Opened(_))) => serve_stream(mux, sid, socket, pipe, true, None, None, None).await,
                                 outcome => {
                                     let reason = match outcome {
-                                        Ok(Ok(OpenOutcome::Refused(reason))) => reason,
-                                        Ok(Ok(OpenOutcome::ClosedWithoutAck)) => "host closed without activation".into(),
-                                        _ => "host did not acknowledge activation".into(),
+                                        Ok(Ok(OpenOutcome::Refused(reason))) => reason.reason,
+                                        Ok(Ok(OpenOutcome::ClosedWithoutAck)) => "host closed without activation".to_string(),
+                                        _ => "host did not acknowledge activation".to_string(),
                                     };
                                     crate::render::temp_service_failed(&crate::access_ui::terminal_label(&reason));
                                     mux.drop_stream(sid).await;
@@ -924,8 +1018,8 @@ mod tests {
         let (_pipe, generation) = mux.register_access_stream(sid).await.unwrap();
         let ack = mux.arm_open_ack(sid).await;
         pending.lock().await.insert(sid, PendingOpen { generation, revision: 1, resource: "service-0".into(), kind: OpenKind::Tcp });
-        mux.on_close(sid, Some("target refused")).await;
-        assert!(matches!(ack.await.unwrap(), OpenOutcome::Refused(reason) if reason == "target refused"));
+        mux.on_close(sid, Some(filament_peerloop::refusal::Refused::plain("target refused"))).await;
+        assert!(matches!(ack.await.unwrap(), OpenOutcome::Refused(reason) if reason.reason == "target refused"));
         let payload = json!({"type":"l2-open-ack","sid":sid});
         assert!(!complete_open_ack(&mux, &pending, &snapshot, true, sid, &payload).await);
         let (_pipe, next_generation) = mux.register_access_stream(sid).await.unwrap();

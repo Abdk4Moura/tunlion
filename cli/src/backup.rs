@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 
 pub async fn backup_cmd(
     server: &str,
-    peer: &str,
+    peer: &crate::device_names::DeviceAddr,
     source: &str,
     dest: &str,
     excludes: Vec<String>,
@@ -49,7 +49,7 @@ pub async fn backup_cmd(
     }
 
     // Build the ssh command for rsync -e.
-    let peer_name = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
+    let peer_name = crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names());
     let mut ssh_cmd = crate::platform::command("ssh");
     for opt in crate::l2::NO_PROMPT_SSH_OPTS {
         ssh_cmd.arg("-o").arg(opt);
@@ -70,13 +70,7 @@ pub async fn backup_cmd(
     } else {
         // L2 fallback: add ProxyCommand.
         let exe = std::env::current_exe()?;
-        let exe = exe.to_string_lossy();
-        let mut proxy = format!("{exe} --server {server}");
-        if relay {
-            proxy.push_str(" --relay");
-        }
-        proxy.push_str(&format!(" forward {peer_name}:{} --stdio", info.rport));
-        ssh_cmd.arg("-o").arg(format!("ProxyCommand={proxy}"));
+        ssh_cmd.arg("-o").arg(crate::l2::ssh_proxy_command(&exe, server, relay, peer_name, info.rport));
         dest_token = format!("{}@{}", info.login, info.host);
     }
 
@@ -96,7 +90,7 @@ pub async fn backup_cmd(
     cmd.arg(source);
     cmd.arg(format!("{dest_token}:{dest}"));
 
-    crate::render::backup_starting(source, peer, dest);
+    crate::render::backup_starting(source, &peer, dest);
     let status = crate::l2::status_watching_auth(&mut cmd);
     match status {
         Ok(s) if s.code == 0 => {
@@ -107,7 +101,7 @@ pub async fn backup_cmd(
             let code = s.code;
             if code == 255 && info.took_fast_path && !s.auth_refused {
                 // Retry with fresh bootstrap.
-                crate::render::reauthenticating(peer);
+                crate::render::reauthenticating(&peer);
                 let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                 let mut cmd = crate::platform::command("rsync");
                 cmd.arg("-avz");
@@ -132,11 +126,7 @@ pub async fn backup_cmd(
                     dest_token = d;
                 } else {
                     let exe = std::env::current_exe()?;
-                    let exe = exe.to_string_lossy();
-                    let mut proxy = format!("{exe} --server {server}");
-                    if relay { proxy.push_str(" --relay"); }
-                    proxy.push_str(&format!(" forward {peer_name}:{} --stdio", retry.rport));
-                    ssh_cmd.arg("-o").arg(format!("ProxyCommand={proxy}"));
+                    ssh_cmd.arg("-o").arg(crate::l2::ssh_proxy_command(&exe, server, relay, peer_name, retry.rport));
                     dest_token = format!("{}@{}", retry.login, retry.host);
                 }
                 let ssh_args: Vec<String> = ssh_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();

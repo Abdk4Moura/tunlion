@@ -10,7 +10,9 @@ Policy:
       change would start, is gated by the shared `changes` job in the fail-open
       shape (`!cancelled()` and `needs.changes.outputs.rust != 'false'`), or is
       dispatch-only. A workflow whose trigger path filter already excludes a
-      browser-only change needs no gate.
+      browser-only change needs no gate. The browser gates' known-device job
+      is the exception: it builds the CLI it tests against from the same
+      commit as the browser, so it must run on a browser-only change too.
   (b) A workflow that provides a required check has no trigger path filter (a
       workflow that never starts leaves its required check pending forever),
       and a required check that comes from a matrix job is gated per STEP: a
@@ -18,7 +20,7 @@ Policy:
       unexpanded name, so the required names would never report.
   (c) browser-gates.yml still runs for frontend changes and not for CLI-only
       ones; pake-wasm.yml still runs for the browser's copy of the handshake
-      and for its Rust source.
+      and for every crate the module compiles (pake_module_crates).
   (d) No required check carries a draft-fail guard step under its own name:
       every required job except "not a draft" skips on drafts at job level,
       and only "not a draft" fails on drafts. A same-named guard run can
@@ -52,7 +54,31 @@ REQUIRED_CHECKS = [
 BROWSER_DIFF = ["frontend/src/ui/Tunlion.jsx", "frontend/src/lib/wire.js", "docs/design-ux-from-jobs.md"]
 CLI_DIFF = ["cli/src/main.rs"]
 PAKE_DIFF = ["frontend/src/pake/filament_pake_bg.wasm"]
-PAIR_SRC_DIFF = ["crates/filament-pair/src/lib.rs"]
+
+
+def pake_module_crates(root: Path = ROOT) -> list[str]:
+    """The crate directories the browser PAKE module compiles: pake/ and its
+    path dependencies, transitively, for every target (the wasm32-only ones
+    included), never dev-dependencies. A change under any of them changes the
+    module, so pake-wasm.yml must run for it."""
+    import tomllib
+
+    seen: list[str] = []
+    todo = ["pake"]
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.append(rel)
+        doc = tomllib.loads((root / rel / "Cargo.toml").read_text())
+        tables = [doc.get("dependencies", {})]
+        tables += [t.get("dependencies", {}) for t in doc.get("target", {}).values()]
+        for deps in tables:
+            for spec in deps.values():
+                if isinstance(spec, dict) and "path" in spec:
+                    dep = (root / rel / spec["path"]).resolve().relative_to(root.resolve())
+                    todo.append(dep.as_posix())
+    return sorted(seen)
 
 GATE_OUTPUT = "needs.changes.outputs.rust != 'false'"
 RUST_STEP = re.compile(r"(^|[\s;|&(])(cargo|rustup)\s")
@@ -211,6 +237,8 @@ def check(workflows: dict[str, dict]) -> list[str]:
                                 errors.append(f"{fname}:{jid}: draft-guard step under required check name(s) {required} (a stale guard run can shadow the real result; let the job skip and not-a-draft fail instead)")
             if not _is_rust_job(job) or not browser_starts:
                 continue
+            if (fname, jid) == ("browser-gates.yml", "known-device"):
+                continue
             if _dispatch_only(job) or _job_gated(job) or _steps_gated(job):
                 continue
             errors.append(
@@ -227,8 +255,11 @@ def check(workflows: dict[str, dict]) -> list[str]:
         errors.append("browser-gates.yml no longer runs for a frontend change")
     elif triggers(_on(bg), "pull_request", CLI_DIFF):
         errors.append("browser-gates.yml runs for a CLI-only change")
-    if pw is None or not (triggers(_on(pw), "pull_request", PAKE_DIFF) and triggers(_on(pw), "pull_request", PAIR_SRC_DIFF)):
-        errors.append("pake-wasm.yml no longer runs for the browser handshake or its Rust source")
+    if pw is None or not triggers(_on(pw), "pull_request", PAKE_DIFF):
+        errors.append("pake-wasm.yml no longer runs for the browser handshake")
+    for crate in pake_module_crates():
+        if pw is not None and not triggers(_on(pw), "pull_request", [f"{crate}/src/lib.rs"]):
+            errors.append(f"pake-wasm.yml does not run for {crate}/, a crate the browser PAKE module compiles")
     return errors
 
 
@@ -329,6 +360,10 @@ def self_test() -> int:
     broken = copy.deepcopy(real)
     _on(broken["browser-gates.yml"])["pull_request"] = {"paths": ["cli/**"]}
     expect(any("browser-gates" in e for e in check(broken)), "browser-gates losing its frontend trigger is reported")
+    broken = copy.deepcopy(real)
+    broken["browser-gates.yml"]["jobs"]["extra-build"] = {"steps": [{"run": "cargo build --locked"}]}
+    expect(any("browser-gates.yml:extra-build" in e for e in check(broken)),
+           "only the known-device browser gate may build the CLI on a browser-only change")
     broken = copy.deepcopy(real)
     broken["gates-core.yml"]["concurrency"]["group"] = "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
     expect(any("draft" in e for e in check(broken)), "a concurrency group that cannot separate draft from ready runs is reported")

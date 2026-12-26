@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "TunlionAndroid"
 include(":app")
+include(":probe")

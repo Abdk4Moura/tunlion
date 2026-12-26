@@ -100,6 +100,19 @@ pub fn l3_blocker() -> Option<String> {
     )
 }
 
+/// The kernel-TUN right this process has now: the mount blocks it, or the
+/// capability is present, or one setcap grant is missing.
+pub fn kernel_rights() -> super::KernelRights {
+    use super::KernelRights::{Missing, Present, Unavailable};
+    if l3_blocker().is_some() {
+        Unavailable
+    } else if have_net_admin() {
+        Present
+    } else {
+        Missing
+    }
+}
+
 /// Make L3 work for a non-root daemon with as few steps as possible: if we lack
 /// CAP_NET_ADMIN and we're at a terminal, run the one-time `setcap` now (a single
 /// sudo prompt) so a later `tunlion up` just works; otherwise print the exact
@@ -177,7 +190,7 @@ impl KernelTun {
         let raw = unsafe {
             libc::open(
                 b"/dev/net/tun\0".as_ptr() as *const libc::c_char,
-                libc::O_RDWR | libc::O_NONBLOCK,
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if raw < 0 {
@@ -217,6 +230,12 @@ impl KernelTun {
         raise_net_admin_ambient();
         ip(&["addr", "add", cidr, "dev", name]).with_context(|| format!("ip addr add {cidr} dev {name}"))?;
         ip(&["link", "set", "dev", name, "mtu", &mtu.to_string()]).context("ip link set mtu")?;
+        // The queue between the host and this daemon's TUN reader. The kernel
+        // default (500) dropped bursts of an inner TCP window while the reader
+        // was one packet at a time behind (counted as the TUN's tx_dropped):
+        // 352 drops in a 10 s transfer at 20 ms RTT. 2000 packets is about
+        // 14 ms at 1.5 Gbit/s of 1280-byte packets.
+        ip(&["link", "set", "dev", name, "txqueuelen", "2000"]).context("ip link set txqueuelen")?;
         ip(&["link", "set", "dev", name, "up"]).context("ip link set up")?;
 
         let fd = AsyncFd::new(owned).context("register tun fd with the reactor")?;
@@ -288,13 +307,58 @@ impl crate::l3::tun::TunDevice for KernelTun {
 pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
     let fam = if cidr.contains(':') { "-6" } else { "-4" };
     let out = crate::l3::command("ip")
-        .args([fam, "route", "replace", cidr, "dev", dev])
+        .args([fam, "route", "add", cidr, "dev", dev])
         .output()
-        .context("exec ip route")?;
-    if !out.status.success() {
-        bail!("ip {fam} route replace {cidr} dev {dev}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        .context("exec ip route add")?;
+    if out.status.success() {
+        return Ok(());
     }
-    Ok(())
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.contains("File exists") {
+        bail!("ip {fam} route add {cidr} dev {dev}: {}", stderr.trim());
+    }
+
+    // The add was exclusive: EEXIST is harmless only when the route already
+    // present is exactly the one we would have installed on our own device.
+    let shown = crate::l3::command("ip")
+        .args([fam, "route", "show", "exact", cidr])
+        .output()
+        .context("exec ip route show")?;
+    if !shown.status.success() {
+        bail!(
+            "ip {fam} route add {cidr} dev {dev}: {}; existing route check failed: {}",
+            stderr.trim(),
+            String::from_utf8_lossy(&shown.stderr).trim()
+        );
+    }
+
+    let text = String::from_utf8_lossy(&shown.stdout);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let identical = lines.len() == 1 && {
+        let tokens: Vec<&str> = lines[0].split_whitespace().collect();
+        match (fam == "-6", tokens.as_slice()) {
+            (false, [c, "dev", d, "scope", "link"])
+            | (false, [c, "dev", d, "proto", "boot", "scope", "link"])
+            | (true, [c, "dev", d, "metric", "1024", "pref", "medium"])
+            | (true, [c, "dev", d, "proto", "boot", "metric", "1024", "pref", "medium"])
+                if *c == cidr && *d == dev =>
+            {
+                true
+            }
+            _ => false,
+        }
+    };
+    if identical {
+        return Ok(());
+    }
+    bail!(
+        "ip {fam} route add {cidr} dev {dev}: {}; existing route is not the identical {dev} route: {}",
+        stderr.trim(),
+        text.trim()
+    );
 }
 
 /// Withdraw a route previously installed by `add_route`.

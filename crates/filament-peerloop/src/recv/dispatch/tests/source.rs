@@ -9,8 +9,11 @@ use std::sync::OnceLock;
 
 /// The production files: the loop and its submodules. No test file is in it,
 /// so a scan over it cannot match its own needles, test names or messages.
+// The tables name each file with `include_str!` (a const cannot call `lf`):
+// every reader below normalises through `tunlion_source_scan::lf`.
 const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch.rs", include_str!("../../dispatch.rs")),
+    ("dispatch/announce_gate.rs", include_str!("../announce_gate.rs")),
     ("dispatch/binding.rs", include_str!("../binding.rs")),
     ("dispatch/code_stream.rs", include_str!("../code_stream.rs")),
     ("dispatch/completion.rs", include_str!("../completion.rs")),
@@ -73,6 +76,7 @@ const TESTS: &[(&str, &str)] = &[
     ("dispatch/tests/peer_step_tests.rs", include_str!("peer_step_tests.rs")),
     ("dispatch/tests/proven_hold_tests.rs", include_str!("proven_hold_tests.rs")),
     ("dispatch/tests/quiet_exit_tests.rs", include_str!("quiet_exit_tests.rs")),
+    ("dispatch/tests/redial_offer_tests.rs", include_str!("redial_offer_tests.rs")),
     ("dispatch/tests/receive_expected_sha256_tests.rs", include_str!("receive_expected_sha256_tests.rs")),
     ("dispatch/tests/receive_timeout_tests.rs", include_str!("receive_timeout_tests.rs")),
     ("dispatch/tests/resume_own_stream_tests.rs", include_str!("resume_own_stream_tests.rs")),
@@ -86,13 +90,13 @@ const TESTS: &[(&str, &str)] = &[
 /// Every production file, concatenated.
 pub(super) fn production() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| *text).collect())
+    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| tunlion_source_scan::lf(text)).collect())
 }
 
 /// Every file of the module, production and tests, concatenated.
 pub(super) fn everything() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| *text).collect())
+    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| tunlion_source_scan::lf(text)).collect())
 }
 
 /// The lists above are the whole module: every `mod name;` declared in a
@@ -163,20 +167,6 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         "devices_store_new(",
         "devices_store_remembered(",
     ];
-    fn production_text(text: &str) -> &str {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find("#[cfg(") {
-            let at = from + rel;
-            let Some(end) = text[at..].find(")]") else { break };
-            let gate = &text[at..at + end];
-            let rest = text[at + end + 2..].trim_start();
-            if gate.contains("test") && (rest.starts_with("mod ") || rest.starts_with("mod\t")) {
-                return &text[..at];
-            }
-            from = at + 1;
-        }
-        text
-    }
     let mut sites: std::collections::BTreeSet<(String, String, String)> =
         std::collections::BTreeSet::new();
     for (path, text) in PRODUCTION {
@@ -185,7 +175,7 @@ fn no_handler_touches_disk_outside_the_allowlist() {
             continue;
         }
         let mut enclosing = String::new();
-        for raw in production_text(text).lines() {
+        for raw in tunlion_source_scan::production(text).lines() {
             let line = raw.trim();
             let line = match line.find(" //") {
                 Some(i) => line[..i].trim_end(),
@@ -221,14 +211,13 @@ fn no_handler_touches_disk_outside_the_allowlist() {
     //   helper itself, called only from the priority lane job.
     // - handlers/control_files.rs std::fs::: partial-file metadata and
     //   removal on the cancel/offer paths.
-    // - handlers/control_fleet.rs on_fleet_hello: devices read for the
-    //   name-taken check, and the upsert inside its StoreLane job.
+    // - handlers/control_fleet.rs on_fleet_hello: upsert inside its StoreLane job.
     // - handlers/control_pair.rs: provisional load on pair-keep, devices
-    //   read and store-new on pair-intro.
+    //   store-new on pair-intro.
     // - handlers/stdin.rs on_stdin_line devices_remove: a local command.
     // Class A (snapshot decisions) removes the store reads behind these
     // entries; until then a new site fails here instead of spreading.
-    let allowlist: [(&str, &str, &str); 20] = [
+    let allowlist: [(&str, &str, &str); 14] = [
         ("dispatch/code_stream.rs", "apply_code_stream_action", ".sync_all("),
         ("dispatch/fleet_link.rs", "fleet_trace_append", "std::fs::"),
         ("dispatch/handlers/channel_ready.rs", "on_channel_ready", "devices_touch("),
@@ -249,18 +238,12 @@ fn no_handler_touches_disk_outside_the_allowlist() {
             "announce_store_check",
             "promote_provisional_identity(",
         ),
-        ("dispatch/handlers/control_fleet.rs", "announce_store_check", "read_to_string"),
-        ("dispatch/handlers/control_fleet.rs", "announce_store_check", "std::fs::"),
         (
             "dispatch/handlers/control_fleet.rs",
             "on_fleet_hello",
             "devices_upsert_atomic(",
         ),
-        ("dispatch/handlers/control_fleet.rs", "on_fleet_hello", "read_to_string"),
-        ("dispatch/handlers/control_fleet.rs", "on_fleet_hello", "std::fs::"),
         ("dispatch/handlers/control_pair.rs", "on_pair_intro", "devices_store_new("),
-        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "read_to_string"),
-        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "std::fs::"),
         ("dispatch/handlers/control_pair.rs", "on_pair_keep", "load_provisional_identity("),
         ("dispatch/handlers/stdin.rs", "on_stdin_line", "devices_remove("),
         ("dispatch/phases/store_done.rs", "store_lane", "devices_touch("),
@@ -274,4 +257,97 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         sites, allowed,
         "direct disk/store sites in dispatch handlers changed; new ones belong on the store lane"
     );
+}
+
+/// The access-sync and the periodic access tick judge the store at the host's
+/// clock (`HostServices::now_secs`): the daemon's is the wall clock, the
+/// simulator's its own, so a replay judges every object's window at the same
+/// instant. A read of the process clock in either is a replay that differs.
+#[test]
+fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
+    for (path, text) in PRODUCTION {
+        if matches!(*path, "dispatch/phases/ctl.rs" | "dispatch/phases/upkeep.rs") {
+            let code = tunlion_source_scan::production(text);
+            assert!(!code.contains(concat!("now_utc", "_secs(")), "{path} reads the process clock");
+        }
+    }
+}
+
+/// A device the owner removed or froze is kept out by ONE verdict, whichever
+/// step reaches it first: the cut before its hello (the link's named keys
+/// asked of the store, `Conn::cut_link`), or the refusal of its hello
+/// (`check_peer_cut` in the fleet-hello arm). Both ask the access store's
+/// `is_peer_cut`; neither judges the standing from a record field or a
+/// `Standing` pair of its own, so the two steps cannot disagree about who is
+/// out (the dst_sim removed-member test accepts either step's refusal).
+#[test]
+fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
+    let fleet = PRODUCTION.iter().find(|(p, _)| *p == "dispatch/handlers/control_fleet.rs").expect("control_fleet.rs is listed");
+    let links = PRODUCTION.iter().find(|(p, _)| *p == "dispatch/handlers/control_links.rs").expect("control_links.rs is listed");
+    let fleet = tunlion_source_scan::production(fleet.1);
+    let links = tunlion_source_scan::production(links.1);
+    let decision = fleet.matches("crate::recv::fleet::verified_hello(").count();
+    assert_eq!(decision, 1, "the verified hello has one decision");
+    for (needle, why) in [
+        ("super::control_links::check_peer_cut(access_cache, &ok.device_pub)", "the decision asks the access store's cut verdict"),
+        ("ports.identity.device_cert_revoked(&ok.device_pub)", "the decision asks the broader revoked verdict"),
+        ("ports.identity.sibling_admissible(&ok.device_pub, host.now_secs())", "the decision asks the store membership"),
+    ] {
+        assert!(fleet.contains(needle), "{why}: missing {needle}");
+    }
+    // One emitter writes the refused verdict for every refusal reason, so a
+    // cut device is seen as evaluated (fhello-verdict) just like a revoked one.
+    let verdict = tunlion_source_scan::body_of(&fleet, "fn refused_verdict(", "}");
+    assert!(
+        verdict.contains("fhello-verdict") && verdict.contains("outcome=refused"),
+        "refused_verdict emits the one refused verdict:\n{verdict}"
+    );
+    assert_eq!(fleet.matches("outcome=refused").count(), 1, "only refused_verdict emits a refused verdict");
+    let refusal = tunlion_source_scan::body_of(&fleet, "fn refuse_hello(", "}");
+    assert!(
+        refusal.contains("refused_verdict(") && refusal.contains("fleet_step("),
+        "refuse_hello writes the verdict and its fleet step:\n{refusal}"
+    );
+    // A cut or revoked key's hello is refused by the one decision on a cut
+    // key: the cut (`Conn::cut_link`, told with the signed cut objects) or,
+    // for a revoked key, the same record (`Conn::refuse_key`), each carrying
+    // the hello's key and claimed name. The arm says no fleet step and no
+    // transplant line of its own: `say_key_refusals` says both, once,
+    // whichever step refused the key.
+    let cut_arm = fleet.find("VerifiedHello::CutInStore | VerifiedHello::Revoked").expect("the one refusal arm");
+    let after = &fleet[cut_arm..];
+    let arm = &after[..after.find("Ok(ok) => {").expect("the admit arm follows")];
+    for needle in [
+        "refused_verdict(",
+        "conn.cut_link(&pid, Some((&ok.device_pub, &ok.claimed_name)))",
+        "conn.refuse_key(&pid, Some(ok.device_pub), Some(&ok.claimed_name))",
+    ] {
+        assert!(arm.contains(needle), "the refusal arm must keep {needle}:\n{arm}");
+    }
+    for said_elsewhere in ["name_taken_line(", "fleet_step(", "refuse_hello(", "cert_revoked_frame(", "drop_link_after_refusal("] {
+        assert!(!arm.contains(said_elsewhere), "the refusal arm must not say {said_elsewhere} itself:\n{arm}");
+    }
+    let said = tunlion_source_scan::body_of(&fleet, "fn say_key_refusals(", "}");
+    assert!(
+        said.contains("name_taken_line(") && said.contains("claimed_name_taken(") && said.contains("\"device-revoked\""),
+        "say_key_refusals says the refused key's step and its transplant refusal:\n{said}"
+    );
+    let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
+    assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
+    let conn_rs = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"])
+        .into_iter()
+        .find(|(rel, _)| rel.ends_with("filament-peerloop/src/conn.rs"))
+        .map(|(_, t)| tunlion_source_scan::production(&t))
+        .expect("conn.rs is scanned");
+    let bind = tunlion_source_scan::body_of(&conn_rs, "pub fn cut_link(", "    }");
+    assert!(bind.contains("access.is_peer_cut(k)"), "the cut before hello must ask the store's is_peer_cut:\n{bind}");
+    for (path, text) in PRODUCTION {
+        if matches!(*path, "dispatch/handlers/control_fleet.rs" | "dispatch/handlers/control_links.rs") {
+            let code = tunlion_source_scan::production(text);
+            assert!(
+                !code.contains("Standing::Removed") && !code.contains("Standing::Frozen") && !code.contains(".is_cut()"),
+                "{path} judges a cut from a standing of its own; ask is_peer_cut"
+            );
+        }
+    }
 }

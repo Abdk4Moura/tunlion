@@ -1,0 +1,25 @@
+# The previous build for the rule book's fleet journeys: the build the owner's
+# fleet runs now, which a device of the build under test meets during a rolling
+# deploy. One value, read by the mesh-matrix workflow (it builds this commit),
+# by `proofs.rulebook.run` (it checks the --previous-tunlion binary is this
+# commit) and by `proofs.rulebook.fuzz` (it records it in its report).
+#
+# It is NOT main and not the base of a pull request. The fleet runs the
+# work/fresh-mesh lineage (reset 2026-12-15, fleet at 0da0a781 and later);
+# main 3c3eca9d is a pre-reset build that cannot even enrol an invitation-file
+# device main to main (bisected: fixed by 77388f58 on fresh-mesh only), so a
+# journey against it tests a fleet that does not exist.
+#
+# Move it forward with each fleet deploy: the commit the fleet now runs.
+commit cae57b8f4bdfad73b983ee8877a926ec136ac8ca
+#
+# A journey that cannot pass against THIS previous build, and why. Remove the
+# line in the same change that moves `commit` to a build with the fix.
+known-red fleet_upgrade the previous build cae57b8f predates the devices-tier fix (cef5945c, 13eb6d99: FLEET is the store's Enrol, not a certificate), so before its upgrade step the fleet still lists the legacy invitation-file device FLEET; this stays red until the fleet runs a build with that fix and PREVIOUS_BUILD moves to it
+#
+# A scoped known red: `known-red-at <journey> <lane> <step> <previous> <why>`
+# holds for exactly that lane and failing step, and only while `commit` is
+# <previous>; once the fleet moves past it the journey must pass.
+known-red-at fleet_mixed root 16 cae57b8f exec c>a from the previous build says "offline", not "version": that build holds a link key exchange refusal only when its peer connection closes while the link is still held (cae57b8f conn.rs on_pc_state), a teardown race in the old binary that does not depend on the lane (seen in userspace on 866627cde and in root on 6b4b3bfc2); its daemon logs "a link was refused: the other device runs version 2 of the link key exchange" and its status lists no refusal
+known-red-at fleet_mixed user 16 cae57b8f exec c>a from the previous build says "offline", not "version": that build holds a link key exchange refusal only when its peer connection closes while the link is still held (cae57b8f conn.rs on_pc_state), a teardown race in the old binary that does not depend on the lane (seen in userspace on 866627cde and in root on 6b4b3bfc2); its daemon logs "a link was refused: the other device runs version 2 of the link key exchange" and its status lists no refusal
+known-red-at fleet_mixed userspace 16 cae57b8f exec c>a from the previous build says "offline", not "version": that build holds a link key exchange refusal only when its peer connection closes while the link is still held (cae57b8f conn.rs on_pc_state), a teardown race in the old binary that does not depend on the lane (seen in userspace on 866627cde and in root on 6b4b3bfc2); its daemon logs "a link was refused: the other device runs version 2 of the link key exchange" and its status lists no refusal

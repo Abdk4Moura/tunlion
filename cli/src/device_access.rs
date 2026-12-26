@@ -22,13 +22,17 @@ pub(crate) fn effective_device_caps(name: &str) -> Vec<String> {
 /// `expired`, `lapsed` or `active`), and what the engine allows it now. Past
 /// `active` nothing is effective.
 pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
-    let name = record["name"].as_str().unwrap_or("");
-    let cert = crate::identity::DeviceCert::from_json(&record["deviceCert"]);
+    let name = filament_peerloop::recv::store::record_label(&record).unwrap_or("");
+    let cert = filament_peerloop::recv::store::record_cert(&record);
     let delegated = crate::identity_state::delegated_access_from_record(record);
-    let revoked = record["certRevoked"].as_bool() == Some(true)
-        || record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_REVOKED);
+    let revoked = crate::device_view::record_is_revoked(record);
     let lapsed = record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_LAPSED);
-    let state = if revoked {
+    // The owner's signed objects first: a device they removed or froze is that,
+    // whatever its pairing record still says.
+    let standing = cert.as_ref().map(|c| crate::device_names::standing_here(&c.device_pub));
+    let state = if let Some(word) = standing.and_then(|s| s.word()) {
+        word
+    } else if revoked {
         "revoked"
     } else if delegated.as_ref().is_some_and(|a| a.expired(now)) {
         if lapsed && record["principalExpires"].as_u64().is_some_and(|e| e > now) {
@@ -82,7 +86,7 @@ pub(crate) fn perms_json(names: &[&str]) -> Vec<Value> {
 
 /// The names a set of `devices --json` rows lists. Pure.
 pub(crate) fn row_names(rows: &[Value]) -> Vec<&str> {
-    rows.iter().filter_map(|d| d["name"].as_str()).collect()
+    rows.iter().filter_map(|d| filament_peerloop::recv::store::record_label(&d)).collect()
 }
 
 #[cfg(test)]
@@ -96,7 +100,7 @@ mod row_names_tests {
     /// A1).
     #[test]
     fn every_listed_row_gets_a_perms_name() {
-        let rows = vec![json!({"name": "bravo", "tier": "MESH"}), json!({"name": "pop"}), json!({"tier": "FLEET"})];
+        let rows = vec![json!({"label": "bravo", "tier": "MESH"}), json!({"label": "pop"}), json!({"tier": "FLEET"})];
         assert_eq!(row_names(&rows), vec!["bravo", "pop"]);
     }
 }

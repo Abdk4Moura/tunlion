@@ -42,15 +42,15 @@ mod wording {
         format!("tunlion: {err} -- re-establishing the link (attempt {attempt})")
     }
 
-    pub(super) fn l2_opening(role: &str, peer_name: &str) -> String {
+    pub(super) fn l2_opening(role: &str, peer_name: &crate::device_names::DeviceAddr) -> String {
         match role {
-            "bootstrap" => format!("tunlion: authenticating with '{peer_name}'..."),
-            _ => format!("\rtunlion: waiting for known device '{peer_name}'..."),
+            "bootstrap" => format!("tunlion: authenticating with '{peer_name}'...", peer_name = peer_name.shown()),
+            _ => format!("\rtunlion: waiting for known device '{peer_name}'...", peer_name = peer_name.shown()),
         }
     }
 
-    pub(super) fn l2_still_reaching(peer_name: &str, secs: u64) -> String {
-        format!("tunlion: still reaching '{peer_name}'... ({secs}s)")
+    pub(super) fn l2_still_reaching(peer_name: &crate::device_names::DeviceAddr, secs: u64) -> String {
+        format!("tunlion: still reaching '{peer_name}'... ({secs}s)", peer_name = peer_name.shown())
     }
 
     pub(super) fn helper_installed(what: &str, dest: &std::path::Path) -> String {
@@ -121,59 +121,45 @@ mod wording {
         "nothing to remove: this CLI found no skill it had installed"
     }
 
-    pub(super) fn access_stopped_waiting(id: u64, peer: &str) -> String {
-        format!("  Stopped waiting. Request {id} is still waiting on '{peer}'.")
+    pub(super) fn access_stopped_waiting(id: u64, peer: &crate::device_names::DeviceAddr) -> String {
+        format!("  Stopped waiting. Request {id} is still waiting on '{peer}'.", peer = peer.shown())
     }
 
-    pub(super) fn backup_starting(source: &str, peer: &str, dest: &str) -> String {
-        format!("backing up {source} -> {peer}:{dest}")
+    pub(super) fn backup_starting(source: &str, peer: &crate::device_names::DeviceAddr, dest: &str) -> String {
+        format!("backing up {source} -> {peer}:{dest}", peer = peer.shown())
     }
 
     pub(super) fn backup_complete() -> &'static str {
         "backup complete"
     }
 
-    pub(super) fn reauthenticating(peer: &str) -> String {
-        format!("tunlion: re-authenticating with '{peer}'...")
+    pub(super) fn reauthenticating(peer: &crate::device_names::DeviceAddr) -> String {
+        format!("tunlion: re-authenticating with '{peer}'...", peer = peer.shown())
     }
 
     pub(super) fn l3_ssh_fallback() -> &'static str {
         "tunlion: L3 ssh failed, falling back to the tunnel"
     }
 
-    pub(super) fn l3_overlay_reviving(peer: &str) -> String {
-        format!("tunlion: L3 overlay to '{peer}' down, falling back to the tunnel; reviving in background")
+    pub(super) fn l3_overlay_reviving(peer: &crate::device_names::DeviceAddr) -> String {
+        format!("tunlion: L3 overlay to '{peer}' down, falling back to the tunnel; reviving in background", peer = peer.shown())
     }
 
-    pub(super) fn ssh_shell_tip(peer: &str) -> String {
+    pub(super) fn ssh_shell_tip(peer: &crate::device_names::DeviceAddr) -> String {
         format!(
-            "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)"
+            "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)",
+            peer = peer.shown()
         )
     }
 
-    pub(super) fn join_mine_approved(name: &str, short_dev: &str) -> String {
-        format!(
-            "{} {} ({}) is one of your devices now",
-            crate::ui::paint(crate::ui::Tone::Ok, "ok"),
-            name,
-            short_dev
-        )
-    }
 
-    pub(super) fn join_mine_declined(name: &str, short_dev: &str) -> String {
-        format!(
-            "{} declined. {} ({}) stays temporary.",
-            crate::ui::paint(crate::ui::Tone::Ok, "ok"),
-            name,
-            short_dev
-        )
-    }
 
-    pub(super) fn lockdown_device_off(device: &str) -> String {
+    pub(super) fn lockdown_device_off(device: &crate::device_names::DeviceAddr) -> String {
         format!(
             "{} lockdown on {device}: on {} off",
             crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
-            crate::ui::glyph_arrow()
+            crate::ui::glyph_arrow(),
+            device = device.shown()
         )
     }
 
@@ -232,9 +218,10 @@ mod wording {
         "  Recovery does not revoke a stolen device or a key it already holds."
     }
 
-    pub(super) fn consent_queue_evicted(max: usize, id: u64, peer: &str, cap: &str) -> String {
+    pub(super) fn consent_queue_evicted(max: usize, id: u64, peer: &crate::device_names::DeviceAddr, cap: &str) -> String {
         format!(
-            "consent queue full ({max}), evicting oldest pending: id={id} peer={peer} cap={cap}"
+            "consent queue full ({max}), evicting oldest pending: id={id} peer={peer} cap={cap}",
+            peer = peer.shown()
         )
     }
 
@@ -285,35 +272,18 @@ mod wording {
         )
     }
 
-    pub(super) fn own_device_declined_consent(name: &str) -> String {
-        format!(
-            "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
-        )
-    }
-
-    pub(super) fn own_device_accepted_consent(name: &str) -> String {
-        format!(
-            "{} this device takes \"{name}\"'s mesh once that owner enrols it with owner proof",
-            crate::ui::paint(crate::ui::Tone::Ok, "ok")
-        )
-    }
-
-    pub(super) fn own_device_enrolled(name: &str) -> String {
-        format!("{} {name} is enrolled", crate::ui::paint(crate::ui::Tone::Ok, "ok"))
-    }
-
-    pub(super) fn ping_header(peer: &str, suffix: Option<&str>) -> String {
+    pub(super) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option<&str>) -> String {
         match suffix {
             Some(s) => format!(
                 "{} {} {}",
                 crate::ui::paint(crate::ui::Tone::Dim, "tunlion reach →"),
-                crate::ui::paint(crate::ui::Tone::Brand, peer),
+                crate::ui::paint(crate::ui::Tone::Brand, &peer.shown()),
                 crate::ui::paint(crate::ui::Tone::Dim, s)
             ),
             None => format!(
                 "{} {}",
                 crate::ui::paint(crate::ui::Tone::Dim, "tunlion reach →"),
-                crate::ui::paint(crate::ui::Tone::Brand, peer)
+                crate::ui::paint(crate::ui::Tone::Brand, &peer.shown())
             ),
         }
     }
@@ -427,8 +397,8 @@ mod wording {
         )
     }
 
-    pub(super) fn proxy_link_recovered(peer: &str) -> String {
-        format!("tunlion: link to {peer} recovered")
+    pub(super) fn proxy_link_recovered(peer: &crate::device_names::DeviceAddr) -> String {
+        format!("tunlion: link to {peer} recovered", peer = peer.shown())
     }
 
     pub(super) fn membership_departed(owner_name: &str) -> String {
@@ -613,7 +583,10 @@ pub(crate) fn daemon_holder_starting(pid: u32) {
     ui::say(&wording::daemon_holder_starting(pid));
 }
 
-pub(crate) fn exec_ends_soon(peer: &str, end: u64, now: u64) {
+/// `peer` is the address the exec went under (a key name once the record
+/// holds the device's key); the line names the device through the one display
+/// edge, as the exec's refusal does.
+pub(crate) fn exec_ends_soon(peer: &crate::device_names::DeviceAddr, end: u64, now: u64) {
     ui::say(&crate::exec_send::ends_soon_line(peer, end, now));
 }
 
@@ -645,18 +618,18 @@ pub(crate) fn shell_reconnect_expired() {
 }
 
 pub(crate) fn daemon_loop_stalled(code: i32, secs: u64) {
-    eprintln!("{}", wording::daemon_loop_stalled(code, secs));
+    ui::critical(&wording::daemon_loop_stalled(code, secs));
 }
 
 pub(crate) fn exec_retrying(err: &anyhow::Error, attempt: u32) {
     ui::say(&wording::exec_retrying(err, attempt));
 }
 
-pub(crate) fn l2_opening(role: &str, peer_name: &str) {
+pub(crate) fn l2_opening(role: &str, peer_name: &crate::device_names::DeviceAddr) {
     ui::say(&wording::l2_opening(role, peer_name));
 }
 
-pub(crate) fn l2_still_reaching(peer_name: &str, secs: u64) {
+pub(crate) fn l2_still_reaching(peer_name: &crate::device_names::DeviceAddr, secs: u64) {
     ui::say(&wording::l2_still_reaching(peer_name, secs));
 }
 
@@ -699,7 +672,7 @@ pub(crate) fn history_entries(
 pub(crate) fn skill_installed(installed: &[std::path::PathBuf], updated: &[std::path::PathBuf]) {
     for p in installed {
         let how = if updated.contains(p) { "updated" } else { "installed" };
-        println!("{how} {}", p.display());
+        ui::out_line(&format!("{how} {}", p.display()));
     }
 }
 
@@ -709,7 +682,7 @@ pub(crate) fn skill_uninstalled(
     marker: &str,
 ) {
     for p in removed {
-        println!("removed {}", p.display());
+        ui::out_line(&format!("removed {}", p.display()));
     }
     for p in skipped {
         ui::say(&wording::skill_skipped(p, marker));
@@ -719,11 +692,11 @@ pub(crate) fn skill_uninstalled(
     }
 }
 
-pub(crate) fn access_stopped_waiting(id: u64, peer: &str) {
+pub(crate) fn access_stopped_waiting(id: u64, peer: &crate::device_names::DeviceAddr) {
     ui::say(&wording::access_stopped_waiting(id, peer));
 }
 
-pub(crate) fn backup_starting(source: &str, peer: &str, dest: &str) {
+pub(crate) fn backup_starting(source: &str, peer: &crate::device_names::DeviceAddr, dest: &str) {
     ui::say(&wording::backup_starting(source, peer, dest));
 }
 
@@ -731,7 +704,7 @@ pub(crate) fn backup_complete() {
     ui::say(wording::backup_complete());
 }
 
-pub(crate) fn reauthenticating(peer: &str) {
+pub(crate) fn reauthenticating(peer: &crate::device_names::DeviceAddr) {
     ui::say(&wording::reauthenticating(peer));
 }
 
@@ -739,33 +712,15 @@ pub(crate) fn l3_ssh_fallback() {
     ui::say(wording::l3_ssh_fallback());
 }
 
-pub(crate) fn l3_overlay_reviving(peer: &str) {
+pub(crate) fn l3_overlay_reviving(peer: &crate::device_names::DeviceAddr) {
     ui::say(&wording::l3_overlay_reviving(peer));
 }
 
-pub(crate) fn ssh_shell_tip(peer: &str) {
+pub(crate) fn ssh_shell_tip(peer: &crate::device_names::DeviceAddr) {
     ui::say(&ui::paint(ui::Tone::Dim, &wording::ssh_shell_tip(peer)));
 }
 
-pub(crate) fn join_mine_prompt(title: &str, details: &[String], caution: Option<&str>) {
-    ui::say(title);
-    for line in details {
-        indented_line(line);
-    }
-    if let Some(c) = caution {
-        indented_line(c);
-    }
-}
-
-pub(crate) fn join_mine_approved(name: &str, short_dev: &str) {
-    ui::say(&wording::join_mine_approved(name, short_dev));
-}
-
-pub(crate) fn join_mine_declined(name: &str, short_dev: &str) {
-    ui::say(&wording::join_mine_declined(name, short_dev));
-}
-
-pub(crate) fn lockdown_device_off(device: &str) {
+pub(crate) fn lockdown_device_off(device: &crate::device_names::DeviceAddr) {
     ui::say(&wording::lockdown_device_off(device));
 }
 
@@ -801,19 +756,17 @@ pub(crate) fn recv_extract_skipped(err: &anyhow::Error) {
 }
 
 pub(crate) fn recovery_prompt_banner() {
-    eprintln!("  Enter your 12 recovery words.");
-    eprintln!(
-        "  They remain visible while you correct them; this screen is cleared afterward."
-    );
+    ui::critical("  Enter your 12 recovery words.");
+    ui::critical("  They remain visible while you correct them; this screen is cleared afterward.");
 }
 
 pub(crate) fn json_pretty_value(v: &serde_json::Value) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
+    ui::out_line(&serde_json::to_string_pretty(v)?);
     Ok(())
 }
 
 pub(crate) fn json_line_value(v: &serde_json::Value) {
-    println!("{v}");
+    ui::out_line(&v.to_string());
 }
 
 pub(crate) fn recovery_restored(fp: &str) {
@@ -824,7 +777,7 @@ pub(crate) fn recovery_restored(fp: &str) {
     ));
 }
 
-pub(crate) fn consent_queue_evicted(max: usize, id: u64, peer: &str, cap: &str) {
+pub(crate) fn consent_queue_evicted(max: usize, id: u64, peer: &crate::device_names::DeviceAddr, cap: &str) {
     ui::say(&wording::consent_queue_evicted(max, id, peer, cap));
 }
 
@@ -864,19 +817,30 @@ pub(crate) fn dim_indented(text: &str) {
     ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, text)));
 }
 
-pub(crate) fn own_device_declined_consent(name: &str) {
-    ui::say(&wording::own_device_declined_consent(name));
+pub(crate) fn wording_own_device_waiting(name: &str) -> String {
+    format!("  waiting for {name} to accept...")
 }
 
-pub(crate) fn own_device_accepted_consent(name: &str) {
-    ui::say(&wording::own_device_accepted_consent(name));
+pub(crate) fn wording_own_device_done(name: &str) -> String {
+    format!("  done: {name} is one of your devices")
 }
 
-pub(crate) fn own_device_enrolled(name: &str) {
-    ui::say(&wording::own_device_enrolled(name));
+/// The owner said yes and the device has not yet stored its certificate.
+pub(crate) fn own_device_waiting(name: &str) {
+    ui::say(&wording_own_device_waiting(name));
 }
 
-pub(crate) fn ping_header(peer: &str, suffix: Option<&str>) {
+/// The device stored the certificate: it is one of the owner's devices.
+pub(crate) fn own_device_done(name: &str) {
+    ui::say(&wording_own_device_done(name));
+}
+
+/// The one line a device prints when it joins as an owner's own device.
+pub(crate) fn own_device_joining(line: &str) {
+    ui::say(&format!("  {line}"));
+}
+
+pub(crate) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option<&str>) {
     ui::say(&wording::ping_header(peer, suffix));
 }
 
@@ -982,7 +946,7 @@ pub(crate) fn proxy_http_banner(bind: &str, port: u16, user: &str, token_path: &
     ui::say(&wording::proxy_curl_example(user, token_path, port));
 }
 
-pub(crate) fn proxy_link_recovered(peer: &str) {
+pub(crate) fn proxy_link_recovered(peer: &crate::device_names::DeviceAddr) {
     ui::say(&wording::proxy_link_recovered(peer));
 }
 

@@ -148,19 +148,9 @@ fn exe_deleted(pid: u32) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
 }
 
-/// What restarts the daemon, from how `up --install` registers it: a systemd
-/// unit (its cgroup), a launchd job, or the Windows logon Run key.
+/// What restarts the daemon: `update_cmd::supervisor_of`, the one reader.
 fn supervisor(pid: u32) -> crate::update_cmd::Supervisor {
-    use crate::update_cmd::Supervisor;
-    match crate::service_manager_for_pid(pid) {
-        Some(crate::ServiceManager::SystemdSystem) => return Supervisor::SystemdSystem,
-        Some(crate::ServiceManager::SystemdUser) => return Supervisor::SystemdUser,
-        None => {}
-    }
-    match crate::platform::launchd_target_running(pid) {
-        Some(target) => Supervisor::Launchd(target),
-        None => Supervisor::None,
-    }
+    crate::update_cmd::supervisor_of(pid)
 }
 
 /// The HKCU Run value `up --install` writes on Windows. Asked only where the
@@ -202,6 +192,27 @@ pub(crate) fn current() -> Option<(api::DaemonInfo, crate::update_cmd::Superviso
     let word = supervised_word(&sup);
     let deleted = exe_deleted(rec.pid);
     info(Some(rec), alive, on_disk.as_ref(), deleted, word, installed).map(|i| (i, sup))
+}
+
+/// The sentence `tunlion restart` prints once the replacement is serving: its
+/// new pid and the version it recorded in `up.version`. Missing or mismatched
+/// records are a failure, never a guessed version.
+pub(crate) fn restarted_line(pid: u32) -> anyhow::Result<String> {
+    let Some((info, _)) = current() else {
+        anyhow::bail!(
+            "the daemon (pid {pid}) is running but did not write its version record"
+        );
+    };
+    if info.pid != pid {
+        anyhow::bail!(
+            "the daemon answering is pid {}, not the restarted pid {pid}",
+            info.pid
+        );
+    }
+    Ok(format!(
+        "restarted and serving (pid {pid}, version {})",
+        info.version
+    ))
 }
 
 /// The sentence `status` and `doctor` print for a stale daemon, with the

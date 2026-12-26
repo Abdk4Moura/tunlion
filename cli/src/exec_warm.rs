@@ -19,13 +19,13 @@
 
 /// The outcome of the one warm attempt.
 pub(crate) enum WarmExec {
-    /// Safe to cold-establish: no daemon, no warm link, or an explicit miss.
-    NoPath,
+    /// Safe to cold-establish: no daemon, no warm link, or an explicit miss,
+    /// with the daemon's own reason when it gave one (`no warm path: <why>`).
+    NoPath(Option<String>),
     /// The daemon owns the result now. Errors here are final; never replay.
     Done(anyhow::Result<i32>),
 }
 
-#[cfg(unix)]
 mod imp {
     use super::WarmExec;
     use crate::exec_send::{
@@ -40,12 +40,12 @@ mod imp {
     use serde_json::{Value, json};
     use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixStream;
+    use tunlion_client::ControlStream;
     use tokio::sync::mpsc;
 
     /// Read the one JSON reply line, byte at a time, so the binary frames that
     /// follow are never consumed by the line reader.
-    async fn read_line(s: &mut UnixStream, max: usize) -> Result<String> {
+    async fn read_line(s: &mut ControlStream, max: usize) -> Result<String> {
         let mut buf = Vec::with_capacity(64);
         let mut byte = [0u8; 1];
         loop {
@@ -68,8 +68,9 @@ mod imp {
     /// cold path classifies through `link_died_error`: if THIS device's own
     /// access ended (an invitation expiring mid-exec), that is a refusal
     /// (exit 4 naming the expiry), not an unreachable peer (exit 6).
-    fn warm_link_died(peer: &str) -> anyhow::Error {
-        crate::identity_flow::link_died_error(peer, "during exec (the warm link died)")
+    fn warm_link_died(peer: &crate::device_names::DeviceAddr, ends_at: Option<u64>, cause: Option<&str>) -> anyhow::Error {
+        let said = filament_peerloop::link_end::warm_link_died("during exec", cause);
+        crate::identity_flow::link_died_error(&peer, &format!("during exec ({said})"), ends_at)
     }
 
     /// Does the RUNNING daemon understand the `exec` op? A stale daemon from
@@ -77,7 +78,7 @@ mod imp {
     /// be a cold fallback, not the "reply lost after the open" failure. One
     /// short local round trip is cheap next to a cold establish.
     async fn supports_warm_exec_at(path: &Path) -> bool {
-        let Ok(mut sock) = UnixStream::connect(path).await else {
+        let Ok(mut sock) = ControlStream::connect(&path).await else {
             return false;
         };
         if sock.write_all(b"{\"op\":\"exec-cap\"}\n").await.is_err() || sock.flush().await.is_err()
@@ -100,81 +101,53 @@ mod imp {
     }
 
     pub(crate) async fn try_exec(
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
     ) -> WarmExec {
         try_exec_at(&crate::ctl::control_sock_path(), peer, opts, interrupted).await
     }
 
-    /// How long `exec` asks again while the daemon says a live link is still
-    /// proving its key (`WARM_MISS_PROVING`): a link re-made after a network
-    /// change proves within seconds, and a key-joined device has no other
-    /// way to be reached. Bounded; then it is an ordinary miss.
-    pub(crate) const PROVING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-    const PROVING_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
-
     /// `try_exec` against an explicit socket path, so tests can drive a fake
-    /// daemon with no process-global config or TTY. While the daemon says a
-    /// link is still proving its key, the request is asked again, for at most
-    /// `PROVING_WAIT`: the daemon sent nothing to the peer on such a miss, so
-    /// asking again cannot run the command twice.
+    /// daemon with no process-global config or TTY. The request is sent once:
+    /// a daemon whose link to the peer is still in flight holds it and
+    /// answers when the link is ready or the hold ends.
     pub(crate) async fn try_exec_at(
         path: &Path,
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
     ) -> WarmExec {
-        try_exec_at_within(path, peer, opts, interrupted, PROVING_WAIT).await
+        try_exec_once(path, peer, opts, interrupted).await
     }
 
-    pub(crate) async fn try_exec_at_within(
-        path: &Path,
-        peer: &str,
-        opts: &ExecOpts,
-        interrupted: &mut Interrupted,
-        proving_wait: std::time::Duration,
-    ) -> WarmExec {
-        let deadline = tokio::time::Instant::now() + proving_wait;
-        loop {
-            let mut proving = false;
-            let r = try_exec_once(path, peer, opts, interrupted, &mut proving).await;
-            if !proving {
-                return r;
-            }
-            if tokio::time::Instant::now() + PROVING_RETRY > deadline {
-                crate::ui::debug(&format!("exec: a link to '{peer}' is still proving its key; giving up the warm path"));
-                return WarmExec::NoPath;
-            }
-            crate::ui::debug(&format!("exec: a link to '{peer}' is still proving its key; asking again"));
-            tokio::time::sleep(PROVING_RETRY).await;
-        }
-    }
-
-    /// One warm request. `proving` is set when the daemon missed because a
-    /// live link is still proving its key (the result is then `NoPath`).
+    /// One warm request.
     async fn try_exec_once(
         path: &Path,
-        peer: &str,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
-        proving: &mut bool,
     ) -> WarmExec {
+        filament_peerloop::test_latmark("exec cli-ask-support");
         if crate::ctl::reuse_disabled() || !supports_warm_exec_at(path).await {
-            return WarmExec::NoPath;
+            return WarmExec::NoPath(None);
         }
-        let mut sock = match UnixStream::connect(path).await {
+        filament_peerloop::test_latmark("exec cli-supported");
+        let mut sock = match ControlStream::connect(&path).await {
             Ok(s) => s,
-            Err(_) => return WarmExec::NoPath,
+            Err(_) => return WarmExec::NoPath(None),
         };
         let mut req = json!({
             "op": "exec",
-            "peer": peer,
+            "peer": peer.address_form(),
             "argv": opts.argv.clone(),
             "tty": opts.tty,
         });
         if let Some(ask) = opts.ask {
             req["ask"] = ask.to_json();
+        }
+        if let Some(account) = crate::login_target::requested() {
+            req["as"] = json!(account);
         }
         if let Some(cwd) = &opts.cwd {
             req["cwd"] = json!(cwd.to_string_lossy());
@@ -195,51 +168,65 @@ mod imp {
         // The daemon's request line is bounded at 1 MiB. A bigger command line
         // never reached it, so falling back to the cold path is safe.
         if line.len() > 1024 * 1024 {
-            return WarmExec::NoPath;
+            return WarmExec::NoPath(None);
         }
         // Before the request is fully flushed, a failure means the daemon never
         // saw a complete request: no exec can have started, so cold is safe.
         if sock.write_all(&line).await.is_err() || sock.flush().await.is_err() {
-            return WarmExec::NoPath;
+            return WarmExec::NoPath(None);
         }
+        filament_peerloop::test_latmark("exec cli-sent");
         // AFTER the flush the daemon may already have sent `exec-open`. A lost
         // reply is now a failure, never a fallback.
+        // The first line within 15 s; a `held` line means the daemon waits on
+        // a link in flight, and its answer follows within that link's bound.
         let reply = match tokio::time::timeout(
             std::time::Duration::from_secs(15),
             read_line(&mut sock, 64 * 1024),
         )
         .await
         {
-            Ok(Ok(line)) => line,
-            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer))),
+            Ok(Ok(mut line)) => {
+                while tunlion_client::is_held(&line) {
+                    match read_line(&mut sock, 64 * 1024).await {
+                        Ok(next) => line = next,
+                        Err(_) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
+                    }
+                }
+                line
+            }
+            Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(
                     "the local daemon did not answer the warm exec request in 15s"
                 )));
             }
         };
+        filament_peerloop::test_latmark("exec cli-acked");
         let v: Value = match serde_json::from_str(&reply) {
             Ok(v) => v,
             Err(e) => return WarmExec::Done(Err(e.into())),
         };
         if v["ok"].as_bool() == Some(true) {
             crate::ui::debug(&format!(
-                "exec: riding the local daemon's warm link to '{peer}'"
+                "exec: riding the local daemon's warm link to '{peer}'",
+                peer = peer.address_form()
             ));
             // The acceptor named an end within its warning window (#881).
-            if let Some(end) = v["ends"].as_u64() {
+            let ends_at = v["ends"].as_u64();
+            if let Some(end) = ends_at {
                 crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
             }
-            return WarmExec::Done(serve(sock, peer, opts, interrupted).await);
+            return WarmExec::Done(serve(sock, peer, opts, interrupted, ends_at).await);
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();
-        if err.starts_with("no warm path") {
-            *proving = err == filament_peerloop::conn::WARM_MISS_PROVING;
-            return WarmExec::NoPath;
+        if let Some(why) = err.strip_prefix("no warm path") {
+            let why = why.trim_start_matches(':').trim();
+            return WarmExec::NoPath((!why.is_empty()).then(|| why.to_string()));
         }
         if let Some(frame) = err.strip_prefix("refused-frame: ") {
             if let Ok(v) = serde_json::from_str::<Value>(frame) {
-                return WarmExec::Done(close_result(peer, opts, &v));
+                return WarmExec::Done(close_result(peer, opts, &v, None));
             }
             return WarmExec::Done(Err(anyhow::anyhow!(
                 "the local daemon sent a malformed warm exec refusal"
@@ -263,16 +250,17 @@ mod imp {
         if err.starts_with("failed: ") {
             // Rejected after `exec-open` was sent: the link may have died with
             // the local access expiring. Same classification as the cold path.
-            return WarmExec::Done(Err(warm_link_died(peer)));
+            return WarmExec::Done(Err(warm_link_died(peer, None, None)));
         }
         WarmExec::Done(Err(anyhow::anyhow!("{msg}")))
     }
 
     async fn serve(
-        sock: UnixStream,
-        peer: &str,
+        sock: ControlStream,
+        peer: &crate::device_names::DeviceAddr,
         opts: &ExecOpts,
         interrupted: &mut Interrupted,
+        ends_at: Option<u64>,
     ) -> Result<i32> {
         let (read_half, mut write_half) = sock.into_split();
         let (tx, mut frames) = mpsc::channel::<(u8, Vec<u8>)>(32);
@@ -325,12 +313,12 @@ mod imp {
                     }
                     Some((FRAME_CLOSE, payload)) => {
                         match serde_json::from_slice::<Value>(&payload) {
-                            Ok(v) => break close_result(peer, opts, &v),
+                            Ok(v) => break close_result(peer, opts, &v, ends_at),
                             Err(e) => break Err(e.into()),
                         }
                     }
                     Some(_) => {}
-                    None => break Err(warm_link_died(peer)),
+                    None => break Err(warm_link_died(peer, ends_at, None)),
                 },
                 chunk = stdin_rx.recv(), if !stdin_done => match chunk {
                     // A write that fails means the daemon stopped reading:
@@ -368,16 +356,15 @@ mod imp {
         result
     }
 
-    fn close_result(peer: &str, opts: &ExecOpts, v: &Value) -> Result<i32> {
+    fn close_result(peer: &crate::device_names::DeviceAddr, opts: &ExecOpts, v: &Value, ends_at: Option<u64>) -> Result<i32> {
         if v["type"].as_str() == Some("link-revoked") {
             bail!("{}", revoked_mid_session(peer, v));
         }
         if v["type"].as_str() == Some("warm-error") {
-            let msg = v["err"].as_str().unwrap_or("warm exec failed");
-            if msg.contains("warm link died") || msg.contains("control channel closed") {
-                return Err(warm_link_died(peer));
+            if let Some(cause) = filament_peerloop::link_end::link_died_in(v) {
+                return Err(warm_link_died(peer, ends_at, cause));
             }
-            bail!("{msg}");
+            bail!("{}", v["err"].as_str().unwrap_or("warm exec failed"));
         }
         let err = v["err"].as_str().unwrap_or("closed");
         if let Some(code) = spawn_refusal_code(err) {
@@ -390,28 +377,58 @@ mod imp {
         }
         let (code, _) = crate::refusal::from_frame(v, "err");
         if code.is_some() {
-            return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err"));
+            return Err(crate::access_ask::refused_from_frame("exec", &peer, v, "err"));
         }
-        bail!("'{peer}' closed the exec stream: {err}")
+        bail!("'{peer}' closed the exec stream: {err}", peer = peer.shown())
     }
 
-    /// The proving retry, against a fake daemon. Inside the Unix adapter
-    /// (`imp`): the fake daemon is a Unix control socket.
+    #[cfg(test)]
+    mod link_end_tests {
+        use super::*;
+        use serde_json::json;
+
+        fn opts() -> ExecOpts {
+            ExecOpts { argv: vec!["true".into()], tty: false, cwd: None, env: vec![], ask: None }
+        }
+
+        /// The daemon's typed end reaches the CLI with its cause; the CLI does
+        /// not read sentences to learn that the link died.
+        #[test]
+        fn a_typed_link_end_keeps_the_daemons_cause() {
+            let _cfg = crate::tests::scratch_config_dir("a_typed_link_end_keeps_the_daemons_cause");
+            let frame = filament_peerloop::link_end::link_died_frame("during exec", Some("no answer from the peer for 12s"));
+            let e = close_result(&crate::device_names::DeviceAddr::new("box"), &opts(), &frame, None).unwrap_err().to_string();
+            assert!(e.contains("no answer from the peer for 12s"), "the cause was dropped: {e}");
+            assert!(e.contains("'box'"), "{e}");
+        }
+
+        #[test]
+        fn the_same_words_without_the_typed_end_are_not_a_link_end() {
+            let _cfg = crate::tests::scratch_config_dir("the_same_words_without_the_typed_end");
+            let words = filament_peerloop::link_end::warm_link_died("during exec", None);
+            let frame = json!({ "type": "warm-error", "err": words });
+            let e = close_result(&crate::device_names::DeviceAddr::new("box"), &opts(), &frame, None).unwrap_err().to_string();
+            assert_eq!(e, words, "an untyped warm-error is reported as the daemon said it");
+            let closed = json!({ "type": "warm-error", "err": "the warm exec control channel closed without an exit status" });
+            assert!(!close_result(&crate::device_names::DeviceAddr::new("box"), &opts(), &closed, None).unwrap_err().to_string().contains("link to 'box' died"));
+        }
+    }
+
+    /// The proving retry, against a fake daemon.
     #[cfg(test)]
     mod proving_tests {
         use super::super::WarmExec;
 
-        /// A fake daemon that answers the probe, then misses `proving` exec
-        /// requests with "still proving", then answers `last`; returns how many
-        /// exec requests it saw.
-        async fn proving_daemon(path: std::path::PathBuf, proving: usize, last: serde_json::Value) -> (tokio::task::JoinHandle<usize>, std::path::PathBuf) {
+        /// A fake daemon that answers the probe, then answers each exec request
+        /// `delay_ms` after it arrives with `last`; returns how many exec
+        /// requests it saw.
+        async fn proving_daemon(path: std::path::PathBuf, delay_ms: usize, last: serde_json::Value) -> (tokio::task::JoinHandle<usize>, std::path::PathBuf) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            use tokio::net::UnixListener;
-            let listener = UnixListener::bind(&path).unwrap();
+                        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
             let server = tokio::spawn(async move {
                 let mut execs = 0usize;
                 loop {
-                    let Ok(Ok((mut s, _))) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await else {
+                    let Ok(Ok(mut s)) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await else {
                         return execs;
                     };
                     let mut buf = Vec::new();
@@ -424,11 +441,8 @@ mod imp {
                         serde_json::json!({ "ok": true })
                     } else {
                         execs += 1;
-                        if execs <= proving {
-                            serde_json::json!({ "ok": false, "err": filament_peerloop::conn::WARM_MISS_PROVING })
-                        } else {
-                            last.clone()
-                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
+                        last.clone()
                     };
                     let _ = s.write_all(format!("{reply}\n").as_bytes()).await;
                     let _ = s.flush().await;
@@ -451,58 +465,38 @@ mod imp {
             crate::exec_send::ExecOpts { argv: vec!["true".to_string()], tty: false, cwd: None, env: Vec::new(), ask: None }
         }
 
-        /// A link re-made after a network change is live before its key is
-        /// proven: the daemon misses with "still proving", and exec asks again
-        /// until the link is placed, instead of failing at once.
+        /// A link in flight (its key or its caps not here yet): the daemon holds
+        /// the request and answers when the link is ready. The client sends it
+        /// once and uses that answer; it never asks again.
         #[tokio::test]
-        async fn a_proving_miss_is_asked_again_until_the_link_is_placed() {
-            let _cfg = crate::tests::scratch_config_dir("a_proving_miss_is_asked_again_until_the");
+        async fn a_request_the_daemon_holds_is_sent_once_and_its_answer_is_used() {
+            let _cfg = crate::tests::scratch_config_dir("a_request_the_daemon_holds_is_sent_once");
             let last = serde_json::json!({ "ok": false, "err": "failed: the warm link could not carry the exec open" });
-            let (server, path) = proving_daemon(short_sock("prove"), 2, last).await;
+            let (server, path) = proving_daemon(short_sock("held"), 400, last).await;
             let mut never: crate::exec_send::Interrupted =
                 Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
-            let result = super::try_exec_at(&path, "box", &true_opts(), &mut never).await;
+            let result = super::try_exec_at(&path, &crate::device_names::DeviceAddr::new("box"), &true_opts(), &mut never).await;
             let execs = server.await.unwrap();
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
-            assert_eq!(execs, 3, "two proving misses, then the request that was placed");
-            assert!(matches!(result, WarmExec::Done(Err(_))), "the third answer is the one returned");
+            assert_eq!(execs, 1, "one request, however long the daemon held it");
+            assert!(matches!(result, WarmExec::Done(Err(_))), "the daemon's answer is the one returned");
         }
 
-        /// The wait is bounded: a link that never proves is an ordinary miss
-        /// (cold fallback) once the bound passes.
+        /// The daemon's "no warm path" (the hold ended, or no link) is an
+        /// ordinary miss after that one request: the cold path follows.
         #[tokio::test]
-        async fn a_link_that_never_proves_is_a_miss_within_the_bound() {
-            let _cfg = crate::tests::scratch_config_dir("a_link_that_never_proves_is_a_miss_with");
-            let (server, path) = proving_daemon(short_sock("never"), usize::MAX, serde_json::Value::Null).await;
+        async fn a_no_warm_path_answer_is_a_miss_after_one_request() {
+            let _cfg = crate::tests::scratch_config_dir("a_no_warm_path_answer_is_a_miss_after_o");
+            let last = serde_json::json!({ "ok": false, "err": "no warm path: no live link to that peer" });
+            let (server, path) = proving_daemon(short_sock("nopath"), 0, last).await;
             let mut never: crate::exec_send::Interrupted =
                 Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
-            let at = std::time::Instant::now();
-            let result =
-                super::try_exec_at_within(&path, "box", &true_opts(), &mut never, std::time::Duration::from_millis(800)).await;
-            let took = at.elapsed();
+            let result = super::try_exec_at(&path, &crate::device_names::DeviceAddr::new("box"), &true_opts(), &mut never).await;
             let execs = server.await.unwrap();
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
-            assert!(matches!(result, WarmExec::NoPath), "a miss after the bound");
-            assert!(execs >= 2, "asked again within the bound ({execs})");
-            assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+            assert_eq!(execs, 1);
+            assert!(matches!(&result, WarmExec::NoPath(Some(why)) if why == "no live link to that peer"), "a miss, with the daemon's reason");
         }
-    }
-}
-
-#[cfg(not(unix))]
-mod imp {
-    use super::WarmExec;
-    use crate::exec_send::{ExecOpts, Interrupted};
-
-    /// Windows has no control socket yet, so there is never a warm path: the
-    /// caller uses the cold establish. This is a NAMED absence, not a silent
-    /// success and not a pretend named-pipe implementation.
-    pub(crate) async fn try_exec(
-        _peer: &str,
-        _opts: &ExecOpts,
-        _interrupted: &mut Interrupted,
-    ) -> WarmExec {
-        WarmExec::NoPath
     }
 }
 
@@ -520,16 +514,14 @@ mod tests {
     /// must be FINAL. This fake daemon speaks the probe + exec op and answers
     /// exactly what a failed `send_control` produces; the client must not turn
     /// that into `NoPath` (which would cold-run the command a second time).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_after_open_reply_never_falls_back_to_cold() {
         let _cfg = crate::tests::scratch_config_dir("a_failed_after_open_reply_never_falls_ba");
         use crate::exec_send::ExecOpts;
         use serde_json::{Value, json};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{UnixListener, UnixStream};
-
-        async fn read_line(s: &mut UnixStream) -> String {
+        
+        async fn read_line(s: &mut tunlion_client::ControlStream) -> String {
             let mut buf = Vec::new();
             let mut byte = [0u8; 1];
             loop {
@@ -556,10 +548,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
         let server = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut s, _) = listener.accept().await.unwrap();
+                let mut s = listener.accept().await.unwrap();
                 let line = read_line(&mut s).await;
                 let v: Value = serde_json::from_str(&line).unwrap();
                 let reply = if v["op"].as_str() == Some("exec-cap") {
@@ -580,12 +572,12 @@ mod tests {
         };
         let mut never: crate::exec_send::Interrupted =
             Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());
-        let result = super::imp::try_exec_at(&path, "box", &opts, &mut never).await;
+        let result = super::imp::try_exec_at(&path, &crate::device_names::DeviceAddr::new("box"), &opts, &mut never).await;
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         match result {
             WarmExec::Done(Err(_)) => {}
-            WarmExec::NoPath => panic!("a failed after-open reply became a cold fallback"),
+            WarmExec::NoPath(_) => panic!("a failed after-open reply became a cold fallback"),
             WarmExec::Done(Ok(code)) => panic!("unexpected exit {code}"),
         }
     }
@@ -593,9 +585,9 @@ mod tests {
     #[test]
     fn only_no_path_falls_back() {
         fn is_fallback(w: &WarmExec) -> bool {
-            matches!(w, WarmExec::NoPath)
+            matches!(w, WarmExec::NoPath(_))
         }
-        assert!(is_fallback(&WarmExec::NoPath));
+        assert!(is_fallback(&WarmExec::NoPath(None)));
         assert!(!is_fallback(&WarmExec::Done(Err(anyhow::anyhow!(
             "the warm link died during exec"
         )))));

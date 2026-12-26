@@ -71,6 +71,10 @@ RETIRED_TOMBSTONES = {
 }
 
 
+class UntokenisableSource(Exception):
+    """A shell caller the checker cannot read: reported, never skipped."""
+
+
 def source_references(path: Path, target: str) -> bool:
     source = path.read_text(errors="surrogateescape")
     if path.suffix == ".py":
@@ -89,17 +93,21 @@ def source_references(path: Path, target: str) -> bool:
             and isinstance(node.value, str)
             and id(node) not in docstrings
         )
+    if path.suffix == ".sh":
+        # The shell's own quoting, over the whole file: a quoted string that
+        # spans lines (a `python3 -c "` body) is one token, not a broken line.
+        lexer = shlex.shlex(source, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        try:
+            return any(target in token for token in lexer)
+        except ValueError as error:
+            raise UntokenisableSource(f"{path}: {error}") from error
     for line in source.splitlines():
         stripped = line.lstrip()
         if stripped.startswith(("#", "//")):
             continue
-        if path.suffix == ".sh":
-            lexer = shlex.shlex(line, posix=True)
-            lexer.whitespace_split = True
-            lexer.commenters = "#"
-            if any(target in token for token in lexer):
-                return True
-        elif target in line:
+        if target in line:
             return True
     return False
 
@@ -344,7 +352,12 @@ def validate(
             if entry["disposition"] == "support" and caller not in active:
                 errors.append(f"{path}: support consumer is not an active artifact: {caller}")
                 continue
-            if not source_references(caller_path, Path(path).name):
+            try:
+                referenced = source_references(caller_path, Path(path).name)
+            except UntokenisableSource as error:
+                errors.append(f"{path}: declared caller cannot be tokenised: {error}")
+                continue
+            if not referenced:
                 errors.append(f"{path}: declared caller does not reference it: {caller}")
 
     debts = registry["verdict_debt"]

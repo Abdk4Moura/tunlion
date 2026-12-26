@@ -1164,10 +1164,16 @@ fn temporary_shell_expiry_tears_down_the_pty_and_the_agreement() {
     host.settle(200, 3);
     host.send("5"); // Other…: a 1 s limit is not a preset.
     assert!(host.wait_for_from(at, "time limit, e.g. 45m or 3h:", 20), "{}", tail(&host.text()));
+    // Someone typing: the time spent at the prompt does not count against
+    // the limit, which starts when it is confirmed.
+    // allowance: time (the span spent typing is the subject; it must exceed the 1 s limit)
+    thread::sleep(Duration::from_millis(2_500));
+    let host_at = host.text().len();
     let at = recipient.text().len();
     host.send("1s\r");
     assert!(recipient.wait_for_from(at, "Shared terminal ended", 20), "expiry did not end the PTY:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
-    assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\n{}", tail(&host.text()));
+    assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
+    assert!(!host.text()[host_at..].contains("Sharing controls failed"), "the typed limit was already over when confirmed:\n{}", tail(&host.text()));
     for label in ["temporary-shell-expiry-host", "temporary-shell-expiry-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
         for file in [filament_peerloop::recv::store::DEVICES_FILE, "access/owner-device.pkcs8", "identity/device-cert.json", filament_peerloop::recv::store::ARMED_FILE, "exec.groups"] {
@@ -1450,7 +1456,7 @@ fn the_set_menu_flips_a_toggle_and_a_pipe_still_reads_rows() {
     assert!(t.wait_for_from(at, &format!("{MARK}> "), 10), "Esc did not leave the menu; screen:\n{}", tail(&t.text()));
     let at = t.text().len();
     t.send(&format!("\"{exe}\" set | cat\r"));
-    assert!(t.wait_for_from(at, "auto-warm", 20), "a pipe did not get the readout; screen:\n{}", tail(&t.text()));
+    assert!(t.wait_for_from(at, "warm-max", 20), "a pipe did not get the readout; screen:\n{}", tail(&t.text()));
     t.settle(300, 3);
     // A pty may expand tabs, so read the row by its fields.
     let row: Vec<String> = t.text()[at..]
@@ -1500,8 +1506,7 @@ fn esc_cancels_a_line_prompt_and_ctrl_c_still_interrupts() {
 }
 
 /// `expose <port>` with no `--peer` at a terminal asks who can reach it. The
-/// everyone row starts unticked and the finish row refuses with nothing
-/// ticked; ticking everyone asks a [y/N] before anything is saved, and Esc
+/// finish row refuses with nothing ticked, there is no everyone row, and Esc
 /// publishes nothing. (Own devices are preselected: unit-tested in
 /// src/expose.rs, since a fixture with an own device needs an owner key.)
 #[cfg(unix)]
@@ -1517,31 +1522,21 @@ fn expose_without_peer_asks_who_can_reach_it() {
     assert!(t.wait_for_from(at, "Who can reach it", 20), "no picker; screen:\n{}", tail(&t.text()));
     let screen = t.text()[at..].to_string();
     assert!(screen.contains("127.0.0.1:4096 on this device's mesh address"), "screen:\n{}", tail(&screen));
-    assert!(screen.contains("[ ] Everyone in this mesh, including CI runners"), "everyone must start unticked; screen:\n{}", tail(&screen));
+    assert!(!screen.contains("Everyone in this mesh"), "there is no everyone row; screen:\n{}", tail(&screen));
     t.settle(300, 3);
     t.send("\u{1b}");
     assert!(rc_after(&t, at, 8).is_some_and(|rc| rc != 0), "Esc must not succeed; screen:\n{}", tail(&t.text()));
     assert!(t.text()[at..].contains("Nothing was published"), "screen:\n{}", tail(&t.text()));
     assert!(saved().is_empty(), "Esc saved something: {}", saved());
 
-    // Tick everyone (row 1), publish (row 2), answer the [y/N] with y.
+    // Publishing with nothing ticked is refused: nothing is saved.
     let at = t.text().len();
     t.send(&format!("\"{exe}\" expose 4096; echo RC=$?\r"));
     assert!(t.wait_for_from(at, "Who can reach it", 20), "no picker; screen:\n{}", tail(&t.text()));
     t.settle(300, 3);
-    let mark = t.text().len();
     t.send("1");
-    assert!(t.wait_for_from(mark, "[x] Everyone in this mesh", 10), "row did not tick; screen:\n{}", tail(&t.text()));
     t.settle(300, 3);
-    let mark = t.text().len();
-    t.send("2");
-    assert!(t.wait_for_from(mark, "[y/N]", 10), "widening to everyone must ask; screen:\n{}", tail(&t.text()));
-    t.settle(300, 3);
-    t.send("y");
-    assert!(rc_after(&t, at, 15).is_some(), "expose never finished; screen:\n{}", tail(&t.text()));
-    let screen = t.text()[at..].to_string();
-    assert!(screen.contains("reachable by everyone incl. 0 runners"), "screen:\n{}", tail(&screen));
-    let v: serde_json::Value = serde_json::from_str(&saved()).expect("expose.json saved");
-    assert_eq!(v[0]["port"], 4096);
-    assert_eq!(v[0]["peers"], serde_json::json!(["all"]), "{v}");
+    assert!(saved().is_empty(), "publishing with nothing ticked saved something: {}", saved());
+    t.send("\u{1b}");
+    assert!(rc_after(&t, at, 8).is_some_and(|rc| rc != 0), "Esc must not succeed; screen:\n{}", tail(&t.text()));
 }

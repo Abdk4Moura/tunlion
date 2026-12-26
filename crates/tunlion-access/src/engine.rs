@@ -11,6 +11,7 @@ use std::net::IpAddr;
 
 use crate::net::{special_prefixes, Prefix};
 use crate::objects::*;
+use crate::selector::{Facts, Membership, Selector, TagRecord, UntagRecord};
 
 /// Why a decision came out the way it did. The names are the model's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,6 +42,11 @@ pub enum Reason {
     OwnerShell,
     /// Refused: the target is in lockdown (everything but files).
     Lockdown,
+    /// Refused for now: the target could not decide, because another program
+    /// on it holds its access store (it may be writing a change). Not an
+    /// engine rule: the gate's answer while the store is busy. Asking again
+    /// shortly is the remedy.
+    Busy,
 }
 
 impl Reason {
@@ -59,6 +65,7 @@ impl Reason {
             Reason::Never => "NEVER",
             Reason::OwnerShell => "OWNERSHELL",
             Reason::Lockdown => "LOCKDOWN",
+            Reason::Busy => "BUSY",
         }
     }
 }
@@ -87,6 +94,14 @@ pub enum Ask {
 enum Inside {
     Own,
     Linked,
+}
+
+/// What the owner's grants say about the accounts a device may use for a
+/// shell (see [`Engine::shell_cover`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellCover {
+    pub accounts: Vec<Option<Accounts>>,
+    pub owner_device: bool,
 }
 
 /// One evaluation of the held objects at one time. Cheap to build for the
@@ -125,6 +140,8 @@ pub struct Engine<'a> {
     final_cut: BTreeSet<Id>,
     revoked: Vec<Grant>,
     revoked_allowances: Vec<Allowance>,
+    /// The nevers a counting revoke names.
+    revoked_nevers: Vec<Object>,
     mesh_until: Time,
     /// [`Engine::key_admissions`] of every auth-key record, by its index in
     /// `objs`, computed on first use. Each is a pass over every redemption
@@ -134,6 +151,29 @@ pub struct Engine<'a> {
     /// decision cost a millisecond and a listing of every device minutes.
     /// Only filled after `new` returns, from state that no longer changes.
     admissions: std::sync::OnceLock<Vec<(usize, Option<Admissions>)>>,
+    /// The devices owned keys admitted, each with the name its key's signer
+    /// wrote and that key's ID ([`Engine::owned_key_admits`]).
+    owned: std::sync::OnceLock<BTreeMap<Id, (Id, Id)>>,
+    /// Every device's groups ([`crate::selector`]), computed on first use from
+    /// the finished engine.
+    membership: std::sync::OnceLock<Membership>,
+    /// What each selector asked so far selects: a decision asks the same few
+    /// selectors many times.
+    selected: std::sync::Mutex<BTreeMap<SelectorKey, std::sync::Arc<BTreeSet<Id>>>>,
+}
+
+/// A selector as a memo key.
+type SelectorKey = (u8, String);
+
+fn selector_key(sel: Selector<'_>) -> SelectorKey {
+    match sel {
+        Selector::Device(d) => (0, d.to_string()),
+        Selector::Group(g) => (1, g.to_string()),
+        Selector::All => (2, String::new()),
+        Selector::Default => (3, String::new()),
+        Selector::Pattern(p) => (4, p.to_string()),
+        Selector::Mesh(m) => (5, m.to_string()),
+    }
 }
 
 /// One auth key's admissions: device, first redemption time, admitted by the
@@ -206,8 +246,12 @@ impl<'a> Engine<'a> {
             final_cut: BTreeSet::new(),
             revoked: Vec::new(),
             revoked_allowances: Vec::new(),
+            revoked_nevers: Vec::new(),
             mesh_until: 0,
             admissions: std::sync::OnceLock::new(),
+            owned: std::sync::OnceLock::new(),
+            membership: std::sync::OnceLock::new(),
+            selected: std::sync::Mutex::new(BTreeMap::new()),
         };
         e.ranks();
         e.live_empty = e.anchor_set(&BTreeSet::new());
@@ -223,20 +267,27 @@ impl<'a> Engine<'a> {
             .unwrap_or(0);
         let mut revoked = Vec::new();
         let mut revoked_allowances = Vec::new();
+        let mut revoked_nevers = Vec::new();
         for o in &e.objs {
             match o {
                 Object::Revoke { of: Revoked::Grant(g), signer } if e.revoke_ok(g, signer) => revoked.push(g.clone()),
                 Object::Revoke { of: Revoked::Allowance(a), signer } if e.allowance_revoke_ok(a, signer) => {
                     revoked_allowances.push(a.clone())
                 }
+                // A never is owner proof's: only a live owner credential revokes it.
+                Object::Revoke { of: Revoked::Never(n), signer } if e.cred_ok(signer) => revoked_nevers.push((**n).clone()),
                 _ => {}
             }
         }
         e.revoked = revoked;
         e.revoked_allowances = revoked_allowances;
+        e.revoked_nevers = revoked_nevers;
         // Nothing asked during construction is kept: the admissions are
         // computed from the finished engine.
         e.admissions = std::sync::OnceLock::new();
+        e.owned = std::sync::OnceLock::new();
+        e.membership = std::sync::OnceLock::new();
+        e.selected = std::sync::Mutex::new(BTreeMap::new());
         e
     }
 
@@ -652,13 +703,82 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
-    /// When `d`'s enrolment with owner proof (not by key) ends; 0 if it has
-    /// none or is cut.
-    pub fn owner_enrolled_until(&self, d: &str) -> Time {
+    /// When `d`'s `Enrol`, signed with owner proof, ends; 0 if it has none or
+    /// is cut. The only enrolment that lets a device WITNESS a redemption: a
+    /// device an owned key admitted is an owner device everywhere else, but
+    /// witnesses nothing until an owner device has signed its `Enrol`. That
+    /// breaks the cycle key -> witness -> key.
+    pub fn direct_enrolled_until(&self, d: &str) -> Time {
         if !self.device_ok(d) {
             return 0;
         }
         self.enrolments(d).into_iter().max().map_or(0, |e| e.min(self.mesh_until))
+    }
+
+    /// When `d`'s enrolment with owner proof, or by an owned key, ends; 0 if it
+    /// has none or is cut.
+    pub fn owner_enrolled_until(&self, d: &str) -> Time {
+        if !self.device_ok(d) {
+            return 0;
+        }
+        let mut e = self.enrolments(d);
+        if self.owned_key_admits().contains_key(d) {
+            e.push(FOREVER);
+        }
+        e.into_iter().max().map_or(0, |e| e.min(self.mesh_until))
+    }
+
+    /// The device each owned key admitted, with the name its signer wrote
+    /// (OWNEDKEY): one device per key, the earliest valid redemption (by first
+    /// sight here, then recorder time, then device), proved by the key's
+    /// secret, witnessed by a directly enrolled device, strictly before the
+    /// key's expiry and before it was revoked. A key revoked before any
+    /// redemption admits nobody; a device cut afterwards stays cut and does
+    /// not free the key's one use.
+    pub fn owned_key_admits(&self) -> &BTreeMap<Id, (Id, Id)> {
+        self.owned.get_or_init(|| {
+            let mut out = BTreeMap::new();
+            for k in &self.objs {
+                let Object::OwnedKey { key_id, name, expires, public, signer } = k else { continue };
+                if !self.cred_ok(signer) {
+                    continue;
+                }
+                let revoked_at = self.key_revoked_at(key_id);
+                let first = self
+                    .objs
+                    .iter()
+                    .filter_map(|r| match r {
+                        Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. }
+                            if rkid == key_id
+                                && signed_by.as_ref() == Some(public)
+                                && self.direct_enrolled_until(recorder) > self.now
+                                && *at < *expires
+                                && *at < revoked_at =>
+                        {
+                            let sight = self.world.first_sight.get(&(key_id.clone(), device.clone())).copied().unwrap_or(Time::MAX);
+                            Some((sight, *at, device.clone()))
+                        }
+                        _ => None,
+                    })
+                    .min();
+                if let Some((_, _, device)) = first {
+                    out.insert(device, (name.clone(), key_id.clone()));
+                }
+            }
+            out
+        })
+    }
+
+    /// The name the owner signed in the owned key that admitted `d`, if one did
+    /// and `d` is not cut.
+    pub fn owned_name(&self, d: &str) -> Option<&Id> {
+        self.device_ok(d).then(|| self.owned_key_admits().get(d).map(|(n, _)| n)).flatten()
+    }
+
+    /// The device an owned key admitted, if any (cut or not: the key's one use
+    /// is spent either way).
+    pub fn owned_key_device(&self, key_id: &str) -> Option<&Id> {
+        self.owned_key_admits().iter().find(|(_, (_, k))| k == key_id).map(|(d, _)| d)
     }
 
     /// Enrolled with owner proof (not by key), live, not cut.
@@ -686,13 +806,13 @@ impl<'a> Engine<'a> {
         let mut firsts: BTreeMap<&Id, (Time, Time)> = BTreeMap::new();
         for r in &self.objs {
             let Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. } = r else { continue };
-            if rkid != key_id || signed_by.as_ref() != Some(public) || !self.owner_enrolled(recorder) {
+            if rkid != key_id || signed_by.as_ref() != Some(public) || self.direct_enrolled_until(recorder) <= self.now {
                 continue;
             }
             if *at >= *expires || *at >= revoked_at {
                 continue;
             }
-            let rec_end = self.owner_enrolled_until(recorder);
+            let rec_end = self.direct_enrolled_until(recorder);
             let e = firsts.entry(device).or_insert((*at, rec_end));
             *e = (e.0.min(*at), e.1.min(rec_end));
         }
@@ -768,8 +888,17 @@ impl<'a> Engine<'a> {
             .map(|v| v.into_iter().filter(|(_, _, ok)| *ok).map(|(d, t, _)| (d, t)).collect())
     }
 
-    /// (until, groups) for a device admitted by an auth key.
-    pub fn key_join(&self, d: &str) -> Option<(Time, BTreeSet<Id>)> {
+    /// Until when `d`'s admission by an auth key lasts, if a key admitted it.
+    /// Which groups it is in is [`Engine::groups`] (its key's groups, as the
+    /// group records leave them).
+    pub fn key_until(&self, d: &str) -> Option<Time> {
+        self.key_join(d).map(|(until, _)| until)
+    }
+
+    /// (until, groups) for a device admitted by an auth key. Private: the
+    /// key's groups are an input of [`crate::selector`], never a membership
+    /// another module reads.
+    fn key_join(&self, d: &str) -> Option<(Time, BTreeSet<Id>)> {
         let mut best = None;
         for (i, adm) in self.all_key_admissions() {
             let Object::AuthKey { groups, ephemeral, .. } = &self.objs[*i] else { continue };
@@ -836,6 +965,9 @@ impl<'a> Engine<'a> {
             return 0;
         }
         let mut e = self.enrolments(d);
+        if self.owned_key_admits().contains_key(d) {
+            e.push(FOREVER);
+        }
         if let Some((until, _)) = self.key_join(d) {
             e.push(until);
         }
@@ -845,30 +977,79 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// "Everyone": the devices enrolled with owner proof.
+    /// "Everyone" for the LAN and own-mesh rules: the devices enrolled with
+    /// owner proof. The `Grantee::All` grantee covers every live member
+    /// (owner-enrolled or key-joined); see `grantee_matches`.
     pub fn everyone(&self, d: &str) -> bool {
         self.owner_enrolled(d)
     }
 
+    /// The groups `d` is in now ([`Membership::groups_of`]).
     pub fn groups(&self, d: &str) -> BTreeSet<Id> {
-        let mut g: BTreeSet<Id> = self
-            .objs
-            .iter()
-            .filter_map(|o| match o {
-                Object::Tag { device, group, signer }
-                    if device == d && self.cred_ok(signer) && self.world.device_groups.contains(group) =>
-                {
-                    Some(group.clone())
+        self.membership().groups_of(d)
+    }
+
+    /// Every device's groups, from the group records held now.
+    pub fn membership(&self) -> &Membership {
+        self.membership.get_or_init(|| Membership::new(self.membership_facts()))
+    }
+
+    /// The devices `sel` selects now: [`Membership::members`], remembered for
+    /// this engine.
+    pub fn members(&self, sel: Selector<'_>) -> std::sync::Arc<BTreeSet<Id>> {
+        let key = selector_key(sel);
+        if let Some(hit) = self.selected.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return hit.clone();
+        }
+        let got = std::sync::Arc::new(self.membership().members(sel));
+        self.selected.lock().unwrap_or_else(|e| e.into_inner()).insert(key, got.clone());
+        got
+    }
+
+    /// What membership rests on: the group records that count (signed by a
+    /// live credential, naming a group of devices), the live members, the
+    /// groups their keys gave key-joined members, the owner-given names, the
+    /// own mesh's owner-enrolled devices and the linked meshes' members.
+    fn membership_facts(&self) -> Facts {
+        let mut seen: BTreeSet<Id> = self.owned_key_admits().keys().cloned().collect();
+        let (mut tags, mut untags) = (Vec::new(), Vec::new());
+        let mut linked: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        for o in &self.objs {
+            match o {
+                Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
+                    seen.insert(device.clone());
                 }
-                _ => None,
-            })
-            .collect();
-        if let Some((_, groups)) = self.key_join(d) {
-            if self.member_until(d) > self.now {
-                g.extend(groups);
+                Object::Tag { device, group, nonce, signer } => {
+                    seen.insert(device.clone());
+                    if self.cred_ok(signer) && self.world.device_groups.contains(group) {
+                        tags.push(TagRecord { device: device.clone(), group: group.clone(), nonce: nonce.clone() });
+                    }
+                }
+                Object::Untag { device, group, of, signer } => {
+                    if self.cred_ok(signer) {
+                        untags.push(UntagRecord { device: device.clone(), group: group.clone(), of: of.clone() });
+                    }
+                }
+                Object::LinkMember { device, mesh } => {
+                    linked.entry(mesh.clone()).or_default().insert(device.clone());
+                }
+                _ => {}
             }
         }
-        g
+        let live: BTreeSet<Id> = seen.iter().filter(|d| self.member_until(d) > self.now).cloned().collect();
+        let key_groups = live.iter().filter_map(|d| self.key_join(d).map(|(_, g)| (d.clone(), g))).collect();
+        let owner_enrolled = seen.iter().filter(|d| self.owner_enrolled(d)).cloned().collect();
+        Facts {
+            tags,
+            untags,
+            key_groups,
+            live,
+            names: self.world.names.clone(),
+            group_names: self.world.group_names.clone(),
+            own_mesh: self.world.own_mesh.clone(),
+            owner_enrolled,
+            linked,
+        }
     }
 
     pub fn in_mesh(&self, d: &str) -> bool {
@@ -912,41 +1093,24 @@ impl<'a> Engine<'a> {
     // --- grants ---
 
     fn grantee_matches(&self, frm: &Grantee, s: &str) -> bool {
-        match frm {
-            Grantee::Device(d) => d == s,
-            Grantee::Group(g) => self.groups(s).contains(g),
-            Grantee::All => self.everyone(s),
-            Grantee::Mesh(m) if *m == self.world.own_mesh => self.everyone(s),
-            Grantee::Mesh(m) => self.link_member(s).any(|x| x == m),
-        }
+        self.members(frm.selector()).contains(s)
     }
 
-    /// How long `s` keeps matching the grantee `frm`: Everyone lasts while
-    /// `s`'s enrolment with owner proof does, a group joined by an auth key
-    /// while that admission does; a device, a tag and a linked mesh do not end.
+    /// How long `s` keeps matching the grantee `frm`: a selector of members
+    /// (`All`, a group, `@default`, a pattern) while `s` is a live member of
+    /// the mesh (owner-enrolled or key-joined), the own mesh while `s`'s
+    /// enrolment with owner proof does; a device and a linked mesh do not end.
     fn grantee_until(&self, frm: &Grantee, s: &str) -> Time {
         match frm {
-            Grantee::All => self.owner_enrolled_until(s),
+            Grantee::All | Grantee::Group(_) | Grantee::Default | Grantee::Pattern(_) => self.member_until(s),
             Grantee::Mesh(m) if *m == self.world.own_mesh => self.owner_enrolled_until(s),
-            Grantee::Group(g) => {
-                let tagged = self.objs.iter().any(|o| {
-                    matches!(o, Object::Tag { device, group, signer }
-                        if device == s && group == g && self.cred_ok(signer) && self.world.device_groups.contains(group))
-                });
-                if tagged { FOREVER } else { self.member_until(s) }
-            }
             _ => FOREVER,
         }
     }
 
     fn to_matches(&self, tgt: &Target, t: &str, svc: Option<&str>) -> bool {
         match svc {
-            None => match tgt {
-                Target::Device(d) => d == t,
-                Target::All => true,
-                Target::Group(g) => self.groups(t).contains(g),
-                _ => false,
-            },
+            None => tgt.selector().is_some_and(|sel| self.members(sel).contains(t)),
             Some(svc) => match tgt {
                 Target::Service(d, x) => d == t && x == svc,
                 Target::Device(d) => d == t,
@@ -1071,13 +1235,28 @@ impl<'a> Engine<'a> {
                 let a = Ask::Connect(svc);
                 (self.by_grant(t, s, &a), a)
             }
+            // Nothing published on that port: the shell it reached it through
+            // reached its own end. The refusal is that end (ENDED names when),
+            // never "not shared", which says there never was any reach.
+            _ if matches!(r.1, Reason::NoGrant | Reason::OwnerShell) && self.lapsed_end(t, s, &shell).is_some() => {
+                (r, shell)
+            }
             _ => ((false, Reason::Expose), Ask::Connect(Service::Loopback(port))),
         }
     }
 
+    /// The latest own end among the unrevoked grants matching `ask` (as asked,
+    /// not its basis) whose end has passed. Pure over the store.
+    fn lapsed_end(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
+        self.matching(t, s, ask)
+            .filter(|g| !self.is_revoked(g) && g.until <= self.now)
+            .map(|g| g.until)
+            .max()
+    }
+
     /// The ask a decision rests on: a loopback connect rests on the published
     /// service's grant or on shell; every other ask on itself.
-    fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
+    pub fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
         match ask {
             Ask::Connect(Service::Loopback(p)) => self.lo_decide(t, s, *p).1,
             other => other.clone(),
@@ -1106,6 +1285,28 @@ impl<'a> Engine<'a> {
             }
             _ => None,
         })
+    }
+
+    /// What the owner's say is on the account `s` may log in as on `t`: the
+    /// accounts of every live shell grant that covers `s` (`None` = the
+    /// default account only), and whether `s` is one of the owner's own devices
+    /// (the only kind a wildcard counts for). Empty when no grant carries the
+    /// shell (an owner allowance, say): the default account only.
+    pub fn shell_cover(&self, t: &str, s: &str) -> ShellCover {
+        let ask = Ask::Use(Verb::Shell);
+        ShellCover {
+            accounts: self
+                .matching(t, s, &ask)
+                .filter(|g| !self.is_revoked(g) && self.grant_end(g, t, s) > self.now)
+                .map(|g| g.accounts.clone())
+                .collect(),
+            owner_device: self.owner_enrolled(s),
+        }
+    }
+
+    /// Whether a counting revoke names the never `n` (an [`Object::Never`]).
+    pub fn is_never_revoked(&self, n: &Object) -> bool {
+        self.revoked_nevers.contains(n)
     }
 
     /// Whether a counting revoke names `g`.
@@ -1155,11 +1356,33 @@ impl<'a> Engine<'a> {
         self.allowances(t, s, verb).next().is_some()
     }
 
-    fn never(&self, t: &str, verb: Verb) -> bool {
-        self.local(t).never.contains(&verb)
-            || self.objs.iter().any(|o| {
-                matches!(o, Object::Never { device, verb: v, signer } if device == t && *v == verb && self.cred_ok(signer))
-            })
+    /// Whether the allowance `a` opens what it names now: the same rule a
+    /// decision asks ([`Engine::decide`] lets it past a never).
+    pub fn allowance_live(&self, a: &Allowance) -> bool {
+        self.allowances(&a.device, &a.subject, a.verb).any(|x| x == a)
+    }
+
+    fn never(&self, t: &str, s: &str, verb: Verb) -> bool {
+        self.local(t).never.contains(&verb) || self.never_rules(t, s, verb).next().is_some()
+    }
+
+    /// Whether a never's `who` covers `s`. A never is the safe direction: on
+    /// `@all` it covers every principal any grant could admit (paired
+    /// outsiders and linked meshes' members too), where a grant's `@all` is
+    /// the live members of the mesh.
+    fn never_covers(&self, who: &Grantee, s: &str) -> bool {
+        matches!(who, Grantee::All) || self.grantee_matches(who, s)
+    }
+
+    /// The signed nevers that refuse `verb` on `t` to `s` now: signed by a
+    /// live credential, `s` covered by their `who` and `t` selected by their
+    /// `on`.
+    pub fn never_rules<'b>(&'b self, t: &'b str, s: &'b str, verb: Verb) -> impl Iterator<Item = &'b Object> + 'b {
+        self.objs.iter().filter(move |o| {
+            matches!(o, Object::Never { who, verb: v, on, signer }
+                if *v == verb && self.cred_ok(signer) && self.never_covers(who, s) && self.to_matches(on, t, None))
+                && !self.revoked_nevers.contains(o)
+        })
     }
 
     fn heard_recently(&self, t: &str) -> bool {
@@ -1260,7 +1483,7 @@ impl<'a> Engine<'a> {
                 if self.exception(t, s, *verb) {
                     return (true, Reason::Exception);
                 }
-                if self.never(t, *verb) {
+                if self.never(t, s, *verb) {
                     return (false, Reason::Never);
                 }
                 // An owner device opens a shell by grant like any device; with
@@ -1312,14 +1535,12 @@ impl<'a> Engine<'a> {
     ///
     /// [`decide`]: Engine::decide
     pub fn ended_at(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
-        if self.decide(t, s, ask) != (false, Reason::NoGrant) {
+        // An owner device with no shell grant is refused as `OwnerShell`: for
+        // want of a grant, so a grant it held can have ended.
+        if !matches!(self.decide(t, s, ask), (false, Reason::NoGrant | Reason::OwnerShell)) {
             return None;
         }
-        let ask = &self.basis(t, s, ask);
-        self.matching(t, s, ask)
-            .filter(|g| !self.is_revoked(g) && g.until <= self.now)
-            .map(|g| g.until)
-            .max()
+        self.lapsed_end(t, s, &self.basis(t, s, ask))
     }
 
     /// How long `t` and `s` stay as they are to each other: both members of

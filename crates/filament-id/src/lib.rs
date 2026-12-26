@@ -221,6 +221,11 @@ impl IntroScope {
     }
 }
 
+/// The field a device record keeps its display label in.
+pub const RECORD_LABEL_FIELD: &str = "label";
+/// The field a device record keeps the device key it is bound to in (hex).
+pub const RECORD_KEY_FIELD: &str = "deviceKey";
+
 /// Scope-aware anchor: under scope=Device (0x01) store PAIR (user_pub, device_pub)
 /// and require EXACT device_pub match; different device under same user = new trust decision.
 /// Under scope=User (0x00) store user_pub only, continuity across devices.
@@ -233,7 +238,7 @@ pub fn apply_peer_identity(
     let uk_hex = hex::encode(peer_cert.user_pub);
     let mut found = false;
     for d in arr.iter_mut() {
-        if d["name"].as_str() == Some(name) {
+        if d[RECORD_LABEL_FIELD].as_str() == Some(name) {
             found = true;
             if let Some(existing_uk_hex) = d["userKey"].as_str() {
                 if existing_uk_hex != uk_hex {
@@ -269,21 +274,33 @@ pub fn apply_peer_identity(
                     // User-scope (0x00): same user key is enough, different device accepted (continuity)
                 }
             }
+            // A record's key is bound once: a different device key, whatever
+            // the scope, is a new pairing, never a silent re-key.
+            let key_hex = hex::encode(peer_cert.device_pub);
+            if d[RECORD_KEY_FIELD].as_str().is_some_and(|bound| bound != key_hex) {
+                anyhow::bail!(
+                    "device '{}' is already bound to another device key; pair the new device again",
+                    name
+                );
+            }
             d["userKey"] = serde_json::json!(uk_hex);
             d["deviceCert"] = peer_cert.to_json();
+            d[RECORD_KEY_FIELD] = serde_json::json!(key_hex);
             d["identityScope"] = serde_json::json!(scope);
             break;
         }
     }
     if !found {
-        arr.push(serde_json::json!({
-            "name": name,
+        let mut record = serde_json::json!({
             "userKey": uk_hex,
             "deviceCert": peer_cert.to_json(),
             "identityScope": scope,
             "v": 2,
             "caps": ["transfer"]
-        }));
+        });
+        record[RECORD_LABEL_FIELD] = serde_json::json!(name);
+        record[RECORD_KEY_FIELD] = serde_json::json!(hex::encode(peer_cert.device_pub));
+        arr.push(record);
     }
     Ok(())
 }
@@ -295,7 +312,7 @@ pub fn check_fail_closed(arr: &[serde_json::Value], name: &str, peer_cert: Optio
         return Ok(());
     }
     for d in arr {
-        if d["name"].as_str() == Some(name) {
+        if d[RECORD_LABEL_FIELD].as_str() == Some(name) {
             if d.get("userKey").is_some() {
                 anyhow::bail!(
                     "fail-closed: device '{}' previously exposed identity (userKey present) but did not now, aborting as unauthenticated",
@@ -317,7 +334,7 @@ pub fn check_overlay_against_pinned_cert(
     overlay_pubkey: &[u8; 32],
 ) -> anyhow::Result<()> {
     for d in arr {
-        if d["name"].as_str() == Some(name) {
+        if d[RECORD_LABEL_FIELD].as_str() == Some(name) {
             if let Some(cert_json) = d.get("deviceCert") {
                 if let Some(pinned) = DeviceCert::from_json(cert_json) {
                     if &pinned.device_pub != overlay_pubkey {
@@ -716,7 +733,7 @@ mod tests {
 
         // Seed arr with a known contact bob that trusts U_old
         let mut arr = vec![serde_json::json!({
-            "name": "bob",
+            "label": "bob",
             "userKey": known_user_hex,
             "v": 2,
             "caps": ["transfer"]
@@ -730,7 +747,7 @@ mod tests {
         assert!(res.is_err(), "takeover must be refused by guard, got Ok");
 
         // Assert arr's bob.userKey is STILL U_old (not overwritten)
-        let bob = arr.iter().find(|d| d["name"] == "bob").unwrap();
+        let bob = arr.iter().find(|d| d[RECORD_LABEL_FIELD] == "bob").unwrap();
         assert_eq!(bob["userKey"].as_str().unwrap(), known_user_hex, "userKey must NOT be overwritten on refused takeover");
 
         // Now test continuity: new device cert from SAME user_old should be accepted
@@ -739,7 +756,7 @@ mod tests {
         let cert_new_device_same_user = DeviceCert::certify_with(&user_old, [0xaa; 32], now_secs(), CERT_TTL_SECS).unwrap();
         let res2 = apply_peer_identity(&mut arr, "bob", &cert_new_device_same_user, IntroScope::User.to_byte());
         assert!(res2.is_ok(), "continuity: new device from same user must be accepted");
-        assert_eq!(arr.iter().find(|d| d["name"] == "bob").unwrap()["userKey"].as_str().unwrap(), known_user_hex,
+        assert_eq!(arr.iter().find(|d| d[RECORD_LABEL_FIELD] == "bob").unwrap()["userKey"].as_str().unwrap(), known_user_hex,
             "userKey must stay same after continuity re-introduce");
     }
 
@@ -828,7 +845,7 @@ mod tests {
         let cert_phone = DeviceCert::certify_with(&user, [0x22; 32], now, CERT_TTL_SECS).unwrap();
         // Seed with laptop, Device-scoped
         let mut arr = vec![serde_json::json!({
-            "name": "bob",
+            "label": "bob",
             "userKey": known_user_hex,
             "deviceCert": cert_laptop.to_json(),
             "identityScope": IntroScope::Device.to_byte(),
@@ -850,7 +867,7 @@ mod tests {
         let user = make_user();
         let known_user_hex = hex::encode(pub_bytes(&user));
         let arr = vec![serde_json::json!({
-            "name": "bob",
+            "label": "bob",
             "userKey": known_user_hex,
             "v": 2,
             "caps": ["transfer"]
@@ -860,7 +877,7 @@ mod tests {
         assert!(res.is_err(), "fail-closed: stripped identity-expose must abort, not silent normal connection");
         // If no prior userKey, no cert is OK (first pairing, no identity yet)
         let arr_no_id = vec![serde_json::json!({
-            "name": "carol",
+            "label": "carol",
             "v": 2,
             "caps": ["transfer"]
         })];
@@ -1057,7 +1074,7 @@ mod tests {
         assert!(decision.is_err(), "overlay key != provisional device_pub must be refused");
         assert!(decision.unwrap_err().to_string().contains("connection_key_divergence"));
         // Because promotion was refused, no durable anchor is ever written.
-        assert!(durable.iter().all(|d| d["name"].as_str() != Some("bob")),
+        assert!(durable.iter().all(|d| d[RECORD_LABEL_FIELD].as_str() != Some("bob")),
             "a failed-overlay session must leave NO durable anchor");
         // Positive control: a matching overlay key allows promotion.
         assert!(provisional_promote_ok(&prov_cert, &prov_cert.device_pub).is_ok(),

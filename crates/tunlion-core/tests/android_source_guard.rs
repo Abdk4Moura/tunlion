@@ -1,0 +1,110 @@
+//! The Android app renders what the core answers; it decides nothing. This
+//! guard reads the app's Kotlin sources and fails on the patterns of a second
+//! source: a ceremony step the core owns, "online" from a timestamp, a name
+//! made from a key, a permission worked out locally, the rules of what a typed
+//! join text is, a device list read from a file. Each rule names the core
+//! answer to render instead. An allowed use is listed by file with its reason.
+
+
+struct Rule {
+    /// The text that marks the pattern (matched on code lines, comments skipped).
+    needle: &'static str,
+    /// Only a line that also holds this, when set.
+    also: Option<&'static str>,
+    /// What the core answers instead.
+    use_instead: &'static str,
+    /// Files (by name) where the pattern is a rendering detail, with the reason in the entry.
+    allowed: &'static [&'static str],
+}
+
+const RULES: &[Rule] = &[
+    Rule { needle: "pendingOwnerConsent", also: None, use_instead: "the core's joining_line (the joiner is told, not asked)", allowed: &[] },
+    Rule { needle: "answerOwner(", also: None, use_instead: "no joiner question exists; the owner's yes is the one consent", allowed: &[] },
+    Rule { needle: "OwnerConsentScreen", also: None, use_instead: "the core's joining_line, shown on the joined screen", allowed: &[] },
+    Rule { needle: "ConsentOutcome", also: None, use_instead: "the core's joining_line", allowed: &[] },
+    Rule { needle: "lastSeen >", also: None, use_instead: "DeviceAccess.presence from the core, never a timestamp", allowed: &[] },
+    Rule { needle: "lastSeen <", also: None, use_instead: "DeviceAccess.presence from the core, never a timestamp", allowed: &[] },
+    Rule { needle: "- lastSeen", also: None, use_instead: "DeviceAccess.presence from the core, never a timestamp", allowed: &[] },
+    Rule {
+        needle: "currentTimeMillis",
+        also: None,
+        use_instead: "a core answer; the wall clock decides no state on the phone",
+        // Connect.kt: the countdown of a code the core gave an end time for.
+        // DevicePage.kt: how long a probe has been waited for.
+        // AskMyPhone.kt: the zone offset the core asks for to word times.
+        // Feedback.kt: the time stamped on a report file name.
+        allowed: &["Connect.kt", "DevicePage.kt", "AskMyPhone.kt", "Feedback.kt"],
+    },
+    Rule { needle: "chunked(4)", also: None, use_instead: "the key words the core gives (DeviceFacts), never formatted from a key here", allowed: &[] },
+    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint the adapter hands Core.suggest_device_name", allowed: &["NativeTunlionCore.kt"] },
+    Rule { needle: "devices.count {", also: None, use_instead: "Core.device_counts(), the one count behind \"N of M online\"", allowed: &[] },
+    Rule { needle: "canAttemptSend", also: None, use_instead: "DeviceAccess.may_send from the core", allowed: &[] },
+    Rule { needle: "isEffective(", also: None, use_instead: "DeviceAccess.may_send / may_shell from the core", allowed: &[] },
+    Rule { needle: "isPairingCode", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "isTransferCode", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "base58", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "\"filament-invite:", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "\"tlk_", also: None, use_instead: "classify_join_text from the core", allowed: &[] },
+    Rule { needle: "devices.json", also: None, use_instead: "the core's device list", allowed: &[] },
+    Rule { needle: "access/local.json", also: None, use_instead: "the core's status", allowed: &[] },
+    Rule { needle: "0.0.0.0/0", also: None, use_instead: "the core's VpnPlan routes; an exit node never decides default routes in Kotlin", allowed: &[] },
+    Rule { needle: "::/0", also: None, use_instead: "the core's VpnPlan routes; an exit node never decides default routes in Kotlin", allowed: &[] },
+    Rule { needle: "fdf1:1af7:c30d", also: None, use_instead: "the core's VpnPlan addresses, DNS server and routes", allowed: &[] },
+    Rule { needle: "198.18.0.0", also: None, use_instead: "the core's VpnPlan routes", allowed: &[] },
+    Rule { needle: "addRoute(", also: None, use_instead: "only AvailabilityService applies the core VpnPlan, never a screen", allowed: &["AvailabilityService.kt"] },
+    Rule { needle: "addDnsServer(", also: None, use_instead: "only AvailabilityService applies the core VpnPlan, never a screen", allowed: &["AvailabilityService.kt"] },
+    Rule { needle: "addDisallowedApplication(", also: None, use_instead: "only AvailabilityService applies the core VpnPlan, never a screen", allowed: &["AvailabilityService.kt"] },
+];
+
+fn is_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')
+}
+
+/// Every violation in `source`: `(line, needle, use_instead)`. Pure.
+fn violations(file: &str, source: &str) -> Vec<(usize, &'static str, &'static str)> {
+    let mut hits = Vec::new();
+    for (i, line) in source.lines().enumerate() {
+        if is_comment(line) {
+            continue;
+        }
+        for rule in RULES {
+            if rule.allowed.contains(&file) || !line.contains(rule.needle) {
+                continue;
+            }
+            if rule.also.is_some_and(|also| !line.to_lowercase().contains(also)) {
+                continue;
+            }
+            hits.push((i + 1, rule.needle, rule.use_instead));
+        }
+    }
+    hits
+}
+
+#[test]
+fn the_guard_sees_each_known_second_source() {
+    let sample = "val a = core.pendingOwnerConsent()\nval b = f.deviceKey?.take(8)?.chunked(4)\nval o = lastSeen > now - 60\nval c = x.canAttemptSend\n// answerOwner( in a comment is fine\n";
+    let found: Vec<&str> = violations("X.kt", sample).iter().map(|v| v.1).collect();
+    assert_eq!(found, ["pendingOwnerConsent", "chunked(4)", "lastSeen >", "canAttemptSend"]);
+}
+
+#[test]
+fn android_renders_the_core_and_decides_nothing() {
+    // The debug demo core fabricates sample data and is not shipped. The
+    // generated bindings (`uniffi`) are the core's own surface, not app code.
+    let files: Vec<(String, std::path::PathBuf)> =
+        tunlion_source_scan::workspace_files_with(&["android/app/src/main"], "kt")
+            .into_iter()
+            .filter(|(rel, _)| !rel.split('/').any(|c| c == "uniffi"))
+            .collect();
+    assert!(!files.is_empty(), "no Kotlin sources found under android/app/src");
+    let mut report = Vec::new();
+    for (rel, path) in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let source = tunlion_source_scan::read(&path);
+        for (line, needle, instead) in violations(&name, &source) {
+            report.push(format!("{rel}:{line}: `{needle}`; render {instead}"));
+        }
+    }
+    assert!(report.is_empty(), "second sources in the Android app:\n{}", report.join("\n"));
+}

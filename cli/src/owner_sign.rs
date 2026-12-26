@@ -17,7 +17,7 @@ use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
 use crate::owner_proof::{
     build_batch_plan, build_pending_entry, load_pending_entries, objects_allow_touchid,
-    persist_counter_update, save_pending_entries, sign_with_owner_auth, verifier_from_args,
+    persist_counter_update, save_pending_entries, sign_with_owner_auth, sign_with_owner_auth_confirmed, verifier_from_args,
 };
 use crate::policy::interactive_allowed;
 
@@ -30,6 +30,10 @@ pub(crate) enum Mode {
     Challenge,
     /// Nobody is at the prompt: queue for `tunlion pending confirm`.
     Queue,
+    /// No terminal, no `--yes`, no named proof: the desktop app's owner
+    /// unlock (the owner's phone, then this device's owner key), never the
+    /// phrase and never the key held in a file.
+    Unlock,
 }
 
 /// The mode for a fleet-layer change. Pure: `can_prompt` is a terminal and
@@ -54,6 +58,26 @@ pub(crate) fn mode(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<
 /// The mode for this process.
 pub(crate) fn mode_here(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Mode> {
     mode(!json && interactive_allowed(), yes, auth)
+}
+
+/// The mode for the lost-device actions (`freeze`, `remove`): an unattended
+/// `--json` run with no `--yes` and no proof named is the desktop app asking
+/// the owner to unlock this device's owner key, so it signs there or refuses
+/// at the signer; it never queues. `--yes` and every other combination keep
+/// [`mode`]'s rule. Pure.
+pub(crate) fn mode_unlock(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Mode> {
+    if auth.challenge {
+        return Ok(Mode::Challenge);
+    }
+    if !can_prompt && !yes && crate::auth_keys::touch_id_only(auth) {
+        return Ok(Mode::Unlock);
+    }
+    mode(can_prompt, yes, auth)
+}
+
+/// [`mode_unlock`] for this process.
+pub(crate) fn mode_here_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Mode> {
+    mode_unlock(!json && interactive_allowed(), yes, auth)
 }
 
 /// The one object a confirmation signs: the change itself, or a batch of the
@@ -86,8 +110,9 @@ pub(crate) async fn sign_now(
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
+    confirmed: bool,
 ) -> Result<Signed> {
-    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, |_| Ok(())).await
+    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, confirmed, |_| Ok(())).await
 }
 
 /// [`sign_now`], with `still_valid` run on the store read again after the
@@ -100,25 +125,73 @@ pub(crate) async fn sign_now_checked(
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
+    confirmed: bool,
     still_valid: impl Fn(&PersistentAccessStore) -> Result<()>,
 ) -> Result<Signed> {
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
-    let (signed, counter) = sign_with_owner_auth(
+    let (signed, counter) = if confirmed {
+        sign_with_owner_auth_confirmed(
+            &config_dir,
+            &*ps,
+            object,
+            auth,
+            allow_rank1,
+            objects_allow_touchid(objects),
+            &verifier,
+        )?
+    } else {
+        sign_with_owner_auth(
+            &config_dir,
+            &*ps,
+            object,
+            auth,
+            allow_rank1,
+            objects_allow_touchid(objects),
+            &verifier,
+        )?
+    };
+    record_signed(&config_dir, ps, signed, counter, still_valid).await
+}
+
+/// Sign `objects` with the no-terminal owner unlock (phone, then this
+/// device's owner key) through the same door and record them. Refuses when
+/// neither can sign; never the phrase and never the key held in a file.
+pub(crate) async fn sign_now_unattended(
+    ps: &mut PersistentAccessStore,
+    objects: &[Object],
+    self_dev: DeviceKey,
+    auth: &OwnerAuthArgs,
+    allow_touchid: bool,
+) -> Result<Signed> {
+    let config_dir = crate::settings::config_dir();
+    let verifier = verifier_from_args(auth)?;
+    let object = one_object(objects, self_dev)?;
+    let self_key = crate::overlay::overlay_pubkey_bytes().ok();
+    let (signed, counter) = crate::owner_proof::sign_with_owner_auth_unattended(
         &config_dir,
         &*ps,
+        self_key.as_ref(),
         object,
-        auth,
-        allow_rank1,
-        objects_allow_touchid(objects),
+        allow_touchid,
         &verifier,
     )?;
+    record_signed(&config_dir, ps, signed, counter, |_| Ok(())).await
+}
+
+async fn record_signed(
+    config_dir: &std::path::Path,
+    ps: &mut PersistentAccessStore,
+    signed: Signed,
+    counter: Option<(String, u32)>,
+    still_valid: impl Fn(&PersistentAccessStore) -> Result<()>,
+) -> Result<Signed> {
     ps.reload_incremental().map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     still_valid(&*ps)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-    persist_counter_update(&config_dir, counter)?;
-    let _ = crate::ctl::try_access_sync().await;
+    persist_counter_update(config_dir, counter)?;
+    crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 
@@ -166,7 +239,7 @@ pub(crate) async fn sign_as_device(ps: &mut PersistentAccessStore, object: Objec
     let id = crate::overlay::load_identity()?;
     let signed = Signed::sign(object, PublicKey::ed25519(id.public_key_bytes()), |m| id.sign(m).to_vec());
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-    let _ = crate::ctl::try_access_sync().await;
+    crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 
@@ -207,7 +280,7 @@ mod tests {
             rp_id: None,
             origin: None,
             challenge: false,
-            passkey: None,
+            signing_passkey: None,
         }
     }
 
@@ -234,6 +307,16 @@ mod tests {
         let mut a = auth();
         a.assertion_file = Some("x.json".into());
         assert!(mode(true, true, &a).is_err());
+    }
+
+    #[test]
+    fn only_the_lost_device_actions_unlock_without_a_terminal() {
+        let mut a = auth();
+        assert_eq!(mode_unlock(false, false, &a).unwrap(), Mode::Unlock);
+        assert_eq!(mode_unlock(false, true, &a).unwrap(), Mode::Queue, "--yes still queues");
+        assert_eq!(mode_unlock(true, false, &a).unwrap(), Mode::Sign);
+        a.phrase_file = Some("-".into());
+        assert!(mode_unlock(false, false, &a).is_err(), "a named proof keeps the old no-terminal refusal");
     }
 
     #[test]

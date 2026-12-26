@@ -1380,6 +1380,26 @@ mod tests {
         assert!(b.secret().is_none());
     }
 
+    /// A device of the build before the one link protocol version sends
+    /// pairing frames of version 3: the ceremony is refused at its first
+    /// frame with the version sentence, whichever end offers the link key
+    /// exchange (mesh-matrix fleet_mixed, cross_join: the owner offered it,
+    /// the old joiner closed the channel, and `add` said "the other device
+    /// disconnected before setup finished").
+    #[test]
+    fn a_pairing_frame_of_the_build_before_is_refused_with_the_version_sentence() {
+        let scope = filament_id::IntroScope::Device.to_byte();
+        let mut new_cli = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
+        let mut old_side = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
+        let mut from_old = old_side.take_msg_payload().unwrap();
+        from_old["v"] = json!(3);
+        match new_cli.on_signal(&from_old, None) {
+            Inbound::Abort(why) => assert_eq!(why, OLD_PEER),
+            _ => panic!("a version 3 pairing frame was taken"),
+        }
+        assert!(new_cli.secret().is_none());
+    }
+
     /// Two current CLIs advertise the make-before-break handoff. A 0.9.1 CLI
     /// sends `direct` but no `handoff` (its payload, byte for byte, minus the
     /// new field): facing it, the promotion must behave the old way.

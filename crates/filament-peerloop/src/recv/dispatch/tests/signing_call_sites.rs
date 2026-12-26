@@ -56,6 +56,7 @@ const ADMIT_FLEET: &str = concat!("admit", "_fleet(");
 const ADMIT_FN: &str = concat!("fn admit_verified", "_fleet_hello(");
 const ANN_VERIFIES: [&str; 2] = [concat!("pending.verify", "(&cb)"), concat!("ann.verify", "(&cb)")];
 const ACCEPT_SEQ: &str = concat!("accept", "_seq(");
+const FRESH_SEQ: &str = concat!("seq_is", "_fresh(");
 
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
@@ -163,7 +164,9 @@ fn an_announce_carrying_our_own_key_is_dropped_before_routing() {
     let mut sites = 0;
     for needle in ANN_VERIFIES {
         for (at, _) in src().match_indices(needle) {
-            let seq = at + src()[at..].find(ACCEPT_SEQ).expect("sequence check after verify");
+            // The sequence check: the freshness look (handler) or the accept (replay, rebind).
+            let rest = &src()[at..];
+            let seq = at + [rest.find(ACCEPT_SEQ), rest.find(FRESH_SEQ)].into_iter().flatten().min().expect("sequence check after verify");
             assert!(
                 src()[at..seq].contains(OWN_GUARD),
                 "an announce verified at byte {at} reaches accept_seq without the own-key refusal"
@@ -181,4 +184,26 @@ fn signing_binding_reads_the_peer_nonce_map() {
     let body = &body[..body.find("\n}\n").expect("function end")];
     assert!(body.contains("theirs.get(pid)"));
     assert!(!body.contains("ours"));
+}
+
+/// The ready-link hello/nonce exchange is one decision, from what the link
+/// needs, not from whether a transport exposes a channel binding.
+#[test]
+fn channel_ready_uses_the_one_exchange_decision() {
+    let channel_ready = tunlion_source_scan::source!("../handlers/channel_ready.rs");
+    let old_nonce_gate = concat!("if t.channel_binding()", ".is_none() {");
+    assert!(
+        !channel_ready.contains(old_nonce_gate),
+        "l3-nonce is still gated on channel_binding presence"
+    );
+    let decision = concat!("let exchange = crate::recv::fleet::fleet_ex", "change(");
+    assert_eq!(
+        channel_ready.matches(decision).count(),
+        1,
+        "ChannelReady does not compute the one exchange decision"
+    );
+    let nonce = concat!("if exchange.", "send_nonce {");
+    let hello = concat!("if exchange.", "send_hello {");
+    assert!(channel_ready.contains(nonce), "the l3-nonce send does not use the decision");
+    assert!(channel_ready.contains(hello), "the fleet-hello send does not use the decision");
 }

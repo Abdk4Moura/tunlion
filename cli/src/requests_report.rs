@@ -25,29 +25,21 @@ fn ago(now: u64, then: u64) -> String {
     }
 }
 
-/// The devices the counts are about: your own (tier FLEET), never a
-/// temporary box (a CI lease, a borrowed machine). "3 devices online" counted
-/// three CI leases and read on the owner's Mac as "it only finds one device".
-/// A device that holds no devices of its own (paired by code only) counts what
-/// it has paired, temporary boxes still left out. Pure.
-pub(crate) fn own_devices<'a>(active: &[&'a Value], perms: &[Value]) -> Vec<&'a Value> {
-    // The row's own tier (`devices --json` `tier`), else the perms row's.
-    let tier = |d: &Value| {
-        d["tier"]
-            .as_str()
-            .or_else(|| perms.iter().find(|p| p["name"] == d["name"]).and_then(|p| p["tier"].as_str()))
-            .unwrap_or("")
-            .to_string()
-    };
-    let temporary = |d: &Value| d["ephemeral"].as_bool() == Some(true) || tier(d) == "EPHEMERAL";
-    // MESH: one of your devices known from your owner's roster, not yet in
-    // contact here. Still yours.
-    let mine: Vec<&Value> =
-        active.iter().copied().filter(|d| !temporary(d) && matches!(tier(d).as_str(), "FLEET" | "MESH")).collect();
-    if !mine.is_empty() {
-        return mine;
+/// The kind of a `devices --json` row for counting: the row's own tier (else
+/// the perms row's), and whether it is a temporary box (a lease, a runner).
+pub(crate) fn counted_kind(d: &Value, perms: &[Value]) -> tunlion_core::DeviceRelationship {
+    use tunlion_core::DeviceRelationship as R;
+    let tier = d["tier"]
+        .as_str()
+        .or_else(|| perms.iter().find(|p| p["name"] == d["name"]).and_then(|p| p["tier"].as_str()))
+        .unwrap_or("");
+    if d["ephemeral"].as_bool() == Some(true) || tier == "EPHEMERAL" {
+        R::Temporary
+    } else if tier == "FLEET" {
+        R::Fleet
+    } else {
+        R::Paired
     }
-    active.iter().copied().filter(|d| !temporary(d)).collect()
 }
 
 /// Each capability `name` holds here that ends, with its end, from its
@@ -98,15 +90,15 @@ pub(crate) fn report(
         .iter()
         .filter(|r| r.status == "pending")
         .filter(|r| now.saturating_sub(r.timestamp) <= crate::REQUEST_TTL_SECS)
-        .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, now)).is_none())
+        .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, r.device_key().as_ref(), now)).is_none())
         .map(|r| api::Ask::new(ago(now, r.timestamp), r.capability.clone(), r.id, r.peer.clone(), r.ask().map(crate::ask_window::wire_word)))
         .collect();
 
     let active: Vec<&Value> = devices.iter().filter(|d| d["state"].as_str().unwrap_or("active") == "active").collect();
-    let counted = own_devices(&active, perms);
-    // Online is known only when the daemon answered for at least one device.
-    let known = counted.iter().any(|d| d["online"].is_boolean());
-    let online = known.then(|| counted.iter().filter(|d| d["online"].as_bool() == Some(true)).count() as u32);
+    // The one count (`tunlion_core::tally_devices`): the owner's own devices
+    // are the headline, whatever else is listed.
+    let rows: Vec<_> = active.iter().map(|d| (counted_kind(d, perms), d["online"].as_bool())).collect();
+    let counts = tunlion_core::tally_devices(&rows);
 
     let mut ending_soon: Vec<api::EndingSoon> = active
         .iter()
@@ -117,7 +109,17 @@ pub(crate) fn report(
             // It used to be the invitation's deadline when there was one,
             // which hid a 1 hour grant behind a deadline months away (#881).
             let all = d["accessUntil"].as_u64().filter(|t| *t > now).map(|t| (t, None));
-            let caps = cap_ends(perms, name, now).into_iter().map(|(c, t)| (t, Some(c)));
+            // A capability's own end, from the capability store's rows and
+            // from the row's `capEnds` (the access engine's answer, which is
+            // the only place a member's approved window lives: a member has
+            // no device record to hold one). `devices --json` shows that same
+            // `capEnds`, so both listings name one end.
+            let row_ends = d["capEnds"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(c, t)| t.as_u64().filter(|t| *t > now).map(|t| (c.clone(), t)));
+            let caps = cap_ends(perms, name, now).into_iter().chain(row_ends).map(|(c, t)| (t, Some(c)));
             let (until, cap) = all.into_iter().chain(caps).min_by_key(|(t, _)| *t)?;
             (until - now < SOON_SECS).then(|| api::EndingSoon {
                 cap,
@@ -133,10 +135,14 @@ pub(crate) fn report(
         access_requests: vec![],
         api_version: api::API_VERSION,
         asks,
-        devices: api::DeviceCounts { online, total: counted.len() as u32 },
+        devices: api::DeviceCounts {
+            online: counts.online,
+            paired: api::Tally { online: counts.paired.online, total: counts.paired.total },
+            temporary: api::Tally { online: counts.temporary.online, total: counts.temporary.total },
+            total: counts.total,
+        },
         ending_soon,
         ok: true,
-        join_asks: vec![],
         owner_asks: vec![],
         phone_available: false,
         verb: "requests".to_string(),
@@ -146,11 +152,10 @@ pub(crate) fn report(
 /// Read the stores and print the report as one line on stdout.
 pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let now = crate::capability::now_secs();
-    let all = crate::devices_store::devices_load();
     // The rows, the perms and the settled asks all read the device and
     // access stores through one snapshot (`listing_snapshot`).
     let listing = crate::listing_snapshot::Listing::new();
-    let devices = crate::dispatch::devices_json_rows_in(&all, &listing).await;
+    let devices = crate::dispatch::devices_json_rows_in(&listing).await;
     let (perms, requests) = listing.run(|| {
         let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
         // An ask the device's access already covers is settled, not waiting
@@ -163,7 +168,6 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();
-    r.join_asks = crate::join_mine_cmd::rows();
     r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
     // A request this device can answer as the owner lists the phone first
@@ -194,10 +198,10 @@ mod tests {
             req(3, "old", "transfer", NOW - crate::REQUEST_TTL_SECS - 1, "pending"),
         ];
         let devices = vec![
-            json!({"name": "web-vps", "state": "active", "online": true, "caps": ["shell", "transfer"], "accessUntil": null}),
-            json!({"name": "jane-phone", "state": "active", "online": false, "caps": ["transfer"], "accessUntil": NOW + 2 * 86400}),
-            json!({"name": "dana", "state": "active", "online": false, "caps": ["transfer"], "accessUntil": null}),
-            json!({"name": "far", "state": "active", "online": false, "caps": ["transfer"], "accessUntil": NOW + 30 * 86400}),
+            json!({"name": "web-vps", "tier": "FLEET", "state": "active", "online": true, "caps": ["shell", "transfer"], "accessUntil": null}),
+            json!({"name": "jane-phone", "tier": "FLEET", "state": "active", "online": false, "caps": ["transfer"], "accessUntil": NOW + 2 * 86400}),
+            json!({"name": "dana", "tier": "FLEET", "state": "active", "online": false, "caps": ["transfer"], "accessUntil": null}),
+            json!({"name": "far", "tier": "FLEET", "state": "active", "online": false, "caps": ["transfer"], "accessUntil": NOW + 30 * 86400}),
             json!({"name": "gone", "state": "revoked", "online": null, "caps": [], "accessUntil": NOW + 86400}),
         ];
         let perms = vec![json!({"name": "dana", "caps": [
@@ -207,7 +211,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!(
-                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"online":1,"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"name":"dana"}},{{"caps":["transfer"],"ends":{},"name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
+                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"online":1,"paired":{{"online":null,"total":0}},"temporary":{{"online":null,"total":0}},"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"name":"dana"}},{{"caps":["transfer"],"ends":{},"name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
                 NOW + 3600,
                 NOW + 2 * 86400
             )
@@ -245,6 +249,17 @@ mod tests {
         assert!(!r.ending_soon[1].heads_up(NOW));
     }
 
+    /// A member's approved window is an engine grant: it is in the row's
+    /// `capEnds` (as `devices --json` shows it) and in no capability-store
+    /// row. `requests --json` names the same end.
+    #[test]
+    fn a_member_window_in_cap_ends_is_ending_soon() {
+        let devices = vec![json!({"name": "charlie", "state": "active", "caps": ["shell"], "capEnds": {"shell": NOW + 120}})];
+        let r = report(&[], None, &devices, &[], NOW);
+        let got: Vec<(String, Option<String>, u64)> = r.ending_soon.iter().map(|e| (e.name.clone(), e.cap.clone(), e.ends)).collect();
+        assert_eq!(got, vec![("charlie".into(), Some("shell".into()), NOW + 120)]);
+    }
+
     /// The counts are your own devices: three online CI leases and a
     /// remembered peer do not make "4 of 6 online".
     #[test]
@@ -266,42 +281,42 @@ mod tests {
             json!({"name": "old", "tier": "FLEET", "caps": []}),
         ];
         let r = report(&[], None, &devices, &perms, NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
+        assert_eq!((r.devices.online, r.devices.total), (Some(1), 2));
     }
 
     /// On a joined device (a Mac): the owner it paired with, a fleet sibling
-    /// indexed without a pair secret, and one known only from the owner's
-    /// roster are all yours. The rows carry their own tier; there are no
-    /// perms rows for the last one. It counted "1 of 1".
+    /// indexed without a pair secret are yours. The rows carry their own
+    /// tier.
     #[test]
-    fn a_joined_device_counts_its_siblings_and_roster_devices() {
+    fn a_joined_device_counts_its_siblings() {
         let devices = vec![
             json!({"name": "dvps", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
             json!({"name": "studio", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
-            json!({"name": "laptop", "tier": "MESH", "state": "active", "online": null, "caps": []}),
+            json!({"name": "laptop", "tier": "FLEET", "state": "active", "online": null, "caps": []}),
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 3 });
+        assert_eq!((r.devices.online, r.devices.total), (Some(1), 3));
     }
 
-    /// A device with none of its own counts what it paired, leases still out.
+    /// A device with none of its own says so: the headline is 0, never filled
+    /// from the devices it paired or the leases out.
     #[test]
-    fn with_no_devices_of_its_own_counts_what_it_paired() {
+    fn with_no_devices_of_its_own_the_headline_is_zero() {
         let devices = vec![
             json!({"name": "a", "state": "active", "online": true, "caps": []}),
             json!({"name": "b", "state": "active", "online": false, "caps": []}),
             json!({"name": "ci", "state": "active", "online": true, "ephemeral": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
+        assert_eq!((r.devices.online, r.devices.total), (None, 0));
     }
 
     #[test]
     fn with_no_daemon_online_is_unknown_not_zero() {
-        let devices = vec![json!({"name": "a", "state": "active", "online": null, "caps": []})];
+        let devices = vec![json!({"name": "a", "state": "active", "tier": "FLEET", "online": null, "caps": []})];
         let r = report(&[], None, &devices, &[], NOW);
-        assert_eq!(r.devices, api::DeviceCounts { online: None, total: 1 });
+        assert_eq!((r.devices.online, r.devices.total), (None, 1));
         assert!(r.asks.is_empty() && r.ending_soon.is_empty());
     }
 }

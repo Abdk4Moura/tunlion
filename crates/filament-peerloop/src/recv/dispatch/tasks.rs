@@ -54,6 +54,115 @@ pub(super) fn spawn_state_ping(
     inflight.insert(pid.to_string(), task);
 }
 
+/// How long one owner-ask push (the book read and its sends) may take
+/// before it is abandoned; the next tick pushes again.
+pub(super) const OWNER_ASK_PUSH_BOUND: Duration = Duration::from_secs(10);
+
+/// Push the owner-ask frames due on `links` (device key, link id, transport)
+/// off the event loop: the ask book is read and written on a blocking worker
+/// (`owner_ask::link::due_frames` takes the book's file lock and fsyncs), and
+/// each frame is sent from this task, never from the loop.
+pub(super) fn spawn_owner_ask_push(
+    dir: std::path::PathBuf,
+    links: Vec<([u8; 32], String, Arc<dyn Transport>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let push = async move {
+            let keys: Vec<([u8; 32], String)> = links.iter().map(|(d, pid, _)| (*d, pid.clone())).collect();
+            let Ok(frames) =
+                crate::sim_rt::run_blocking(move || crate::owner_ask::link::due_frames(&dir, &keys)).await
+            else {
+                return;
+            };
+            for (pid, frame) in frames {
+                if let Some((_, _, t)) = links.iter().find(|(_, p, _)| *p == pid) {
+                    let _ = t.send_control(&frame).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(OWNER_ASK_PUSH_BOUND, push).await;
+    })
+}
+
+/// What one inbound owner-ask frame asks of the ask book.
+pub(super) enum OwnerAskWork {
+    /// `owner-ask`, `-withdraw`, `-reply` or `-ack`; `ask_id` is an admitted
+    /// ask's id, to settle in memory once its outcome is known.
+    Frame { kind: String, frame: Value, ask_id: Option<tunlion_objects::Hash> },
+    /// `n` more asks over the per-asker bound, for the flood row.
+    Flood(usize),
+}
+
+/// An inbound owner-ask frame's work, with what it needs off the loop.
+pub(super) struct OwnerAskJob {
+    pub(super) dir: std::path::PathBuf,
+    pub(super) host: Arc<dyn HostServices>,
+    pub(super) me: [u8; 32],
+    pub(super) peer: [u8; 32],
+    /// The link's peer, as the log names it.
+    pub(super) who: String,
+    /// The link the frame came on: the answer goes back on it.
+    pub(super) transport: Option<Arc<dyn Transport>>,
+    pub(super) log: Arc<dyn LogSink>,
+    pub(super) work: OwnerAskWork,
+}
+
+/// How long the answer to one owner-ask frame may take to send before it is
+/// abandoned (a control write blocks on a frozen peer's flow control).
+pub(super) const OWNER_ASK_SEND_BOUND: Duration = Duration::from_secs(10);
+
+/// Do one inbound owner-ask frame's book work off the event loop: the ask
+/// book (`access/owner-asks.json`) is locked, read and written back fsynced
+/// on a blocking worker, and the answer is sent from this task. The jobs run
+/// in the order the frames came (`prev`, the job before this one, finishes
+/// first), as they did on the loop: an ask and its withdraw are taken in
+/// that order.
+pub(super) fn spawn_owner_ask_frame(prev: Option<tokio::task::JoinHandle<()>>, job: OwnerAskJob) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Some(prev) = prev {
+            let _ = prev.await;
+        }
+        use crate::owner_ask::link;
+        let OwnerAskJob { dir, host, me, peer, who, transport, log, work } = job;
+        let (kind, frame, ask_id) = match work {
+            OwnerAskWork::Flood(n) => {
+                let _ = crate::sim_rt::run_blocking(move || link::note_flood(&dir, &peer, n)).await;
+                return;
+            }
+            OwnerAskWork::Frame { kind, frame, ask_id } => (kind, frame, ask_id),
+        };
+        let work = crate::sim_rt::run_blocking(move || -> (Option<Value>, Option<&'static str>) {
+            match kind.as_str() {
+                link::ASK => {
+                    let sign = |m: &[u8]| host.device_sign_bytes(m).ok();
+                    let title = |a: &tunlion_objects::Signed| crate::owner_ask::phone_card(&dir, &me, a, 0).ok().map(|c| c.title);
+                    let (back, outcome) = link::on_ask(&dir, &me, &peer, &frame, &sign, &title);
+                    (back, Some(outcome))
+                }
+                link::WITHDRAW => {
+                    link::on_withdraw(&dir, &peer, &frame);
+                    (None, None)
+                }
+                link::REPLY => (link::on_reply(&dir, &me, &peer, &frame), None),
+                _ => {
+                    link::on_ack(&dir, &peer, &frame);
+                    (None, None)
+                }
+            }
+        });
+        let Ok((back, outcome)) = work.await else { return };
+        if let (Some(id), Some(o)) = (ask_id, outcome) {
+            link::settle_ask(&peer, &id, o);
+        }
+        if let Some(outcome) = outcome.filter(|o| *o != "duplicate") {
+            log.say(&format!("owner ask from {who}: {outcome}"));
+        }
+        if let (Some(frame), Some(t)) = (back, transport) {
+            let _ = tokio::time::timeout(OWNER_ASK_SEND_BOUND, t.send_control(&frame)).await;
+        }
+    })
+}
+
 /// One served sync task. In a reduced profile the type is inert so the loop's
 /// ownership methods stay unconditional.
 #[cfg(feature = "mount-server")]

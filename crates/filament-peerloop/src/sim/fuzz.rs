@@ -370,7 +370,6 @@ impl FuzzSchedule {
             fleet_primary: None,
             renewal_due: Vec::new(),
             identity_proofs: false,
-            inbox_tag: String::new(),
             sends: Vec::new(),
             ..Default::default()
         }

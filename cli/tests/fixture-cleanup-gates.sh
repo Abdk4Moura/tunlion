@@ -283,7 +283,7 @@ fi
 # --- 7. cargo-locked keeps fd 9 and closes it for cargo ----------------------
 say "cargo-locked: fd 9 is parent-only"
 mkdir -p "$WORK/fakebin" "$WORK/state"
-cat > "$WORK/fakebin/cargo" <<'SH'
+cat > "$WORK/fakebin/cargo.new.$$" <<'SH'
 #!/usr/bin/env bash
 if [ -e /proc/self/fd/9 ]; then
   echo open > "$FAKE_CARGO_RESULT"
@@ -293,7 +293,8 @@ echo closed > "$FAKE_CARGO_RESULT"
 sleep 2
 exit 0
 SH
-chmod +x "$WORK/fakebin/cargo"
+chmod +x "$WORK/fakebin/cargo.new.$$"
+mv -f "$WORK/fakebin/cargo.new.$$" "$WORK/fakebin/cargo"
 FAKE_CARGO_RESULT="$WORK/cargo-fd9.txt"
 FAKE_CARGO_RESULT="$FAKE_CARGO_RESULT" \
 PATH="$WORK/fakebin:$PATH" XDG_STATE_HOME="$WORK/state" \

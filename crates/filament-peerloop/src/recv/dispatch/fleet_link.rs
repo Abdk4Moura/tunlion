@@ -4,10 +4,40 @@
 
 use super::*;
 
-/// The fleet presence branch exists only when a verifier is compiled in.
-/// Without it, an unsolicited presence must never start a direct dial/adopt.
-pub fn fleet_presence_allowed(is_fleet_channel: bool) -> bool {
-    cfg!(feature = "fleet") && is_fleet_channel
+/// May an unsolicited presence on the fleet channel start a dial or adopt?
+/// Only when a verifier is compiled in, the channel is this fleet's, and the
+/// peer is not a device the access store froze or removed.
+pub fn fleet_presence_allowed(is_fleet_channel: bool, peer_is_cut: bool) -> bool {
+    cfg!(feature = "fleet") && is_fleet_channel && !peer_is_cut
+}
+
+/// The pair binding a re-dial transport-offer is answered on, when this end
+/// holds no direct pending for its sender: the one place that decides
+/// whether such an offer starts our attempt at once or is buffered.
+///
+/// A link that still exists names its own device (`link`, read from the
+/// link's verified key). A link that is gone is the case that matters: after
+/// a one-sided loss (this end's verdict went Down and the link was dropped)
+/// the peer re-dials and its offers used to be buffered here ("no pending
+/// yet") until the warm-hold tick started an attempt 10 to 30 s later, on
+/// both ends, so re-establishment took 14 to 36 s. The offer names its
+/// meeting place (`ch`, the channel of the pair secret it dials on; else the
+/// sender's roster channel), and that names a device we hold (`roster`); when
+/// this end wants a link to that device (`wanted`: warm-hold holds it, and a
+/// daemon holds every online paired device), the
+/// offer is answered NOW by starting the attempt it belongs to, event
+/// driven. A device we do not want a link to, or a sender we cannot name,
+/// is buffered as before.
+///
+/// Answering grants nothing the warm-hold dial would not: it arms the same
+/// `start_direct` on the same held secret, and the link is born only from a
+/// handshake that proves that secret.
+pub fn redial_offer_binding(
+    link: Option<(String, String)>,
+    roster: Option<(String, String)>,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    link.or_else(|| roster.filter(|(name, _)| wanted(name)))
 }
 
 /// What the receive dispatch does with a transport-offer from a peer whose
@@ -36,10 +66,16 @@ pub enum LinkedFleetOffer {
 /// direct path, which alone carries the fleet-hello channel binding, never
 /// formed.
 ///
-/// Arm only when every fact holds: a link exists, no pending exists, the
-/// offer names a meeting place (`ch`) that is exactly this fleet's channel,
-/// and the link is fleet-shaped (`recv::fleet::shaped_link`). A `ch`-less
-/// unicast offer and an offer for any other channel keep the old behavior.
+/// Arm only when every fact holds: no pending exists, the offer names a
+/// meeting place (`ch`) that is exactly this fleet's channel, and either
+/// the peer was seen on the fleet channel (`peer_is_fleet_pending`), a
+/// fleet-shaped link exists, or the same device already has a fleet-shaped
+/// link under another sid (`same_device_fleet_link`). A restarted sibling
+/// arrives on a new sid with its old link still half-open on the previous
+/// sid, so there is no link for the new sid yet: its presence or its new
+/// sid's offer is the event that arms the new attempt, whose verified hello
+/// supersedes the old link. A `ch`-less unicast offer and an offer for any
+/// other channel keep the old behavior.
 ///
 /// A peer we saw ON THE FLEET CHANNEL counts as fleet-shaped here even when
 /// its link still carries a pair expectation. The two ends can file the same
@@ -49,6 +85,9 @@ pub enum LinkedFleetOffer {
 /// end, and the peer sat with no transport at all until the silence watchdog
 /// tore the link down. The fleet relationship is the certificate-proven one,
 /// so it wins here.
+///
+/// A peer the access store knows is frozen or removed never arms or feeds
+/// an offer: the owner cut it, so this device does not redial it.
 ///
 /// Arming grants NO authority: the link stays fleet-pending until the fleet
 /// hello verifies, and that verification is where a revoked or forgotten
@@ -62,13 +101,21 @@ pub fn linked_fleet_offer_action(
     fleet_ch: Option<&str>,
     link_is_fleet_shaped: bool,
     peer_is_fleet_pending: bool,
+    same_device_fleet_link: bool,
+    peer_is_cut: bool,
     my_id: &str,
     pid: &str,
 ) -> LinkedFleetOffer {
+    if peer_is_cut {
+        return LinkedFleetOffer::Buffer;
+    }
     if has_pending {
         return LinkedFleetOffer::Feed;
     }
-    if !has_link || !(link_is_fleet_shaped || peer_is_fleet_pending) {
+    if !(peer_is_fleet_pending
+        || same_device_fleet_link
+        || (has_link && link_is_fleet_shaped))
+    {
         return LinkedFleetOffer::Buffer;
     }
     let on_fleet_channel = match (offer_ch, fleet_ch) {
@@ -146,13 +193,15 @@ pub fn fleet_arm_skips_pair_link(
 /// installs, so after the sibling restarted the link never came back.
 pub fn fleet_arm_blocked_by_pair_link(conn: &Conn, pid: &str, devices: &[(String, String)]) -> bool {
     let link = conn.link(pid);
-    let live = matches!(
-        conn.link_liveness(pid),
-        crate::link_manager::liveness::Liveness::Up { .. }
-    );
+    let live = conn.link_liveness(pid).answering();
     let trusted = link.map(|l| l.trusted).unwrap_or(false);
     let expected = link.and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.as_str()));
-    let held = expected.is_some_and(|s| devices.iter().any(|(_, d)| d == s));
+    // Whether the link's secret is a pairing this device keeps is read from the
+    // one set of kept peers, never from the device list directly.
+    let kept = conn.kept_warm_peers(devices);
+    let held = expected.is_some_and(|s| {
+        kept.iter().any(|k| k.dial == crate::conn::WarmDial::Pair && k.secret.as_deref() == Some(s))
+    });
     live && fleet_arm_skips_pair_link(trusted, expected, held)
 }
 
@@ -188,13 +237,150 @@ pub fn link_epoch(conn: &Conn, pid: &str) -> Option<fleet_bind::Epoch> {
     })
 }
 
+/// What a proof superseded.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Superseded {
+    /// Every earlier daemon link this proof superseded: from the proof on,
+    /// everything but the sessions already riding it belongs to the
+    /// replacement. The receive loop ends its L3 pump and forgets its fleet
+    /// state now; the overlay route and every new placement already pass it
+    /// by (`Conn::superseded`).
+    pub moved: Vec<String>,
+    /// The ones no session rode, retired now ([`retire_quiet_superseded`]).
+    pub retired: Vec<String>,
+}
+
+/// Record every earlier daemon link a proof of `device_pub` on `proven`
+/// supersedes, and retire the ones no session rides now
+/// ([`retire_quiet_superseded`]). `ridden`: the links an L2 stream (exec,
+/// shell, forward, mount) rides now ([`ridden_links`]).
+pub fn retire_superseded_daemon_links(
+    conn: &mut Conn,
+    proven: &str,
+    device_pub: &[u8; 32],
+    ridden: &HashSet<String>,
+) -> Superseded {
+    let held: Vec<(String, Option<[u8; 32]>, bool, bool)> = conn
+        .links
+        .iter()
+        .map(|(sid, l)| {
+            (
+                sid.clone(),
+                l.swept_key(),
+                l.peer_daemon,
+                l.direct_route == filament_transport::lan::ROUTE_LAN,
+            )
+        })
+        .collect();
+    let moved: Vec<String> = crate::recv::identity::superseded_daemon_links_lan(&held, proven, device_pub)
+        .into_iter()
+        .filter(|old| supersede(conn, old, proven))
+        .collect();
+    let retired = retire_quiet_superseded(conn, ridden);
+    Superseded { moved, retired }
+}
+
+/// Mark link `old` superseded by the proven link `by` of the same device.
+/// THE list of what a superseded link keeps and what moves at the proof;
+/// returns whether it was marked (both links installed).
+///
+/// Keeps, until no session rides it or it stops answering
+/// (`retire_quiet_superseded`):
+/// - the link itself: its transport, peer connection and heartbeat verdict;
+/// - its L2 mux and every stream already on it (exec, shell, forward, mount);
+/// - a warm send registered on it, and a sync task on it (cancelled when the
+///   link is retired);
+/// - its access gate: the sessions on it stay gated by the link's own
+///   principal and the store, and a cut still drops it at once (Refused);
+/// - its L3 binding facts (`l3_verified`, `l3_seen`) and its L3 name entry:
+///   facts about that link's channel and the device's name and address, the
+///   same on both links; the route already passes the link by, and both go
+///   with the link;
+/// - its part in `list-warm` and `devices` online (`proven_peer`): online is
+///   about the device, which answers on it.
+///
+/// Moves to the replacement at the proof:
+/// - the overlay route and every new placement and reach: `Conn::is_superseded`
+///   takes it out of `with_link_observations` (route_link, warm placement,
+///   reach), and the link epoch moves so the route is derived again now;
+/// - its L3 datagram pump and its fleet state (pending, verified, standing,
+///   deferred offers, unlisted hellos): the receive loop ends and forgets
+///   them for every link in `Superseded::moved`.
+///
+/// A supersession names the exact link: its transport and the replacement's.
+/// A new link or transport on either pid is a link of its own, and the mark
+/// ends with the link (`Conn::unlink`).
+pub fn supersede(conn: &mut Conn, old: &str, by: &str) -> bool {
+    let (Some(transport_id), Some(by_transport_id)) =
+        (conn.links.get(old).map(|l| l.transport_id), conn.links.get(by).map(|l| l.transport_id))
+    else {
+        return false;
+    };
+    conn.resil
+        .superseded
+        .insert(old.to_string(), crate::conn::Supersession { transport_id, by: by.to_string(), by_transport_id });
+    conn.bump_link_epoch();
+    true
+}
+
+/// Retire each superseded daemon link that no session rides, or that no
+/// longer answers: make before break. The replacement already carries every new placement; a session
+/// already riding the earlier link (a warm exec streaming its output, a
+/// shell, a warm send) finishes on it, and the link is retired once it ends.
+/// Retiring it at the proof cut such a session mid-stream ("link to 'boxa'
+/// died during exec", gate exec-stream W3). A superseded link whose
+/// replacement left is no longer superseded: it is the device's link again.
+/// The one decision for when a superseded link ends; called at every proof
+/// and on every upkeep pass. Returns the retired sids.
+pub fn retire_quiet_superseded(conn: &mut Conn, ridden: &HashSet<String>) -> Vec<String> {
+    let mut entries: Vec<(String, crate::conn::Supersession)> =
+        conn.resil.superseded.iter().map(|(old, s)| (old.clone(), s.clone())).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut retired = Vec::new();
+    for (old, s) in entries {
+        let by = s.by.clone();
+        let replacement_here = conn.links.get(&by).is_some_and(|l| l.transport_id == s.by_transport_id);
+        if !conn.is_superseded(&old) || !replacement_here {
+            conn.resil.superseded.remove(&old);
+            conn.bump_link_epoch();
+            continue;
+        }
+        // Kept for a session only while it answers: a session can finish
+        // on a live link, never on one that stopped answering (its bridge
+        // must end so the client reattaches over the replacement).
+        if conn.link_answers(&old) && (ridden.contains(&old) || crate::l2::warm_send::has_live_session(&old)) {
+            continue;
+        }
+        conn.resil.superseded.remove(&old);
+        conn.log.debug(&format!(
+            "  {by} proved the device {old} was: retiring the earlier daemon link"
+        ));
+        conn.retire_link(&old, crate::conn::DropReason::ReplacementProven);
+        retired.push(old);
+    }
+    retired
+}
+
+/// The links an L2 stream rides now: each mux with a live stream.
+pub async fn ridden_links(muxes: &HashMap<String, std::sync::Arc<crate::l2::Mux>>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (pid, mux) in muxes {
+        if mux.live_streams().await > 0 {
+            out.insert(pid.clone());
+        }
+    }
+    out
+}
+
 /// Record a verified fleet hello: the verdict, stamped with the binding epoch
 /// it was earned on, and the link's sibling standing. `verified_name` is
 /// resolved by the caller from the PROVEN certificate key, never from a name
-/// the peer sent. Returns whether the verdict is new for this pid.
+/// the peer sent. Returns whether the verdict is new for this pid, and the
+/// earlier daemon links it retired.
 #[allow(clippy::too_many_arguments)]
 pub fn admit_verified_fleet_hello(
     conn: &mut Conn,
+    ridden: &HashSet<String>,
     standing: &mut fleet_bind::Standing,
     verified: &mut std::collections::HashSet<String>,
     pid: &str,
@@ -202,7 +388,11 @@ pub fn admit_verified_fleet_hello(
     owner_pub: [u8; 32],
     device_pub: [u8; 32],
     cert_expires: u64,
-) -> bool {
+) -> Result<(bool, Superseded), &'static str> {
+    // Which device this link is: the one decision, before anything records it.
+    if let Some(why) = crate::identity::binds_another_device(conn, pid, &device_pub) {
+        return Err(why);
+    }
     let fresh = verified.insert(pid.to_string());
     if let Some(e) = link_epoch(conn, pid) {
         standing.verified(pid, e);
@@ -211,7 +401,8 @@ pub fn admit_verified_fleet_hello(
         l.verified_name = verified_name;
         l.admit_fleet(owner_pub, device_pub, cert_expires);
     }
-    fresh
+    let superseded = retire_superseded_daemon_links(conn, pid, &device_pub, ridden);
+    Ok((fresh, superseded))
 }
 
 /// Forget the loop's fleet state for a link this end is dropping as a
@@ -268,7 +459,8 @@ pub enum OwedStep {
 
 /// The owed arm's rule (R3). The cooldown still bounds attempts; it only
 /// never strands an offer: once it ends, a buffered offer with no attempt and
-/// no live link gets its arm, even if the sibling stopped re-offering. Pure.
+/// no live link gets its arm, even if the sibling stopped re-offering. A
+/// peer the access store froze or removed is dropped, never fired. Pure.
 pub fn owed_arm_step(
     last_armed_at: Option<Instant>,
     now: Instant,
@@ -276,8 +468,9 @@ pub fn owed_arm_step(
     pending: bool,
     offer_buffered: bool,
     link_live: bool,
+    peer_is_cut: bool,
 ) -> OwedStep {
-    if pending || !offer_buffered || link_live {
+    if peer_is_cut || pending || !offer_buffered || link_live {
         OwedStep::Drop
     } else if fleet_arm_allowed(last_armed_at, now, cooldown) {
         OwedStep::Fire
@@ -301,7 +494,7 @@ pub(super) fn nonce_prefix(nonce: &[u8]) -> String {
 /// What a hello on this transport is bound to: the transport's own exporter,
 /// or (a DataChannel) the DTLS fingerprint pair plus a nonce.
 pub(super) fn cb_kind(t: &Arc<dyn Transport>) -> &'static str {
-    if t.channel_binding().is_some() {
+    if t.proof_exporter().is_some() {
         "exporter"
     } else {
         "dtls"
@@ -388,7 +581,7 @@ pub(super) fn fleet_hello_context(
     resets: u32,
     v: &Value,
 ) -> String {
-    let exporter = t.is_some_and(|t| t.channel_binding().is_some());
+    let exporter = t.is_some_and(|t| t.proof_exporter().is_some());
     let dc = t.is_some_and(|t| t.as_any().is::<net::DataChannelTransport>());
     let cb_from = match (cb, exporter) {
         (false, _) => "none",

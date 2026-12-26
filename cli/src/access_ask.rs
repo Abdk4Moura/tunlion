@@ -81,22 +81,25 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Is this refusal reason one an approval could lift? Pure.
-pub(crate) fn is_askable_reason(reason: &str) -> bool {
-    crate::refusal::code_from_reason(reason).is_some_and(filament_peerloop::refusal::askable)
+pub(crate) fn is_askable(refused: &filament_peerloop::refusal::Refused) -> bool {
+    refused.code.is_some_and(filament_peerloop::refusal::askable)
 }
 
-fn build(verb: &str, peer: &str, reason: &str, code: Option<Code>, as_name: Option<String>) -> anyhow::Error {
+fn build(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code: Option<Code>, as_name: Option<String>, rule: Option<String>) -> anyhow::Error {
+    // An access refusal names the rule that refused it, or none (`error.rule`).
+    if matches!(code, Some(Code::NotGranted | Code::Revoked | Code::OwnerShell)) {
+        crate::exit_codes::note_refusal_rule(rule);
+    }
     let request = filament_peerloop::refusal::request_from_reason(reason);
     let reason = filament_peerloop::refusal::strip_request_suffix(reason).to_string();
-    let text = crate::refusal::explain(verb, peer, &reason, code, as_name.as_deref());
-    let code = code.or_else(|| crate::refusal::code_from_reason(&reason));
+    let text = crate::refusal::explain(verb, &peer, &reason, code, as_name.as_deref());
     match code {
         Some(c) if filament_peerloop::refusal::askable(c) => {
             let head = text.lines().next().unwrap_or_default().to_string();
             let me = as_name
                 .or_else(|| crate::refusal::name_from_reason(&reason))
                 .unwrap_or_else(crate::display_name);
-            Refused { peer: peer.to_string(), me, head, request, text }.into()
+            Refused { peer: peer.address_form().to_string(), me, head, request, text }.into()
         }
         _ => anyhow::anyhow!(text),
     }
@@ -104,7 +107,7 @@ fn build(verb: &str, peer: &str, reason: &str, code: Option<Code>, as_name: Opti
 
 /// The error for a refusal frame: [`Refused`] when an approval could lift it,
 /// else the plain explanation, exactly as before.
-pub(crate) fn refused_from_frame(verb: &str, peer: &str, v: &serde_json::Value, reason_key: &str) -> anyhow::Error {
+pub(crate) fn refused_from_frame(verb: &str, peer: &crate::device_names::DeviceAddr, v: &serde_json::Value, reason_key: &str) -> anyhow::Error {
     let (code, as_name) = crate::refusal::from_frame(v, reason_key);
     let reason = v[reason_key].as_str().unwrap_or("closed").to_string();
     let reason = match filament_peerloop::refusal::request_from_frame(v) {
@@ -114,12 +117,13 @@ pub(crate) fn refused_from_frame(verb: &str, peer: &str, v: &serde_json::Value, 
         }
         _ => reason,
     };
-    build(verb, peer, &reason, code, as_name)
+    build(verb, peer, &reason, code, as_name, v["rule"].as_str().map(str::to_string))
 }
 
-/// The error for a refusal known only by its reason string (a warm PTY).
-pub(crate) fn refused_from_reason(verb: &str, peer: &str, reason: &str) -> anyhow::Error {
-    build(verb, peer, reason, None, None)
+/// The error for a refusal the peer sent as a typed [`Refused`] (a warm PTY, a
+/// close frame): its code and name are the frame's.
+pub(crate) fn refused_from(verb: &str, peer: &crate::device_names::DeviceAddr, refused: &filament_peerloop::refusal::Refused) -> anyhow::Error {
+    build(verb, peer, &refused.reason, refused.code, refused.as_name.clone(), refused.rule.clone())
 }
 
 /// What the refused command was, to print the command that asks.
@@ -141,8 +145,8 @@ pub(crate) struct AskCtx {
 /// DONE`) sees them in the refusal and takes the command for having run (the
 /// fleet gates did exactly that). It used to end in `-- <command>`, a
 /// placeholder a shell cannot even parse. Pure.
-pub(crate) fn ask_cmd(peer: &str) -> String {
-    format!("tunlion shell {} --request", crate::refusal::word(peer))
+pub(crate) fn ask_cmd(peer: &crate::device_names::DeviceAddr) -> String {
+    format!("tunlion shell {} --request", crate::refusal::word(&peer.shown()))
 }
 
 /// The refusal text when nothing was asked: how to ask, and (because the
@@ -150,45 +154,47 @@ pub(crate) fn ask_cmd(peer: &str) -> String {
 /// a device of the same mesh. `verb` is the refused command.
 pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     if let Some(a) = r.request.as_ref().filter(|a| a.status == "pending") {
-        return format!("{}\n  {}", r.head, queued_text(&r.peer, a.id));
+        return format!("{}\n  {}", r.head, queued_text(&crate::device_names::DeviceAddr::new(r.peer.as_str()), a.id));
     }
     let f = crate::refusal::peer_facts(&r.peer);
     let grant = if f.in_mesh {
-        format!("\n  Or its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&r.peer, &f))
+        format!("\n  Or its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(r.peer.as_str()), &f))
     } else {
         format!("\n  Or its owner runs on '{}': {}", r.peer, crate::refusal::grant_there_cmd(&r.me))
     };
     // A script's `exec` is asked for by the same exec with --request: that
     // one runs the command once approved. `shell --request` opens a terminal.
     let ask = if verb == "exec" {
-        format!("run the same exec again with --request after the device name, or:\n    {}", ask_cmd(&r.peer))
+        format!("run the same exec again with --request after the device name, or:\n    {}", ask_cmd(&crate::device_names::DeviceAddr::new(r.peer.as_str())))
     } else {
-        format!("run:\n    {}", ask_cmd(&r.peer))
+        format!("run:\n    {}", ask_cmd(&crate::device_names::DeviceAddr::new(r.peer.as_str())))
     };
-    format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = r.peer)
+    format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = crate::device_names::shown(&r.peer))
 }
 
 /// What the owner runs to answer request `id`. Pure.
-pub(crate) fn queued_text(peer: &str, id: u64) -> String {
+pub(crate) fn queued_text(peer: &crate::device_names::DeviceAddr, id: u64) -> String {
     format!(
-        "Request {id} is waiting on '{peer}'. On '{peer}':  tunlion requests approve {id}   (or run `tunlion requests`)"
+        "Request {id} is waiting on '{peer}'. On '{peer}':  tunlion requests approve {id}   (or run `tunlion requests`)",
+        peer = peer.shown()
     )
 }
 
 /// The one waiting line. Pure.
-pub(crate) fn waiting_line(peer: &str, ask: Ask) -> String {
-    format!("Asked {peer} for shell ({}) \u{b7} waiting\u{2026} ctrl-c to stop", short(ask))
+pub(crate) fn waiting_line(peer: &crate::device_names::DeviceAddr, ask: Ask) -> String {
+    format!("Asked {peer} for shell ({}) \u{b7} waiting\u{2026} ctrl-c to stop", short(ask), peer = peer.shown())
 }
 
 /// How a wait ended, as told to the person. Pure.
-pub(crate) fn decided_text(peer: &str, id: u64, status: &str) -> Option<String> {
+pub(crate) fn decided_text(peer: &crate::device_names::DeviceAddr, id: u64, status: &str) -> Option<String> {
     match status {
-        "denied" => Some(format!("'{peer}' denied request {id}; nothing was granted.")),
+        "denied" => Some(format!("'{peer}' denied request {id}; nothing was granted.", peer = peer.shown())),
         // "approved" and "granted" (settled by a grant) mean the open is about
         // to work: keep retrying.
-        "expired" => Some(format!("request {id} expired on '{peer}' before anyone answered it.")),
+        "expired" => Some(format!("request {id} expired on '{peer}' before anyone answered it.", peer = peer.shown())),
         "withdrawn" => Some(format!(
-            "request {id} was withdrawn on '{peer}': this device can no longer be let in there by an approval."
+            "request {id} was withdrawn on '{peer}': this device can no longer be let in there by an approval.",
+            peer = peer.shown()
         )),
         _ => None,
     }
@@ -197,13 +203,13 @@ pub(crate) fn decided_text(peer: &str, id: u64, status: &str) -> Option<String> 
 /// The menu: 1 hour, no end, custom. Letters h, n, c choose at once.
 pub(crate) const MENU: [(&str, char); 3] = [("1 hour", 'h'), ("No end", 'n'), ("Custom\u{2026}", 'c')];
 
-fn choose(peer: &str) -> Result<Option<Ask>> {
+fn choose(peer: &crate::device_names::DeviceAddr) -> Result<Option<Ask>> {
     let labels: Vec<String> = MENU.iter().map(|(l, _)| l.to_string()).collect();
     let keys: Vec<char> = MENU.iter().map(|(_, k)| *k).collect();
     loop {
         // The question is the picker's own header: drawn, erased and kept off
         // a raw terminal by the one menu component.
-        let title = format!("No shell on {peer}. Ask for:");
+        let title = format!("No shell on {peer}. Ask for:", peer = peer.shown());
         let picked = crate::codeentry::pick_opts(
             &title,
             &labels,
@@ -251,7 +257,7 @@ fn custom() -> Result<Option<Ask>> {
             ui::paint(ui::Tone::Dim, &preview),
             ui::paint(ui::Tone::Dim, "(enter to ask, esc back)")
         ));
-        let Event::Key(k) = event::read()? else { continue };
+        let Event::Key(k) = crate::keys::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
@@ -323,7 +329,7 @@ where
                 return Err(err(ExitKind::Denied, not_asked_text(&refused, ctx.verb)));
             }
             crate::render::line(&refused.head);
-            let Some(ask) = choose(&ctx.peer)? else {
+            let Some(ask) = choose(&crate::device_names::DeviceAddr::new(ctx.peer.as_str()))? else {
                 return Err(err(ExitKind::Denied, "Cancelled; nothing was asked."));
             };
             match step(quiet(run(Some(ask), &mut attempt)).await) {
@@ -337,24 +343,26 @@ where
         let peer = &refused.peer;
         let f = crate::refusal::peer_facts(peer);
         let then = if f.in_mesh {
-            format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(peer, &f))
+            format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(peer.as_str()), &f))
         } else {
-            format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me))
+            format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me), peer = crate::device_names::shown(&peer))
         };
         return Err(err(
             ExitKind::Denied,
-            format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
+            format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head, peer = crate::device_names::shown(&peer)),
         ));
     };
-    crate::render::indented_line(&queued_text(&ctx.peer, id));
+    // The address stays the device's key name; the sentences say its name.
+    let addr = crate::device_names::DeviceAddr::new(ctx.peer.as_str());
+    crate::render::indented_line(&queued_text(&addr, id));
     let deadline = tokio::time::Instant::now() + wait_window();
     let live = ui::caps().live;
     if !live {
-        crate::render::indented_line(&waiting_line(&ctx.peer, ask));
+        crate::render::indented_line(&waiting_line(&addr, ask));
     }
     loop {
         if live {
-            ui::status(&format!("  {}", waiting_line(&ctx.peer, ask)));
+            ui::status(&format!("  {}", waiting_line(&addr, ask)));
         }
         if tokio::time::Instant::now() >= deadline {
             ui::clear_status();
@@ -363,15 +371,14 @@ where
                 format!(
                     "'{peer}' has not answered request {id} in {}s. It stays waiting there for up to an hour; run this again once it is approved.",
                     wait_window().as_secs(),
-                    peer = ctx.peer
-                ),
+                    peer = addr.shown()),
             ));
         }
         tokio::select! {
             _ = tokio::time::sleep(POLL) => {}
             _ = tokio::signal::ctrl_c() => {
                 ui::clear_status();
-                crate::render::access_stopped_waiting(id, &ctx.peer);
+                crate::render::access_stopped_waiting(id, &addr);
                 return Err(crate::exit_codes::exit_with(crate::exit_codes::INTERRUPTED));
             }
         }
@@ -380,7 +387,7 @@ where
             Step::Done(r) => return r,
             Step::Refused(r) => {
                 if let Some(a) = r.request.as_ref().filter(|a| a.id == id) {
-                    if let Some(text) = decided_text(&ctx.peer, id, &a.status) {
+                    if let Some(text) = decided_text(&addr, id, &a.status) {
                         return Err(err(ExitKind::Denied, text));
                     }
                 }
@@ -415,19 +422,19 @@ mod tests {
 
     #[test]
     fn messages_name_the_request_and_the_command_that_answers_it() {
-        let q = queued_text("work-macbook-pro", 3);
+        let q = queued_text(&crate::device_names::DeviceAddr::new("work-macbook-pro"), 3);
         assert!(q.contains("tunlion requests approve 3") && q.contains("tunlion requests"), "{q}");
         assert!(!q.contains("tunlion grant"), "{q}");
-        assert_eq!(waiting_line("mac", Ask::For(3600)), "Asked mac for shell (1h) \u{b7} waiting\u{2026} ctrl-c to stop");
-        assert!(decided_text("mac", 3, "denied").unwrap().contains("denied request 3"));
-        assert!(decided_text("mac", 3, "pending").is_none());
-        assert!(decided_text("mac", 3, "approved").is_none());
+        assert_eq!(waiting_line(&crate::device_names::DeviceAddr::new("mac"), Ask::For(3600)), "Asked mac for shell (1h) \u{b7} waiting\u{2026} ctrl-c to stop");
+        assert!(decided_text(&crate::device_names::DeviceAddr::new("mac"), 3, "denied").unwrap().contains("denied request 3"));
+        assert!(decided_text(&crate::device_names::DeviceAddr::new("mac"), 3, "pending").is_none());
+        assert!(decided_text(&crate::device_names::DeviceAddr::new("mac"), 3, "approved").is_none());
     }
 
     #[test]
     fn a_refusal_with_nothing_asked_prints_the_command_that_asks() {
         let _cfg = crate::tests::scratch_config_dir("a_refusal_with_nothing_asked_prints_the_");
-        let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
+        let e = refused_from("exec", &crate::device_names::DeviceAddr::new("mac"), &filament_peerloop::refusal::Refused::coded(filament_peerloop::refusal::SHELL_OFF_REASON, Code::ShellOff));
         let r = e.downcast::<Refused>().expect("serving off is askable");
         let t = not_asked_text(&r, "exec");
         assert!(t.contains("tunlion shell mac --request") && t.contains("same exec again with --request"), "{t}");
@@ -441,15 +448,15 @@ mod tests {
             filament_peerloop::refusal::SHELL_OFF_REASON,
             filament_peerloop::refusal::request_suffix(&AskState { id: 7, status: "pending".into() })
         );
-        let r = refused_from_reason("exec", "mac", &reason).downcast::<Refused>().unwrap();
+        let r = refused_from("exec", &crate::device_names::DeviceAddr::new("mac"), &filament_peerloop::refusal::Refused::coded(reason, Code::ShellOff)).downcast::<Refused>().unwrap();
         assert_eq!(r.request.as_ref().map(|a| a.id), Some(7));
         let t = not_asked_text(&r, "shell");
         assert!(t.contains("tunlion requests approve 7") && !t.contains("--request"), "{t}");
         assert!(!r.head.contains("[request"), "the suffix is not shown: {}", r.head);
         // A ceiling cannot be approved away: a plain error, as before.
-        let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::CEILING_REASON);
+        let e = refused_from("exec", &crate::device_names::DeviceAddr::new("mac"), &filament_peerloop::refusal::Refused::coded(filament_peerloop::refusal::CEILING_REASON, Code::Ceiling));
         assert!(e.downcast_ref::<Refused>().is_none());
-        assert_eq!(ask_cmd("mac"), "tunlion shell mac --request");
-        assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac' --request");
+        assert_eq!(ask_cmd(&crate::device_names::DeviceAddr::new("mac")), "tunlion shell mac --request");
+        assert_eq!(ask_cmd(&crate::device_names::DeviceAddr::new("my mac")), "tunlion shell 'my mac' --request");
     }
 }

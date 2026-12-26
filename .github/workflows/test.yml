@@ -389,7 +389,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof tunlion-client; do
+                   tunlion-owner-proof tunlion-client tunlion-source-scan tunlion-source-guards secret-write; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -564,7 +564,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof tunlion-client; do
+                   tunlion-owner-proof tunlion-client tunlion-source-scan tunlion-source-guards secret-write; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -1021,6 +1021,22 @@ jobs:
           set -euo pipefail
           cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
           cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
+      # The control channel is a named pipe on Windows: its owner-only
+      # security descriptor (the boundary the unix socket's 0600 is), the
+      # half-close its framing carries, and the hangup probe run only here.
+      - name: Test the control transport (Windows named pipe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/tunlion-client/Cargo.toml
+          cargo test --profile ci-test --locked --doc --manifest-path crates/tunlion-client/Cargo.toml
+      # The interface listing is GetAdaptersAddresses plus the Network List
+      # Manager on Windows: its own enumerator, run only here.
+      - name: Test the interface listing (Windows adapters)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-transport/Cargo.toml 'lan::tests::the_os_listing_has_the_loopback' 'lan::tests::an_adapter_name_reads_as_its_guid'
       # Windows trusts SSL_CERT_FILE / SSL_CERT_DIR by ADDING them to the OS
       # store (Linux replaces the default locations), so the private-CA
       # signaling test has a Windows-only arm that runs nowhere else.
@@ -1401,11 +1417,25 @@ jobs:
         shell: bash
         run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
 
+  # The deploy gate: the rule book on a real mesh (the fixed journeys, including the
+  # fleet-shaped ones that start from the previous build, random sequences) and in the
+  # simulator, with the gate report. A red here is a red run. A pull request runs
+  # the same jobs at a smaller sequence budget; a push to main and a manual run
+  # run the full one.
+  mesh-matrix:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    uses: ./.github/workflows/mesh-matrix.yml
+    with:
+      shards: ${{ github.event_name == 'pull_request' && '2' || '5' }}
+      seqs_per_shard: ${{ github.event_name == 'pull_request' && '10' || '20' }}
+      sim_seqs: ${{ github.event_name == 'pull_request' && '2000' || '10000' }}
+
   # Fail fast on a red push, and re-run what that cancelled once a re-run
   # passes (fail-fast.yml says why this removes nothing a merge needs). The
   # only job here with actions: write; it runs no pull request code.
   fail-fast:
-    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows]
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows, mesh-matrix]
     if: ${{ always() && github.event_name == 'pull_request' }}
     permissions:
       actions: write

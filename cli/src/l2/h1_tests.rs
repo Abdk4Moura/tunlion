@@ -784,7 +784,7 @@ async fn reattach_preserves_terminal_mode_bytes_without_injecting_resets() {
 #[test]
 fn a_suggested_forward_command_parses() {
     use clap::Parser;
-    let msg = port_in_use_msg(8080, "laptop", 22);
+    let msg = port_in_use_msg(8080, &crate::device_names::DeviceAddr::new("laptop"), 22);
     let start = msg.find("e.g. ").expect("the message offers an example") + "e.g. ".len();
     let cmd = msg[start..].trim_end_matches(')').trim();
     let argv: Vec<&str> = cmd.split_whitespace().collect();
@@ -800,7 +800,7 @@ fn a_suggested_forward_command_parses() {
 /// staring at a "port in use" error can recover in one copy-paste.
 #[test]
 fn port_in_use_msg_names_port_and_suggests_forward() {
-    let msg = port_in_use_msg(8080, "laptop", 22);
+    let msg = port_in_use_msg(8080, &crate::device_names::DeviceAddr::new("laptop"), 22);
     assert!(
         msg.contains("8080"),
         "message must name the conflicting port: {msg}"
@@ -828,7 +828,7 @@ fn port_in_use_msg_names_port_and_suggests_forward() {
 /// for binding but is a confusing retry hint).
 #[test]
 fn port_in_use_msg_saturates_at_u16_max() {
-    let msg = port_in_use_msg(u16::MAX, "laptop", 22);
+    let msg = port_in_use_msg(u16::MAX, &crate::device_names::DeviceAddr::new("laptop"), 22);
     assert!(
         msg.contains(&format!("{}", u16::MAX)),
         "must name the conflicting port: {msg}"
@@ -851,7 +851,6 @@ fn port_in_use_msg_saturates_at_u16_max() {
 /// Crucially it verifies BEFORE the client is committed, so the fallback is
 /// instant - never the 25s ssh-ConnectTimeout stall an accepted-then-dead
 /// connection would cause.
-#[cfg(unix)]
 #[tokio::test]
 async fn warm_reuse_zombie_link_self_heals_instead_of_hanging() {
     let t = CapTransport::new();
@@ -883,7 +882,6 @@ async fn warm_reuse_zombie_link_self_heals_instead_of_hanging() {
 /// false-flags a live link: a HEALTHY link that delivers a first frame within
 /// the window returns `Ok` with that frame preserved, and `serve_verified_stream`
 /// replays it to the client byte-for-byte (no peer bytes lost to the probe).
-#[cfg(unix)]
 #[tokio::test]
 async fn warm_reuse_healthy_link_passes_and_replays_first_frame() {
     let t = CapTransport::new();
@@ -939,7 +937,6 @@ async fn warm_reuse_healthy_link_passes_and_replays_first_frame() {
 /// drop a healthy link (the bug that sent every warm `forward` to a cold link) -
 /// and replay it as ZERO bytes so the client sees no spurious data before its own
 /// exchange.
-#[cfg(unix)]
 #[tokio::test]
 async fn warm_reuse_client_first_link_passes_on_open_ack() {
     let t = CapTransport::new();

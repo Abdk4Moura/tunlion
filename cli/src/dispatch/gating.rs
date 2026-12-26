@@ -9,8 +9,7 @@ use super::*;
 pub(crate) fn json_supported(cmd: &Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Init { .. }
-            | Cmd::Add { .. }
+        Cmd::Add { .. }
             | Cmd::Join { .. }
             | Cmd::Id { .. }
             | Cmd::Status { .. }
@@ -24,8 +23,6 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Devices { action: None, .. }
             | Cmd::Skill { .. }
             | Cmd::Requests { action: None }
-            // Only a join ask's approval answers in JSON (join_mine_cmd).
-            | Cmd::Requests { action: Some(crate::cli_def::RequestsAction::Approve { .. }) }
             | Cmd::Setup { .. }
             | Cmd::Owner { .. }
             | Cmd::Pending { .. }
@@ -33,10 +30,12 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Keys
             | Cmd::Grant { .. }
             | Cmd::Grants
+            | Cmd::Rules
+            | Cmd::Groups
+            | Cmd::Group { .. }
             | Cmd::Revoke { .. }
             | Cmd::Never { .. }
             | Cmd::Freeze { .. }
-            | Cmd::Enrol { .. }
             | Cmd::Unfreeze { .. }
             | Cmd::Remove { .. }
             | Cmd::History { .. }
@@ -52,6 +51,7 @@ pub(super) fn state_check_exempt(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Reset
             | Cmd::Down
+            | Cmd::Restart
             | Cmd::Logs { .. }
             | Cmd::Config { .. }
             | Cmd::Completions { .. }
@@ -89,7 +89,7 @@ mod state_check_tests {
         assert!(state_check_exempt(&doctor(None)));
         assert!(!state_check_exempt(&doctor(Some("laptop"))), "a device probe must still be refused");
         assert!(state_check_exempt(&Cmd::Reset), "control: an exempt repair verb");
-        let name = filament_peerloop::recv::store::DELISTED_SIBLINGS_FILE;
+        let name = "devices.json";
         let d = std::env::temp_dir().join(format!("tunlion-probe-refused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

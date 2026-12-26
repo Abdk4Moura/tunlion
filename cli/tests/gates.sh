@@ -285,7 +285,10 @@ if want 0; then
 # ---------------------------------------------------------------- gate 0 ----
 say "0: unit tests"
 if ( cd "$CLI_DIR" && cargo test -q ) >"$WORK/g0.log" 2>&1; then ok "unit tests"; else
-  bad "unit tests"
+  # Name the failing tests on the verdict line itself: the ratchet job prints
+  # only that line, and a log with no test name sent the reader hunting.
+  names=$(awk '/^failures:$/{f=1;next} f&&/^    [A-Za-z0-9_:]+$/{printf "%s ",$1} f&&/^test result:/{exit}' "$WORK/g0.log")
+  bad "unit tests (failed: ${names:-see the unit job log})"
   # The failing tests' own output (the panic and, for the terminal-driven cells,
   # both terminals' tails) sits in the "failures:" section, not in the last five
   # lines: printing only those left a failed shard with just "15 passed; 1 failed".
@@ -1149,22 +1152,23 @@ say "18: recv quiet-exit when peer-left never arrives (G-k)"
 # do it: engine.io's ping timeout reaps the frozen client in ~30 s and the
 # legit peer-left wins the race against link teardown — measured.)
 D="$WORK/g18"; mkdir -p "$D"
-"$BIN" send "$SMALL" --word "$CODE_WORD" --server "$SERVER" >"$WORK/g18-send.log" 2>&1 &
+TUNLION_TEST_SILENT_AFTER_DELIVERY=1 \
+  "$BIN" send "$SMALL" --word "$CODE_WORD" --server "$SERVER" >"$WORK/g18-send.log" 2>&1 &
 SP=$!; pids+=($SP)
 W=$(wait_code "$WORK/g18-send.log") || { bad "quiet-exit (G-k) (no code minted)"; tail -n 3 "$WORK/g18-send.log"; }
 # The test precondition is "the file arrived AND the sender is GONE, but the
-# peer-left notification was LOST". So SIGKILL the sender the instant IT reports
-# the delivery+ack (its own log, the earliest reliable "done" signal), so the
-# receiver's post-delivery reconnect deterministically finds no live peer and the
-# dropped peer-left forces the quiet-exit. Without this, under suite load the
-# receiver reconnects to the still-lingering sender (a healthy link, which
-# correctly BLOCKS quiet-exit), so the gate hung to the 120s timeout: a
-# test-fidelity gap, not a product bug (the transfer always completed + verified).
-( for _ in $(seq 1 600); do
-    grep -q "delivered + verified\|^done\.\|delivered" "$WORK/g18-send.log" 2>/dev/null \
-      && { kill -9 $SP 2>/dev/null; break; }
-    sleep 0.1
-  done ) &
+# peer-left notification was LOST". So the sender VANISHES the instant it has
+# the delivery ack: TUNLION_TEST_SILENT_AFTER_DELIVERY stops it there, before
+# it closes anything, as a peer that loses power or its network goes silent
+# and its transport ends only at the idle or verdict timeout, after the
+# quiet-exit must already have fired. A sender that finishes closes its
+# transport, and a SIGKILL on localhost closes its sockets: either way the
+# receiver sees the transport end within a second, retires the link (the
+# transport's end is a retire edge) and the receive ends on that path before
+# the quiet-exit, so the gate no longer exercised what it names (a signal from
+# this script, even SIGSTOP, lands after the sender's own close). The dropped
+# peer-left is the test hook below; the stopped sender is killed once the
+# receive has ended.
 T0=$(date +%s)
 TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=3 \
   timeout 120 "$BIN" receive "$W" -y --dir "$D" --server "$SERVER" </dev/null >"$WORK/g18-recv.log" 2>&1
@@ -1172,7 +1176,7 @@ RC=$?
 T1=$(date +%s)
 kill -9 $SP 2>/dev/null; wait $SP 2>/dev/null
 if [ $RC -eq 0 ] \
-   && grep -q "peer-left never arrived" "$WORK/g18-recv.log" \
+   && grep -qF "(the sender is still connected but sent nothing more; a code receive ends here, add --keep-open to wait for more files)" "$WORK/g18-recv.log" \
    && grep -F "done (1 file" "$WORK/g18-recv.log" >/dev/null \
    && [ "$(hashof "$D/small.bin")" = "$H_SMALL" ] \
    && [ $((T1 - T0)) -lt 90 ]; then
@@ -1236,10 +1240,15 @@ modeb_depart_after_delivery() {
   kill -9 "$sender" 2>/dev/null
 }
 # The ladder's own stops (a departed sid, an answering link that heard no
-# offer) would also end this flap; the baseline turns them off too, so it
-# keeps the reconnect-always ladder the bug needs.
+# offer, the retire of a link whose transport ended) would also end this
+# flap; the baseline turns them off too, so it keeps the reconnect-always
+# ladder the bug needs. The fixed side keeps the retire of an ended transport
+# off too: it pre-empts the Mode-B drop this gate names (the churn closes the
+# PeerConnection, which ends the transport), and has its own test
+# (registry::an_ended_transport_is_a_retire_edge_once).
 TUNLION_TEST_DISABLE_MODEB_DROP=1 TUNLION_TEST_CHURN_AFTER_COMPLETE=1 \
   TUNLION_TEST_DISABLE_DEPARTED_STOP=1 TUNLION_TEST_DISABLE_NO_OFFER_STOP=1 \
+  TUNLION_TEST_DISABLE_END_RETIRE=1 \
   TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=2 \
   timeout 30 "$BIN" -v receive "$WA" -y --dir "$DA" --server "$SERVER" </dev/null >"$WORK/g18ba-recv.log" 2>&1 &
 R18A=$!; pids+=($R18A)
@@ -1262,6 +1271,7 @@ SPB=$!; pids+=($SPB)
 WB=$(wait_code "$WORK/g18bb-send.log") || { bad "gate-18b Mode B (no code minted)"; tail -n 3 "$WORK/g18bb-send.log"; }
 T0=$(date +%s)
 TUNLION_TEST_CHURN_AFTER_COMPLETE=1 TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=2 \
+  TUNLION_TEST_DISABLE_END_RETIRE=1 \
   timeout 30 "$BIN" -v receive "$WB" -y --dir "$DB" --server "$SERVER" </dev/null >"$WORK/g18bb-recv.log" 2>&1 &
 R18B=$!; pids+=($R18B)
 modeb_depart_after_delivery "$SPB" "$R18B" "$WORK/g18bb-recv.log" &
@@ -1347,25 +1357,13 @@ fi  # want 19
 
 if want 20; then
 say "20: U1 implicit identity: minted once by a verb that signs, never by one that only looks"
-# The config dir is NOT pre-created: the accessor makes it (0700) and the key
-# (0600). `id` used to be the minting verb here; it no longer mints (a fresh
-# machine that ran `tunlion id` was then refused by `tunlion join` for already
-# having an identity). So: `id` on a fresh dir answers "no identity yet" with
-# exit 9 (ExitKind::NoIdentity) and writes nothing, `id --json` answers
-# `"identity": null` with exit 9 and writes nothing, and the minting is proven
-# on `add --for`, a verb that SIGNS (the invitation, offline): run 1 creates and
-# says so once on stderr, run 2
-# says nothing (both runs exit 0: a second run that fails instead of reusing
-# the key is not "silent"), `id` then prints the same identity twice, and `init`
-# afterwards still refuses. Then the two that must NOT mint: the bare tour
-# screen, and a signing verb under the opt-out (still fails fast).
-#
-# The signing verb was `grant` until the access redesign removed it; #1002
-# brings `grant` back on the access engine and returns this gate to it.
-#
-# Changed with the exit-code taxonomy: the opt-out `id` used to exit 0 with
-# "no identity yet"; it now exits 9 like every keyless `id` (documented in
-# `tunlion --help`, EXIT CODES).
+# There is no implicit identity: only `setup` mints one. `id` on a fresh dir
+# answers "no identity yet" with exit 9 (ExitKind::NoIdentity) and writes
+# nothing, `id --json` answers `"identity": null` with exit 9 and writes
+# nothing, and a verb that SIGNS (`add --for`) refuses with "no identity. Run
+# `tunlion setup` first" and writes nothing. `setup --primary-device` then makes
+# the key once (0600) and says so; `id` prints the same identity twice; a
+# second `setup` refuses; the bare tour screen and the opt-out mint nothing.
 D20="$WORK/g20-cfg"; rm -rf "$D20"
 D20Z="$WORK/g20-fresh"; rm -rf "$D20Z"
 TUNLION_CONFIG_DIR="$D20Z" "$BIN" id >"$WORK/g20-0.out" 2>"$WORK/g20-0.err"; R20Z=$?
@@ -1378,11 +1376,18 @@ print('ok' if v.get('identity',1) is None and v.get('ok') is False and v['error'
 " 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" --server "$SERVER" add --for g20peer --out "$WORK/g20-inv1.txt" --yes </dev/null >"$WORK/g20-1.out" 2>"$WORK/g20-1.err"; R20S1=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" --server "$SERVER" add --for g20peer2 --out "$WORK/g20-inv2.txt" --yes </dev/null >"$WORK/g20-2.out" 2>"$WORK/g20-2.err"; R20S2=$?
-N20A=$(grep -c "created your identity" "$WORK/g20-1.err"); N20B=$(grep -c "created your identity" "$WORK/g20-2.err")
-M20K=$(stat -c %a "$D20/access/owner-device.pkcs8" 2>/dev/null); M20D=$(stat -c %a "$D20" 2>/dev/null)
+N20A=$(grep -c "no identity. Run .tunlion setup. first" "$WORK/g20-1.err"); N20B=$(grep -c "no identity. Run .tunlion setup. first" "$WORK/g20-2.err")
+S20K=$([ -e "$D20/access/owner-device.pkcs8" ] && echo made || echo none)
+TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec" >"$WORK/g20-set1.log" 2>&1; R20M=$?
+M20K=$(stat -c %a "$D20/access/owner-device.pkcs8" 2>/dev/null)
+# The config dir holds the identity key: setup makes it owner-only whatever the
+# umask (a directory the refused `add` above already made proves nothing).
+D20U="$WORK/g20-umask"; rm -rf "$D20U"
+( umask 002; TUNLION_CONFIG_DIR="$D20U" "$BIN" setup --posture files --primary-device --yes --name g20u --phrase-out "$WORK/g20u-rec" >/dev/null 2>&1 )
+M20D=$(stat -c %a "$D20U" 2>/dev/null); M20A=$(stat -c %a "$D20U/access" 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id1.out" 2>&1; R20A=$?
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id2.out" 2>&1; R20B=$?
-TUNLION_CONFIG_DIR="$D20" "$BIN" init --yes --name g20 --recovery-file "$WORK/g20-rec" >"$WORK/g20-init.log" 2>&1; R20I=$?
+TUNLION_CONFIG_DIR="$D20" "$BIN" setup --posture files --primary-device --yes --name g20 --phrase-out "$WORK/g20-rec2" >"$WORK/g20-init.log" 2>&1; R20I=$?
 D20T="$WORK/g20-tour"; rm -rf "$D20T"
 TUNLION_CONFIG_DIR="$D20T" "$BIN" >"$WORK/g20-t.log" 2>&1; R20T=$?
 D20N="$WORK/g20-noimplicit"; rm -rf "$D20N"
@@ -1390,13 +1395,14 @@ TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" id >"$WORK/g20-n.lo
 TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" --server "$SERVER" add --for g20peer --out "$WORK/g20-invn.txt" --yes </dev/null >"$WORK/g20-g.log" 2>&1; R20G=$?
 if [ $R20Z -eq 9 ] && grep -q "no identity yet" "$WORK/g20-0.err" && [ ! -e "$D20Z/access/owner-device.pkcs8" ] \
    && [ $R20J -eq 9 ] && [ "$J20" = ok ] && [ ! -e "$D20J/access/owner-device.pkcs8" ] \
-   && [ $R20S1 -eq 0 ] && [ $R20S2 -eq 0 ] && [ "$N20A" = 1 ] && [ "$N20B" = 0 ] && [ "$M20K" = 600 ] && [ "$M20D" = 700 ] \
+   && [ $R20S1 -ne 0 ] && [ $R20S2 -ne 0 ] && [ "$N20A" = 1 ] && [ "$N20B" = 1 ] && [ "$S20K" = none ] \
+   && [ $R20M -eq 0 ] && [ "$M20K" = 600 ] && [ "$M20D" = 700 ] && [ "$M20A" = 700 ] \
    && [ $R20A -eq 0 ] && [ $R20B -eq 0 ] && cmp -s "$WORK/g20-id1.out" "$WORK/g20-id2.out" \
-   && [ $R20I -ne 0 ] && grep -q "already has identity" "$WORK/g20-init.log" \
+   && [ $R20I -ne 0 ] && grep -q "already set up here" "$WORK/g20-init.log" \
    && [ $R20T -eq 0 ] && grep -q "do this:" "$WORK/g20-t.log" && [ ! -e "$D20T/access/owner-device.pkcs8" ] \
    && [ $R20N -eq 9 ] && grep -q "no identity yet" "$WORK/g20-n.log" \
-   && [ $R20G -ne 0 ] && grep -q "tunlion init" "$WORK/g20-g.log" && [ ! -e "$D20N/access/owner-device.pkcs8" ]; then
-  ok "U1: created once ($N20A line, key $M20K, dir $M20D) by a signing verb, second run silent, init refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
+   && [ $R20G -ne 0 ] && grep -q "Run .tunlion setup. first" "$WORK/g20-g.log" && [ ! -e "$D20N/access/owner-device.pkcs8" ]; then
+  ok "U1: only setup makes the identity (key $M20K, dir $M20D, access $M20A); a signing verb with none refuses and writes nothing, setup twice refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
 else
   bad "u1-implicit-init"
   echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 sign=$R20S1/$R20S2 lines=$N20A/$N20B key=$M20K dir=$M20D id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
@@ -1417,7 +1423,7 @@ say "21: up waits for the network instead of exiting; up --detach reports a dead
 # Each config dir gets an identity first: `up` with no identity AND nothing
 # paired now refuses with exit 9 (it would serve no one), which is not what
 # this gate measures. A device that has either still runs `up`.
-g21_init() { TUNLION_CONFIG_DIR="$1" "$BIN" init --name "$2" --recovery-file "$1/rec.txt" --no-background --yes >/dev/null 2>&1; }
+g21_init() { TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name "$2" --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1; }
 D21="$WORK/g21-cfg"; rm -rf "$D21"; mkdir -p "$D21"; g21_init "$D21" g21a
 TUNLION_CONFIG_DIR="$D21" "$BIN" --server http://127.0.0.1:9 up --dir "$WORK/g21-drop" >"$WORK/g21-up.log" 2>&1 &
 P21=$!; pids+=($P21)
@@ -1466,17 +1472,18 @@ e=v['error']
 print('ok' if v['ok'] is False and e['code']=='usage' and e['exit']==2 and 'g22-no-such-file' in e['message'] and 'peer' not in e['message'].lower() else 'bad')
 " 2>/dev/null)
 D22I="$WORK/g22-init"; rm -rf "$D22I"
-TUNLION_CONFIG_DIR="$D22I" "$BIN" init --no-interactive --name g22 </dev/null >"$WORK/g22-init.log" 2>&1; R22I=$?
+TUNLION_CONFIG_DIR="$D22I" "$BIN" setup --no-interactive --name g22 </dev/null >"$WORK/g22-init.log" 2>&1; R22I=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" add g22a --for g22b </dev/null >"$WORK/g22-add.log" 2>&1; R22A=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" setup --window-secs 0 >"$WORK/g22-setup.log" 2>&1; R22W=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" grant g22peer nosuchcap >"$WORK/g22-grant.log" 2>&1; R22G=$?
 # A known device that never comes online. The secret only names its channel.
-printf '[{"name":"g22off","secret":"%s"}]' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$D22/devices.json"
+printf pairings-by-key-1 > "$D22/devices.format"
+printf '[{"label":"g22off","secret":"%s"}]' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$D22/devices.json"
 T22=$(date +%s)
 TUNLION_CONFIG_DIR="$D22" timeout 50 "$BIN" --server "$SERVER" send "$SMALL" --to g22off >"$WORK/g22-off.out" 2>"$WORK/g22-off.err"; R22O=$?
 E22=$(( $(date +%s) - T22 ))
 if [ $R22S -eq 2 ] && [ $R22SJ -eq 2 ] && [ "$J22" = ok ] \
-   && [ $R22I -eq 2 ] && grep -q "non-interactive init needs" "$WORK/g22-init.log" \
+   && [ $R22I -eq 2 ] && grep -q "non-interactive setup requires --yes and --phrase-out" "$WORK/g22-init.log" \
    && [ $R22A -eq 2 ] && grep -q "named the invitee twice" "$WORK/g22-add.log" \
    && [ $R22W -eq 2 ] && grep -q "window-secs must be greater than zero" "$WORK/g22-setup.log" \
    && [ $R22G -eq 2 ] && grep -q "unknown verb 'nosuchcap'" "$WORK/g22-grant.log" \

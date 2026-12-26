@@ -41,7 +41,7 @@ cleanup() {
   asA "$BIN" down >/dev/null 2>&1 || true
   asB "$BIN" down >/dev/null 2>&1 || true
   for n in "${NS[@]}"; do $SUDO ip netns del "$n" 2>/dev/null; done
-  $SUDO ip link del lpa0 2>/dev/null; $SUDO ip link del lpb0 2>/dev/null
+  $SUDO ip link del lpa0 2>/dev/null; $SUDO ip link del lpb0 2>/dev/null; $SUDO ip link del br-lp 2>/dev/null
   if [ "${LAN_PAIR_KEEP:-0}" = "1" ]; then
     echo "kept: $WORK"
   else
@@ -51,8 +51,8 @@ cleanup() {
 trap cleanup EXIT
 
 nsx() { local n="$1"; shift; $SUDO ip netns exec "$n" "$@"; }
-asA() { nsx lpA $SUDO -u "$U" env HOME="$WORK/hA" TUNLION_CONFIG_DIR="$DA" "$@"; }
-asB() { nsx lpB $SUDO -u "$U" env HOME="$WORK/hB" TUNLION_CONFIG_DIR="$DB" "$@"; }
+asA() { nsx lpA ${SUDO:+$SUDO -u "$U"} env HOME="$WORK/hA" TUNLION_CONFIG_DIR="$DA" "$@"; }
+asB() { nsx lpB ${SUDO:+$SUDO -u "$U"} env HOME="$WORK/hB" TUNLION_CONFIG_DIR="$DB" "$@"; }
 
 base_net() {
   for n in "${NS[@]}"; do $SUDO ip netns del "$n" 2>/dev/null; $SUDO ip netns add "$n"; nsx "$n" ip link set lo up; done
@@ -76,9 +76,11 @@ base_net() {
 SERVER=http://203.0.113.1:9
 DA="$WORK/A"; DB="$WORK/B"
 init_pair() {
-  rm -rf "$DA" "$DB"; mkdir -p "$DA" "$DB" "$WORK/hA" "$WORK/hB"
-  asA "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes >/dev/null 2>&1 || { bad "init A"; return 1; }
-  asB "$BIN" init --name boxb --recovery-file "$DB/rec.txt" --yes >/dev/null 2>&1 || { bad "init B"; return 1; }
+  # The phrase files live beside the config dirs (never inside): a fresh pair
+  # starts without them, or setup refuses to overwrite one.
+  rm -rf "$DA" "$DB" "$DA.rec.txt" "$DB.rec.txt"; mkdir -p "$DA" "$DB" "$WORK/hA" "$WORK/hB"
+  asA "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes >/dev/null 2>&1 || { bad "init A"; return 1; }
+  asB "$BIN" setup --posture files --primary-device --name boxb --phrase-out "$DB.rec.txt" --yes >/dev/null 2>&1 || { bad "init B"; return 1; }
 }
 code_of() { grep -aoE '[A-Za-z]+(-[A-Za-z]+)+-[0-9]{4,5}' "$1" | head -1 | tr 'A-Z' 'a-z'; }
 
@@ -120,11 +122,11 @@ happy() {
   done
   if printf '%s' "$line" | grep -q "lan"; then ok "reach: $line"; else bad "reach did not use lan: ${line:-no pong}"; fi
   head -c 65536 /dev/urandom > "$WORK/payload.bin"
-  if asA timeout 60 "$BIN" --server "$SERVER" send "$WORK/payload.bin" --to boxb --timeout 30 >/dev/null 2>&1 \
+  if asA timeout 60 "$BIN" --server "$SERVER" send "$WORK/payload.bin" --to boxb --timeout 30 >"$WORK/send.log" 2>&1 \
       && cmp -s "$WORK/Bdrop/payload.bin" "$WORK/payload.bin"; then
     ok "send delivered byte exact with the server blocked"
   else
-    bad "send over the paired secret failed"
+    bad "send over the paired secret failed: $(tail -3 "$WORK/send.log" | tr '\n' ' ')"
   fi
   asA "$BIN" down >/dev/null 2>&1 || true
   asB "$BIN" down >/dev/null 2>&1 || true

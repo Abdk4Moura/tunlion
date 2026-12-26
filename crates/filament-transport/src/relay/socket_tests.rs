@@ -1,0 +1,253 @@
+//! The step-1 gate: quinn over [`RelaySocket`] through the in-process
+//! `turn::server`, with the direct link's own handshake (the hybrid key
+//! exchange and the pair-secret MAC), in both pair shapes the design dials,
+//! and the allocation-lost latch. Every await is bounded: a hang must fail.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use super::socket::RelaySocket;
+use super::tests::{creds, server};
+
+const BOUND: Duration = Duration::from_secs(20);
+const TKEY: [u8; 32] = [7u8; 32];
+
+async fn bounded<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(BOUND, f)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: no answer within {BOUND:?}"))
+}
+
+fn endpoint_on(sock: Arc<RelaySocket>) -> quinn::Endpoint {
+    let mut ep = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(crate::direct::server_config().expect("server config")),
+        sock.view(None),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .expect("endpoint over the relay socket");
+    ep.set_default_client_config(crate::direct::client_config().expect("client config"));
+    ep
+}
+
+fn payload(len: usize) -> Vec<u8> {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Dial `to` from `dialer`, accept on `acceptor`, run the direct handshake's
+/// MAC both ways, move `len` bytes and a datagram each way. Returns the
+/// transfer's rate in MB/s.
+async fn link_and_move(
+    dialer: &quinn::Endpoint,
+    acceptor: &quinn::Endpoint,
+    to: SocketAddr,
+    len: usize,
+) -> f64 {
+    let dial = async {
+        let conn = dialer
+            .connect(to, "filament-direct")
+            .expect("connect")
+            .await
+            .expect("dial handshake");
+        crate::direct::authenticate(&conn, &TKEY, true)
+            .await
+            .expect("dialer MAC");
+        conn
+    };
+    let accept = async {
+        let inc = acceptor.accept().await.expect("an incoming connection");
+        let conn = inc.await.expect("accept handshake");
+        crate::direct::authenticate(&conn, &TKEY, false)
+            .await
+            .expect("acceptor MAC");
+        conn
+    };
+    let (a, b) = bounded("handshake and MAC", async { tokio::join!(dial, accept) }).await;
+    assert_eq!(
+        crate::direct::negotiated_group(&a),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "the relayed link negotiates the same hybrid group as a direct one"
+    );
+
+    let data = payload(len);
+    let want = Sha256::digest(&data);
+    let started = Instant::now();
+    let send = async {
+        let mut s = a.open_uni().await.expect("open");
+        s.write_all(&data).await.expect("write");
+        s.finish().expect("finish");
+        s.stopped().await.ok();
+    };
+    let recv = async {
+        let mut r = b.accept_uni().await.expect("accept stream");
+        r.read_to_end(len + 1).await.expect("read")
+    };
+    let (_, got) = bounded("transfer", async { tokio::join!(send, recv) }).await;
+    let secs = started.elapsed().as_secs_f64();
+    assert_eq!(got.len(), len);
+    assert_eq!(Sha256::digest(&got), want, "bytes arrive intact");
+
+    a.send_datagram(b"a-to-b".to_vec().into())
+        .expect("datagram");
+    b.send_datagram(b"b-to-a".to_vec().into())
+        .expect("datagram");
+    assert_eq!(
+        &bounded("datagram at b", b.read_datagram())
+            .await
+            .expect("read")[..],
+        b"a-to-b"
+    );
+    assert_eq!(
+        &bounded("datagram at a", a.read_datagram())
+            .await
+            .expect("read")[..],
+        b"b-to-a"
+    );
+    a.close(0u32.into(), b"done");
+    len as f64 / secs / 1e6
+}
+
+/// Relay to relay. Neither side binds ahead: A's first packets wait for the
+/// channel its first send asks for; B (which only permitted A's IP) gets them
+/// as Data indications, binds a channel back, and its answers wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_runs_relay_to_relay_with_the_direct_handshake() {
+    let (srv, addr) = server().await;
+    let a = bounded(
+        "allocate a",
+        RelaySocket::allocate(addr, creds(Duration::from_secs(3600))),
+    )
+    .await
+    .expect("a");
+    let b = bounded(
+        "allocate b",
+        RelaySocket::allocate(addr, creds(Duration::from_secs(3600))),
+    )
+    .await
+    .expect("b");
+    // turn::server refuses DONT-FRAGMENT, so quinn is told packets may fragment.
+    assert!(!a.dont_fragment());
+    let (ea, eb) = (endpoint_on(a.clone()), endpoint_on(b.clone()));
+    bounded("permit", b.permit(vec![a.relayed().ip()]))
+        .await
+        .expect("permission");
+
+    let rate = link_and_move(&ea, &eb, b.relayed(), 8 << 20).await;
+    println!("relay to relay: 8 MiB at {rate:.1} MB/s");
+    assert!(
+        a.channel(b.relayed()).is_some(),
+        "a bound a channel on its first send"
+    );
+    assert!(
+        b.channel(a.relayed()).is_some(),
+        "b bound a channel on the first indication"
+    );
+    assert!(!a.lost() && !b.lost());
+
+    bounded("release a", a.release()).await.expect("release");
+    assert!(a.lost(), "a released allocation is lost");
+    srv.close().await.expect("close");
+}
+
+/// Half relay: a plain quinn endpoint dials our relayed address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_runs_from_a_plain_peer_to_our_relayed_address() {
+    let (srv, addr) = server().await;
+    let a = bounded(
+        "allocate",
+        RelaySocket::allocate(addr, creds(Duration::from_secs(3600))),
+    )
+    .await
+    .expect("a");
+    let ea = endpoint_on(a.clone());
+    let mut plain = quinn::Endpoint::server(
+        crate::direct::server_config().expect("server config"),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .expect("plain endpoint");
+    plain.set_default_client_config(crate::direct::client_config().expect("client config"));
+    bounded("permit", a.permit(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]))
+        .await
+        .expect("permission");
+
+    link_and_move(&plain, &ea, a.relayed(), 1 << 20).await;
+    // And the other way on the same allocation: we dial the plain peer.
+    let plain_addr = plain.local_addr().expect("plain addr");
+    link_and_move(&ea, &plain, plain_addr, 1 << 20).await;
+    srv.close().await.expect("close");
+}
+
+/// The server drops the allocation without a word: the next check is refused
+/// (437 allocation mismatch) and the socket is latched lost, and quinn's sends
+/// on it fail instead of vanishing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_allocation_latches_lost_on_the_next_check() {
+    let (srv, addr) = server().await;
+    let c = creds(Duration::from_secs(3600));
+    let username = c.username.clone();
+    let a = bounded("allocate", RelaySocket::allocate(addr, c))
+        .await
+        .expect("a");
+    let _ea = endpoint_on(a.clone());
+    bounded("check while alive", a.check())
+        .await
+        .expect("a live allocation refreshes");
+    assert!(!a.lost());
+
+    bounded("delete", srv.delete_allocations_by_username(username))
+        .await
+        .expect("delete");
+    let r = bounded("check after delete", a.check()).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(a.lost(), "a refused check latches the socket lost");
+    assert!(
+        a.lost_reason().is_some_and(|w| w.contains("refresh")),
+        "{:?}",
+        a.lost_reason()
+    );
+    srv.close().await.expect("close");
+}
+
+/// A full-size overlay packet (1280 bytes, the TUN MTU) crosses a relayed
+/// link from its first datagram. `turn::server` refuses DONT-FRAGMENT, as
+/// Cloudflare does, so quinn never runs path MTU discovery here: the link
+/// keeps the size it started at for its whole life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_size_overlay_packet_crosses_a_relay_that_refuses_dont_fragment() {
+    let (srv, addr) = server().await;
+    let a = bounded("allocate a", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("b");
+    assert!(!a.dont_fragment() && !b.dont_fragment(), "the server refuses DONT-FRAGMENT");
+    let (ea, eb) = (endpoint_on(a.clone()), endpoint_on(b.clone()));
+    bounded("permit", b.permit(vec![a.relayed().ip()])).await.expect("permission");
+    let dial = async { ea.connect(b.relayed(), "filament-direct").expect("connect").await.expect("dial") };
+    let accept = async { eb.accept().await.expect("incoming").await.expect("accept") };
+    let (ca, cb) = bounded("handshake", async { tokio::join!(dial, accept) }).await;
+    for (end, c) in [("dialer", &ca), ("acceptor", &cb)] {
+        let max = c.max_datagram_size().expect("datagrams negotiated");
+        assert!(max >= 1280, "{end}: a relayed link carries {max}-byte datagrams, under the 1280-byte TUN MTU");
+    }
+    let packet = payload(1280);
+    ca.send_datagram(packet.clone().into()).expect("a 1280-byte datagram is accepted");
+    let got = bounded("the full-size datagram", cb.read_datagram()).await.expect("read");
+    assert_eq!(&got[..], &packet[..]);
+    ca.close(0u32.into(), b"done");
+    bounded("release a", a.release()).await.expect("release");
+    bounded("release b", b.release()).await.expect("release");
+    srv.close().await.expect("close");
+}

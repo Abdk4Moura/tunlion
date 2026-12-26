@@ -5,6 +5,7 @@
 //! the local owner-device signer" goes through this module.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use tunlion_objects::DeviceKey;
 use tunlion_access::Engine;
@@ -81,31 +82,45 @@ fn device_label(dir: &Path, key: &DeviceKey) -> String {
         .ok()
         .and_then(|records| {
             records.iter().find_map(|r| {
-                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
-                (cert.device_pub == *key).then(|| r["name"].as_str().map(claimed_name))?
+                let cert = crate::recv::store::record_cert(&r)?;
+                (cert.device_pub == *key).then(|| crate::recv::store::record_label(&r).map(claimed_name))?
             })
         });
     format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
 }
 
-fn open_rooted(dir: &Path) -> Result<Option<PersistentAccessStore>, OwnerSignerError> {
+fn is_rooted(ps: &PersistentAccessStore) -> bool {
+    ps.store().of_kind(Kind::Genesis).next().is_some()
+}
+
+/// The store in `dir`, `None` when it holds no store files. Every question
+/// this module answers is a READ, so it reads through the process's one
+/// verified read (`open_shared`): handed out from memory while the store's
+/// files are unchanged, and after a change only the appended objects are
+/// verified. The daemon asks these on every loop pass (the arm gate, the
+/// overlay's role, the device records); a full open per call re-read and
+/// re-verified the whole object log each time, which was the idle spin.
+fn open_any(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSignerError> {
     if !PersistentAccessStore::has_files(dir) {
         return Ok(None);
     }
-    let ps = PersistentAccessStore::open(dir).map_err(|e| {
+    let ps = PersistentAccessStore::open_shared(dir).map_err(|e| {
         OwnerSignerError::Io(format!(
             "the access store in {} could not be opened: {e:#}",
             dir.display()
         ))
     })?;
-    let rooted = ps.store().of_kind(Kind::Genesis).next().is_some();
-    Ok(rooted.then_some(ps))
+    Ok(Some(ps))
+}
+
+fn open_rooted(dir: &Path) -> Result<Option<Arc<PersistentAccessStore>>, OwnerSignerError> {
+    Ok(open_any(dir)?.filter(|ps| is_rooted(ps)))
 }
 
 fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
     use ring::signature::KeyPair as _;
     let path = dir.join("access").join("owner-device.pkcs8");
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = crate::recv::store::loop_facts::held_or_disk(&path) else {
         return false;
     };
     let Ok(kp) = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes) else {
@@ -116,6 +131,18 @@ fn owner_device_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
     };
     *expected == PublicKey::ed25519(pub_bytes)
 }
+
+/// The files, under the config dir, that decide whether this device holds the
+/// owner's authority (the signer key and the passkey pair), so a reader that
+/// caches what depends on them watches exactly these.
+/// Whether `path` is one of the owner-authority files. Their writers (a
+/// platform helper sealing a passkey) do not all replace by rename, so they
+/// are never served from the shared reader's cache by file identity.
+pub(crate) fn is_authority_file(path: &Path) -> bool {
+    AUTHORITY_FILES.iter().any(|f| path.ends_with(f))
+}
+
+pub const AUTHORITY_FILES: [&str; 3] = ["access/owner-device.pkcs8", "access/touchid-key.bin", "access/touchid-key.pub"];
 
 /// Whether the sealed passkey file exists and its public half equals `expected`.
 pub fn passkey_files_match(
@@ -128,7 +155,7 @@ pub fn passkey_files_match(
     if !access.join(sealed_file).is_file() {
         return false;
     }
-    let Ok(raw) = std::fs::read_to_string(access.join(pub_file)) else {
+    let Ok(raw) = crate::recv::store::loop_facts::held_or_disk_text(&access.join(pub_file)) else {
         return false;
     };
     let Ok(bytes) = hex::decode(raw.trim()) else {
@@ -162,10 +189,100 @@ pub fn is_proven_absent(path: &Path) -> bool {
 /// Fails closed on any store or key read error; returns `Bootstrap` only on
 /// a proven blank state.
 pub fn owner_authority(dir: &Path) -> OwnerAuthority {
+    match open_any(dir) {
+        Ok(opened) => owner_authority_in(dir, opened.as_deref()),
+        Err(_) => OwnerAuthority::None,
+    }
+}
+
+/// What an answer of this module was computed from: the store's objects and
+/// local state, and the files beside it that decide whether a credential is
+/// held here (the device key, the signer and passkey files, the device
+/// records that name a holder elsewhere).
+#[derive(Clone, PartialEq)]
+struct AnswerInputs {
+    /// The store's decisions ([`PersistentAccessStore::decision_print`]):
+    /// an audit record appended for every served command changes nothing.
+    decisions: tunlion_objects::Hash,
+    files: Vec<Option<(u64, Option<std::time::SystemTime>, Option<u64>)>>,
+    records: Option<crate::recv::store::StatePrint>,
+}
+
+impl AnswerInputs {
+    fn of(dir: &Path, ps: &PersistentAccessStore) -> Self {
+        let print = |path: std::path::PathBuf| {
+            let meta = std::fs::metadata(path).ok()?;
+            #[cfg(unix)]
+            let ino = Some(std::os::unix::fs::MetadataExt::ino(&meta));
+            #[cfg(not(unix))]
+            let ino = None;
+            Some((meta.len(), meta.modified().ok(), ino))
+        };
+        let store = DeviceStore::open(dir);
+        let mut files: Vec<_> = AUTHORITY_FILES.iter().map(|f| print(dir.join(f))).collect();
+        files.push(print(store.overlay_key().path().to_path_buf()));
+        AnswerInputs { decisions: ps.decision_print(), files, records: store.records_print() }
+    }
+}
+
+/// How long an answer stands without its inputs changing: a credential's
+/// liveness is judged at a time, so the answer is judged again at least
+/// this often.
+const ANSWER_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    static ANSWERS_COMPUTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many answers the calling thread computed rather than remembered.
+pub fn answers_computed_in_thread() -> u64 {
+    ANSWERS_COMPUTED.with(|n| n.get())
+}
+
+type Answers<T> = std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (AnswerInputs, std::time::Instant, T)>>>;
+
+/// The answer `compute` gives for this store and these files, computed once
+/// per change of them (or per [`ANSWER_FRESH`]). The daemon asks the owner's
+/// authority and key many times a second (the device records, the pending
+/// channels, the overlay's role); each answer built the access engine over
+/// the whole store again.
+fn remembered<T: Clone>(answers: &'static Answers<T>, dir: &Path, ps: &PersistentAccessStore, compute: impl FnOnce() -> T) -> T {
+    let inputs = AnswerInputs::of(dir, ps);
+    {
+        let guard = answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, at, answer)) = guard.as_ref().and_then(|m| m.get(dir)) {
+            if *seen == inputs && at.elapsed() < ANSWER_FRESH {
+                return answer.clone();
+            }
+        }
+    }
+    ANSWERS_COMPUTED.with(|n| n.set(n.get() + 1));
+    let answer = compute();
+    let mut guard = answers.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= 128 && !map.contains_key(dir) {
+        map.clear();
+    }
+    map.insert(dir.to_path_buf(), (inputs, std::time::Instant::now(), answer.clone()));
+    answer
+}
+
+/// [`owner_authority`] over the access store the caller already opened
+/// (`None`: this device holds no store files). A caller that asks several
+/// questions of one store opens it once.
+pub fn owner_authority_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
+    static ANSWERS: Answers<OwnerAuthority> = std::sync::Mutex::new(None);
+    match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => remembered(&ANSWERS, dir, ps, || owner_authority_computed(dir, opened)),
+        None => owner_authority_computed(dir, opened),
+    }
+}
+
+fn owner_authority_computed(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerAuthority {
     let store = DeviceStore::open(dir);
-    let ps = match open_rooted(dir) {
-        Ok(Some(ps)) => ps,
-        Ok(None) => {
+    let ps = match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => ps,
+        None => {
             let blank = !PersistentAccessStore::has_files(dir)
                 && is_proven_absent(&dir.join("access"))
                 && is_proven_absent(&store.local_device_cert_path());
@@ -175,7 +292,6 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
                 OwnerAuthority::None
             };
         }
-        Err(_) => return OwnerAuthority::None,
     };
     let Some(me) = self_device(dir) else {
         return OwnerAuthority::None;
@@ -238,15 +354,38 @@ pub fn owner_authority(dir: &Path) -> OwnerAuthority {
 
 /// The mesh owner public key when this device holds live owner authority
 /// (`OwnerDevice` or `PasskeyHere`).
+///
+/// The daemon asks this on every pass of its event loop (the enrolment
+/// channel's arm gate, the overlay's names), so it reads through the
+/// process's one verified read (`open_shared`): handed out from memory while
+/// the store's files are unchanged, it takes no lock then. A full open took
+/// the store's lock with no bound on every pass, and another process holding
+/// that lock (a CLI command, a stopped process) stopped the loop for as long
+/// as it held it.
 pub fn owner_pub(dir: &Path) -> Option<[u8; 32]> {
+    let opened = open_any(dir).ok()?;
+    owner_pub_in(dir, opened.as_deref())
+}
+
+/// [`owner_pub`] over the access store the caller already opened.
+pub fn owner_pub_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
+    static ANSWERS: Answers<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+    match opened.filter(|ps| is_rooted(ps)) {
+        Some(ps) => remembered(&ANSWERS, dir, ps, || owner_pub_computed(dir, opened)),
+        None => owner_pub_computed(dir, opened),
+    }
+}
+
+fn owner_pub_computed(dir: &Path, opened: Option<&PersistentAccessStore>) -> Option<[u8; 32]> {
     use ring::signature::KeyPair as _;
-    match owner_authority(dir) {
+    match owner_authority_in(dir, opened) {
         OwnerAuthority::OwnerDevice => {
-            let kp = load_owner_device_signer(dir).ok()?;
+            let ps = opened.filter(|p| is_rooted(p))?;
+            let kp = load_owner_device_signer_in(dir, ps).ok()?;
             kp.public_key().as_ref().try_into().ok()
         }
         OwnerAuthority::PasskeyHere => {
-            let ps = open_rooted(dir).ok().flatten()?;
+            let ps = opened.filter(|p| is_rooted(p))?;
             let me = self_device(dir)?;
             let now = effective_now(now_utc_secs(), ps.store(), Some(&me), ps.local_state());
             let b = bridge_store(
@@ -293,14 +432,23 @@ pub fn root_fingerprint(dir: &Path) -> Option<[u8; 32]> {
 pub fn load_owner_device_signer(
     dir: &Path,
 ) -> Result<ring::signature::Ed25519KeyPair, OwnerSignerError> {
-    use ring::signature::KeyPair as _;
     let ps = open_rooted(dir)?.ok_or_else(|| {
         OwnerSignerError::Refused("this device has no rooted owner-key registry".into())
     })?;
+    load_owner_device_signer_in(dir, &ps)
+}
+
+/// [`load_owner_device_signer`] over a store the caller already holds open
+/// (the daemon's access tick signs inside the store's own lane).
+pub fn load_owner_device_signer_in(
+    dir: &Path,
+    ps: &PersistentAccessStore,
+) -> Result<ring::signature::Ed25519KeyPair, OwnerSignerError> {
+    use ring::signature::KeyPair as _;
     let me = self_device(dir)
         .ok_or_else(|| OwnerSignerError::Identity("this device has no device key".into()))?;
     let path = dir.join("access").join("owner-device.pkcs8");
-    let bytes = std::fs::read(&path).map_err(|_| {
+    let bytes = crate::recv::store::loop_facts::held_or_disk(&path).map_err(|_| {
         OwnerSignerError::Refused("this device holds no owner-device signing key".into())
     })?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)

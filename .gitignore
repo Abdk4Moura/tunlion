@@ -66,3 +66,4 @@ chaos-results/
 
 # Local dev loop (docs/dev-fast-loop.md)
 .bacon-locations
+target-desktop/

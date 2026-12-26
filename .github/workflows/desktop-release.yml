@@ -103,7 +103,7 @@ jobs:
       - name: Linux build tools
         if: runner.os == 'Linux'
         run: |
-          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm rpm2cpio rpm-common cpio
       - name: Build the Touch ID helper (macOS)
         if: contains(matrix.triple, 'apple-darwin')
         shell: bash
@@ -158,6 +158,11 @@ jobs:
           # tauri-build.sh logs "downloads during the build: N" and fails on N > 0.
           # --verbose on Linux: without it the Tauri CLI hides linuxdeploy's output.
           bash ../scripts/tauri-build.sh npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci --config "$conf" ${{ runner.os == 'Linux' && '--verbose' || '' }}
+      - name: Each bundle carries this commit's tunlion sidecar
+        shell: bash
+        run: |
+          ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
+          bash desktop/scripts/check-sidecar.sh "${{ matrix.triple }}" "desktop/target/${{ matrix.triple }}/release/bundle" "target/${{ matrix.triple }}/release/tunlion$ext"
       - name: Collect
         shell: bash
         run: |
@@ -178,8 +183,49 @@ jobs:
           name: desktop-${{ matrix.triple }}
           path: out/*
 
-  publish:
+  assemble:
     needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Release tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="desktop-v$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "release tag: $tag"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && sha256sum -c SHA256SUMS
+      - name: AUR PKGBUILD (tier 2, generated from this release)
+        run: python3 desktop/scripts/aur-pkgbuild.py --tag "$TAG" --sums dist/SHA256SUMS --out dist/PKGBUILD
+      - name: Updater manifest
+        run: python3 desktop/scripts/updater-manifest.py --tag "$TAG" --dir dist --out latest.json
+      - name: Verify the complete release
+        run: python3 desktop/scripts/verify-release.py --tag "$TAG" --dir dist --latest latest.json --readme desktop/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release
+          path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-updater-manifest
+          path: latest.json
+
+  publish:
+    needs: assemble
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     env:
@@ -191,12 +237,12 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
+          name: desktop-release
           path: dist
-          merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - name: AUR PKGBUILD (tier 2, generated from this release)
-        run: python3 desktop/scripts/aur-pkgbuild.py --tag "$TAG" --sums dist/SHA256SUMS --out dist/PKGBUILD
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-updater-manifest
+          path: .
       - name: Release
         run: |
           set -euo pipefail
@@ -208,7 +254,6 @@ jobs:
       - name: Point the updater at this release
         run: |
           set -euo pipefail
-          python3 desktop/scripts/updater-manifest.py --tag "$TAG" --dir dist --out latest.json
           gh release view desktop-updater >/dev/null 2>&1 || \
             gh release create desktop-updater --title "tunlion desktop updater" --notes "The update manifest installed apps read. Not a download." --latest=false
           gh release upload desktop-updater latest.json --clobber

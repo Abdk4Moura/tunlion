@@ -237,6 +237,56 @@ class TokenOwnership(unittest.TestCase):
         self.assertFalse(sio.test_client(app).emit("sync", ["not", "a", "dict"], callback=True)["ok"])
 
 
+class CliReconnect(unittest.TestCase):
+    """The CLI daemon's first join is tokenless and generation-less; the
+    relay mints its session and returns token + gen in the welcome. When its
+    signaling socket is replaced, the re-join on the new socket must present
+    that session: only then is the dead sid retired at once, and the welcome
+    cannot list the daemon's own previous socket back to it (2026-12-24
+    slow-link gate: m2 adopted and dialled its own pre-reconnect sid)."""
+
+    def _first_join(self, sio, app):
+        peer = sio.test_client(app)
+        peer.get_received()
+        _join(peer, "up-solo", "laptop", U2)
+        old = sio.test_client(app)
+        old.get_received()
+        _join(old, "up-solo", "m2", U1)  # the CLI: no token, no gen
+        welcome = next(e for e in old.get_received() if e["name"] == "welcome")["args"][0]
+        peer.get_received()
+        return peer, welcome
+
+    def _rejoin(self, sio, app, **claim):
+        new = sio.test_client(app)
+        new.get_received()
+        _join(new, "up-solo", "m2", U1, **claim)
+        return next(e for e in new.get_received() if e["name"] == "welcome")["args"][0]
+
+    def test_rejoin_claiming_the_issued_session_retires_the_old_sid(self):
+        app, sio, reg = _make()
+        peer, welcome = self._first_join(sio, app)
+        old_sid = welcome["id"]
+        self.assertTrue(welcome.get("token"))
+        self.assertTrue(welcome.get("gen"))
+
+        again = self._rejoin(sio, app, gen=welcome["gen"], token=welcome["token"])
+        self.assertNotIn(old_sid, [p["id"] for p in again["peers"]])
+        self.assertEqual(again["token"], welcome["token"])
+        self.assertNotIn(old_sid, reg._m)
+        left = [e["args"][0]["id"] for e in peer.get_received() if e["name"] == "peer-left"]
+        self.assertEqual(left, [old_sid])
+
+    def test_tokenless_rejoin_cannot_retire_the_old_sid(self):
+        # uid is no authority: without the issued session the relay keeps the
+        # old sid and lists it to the new socket of the same daemon.
+        app, sio, reg = _make()
+        _peer, welcome = self._first_join(sio, app)
+        old_sid = welcome["id"]
+        again = self._rejoin(sio, app)
+        self.assertIn(old_sid, [p["id"] for p in again["peers"]])
+        self.assertNotEqual(again["token"], welcome["token"])
+
+
 class CloseOriginPolicy(unittest.TestCase):
     def test_default_wildcard_and_explicit_allowlist(self):
         self.assertTrue(signaling.origin_allowed(None, "*"))

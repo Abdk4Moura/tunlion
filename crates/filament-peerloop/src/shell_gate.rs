@@ -19,6 +19,8 @@ pub struct ShellGate {
     /// The device key the link authenticated.
     pub device_pub: Option<[u8; 32]>,
     pub verdict: Verdict,
+    /// What the owner's grants say about the accounts this peer may log in as.
+    pub cover: tunlion_access::ShellCover,
     /// True when the peer presented a non-self certificate whose `user_pub`
     /// does not match this device's current registry owner authority.
     pub stale_cert: bool,
@@ -33,10 +35,7 @@ impl ShellGate {
     pub fn refusal(&self) -> Refusal {
         if !self.verdict.allowed
             && self.stale_cert
-            && matches!(
-                self.verdict.reason,
-                Reason::NoChain | Reason::FailClosed | Reason::NoGrant
-            )
+            && matches!(self.verdict.reason, Reason::NoChain | Reason::FailClosed)
         {
             return Refusal::new(crate::refusal::Code::StaleCert, self.device.clone());
         }
@@ -47,12 +46,13 @@ impl ShellGate {
 /// Ask the engine whether the peer on `pid` may open a shell here.
 pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     let link = conn.link(pid);
-    let device = link.and_then(|l| l.verified_name.clone());
+    let device = conn.link_peer_name(pid);
     let device_pub = conn.authenticated_device_key(pid);
     let stale_cert = link
         .and_then(|l| {
             let peer_user = l.identity_user_pub?;
-            if l.identity_device_pub == Some(peer_user) {
+            // claimed_key: the cert check compares the key the link CLAIMS with its user key (one key = the owner device); no decision rests on it.
+            if l.claimed_key() == Some(peer_user) {
                 return None;
             }
             let own_user = conn.host.owner_pub().or_else(|| {
@@ -64,13 +64,11 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
             Some(peer_user != own_user)
         })
         .unwrap_or(false);
-    let verdict = access_gate::decide_for(
-        conn.host.as_ref(),
-        conn.access_cache(),
-        device_pub,
-        &access_gate::use_ask(Verb::Shell),
-    );
-    ShellGate { device, device_pub, verdict, stale_cert }
+    // The decision and the accounts it covers, over one store snapshot and
+    // one translation of it for the engine: this runs on the daemon's loop
+    // for every shell-class open.
+    let (verdict, cover) = access_gate::shell_decision_for(conn.host.as_ref(), conn.access_cache(), device_pub);
+    ShellGate { device, device_pub, verdict, cover, stale_cert }
 }
 
 /// The authenticated scope of one terminal: the device key its link
@@ -87,7 +85,7 @@ impl TerminalSessionScope {
     pub fn capture(conn: &Conn, pid: &str) -> Self {
         let link = conn.link(pid);
         Self {
-            name: link.and_then(|l| l.verified_name.clone()),
+            name: conn.link_peer_name(pid),
             device: conn.authenticated_device_key(pid),
             cache: conn.access_cache().clone(),
         }
@@ -109,11 +107,11 @@ impl TerminalSessionScope {
     /// worker): `Some(why)` when the engine no longer allows this terminal's
     /// device a shell, in the engine's words; `None` while it does, and when
     /// the store is busy or the check cannot run (no answer).
-    pub async fn withdrawn_off_thread(&self, host: std::sync::Arc<dyn HostServices>) -> Option<String> {
+    pub async fn withdrawn_off_thread(&self, host: std::sync::Arc<dyn HostServices>) -> Option<Refusal> {
         let me = self.clone();
         crate::sim_rt::run_blocking(move || {
             let v = access_gate::decide_for_recheck(host.as_ref(), &me.cache, me.device, &access_gate::use_ask(Verb::Shell))?;
-            (!v.allowed).then(|| Refusal::from_verdict(v, "shell", me.name.clone()).reason)
+            (!v.allowed).then(|| Refusal::from_verdict(v, "shell", me.name.clone()))
         })
         .await
         .ok()
@@ -121,13 +119,13 @@ impl TerminalSessionScope {
     }
 
     /// Why a withdrawn terminal closes, in the engine's words.
-    pub fn withdrawn_reason(&self, host: &dyn HostServices) -> String {
+    pub fn withdrawn_reason(&self, host: &dyn HostServices) -> Refusal {
         let v = self.verdict(host);
         if v.allowed {
             // Raced with a grant: report the generic withdrawal, never "allowed".
-            return Verdict::refused(Reason::NoGrant).text("shell");
+            return Refusal::from_verdict(Verdict::refused(Reason::NoGrant), "shell", self.name.clone());
         }
-        Refusal::from_verdict(v, "shell", self.name.clone()).reason
+        Refusal::from_verdict(v, "shell", self.name.clone())
     }
 }
 
@@ -155,13 +153,12 @@ pub(crate) mod link_fixture {
 
     impl HostServices for StoreHost {
         fn settings_get_str(&self, key: &str) -> Option<String> { NoHost.settings_get_str(key) }
-        fn devices_load(&self) -> Vec<(String, String)> { NoHost.devices_load() }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> { NoHost.pairings() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { NoHost.is_self_uid(a, b) }
         fn rejoin_unwarned(&self) -> Duration { NoHost.rejoin_unwarned() }
         fn relay_banner(&self) -> String { NoHost.relay_banner() }
         fn relay_forbidden(&self) -> bool { NoHost.relay_forbidden() }
         fn channel_of(&self, secret: &str) -> String { NoHost.channel_of(secret) }
-        fn roster_snapshot_json(&self) -> Option<String> { NoHost.roster_snapshot_json() }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { self.dir.clone() }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
@@ -281,6 +278,24 @@ mod tests {
         assert!(!rig.gate(Some(rig.peer), None).await.allowed());
     }
 
+    /// An admission decides and finds the accounts the grant covers over one
+    /// translation of the store for the engine. It translated the store twice
+    /// (once to decide, once for the cover), on the daemon's loop, for every
+    /// warm `exec`: with a fleet-sized log 16-23 ms of the loop's CPU on a CI
+    /// runner, a pass at the edge of its 25 ms budget.
+    #[tokio::test]
+    async fn an_admission_translates_the_store_once() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let host = rig.host();
+        let (conn, _far) = conn_with(host.clone(), link(host, Some(rig.peer), None)).await;
+        let before = crate::access_store::bridges_in_process();
+        let gate = shell_gate(&conn, PID);
+        let translated = crate::access_store::bridges_in_process() - before;
+        assert!(gate.allowed(), "a held grant allows");
+        assert_eq!(translated, 1, "the admission translated the store {translated} times");
+    }
+
     /// A link met on an access channel: no pair, no certificate, no proved
     /// name; only the key a verified overlay announce proved on it.
     async fn announced_gate(rig: &Rig, announced: [u8; 32]) -> ShellGate {
@@ -292,6 +307,54 @@ mod tests {
         l.announced_device_pub = Some(announced);
         let (conn, _far) = conn_with(host, l).await;
         shell_gate(&conn, PID)
+    }
+
+    /// A member known only by its key has a name for a refusal and for an ask:
+    /// its key name, from the one naming path (`Conn::link_peer_name`). Without
+    /// one, `ask_subject` found no subject and an ask by such a member (an
+    /// `exec --request` from a device the owner made) was never filed.
+    /// The account a shell opens as is the machine's lend set intersected with
+    /// what the owner's live grants cover, decided from the real gate: a grant
+    /// that names none covers the default account only, a wildcard never root.
+    #[tokio::test]
+    async fn the_gate_carries_the_owners_account_say_into_the_login_decision() {
+        use crate::shell::admit::login_for;
+        use tunlion_objects::Accounts;
+        let root_daemon = ("root".to_string(), true);
+        let lent = Some("builder,alice,root".to_string());
+        // A plain shell grant: the default account only (builder, never root).
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let g = announced_gate(&rig, rig.peer).await;
+        assert_eq!(login_for(&root_daemon, None, &g, &lent, "build-1").unwrap().account, "builder");
+        assert!(login_for(&root_daemon, Some("alice"), &g, &lent, "build-1").is_err(), "alice is not covered");
+        // Any: any lent account, root excluded, for an owner's own device.
+        let rig = Rig::new();
+        rig.mesh.grant_as(rig.peer, tunlion_objects::Verb::Shell, Some(Accounts::Any));
+        let g = announced_gate(&rig, rig.peer).await;
+        assert!(g.cover.owner_device, "the rig's peer is one of the owner's devices");
+        assert_eq!(login_for(&root_daemon, Some("alice"), &g, &lent, "build-1").unwrap().account, "alice");
+        assert!(matches!(
+            login_for(&root_daemon, Some("root"), &g, &lent, "build-1").unwrap_err().reason.as_str(),
+            r if r.contains("your grant does not cover root")
+        ));
+        // Named, root by name.
+        let rig = Rig::new();
+        rig.mesh.grant_as(rig.peer, tunlion_objects::Verb::Shell, Accounts::named(["root"]));
+        let g = announced_gate(&rig, rig.peer).await;
+        assert_eq!(login_for(&root_daemon, Some("root"), &g, &lent, "build-1").unwrap().account, "root");
+        // The machine's lock: not lent is refused whatever the grant says.
+        let r = login_for(&root_daemon, Some("bob"), &g, &lent, "build-1").unwrap_err();
+        assert_eq!(r.reason, "build-1 does not lend bob: it lends only builder, alice, root");
+    }
+
+    #[tokio::test]
+    async fn a_member_known_only_by_its_key_may_ask() {
+        let rig = Rig::new();
+        let g = announced_gate(&rig, rig.peer).await;
+        let r = g.refusal();
+        assert_eq!(r.as_name.as_deref(), Some(crate::device_ref::DeviceRef::for_key(&rig.peer, None).key_name.as_str()));
+        assert!(crate::shell::off::ask_subject(&r).is_some(), "an ask by a key-named member has a subject: {r:?}");
     }
 
     /// The engine decides a link known only by its announced key exactly as
@@ -364,6 +427,25 @@ mod tests {
         assert!(!scope.withdrawn(host.as_ref()));
     }
 
+    /// A busy store's refusal says it is busy, in the refusal table's words
+    /// and with its own code, never "this device does not know yours": that
+    /// sent the owner after an enrolment that was fine (dovm's `exec mac`,
+    /// 2026-12-19) for what was a lock held a moment.
+    #[tokio::test]
+    async fn a_busy_store_refusal_says_busy() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let held = hold_lock(&rig);
+        let gate = rig.gate(Some(rig.peer), None).await;
+        drop(held);
+        assert!(!gate.allowed());
+        assert_eq!(gate.verdict.reason, Reason::Busy, "a busy store refused as {:?}", gate.verdict.reason);
+        let r = gate.refusal();
+        assert_eq!(r.code, crate::refusal::Code::Busy, "{r:?}");
+        assert!(r.reason.contains(crate::refusal::BUSY_REASON), "{}", r.reason);
+        assert!(!r.reason.contains("does not know yours"), "{}", r.reason);
+    }
+
     /// A revoke written by the lock's holder: no recheck while the lock is
     /// held ends the terminal (no answer), and the first one after it is
     /// released does.
@@ -384,7 +466,7 @@ mod tests {
     }
 
     /// A temporary session's veto on a busy store: an ADMISSION refuses
-    /// (`NoChain`) while a writer holds the lock, the snapshot's outcome
+    /// (`Busy`) while a writer holds the lock, the snapshot's outcome
     /// is not the store's yet, while a recheck keeps its last answer
     /// from the published snapshot.
     #[tokio::test]
@@ -398,8 +480,8 @@ mod tests {
         let held = hold_lock(&rig);
         assert_eq!(
             crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb),
-            Some(tunlion_access::Reason::NoChain),
-            "an admission refuses on a busy store"
+            Some(tunlion_access::Reason::Busy),
+            "an admission refuses on a busy store, as busy"
         );
         assert_eq!(
             crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb),
@@ -452,11 +534,19 @@ mod tests {
         });
         let held = hold_lock(&rig);
         assert_eq!(scope.withdrawn_off_thread(host.clone()).await, None, "busy: no answer");
-        let n = ticks.load(Ordering::Relaxed);
-        assert!(n >= 20, "the runtime kept running through the wait ({n} ticks)");
+        // The wait itself exists only in a real build: a simulation build
+        // (`access_store::poll_until`) makes one lock attempt and answers busy
+        // at once, so there is no wait for the runtime to be held across.
+        #[cfg(not(feature = "sim"))]
+        {
+            let n = ticks.load(Ordering::Relaxed);
+            assert!(n >= 20, "the runtime kept running through the wait ({n} ticks)");
+        }
+        #[cfg(feature = "sim")]
+        let _ = &ticks;
         drop(held);
         rig.mesh.owner(Object::Revoke { grant });
-        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.contains("not granted")));
+        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.reason.contains("not granted")));
         ticker.abort();
     }
 
@@ -470,6 +560,32 @@ mod tests {
         assert!(!scope.withdrawn(host.as_ref()));
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn(host.as_ref()), "the revoked grant ends the terminal");
-        assert!(scope.withdrawn_reason(host.as_ref()).contains("not granted"));
+        assert!(scope.withdrawn_reason(host.as_ref()).reason.contains("not granted"));
+    }
+}
+
+#[cfg(test)]
+mod missing_grant_tests {
+    use super::*;
+    use crate::refusal::Code;
+
+    fn gate(reason: Reason, stale_cert: bool) -> ShellGate {
+        ShellGate {
+            cover: tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false },            device: Some("build-2".into()),
+            device_pub: Some([1; 32]),
+            verdict: Verdict { allowed: false, reason, until: None, ended: None, ended_on: None, rule: None },
+            stale_cert,
+        }
+    }
+
+    /// A device the engine knows but that holds no shell grant is refused for
+    /// the missing grant, whatever certificate its link presented: the engine
+    /// found the device, so the certificate is not why. The stale-certificate
+    /// text is for a device the engine cannot place at all.
+    #[test]
+    fn a_missing_grant_says_a_missing_grant_even_when_the_certificate_is_from_another_authority() {
+        assert_eq!(gate(Reason::NoGrant, true).refusal().code, Code::NotGranted);
+        assert_eq!(gate(Reason::NoGrant, false).refusal().code, Code::NotGranted);
+        assert_eq!(gate(Reason::NoChain, true).refusal().code, Code::StaleCert, "no chain at all: the certificate is the question");
     }
 }

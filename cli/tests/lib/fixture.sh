@@ -97,9 +97,21 @@ declare_known_red_summary() {
 }
 
 FIX_PIDS=()
+# A signal ends the gate through its EXIT trap (fixture_cleanup), never around it.
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 fixture_cleanup() {
-  local rc=$? p
+  local rc=$? p f
   backend_stop "${BACKEND_PID:-}"
+  # Every daemon the gate started, detached ones included (`up --detach` is not
+  # in FIX_PIDS): each config dir under $WORK holds its daemon's up.pid. On a
+  # pass, a failure or a signal alike, none outlives the gate.
+  if [ -n "${WORK:-}" ] && [ -d "$WORK" ]; then
+    while IFS= read -r f; do
+      p=$(cat "$f" 2>/dev/null)
+      [ -n "$p" ] && kill "$p" 2>/dev/null && FIX_PIDS+=("$p")
+    done < <(find "$WORK" -maxdepth 4 -name up.pid 2>/dev/null)
+  fi
   for p in "${FIX_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
   for p in "${FIX_PIDS[@]:-}"; do
     for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.25; done
@@ -136,13 +148,36 @@ start_backend() {
   [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
 }
 
+# $1 = the log of a listener the product bound on port 0 (`forward --lport 0`,
+# `forward --socks --port 0`), $2 = the gate it serves, $3 = what precedes the
+# port in the line that names it (default: the forward's `localhost:`). Prints
+# the port the listener took. The kernel picks it at the bind, so no two gates
+# and no outgoing connection of the job can hold the same one (a fixed port in
+# the ephemeral range was taken by this job's own connections). Waits, bounded,
+# for the listener to say where it is; prints nothing when it never does. A
+# bind still reported as taken fails loudly, naming the gate.
+# shellcheck source=wait_log.sh
+. "$(dirname "${BASH_SOURCE[0]}")/wait_log.sh"
+listen_port() {
+  local log="$1" gate="$2" pre="${3:-localhost:}" p
+  # An event wait on the listener's own line (wait_log: no sleep, no poll).
+  wait_log "$log" 1 "${pre}[0-9]+|already in use" 20 || return 1
+  if grep -qs 'already in use' "$log"; then
+    echo "FATAL: $gate: a bind on a kernel-chosen port collided: $(grep -a 'already in use' "$log" | head -1)" >&2
+    return 1
+  fi
+  p=$(grep -aoE "${pre}[0-9]+" "$log" | head -1 | grep -oE '[0-9]+$')
+  [ -n "$p" ] && [ "$p" != "0" ] || return 1
+  echo "$p"
+}
+
 # $1 = config dir. Create an owner identity named alpha there.
 # shellcheck source=access.sh
 . "$(dirname "${BASH_SOURCE[0]}")/access.sh"
 
 init_owner() {
   mkdir -p "$1"
-  env TUNLION_CONFIG_DIR="$1" "$BIN" init --name alpha --recovery-file "$1/rec.txt" --yes >/dev/null 2>&1 \
+  env TUNLION_CONFIG_DIR="$1" "$BIN" setup --posture files --primary-device --name alpha --phrase-out "$1.rec.txt" --yes >/dev/null 2>&1 \
     || { echo "init failed"; exit 2; }
 }
 
@@ -155,37 +190,28 @@ start_acceptor() {
   sleep 2
 }
 
-# $1 = device name, $2... = extra `add` flags (e.g. `--allow shell`). Enroll a
-# delegated device from the owner config, then have it join from a fresh dir.
-# A setup step that never returns used to hang the whole gate until the job's own timeout,
-# which reports as a CANCELLED job with no failing test named. Both of these calls talk to
-# the server, so both are bounded through `fs_bounded`, whose whole purpose is to tell a
-# refusal from a hang. A wedge is a failure with a name, not a slow pass.
+# $1 = device name, $2... = `--allow VERBS` (what the device may do on the owner).
+# Make a delegated device one of the owner's, the way a person does: the owner
+# runs `add --for device`, the device runs `join <code>` (lib/ceremony.sh), once.
+# A device is enrolled by the ceremony only: an earlier invitation-file join left
+# a certificate and records under a key that `access_allow` then reset and
+# replaced, so the owner kept records of a device that no longer existed. What the
+# device may do is a grant the owner signs (`ACCESS_UNTIL` ends it).
 enroll_delegate() {
   local name="$1"; shift
   local ddir="$WORK/$name"; mkdir -p "$ddir"
-  local out state
-  out=$(fs_bounded 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for "$name" "$@" --out "$WORK/$name-inv.txt" --yes)
-  state=$(fs_state)
-  case "$state" in
-    ok) ;;
-    err)  fixture_die "setup: 'add --for $name' failed (fs_state=$state): $(printf '%s' "$out" | tail -2 | tr '\n' ' ')" ;;
-    *)    fixture_die "setup: 'add --for $name' WEDGED after 45s (fs_state=$state). A hang is a failure, not a slow pass; see lib/fixture.sh fs_bounded." ;;
-  esac
-  out=$(fs_bounded 45 env TUNLION_CONFIG_DIR="$ddir" "$BIN" --server "$SERVER" join --invite-file "$WORK/$name-inv.txt" --name "$name" --no-interactive)
-  state=$(fs_state)
-  case "$state" in
-    ok) ;;
-    err)  fixture_die "setup: 'join --name $name' failed (fs_state=$state): $(printf '%s' "$out" | tail -2 | tr '\n' ' ')" ;;
-    *)    fixture_die "setup: 'join --name $name' WEDGED after 45s (fs_state=$state). A hang is a failure, not a slow pass; see lib/fixture.sh fs_bounded." ;;
-  esac
-  printf '%s\n' "$out" > "$WORK/$name-join.log"
-  # Joining names the device; what it may do here is a grant on the acceptor.
+  env TUNLION_CONFIG_DIR="$ddir" "$BIN" set name "$name" >/dev/null 2>&1 \
+    || fixture_die "setup: naming $name failed"
   local verbs=() prev=""
   for a in "$@"; do
-    case "$prev" in --allow) IFS=, read -r -a verbs <<<"$a" ;; esac
-    case "$a" in --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;; esac
-    prev=$a
+    case "$prev" in
+      --allow) IFS=, read -r -a verbs <<<"$a"; prev=""; continue ;;
+    esac
+    case "$a" in
+      --allow) prev=$a ;;
+      --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;;
+      *) fixture_die "setup: enroll_delegate takes --allow only (got '$a'); a time limit is ACCESS_UNTIL=<unix secs> on the owner's grant" ;;
+    esac
   done
   access_allow "$DA" "$ddir" "${verbs[@]}" >"$WORK/$name-access.log" 2>&1 \
     || fixture_die "setup: access for $name failed: $(tail -3 "$WORK/$name-access.log" | tr '\n' ' ')"
@@ -274,17 +300,17 @@ fs_cli() {  # $1 = seconds, rest = command
 }
 fs_out() { cat "$WORK/fs.out" 2>/dev/null; }
 
-# --- certified fleet pair (two daemons, real enrolment) ----------------------
+# --- enrolled fleet pair (two daemons, real enrolment) -----------------------
 #
-# `enroll_delegate` above stops at the join: it leaves the spoke's certificate
-# on disk but no daemon behind it, and it asserts nothing about whether either
-# end actually RESOLVED an identity. Both matter for any gate about
-# certificates, because a secret-paired link resolves no identity at all, so
+# `enroll_delegate` above stops at the join: it leaves the spoke enrolled but
+# no daemon behind it, and it asserts nothing about whether either end
+# actually RESOLVED an identity. Both matter for any gate about membership,
+# because a secret-paired link resolves no identity at all, so
 # `cert_revoked_for(None)` is false there and a cert-revocation gate written on
 # such a link passes whatever the product does. The two helpers below close
 # that: one brings the spoke's own daemon up (the product topology is two
 # daemons, not a daemon plus a one-shot client), the other asserts the
-# certified relationship BEFORE any gate leans on it.
+# enrolled relationship BEFORE any gate leans on it.
 
 # $1 = spoke config dir, $2 = spoke name. Start the joined device's daemon.
 start_spoke() {
@@ -294,55 +320,83 @@ start_spoke() {
   sleep 2
 }
 
+# $1 = member config dir, $2 = member name. A device the owner made (an
+# enroll_delegate device) has no pairing and is never dialed cold: every verb it
+# runs against the owner rides the link its own daemon holds (cli/src/l2.rs
+# dials_cold). A gate that runs shell, exec, mount or forward FROM such a device
+# starts that daemon here and blocks until it holds the link to the owner at
+# $DA (`reach --until-direct` returns on that event), so the gate's first verb
+# never meets "no daemon is running here". The daemon's pid is MEMBER_UP_PID and
+# FIX_PIDS[-1], its log $WORK/up-$2.log, as with start_spoke.
+start_member() {
+  start_spoke "$1" "$2"
+  MEMBER_UP_PID="${FIX_PIDS[-1]}"
+  access_link_up "$1" "$DA" \
+    || fixture_die "setup: the daemon of $2 holds no link to the owner: $(tail -3 "$WORK/up-$2.log" | tr '\n' ' ')"
+}
+
 # $1 = owner config dir, $2 = spoke config dir, $3 = spoke name.
-# Three verdicts, all of them about identity rather than reachability:
-#   the owner holds a certificate for the spoke, chained to the owner user key
-#   the spoke holds its own joined certificate under the same user fingerprint
-#   the owner's device list does NOT file the spoke as uncertified
+# Three verdicts, all of them about membership rather than reachability, read
+# from the access store (one mesh per owner: a device is the owner's by the
+# store's signed Enrol, and no certificate is proof of membership):
+#   the owner's store enrols the spoke under the spoke's own device key
+#   the spoke holds the owner's mesh: it files the owner FLEET under the
+#   owner's key, and holds no owner key of its own
+#   the owner's device list files the spoke FLEET, not NEEDS REVIEW
 # The third is the one that catches a harness that "worked" by hand-seeding a
-# pair secret: such a device shows up as "uncertified, trusted in full".
-assert_certified() {
+# pair secret: such a device is not enrolled, and never lists as FLEET.
+assert_enrolled() {
   local odir="$1" sdir="$2" name="$3"
-  local ojson sjson
+  local okey skey ojson sjson
+  okey=$(access_key "$odir"); skey=$(access_key "$sdir")
   ojson=$(env TUNLION_CONFIG_DIR="$odir" "$BIN" id --json 2>/dev/null)
   sjson=$(env TUNLION_CONFIG_DIR="$sdir" "$BIN" id --json 2>/dev/null)
 
+  # `id --json` on an owner lists the devices its store enrolled with owner
+  # proof, each under its device key.
   if printf '%s' "$ojson" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-sys.exit(0 if d.get('role')=='owner' and any(x['name']==sys.argv[1] and x.get('devicePub') for x in d.get('devices',[])) else 1)
-" "$name" 2>/dev/null; then
-    ok "enrolment: owner certified '$name' (tunlion id lists its device key)"
+sys.exit(0 if d.get('role')=='owner' and any(x.get('name')==sys.argv[1] and x.get('devicePub')==sys.argv[2] for x in d.get('devices',[])) else 1)
+" "$name" "$skey" 2>/dev/null; then
+    ok "enrolment: the owner's store enrols '$name' under its own device key"
   else
     echo "-- owner id --json --"; printf '%s\n' "$ojson"
-    bad "enrolment: owner holds no certificate for '$name'"
+    bad "enrolment: the owner's store does not enrol '$name' under its key"
   fi
 
-  # The fingerprint is the first 8 hex of the user pubkey on BOTH surfaces
-  # (owner: its own key; joined device: the user_pub inside its certificate),
-  # so comparing them is what proves the spoke's certificate chains to THIS
-  # owner rather than merely existing.
-  if OJ="$ojson" SJ="$sjson" python3 -c "
+  if fleet_tier_is "$sdir" "$okey" FLEET \
+     && SJ="$sjson" python3 -c "
 import json,os,sys
-o=json.loads(os.environ['OJ']); s=json.loads(os.environ['SJ'])
-sys.exit(0 if (s.get('configured') and s.get('role')=='joined-device'
-               and s.get('holdsOwnerSigningKey') is False
-               and s.get('fingerprint') and s['fingerprint']==o.get('fingerprint')) else 1)
+s=json.loads(os.environ['SJ'])
+sys.exit(0 if s.get('configured') and s.get('holdsOwnerSigningKey') is not True else 1)
 " 2>/dev/null; then
-    ok "enrolment: '$name' holds a joined certificate chained to the owner's key"
+    ok "enrolment: '$name' holds the owner's mesh (it files the owner FLEET) and no owner key"
   else
     echo "-- spoke id --json --"; printf '%s\n' "$sjson"
-    bad "enrolment: '$name' did not end up as a joined device"
+    env TUNLION_CONFIG_DIR="$sdir" "$BIN" devices 2>&1 | sed 's/^/    spoke| /' | tail -8
+    bad "enrolment: '$name' is not a member of the owner's mesh"
   fi
 
-  local list
-  list=$(env TUNLION_CONFIG_DIR="$odir" "$BIN" devices 2>&1)
-  if printf '%s' "$list" | grep -q "$name" \
-     && ! printf '%s' "$list" | grep -q "NEEDS REVIEW" \
-     && ! printf '%s' "$list" | grep -qi "uncertified"; then
-    ok "enrolment: owner files '$name' as certified, not 'uncertified, trusted in full'"
+  if fleet_tier_is "$odir" "$skey" FLEET; then
+    ok "enrolment: owner files '$name' FLEET by its store enrolment, not NEEDS REVIEW"
   else
-    echo "-- primary devices --"; printf '%s\n' "$list"
-    bad "enrolment: owner still sees '$name' as uncertified"
+    echo "-- primary devices --"; env TUNLION_CONFIG_DIR="$odir" "$BIN" devices 2>&1
+    bad "enrolment: owner does not file '$name' FLEET"
   fi
 }
+
+# $1 config dir, $2 device key (hex), $3 tier: exit 0 when $1's `devices
+# --json` lists that key, and every row it has for the key is that tier.
+fleet_tier_is() {
+  env TUNLION_CONFIG_DIR="$1" "$BIN" devices --json 2>/dev/null | python3 -c "
+import json,sys
+rows=[r for r in json.load(sys.stdin).get('data',{}).get('devices',[]) if r.get('key')==sys.argv[1]]
+sys.exit(0 if rows and all(r.get('tier')==sys.argv[2] for r in rows) else 1)
+" "$2" "$3" 2>/dev/null
+}
+
+# shellcheck source=cli/tests/lib/ceremony.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ceremony.sh"
+# shellcheck source=cli/tests/lib/records.sh
+source "$(dirname "${BASH_SOURCE[0]}")/records.sh"

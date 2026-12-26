@@ -1,0 +1,24 @@
+# Identical code folding on Linux (x86_64 GNU), for every workspace under
+# this directory (the CLI and desktop/).
+#
+# rustc compiles a generic, and every #[inline] function another crate calls,
+# once per crate that uses it, each copy under its own symbol, and fat LTO
+# keeps every copy: the linker sees different names for the same machine code.
+# The macOS linker folds identical functions by default and MSVC folds them
+# under /OPT:ICF (its release default); the Linux linker (rust-lld) folds them
+# only when asked. `--icf=safe` folds only what no code can tell apart: a
+# section whose address is significant (listed in the object's .llvm_addrsig
+# table, which `-addrsig` makes LLVM emit) is never folded, and an object
+# without that table (C, assembly) is left whole. rustc marks its functions
+# unnamed_addr, so Rust code folds freely and no function pointer comparison
+# changes.
+#
+# Measured on bf8dfea2a (release, stripped): the CLI 34,900,312 -> 33,682,576
+# bytes and tunlion-popover 17,746,720 -> 17,525,536. `--icf=all` without the
+# table folded less (CLI 34,602,760): with the table, identical read-only data
+# and exception tables fold too, and then the code that differed only by them.
+#
+# A RUSTFLAGS environment variable replaces these flags for that build (cargo
+# reads one or the other), so a job that sets RUSTFLAGS links without folding.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "llvm-args=-addrsig", "-C", "link-arg=-Wl,--icf=safe"]

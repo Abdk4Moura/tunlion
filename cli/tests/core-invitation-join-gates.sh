@@ -91,13 +91,13 @@ assert doc["ceiling"] == ["transfer"], doc
 assert doc["ephemeral"] is False, doc
 assert len(doc["device_pub"]) == 64, doc
 assert "filament-invite:" not in os.environ["JOINED"], "join leaked the token"
-# An own-device invitation: the app must ask, and nothing is recorded yet.
-q = doc["owner_consent"]
-assert q and '"alpha"' in q and "full control of this device" in q and q.endswith("Continue?") and "[y/N]" not in q, doc
-assert not os.path.exists(os.path.join(os.environ["DG"], "own-inviter.json")), "recorded before any answer"
+# An own-device invitation: one information line, no question; the inviter is recorded.
+q = doc["joining_line"]
+assert q and q.startswith("Joining alpha's devices (owner key ") and q.endswith("): this device becomes theirs") and "?" not in q, doc
+assert os.path.exists(os.path.join(os.environ["DG"], "own-inviter.json")), "the inviter is recorded by the join"
 PY
 then
-  ok "J1: Core join completed with the stored transfer ceiling, and asks before taking the owner's mesh"
+  ok "J1: Core join completed with the stored transfer ceiling, and says whose devices it joined and records the inviter"
 else
   cat "$WORK/join.err"
   bad "J1: Core join did not complete"
@@ -117,7 +117,8 @@ fi
 # --------------------------------------------------------------- J3 owner record
 JOIN_PUB=$(JOINED="$JOINED" "$PYV" -c 'import json, os; print(json.loads(os.environ["JOINED"])["device_pub"])')
 if JSON=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null) \
-   && JSON="$JSON" JOIN_PUB="$JOIN_PUB" DA="$DA" "$PYV" - <<'PY'
+   && RECORD=$(store_records "$DA/devices.json" guest) \
+   && JSON="$JSON" JOIN_PUB="$JOIN_PUB" RECORD="$RECORD" "$PYV" - <<'PY'
 import json, os
 doc = json.loads(os.environ["JSON"])
 rows = {d["name"]: d for d in doc["data"]["devices"]}
@@ -129,8 +130,9 @@ assert guest.get("certExpires"), guest
 assert guest.get("channel"), guest
 # The public view deliberately omits the device key. Read the owner's store
 # to prove the saved certificate names exactly the key the join returned.
-store = json.load(open(os.path.join(os.environ["DA"], "devices.json")))
-record = next(r for r in store if r.get("name") == "guest")
+records = [json.loads(line) for line in os.environ["RECORD"].splitlines()]
+assert len(records) == 1, records
+record = records[0]
 assert record["deviceCert"]["devicePub"] == os.environ["JOIN_PUB"], record
 PY
 then

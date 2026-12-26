@@ -594,7 +594,7 @@ jobs:
           adb shell uname -a
           D --version && pass "binary runs on Android" || bad "binary does not run"
 
-          D init --name phone --no-background --recovery-file /data/local/tmp/rec.txt -y && pass "init" || bad "init"
+          D setup --posture files --primary-device --name phone --phrase-out /data/local/tmp/rec.txt --yes && pass "setup" || bad "setup"
           D up --install; rc=$?; [ $rc -ne 0 ] && pass "up --install refuses (exit $rc)" || bad "up --install did not refuse"
           D up --userspace --detach && pass "up --userspace --detach" || bad "up --userspace"
           sleep 5
@@ -686,7 +686,7 @@ jobs:
           fi
       - name: Build debug APK
         working-directory: android
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :probe:assembleDebug :probe:assembleDebugAndroidTest
       - name: Assert the APK packages only the shared native core
         run: |
           apk=android/app/build/outputs/apk/debug/app-debug.apk
@@ -719,6 +719,16 @@ jobs:
         with:
           name: tunlion-android-acceptance
           path: android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-probe-debug
+          path: android/probe/build/outputs/apk/debug/probe-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-probe-acceptance
+          path: android/probe/build/outputs/apk/androidTest/debug/probe-debug-androidTest.apk
           if-no-files-found: error
 
   app-emulator:
@@ -767,5 +777,64 @@ jobs:
         if: always()
         with:
           name: android-native-client-acceptance-results
+          path: android/acceptance/results
+          if-no-files-found: warn
+
+  vpn-emulator:
+    name: Android VPN emulator gate
+    needs: [paths, app-build, host-peer]
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.app != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-android-debug
+          path: app-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-android-acceptance
+          path: test-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-probe-debug
+          path: probe-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-probe-acceptance
+          path: probe-test-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-host-linux
+          path: target/release
+      - name: Host reference peer from the host reference peer job
+        run: |
+          chmod +x target/release/tunlion
+          target/release/tunlion --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install signaling fixture dependencies
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - name: Pairing code reader
+        run: python3 -m unittest discover -s android/acceptance -p test_vpn_pair.py
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash android/acceptance/vpn_gate.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-vpn-gate-results
           path: android/acceptance/results
           if-no-files-found: warn

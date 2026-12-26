@@ -234,12 +234,47 @@ pub struct AccessRequest {
 
 /// How many of your own devices this one knows (active, not cut off or
 /// ended, and not a temporary box such as a CI lease), and how many are
-/// online. A device with none of its own counts the ones it paired. `online`
-/// is null when no daemon answered, so nobody can say: never a guessed zero.
+/// online. A device with none of its own has a headline of 0: it never borrows
+/// the paired devices' count (they are `paired`). `online` is null when no
+/// daemon answered, so nobody can say: never a guessed zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCounts {
     pub online: Option<u32>,
+    /// The devices paired with this one (not its owner's own), counted beside
+    /// the headline and shown under their own label.
+    #[serde(default)]
+    pub paired: Tally,
+    /// Temporary guests (a lease, a runner), counted beside the headline.
+    #[serde(default)]
+    pub temporary: Tally,
     pub total: u32,
+}
+
+/// Devices of one kind: how many, and how many are online (null: unknown).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub online: Option<u32>,
+    pub total: u32,
+}
+
+impl DeviceCounts {
+    /// The other kinds, each under its own label: "2 paired · 3 temporary".
+    /// Empty when there are none. The headline never includes them.
+    pub fn others_words(&self) -> String {
+        let mut parts = vec![];
+        if self.paired.total > 0 {
+            parts.push(format!("{} paired", self.paired.total));
+        }
+        if self.temporary.total > 0 {
+            parts.push(format!("{} temporary", self.temporary.total));
+        }
+        parts.join(" · ")
+    }
+
+    /// Only the headline (the owner's own devices), the rest empty.
+    pub fn own(online: Option<u32>, total: u32) -> Self {
+        DeviceCounts { online, paired: Tally::default(), temporary: Tally::default(), total }
+    }
 }
 
 /// A device whose access here ends within the next 7 days: the EARLIEST end
@@ -289,34 +324,11 @@ pub struct RequestsReport {
     /// ("Ask my phone"); absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_asks: Vec<OwnerAskRow>,
-    /// Devices that joined with a join key and asked to be one of yours,
-    /// waiting on this device's answer; absent when there are none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub join_asks: Vec<JoinAskRow>,
     /// A phone can receive an ask from this device now, with or without a
     /// request waiting. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phone_available: bool,
     pub verb: String,
-}
-
-/// A device that joined with a join key and asks to be one of the owner's
-/// devices, for `requests --json`. The number the joining device shows is
-/// never here: the person reads it there and types it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JoinAskRow {
-    /// The ask's first 12 hex digits: what `requests approve|deny` takes.
-    pub id: String,
-    /// The name this device has for it, if any (not a key).
-    pub device: Option<String>,
-    /// Its short key, the label the joining device shows too ("key 81eb37bf").
-    pub key: String,
-    /// The title: "Make \"jane-laptop\" one of your devices", or "Make the new device one of your devices".
-    pub title: String,
-    /// Which device and what it becomes, as sentences.
-    pub detail: Vec<String>,
-    /// UTC seconds.
-    pub expires_at: u64,
 }
 
 /// One of this device's asks to the owner's phone, for `requests --json`
@@ -398,4 +410,69 @@ pub struct DaemonInfo {
     pub supervised: Option<String>,
     /// The version it runs.
     pub version: String,
+}
+
+// ---------------------------------------------------------------------------
+// Version order. The one place a version string is read and ordered: `tunlion
+// update` asks it whether a release is newer, and the desktop compares the
+// app's bundled CLI with the installed one through the same type. It lives in
+// this file because this is the one file the desktop shares with the CLI.
+// `cli/src/version_order.rs` re-exports it and holds its tests; a guard
+// (`tests/cli_integration/one_version_order.rs`) fails when a second parser
+// appears.
+//
+// Order: `major.minor.patch`, then a release before any pre-release of the
+// same number (`0.9.4-beta.2` < `0.9.4`), then the pre-release NUMBER
+// (`beta.2` > `beta.1`; found live when `--beta` kept offering beta.1 to
+// beta.2). A `+build` suffix never counts.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    /// major, minor, patch.
+    pub core: (u64, u64, u64),
+    /// Release (`true`) sorts after every pre-release of its number.
+    release: bool,
+    /// The trailing number of the pre-release tag (`beta.2` is 2), 0 when none.
+    pre_num: u64,
+}
+
+impl Version {
+    /// A strict read: exactly `major.minor.patch`, an optional leading `v`, an
+    /// optional `-pre` and an optional `+build`. `None` for anything else.
+    pub fn parse(s: &str) -> Option<Version> {
+        let s = s.trim().trim_start_matches('v');
+        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some(_) => return None,
+            None => (s, None),
+        };
+        let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+        let core = (it.next()??, it.next()??, it.next()??);
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Version { core, release: pre.is_none(), pre_num: pre_number(pre) })
+    }
+
+    /// A tag from a release list: what is not a version reads as `0.0.0`, so a
+    /// stray tag is never "newer" than a real one.
+    pub fn lenient(s: &str) -> Version {
+        Version::parse(s).unwrap_or(Version { core: (0, 0, 0), release: false, pre_num: 0 })
+    }
+
+    pub fn is_pre(&self) -> bool {
+        !self.release
+    }
+
+    /// `0.9.4`, or `0.9.4-pre`, for logs.
+    pub fn short(&self) -> String {
+        let (a, b, c) = self.core;
+        format!("{a}.{b}.{c}{}", if self.is_pre() { "-pre" } else { "" })
+    }
+}
+
+fn pre_number(pre: Option<&str>) -> u64 {
+    pre.and_then(|p| p.rsplit('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }

@@ -92,22 +92,71 @@ pub fn kx_refusal(e: &quinn::ConnectionError) -> bool {
     }
 }
 
-/// The error for a failed QUIC handshake. A refusal over the key exchange
-/// group is said to the person (at most once every 30 s: a race dials every
-/// candidate, and each one fails the same way) and carries the
-/// `DIRECT-KX-REFUSED` marker for the gates; anything else keeps its context.
-pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
-    if !kx_refusal(&e) {
-        return anyhow::Error::new(e).context(what.to_string());
+/// Is this failed QUIC handshake the two ends offering no direct protocol in
+/// common, that is, a peer of another build (`ALPN`, one protocol, no
+/// compatibility)? Locally rustls reports `NoApplicationProtocol`; the far
+/// end's refusal arrives as a TLS `no_application_protocol` alert carried in
+/// a QUIC CONNECTION_CLOSE (crypto error 0x100 + 120).
+pub fn version_refusal(e: &quinn::ConnectionError) -> bool {
+    let no_application_protocol = u64::from(quinn::TransportErrorCode::crypto(120));
+    match e {
+        quinn::ConnectionError::TransportError(t) => u64::from(t.code) == no_application_protocol,
+        quinn::ConnectionError::ConnectionClosed(c) => u64::from(c.error_code) == no_application_protocol,
+        _ => false,
     }
+}
+
+/// What a peer of another direct link protocol is told it was refused for.
+pub const VERSION_REFUSAL_LINE: &str = "the other device runs another version of the direct link protocol \
+     (this one runs filament-direct/2); update both devices";
+
+/// Why a failed QUIC handshake was a refusal, as (gate marker, the sentence
+/// said to the person), or None when it was not one. The one decision
+/// `handshake_error` rests on. Pure.
+pub(crate) fn handshake_refusal(e: &quinn::ConnectionError) -> Option<(&'static str, &'static str)> {
+    if kx_refusal(e) {
+        Some(("DIRECT-KX-REFUSED", filament_signal::hybrid_kx::KX_REFUSAL_LINE))
+    } else if version_refusal(e) {
+        Some(("DIRECT-VERSION-REFUSED", VERSION_REFUSAL_LINE))
+    } else {
+        None
+    }
+}
+
+/// A failed QUIC handshake that was a refusal (`handshake_refusal`), typed so
+/// a race can hold the sentence as the peer's refusal (`RefusalSlot`).
+#[derive(Debug)]
+pub struct HandshakeRefused {
+    pub marker: &'static str,
+    pub line: &'static str,
+    pub what: String,
+}
+
+impl std::fmt::Display for HandshakeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}: {}", self.marker, self.what, self.line)
+    }
+}
+
+impl std::error::Error for HandshakeRefused {}
+
+/// The error for a failed QUIC handshake. A refusal (`handshake_refusal`: no
+/// key exchange group or no direct protocol in common) is said to the person
+/// (at most once every 30 s: a race dials every candidate, and each one fails
+/// the same way) and is a `HandshakeRefused` carrying its marker for the
+/// gates; anything else keeps its context.
+pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
+    let Some((marker, line)) = handshake_refusal(&e) else {
+        return anyhow::Error::new(e).context(what.to_string());
+    };
     static LAST_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms().max(1);
     let last = LAST_SAID.load(std::sync::atomic::Ordering::Relaxed);
     if (last == 0 || now.saturating_sub(last) >= 30_000) && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
-        crate::hooks::say(&format!("tunlion: a direct link was refused: {}", filament_signal::hybrid_kx::KX_REFUSAL_LINE));
+        crate::hooks::say(&format!("tunlion: a direct link was refused: {line}"));
     }
-    crate::hooks::trace(&format!("tunlion: DIRECT-KX-REFUSED ({what}: {e})"));
-    anyhow!("DIRECT-KX-REFUSED: {what}: {}", filament_signal::hybrid_kx::KX_REFUSAL_LINE)
+    crate::hooks::trace(&format!("tunlion: {marker} ({what}: {e})"));
+    anyhow::Error::new(HandshakeRefused { marker, line, what: what.to_string() })
 }
 
 /// rung-2 reuses these QUIC configs verbatim, same ALPN, same accept-any-cert +
@@ -121,28 +170,95 @@ pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::
 /// it dies (the link stays genuinely alive across idle gaps); max_idle_timeout
 /// (must exceed 2x the keepalive) then closes a TRULY dead peer in ~21s so
 /// teardown and warm-link liveness checks see it instead of hanging on a zombie.
+/// The largest IP packet the overlay carries (the TUN MTU): IPv6's minimum
+/// link MTU, so every link can carry it on every path IPv6 runs on.
+pub const L3_MTU: u16 = 1280;
+
+/// What quinn takes from a 1-RTT packet's UDP payload around one DATAGRAM
+/// frame, at most: short header (1) + destination connection ID (8, quinn's
+/// default length) + packet number (4, the bound quinn reserves) + AEAD tag
+/// (16) + DATAGRAM frame type and length (1 + 8). quinn's
+/// `max_datagram_size` is `current_mtu - 38` with these.
+pub const DATAGRAM_OVERHEAD: u16 = 38;
+
+/// The UDP payload a link starts at: the size at which its first datagram
+/// already carries an `L3_MTU` packet. quinn's default (1200) gives 1162-byte
+/// datagrams, so until path MTU discovery ran, and forever on a path where it
+/// does not run (a relay that refuses DONT-FRAGMENT), every full-size overlay
+/// packet was dropped. 1318 bytes of UDP payload is 1366 on the wire over
+/// IPv6, within every common path MTU; a path below it is found by quinn's
+/// black-hole detection, which falls back to 1200 and the overlay answers
+/// packets that no longer fit (peerloop `l3::too_big`).
+pub const fn initial_mtu() -> u16 {
+    L3_MTU + DATAGRAM_OVERHEAD
+}
+
+/// How long a direct link hears nothing from its peer before QUIC closes it
+/// (the keepalive above is under a third of it).
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(21);
+
+/// The per-stream flow-control window, both ways: how much data a direct
+/// link's sender may have unacknowledged before its writes block. The sim
+/// models its writes on it (`sim::net`).
+pub const STREAM_WINDOW: u32 = 16_777_216;
+
+/// The RTT a connection assumes before it has measured one (quinn's default,
+/// set here so [`release_bound`] reads the same value).
+pub const INITIAL_RTT: std::time::Duration = std::time::Duration::from_millis(333);
+
+/// The largest delay the peer may hold an acknowledgement for (quinn's
+/// default `max_ack_delay`), part of the probe timeout in the data space.
+const MAX_ACK_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long a dropped link's transport is held before it is closed, so a
+/// last frame written to it is delivered (QUIC has no flush on close).
+pub const DROP_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after a link's connection ends its endpoint's UDP socket may
+/// still be open, `since_race` after the race that made it.
+///
+/// RFC 9000 10.2: a closed connection stays in its closing or draining state
+/// for three probe timeouts. The link's connection drains from the close at
+/// the PTO of its measured RTT (quinn: smoothed RTT plus four RTT variances,
+/// the variance at its initial half of the RTT, plus the peer's ack delay),
+/// after the grace a dropped link's transport is held for. The race's losing
+/// connections on the same endpoint were closed when the race ended with no
+/// RTT measured, so they drain at the PTO of the initial RTT, counted from the
+/// race; quinn takes the PTO of the connection's highest packet space, which
+/// adds the ack delay once it reached the data space.
+pub fn release_bound(link_rtt: std::time::Duration, since_race: std::time::Duration) -> std::time::Duration {
+    let granularity = std::time::Duration::from_millis(1);
+    let pto_data = link_rtt + (link_rtt * 2).max(granularity) + MAX_ACK_DELAY;
+    let pto_unmeasured = INITIAL_RTT + (INITIAL_RTT * 2).max(granularity) + MAX_ACK_DELAY;
+    (DROP_CLOSE_GRACE + pto_data * 3).max((pto_unmeasured * 3).saturating_sub(since_race))
+}
+
 fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
+    tc.initial_mtu(initial_mtu());
+    tc.initial_rtt(INITIAL_RTT);
     tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
-    if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(21)) {
+    if let Ok(idle) = quinn::IdleTimeout::try_from(IDLE_TIMEOUT) {
         tc.max_idle_timeout(Some(idle));
     }
     // 2 Gbps × 1 ms RTT = ~250 KB BDP. Raise all windows well above that so
     // the pipe stays full and the congestion controller can probe beyond the
     // initial slow-start cwnd. 16 MB each is generous both ways.
-    tc.stream_receive_window(quinn::VarInt::from_u32(16_777_216));
+    tc.stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW));
     tc.receive_window(quinn::VarInt::from_u32(33_554_432));
-    tc.send_window(16_777_216_u64);
-    // Congestion control: BBR by default (tolerates non-congestion loss).
-    // CUBIC can be selected via TUNLION_CUBIC=1 — it responds more
-    // aggressively to policer loss (rate-limit drops), which can hold closer
-    // to the link ceiling on policed paths (e.g. DO 2 Gbps VM cap).
-    if std::env::var("TUNLION_CUBIC").map(|v| v == "1").unwrap_or(false) {
-        use quinn_proto::congestion::CubicConfig;
-        tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
-    } else {
-        tc.congestion_controller_factory(Arc::new(quinn_proto::congestion::BbrConfig::default()));
-    }
+    tc.send_window(u64::from(STREAM_WINDOW));
+    // Congestion control: CUBIC. quinn 0.11's BBR pins the window of a link
+    // that carries the L3 overlay at about its initial window (15 KB): measured
+    // on a 20 ms path, the window stayed at 14,981 bytes for a whole transfer
+    // while datagrams queued behind it, 5.6 Mbit/s against 1.3 Gbit/s for
+    // kernel WireGuard on the same rig; with CUBIC the window grew to tens of
+    // MB and the queue stayed empty. The likely mechanism: its bandwidth filter
+    // takes samples only while the sender is not application-limited, a
+    // tunnel's sender is application-limited most of the time, and with no
+    // estimate `get_target_cwnd` returns the initial window. Not yet confirmed
+    // inside quinn; to be reported upstream with this repro, and BBR revisited
+    // on a fixed quinn.
+    tc.congestion_controller_factory(congestion_controller());
     // L3 data plane: enable QUIC unreliable DATAGRAMs (the serve_tun path rides
     // these, not the reliable streams L2 uses, to avoid TCP-over-TCP meltdown).
     // A 1 MiB receive ring absorbs bursts; advertising it lets the peer send to us.
@@ -151,7 +267,21 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(tc)
 }
 
-fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
+/// The link's congestion controller: CUBIC (see `direct_transport_config`).
+/// A `test-hooks` build takes `TUNLION_TEST_QUIC_CC=bbr|newreno|cubic`, so the
+/// slow-link gate can measure the controllers against one bottleneck; never a
+/// product knob.
+fn congestion_controller() -> Arc<dyn quinn_proto::congestion::ControllerFactory + Send + Sync> {
+    #[cfg(feature = "test-hooks")]
+    match std::env::var("TUNLION_TEST_QUIC_CC").as_deref() {
+        Ok("bbr") => return Arc::new(quinn_proto::congestion::BbrConfig::default()),
+        Ok("newreno") => return Arc::new(quinn_proto::congestion::NewRenoConfig::default()),
+        _ => {}
+    }
+    Arc::new(quinn_proto::congestion::CubicConfig::default())
+}
+
+pub(super) fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     let ck = rcgen::generate_simple_self_signed(vec!["filament-direct".to_string()])
         .context("self-signed cert")?;
     let cert_der = CertificateDer::from(ck.cert.der().clone());
@@ -172,24 +302,26 @@ fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     Ok(sc)
 }
 
+/// A direct link's listener: the one direct ALPN. A dialer that offers
+/// another (an older build) fails the handshake (`version_refusal`).
 pub fn server_config() -> Result<quinn::ServerConfig> {
     server_config_with_alpn(&[ALPN])
 }
 
-/// The LAN listener accepts both the frozen direct ALPN and the pairing
+/// The LAN listener accepts the direct ALPN (`server_config`) and the pairing
 /// carrier. Only the LAN adapter ever uses this config.
 pub(crate) fn server_config_lan() -> Result<quinn::ServerConfig> {
     server_config_with_alpn(&[ALPN, PAIR_ALPN])
 }
 
-fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
+pub(super) fn client_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ClientConfig> {
     let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(filament_signal::hybrid_kx::PEER_VERSIONS)
         .context("client tls versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider())))
         .with_no_client_auth();
-    crypto.alpn_protocols = vec![alpn.to_vec()];
+    crypto.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
 
     let qcc = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .context("quic client config")?;
@@ -198,14 +330,16 @@ fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
     Ok(cc)
 }
 
+/// A direct link's dialer: offers the one direct ALPN. A listener that
+/// accepts another (an older build) fails the handshake (`version_refusal`).
 pub fn client_config() -> Result<quinn::ClientConfig> {
-    client_config_with_alpn(ALPN)
+    client_config_with_alpn(&[ALPN])
 }
 
 /// Client config for the pairing carrier only: a pairing dial never offers
-/// `filament-direct/1`, so it can never be answered by a direct-only listener.
+/// the direct ALPN, so it can never be answered by a direct-only listener.
 pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
-    client_config_with_alpn(PAIR_ALPN)
+    client_config_with_alpn(&[PAIR_ALPN])
 }
 
 /// Bind a quinn endpoint on an EPHEMERAL UDP port that BOTH accepts and dials
@@ -235,34 +369,127 @@ pub fn bind_endpoint_with_context(context: &crate::TransportContext) -> Result<(
     }
 }
 
+/// The socket buffers a link's UDP socket asks for, each way.
+const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Give a link's UDP socket `want` bytes of kernel buffer each way, and the
+/// size it really got.
+///
+/// `SO_RCVBUF` never fails for being too large: Linux silently caps it at
+/// `net.core.rmem_max` (212992 by default, so 416 KiB once doubled). The
+/// 8 MiB this asked for was therefore 416 KiB on every default host, and a
+/// burst of a tunneled TCP window overflowed it: at 20 ms RTT the receiver's
+/// UDP `RcvbufErrors` matched the link's lost packets, run for run, and every
+/// one was an inner retransmit. A daemon that holds CAP_NET_ADMIN (the kernel
+/// overlay needs it) may exceed the cap with `SO_RCVBUFFORCE`; one that does
+/// not keeps the capped size, and says so once.
+pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let v = libc::c_int::try_from(want).unwrap_or(libc::c_int::MAX);
+        for opt in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+            // SAFETY: a valid fd and a c_int option value of the right size.
+            unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    &v as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    // The plain request applies where the forced one did not (no privilege,
+    // another OS); it never lowers a forced size below `want`.
+    if sock.recv_buffer_size().unwrap_or(0) < want {
+        sock.set_recv_buffer_size(want).context("set SO_RCVBUF")?;
+    }
+    if sock.send_buffer_size().unwrap_or(0) < want {
+        sock.set_send_buffer_size(want).context("set SO_SNDBUF")?;
+    }
+    let got = sock.recv_buffer_size().unwrap_or(0);
+    if got < want {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::hooks::trace(&format!(
+                "tunlion: UDP receive buffer is {got} bytes, under the {want} asked for (net.core.rmem_max caps it without CAP_NET_ADMIN); a fast link may drop bursts"
+            ));
+        });
+    }
+    Ok(())
+}
+
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
-    let buf_size: usize = 8 * 1024 * 1024; // 8 MiB
-    sock.set_recv_buffer_size(buf_size)
-        .or_else(|_| sock.set_recv_buffer_size(4 * 1024 * 1024))
-        .or_else(|_| sock.set_recv_buffer_size(1024 * 1024))
-        .context("set SO_RCVBUF")?;
-    sock.set_send_buffer_size(buf_size)
-        .or_else(|_| sock.set_send_buffer_size(4 * 1024 * 1024))
-        .or_else(|_| sock.set_send_buffer_size(1024 * 1024))
-        .context("set SO_SNDBUF")?;
+    size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
     sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
         .context("bind socket")?;
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
-    let socket: std::net::UdpSocket = sock.into();
-    socket.set_nonblocking(true).context("set nonblocking")?;
-    let runtime = quinn::default_runtime()
-        .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
-    let mut ep = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server_config()?),
-        runtime.wrap_udp_socket(socket)?,
-        runtime,
-    )?;
-    ep.set_default_client_config(client_config()?);
+    let ep = counted_endpoint(sock.into(), Some(server_config()?))?;
     Ok((ep, port))
+}
+
+/// The one way a direct QUIC endpoint gets its UDP socket: `socket`, already
+/// bound, carries the census token (`live::SocketToken`) for exactly its life,
+/// and the endpoint dials with the direct client config.
+pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
+    socket.set_nonblocking(true).context("set nonblocking")?;
+    let port = socket.local_addr().context("socket local addr")?.port();
+    let runtime = quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
+    let counted = Arc::new(CountedSocket {
+        inner: runtime.wrap_udp_socket(socket)?,
+        _token: crate::live::SocketToken::new(port),
+    });
+    let mut ep = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), server, counted, runtime)?;
+    ep.set_default_client_config(client_config()?);
+    Ok(ep)
+}
+
+/// A direct endpoint's UDP socket with its census token: the token drops with
+/// the socket, once the endpoint and every connection on it have let go.
+#[derive(Debug)]
+struct CountedSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    _token: crate::live::SocketToken,
+}
+
+impl quinn::AsyncUdpSocket for CountedSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 // ====================================================== authenticated handshake

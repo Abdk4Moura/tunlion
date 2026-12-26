@@ -18,7 +18,8 @@
 
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{AsRawFd, OwnedFd};
 use tokio::io::unix::AsyncFd;
 
 use super::utun_helper;
@@ -28,7 +29,7 @@ const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
 /// getsockopt option (level SYSPROTO_CONTROL) to read back the assigned ifname.
 const UTUN_OPT_IFNAME: libc::c_int = 2;
 
-fn is_root() -> bool {
+pub(super) fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
@@ -39,8 +40,9 @@ pub(crate) fn create_utun() -> Result<(OwnedFd, String)> {
     if raw < 0 {
         bail!("open utun control socket: {}", std::io::Error::last_os_error());
     }
-    // OwnedFd from here on, so any early return closes the fd.
-    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    // OwnedFd from here on, so any early return closes the fd. Close-on-exec,
+    // so a command or shell child never keeps the utun alive after us.
+    let owned = super::utun_helper::owned_fd_cloexec(raw).context("set FD_CLOEXEC on utun")?;
 
     // Resolve the utun kernel-control id by name.
     let mut info: libc::ctl_info = unsafe { std::mem::zeroed() };
@@ -99,11 +101,69 @@ pub(crate) fn configure(name: &str, cidr: &str, mtu: u32) -> Result<()> {
     Ok(())
 }
 
+/// Remove `name` (and every route on it). Needs root. An interface that is
+/// already gone is success: teardown is idempotent.
+pub(crate) fn destroy_utun(name: &str) -> Result<()> {
+    let out = crate::l3::command("/sbin/ifconfig")
+        .args([name, "destroy"])
+        .output()
+        .context("exec ifconfig")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let benign = err.contains("does not exist") || err.contains("No such file") || err.contains("No such process");
+    if !benign {
+        bail!("ifconfig {name} destroy: {}", err.trim());
+    }
+    Ok(())
+}
+
+/// The addresses currently on `name`, or `None` when the interface does not
+/// exist. Both IP families; the interface's link entry is enough to know it
+/// exists even when it has no addresses left.
+pub(crate) fn interface_addrs(name: &str) -> Result<Option<Vec<IpAddr>>, String> {
+    use std::ffi::CStr;
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return Err(format!("getifaddrs: {}", std::io::Error::last_os_error()));
+    }
+    let mut exists = false;
+    let mut addrs = Vec::new();
+    let mut p = ifap;
+    while !p.is_null() {
+        let ifa = unsafe { &*p };
+        if !ifa.ifa_name.is_null() && unsafe { CStr::from_ptr(ifa.ifa_name) }.to_bytes() == name.as_bytes() {
+            exists = true;
+            if !ifa.ifa_addr.is_null() {
+                match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
+                    libc::AF_INET => {
+                        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                        addrs.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                        addrs.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        p = unsafe { (*p).ifa_next };
+    }
+    if !ifap.is_null() {
+        unsafe { libc::freeifaddrs(ifap) };
+    }
+    Ok(exists.then_some(addrs))
+}
+
 /// A utun device plus an async handle on its fd. Dropping it closes the fd; the
 /// kernel removes the interface once the last fd is gone.
 pub struct KernelTun {
     fd: AsyncFd<OwnedFd>,
     name: String,
+    /// The helper session that owns this utun; `None` for a root daemon's own.
+    session_end: Option<utun_helper::SessionEnd>,
 }
 
 impl KernelTun {
@@ -116,47 +176,57 @@ impl KernelTun {
     /// As root this happens here; otherwise the network helper does it and
     /// hands over the descriptor.
     pub fn open(_requested: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
-        let (owned, name) = if is_root() {
+        if is_root() {
             let (owned, name) = create_utun()?;
             configure(&name, cidr, mtu)?;
-            (owned, name)
-        } else {
-            utun_helper::client_open(cidr, mtu)?
-        };
-        Self::finish_open(owned, name)
+            return Self::finish_open(owned, name, None);
+        }
+        let opened = utun_helper::client_open(cidr, mtu)?;
+        Self::finish_open(opened.fd, opened.name, Some(opened.session_end))
     }
 
     /// Async counterpart of [`KernelTun::open`] for callers inside a Tokio runtime.
     pub async fn open_async(_requested: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
-        let (owned, name) = if is_root() {
+        if is_root() {
             let cidr = cidr.to_string();
-            tokio::task::spawn_blocking(move || {
+            let (owned, name) = tokio::task::spawn_blocking(move || {
                 let (owned, name) = create_utun()?;
                 configure(&name, &cidr, mtu)?;
                 Ok::<_, anyhow::Error>((owned, name))
             })
             .await
-            .map_err(|e| anyhow::anyhow!("utun open task failed: {e}"))??
-        } else {
-            utun_helper::client_open_async(cidr, mtu).await?
-        };
-        Self::finish_open(owned, name)
+            .map_err(|e| anyhow::anyhow!("utun open task failed: {e}"))??;
+            return Self::finish_open(owned, name, None);
+        }
+        let opened = utun_helper::client_open_async(cidr, mtu).await?;
+        Self::finish_open(opened.fd, opened.name, Some(opened.session_end))
     }
 
-    fn finish_open(owned: OwnedFd, name: String) -> Result<KernelTun> {
+    fn finish_open(owned: OwnedFd, name: String, session_end: Option<utun_helper::SessionEnd>) -> Result<KernelTun> {
         // Non-blocking so AsyncFd drives readiness instead of blocking reads.
         unsafe {
             let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL, 0);
             libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         let fd = AsyncFd::new(owned).context("register utun fd with the reactor")?;
-        Ok(KernelTun { fd, name })
+        Ok(KernelTun { fd, name, session_end })
     }
 
     /// Read one IP packet. utun prepends a 4-byte address-family word; readv lands
     /// the AF in a scratch and the IP packet directly in `buf`, so the caller sees
     /// a bare packet. Returns the packet length (excluding the 4-byte header).
+    /// An error once the helper session that owns this utun has ended: the
+    /// endpoint is gone (its addresses, routes and names went with the
+    /// session) though the descriptor still reads.
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+        let Some(end) = &self.session_end else { return self.read_packet(buf).await };
+        tokio::select! {
+            read = self.read_packet(buf) => read,
+            () = end.ended() => Err(anyhow::anyhow!("the network helper session that owned {} ended", self.name)),
+        }
+    }
+
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
         loop {
             let mut guard = self.fd.readable().await?;
             match guard.try_io(|inner| {
@@ -269,6 +339,26 @@ pub fn set_mesh_dns(domains: &[&str]) -> Result<()> {
     utun_helper::apply_dns(d)
 }
 
+/// [`set_mesh_dns`] for a caller on the runtime (the names rebuild): the
+/// helper request is awaited; as root the dynamic-store write runs on the
+/// blocking pool.
+pub async fn set_mesh_dns_async(domains: &[&str]) -> Result<()> {
+    let d = (!domains.is_empty())
+        .then(|| utun_helper::DnsDomains::new(domains))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if !is_root() {
+        return utun_helper::client_request_async(&match d {
+            Some(_) => format!("dns set {}", domains.join(" ")),
+            None => "dns clear".to_string(),
+        })
+        .await;
+    }
+    tokio::task::spawn_blocking(move || utun_helper::apply_dns(d))
+        .await
+        .map_err(|e| anyhow::anyhow!("dns task failed: {e}"))?
+}
+
 /// Withdraw a route previously installed by `add_route`.
 pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
     if !is_root() {
@@ -336,6 +426,30 @@ pub async fn add_addr_async(cidr: &str, dev: &str) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("addr task failed: {e}"))?
 }
 
+/// Remove the exact owned address from `dev`. Needs root. Removing an address
+/// that is already gone is success: teardown is idempotent.
+pub(crate) fn remove_addr(addr: IpAddr, dev: &str) -> Result<()> {
+    let (fam, addr) = match addr {
+        IpAddr::V4(a) => ("inet", a.to_string()),
+        IpAddr::V6(a) => ("inet6", format!("{a}/128")),
+    };
+    let out = crate::l3::command("/sbin/ifconfig")
+        .args([dev, fam, &addr, "-alias"])
+        .output()
+        .context("exec ifconfig")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let benign = err.contains("does not exist")
+            || err.contains("No such file")
+            || err.contains("Can't assign requested address")
+            || err.contains("No such process");
+        if !benign {
+            bail!("ifconfig {dev} {fam} {addr} -alias: {}", err.trim());
+        }
+    }
+    Ok(())
+}
+
 /// The root half of `add_addr`.
 pub(crate) fn alias(cidr: &str, dev: &str) -> Result<()> {
     let (addr, prefixlen) = split_cidr(cidr);
@@ -381,6 +495,16 @@ pub fn l3_grant_pending() -> Option<String> {
 /// address.
 pub fn l3_blocker() -> Option<String> {
     None
+}
+
+/// A root daemon creates its own utun; otherwise the installed network helper
+/// is the kernel-TUN right, and its absence can be fixed by installing it.
+pub fn kernel_rights() -> super::KernelRights {
+    if is_root() || utun_helper::installed() {
+        super::KernelRights::Present
+    } else {
+        super::KernelRights::Missing
+    }
 }
 
 

@@ -44,6 +44,9 @@ pub(crate) struct Step {
 impl Exchange {
     pub(crate) fn is_ending(&self) -> bool { self.deadline.is_some() }
 
+    /// When the exchange gives up waiting (TimedOut), once it has begun.
+    pub(crate) fn deadline(&self) -> Option<Instant> { self.deadline }
+
     pub(crate) fn begin_local(&mut self, now: Instant) {
         if self.finished.is_some() { return; }
         self.deadline.get_or_insert(now + BUDGET);

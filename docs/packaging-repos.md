@@ -77,8 +77,11 @@ AUR PKGBUILD should ship `/usr/share/tunlion/install.json` with
 After a package upgrade, a running daemon is still the old binary. The
 package script only prints how to restart it: `systemctl --user restart
 tunlion`, `sudo systemctl restart tunlion` or `tunlion down --yes && tunlion
-up --detach`. It never restarts or starts anything. A user unit lives on
-that user's session bus, which a root package script cannot reach safely.
+up --detach`. From the new binary, `tunlion restart --yes` does the same in
+one step (the service manager for an installed service, or down then
+`up --detach` with the daemon's flags). The package script never restarts or
+starts anything. A user unit lives on that user's session bus, which a root
+package script cannot reach safely.
 
 ### Bucket layout
 

@@ -16,9 +16,8 @@
 name: Browser gates
 
 on:
-  # By hand, for a CLI change: the path filters below never start this for
-  # cli/ alone, so a send or receive change reached main without the browser
-  # half ever being run against it (the published edge CLI is what it tests).
+  # By hand, for a change outside the path filters below: the known-device
+  # gate builds the CLI it tests from the same commit as the browser.
   workflow_dispatch:
     inputs:
       hosted_baseline:
@@ -27,7 +26,7 @@ on:
         default: false
         type: boolean
   # Standing: after every edge build of main, so each CLI change on main gets
-  # the browser half against the binary that was just published.
+  # the browser half against the CLI from the same commit.
   workflow_run:
     workflows: [publish-edge]
     types: [completed]
@@ -55,17 +54,26 @@ jobs:
   # Gate 16 of cli/tests/gates.sh: a real Chromium tab consents to remember a
   # CLI sender and is then found by `send --to` with no code. gates-core runs
   # gates.sh with SKIP_BROWSER=1, so this gate ran nowhere, and it drove screens
-  # the web app no longer has. It runs here against the CLI main last
-  # published (publish-edge), downloaded and hash-checked, not built: this
-  # workflow does not start for CLI-only changes (scripts/check_ci_paths.py),
-  # and a frontend change is what can break the browser half.
+  # the web app no longer has. It builds the CLI from this commit and runs the
+  # browser the same commit builds, like every other gate.
   known-device:
     if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
-      actions: read
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,22 +84,21 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: The published CLI (no build)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EDGE_RUN: ${{ github.event.workflow_run.id }}
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
         run: |
-          set -euo pipefail
-          api="repos/${GITHUB_REPOSITORY}/actions"
-          # The edge build that started this run, else main's latest one.
-          run="${EDGE_RUN:-}"
-          [ -n "$run" ] || run=$(gh api "$api/workflows/publish-edge.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
-          id=$(gh api "$api/runs/${run}/artifacts" --jq '[.artifacts[] | select(.name=="tunlion-edge")][0].id')
-          gh api "$api/artifacts/${id}/zip" > "$RUNNER_TEMP/tunlion.zip"
-          mkdir -p "$RUNNER_TEMP/bin" && unzip -oq "$RUNNER_TEMP/tunlion.zip" -d "$RUNNER_TEMP/bin"
-          ( cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS )
-          chmod +x "$RUNNER_TEMP/bin/tunlion" && "$RUNNER_TEMP/bin/tunlion" --version
-          echo "TUNLION_BIN=$RUNNER_TEMP/bin/tunlion" >> "$GITHUB_ENV"
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+      - name: Build the CLI from this commit
+        run: |
+          cargo build --locked --profile ci-test -p tunlion --bin tunlion
+          bin="$GITHUB_WORKSPACE/target/ci-test/tunlion"
+          "$bin" --version
+          echo "TUNLION_BIN=$bin" >> "$GITHUB_ENV"
 
       - name: Backend deps
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
@@ -125,6 +132,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           TUNLION_TEST_VENV: python3
+          KD_DEBUG: "1"
         run: bash cli/tests/known-device-gates.sh
 
       - name: Temporary access E1 evidence
@@ -262,6 +270,13 @@ jobs:
       # The local device name and connected peer name are visible, a chosen
       # name replaces the generated default, and a superseded tab explains
       # itself without a reset/clear-data instruction. Chromium + WebKit iPad.
+      # A TURN relay on loopback for every gate that links two pages (see
+      # frontend/tests/lib/turn.cjs): WebKit hides host candidates behind mDNS
+      # names, so without a relay the runner's multicast decides the run.
+      - name: Install coturn for the browser gates
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" coturn
+          sudo systemctl stop coturn >/dev/null 2>&1 || true
       - name: peer-identity
         run: node frontend/tests/peer-identity.spec.cjs
 
@@ -272,6 +287,7 @@ jobs:
       - name: peer-reload
         env:
           TUNLION_TEST_VENV: python3
+          TUNLION_TURN: "1"
         run: node frontend/tests/peer-reload.spec.cjs
 
       # Peer detection does not wait on a fixed bound: a page behind a held
@@ -312,15 +328,30 @@ jobs:
       - name: known-device dedupe
         env:
           TUNLION_TEST_VENV: python3
+          TUNLION_TURN: "1"
         run: node frontend/tests/known-devices-dedupe.spec.cjs
 
       # A real pairing next to a different remembered device of the same name:
       # the new one is stored as "<name> 2" (the old one was deleted), a
       # one-sided Remember reads online with "not remembered on their side"
       # (it read offline), and renames are by record. Chromium + WebKit iPad.
+      # A TURN relay on loopback, as the relay upgrade gate runs one: two pages
+      # on one runner have only host candidates, and WebKit hides those behind
+      # mDNS names, so without a relay whether they connect is the runner's
+      # multicast, not the product. The browser's link escalates to the relay
+      # when direct does not come up; chromium still pairs direct first.
       - name: pair identity
         env:
           TUNLION_TEST_VENV: python3
+          TUNLION_TURN: "1"
+        run: node frontend/tests/pair-identity.spec.cjs
+      # No TURN configured: chromium has nothing but the direct path, so it
+      # must connect directly, whatever the watchdog would have escalated to.
+      - name: pair identity (direct only, no relay)
+        env:
+          TUNLION_TEST_VENV: python3
+          PID_ENGINES: chromium
+          PID_PORT: "8306"
         run: node frontend/tests/pair-identity.spec.cjs
 
       # Pairing two browsers already in one room (same network), by a typed
@@ -330,6 +361,7 @@ jobs:
         env:
           TUNLION_TEST_VENV: python3
           PSR_RUNS: "10"
+          TUNLION_TURN: "1"
         run: node frontend/tests/pair-same-room.spec.cjs
 
       # The relay's generation/rename/close semantics, independent of a browser.

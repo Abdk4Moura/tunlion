@@ -13,7 +13,8 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-use filament_peerloop::mesh::L3Status;
+use filament_peerloop::l3::tun::{KernelRights, OverlayPlatform, OverlayPreference};
+use filament_peerloop::mesh::{L3Mode, L3Status};
 
 /// How long a `ready` file record stays trustworthy without a refresh. The
 /// daemon rewrites it about once a second while its endpoint is live.
@@ -45,8 +46,10 @@ pub fn write(status: &L3Status) {
     // cannot leave a `ready` record that readers still trust. The daemon loop
     // rewrites this every ~1s while the endpoint is live.
     v.insert("updatedAt".into(), json!(now_secs()));
+    // A record of this boot's daemon (its pid, a freshness stamp): replaced
+    // atomically, never forced to disk once a second.
     if let Err(e) =
-        crate::platform::SecretFile::write_str(&state_path(), &Value::Object(v).to_string())
+        crate::platform::SecretFile::write_for_this_boot(&state_path(), Value::Object(v).to_string().as_bytes())
     {
         crate::ui::debug(&format!("tunlion: could not record the L3 state: {e}"));
     }
@@ -153,6 +156,56 @@ pub fn not_ready_note(state: &Value) -> Option<String> {
     ))
 }
 
+/// What the userspace overlay means, plainly, with the exact command that gives
+/// kernel mode. On macOS the network helper; elsewhere the installed service,
+/// which sets up the TUN capability and names (one sudo, asked by the command). Pure.
+pub fn userspace_note(macos: bool) -> String {
+    format!(
+        "L3 userspace: other apps can't reach devices by name or IP (ping, ssh, a browser); only tunlion's own commands do. \
+         Install the kernel overlay for all apps (kernel mode: {}).",
+        if macos { "tunlion up --install   (installs the network helper)" } else { "tunlion up --install   (asks for sudo once)" }
+    )
+}
+
+/// The doctor's overlay row: the mode word from the one overlay-mode decision,
+/// plus the userspace explanation or the kernel v4 problem. Pure.
+pub(crate) fn doctor_overlay_row(
+    platform: OverlayPlatform,
+    rights: KernelRights,
+    preference: OverlayPreference,
+    state: &Value,
+) -> (crate::ui::Tone, &'static str, Vec<String>) {
+    let mode = filament_peerloop::l3::tun::overlay_mode(platform, rights, preference);
+    let word = match mode {
+        L3Mode::Userspace => "USERSPACE",
+        L3Mode::Kernel | L3Mode::Auto => "KERNEL",
+    };
+    if !is_ready(state) {
+        let reason = state["reason"].as_str().unwrap_or("no live overlay endpoint");
+        let note = if state["state"].as_str() == Some("starting") {
+            format!("starting: {reason}")
+        } else {
+            format!("refused: {reason}")
+        };
+        return (crate::ui::Tone::Warn, word, vec![note]);
+    }
+    match mode {
+        L3Mode::Userspace => (
+            crate::ui::Tone::Warn,
+            word,
+            vec![userspace_note(platform == OverlayPlatform::Macos)],
+        ),
+        L3Mode::Kernel | L3Mode::Auto => (
+            crate::ui::Tone::Ok,
+            word,
+            native_notes(state)
+                .into_iter()
+                .filter(|n| n.starts_with("native IPv4"))
+                .collect(),
+        ),
+    }
+}
+
 /// Warnings for a READY endpoint that still is not what a person expects from
 /// "native" overlay access (incident: a Windows device). Pure, testable without a daemon.
 /// - userspace mode: tunlion's own commands reach the overlay, but other apps on
@@ -165,15 +218,7 @@ pub fn native_notes(state: &Value) -> Vec<String> {
         return notes;
     }
     match state["mode"].as_str() {
-        Some("userspace") => notes.push(format!(
-            "overlay is userspace-only here: tunlion's own commands reach it, but other apps on \
-             this machine cannot (no network adapter carries it). For native access, {}",
-            if cfg!(target_os = "macos") {
-                "install the network helper: tunlion up --install"
-            } else {
-                "run the daemon elevated with l3-mode kernel."
-            }
-        )),
+        Some("userspace") => notes.push(userspace_note(cfg!(target_os = "macos"))),
         Some("kernel") => {
             if let Some(problem) = state["v4Problem"].as_str() {
                 notes.push(format!(
@@ -227,7 +272,15 @@ mod tests {
         let user = serde_json::to_value(L3Status::ready("userspace")).unwrap();
         let notes = native_notes(&user);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("userspace-only") && notes[0].contains("other apps"), "{notes:?}");
+        assert!(notes[0].contains("L3 userspace") && notes[0].contains("by name or IP") && notes[0].contains("tunlion up --install"), "{notes:?}");
+        // The command it names parses as typed (Linux's is the system service).
+        use clap::Parser;
+        for macos in [true, false] {
+            let note = userspace_note(macos);
+            let cmd = note.split("kernel mode: ").nth(1).unwrap().split("   (").next().unwrap();
+            let argv: Vec<&str> = cmd.split_whitespace().collect();
+            assert!(crate::Cli::try_parse_from(&argv).is_ok(), "{cmd}");
+        }
         let v4_missing = serde_json::to_value(
             L3Status::ready("kernel").with_v4_problem(Some("IPv4 198.18.194.149 not installed on tunlion0: x".into())),
         )
@@ -335,5 +388,30 @@ mod tests {
                 .unwrap()
                 .contains("no running tunlion daemon")
         );
+    }
+
+    /// Doctor reports KERNEL or USERSPACE from the same decision function for
+    /// every platform and rights combination, and a refused overlay row still
+    /// prints that word with `refused: <reason>`.
+    #[test]
+    fn doctor_overlay_row_reports_the_mode_decision() {
+        use filament_peerloop::l3::tun::{overlay_mode, KernelRights::*, OverlayPlatform::*, OverlayPreference::Auto};
+        let kernel = serde_json::to_value(L3Status::ready("kernel")).unwrap();
+        for platform in [Linux, Macos, Windows, Android, Other] {
+            for rights in [Present, Missing, Unavailable] {
+                let expected = if overlay_mode(platform, rights, Auto) == L3Mode::Kernel { "KERNEL" } else { "USERSPACE" };
+                let (_, word, notes) = doctor_overlay_row(platform, rights, Auto, &kernel);
+                assert_eq!(word, expected, "{platform:?} {rights:?}");
+                if expected == "USERSPACE" {
+                    assert_eq!(notes.len(), 1);
+                    assert!(notes[0].contains("tunlion up --install"), "{notes:?}");
+                }
+            }
+        }
+        let refused = serde_json::to_value(L3Status::down("none", "the network helper refused: utun6 holds the address")).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(Macos, Present, Auto, &refused);
+        assert_eq!(tone, crate::ui::Tone::Warn);
+        assert_eq!(word, "KERNEL", "the row still follows overlay_mode");
+        assert_eq!(notes, vec!["refused: the network helper refused: utun6 holds the address".to_string()]);
     }
 }

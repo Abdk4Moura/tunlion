@@ -200,19 +200,12 @@ impl RecvLoop<'_> {
                     l3.refresh_names().await;
                 }
             }
-            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
                 if super::control_links::check_peer_cut(access_cache, &dk) {
-                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                    conn.cut_link(&pid, None);
                     return Ok(Step::NextPass);
                 }
             }
-            // #892: the MAC just checked covers the uid this peer ANNOUNCED
-            // (it is bound to the proof, not proven to be the install id):
-            // only a holder of `n`'s pair secret could have produced a proof
-            // over it. A later dial that carries only that uid (a fleet dial)
-            // honours `n`'s flap cooldown. Binding it to a cert-verified
-            // identity instead is #900.
-            conn.note_proven_uid(&peer_uid, n);
             // Local discovery (spec section 8): ChannelReady sends the lan
             // hello only to a link already proven, which a WebRTC link is
             // not yet; it is proven here. Our own pair-proof went out at
@@ -234,8 +227,9 @@ impl RecvLoop<'_> {
                 let needs_proven = conn
                     .link(&pid)
                     .map(|l| {
-                        l.identity_device_pub.is_some()
-                            && l.identity_binding != cap::BindingStrength::Proven
+                        // claimed_key: a challenge is issued while the key is unproven, so it must see the claim.
+                        l.claimed_key().is_some()
+                            && !l.is_proven()
                     })
                     .unwrap_or(false);
                 if needs_proven {

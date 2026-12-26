@@ -40,6 +40,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref mut gossip_rate,
+                ref mut gossip_last_fp,
                 ..
             },
             ..
@@ -48,11 +49,13 @@ impl RecvLoop<'_> {
         // A stream-local failure does not condemn a heartbeat-live link:
         // its streams fail individually, the link stays for the next one.
         // Only a link the manager does not hold Up is dropped here.
-        let heartbeat_live = matches!(
-            conn.link_liveness(&pid),
-            crate::link_manager::liveness::Liveness::Up { .. }
-        );
-        if conn.links.contains_key(&pid) && !heartbeat_live {
+        let heartbeat_live = conn.link_liveness(&pid).usable_for_continuity();
+        let transport_dead = conn
+            .links
+            .get(&pid)
+            .and_then(|l| l.transport.as_ref())
+            .is_some_and(|t| t.is_dead() || !t.is_alive());
+        if conn.links.contains_key(&pid) && (!heartbeat_live || transport_dead) {
             log.debug(&format!(
                 "tunlion: dropping zombie warm link to '{pid}' (black-holed a stream)"
             ));
@@ -76,6 +79,7 @@ impl RecvLoop<'_> {
             // the swap. The cached announce is dropped so the peer's next
             // announce is treated fresh.
             gossip_rate.remove(&pid);
+            gossip_last_fp.remove(&pid);
             #[cfg(feature = "mesh")]
             {
                 l3_seen.remove(&pid);
@@ -221,6 +225,13 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
+        if conn.peer_is_cut(&pid) {
+            log.debug(&format!(
+                "direct link from {pid} refused: frozen or removed in access store"
+            ));
+            t.force_close();
+            return Ok(Step::NextPass);
+        }
         let named_before = conn.link(&pid).and_then(|l| l.verified_name.clone());
         let verdict = conn.adopt_direct(&pid, t.clone(), route);
         let tkey = match verdict {
@@ -268,9 +279,9 @@ impl RecvLoop<'_> {
         if let Some(l) = conn.link_mut(&pid) {
             crate::identity::resolve_peer_identity_in(l, view.as_deref());
         }
-        if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+        if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
             if super::control_links::check_peer_cut(access_cache, &dk) {
-                super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                conn.cut_link(&pid, None);
                 return Ok(Step::NextPass);
             }
         }
@@ -278,8 +289,9 @@ impl RecvLoop<'_> {
             .link(&pid)
             .map(|l| {
                 (
-                    l.identity_device_pub.is_some(),
-                    l.identity_binding == cap::BindingStrength::Proven,
+                    // claimed_key: a challenge is issued while the key is unproven, so it must see the claim.
+                    l.claimed_key().is_some(),
+                    l.is_proven(),
                 )
             })
             .unwrap_or((false, false));

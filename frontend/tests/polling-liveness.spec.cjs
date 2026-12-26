@@ -452,7 +452,13 @@ async function flaps(observer) {
     const ev = telEvents().slice(before).map((e) => e.ev).filter((e) => /lapsed|disconnect|connect$|superseded/.test(e));
     rounds.push({ goneDuringOfflineMs: gone, backAfterOnlineMs: back, stays, relay: ev });
     console.log(`[polling-liveness] ${tag} ${i + 1}: gone while offline ${gone == null ? 'no' : 'at ' + gone + ' ms'}; back ${back} ms after online; stays ${stays}; relay [${ev.join(', ')}]`);
-    if (back == null || !stays) failures.push(`${tag} ${i + 1}: the page was not back on the other peer within ${FLAP_BACK_MS} ms of coming online`);
+    if (back == null || !stays) {
+      failures.push(`${tag} ${i + 1}: ${back == null ? `the page was not back on the other peer within ${FLAP_BACK_MS} ms of coming online` : 'the page came back and then left the other peer again'}`);
+      // What the relay saw of this round, in order, and what the observer shows.
+      console.log(`[polling-liveness] ${tag} ${i + 1} relay timeline: ${JSON.stringify(telEvents().slice(before).map((e) => ({ ev: e.ev, sid: String(e.sid || '').slice(-6), t: e.ts })))}`);
+      console.log(`[polling-liveness] ${tag} ${i + 1} observer tiles: ${JSON.stringify(await observer.page.evaluate(() => [...document.querySelectorAll('[data-testid="peer-tile"]')].map((el) => el.getAttribute('aria-label'))))}`);
+      console.log(`[polling-liveness] ${tag} ${i + 1} flapping page errors: ${JSON.stringify(p.errors)}`);
+    }
     await sleep(2000);
   }
   results[tag] = rounds;

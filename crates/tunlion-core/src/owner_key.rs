@@ -12,7 +12,7 @@
 //!
 //! It is recorded as `CredAdd { kind: Passkey, held_on: Some(this device) }`
 //! (rank 2, the chip rank), one owner key per device. Adding it needs the same
-//! approval `tunlion owner add-passkey` needs for a key held elsewhere: the
+//! approval `tunlion owner add --passkey` needs for a key held elsewhere: the
 //! recovery phrase signs the addition (KEYDECL: the phrase's declaration
 //! decides). The key also signs its own declaration, the first use of the
 //! key: one biometric that proves the hardware signs what every verifier
@@ -33,7 +33,7 @@ use filament_peerloop::access_store::{
 };
 use sha2::{Digest, Sha256};
 use tunlion_access::Engine;
-use tunlion_objects::{Alg, CredKind, Credential, DeviceKey, Kind, Object, PublicKey, Signed, Store};
+use tunlion_objects::{Alg, CredKind, Credential, DeviceKey, GrantVerb, Grantee, Kind, Object, PublicKey, Signed, Store, Target};
 use tunlion_owner_proof::phrase::RecoveryPhrase;
 use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, TUNLION_RP_ID};
 use tunlion_owner_proof::OwnerVerifier;
@@ -146,6 +146,14 @@ fn stored_public_key(dir: &Path) -> Option<[u8; 33]> {
     Some(bytes)
 }
 
+pub(crate) fn self_device_key(dir: &Path) -> Option<DeviceKey> {
+    self_device(dir)
+}
+
+pub(crate) fn open_rooted_store(dir: &Path) -> Result<Option<PersistentAccessStore>, CoreError> {
+    open_rooted(dir)
+}
+
 fn self_device(dir: &Path) -> Option<DeviceKey> {
     crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
         .and_then(|k| k.public_key_bytes().ok())
@@ -189,10 +197,16 @@ fn sign_error(e: OwnerSignError) -> CoreError {
     }
 }
 
+/// A test signs as any chip key, not only the one that counts here.
+#[cfg(test)]
+pub(crate) fn chip_sign_as(public: &[u8; 33], object: Object, signer: &dyn OwnerSigner, prompt: OwnerPrompt) -> Result<Signed, CoreError> {
+    chip_sign(public, object, signer, prompt)
+}
+
 /// `object` signed by the chip key `public` through `signer`, verified with
 /// the fleet's verifier before it is returned: nothing weaker than what every
 /// device accepts can leave here.
-pub(crate) fn chip_sign(
+fn chip_sign(
     public: &[u8; 33],
     object: Object,
     signer: &dyn OwnerSigner,
@@ -258,12 +272,13 @@ pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32
         .with_identity_lock(|_| {
             if !is_proven_absent(&store.local_device_cert_path()) {
                 return Err(anyhow::anyhow!(
-                    "this device already holds a joined certificate"
+                    "refused:this device already holds a joined certificate"
                 ));
             }
-            if PersistentAccessStore::has_files(dir) || !is_proven_absent(&dir.join("access")) {
-                return Err(anyhow::anyhow!("an owner-key registry already exists"));
+            if owner_authority(dir) == OwnerAuthority::OwnerDevice {
+                return Err(anyhow::anyhow!("already_exists:an owner-key registry already exists"));
             }
+            let had_access = PersistentAccessStore::has_files(dir) || !is_proven_absent(&dir.join("access"));
             let overlay =
                 filament_peerloop::recv::store::OverlayKey::in_dir(dir);
             let me = overlay.public_key_bytes()?;
@@ -298,19 +313,25 @@ pub fn bootstrap_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32
                 );
                 ps.insert_signed(&signed)
                     .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
+                let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
                 Ok(*ps.store().root())
             })();
-            if res.is_err() {
+            if res.is_err() && !had_access {
                 let _ = std::fs::remove_dir_all(dir.join("access"));
             }
-            res.map_err(|e| anyhow::anyhow!("{e}"))
+            res.map_err(|e| match e {
+                CoreError::Refused(m) => anyhow::anyhow!("refused:{m}"),
+                CoreError::AlreadyExists => anyhow::anyhow!("already_exists:an owner-key registry already exists"),
+                other => anyhow::anyhow!("{other}"),
+            })
         })
         .map_err(|e| {
             let msg = format!("{e:#}");
-            if msg.contains("already exists") {
+            if let Some(m) = msg.strip_prefix("already_exists:") {
+                let _ = m;
                 CoreError::AlreadyExists
-            } else if msg.contains("joined certificate") {
-                CoreError::Refused(msg)
+            } else if let Some(m) = msg.strip_prefix("refused:") {
+                CoreError::Refused(m.to_string())
             } else {
                 CoreError::Identity(msg)
             }
@@ -329,11 +350,12 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
     let store = filament_peerloop::recv::store::DeviceStore::open(dir);
     if !PersistentAccessStore::has_files(dir) {
         if store.local_cert_owner().is_some() {
-            return Err(CoreError::Refused(
-                "this device holds another owner's certificate".into(),
-            ));
+            return Err(CoreError::Refused(crate::recovery::OTHER_OWNER.into()));
         }
         return bootstrap_registry_with_phrase(dir, words);
+    }
+    if owner_authority(dir) == OwnerAuthority::OwnerDevice {
+        return Err(CoreError::AlreadyExists);
     }
     let mut ps = PersistentAccessStore::open(dir).map_err(|e| {
         CoreError::Identity(format!("the access store could not be opened: {e:#}"))
@@ -345,9 +367,6 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
         return Err(CoreError::Refused(
             "this device belongs to a different mesh; recovery refused without changes".into(),
         ));
-    }
-    if owner_authority(dir) == OwnerAuthority::OwnerDevice {
-        return Err(CoreError::AlreadyExists);
     }
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(dir);
     let me = overlay
@@ -381,6 +400,7 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
         completed
             .insert_signed(&signed)
             .map_err(|e| CoreError::Io(format!("record owner-device credential: {e}")))?;
+        let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
         return Ok(*completed.store().root());
     }
     Ok(*ps.store().root())
@@ -492,7 +512,7 @@ pub(crate) fn bootstrap_rooted_store(
             },
         }),
         by_phrase(Object::Mesh { window: BOOTSTRAP_MESH_WINDOW_SECS, until: None }),
-        by_phrase(Object::Enrol { device: *me, until: None }),
+        by_phrase(Object::Enrol { device: *me, until: None, name: Some(crate::Core::own_device_name(dir)) }),
     ];
     let frames: Vec<Vec<u8>> = objects.iter().map(|s| s.encode()).collect();
     ps.insert_many_raw(&frames)
@@ -536,7 +556,7 @@ pub(crate) fn complete_rooted_store(
         .iter()
         .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *me));
     if !enrolled {
-        missing.push(Object::Enrol { device: *me, until: None });
+        missing.push(Object::Enrol { device: *me, until: None, name: Some(crate::Core::own_device_name(dir)) });
     }
     if !missing.is_empty() {
         let frames: Vec<Vec<u8>> = missing.iter().cloned().map(by_phrase).map(|s| s.encode()).collect();
@@ -558,7 +578,7 @@ pub(crate) fn status(dir: &Path) -> Result<OwnerKeyStatus, CoreError> {
     let held = keys_held_on(ps.store(), &me, &ps);
     let state = match public {
         Some(p) if held.iter().any(|k| k.alg == Alg::P256 && k.key == p) => OwnerKeyState::Ready,
-        _ if !held.is_empty() => OwnerKeyState::OtherKeyHere,
+        _ if held.iter().any(|k| k.alg == Alg::P256) => OwnerKeyState::OtherKeyHere,
         Some(p) if declared_here(ps.store(), &p, &me) => OwnerKeyState::NotCounting,
         _ => OwnerKeyState::NotSetUp,
     };
@@ -582,7 +602,7 @@ pub(crate) fn ready_key(dir: &Path) -> Result<[u8; 33], CoreError> {
 }
 
 /// Add the chip key `public` (SEC1 compressed) as this phone's owner key, with
-/// the recovery phrase approving the addition as `owner add-passkey` does.
+/// the recovery phrase approving the addition as `owner add --passkey` does.
 ///
 /// Order: the phrase is checked against this mesh's genesis first (a typo
 /// costs no touch); then the chip signs its own declaration through `signer`
@@ -609,7 +629,7 @@ pub(crate) fn enrol(
     if held.contains(&key) {
         return Err(CoreError::AlreadyExists);
     }
-    if !held.is_empty() {
+    if held.iter().any(|k| k.alg == Alg::P256) {
         return Err(CoreError::Refused("this phone already holds an owner key; one owner key per device".into()));
     }
 
@@ -636,12 +656,14 @@ pub(crate) fn enrol(
     drop(phrase);
 
     ps.insert_signed(&approved).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
+    // The daemon running here decides on the store: tell it what changed.
+    let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
     // The phrase's declaration decides; the key's own agrees with it. A
     // refusal here leaves the key counting, so it is not an error.
     let _ = ps.insert_signed(&own);
     let path = public_path(dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
+        secret_write::create_private_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
     }
     std::fs::write(&path, format!("{}\n", hex::encode(public))).map_err(|e| CoreError::Io(e.to_string()))?;
     Ok(OwnerKeyReceipt {
@@ -657,11 +679,71 @@ pub(crate) fn enrol(
 /// `None`: the core does not sign this kind from the phone.
 pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<String>) -> Option<OwnerPrompt> {
     match object {
-        Object::Enrol { device, until: None } => Some(OwnerPrompt {
+        Object::Enrol { device, until: None, .. } => Some(OwnerPrompt {
             title: format!("Add {} as one of your devices", label(device)?),
             detail: String::new(),
             subtitle: String::new(),
         }),
+        Object::Remove { device } => Some(OwnerPrompt {
+            title: format!("Remove {} from your mesh for good", label(device)?),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Rename { device, name, .. } => Some(OwnerPrompt {
+            title: format!("Rename {} to {name}", label(device)?),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Freeze { device } => Some(OwnerPrompt {
+            title: format!("Freeze {}: its sessions close everywhere", label(device)?),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Revoke { grant } => Some(OwnerPrompt {
+            title: format!("Revoke grant {}", &filament_peerloop::access_store::hash_id(grant)[..12]),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Grant(g) => {
+            let (Grantee::Device(from), Target::Device(on)) = (&g.from, &g.target) else { return None };
+            let what = match &g.verb {
+                GrantVerb::Use(tunlion_objects::Verb::Files) => "use files on",
+                GrantVerb::Use(tunlion_objects::Verb::Folders) => "use folders on",
+                GrantVerb::Use(tunlion_objects::Verb::Shell) => "use a shell on",
+                GrantVerb::Connect => "connect to",
+                GrantVerb::Route(_) => return None,
+            };
+            Some(OwnerPrompt {
+                title: format!("Let {} {what} {}", label(from)?, label(on)?),
+                detail: String::new(),
+                subtitle: String::new(),
+            })
+        }
+        Object::Never { who: Grantee::All, verb, on: Target::Device(device) } => Some(OwnerPrompt {
+            title: format!(
+                "Never let anyone use {} on {}",
+                match verb {
+                    tunlion_objects::Verb::Files => "files",
+                    tunlion_objects::Verb::Folders => "folders",
+                    tunlion_objects::Verb::Shell => "a shell",
+                },
+                label(device)?
+            ),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Unfreeze { .. } => Some(OwnerPrompt {
+            title: "Unfreeze a device".into(),
+            detail: String::new(),
+            subtitle: String::new(),
+        }),
+        Object::Batch { items } => {
+            let first = items.first().and_then(|i| prompt_for(&i.object, label))?;
+            Some(OwnerPrompt {
+                detail: format!("and {} more change{} you confirmed", items.len() - 1, if items.len() == 2 { "" } else { "s" }),
+                ..first
+            })
+        }
         _ => None,
     }
 }
@@ -676,9 +758,22 @@ pub(crate) fn sign_owner_action(
     signer: &dyn OwnerSigner,
     label: &dyn Fn(&DeviceKey) -> Option<String>,
 ) -> Result<Signed, CoreError> {
-    let public = ready_key(dir)?;
     let prompt = prompt_for(&object, label)
         .ok_or_else(|| CoreError::Refused("this phone does not sign that kind of owner action".into()))?;
+    sign_owner_object(dir, object, signer, prompt)
+}
+
+/// The one door an owner object is signed through on this phone: the chip key
+/// must count now, then the person's prompt, then the signature verified with
+/// the fleet's verifier. Every owner signing, whoever builds the prompt, ends
+/// here.
+pub(crate) fn sign_owner_object(
+    dir: &Path,
+    object: Object,
+    signer: &dyn OwnerSigner,
+    prompt: OwnerPrompt,
+) -> Result<Signed, CoreError> {
+    let public = ready_key(dir)?;
     chip_sign(&public, object, signer, prompt)
 }
 
@@ -697,17 +792,21 @@ fn short(key: &DeviceKey) -> String {
 /// How the prompt names `key`: this phone's record name for it, cleaned, and
 /// its short key; "a device" when no record names it. From the core's own
 /// records, never from the caller.
-fn device_label(dir: &Path, key: &DeviceKey) -> String {
-    let named = filament_peerloop::recv::store::DeviceStore::open(dir)
+pub(crate) fn device_label(dir: &Path, key: &DeviceKey) -> String {
+    format!("{} ({})", record_name(dir, key).unwrap_or_else(|| "a device".into()), short(key))
+}
+
+/// The name this phone's pairing record gives `key`, cleaned.
+pub(crate) fn record_name(dir: &Path, key: &DeviceKey) -> Option<String> {
+    filament_peerloop::recv::store::DeviceStore::open(dir)
         .devices_snapshot()
         .ok()
         .and_then(|records| {
             records.iter().find_map(|r| {
-                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
-                (cert.device_pub == *key).then(|| r["name"].as_str().map(filament_peerloop::own_enrol::claimed_name))?
+                let cert = filament_peerloop::recv::store::record_cert(&r)?;
+                (cert.device_pub == *key).then(|| filament_peerloop::recv::store::record_label(&r).map(filament_peerloop::own_enrol::claimed_name))?
             })
-        });
-    format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
+        })
 }
 
 /// The signing engine for "add this device as one of your devices": the chip
@@ -744,38 +843,47 @@ pub(crate) fn enrol_device_checked(
     }
     let shown = device_label(dir, key);
     let label = |d: &DeviceKey| (d == key).then(|| shown.clone());
-    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None }, signer, &label)?;
+    // The name this phone shows for it, unless that is only the key's own name
+    // (an unnamed device): then the name it would give itself.
+    let name = if filament_peerloop::device_ref::DeviceRef::is_key_name(&shown) {
+        filament_peerloop::device_name::own_name(None, "", Some(key))
+    } else {
+        shown.clone()
+    };
+    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None, name: Some(name) }, signer, &label)?;
     ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
     still_valid(&ps)?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
+    // The daemon running here decides on the store: tell it what changed.
+    let _ = tunlion_client::tell_daemon_access_changed(dir, tunlion_client::Confirm::Wait);
     Ok(EnrolReceipt { name: shown, object_hash: filament_peerloop::access_store::hash_id(&signed.hash()) })
 }
 
 pub(crate) type SharedSigner = Arc<dyn OwnerSigner>;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use std::sync::Mutex;
 
     /// A software P-256 key standing in for the Keystore key.
-    struct SoftChip {
+    pub(crate) struct SoftChip {
         key: SigningKey,
-        prompts: Mutex<Vec<OwnerPrompt>>,
+        pub(crate) prompts: Mutex<Vec<OwnerPrompt>>,
         answer: Mutex<Option<OwnerSignError>>,
     }
 
     impl SoftChip {
-        fn new(seed: u8) -> SoftChip {
+        pub(crate) fn new(seed: u8) -> SoftChip {
             SoftChip {
                 key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(),
                 prompts: Mutex::new(Vec::new()),
                 answer: Mutex::new(None),
             }
         }
-        fn public(&self) -> [u8; 33] {
+        pub(crate) fn public(&self) -> [u8; 33] {
             self.key.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
         }
     }
@@ -792,7 +900,7 @@ mod tests {
     }
 
     /// A phone joined to a mesh rooted at `phrase`, enrolled by it.
-    fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
+    pub(crate) fn joined_phone(phrase: &RecoveryPhrase) -> (tempfile::TempDir, DeviceKey) {
         let dir = tempfile::tempdir().unwrap();
         let overlay = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE));
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
@@ -805,14 +913,14 @@ mod tests {
         for o in [
             Object::Genesis { cred },
             Object::Mesh { window: 7 * 24 * 3600, until: None },
-            Object::Enrol { device: me, until: None },
+            Object::Enrol { device: me, until: None, name: None },
         ] {
             ps.insert_signed(&by_owner(o)).unwrap();
         }
         (dir, me)
     }
 
-    fn words(p: &RecoveryPhrase) -> String {
+    pub(crate) fn words(p: &RecoveryPhrase) -> String {
         p.words().join(" ")
     }
 
@@ -886,12 +994,12 @@ mod tests {
         // from the object, and a kind with no sentence is refused unprompted.
         let other: DeviceKey = [9; 32];
         let label = |d: &DeviceKey| (*d == other).then(|| "laptop (09090909)".to_string());
-        let signed = sign_owner_action(dir.path(), Object::Enrol { device: other, until: None }, &chip, &label).unwrap();
+        let signed = sign_owner_action(dir.path(), Object::Enrol { device: other, until: None, name: None }, &chip, &label).unwrap();
         assert_eq!(signed.signer.key, chip.public().to_vec());
         assert_eq!(chip.prompts.lock().unwrap().last().unwrap().title, "Add laptop (09090909) as one of your devices");
         let n = chip.prompts.lock().unwrap().len();
         assert!(sign_owner_action(dir.path(), Object::Mesh { window: 60, until: None }, &chip, &label).is_err());
-        assert!(sign_owner_action(dir.path(), Object::Enrol { device: [8; 32], until: None }, &chip, &label).is_err());
+        assert!(sign_owner_action(dir.path(), Object::Enrol { device: [8; 32], until: None, name: None }, &chip, &label).is_err());
         assert_eq!(chip.prompts.lock().unwrap().len(), n, "refused before any prompt");
     }
 
@@ -1050,7 +1158,7 @@ mod tests {
                 cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "other".into(), held_on: None },
             }))
             .unwrap();
-            ps.insert_signed(&by_owner(Object::Enrol { device: me, until: None })).unwrap();
+            ps.insert_signed(&by_owner(Object::Enrol { device: me, until: None, name: None })).unwrap();
         }
         let core = crate::Core::open(dir.path()).unwrap();
         let pending = core.begin_identity().unwrap();
@@ -1128,7 +1236,7 @@ mod tests {
                 cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
             },
             Object::Mesh { window: 90_000, until: None },
-            Object::Enrol { device: mac, until: None },
+            Object::Enrol { device: mac, until: None, name: None },
         ];
         let mac_signed: Vec<_> = mac_objects.iter().cloned().map(by_phrase).collect();
 
@@ -1220,11 +1328,9 @@ mod tests {
         let me: DeviceKey = overlay.public_key_bytes().unwrap();
         let owner = RecoveryPhrase::generate().unwrap();
         let owner_words = words(&owner);
-        let core = crate::Core::open(dir.path()).unwrap();
-        core.restore_identity(&owner_words).unwrap();
         {
             let ps = PersistentAccessStore::open(dir.path()).unwrap();
-            assert!(filament_peerloop::own_enrol::is_rootless(&ps), "restore wrote no root");
+            assert!(filament_peerloop::own_enrol::is_rootless(&ps), "fresh store starts rootless");
         }
         assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::NoMesh, "honest pre-adoption state");
         let chip = SoftChip::new(7);
@@ -1247,8 +1353,8 @@ mod tests {
                 cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "recovery-phrase".into(), held_on: None },
             },
             Object::Mesh { window: 86_400, until: None },
-            Object::Enrol { device: me, until: None },
-            Object::Enrol { device: inviter_dev, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+            Object::Enrol { device: inviter_dev, until: None, name: None },
         ];
         let signed: Vec<_> = objs.iter().cloned().map(by_owner).collect();
         let bundle = serde_json::json!({
@@ -1256,8 +1362,14 @@ mod tests {
             "root": filament_peerloop::access_store::hash_id(&root),
             "objects": signed.iter().map(|s| base64::engine::general_purpose::STANDARD.encode(s.encode())).collect::<Vec<_>>(),
         });
-        let fleet_user: [u8; 32] = [0x55; 32];
+        use ring::signature::KeyPair as _;
+        let fleet_kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x55; 32]).unwrap();
+        let fleet_user: [u8; 32] = fleet_kp.public_key().as_ref().try_into().unwrap();
         let devices = filament_peerloop::recv::store::DeviceStore::open(dir.path());
+        let joined_cert = filament_id::DeviceCert::certify_with(&fleet_kp, me, filament_id::now_secs(), 3600).unwrap();
+        devices
+            .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": joined_cert.to_json() }))
+            .unwrap();
         let loaded_pub = filament_peerloop::owner_authority::owner_pub(devices.root());
         let adoption = filament_peerloop::own_enrol::Adoption {
             owner_here: loaded_pub.is_some_and(|p| p != fleet_user),
@@ -1379,105 +1491,242 @@ mod tests {
         let chip = SoftChip::new(7);
         let phrase = RecoveryPhrase::generate().unwrap();
         assert!(matches!(enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap_err(), CoreError::Refused(_)));
-        assert!(sign_owner_action(dir.path(), Object::Enrol { device: [9; 32], until: None }, &chip, &|_| Some("x".into()))
+        assert!(sign_owner_action(dir.path(), Object::Enrol { device: [9; 32], until: None, name: None }, &chip, &|_| Some("x".into()))
             .is_err());
         assert!(chip.prompts.lock().unwrap().is_empty());
     }
 
-    /// Join key, my device (B), on the owner's phone: a key-joined device's
-    /// ask shows as a card; a wrong number or a decline signs nothing and
-    /// leaves it temporary; the right number and one touch sign exactly its
-    /// `Enrol`. The key alone, and the ask, never made it an own device.
+    /// Rename through the same two calls: the chip signs a `Rename` with the
+    /// core's sentence, and the owner-given name is the one `owner_given_names` reads.
     #[test]
-    fn a_join_ask_becomes_an_own_device_only_by_the_phones_approval() {
-        use crate::join_mine::{answer, asks, JoinAskResult};
-        use ring::signature::{Ed25519KeyPair, KeyPair};
+    fn a_rename_is_a_screen_then_one_answer() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
         let phrase = RecoveryPhrase::generate().unwrap();
         let (dir, me) = joined_phone(&phrase);
-        let chip = SoftChip::new(9);
+        let chip = SoftChip::new(7);
         enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(laptop), new_name: Some("Work Laptop".into()), grant: None, verb: None, grantee_key: None, until: None };
+        let screen = begin(dir.path(), 0, &req).unwrap();
+        assert!(screen.title.ends_with("to work-laptop"), "{}", screen.title);
+        answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let names: std::collections::HashMap<_, _> =
+            filament_peerloop::access_store::owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs())
+                .into_iter()
+                .collect();
+        assert_eq!(names.get(&laptop).map(String::as_str), Some("work-laptop"));
+        let bad = OwnerActionRequest { new_name: Some("!!!".into()), ..req };
+        assert!(begin(dir.path(), 0, &bad).is_err(), "no usable name is refused before any screen");
+    }
+
+    /// A rename is read only for a device the owner enrolled (or removed or
+    /// froze). A legacy delegated device is none of those, so a signed rename
+    /// would never show: the screen refuses it, with the reason, before any touch.
+    #[test]
+    fn a_rename_is_refused_for_a_device_the_list_cannot_name() {
+        use crate::owner_action::{begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, _me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let delegated: DeviceKey = [5; 32];
+        let req = OwnerActionRequest { kind: OwnerActionKind::Rename, device_key: hex::encode(delegated), new_name: Some("peer-one".into()), grant: None, verb: None, grantee_key: None, until: None };
+        match begin(dir.path(), 0, &req) {
+            Err(CoreError::Usage(m)) => assert!(m.contains("not one of your devices"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ok = OwnerActionRequest { device_key: hex::encode(laptop), ..req };
+        assert!(begin(dir.path(), 0, &ok).is_ok());
+    }
+
+    /// One rule says which owner actions a device offers: the page shows that
+    /// set and `begin` refuses everything outside it.
+    #[test]
+    fn the_owner_actions_a_device_offers_are_one_rule_begin_refuses_by() {
+        use crate::owner_action::{answer, applicable, begin, OwnerActionKind as K, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let (laptop, delegated): (DeviceKey, DeviceKey) = ([2; 32], [5; 32]);
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let key = hex::encode(laptop);
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Rename, K::Freeze, K::Remove]);
+        // A delegated record the list cannot name offers no rename; it can still be frozen or removed.
+        assert_eq!(applicable(dir.path(), &hex::encode(delegated)).unwrap(), vec![K::Freeze, K::Remove]);
+        assert!(applicable(dir.path(), &hex::encode(me)).unwrap().is_empty(), "nothing to itself");
+        let ask = |kind, k: &str| OwnerActionRequest { kind, device_key: k.into(), new_name: Some("x".into()), grant: None, verb: None, grantee_key: None, until: None };
+        for (kind, k) in [(K::Rename, hex::encode(delegated)), (K::Unfreeze, key.clone())] {
+            assert!(begin(dir.path(), 0, &ask(kind, &k)).is_err(), "{kind:?} is outside the set");
+        }
+        // After a freeze the set flips: unfreeze in, freeze out; freezing twice is refused.
+        let freeze = ask(K::Freeze, &key);
+        answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
+        // A frozen member keeps its name in the list (one display rule), so the owner may still rename it: rename is how an unnamed device gets its name.
+        assert_eq!(applicable(dir.path(), &key).unwrap(), vec![K::Rename, K::Unfreeze, K::Remove]);
+        assert!(begin(dir.path(), 0, &freeze).is_err());
+        assert!(begin(dir.path(), 0, &ask(K::Unfreeze, &key)).is_ok());
+    }
+
+    /// A client with no terminal runs the owner's remove in two calls: the
+    /// screen, then the answer. One touch signs it; a "no" signs nothing; the
+    /// device ends Removed.
+    #[test]
+    fn a_remove_is_a_screen_then_one_answer_and_one_touch() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let req = OwnerActionRequest { kind: OwnerActionKind::Remove, device_key: hex::encode(laptop), new_name: None, grant: None, verb: None, grantee_key: None, until: None };
+
+        let screen = begin(dir.path(), 0, &req).unwrap();
+        assert!(screen.title.starts_with("Remove a device") || screen.title.starts_with("Remove "), "{}", screen.title);
+        assert_eq!(screen.default_yes, false);
+        assert!(screen.question.ends_with("now?"));
+
+        let touches = chip.prompts.lock().unwrap().len();
+        assert!(answer(dir.path(), 0, &req, &[], false, &chip).is_err(), "a no signs nothing");
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches, "no prompt for a no");
+        assert!(answer(dir.path(), 0, &req, &["00".repeat(32)], true, &chip).is_err(), "an item the screen never named");
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches);
+
+        let done = answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.contains("from your mesh for good"));
+        assert!(!done.object_hash.is_empty());
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert_eq!(
+            filament_peerloop::access_store::standing_of(ps.store(), Some(&me), ps.local_state(), &laptop, filament_id::now_secs()),
+            filament_peerloop::access_store::Standing::Removed
+        );
+    }
+
+    /// Freeze, never and revoke through the same two calls as remove: one
+    /// touch each, the sentence from the object, a "no" signs nothing, and the
+    /// store ends in the state the verb names.
+    #[test]
+    fn freeze_never_and_revoke_are_a_screen_then_one_answer() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        use filament_peerloop::access_store::{grant_rows, standing_of, Standing};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ask = |kind, grant: Option<String>, verb: Option<&str>| OwnerActionRequest {
+            kind,
+            device_key: hex::encode(laptop),
+            new_name: None,
+            grant,
+            verb: verb.map(str::to_string),
+            grantee_key: None,
+            until: None,
+        };
+
+        // never: refused for an unknown verb before any screen; one touch signs it.
+        assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Never, None, Some("telnet"))).is_err());
+        let never = ask(OwnerActionKind::Never, None, Some("shell"));
+        let screen = begin(dir.path(), 0, &never).unwrap();
+        assert!(screen.title.starts_with("Never shell on "), "{}", screen.title);
+        let touches = chip.prompts.lock().unwrap().len();
+        assert!(answer(dir.path(), 0, &never, &[], false, &chip).is_err(), "a no signs nothing");
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches);
+        answer(dir.path(), 0, &never, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Never let anyone use a shell on"));
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Never { on: Target::Device(device), .. } if *device == laptop)));
+
+        // revoke: a grant the owner signed, named by the start of its name.
         let sk = phrase.signing_key();
-        let by_owner = |o: Object| Signed::sign(o, sk.public_key(), |m| sk.sign(m).to_vec());
-        let phone_kp = filament_peerloop::recv::store::OverlayKey::new(dir.path().join(filament_peerloop::recv::store::OVERLAY_KEY_FILE)).keypair().unwrap();
-        let rng = ring::rand::SystemRandom::new();
-        let ed = || Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
-        let by_ed = |kp: &Ed25519KeyPair, o: Object| {
-            let pk: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
-            Signed::sign(o, PublicKey::ed25519(pk), |m| kp.sign(m).as_ref().to_vec())
+        let pk = sk.public_key();
+        let grant = tunlion_objects::Grant { accounts: None,
+            intro: None,
+            from: tunlion_objects::Grantee::Device(laptop),
+            verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),
+            target: tunlion_objects::Target::Device(me),
+            until: None,
         };
-        let ak = ed();
-        let ak_pub: [u8; 32] = ak.public_key().as_ref().try_into().unwrap();
-        let key_id = [0x44; 8];
-        let now = filament_id::now_secs();
         let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
-        ps.insert_signed(&by_owner(Object::AuthKey {
-            key_id, public: ak_pub, uses: None, expires: now + 86_400, ephemeral: false, groups: vec!["lab".into()],
-        }))
-        .unwrap();
-        // Three devices join with the key, each recorded by this phone, and ask.
-        let mut joiners = Vec::new();
-        for n in 1..=3u64 {
-            let kp = ed();
-            let dev: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
-            let proof: [u8; 64] = ak.sign(&tunlion_objects::redeem_bytes(&key_id, &dev, n, now - 10)).as_ref().try_into().unwrap();
-            ps.insert_signed(&by_ed(&phone_kp, Object::Redeem { key_id, device: dev, nonce: n, at: now - 10, proof })).unwrap();
-            let ask = filament_peerloop::join_mine::sign_ask(dev, now - 5, &|m| kp.sign(m).as_ref().to_vec()).unwrap();
-            ps.insert_signed(&ask).unwrap();
-            joiners.push((dev, ask.hash()));
-        }
-        drop(ps);
-        let enrolled = |d: &DeviceKey| {
-            let ps = PersistentAccessStore::open(dir.path()).unwrap();
-            filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), d, filament_id::now_secs())
+        ps.insert_signed(&Signed::sign(Object::Grant(grant), pk, |m| sk.sign(m).to_vec())).unwrap();
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs());
+        let name = filament_peerloop::access_store::hash_id(&rows[0].name);
+        // The list says which device a grant is on, by key, so a client picks a device's grants without matching words.
+        let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert_eq!(listed[0].target_key.as_deref(), Some(hex::encode(me).as_str()));
+        // The list a client offers a revoke from: the same grant, with its id.
+        let listed = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, name, "the id a Revoke takes");
+        assert_eq!(listed[0].verb, "files");
+        assert!(listed[0].counts && listed[0].state == "counts" && listed[0].until.is_none());
+        assert!(listed[0].sentence.contains("Let ") && !listed[0].grantee.is_empty() && !listed[0].target.is_empty(), "{:?}", listed[0]);
+        let revoke = ask(OwnerActionKind::Revoke, Some(listed[0].id.clone()), None);
+        assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Revoke, Some("abc".into()), None)).is_err(), "too short a name");
+        assert!(begin(dir.path(), 0, &ask(OwnerActionKind::Revoke, Some("ffffff".into()), None)).is_err(), "no such grant");
+        let screen = begin(dir.path(), 0, &revoke).unwrap();
+        assert_eq!(screen.lines.len(), 1, "the grant's own sentence");
+        answer(dir.path(), 0, &revoke, &[], true, &chip).unwrap();
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Revoke grant "));
+        assert!(
+            matches!(begin(dir.path(), 0, &revoke), Err(CoreError::Refused(m)) if m.contains("already revoked")),
+            "a second revoke is refused"
+        );
+        let after = crate::owner_action::grants(dir.path(), 0).unwrap();
+        assert!(!after[0].counts && after[0].state == "revoked", "a revoked grant is listed as not counting: {:?}", after[0]);
+
+        // freeze: the device ends Frozen, not Removed; one touch.
+        let freeze = ask(OwnerActionKind::Freeze, None, None);
+        let screen = begin(dir.path(), 0, &freeze).unwrap();
+        assert!(screen.title.starts_with("Freeze "), "{}", screen.title);
+        assert!(screen.items.is_empty(), "no join key was created on it");
+        let touches = chip.prompts.lock().unwrap().len();
+        answer(dir.path(), 0, &freeze, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1, "one touch");
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert_eq!(standing_of(ps.store(), Some(&me), ps.local_state(), &laptop, filament_id::now_secs()), Standing::Frozen);
+    }
+
+    /// A grant from the phone is to members only: both devices it names must be
+    /// the mesh's, else it is refused in the core with the reason.
+    #[test]
+    fn a_grant_from_the_phone_is_to_members_only() {
+        use crate::owner_action::{answer, begin, OwnerActionKind, OwnerActionRequest};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let laptop: DeviceKey = [2; 32];
+        let stranger: DeviceKey = [5; 32];
+        enrol_device(dir.path(), &laptop, &chip).unwrap();
+        let ask = |from: DeviceKey, on: DeviceKey| OwnerActionRequest {
+            kind: OwnerActionKind::Grant,
+            device_key: hex::encode(on),
+            new_name: None,
+            grant: None,
+            verb: Some("files".into()),
+            grantee_key: Some(hex::encode(from)),
+            until: None,
         };
-        assert!(!enrolled(&joiners[0].0) && !enrolled(&joiners[1].0), "a key and an ask alone: temporary");
-        let cards = asks(dir.path()).unwrap();
-        assert_eq!(cards.len(), 3);
-        let card = cards.iter().find(|c| c.ask_id == hex::encode(joiners[0].1)).unwrap();
-        assert_eq!(card.title, "Make a device one of your devices");
-        assert!(card.detail[0].contains(&hex::encode(joiners[0].0)[..8]) && card.detail[0].contains("join key for lab"), "{:?}", card.detail);
-        assert_eq!(card.choices.len(), 3);
-        let right = tunlion_access::owner_ask::number(&joiners[0].1);
-        assert!(card.choices.contains(&right));
-        let wrong = *card.choices.iter().find(|c| **c != right).unwrap();
-
-        // A wrong number: declined, no prompt, nothing signed; it stays temporary.
-        let prompts = chip.prompts.lock().unwrap().len();
-        let a = answer(dir.path(), &card.ask_id, wrong, true, &chip).unwrap();
-        assert_eq!(a.result, JoinAskResult::WrongNumber, "{}", a.line);
-        assert_eq!(chip.prompts.lock().unwrap().len(), prompts, "no prompt for a wrong number");
-        assert!(!enrolled(&joiners[0].0));
-        let again = answer(dir.path(), &card.ask_id, right, true, &chip).unwrap();
-        assert_eq!(again.result, JoinAskResult::Gone, "a declined ask is closed for good");
-        assert!(!enrolled(&joiners[0].0));
-
-        // The right number and one touch: exactly that device's Enrol.
-        let id2 = hex::encode(joiners[1].1);
-        let a = answer(dir.path(), &id2, tunlion_access::owner_ask::number(&joiners[1].1), true, &chip).unwrap();
-        assert_eq!(a.result, JoinAskResult::Approved, "{}", a.line);
-        assert_eq!(chip.prompts.lock().unwrap().len(), prompts + 1, "one touch");
-        assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Add a device ("));
-        assert!(enrolled(&joiners[1].0));
-        assert!(!enrolled(&joiners[0].0), "the declined one stays temporary");
-
-        // A decline that lands while the fingerprint prompt is up (another
-        // owner device answered): the signature is dropped, nothing recorded.
-        struct DeclinesMidPrompt<'a> {
-            chip: &'a SoftChip,
-            dir: &'a std::path::Path,
-            ask: tunlion_objects::Hash,
-        }
-        impl OwnerSigner for DeclinesMidPrompt<'_> {
-            fn sign(&self, message: Vec<u8>, prompt: OwnerPrompt) -> Result<Vec<u8>, OwnerSignError> {
-                filament_peerloop::join_mine::decline(self.dir, &self.ask, filament_id::now_secs()).unwrap();
-                self.chip.sign(message, prompt)
-            }
-        }
-        let late = DeclinesMidPrompt { chip: &chip, dir: dir.path(), ask: joiners[2].1 };
-        let r = answer(dir.path(), &hex::encode(joiners[2].1), tunlion_access::owner_ask::number(&joiners[2].1), true, &late);
-        assert!(matches!(r, Err(CoreError::Refused(_))), "{r:?}");
-        assert!(!enrolled(&joiners[2].0), "a signature made after a decline is never recorded");
-        assert!(asks(dir.path()).unwrap().is_empty());
+        let refused = begin(dir.path(), 0, &ask(stranger, me)).unwrap_err();
+        assert!(matches!(&refused, CoreError::Refused(m) if m.contains("is not one of your devices")), "{refused:?}");
+        assert!(begin(dir.path(), 0, &ask(laptop, stranger)).is_err(), "the target too");
+        let req = ask(laptop, me);
+        assert_eq!(begin(dir.path(), 0, &req).unwrap().title, "Grant");
+        let touches = chip.prompts.lock().unwrap().len();
+        answer(dir.path(), 0, &req, &[], true, &chip).unwrap();
+        assert_eq!(chip.prompts.lock().unwrap().len(), touches + 1);
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.contains("use files on"));
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Grant(g) if g.from == Grantee::Device(laptop))));
     }
 
     #[test]
@@ -1494,10 +1743,7 @@ mod tests {
         // The name comes from this phone's own record for the key.
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
         let cert = filament_id::DeviceCert::certify_with(&owner, laptop, filament_id::now_secs(), 86_400).unwrap();
-        std::fs::write(
-            dir.path().join(filament_peerloop::recv::store::DEVICES_FILE),
-            serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string(),
-        )
+        filament_peerloop::recv::store::write_devices_json(&dir.path(), serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string())
         .unwrap();
         let before = chip.prompts.lock().unwrap().len();
         let r = enrol_device(dir.path(), &laptop, &chip).unwrap();
@@ -1647,6 +1893,38 @@ mod tests {
         assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
         assert_eq!(owner_pub(dir.path()), Some(dev_pub));
         assert!(load_owner_device_signer(dir.path()).is_ok());
+        // The daemon asks these on every loop pass: over an unchanged store
+        // they read nothing and verify nothing (one verified read answers
+        // them all; before, each call re-read and re-verified the whole log).
+        let verified = filament_peerloop::access_store::objects_verified_in_process();
+        for _ in 0..20 {
+            assert_eq!(owner_pub(dir.path()), Some(dev_pub));
+            assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
+            assert!(load_owner_device_signer(dir.path()).is_ok());
+        }
+        assert_eq!(
+            filament_peerloop::access_store::objects_verified_in_process() - verified,
+            0,
+            "owner authority re-verified an unchanged store"
+        );
+        // A History record (what this device admitted) changes no decision:
+        // the answers stand, nothing is computed again. Every served command
+        // appends one, and each used to recompute them.
+        let computed = filament_peerloop::owner_authority::answers_computed_in_thread();
+        ps.append_history(&me, filament_id::now_secs(), [7u8; 32], "shell", "allowed", |m| {
+            store.overlay_key().sign(m).unwrap().to_vec()
+        })
+        .unwrap()
+        .expect("a history record was appended");
+        for _ in 0..5 {
+            assert_eq!(owner_pub(dir.path()), Some(dev_pub));
+            assert_eq!(owner_authority(dir.path()), OwnerAuthority::OwnerDevice);
+        }
+        assert_eq!(
+            filament_peerloop::owner_authority::answers_computed_in_thread() - computed,
+            0,
+            "an audit record made owner authority compute its answers again"
+        );
 
         // Touch ID Passkey `held_on` this device is live in the registry.
         let ps = PersistentAccessStore::open(dir.path()).unwrap();
@@ -1665,7 +1943,6 @@ mod tests {
 
     #[test]
     fn no_legacy_user_key_anywhere() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let needles = [
             concat!("U", "serKey"),
             concat!("user_k", "ey_path"),
@@ -1676,34 +1953,22 @@ mod tests {
             concat!("RootKey", "Store"),
             concat!("LegacyU", "serKey"),
         ];
-        let out = std::process::Command::new("git")
-            .args(["ls-files", "crates", "cli", "android", "scripts"])
-            .current_dir(root)
-            .output()
-            .expect("git ls-files must run");
-        assert!(out.status.success(), "git ls-files failed");
-        let listing = String::from_utf8(out.stdout).expect("utf-8 git ls-files");
-        let files: Vec<&str> = listing.lines().filter(|l| !l.is_empty()).collect();
-        assert!(!files.is_empty(), "guard scanned zero files");
         let mut hits = Vec::new();
-        for rel in files {
-            let p = root.join(rel);
-            let is_source = p.extension().is_some_and(|e| {
-                matches!(e.to_str(), Some("rs" | "kt" | "sh" | "py" | "toml" | "md"))
-            });
-            if !is_source {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| panic!("guard failed to read {}: {e}", p.display()));
-            for (idx, line) in text.lines().enumerate() {
-                for n in needles {
-                    if line.contains(n) {
-                        hits.push(format!("{}:{}: {}", rel, idx + 1, n));
+        let mut scanned = 0;
+        for ext in ["rs", "kt", "sh", "py", "toml", "md"] {
+            for (rel, path) in tunlion_source_scan::workspace_files_with(&["crates", "cli", "android", "scripts"], ext) {
+                let text = tunlion_source_scan::read(&path);
+                scanned += 1;
+                for (idx, line) in text.lines().enumerate() {
+                    for n in needles {
+                        if line.contains(n) {
+                            hits.push(format!("{}:{}: {}", rel, idx + 1, n));
+                        }
                     }
                 }
             }
         }
+        assert!(scanned > 0, "guard scanned zero files");
         assert!(hits.is_empty(), "legacy user-key references remain:\n{}", hits.join("\n"));
     }
 }

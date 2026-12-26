@@ -315,11 +315,13 @@ Runs the real shared join driver on this Core's engine slot from a blank config
 directory. It mints no owner identity. The acknowledgement persistence checks
 every signed bound, verifies the invitation against the owner certificate, and
 writes the local certificate last. Blocking; call it off the UI thread.
-For a signed own-device invitation, `JoinResult.owner_consent` carries the
-question the app must put to this device's person, word for word; `None`
-otherwise. The join holds the inviter without recording it.
+For a signed own-device invitation, `JoinResult.joining_line` carries one
+line to show as information ("Joining X's devices (owner key ...): this device
+becomes theirs"); `None` otherwise. It is not a question: claiming the
+invitation was this device's consent, the owner said yes when it signed, and
+the inviter is recorded by the join.
 
-`join_with_key(key, name, timeout, join_as) -> JoinResult`
+`join_with_key(key, name, timeout) -> JoinResult`
 
 Joins a mesh with a join key (`tlk_...`, as `tunlion up --join-key` takes),
 through the shared join-key driver. The key is passed as bytes. The core
@@ -329,51 +331,18 @@ app should hold the key no longer than the call. A key longer than 128 bytes, or
 refused (`Usage`, "that is not a join key") before anything is sent; a device
 that already holds a mesh is refused (`Refused`). The result is the same
 `JoinResult` as an invitation join, with `ceiling` the key's groups,
-`expires` the membership's end (0 when it has none) and `owner_consent` always
+`expires` the membership's end (0 when it has none) and `joining_line` always
 `None`: a join key alone never makes this device one of an
 owner's own devices. Blocking; call it off the UI thread.
 
-`join_as` is the person's choice at the join: `CoreJoinAs::Temporary` (the
-default to offer) or `CoreJoinAs::Mine`. With `Mine` the device still joins as
-a temporary member, then asks the owner to make it one of their devices, and
-`JoinResult.approval` is a `JoinApproval`: `state` (`Waiting`, `Approved`,
-`Declined`, `Expired`, `Closed`), the `number` and `device_short` to show large
-while it waits, `expires_at`, and the `line` to show word for word. An
-ephemeral key cannot make an own device: `state` is `Closed` and `line` says so.
+A group key makes a temporary member and nothing more: there is no ask to
+become one of the owner's devices. The way to an own device is an owned key
+(`tunlion join-key create --own-devices --name NAME`): the token is joined the
+same way, and the device becomes one of the owner's devices under the signed
+name with no owner at the screen. (The earlier `join_as`, `join_approval`,
+`join_asks` and `answer_join_ask` are gone.)
 
-`join_approval() -> JoinApproval?`
-
-The same state later: poll it every few seconds while the waiting screen
-shows. `None` when this device never asked. Local read.
-
-`join_asks() -> [JoinAskCard]` (owner's phone)
-
-The open asks of key-joined devices that want to be one of the owner's
-devices; empty unless this phone is one of them. Each card: `ask_id` and
-`device_key` (never shown), `title`, `detail` lines (the short device key, the
-key's groups, what it becomes), `caution`, `question` ("Which number does it
-show?"), and three `choices`. Poll it with `owner_asks`. Lay it out as the owner
-ask card: title, detail, caution, question, the three numbers, `Decline`.
-
-`answer_join_ask(ask_id, number, accept) -> JoinAskAnswer`
-
-`accept` with the picked number: a right number opens the chip prompt for
-exactly that device's `Enrol` (the prompt is the core's "Add ... as one of your
-devices"); a wrong number declines it, with no prompt. `accept` false declines,
-with no prompt. Results: `Approved`, `Declined`, `WrongNumber`, `Gone` (no
-longer open). Show `line` word for word. Blocking: call it off the UI thread.
-There is no default yes: only a tap on a number followed by the fingerprint
-approves.
-
-`answer_owner(device_pub, yes) -> OwnerAnswer`
-
-The person's answer to `owner_consent`, bound to the join it was asked about
-by that join result's `device_pub`. Yes records the held inviter, so the
-device may take that owner's mesh once the owner enrols it; no forgets it.
-Returns what the answer did: `Recorded`, `AlreadyRecorded` (an earlier yes
-stands; this answer changed nothing), `Declined`, or `NothingWaiting`, so the
-app's result line is always true. The app defaults to no: leaving the
-question unanswered answers no.
+There is no second question on the joining side: `answer_owner`, `pending_owner_consent`, `OwnerAnswer` and `PendingOwnerConsent` are gone, and so is `JoinResult.owner_consent` (replaced by the information line `joining_line`).
 
 This phone's security chip as an owner key:
 
@@ -396,7 +365,7 @@ owner key per device) or `NotCounting` (removed, or this phone was cut off).
 `owner_key_enrol(public_key, recovery_words) -> OwnerKeyReceipt`
 
 Records `CredAdd { kind: Passkey, label: "Phone security chip", held_on: this
-phone }` (rank 2), signed by the recovery phrase as `tunlion owner add-passkey`
+phone }` (rank 2), signed by the recovery phrase as `tunlion owner add --passkey`
 requires for a key held elsewhere, then the key's own declaration, signed by
 the chip through the signer (the one biometric). The words are checked against
 the mesh's genesis before any prompt (`PhraseMismatch`). The app checks the
@@ -504,7 +473,7 @@ daemon) serves the claim itself. Blocking; call it off the UI thread.
 
 | `JoinCodeKind` | CLI | default length | the token |
 |---|---|---|---|
-| `OwnDevice` | `add --for device` (#1082) | 30 days | the owner's own device: the joiner is asked, in the core's words, whether it joins as one of the owner's devices (`JoinResult.owner_consent` on a Core joiner) |
+| `OwnDevice` | `add --for device` (#1082) | 30 days | the owner's own device: the owner's "Add it?" is the one yes; the joiner is told whose devices it joins (`JoinResult.joining_line` on a Core joiner) |
 | `Person` | `add --for person` | 1 hour | kind `person` is signed in: the joiner is never asked to hand over control |
 | `JoinKey` | main menu `An unattended device` (`add --for runner`; not a `tlk_` join key, which `join-key create` makes) | 1 hour | ephemeral, for any device; one box unless `reuse` says more |
 
@@ -631,6 +600,27 @@ profile are listed in `docs/engine-driver.md`.
 Lookups use the petname (`verified_name`), never the broadcast display name. A
 signaling close is current only when it carries the live client id and the same
 link generation.
+
+## Android VPN (VpnService)
+
+The Core owns the VPN's routing, DNS and exit-node decisions; the app supplies
+only the platform facts. `vpn_plan()` returns the `VpnPlan` for
+`VpnService.Builder`: the device's overlay addresses, routes (the tunlion overlay
+prefixes by default), the resolver on the overlay (`RESPONDER_V6`) and search
+domains, plus the exit-node choice and known devices. `vpn_set_exit_node(name)`
+adds `0.0.0.0/0` and `::/0` through `l3::exit_route`; passing `None` removes
+them. `vpn_install_tun(fd, upstream_dns)` hands the Core the descriptor from
+`VpnService.Builder.establish()` and the phone's current upstream resolvers; the
+Core adopts it as the platform TUN (`filament_peerloop::l3::tun::android`), so
+the one `overlay_mode` decision reports kernel while the VPN is up. The app
+calls `vpn_replace_tun(fd)` with a newly established descriptor after applying
+an updated plan (exit node on or off) and `vpn_clear_tun()` when turning off.
+
+The VPN interface gives the responder as its DNS server and `b.<mesh>` as a
+search domain. Mesh names are answered locally; other names are forwarded to
+the upstream resolvers over the app's own sockets, which the VPN excludes with
+`addDisallowedApplication(packageName)` so tunlion's links and upstream DNS
+never loop through the tunnel.
 
 ## What a caller must not do
 

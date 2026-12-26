@@ -10,7 +10,8 @@
 //! WHAT IS NOT HERE: nothing. Every `ReqKind` payload is plain data (`String`,
 //! `u16`, `u64`, `bool`), so no CLI type (`Conn`, `Link`, `DaemonMounts`, a path
 //! type) crosses the crate boundary. `Req` holds only the kind and a
-//! `tokio::net::UnixStream`.
+//! [`ControlStream`] (a unix socket or a Windows named pipe; see
+//! `tunlion_client::transport`).
 //!
 //! WIRE SHAPE: these types are NOT serialized. There is no serde derive here and
 //! there never was; the control protocol is one hand-written JSON request line
@@ -20,13 +21,13 @@
 //! before the move. Moving a type that never touches the wire cannot change it.
 
 use serde_json::Value;
-#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
+pub use tunlion_client::ControlStream;
 
 /// What a warm-reuse client is asking the daemon to do over its warm link.
 #[derive(Clone)]
 pub enum ReqKind {
-    /// Open one raw L2 stream to `peer`'s localhost:`rport` (netcat/ssh/forward).
+    /// Open one raw L2 stream to `peer`'s localhost:`rport` (nc/ssh/forward).
     Open { peer: String, rport: u16 },
     /// Dial `peer`'s OVERLAY address:`port` over L3 (reaches an `expose`d overlay
     /// service; the daemon resolves the peer to its verified overlay addr). The
@@ -39,7 +40,24 @@ pub enum ReqKind {
     /// `keep`: the client NAMED this session (`TUNLION_SHELL_SESSION`) so a
     /// later run can pick it up. When such a client goes away the bridge
     /// DETACHES the remote session instead of ending it (#927).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool },
+    /// `resume_from`: a reattach of `session` by a client that already showed
+    /// that many bytes of it (resume-only, the replay starts there).
+    Pty {
+        peer: String,
+        session: String,
+        cols: u16,
+        rows: u16,
+        term: String,
+        cmd: String,
+        ask: Option<crate::consent::Ask>,
+        keep: bool,
+        account: Option<String>,
+        resume_from: Option<u64>,
+        /// When the daemon stops holding this request for a replacement link
+        /// still connecting (set by the daemon the first time it holds it; a
+        /// client never sends it).
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.
@@ -66,6 +84,12 @@ pub enum ReqKind {
         /// The asker chose to ask for access if it is refused (`--request`,
         /// the ask line). Carried on the `exec-open` as `ask`.
         ask: Option<crate::consent::Ask>,
+        /// The account asked for (`account@device`); the acceptor decides.
+        account: Option<String>,
+        /// When the daemon stops holding this request for a link that is
+        /// still in flight (set by the daemon the first time it holds it; a
+        /// client never sends it).
+        hold_until: Option<filament_transport::clock::Instant>,
     },
     /// Carry a one-shot `send` over the daemon's existing direct link to `peer`
     /// (see `l2::warm_send`). `ids` are the transfer ids the client will offer;
@@ -76,7 +100,25 @@ pub enum ReqKind {
     /// `any`: also accept a held link that is not direct (a relayed one). Sent
     /// only to resume a send whose warm link died, when the daemon's repaired
     /// link is what reaches the device now.
-    SendLink { peer: String, ids: Vec<String>, any: bool },
+    SendLink {
+        peer: String,
+        ids: Vec<String>,
+        any: bool,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it).
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
+    /// ONE stream to a member over the daemon's link, for every verb that
+    /// opens a stream the acceptor answers with an `*-open-ack` (`mount-open`,
+    /// `sync-open`, ...). `open` is the open frame without its `sid`: the
+    /// daemon allocates the sid, sends it, waits for the answer and replies
+    /// `{ok:true, ack}` (or `{ok:false, err}` with `refused: <reason>` when
+    /// the peer refused), then reads ONE line from the client (`{}` or
+    /// `{"control": {...}}`, a frame to send once the ack is in) and bridges
+    /// the raw bytes both ways. A member has no cold dial: this is how it is
+    /// reached.
+    Stream { peer: String, open: serde_json::Value },
     /// Run the ssh `shell-bootstrap` over the daemon's warm link instead of a
     /// fresh cold establish: return `peer`'s ssh host keys + login. Nothing is
     /// installed on the peer. The reply is deferred (it awaits the
@@ -84,7 +126,7 @@ pub enum ReqKind {
     /// than answering inline. `ssh_port` is the port `tunlion ssh` will dial
     /// on the peer's loopback, so the peer can report whether an sshd is
     /// actually listening there (else ssh would fail blindly).
-    Bootstrap { peer: String, ssh_port: u16 },
+    Bootstrap { peer: String, ssh_port: u16, account: Option<String> },
     /// Report the daemon's live link to `peer` for `tunlion ping`: route,
     /// remote address, RTT, verified name. Answered INLINE (synchronous): all
     /// the facts are local to the daemon (quinn's RTT/addr, the link table), so
@@ -171,6 +213,18 @@ pub enum ReqKind {
 }
 
 impl ReqKind {
+    /// A warm request the daemon holds while the link to its peer is still in
+    /// flight: the peer it is for and its hold deadline. One decision for
+    /// every verb that rides a warm link and has sent nothing yet.
+    pub fn holdable(&mut self) -> Option<(&str, &mut Option<filament_transport::clock::Instant>)> {
+        match self {
+            ReqKind::Pty { peer, hold_until, .. }
+            | ReqKind::Exec { peer, hold_until, .. }
+            | ReqKind::SendLink { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
+            _ => None,
+        }
+    }
+
     /// The request's name, for labelling which control request the daemon
     /// loop is handling (the test-hooks loop budget). Exhaustive on purpose.
     pub fn kind(&self) -> &'static str {
@@ -178,6 +232,7 @@ impl ReqKind {
             ReqKind::Open { .. } => "Open",
             ReqKind::Dial { .. } => "Dial",
             ReqKind::Pty { .. } => "Pty",
+            ReqKind::Stream { .. } => "Stream",
             ReqKind::Resize { .. } => "Resize",
             ReqKind::WarmPtyReason { .. } => "WarmPtyReason",
             ReqKind::Exec { .. } => "Exec",
@@ -210,23 +265,21 @@ impl ReqKind {
 /// A parsed request handed to the daemon's event loop, which owns the link
 /// table and the per-peer muxes. The loop dispatches on `kind` and then
 /// `accept()`s (bridging `sock`) or `reject()`s.
-#[cfg(unix)]
 pub struct Req {
     pub kind: ReqKind,
-    pub sock: tokio::net::UnixStream,
+    pub sock: ControlStream,
 }
 
-#[cfg(unix)]
 impl Req {
     /// Confirm the stream is opening; returns the socket for the bridge.
-    pub async fn accept(mut self) -> tokio::net::UnixStream {
+    pub async fn accept(mut self) -> ControlStream {
         let _ = self.sock.write_all(b"{\"ok\":true}\n").await;
         let _ = self.sock.flush().await;
         self.sock
     }
 
     /// [`Req::accept`], with facts beside `ok` (each of `extra`'s fields).
-    pub async fn accept_with(mut self, extra: &Value) -> tokio::net::UnixStream {
+    pub async fn accept_with(mut self, extra: &Value) -> ControlStream {
         let mut v = serde_json::json!({ "ok": true });
         if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
             for (k, x) in e {
@@ -239,8 +292,21 @@ impl Req {
 
     /// Decline (no warm link / not permitted); the client falls back to a
     /// fresh establish. Best-effort; the socket drops on return.
-    pub async fn reject(mut self, err: &str) {
-        let line = serde_json::json!({ "ok": false, "err": err }).to_string();
+    pub async fn reject(self, err: &str) {
+        self.reject_with(serde_json::json!({ "ok": false, "err": err })).await;
+    }
+
+    /// Decline with the peer's refusal: its words (`refused: <words>`) and the
+    /// typed code and name its close frame carried, so the client never reads
+    /// the code back out of the words.
+    pub async fn reject_refused(self, refused: &crate::refusal::Refused) {
+        let mut reply = serde_json::json!({ "ok": false, "err": format!("refused: {}", refused.reason) });
+        refused.annotate(&mut reply);
+        self.reject_with(reply).await;
+    }
+
+    async fn reject_with(mut self, reply: Value) {
+        let line = reply.to_string();
         let _ = self.sock.write_all(line.as_bytes()).await;
         let _ = self.sock.write_all(b"\n").await;
         let _ = self.sock.flush().await;
@@ -255,33 +321,10 @@ impl Req {
 
 /// Write one JSON reply line to a DEFERRED-reply socket (a `Bootstrap` request
 /// whose `sock` the daemon stashed until the peer's ack arrived). Best-effort.
-#[cfg(unix)]
-pub async fn send_reply(sock: &mut tokio::net::UnixStream, v: &Value) {
+pub async fn send_reply(sock: &mut ControlStream, v: &Value) {
     if let Ok(mut line) = serde_json::to_vec(v) {
         line.push(b'\n');
         let _ = sock.write_all(&line).await;
         let _ = sock.flush().await;
-    }
-}
-
-/// Warm-link reuse needs a unix-domain socket, which this platform lacks, so
-/// `Req` is uninhabited: the daemon never spawns `serve`, the channel never
-/// receives, and the fast paths (gated on `cfg(unix)`) never call `try_open`.
-/// Keeping the type lets the daemon loop and handler compile unchanged.
-#[cfg(not(unix))]
-pub enum Req {}
-
-#[cfg(not(unix))]
-impl Req {
-    /// Uninhabited here, so this is never called; it exists so the daemon
-    /// loop's reply to a parked revocation-sync compiles on every target.
-    pub async fn reply(self, _v: &Value) {
-        match self {}
-    }
-
-    /// Uninhabited here, so this is never called; the control loop still names
-    /// the refusal path on every target.
-    pub async fn reject(self, _err: &str) {
-        match self {}
     }
 }

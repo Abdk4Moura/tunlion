@@ -4,7 +4,7 @@
 // is a stand-in with the same shape as the WASM one (K depends on the password
 // and both elements; each side's MAC binds its own fingerprint), so these pin
 // the ceremony's state machine, not the cryptography (the Rust tests do that).
-import { PakeCeremony, resendDelay, PEER_REFUSED } from '../pakePairing.js'
+import { PakeCeremony, resendDelay, PEER_REFUSED, PAKE_VERSION } from '../pakePairing.js'
 
 let ok = true
 const check = (label, cond, detail = '') => {
@@ -250,7 +250,7 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
 // --- a refusal before K changes nothing (no peer could have checked yet) -----
 {
   const r = rig({})
-  r.a.onSignal({ type: 'pake-refused', v: 3, np: r.a.nameplate })
+  r.a.onSignal({ type: 'pake-refused', v: PAKE_VERSION, np: r.a.nameplate })
   check('early: a refusal before K is ignored', !r.a.aborted)
 }
 
@@ -260,7 +260,7 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
   r.run(3000)
   const before = r.a.secret
   check('settled: confirmed first', !!before)
-  r.a.onSignal({ type: 'pake-refused', v: 3, np: r.a.nameplate })
+  r.a.onSignal({ type: 'pake-refused', v: PAKE_VERSION, np: r.a.nameplate })
   r.a.onSignal({ type: 'pake-confirm', v: 2, np: r.a.nameplate, mac: 'x' })
   check('settled: a late refusal or old frame changes nothing', r.a.secret === before && !r.a.aborted)
 }

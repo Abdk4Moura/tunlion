@@ -8,6 +8,7 @@
 # (https://tunlion.autumated.com/install), `tunlion update`, the Homebrew
 # tap, and the winget manifests all consume these exact artifact names:
 #     tunlion-<target>.tar.gz   (unix)   /  tunlion-<target>.zip (windows)
+#     tunlion-android.apk + tunlion-android.apk.sha256
 #     SHA256SUMS
 #
 # Nothing is published under a filament-* name. filament is a separate
@@ -26,6 +27,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NDK_VERSION: "4.1.2"
 
 jobs:
   # The security key helper for the Linux artifact, built on an older glibc
@@ -183,8 +185,158 @@ jobs:
             tunlion-*.zip
           if-no-files-found: error
 
+  android-core:
+    name: android core (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            abi: arm64-v8a
+          - target: x86_64-linux-android
+            abi: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore cargo-ndk
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          if [ "${{ steps.ndk.outputs.cache-hit }}" != true ]; then
+            cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
+          fi
+          command -v cargo-ndk
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-release-core-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-release-core-${{ matrix.target }}-
+      - name: Build the library
+        working-directory: crates/tunlion-core
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-/work/builder/agents/android/tools/sdk/ndk/27.2.12479018}}"
+          cargo ndk --platform 26 -t ${{ matrix.abi }} build --release --locked --lib
+      - name: Stage
+        run: |
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/libtunlion_core.so" out/libtunlion_core.so
+          file out/libtunlion_core.so
+          nm -D out/libtunlion_core.so | grep -q uniffi_tunlion_core_fn_method_coresession_start
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-core-${{ matrix.target }}
+          path: out/libtunlion_core.so
+          if-no-files-found: error
+
+  android-bindings:
+    name: android kotlin bindings
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-release-bindings-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-release-bindings-
+      - name: Build the library for the host
+        working-directory: crates/tunlion-core
+        run: cargo build --release --locked --lib --config 'profile.release.strip=false'
+      - name: Generate the Kotlin bindings
+        working-directory: crates/tunlion-core
+        run: |
+          cargo run --locked --features cli --bin uniffi-bindgen -- \
+            generate --library ../../target/release/libtunlion_core.so \
+            --language kotlin --out-dir kotlin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-kotlin
+          path: crates/tunlion-core/kotlin
+          if-no-files-found: error
+
+  android-release:
+    name: android release APK
+    needs: [android-core, android-bindings]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release-core-aarch64-linux-android
+          path: android/app/src/main/jniLibs/arm64-v8a
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release-core-x86_64-linux-android
+          path: android/app/src/main/jniLibs/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release-kotlin
+          path: android/app/src/main/java
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Decode release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::ANDROID_KEYSTORE_BASE64 secret is not set"; exit 1; }
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          chmod 600 "$RUNNER_TEMP/release.keystore"
+      - name: Build release APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "::error::$name secret is not set"; exit 1; fi
+          done
+          gradle --no-daemon :app:assembleRelease
+      - name: Verify the signed APK
+        run: |
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$apk" || { echo "::error::release build produced no signed app-release.apk"; exit 1; }
+          apksigner="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          "$apksigner" verify --verbose --print-certs "$apk"
+          mkdir -p dist
+          cp "$apk" dist/tunlion-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-apk
+          path: dist/tunlion-android.apk
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, android-release]
     runs-on: ubuntu-latest
     steps:
       # The release job did not check out the repo, because it only ever
@@ -201,12 +353,17 @@ jobs:
           # repo-root file into the working directory, and a bare `tunlion-*`
           # glob would silently include a repo-root file named tunlion-*.
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release-apk
+          path: dist
       - name: Checksums
         run: |
-          (cd dist && sha256sum tunlion-*.tar.gz tunlion-*.zip > SHA256SUMS)
-          cat dist/SHA256SUMS
-      # #151: pin the release asset set to EXACTLY the four platform artifacts
-      # plus SHA256SUMS. cli-v0.7.7 published three repo-root docs under
+          (cd dist && sha256sum tunlion-*.tar.gz tunlion-*.zip tunlion-android.apk > SHA256SUMS)
+          (cd dist && sha256sum tunlion-android.apk > tunlion-android.apk.sha256)
+          cat dist/SHA256SUMS dist/tunlion-android.apk.sha256
+      # #151: pin the release asset set to EXACTLY the four platform artifacts,
+      # the Android APK and its SHA-256, plus SHA256SUMS. cli-v0.7.7 published three repo-root docs under
       # tunlion-*.md because the release job gained a checkout (for
       # changelog-driven notes) and the bare globs widened. This check fails
       # the release on any extra or missing asset.
@@ -218,6 +375,8 @@ jobs:
           subject-path: |
             dist/tunlion-*.tar.gz
             dist/tunlion-*.zip
+            dist/tunlion-android.apk
+            dist/tunlion-android.apk.sha256
             dist/SHA256SUMS
       # WHY THIS EXISTS
       #
@@ -299,4 +458,6 @@ jobs:
           files: |
             dist/tunlion-*.tar.gz
             dist/tunlion-*.zip
+            dist/tunlion-android.apk
+            dist/tunlion-android.apk.sha256
             dist/SHA256SUMS

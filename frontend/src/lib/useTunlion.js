@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
-import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey } from './signalReady.js'
+import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey, setupRetryDelayMs } from './signalReady.js'
 import { createSession } from './session.js'
 import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
 import { api } from './api.js'
@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -35,6 +35,8 @@ import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js
 import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
+import pairWords from './pairWords.json'
+import { pairErrorSentenceIn, pairFailureKey } from './pairWords.js'
 import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
 
 // Deterministic hue so a peer keeps the same color everywhere it appears.
@@ -98,6 +100,8 @@ export function useTunlion() {
   // that needs the channel (claim, create, room switch) waits on it; nothing
   // that a person started may find sigRef empty and silently do nothing.
   const gateRef = useRef(null)
+  const setupFailuresRef = useRef(0) // failed signalling setups on this mount (bounded self-retry)
+  const setupRetryTimerRef = useRef(null)
   if (!gateRef.current) gateRef.current = signalGate()
   const createWaitRef = useRef(null) // an early create in flight (one code per burst of clicks)
   // What an action that got no channel within its budget says: reload when
@@ -353,7 +357,7 @@ export function useTunlion() {
   // (receiveWithCode), secret discarded, link trusted only for this session's
   // incoming transfer. Distinct from a remembered (stored) device.
   const ephemeralAuthRef = useRef(new Set())
-  const [pairStatus, setPairStatus] = useState(null) // 'pairing' | 'paired' | 'refused' | error string
+  const [pairStatus, setPairStatus] = useState(null) // 'pairing' | 'paired' | 'refused' | error string | { failure, text } for a refused code
   // Temporary access redeemed by code: { peerId, name, phase, reason, scope,
   // shell, lifetime } from the TemporaryGuest on that link, or null.
   const [temporaryAccess, setTemporaryAccess] = useState(null)
@@ -460,7 +464,7 @@ export function useTunlion() {
         for (const [oldId, oldLink] of [...linksRef.current]) {
           if (oldId !== id && oldLink.peerUid === uid) {
             linksRef.current.delete(oldId)
-            oldLink.close()
+            oldLink.close('rebuild-replaces-old-link')
             removePeer(oldId)
             attemptsRef.current.delete(oldId)
             relayedRef.current.delete(oldId)
@@ -660,7 +664,7 @@ export function useTunlion() {
           relayedRef.current.set(id, (relayedRef.current.get(id) || 0) + 1)
           log.info('rtc: persistent stall, rebuilding relay-preferred (auto-relay fallback)', id.slice(-6))
           linksRef.current.delete(id)
-          link.close()
+          link.close('stall-escalate-relay')
           makeLinkRef.current?.({ id, name, uid, relayOnly: true })
         },
         // The peer rebuilt its peer connection (its answer carries a new pc
@@ -670,8 +674,10 @@ export function useTunlion() {
         // Budgeted (decideRotation): past it the peer fails.
         onRotated: () => {
           if (linksRef.current.get(id) !== link) return
+          log.debug('rtc: peer answered from a rebuilt connection, replacing the link', id.slice(-6))
+          tel('link-rotated', { peer: id.slice(-6) })
           linksRef.current.delete(id)
-          link.close()
+          link.close('link-rotated')
           applyRotation({
             store: rotationsRef.current,
             id,
@@ -684,8 +690,9 @@ export function useTunlion() {
           })
         },
         onStuck: () => {
+          log.debug('rtc: link never connected within the watchdog, rebuilding', id.slice(-6), relayOnly ? '(relay)' : '(direct)')
           linksRef.current.delete(id)
-          link.close()
+          link.close('never-connected')
           const n = (attemptsRef.current.get(id) || 0) + 1
           attemptsRef.current.set(id, n)
           // Decision in net/app/recovery.js; the hook owns the rebuild + timer.
@@ -693,9 +700,15 @@ export function useTunlion() {
             attempts: n,
             visible: document.visibilityState === 'visible',
             secondWindUsed: !!attemptsRef.current.get(id + ':sw'),
+            relayAvailable: hasRelayServer(cfgRef.current?.iceServers),
+            onRelay: !!relayOnly,
           })
-          if (d.action === 'retry') {
-            makeLinkRef.current?.({ id, name, uid })
+          if (d.action === 'retry' || d.action === 'retry-relay') {
+            // A link that never connected goes direct, then relay: a retry
+            // after the relay stays on it.
+            const toRelay = d.action === 'retry-relay' || !!relayOnly
+            if (toRelay) tel('stuck-relay', { peer: id.slice(-6), attempts: n })
+            makeLinkRef.current?.({ id, name, uid, relayOnly: toRelay })
             return
           }
           updatePeer(id, { status: 'failed' })
@@ -819,7 +832,7 @@ export function useTunlion() {
         }
         for (const pid of verdict.drops) {
           tel('digest-drop', { peer: pid.slice(-6) })
-          linksRef.current.get(pid)?.close()
+          linksRef.current.get(pid)?.close('digest-drop')
           linksRef.current.delete(pid)
           removePeer(pid)
           setPendingKeeps((prev) => prev.filter((k) => k.peerId !== pid))
@@ -846,7 +859,7 @@ export function useTunlion() {
           // connected link; only rebuild dead ones. (The remote's sid is the
           // map key and is unaffected by OUR reconnect, so no re-key needed.)
           if (l.pc?.connectionState === 'connected') continue
-          l.close()
+          l.close('welcome-link-not-connected')
           linksRef.current.delete(pid)
           removePeer(pid)
         }
@@ -898,8 +911,16 @@ export function useTunlion() {
           pakeLeftRef.current = gone
           tel('pake-peer-left-grace', { peer: id.slice(-6) })
         }
+        const leaver = linksRef.current.get(id)
+        if (decideOnPeerLeft(leaver) === 'keep') {
+          // Signalling and the data channel are independent: the link carries on
+          // and ends by its own liveness if the peer is really gone.
+          log.debug('rtc: signalling says the peer left but its data link is live, keeping it', id.slice(-6))
+          tel('peer-left-kept', { peer: id.slice(-6) })
+          return
+        }
         provenRef.current.delete(id)
-        linksRef.current.get(id)?.close()
+        leaver?.close('peer-left')
         linksRef.current.delete(id)
         removePeer(id)
         setPendingKeeps((prev) => prev.filter((k) => k.peerId !== id)) // moot now (C27)
@@ -928,7 +949,7 @@ export function useTunlion() {
         }
         supersededRef.current = true
         tel('session-superseded', {})
-        for (const link of linksRef.current.values()) link.close()
+        for (const link of linksRef.current.values()) link.close('session-superseded')
         linksRef.current.clear()
         setPeers([])
         setPendingKeeps([])
@@ -968,7 +989,7 @@ export function useTunlion() {
         expectedSecretRef.current.delete(id)
         const l = linksRef.current.get(id)
         if (l) {
-          l.close()
+          l.close('known-peer-left')
           linksRef.current.delete(id)
           removePeer(id)
         }
@@ -1063,18 +1084,7 @@ export function useTunlion() {
         // Only translate CLAIM failures (we typed a code) into user-facing
         // status. A create-side collision ('taken') is handled by generateCode's
         // own retry and must not flash an error here.
-        if (error === 'invalid') {
-          if (why === 'bad-nameplate') {
-            setPairStatus('that code is not valid. Check it and re-enter it (a full code looks like brave-otter-ruby-3141)')
-          } else if (why === 'sender-gone') {
-            setPairStatus('the other device left before you paired. Ask them to create a fresh code, then try again')
-          } else {
-            // 'unknown': never existed / expired / already used.
-            setPairStatus('that code did not work. It may be mistyped, expired, or already used. Ask for a fresh code and try again.')
-          }
-        } else if (error === 'slow-down') {
-          setPairStatus('too many attempts. Wait a moment and try again')
-        }
+        if (error !== 'taken') setPairStatus({ failure: pairFailureKey(error, why), text: pairErrorSentenceIn(pairWords.words, error, why) })
         setRoomCode(null)
         setRoomScope((s) => (s === 'code' ? prevScopeRef.current || 'auto' : s))
       })
@@ -1125,12 +1135,27 @@ export function useTunlion() {
         // a second channel on this page would fight the first.
         if (run.built) gateRef.current.setSetup(null)
         gateRef.current.setupFailed(e)
+        // Nobody may be acting on this page (a room URL opened and left), so a
+        // failed first fetch (a network change, a server restart) is retried by
+        // the page itself, bounded. A run that already built its channel is
+        // final: only a reload helps.
+        const wait = run.built ? null : setupRetryDelayMs(setupFailuresRef.current++)
+        if (wait != null) {
+          log.info('signalling setup will be retried in', wait, 'ms')
+          setupRetryTimerRef.current = setTimeout(() => {
+            setupRetryTimerRef.current = null
+            if (!cancelled) gateRef.current.current() // a failed latch is replaced and the setup re-run
+          }, wait)
+        }
       })
     }
     gateRef.current.setSetup(runSetup)
     runSetup()
     return () => {
       cancelled = true
+      clearTimeout(setupRetryTimerRef.current)
+      setupRetryTimerRef.current = null
+      setupFailuresRef.current = 0
       sessionRef.current?.stop() // clear the 5s loop (HMR/unmount leak otherwise)
       if (pakeTickRef.current) clearInterval(pakeTickRef.current)
       pakeTickRef.current = null
@@ -1138,7 +1163,7 @@ export function useTunlion() {
       // A remount (dev StrictMode, HMR) builds a new channel: a ready or failed
       // latch is replaced; a pending one carries its queued claim over.
       gateRef.current.reset()
-      linksRef.current.forEach((l) => l.close())
+      linksRef.current.forEach((l) => l.close('effect-cleanup'))
       linksRef.current.clear()
     }
   }, [makeLink, removePeer, subscribeKnown])
@@ -1188,9 +1213,13 @@ export function useTunlion() {
   // waiting for it), so a missing one is a bug that throws, never a no-op.
   const rejoin = useCallback((newRoomId, scope) => {
     const sig = sigRef.current
-    linksRef.current.forEach((l) => l.close())
-    linksRef.current.clear()
-    setPeers([])
+    // Room peers go; a remembered device's link does not depend on the room.
+    const { close, keep } = decideRoomSwitchLinks({ linkIds: [...linksRef.current.keys()], knownIds: [...expectedSecretRef.current.keys()] })
+    for (const id of close) {
+      linksRef.current.get(id)?.close('room-switch')
+      linksRef.current.delete(id)
+    }
+    setPeers((ps) => ps.filter((p) => keep.includes(p.id)))
     setConnected(false)
     sig.leave()
     setRoomId(newRoomId)
@@ -1422,7 +1451,7 @@ export function useTunlion() {
     ephemeralAuthRef.current.delete(peerId)
     setPendingPakeKeep((prev) => prev.filter((k) => k.peerId !== peerId))
     const link = linksRef.current.get(peerId)
-    if (link) { try { link.close() } catch {} linksRef.current.delete(peerId) }
+    if (link) { try { link.close('peer-version-refused') } catch {} linksRef.current.delete(peerId) }
     removePeer(peerId)
     setPairStatus(versionStatus(which))
   }
@@ -1803,7 +1832,7 @@ export function useTunlion() {
         if (shouldRebuildLink(st)) {
           tel('refocus-revive', { peer: id.slice(-6), was: st })
           const { name, peerUid } = { name: link.name, peerUid: link.peerUid }
-          link.close()
+          link.close('refocus-revive')
           linksRef.current.delete(id)
           makeLinkRef.current?.({ id, name, uid: peerUid })
         }
@@ -1856,7 +1885,7 @@ export function useTunlion() {
       pageHiddenRef.current = true
       if (recoverTimer) { clearTimeout(recoverTimer); recoverTimer = null }
       for (const link of linksRef.current.values()) {
-        try { link.close() } catch {}
+        try { link.close('pagehide') } catch {}
       }
       linksRef.current.clear()
       setPeers([]) // those links are gone; a bfcache restore repopulates from the roster

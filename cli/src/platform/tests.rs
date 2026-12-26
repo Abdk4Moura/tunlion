@@ -72,6 +72,36 @@ fn mode_tmp(name: &str) -> PathBuf {
     d
 }
 
+/// The read sockets a request tries: an explicit config directory never falls
+/// back to the system service's socket, while the default directory does.
+#[test]
+fn read_sockets_with_an_explicit_config_never_falls_back_to_the_system_socket() {
+    use tunlion_client::Peer;
+    let control = Path::new("/tmp/cfg/control.sock");
+    let runtime = std::ffi::OsStr::new("/run/tunlion");
+
+    let explicit = read_sockets(control, Some(runtime), true);
+    assert_eq!(
+        explicit,
+        vec![
+            (PathBuf::from("/tmp/cfg/control.sock"), Peer::SameUser),
+            (PathBuf::from("/tmp/cfg/read.sock"), Peer::AnyUser),
+        ],
+        "an explicit config directory reads only its own sockets"
+    );
+
+    let default = read_sockets(control, None, false);
+    assert_eq!(
+        default.iter().map(|(p, _)| p.as_path()).collect::<Vec<_>>(),
+        vec![
+            control,
+            Path::new("/tmp/cfg/read.sock"),
+            Path::new(crate::platform::control::SYSTEM_READ_SOCKET),
+        ],
+        "the default config directory also tries the system read socket"
+    );
+}
+
 /// The inbox peers write into is owner-only, and content directories are
 /// never world-writable, whatever the umask (it can only remove bits from
 /// the explicit modes, so these hold under umask 0 as well).
@@ -566,6 +596,14 @@ fn exec_as_user_argv_drops_through_runuser_on_unix() {
     assert_eq!(pty[0], argv[0]);
 }
 
+/// The PTY drop reads the account as a name, never an option: `--` precedes it.
+#[cfg(unix)]
+#[test]
+fn the_pty_drop_puts_the_account_after_double_dash() {
+    let (pty, _) = Paths::shell_argv(Some("bash"), None, Some("nobody"));
+    assert_eq!(pty, vec!["runuser", "-l", "--", "nobody"]);
+}
+
 /// A shell program path with a space in it (every Windows default under
 /// `C:\Program Files`) stays one argv element; a value with arguments is
 /// still split.
@@ -668,7 +706,7 @@ fn the_config_dir_is_tunlion_and_never_the_filament_dir() {
     let work = std::env::temp_dir().join(format!("tl-cfg-{uid}"));
     let home = work.join("home");
     let other = home.join(".config").join("filament");
-    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(other.join("access")).unwrap();
     std::fs::write(other.join("access/owner-device.pkcs8"), b"filament's key").unwrap();
 
     let _guard = crate::tests::lock_test_config();
@@ -878,3 +916,16 @@ mod hostile_env_tests {
     }
 }
 
+
+/// A child killed by a signal has no exit code; a shell's `kill` is only a
+/// signal exit on Unix (on Windows it is an ordinary exit status), so the
+/// check lives here, in the adapter.
+#[cfg(unix)]
+#[test]
+fn a_child_killed_by_a_signal_has_no_exit_code() {
+    let mut child = super::command("sh")
+        .args(["-c", "kill -9 $$"])
+        .spawn()
+        .unwrap();
+    assert_eq!(crate::status_cmd::exit_code_of(&mut child), None);
+}

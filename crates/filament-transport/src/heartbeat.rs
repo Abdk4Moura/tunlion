@@ -2,6 +2,66 @@
 //! carrier. In QUIC, version 15 in the first nibble distinguishes this framing
 //! from IPv4 and IPv6 datagrams.
 
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+/// How long a peer's receive loop may go without a pass before its transport
+/// stops answering heartbeats. A heartbeat is answered inside the transport,
+/// on a task of its own, so a daemon whose loop is wedged (a lock held across
+/// an await, a blocked store read) would otherwise keep acking and read Up
+/// for as long as its process lives. Under the registry's first-miss deadline
+/// (6 s), so a wedge reads Suspect within one probe interval.
+pub const LOOP_ANSWER_BOUND_MS: u64 = 4_000;
+
+/// The last pass of the receive loop that owns a transport, shared with the
+/// task that answers its heartbeats. Never stamped (a fixture, a process with
+/// no loop of its own) answers always; once the loop stamps it, the answer
+/// means "the daemon behind this transport is making progress".
+#[derive(Clone, Debug, Default)]
+pub struct LoopProgress(Arc<AtomicU64>);
+
+impl LoopProgress {
+    /// The loop made a pass at `now_ms` (stored +1, so 0 stays "never").
+    pub fn note_at(&self, now_ms: u64) {
+        self.0.store(now_ms.saturating_add(1), Ordering::Relaxed);
+    }
+
+    pub fn note(&self) {
+        self.note_at(crate::clock::now_ms());
+    }
+
+    /// May a heartbeat be answered at `now_ms`?
+    pub fn answers_at(&self, now_ms: u64) -> bool {
+        match self.0.load(Ordering::Relaxed) {
+            0 => true,
+            stamped => now_ms.saturating_sub(stamped - 1) < LOOP_ANSWER_BOUND_MS,
+        }
+    }
+
+    pub fn answers(&self) -> bool {
+        self.answers_at(crate::clock::now_ms())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_heartbeat_is_answered_only_while_the_loop_makes_progress() {
+    let p = LoopProgress::default();
+    assert!(p.answers_at(1_000_000), "a loop that never stamped always answers (a fixture, a command)");
+    p.note_at(10_000);
+    assert!(p.answers_at(10_000));
+    assert!(p.answers_at(10_000 + LOOP_ANSWER_BOUND_MS - 1));
+    assert!(!p.answers_at(10_000 + LOOP_ANSWER_BOUND_MS), "a stalled loop's transport must not ack");
+    p.note_at(20_000);
+    assert!(p.answers_at(20_001), "a pass makes it answer again");
+    // Time zero is a stamp, not 'never'.
+    let z = LoopProgress::default();
+    z.note_at(0);
+    assert!(!z.answers_at(LOOP_ANSWER_BOUND_MS));
+}
+
 const MAGIC: [u8; 5] = [0xff, b'T', b'L', b'H', 1];
 pub(crate) const LEN: usize = MAGIC.len() + 1 + 8;
 

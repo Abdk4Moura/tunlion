@@ -51,9 +51,9 @@ for h in "$A" "$B"; do
 done
 
 bold "1. A: a new identity, kernel L3, two listeners (8766 private, 8767 shared)"
-on "$A" "$(T init --yes --name demo-a --recovery-file $W/rec.txt) | tail -1; $(T set l3-mode kernel) | tail -1"
+on "$A" "$(T setup --posture files --primary-device --yes --name demo-a --phrase-out $W/rec.txt) | tail -1; $(T set l3-mode kernel) | tail -1"
 on "$A" "cd $W && (setsid nohup python3 -m http.server 8766 --bind :: >$W/private.log 2>&1 </dev/null &) ; mkdir -p $W/shared && cd $W/shared && echo shared-ok >index.html && (setsid nohup python3 -m http.server 8768 --bind 127.0.0.1 >$W/shared.log 2>&1 </dev/null &); echo listeners up"
-on "$A" "$(T expose 8767 --to 127.0.0.1:8768 --peer all) | tail -1"
+on "$A" "$(T expose 8767 --to 127.0.0.1:8768 --peer mine) | tail -1"
 on "$A" "setsid nohup $(T up --dir $W/drop) >$W/up.log 2>&1 </dev/null & echo daemon started"
 for _ in $(seq 1 45); do
   st=$(on "$A" "$(T addr --json)" | python3 -c 'import json,sys
@@ -68,7 +68,7 @@ read -r _ _ AV4 AV6 <<<"$st"
 [ -n "${AV6:-}" ] && [ "$AV6" != None ] && ok "A ready, kernel L3, overlay $AV4 / $AV6" || { bad "A never became ready: $st"; exit 1; }
 
 bold "2. B joins A's fleet and brings its own kernel L3 up"
-on "$A" "$(T add --for device --name demo-b --expires 2h --out $W/inv.key --yes) | tail -1; sudo cat $W/inv.key" | tail -1 >/dev/null
+on "$A" "$(T add --for demo-b --expires 2h --out $W/inv.key --yes) | tail -1; sudo cat $W/inv.key" | tail -1 >/dev/null
 INV=$(on "$A" "sudo base64 -w0 $W/inv.key")
 on "$B" "echo $INV | base64 -d > $W/inv.key && chmod 600 $W/inv.key && sudo chown root $W/inv.key && $(T join --invite-file $W/inv.key --name demo-b --yes) 2>&1 | tail -2; $(T set l3-mode kernel) | tail -1"
 on "$B" "setsid nohup $(T up --dir $W/drop) >$W/up.log 2>&1 </dev/null & echo daemon started"

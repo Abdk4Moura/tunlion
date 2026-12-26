@@ -1,4 +1,6 @@
-//! Make-before-break promotion of a serving WebRTC link to direct QUIC.
+//! Make-before-break promotion of a serving WebRTC link to direct QUIC, and
+//! the same frame-boundary move for a send riding a relayed link when it
+//! upgrades to direct (`l2::warm_send::hand_off_sessions`).
 //!
 //! After a one-time code's PAKE confirms, both ends hold an authenticated
 //! WebRTC link and race direct QUIC keyed by the ceremony secret. The link that
@@ -164,6 +166,9 @@ impl Transport for HandoffTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         self.current().send_control(msg).await
     }
+    async fn send_control_wait(&self, msg: &Value) -> Result<()> {
+        self.current().send_control_wait(msg).await
+    }
     async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
         let _frame = self.frames.read().await;
         self.current().send_frame(sid, offset, payload).await
@@ -206,6 +211,9 @@ impl Transport for HandoffTransport {
 
     fn take_heartbeat_ack(&self) -> Option<filament_transport::heartbeat::HeartbeatAck> {
         self.current().take_heartbeat_ack()
+    }
+    fn note_loop_progress(&self) {
+        self.current().note_loop_progress()
     }
     fn supports_datagrams(&self) -> bool {
         self.current().supports_datagrams()
@@ -257,6 +265,9 @@ impl Transport for HandoffTransport {
     fn channel_binding(&self) -> Option<Vec<u8>> {
         self.current().channel_binding()
     }
+    fn proof_exporter(&self) -> Option<Vec<u8>> {
+        self.current().proof_exporter()
+    }
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.current().remote_addr()
     }
@@ -271,6 +282,15 @@ impl Transport for HandoffTransport {
     }
     fn has_flowed(&self) -> bool {
         self.current().has_flowed()
+    }
+    fn relayed(&self) -> bool {
+        self.current().relayed()
+    }
+    fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
+        self.current().relay_allocation()
+    }
+    fn check_path(&self) {
+        self.current().check_path()
     }
 }
 

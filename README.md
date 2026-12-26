@@ -122,6 +122,7 @@ tunlion receive clever-lynx-63      # or open the browser app
 
 # Run as an always-on background service
 tunlion up --install
+tunlion restart                    # after replacing the binary: same mode, new pid and version
 
 # Guided local tour (nothing leaves your machine)
 tunlion demo

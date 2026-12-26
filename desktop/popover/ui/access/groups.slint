@@ -1,0 +1,393 @@
+// Groups (brief 7.4): members, the rules that name the group, Add and
+// Remove; @default and @all read-only, with how they are computed. And
+// Create a group: a name and its first device.
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList, TextField, Choice } from "@tunlion";
+import { Access } from "model.slint";
+import { RuleLine, SaidLine, Hairline, ChangeBox } from "parts.slint";
+
+// The groups, as a row of tabs.
+component Tabs inherits HorizontalLayout {
+    spacing: Space.s4;
+    alignment: start;
+    for t[i] in Access.group-tabs: Rectangle {
+        height: 26px;
+        width: label.preferred-width + 2 * Space.s12;
+        border-radius: Radius.control;
+        border-width: 1px;
+        border-color: i == Access.group ? Theme.ink : Theme.rule;
+        background: i == Access.group ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
+        accessible-role: tab;
+        accessible-label: t.label;
+        accessible-item-selected: i == Access.group;
+        accessible-action-default => {
+            Access.pick-group(i);
+        }
+        label := Text {
+            text: t.label;
+            font-weight: i == Access.group ? 600 : 400;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                fs.focus();
+                Access.pick-group(i);
+            }
+        }
+        fs := FocusScope {
+            focus-on-click: false;
+            key-pressed(e) => {
+                if (e.text == " " || e.text == "\n") {
+                    Access.pick-group(i);
+                    return accept;
+                }
+                if (e.text == Key.RightArrow && i + 1 < Access.group-tabs.length) {
+                    Access.pick-group(i + 1);
+                    return accept;
+                }
+                if (e.text == Key.LeftArrow && i > 0) {
+                    Access.pick-group(i - 1);
+                    return accept;
+                }
+                reject
+            }
+        }
+        if fs.has-focus: Rectangle {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: Radius.control + 3px;
+            border-width: 2px;
+            border-color: Theme.ink;
+        }
+    }
+}
+
+// A member's name: it opens that device's page (click, Space or Return).
+component MemberName inherits Rectangle {
+    in property <string> name;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: "Open " + root.name;
+    accessible-action-default => {
+        Access.open-device(root.name);
+    }
+    HorizontalLayout {
+        alignment: start;
+        t := Text {
+            text: root.name;
+            color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height + t.preferred-height) / 2;
+        width: t.preferred-width;
+        height: 1px;
+        background: ta.has-hover ? Theme.ink : transparent;
+    }
+    ta := TouchArea {
+        width: t.preferred-width;
+        x: 0;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            Access.open-device(root.name);
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                Access.open-device(root.name);
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        x: -3px;
+        y: (parent.height - t.preferred-height) / 2 - 3px;
+        width: t.preferred-width + 6px;
+        height: t.preferred-height + 6px;
+        border-radius: Radius.control;
+        border-width: 2px;
+        border-color: Theme.ink;
+    }
+}
+
+export component GroupsPage inherits VerticalLayout {
+    spacing: Space.s4;
+    HorizontalLayout {
+        spacing: Space.s8;
+        VerticalLayout {
+            spacing: Space.s4;
+            horizontal-stretch: 1;
+            Text {
+                text: "Groups and device access";
+                font-size: TypeSize.display;
+                font-weight: 650;
+                color: Theme.ink;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                text: "Edit group membership and see what changes before saving. Computed sets like @default update automatically.";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                wrap: word-wrap;
+            }
+        }
+        if Access.live && !Access.creating: VerticalLayout {
+            alignment: start;
+            Button {
+                text: "Create a group";
+                clicked => {
+                    Access.creating = true;
+                    Access.adding = false;
+                }
+            }
+        }
+    }
+    SaidLine { }
+    if !Access.live: Text {
+        text: Access.missing;
+        color: Theme.sub;
+        wrap: word-wrap;
+    }
+    // Create a group: its name and a first device, then the effect.
+    if Access.creating: Rectangle {
+        border-radius: Radius.card;
+        border-width: 1px;
+        border-color: Theme.rule;
+        background: Theme.surf;
+        accessible-role: AccessibleRole.groupbox;
+        accessible-label: "Create a group";
+        VerticalLayout {
+            padding: Space.s16;
+            spacing: Space.s8;
+            Text {
+                text: "Create a group";
+                font-size: TypeSize.heading;
+                font-weight: 650;
+                color: Theme.ink;
+            }
+            Text {
+                text: "A group is made when its first device joins it.";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+            }
+            TextField {
+                text <=> Access.new-name;
+                placeholder: "Group name, like laptops";
+                spoken: "Group name";
+                edited(t) => {
+                    Access.new-edited(t);
+                }
+            }
+            if Access.new-problem != "": Text {
+                text: Access.new-problem;
+                font-size: TypeSize.small;
+                color: Theme.bad;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                text: "First device";
+                font-size: TypeSize.label;
+                font-weight: 600;
+                color: Theme.sub;
+            }
+            SelectList {
+                choices: Access.new-choices;
+                picked: Access.new-pick;
+                spoken: "First device";
+                chosen(i) => {
+                    Access.new-device(i);
+                }
+            }
+            if Access.change-at == "create": ChangeBox { }
+            if Access.change-at != "create": HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        Access.creating = false;
+                        Access.cancel-change();
+                    }
+                }
+            }
+        }
+    }
+    if Access.live: VerticalLayout {
+        padding-top: Space.s12;
+        spacing: Space.s8;
+        Tabs { }
+        HorizontalLayout {
+            padding-top: Space.s8;
+            spacing: Space.s8;
+            alignment: start;
+            Text {
+                text: Access.group-name;
+                font-size: TypeSize.title;
+                font-weight: 650;
+                color: Theme.ink;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            if Access.group-fixed: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 18px;
+                    width: ro.preferred-width + 2 * Space.s4;
+                    border-radius: Radius.badge;
+                    border-width: 1px;
+                    border-color: Theme.rule;
+                    ro := Text {
+                        text: "read-only";
+                        font-size: TypeSize.label;
+                        color: Theme.sub;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+        // Rename: a name you make, by the group's id; a disputed name
+        // ("alpha / beta") is settled by the same rename.
+        if !Access.group-fixed && !Access.renaming: HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Rename";
+                kind: ButtonKind.quiet;
+                spoken: "Rename " + Access.group-name;
+                clicked => {
+                    Access.renaming = true;
+                }
+            }
+        }
+        if !Access.group-fixed && Access.renaming: VerticalLayout {
+            spacing: Space.s4;
+            HorizontalLayout {
+                spacing: Space.s8;
+                TextField {
+                    placeholder: "New name for " + Access.group-name;
+                    spoken: "New name for " + Access.group-name;
+                    edited(t) => {
+                        Access.rename-edited(t);
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    kind: ButtonKind.quiet;
+                    spoken: "Cancel renaming " + Access.group-name;
+                    clicked => {
+                        Access.renaming = false;
+                        Access.cancel-change();
+                    }
+                }
+            }
+            if Access.rename-problem != "": Text {
+                text: Access.rename-problem;
+                font-size: TypeSize.small;
+                color: Theme.bad;
+                accessible-role: AccessibleRole.text;
+            }
+            if Access.change-at == "rename": ChangeBox { }
+        }
+        Text {
+            text: Access.group-line;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if Access.live: HorizontalLayout {
+        SectionLabel {
+            text: "Members · " + Access.members.length;
+            spoken: "Members of " + Access.group-name + ", " + Access.members.length;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+        if !Access.group-fixed: VerticalLayout {
+            alignment: end;
+            Button {
+                text: "+ Add device";
+                kind: ButtonKind.quiet;
+                spoken: "Add a device to " + Access.group-name;
+                clicked => {
+                    Access.adding = !Access.adding;
+                }
+            }
+        }
+    }
+    if Access.live: Hairline { }
+    if Access.adding && !Access.group-fixed: SelectList {
+        choices: Access.add-choices;
+        picked: -1;
+        spoken: "Add a device to " + Access.group-name;
+        take-focus: true;
+        chosen(i) => {
+            Access.add-member(i);
+        }
+        dismissed => {
+            Access.adding = false;
+        }
+    }
+    if Access.change-at == "group": VerticalLayout {
+        padding-top: Space.s8;
+        padding-bottom: Space.s8;
+        ChangeBox { }
+    }
+    VerticalLayout {
+        accessible-role: list;
+        accessible-label: "Members of " + Access.group-name;
+        for m in Access.members: Rectangle {
+            min-height: 34px;
+            accessible-role: list-item;
+            accessible-label: m.name;
+            HorizontalLayout {
+                MemberName {
+                    name: m.name;
+                }
+                if m.removable: Button {
+                    text: "Remove";
+                    kind: ButtonKind.quiet;
+                    spoken: "Remove " + m.name + " from " + Access.group-name;
+                    enabled: !Access.busy;
+                    clicked => {
+                        Access.remove-member(m.name);
+                    }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.rule;
+            }
+        }
+    }
+    if Access.live && Access.members.length == 0: Text {
+        text: "No device is in " + Access.group-name + " now.";
+        color: Theme.sub;
+    }
+    if Access.live: SectionLabel {
+        text: "Rules naming this group";
+        spoken: "Rules naming " + Access.group-name;
+    }
+    if Access.live: Hairline { }
+    for r in Access.group-rules: RuleLine {
+        rule: r;
+        compact: true;
+    }
+    if Access.live && Access.group-rules.length == 0: Text {
+        text: "No rule names " + Access.group-name + " yet.";
+        color: Theme.sub;
+    }
+}

@@ -154,11 +154,7 @@ pub fn render_empty() -> String {
 
 /// Render the approve guard for deliberate access.
 pub fn render_approve_guard(request_id: u64, cap: &str) -> String {
-    let label = if cap == "shell" {
-        "OWNER-EQUIVALENT shell (can act as you)"
-    } else {
-        cap
-    };
+    let label = filament_peerloop::owner_words::capability_name(cap);
     format!(
         "{err} request {request_id} asks for {label}, which is deliberate access. Name it and bound it:\n  {fix}",
         err = ui::paint(Tone::Err, ui::glyph_err()),
@@ -167,7 +163,7 @@ pub fn render_approve_guard(request_id: u64, cap: &str) -> String {
 }
 
 /// Render the approve success message.
-pub fn render_approve_success(peer_name: &str, cap: &str, expiry: &str) -> String {
+pub fn render_approve_success(peer_name: &crate::device_names::DeviceAddr, cap: &str, expiry: &str) -> String {
     let label = if cap == "shell" {
         "act as you through a shell (OWNER-EQUIVALENT)"
     } else {
@@ -175,16 +171,14 @@ pub fn render_approve_success(peer_name: &str, cap: &str, expiry: &str) -> Strin
     };
     format!(
         "{ok} {peer_name} can {label} until {expiry}.",
-        ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-    )
+        ok = ui::paint(Tone::Ok, ui::glyph_ok()), peer_name = peer_name.shown())
 }
 
 /// Render the deny success message.
-pub fn render_deny_success(peer_name: &str) -> String {
+pub fn render_deny_success(peer_name: &crate::device_names::DeviceAddr) -> String {
     format!(
         "{ok} Denied. {peer_name} was told nothing was shared. No trace kept.",
-        ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-    )
+        ok = ui::paint(Tone::Ok, ui::glyph_ok()), peer_name = peer_name.shown())
 }
 
 #[cfg(test)]
@@ -308,7 +302,7 @@ mod tests {
 
     #[test]
     fn approve_success() {
-        let s = render_approve_success("carol", "send files", "15:12 (1h)");
+        let s = render_approve_success(&crate::device_names::DeviceAddr::new("carol"), "send files", "15:12 (1h)");
         assert!(s.contains("carol"), "must show peer name");
         assert!(s.contains("send files"), "must show capability");
         assert!(s.contains("15:12 (1h)"), "must show the granted expiry");
@@ -316,7 +310,7 @@ mod tests {
 
     #[test]
     fn deny_success() {
-        let s = render_deny_success("carol");
+        let s = render_deny_success(&crate::device_names::DeviceAddr::new("carol"));
         assert!(s.contains("carol"), "must show peer name");
         assert!(s.contains("Denied"), "must confirm denial");
         assert!(s.contains("No trace kept"), "must confirm no trace");

@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tunlion_access::{
-    Ask, Engine, Freeze, Grant, GrantVerb, Grantee, Interfaces, Local, Object, Ports, Service, Signer, Target, Verb,
-    World, FOREVER,
+    Ask, Engine, Freeze, Grant, GrantVerb, Grantee, Interfaces, Local, Object, Ports, Reason, Revoked, Service, Signer,
+    Target, Verb, World, FOREVER,
 };
 
 fn cred(c: &str) -> Signer {
@@ -30,7 +30,7 @@ fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
     for d in ["mac", "pop", "dvps", "phone"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
-    objs.push(Object::Grant(Grant {
+    objs.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::All,
         verb: GrantVerb::Use(Verb::Files),
@@ -49,6 +49,8 @@ fn world() -> World {
     World {
         own_mesh: "M".into(),
         device_groups: ["laptops", "servers", "ci"].iter().map(|s| s.to_string()).collect(),
+        names: Default::default(),
+        group_names: Default::default(),
         listening: [("pop".to_string(), Ports::Only([8096, 22, 9000].into_iter().collect::<BTreeSet<u16>>()))]
             .into_iter()
             .collect(),
@@ -120,7 +122,7 @@ fn every_redemption_subset_admits_only_proved_recorded_timely_uses() {
                 .filter(|r| r.3 && r.2 < 10 && (r.4 == "pop" || r.4 == "dvps") && !(freeze_pop && r.4 == "pop"))
                 .collect();
             for d in ["ci1", "x1"] {
-                let admitted = e.key_join(d).is_some();
+                let admitted = e.key_until(d).is_some();
                 let mine: Vec<i64> = good.iter().filter(|r| r.0 == d).map(|r| r.2).collect();
                 if admitted {
                     admitted_somewhere += 1;
@@ -163,12 +165,12 @@ fn an_ephemeral_membership_ends_when_a_member_records_the_departure() {
 }
 
 #[test]
-fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_granted() {
+fn a_key_joined_device_is_in_its_groups_and_the_default_files_grant() {
     let (mut objs, local) = genesis();
     let w = world();
     objs.push(authkey("k2", None, FOREVER, false));
     objs.push(redeem("k2", &("ci1", 1, 1, true, "dvps")));
-    objs.push(Object::Grant(Grant {
+    objs.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Group("ci".into()),
         verb: GrantVerb::Connect,
@@ -179,17 +181,40 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     objs.push(Object::Publish { device: "pop".into(), service: "web".into(), port: 9000, signer: Signer::device("pop") });
     let e = Engine::new(&objs, &local, &w, 5);
     assert!(e.in_mesh("ci1"));
-    assert!(!e.everyone("ci1"), "a key-joined device is never Everyone");
     assert!(!e.owner_enrolled("ci1"));
     assert_eq!(e.groups("ci1").into_iter().collect::<Vec<_>>(), vec!["ci".to_string()]);
     // Granted service: allowed. A listening port it was not granted: refused,
-    // where an owner-enrolled device reaches it like a LAN.
+    // where an owner-enrolled device reaches it like a LAN: key-joined peers
+    // stay explicit-only for ports.
     assert!(e.decide("pop", "ci1", &Ask::Connect(Service::Named("web".into()))).0);
     assert!(!e.decide("pop", "ci1", &Ask::Connect(Service::Port(8096))).0);
     assert!(e.decide("pop", "dvps", &Ask::Connect(Service::Port(8096))).0);
-    // The Everyone files grant does not reach it.
-    assert!(!e.decide("pop", "ci1", &Ask::Use(Verb::Files)).0);
-    assert!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)).0);
+    // The owner's default files grant (Grantee::All) covers it like an
+    // owner-enrolled device.
+    assert_eq!(e.decide("pop", "ci1", &Ask::Use(Verb::Files)), (true, Reason::Grant));
+    assert_eq!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)), (true, Reason::Grant));
+    // An explicit never switch and a revoked default grant still refuse it.
+    let mut never = objs.clone();
+    never.push(Object::Never { who: Grantee::All, verb: Verb::Files, on: Target::Device("pop".into()), signer: cred("phrase") });
+    assert_eq!(
+        Engine::new(&never, &local, &w, 5).decide("pop", "ci1", &Ask::Use(Verb::Files)),
+        (false, Reason::Never),
+        "an explicit never still refuses the key-joined member"
+    );
+    let files = objs
+        .iter()
+        .find_map(|o| match o {
+            Object::Grant(g) if g.from == Grantee::All && g.verb == GrantVerb::Use(Verb::Files) => Some(g.clone()),
+            _ => None,
+        })
+        .expect("genesis holds the default files grant");
+    let mut revoked = objs.clone();
+    revoked.push(Object::Revoke { of: Revoked::Grant(files), signer: cred("phrase") });
+    assert_eq!(
+        Engine::new(&revoked, &local, &w, 5).decide("pop", "ci1", &Ask::Use(Verb::Files)),
+        (false, Reason::NoGrant),
+        "a revoked default files grant no longer covers the key-joined member"
+    );
 }
 
 /// A departure record ends an ephemeral membership only when this device has
@@ -209,7 +234,7 @@ fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
         // The evidence lives in the world (what THIS device heard), not in the
         // peer's own Local: a departure is judged against our own hearing.
         let w = World { seen: [("x1".to_string(), at)].into_iter().collect(), ..w.clone() };
-        Engine::new(&o, &base, &w, 8).key_join("x1").map(|(until, _)| until)
+        Engine::new(&o, &base, &w, 8).key_until("x1")
     };
 
     // Heard at 7, after the departure at 5: the membership continues (its
@@ -237,7 +262,7 @@ fn a_redemption_held_later_never_displaces_an_admitted_device() {
     o.push(redeem("k1", &("x1", 2, 3, true, "pop")));
     let admitted = |w: &World| {
         let e = Engine::new(&o, &local, w, 6);
-        ["ci1", "x1"].into_iter().filter(|d| e.key_join(d).is_some()).collect::<Vec<_>>()
+        ["ci1", "x1"].into_iter().filter(|d| e.key_until(d).is_some()).collect::<Vec<_>>()
     };
     let sight = |pairs: &[(&str, i64)]| World {
         first_sight: pairs.iter().map(|(d, t)| (("k1".to_string(), d.to_string()), *t)).collect(),
@@ -318,7 +343,7 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
     base.push(authkey("k1", None, FOREVER, true));
     base.push(redeem("k1", &("ci1", 1, 2, true, "dvps")));
     base.push(redeem("k1", &("x1", 2, 2, true, "dvps")));
-    base.push(Object::Grant(Grant {
+    base.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Device("mac".into()),
         verb: GrantVerb::Use(Verb::Shell),
@@ -326,7 +351,7 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
         until: FOREVER,
         signer: cred("pk1"),
     }));
-    base.push(Object::Grant(Grant {
+    base.push(Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Group("ci".into()),
         verb: GrantVerb::Use(Verb::Files),
@@ -359,12 +384,12 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
     let snapshot = |objs: &[Object], w: &World| {
         let e = Engine::new(objs, &local, w, now);
         let decisions: Vec<_> = asks.iter().map(|(t, s, a)| e.decide(t, s, a)).collect();
-        (e.member_until("ci1"), e.key_join("ci1"), decisions)
+        (e.member_until("ci1"), e.key_until("ci1"), e.groups("ci1"), decisions)
     };
     for w in &views {
         let want = snapshot(&base, w);
         assert!(want.0 > now, "ci1 is a member in every view without the records");
-        assert!(want.2[0].0, "the owner's group grant opens a shell on ci1");
+        assert!(want.3[0].0, "the owner's group grant opens a shell on ci1");
         for mask in 1u32..(1 << lefts.len()) {
             let mut o = base.clone();
             o.extend(lefts.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l.clone()));
@@ -375,4 +400,78 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
     let mut o = base.clone();
     o.extend(lefts.iter().cloned());
     assert!(Engine::new(&o, &local, &world(), now).member_until("x1") <= now);
+}
+
+// ---- OWNEDKEY and WITNESS, as `proofs/access_model.py::ownedkey_check` ----
+
+fn ownedkey(id: &str, name: &str) -> Object {
+    Object::OwnedKey { key_id: id.into(), name: name.into(), expires: 10, public: format!("pub-{id}"), signer: cred("pk1") }
+}
+
+/// The model's `ownedkey_check`: every subset of redemptions (one key's, a
+/// second device's, a forged proof, a self-recorded one, one after expiry, one
+/// for a second key witnessed by a key-admitted device), each revocation time,
+/// each cut device, with and without an owner Enrol of x1. The expectation is
+/// restated here independently of the engine.
+#[test]
+fn an_owned_key_admits_exactly_one_device_under_the_signed_name() {
+    let (objs, local) = genesis();
+    let w = world();
+    let recs: [(&str, Rec); 6] = [
+        ("o1", ("x1", 3, 2, true, "pop")),
+        ("o1", ("ci1", 4, 3, true, "dvps")),
+        ("o1", ("ci1", 5, 3, false, "dvps")),
+        ("o1", ("ci1", 6, 3, true, "ci1")),
+        ("o1", ("ci1", 7, 11, true, "pop")),
+        ("o2", ("ci1", 8, 4, true, "x1")),
+    ];
+    let mut cases = 0;
+    for mask in 0u32..(1 << recs.len()) {
+        let subset: Vec<&(&str, Rec)> = recs.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, r)| r).collect();
+        for revoke_at in [None, Some(1i64), Some(3)] {
+            for freeze in [None, Some("pop"), Some("x1")] {
+                for enrol_x1 in [false, true] {
+                    cases += 1;
+                    let mut o = objs.clone();
+                    o.push(ownedkey("o1", "build-2"));
+                    o.push(ownedkey("o2", "build-3"));
+                    o.extend(subset.iter().map(|(k, r)| redeem(k, r)));
+                    if let Some(at) = revoke_at {
+                        o.push(Object::KeyRevoke { key_id: "o1".into(), at, signer: cred("pk1") });
+                    }
+                    if let Some(f) = freeze {
+                        o.push(Object::Freeze(Freeze { device: f.into(), signer: cred("pk1") }));
+                    }
+                    if enrol_x1 {
+                        o.push(Object::Enrol { device: "x1".into(), until: FOREVER, signer: cred("pk1") });
+                    }
+                    let e = Engine::new(&o, &local, &w, 5);
+                    let witness = |r: &str| freeze != Some(r) && (r == "pop" || r == "dvps" || (r == "x1" && enrol_x1));
+                    let mut expect: BTreeMap<String, String> = BTreeMap::new();
+                    for (kid, name, rev) in [("o1", "build-2", revoke_at), ("o2", "build-3", None)] {
+                        let first = subset
+                            .iter()
+                            .filter(|(k, r)| *k == kid && r.3 && r.2 < 10 && rev.is_none_or(|v| r.2 < v) && witness(r.4))
+                            .map(|(_, r)| (r.2, r.0))
+                            .min();
+                        if let Some((_, d)) = first {
+                            if freeze != Some(d) {
+                                expect.insert(d.to_string(), name.to_string());
+                            }
+                        }
+                    }
+                    let got: BTreeMap<String, String> = ["mac", "pop", "dvps", "phone", "x1", "ci1"]
+                        .iter()
+                        .filter_map(|d| e.owned_name(d).map(|n| (d.to_string(), n.clone())))
+                        .collect();
+                    assert_eq!(got, expect, "case {mask} revoke={revoke_at:?} freeze={freeze:?} enrol_x1={enrol_x1}");
+                    for d in got.keys() {
+                        assert!(e.owner_enrolled(d) && e.in_mesh(d) && e.everyone(d), "{d} is not an owner device");
+                    }
+                    assert!(freeze.is_none_or(|f| !got.contains_key(f)), "a cut device was admitted");
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 64 * 3 * 3 * 2);
 }

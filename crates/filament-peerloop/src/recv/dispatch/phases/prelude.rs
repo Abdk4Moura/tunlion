@@ -18,11 +18,13 @@ impl RecvLoop<'_> {
             ref sync_tasks,
             ref writer_tasks,
             ref mut loop_budget,
+            mesh: MeshState { ref l3, .. },
             run: RunArgs {
                 ref mut dir,
                 keep_open,
                 timeout,
                 daemon,
+                ref fleet_trace,
                 ref report,
                 receive_started,
                 ..
@@ -123,6 +125,13 @@ impl RecvLoop<'_> {
                 note_version_refusal(&report, &shown, why);
             }
         }
+        super::super::handlers::control_fleet::say_key_refusals(
+            log.as_ref(),
+            daemon,
+            fleet_trace.as_deref(),
+            conn,
+            ports.store.as_ref(),
+        );
         for (pid, sender) in std::mem::take(&mut conn.cut_senders) {
             st.recv_pending_offers.remove(&pid);
             if !daemon {
@@ -190,6 +199,11 @@ impl RecvLoop<'_> {
         }
         if daemon {
             cleanup.watchdog.tick(log.clone());
+            if cleanup.watchdog.take_wake() {
+                if let Some(m) = l3.as_ref() {
+                    m.check_overlay();
+                }
+            }
             #[cfg(feature = "sim")]
             {
                 let sim_hold = crate::sim_rt::take_sim_inline_stall_ms();
@@ -259,7 +273,10 @@ impl RecvLoop<'_> {
             // Warm-link reuse request from a sibling process. Handle it inline
             // (we own `conn`/`l2_muxes` here), then fall through like a tick. For
             // a non-daemon this branch pends forever (ctl_tx held, serve unspawned).
-            req = ctl_rx.recv() => Woke::Ctl(req),
+            req = ctl_rx.recv() => {
+                crate::test_hooks::latmark("exec loop-woke");
+                Woke::Ctl(req)
+            }
             res = tokio::time::timeout(
                 // While opens are parked the loop ticks fast, so a proof
                 // dispatched this iteration is acted on promptly instead of

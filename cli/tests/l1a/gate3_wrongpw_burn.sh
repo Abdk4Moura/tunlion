@@ -19,7 +19,7 @@ T=${T:-/tmp/l1a-gate3}
 rm -rf "$T/g3"; mkdir -p "$T/g3"
 
 for d in cfgA cfgB cfgC; do
-  TUNLION_CONFIG_DIR="$T/g3/$d" "$BIN" init --name "g3-$d" --recovery-file "$T/g3/$d-rec.txt" --yes >/dev/null 2>&1 \
+  TUNLION_CONFIG_DIR="$T/g3/$d" "$BIN" setup --posture files --primary-device --name "g3-$d" --phrase-out "$T/g3/$d-rec.txt" --yes >/dev/null 2>&1 \
     || { echo "GATE3 FAIL: init $d failed"; exit 1; }
 done
 

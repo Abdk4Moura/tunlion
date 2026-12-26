@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 44);
+    assert_eq!(objs.len(), 54);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -101,7 +101,7 @@ fn objects_built_here_match_the_reference_bytes() {
     // The mesh name: an owner object built here matches the reference bytes.
     assert_eq!(sign(Object::MeshName { name: "home".into(), at: now }, 1).encode(), by_name("meshname"));
 
-    let route = Object::Grant(Grant {
+    let route = Object::Grant(Grant { accounts: None,
         intro: None,
         from: Grantee::Device(mac),
         verb: GrantVerb::Route(Prefix::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24).unwrap()),
@@ -119,12 +119,23 @@ fn objects_built_here_match_the_reference_bytes() {
     let authkey = Object::AuthKey {
         key_id,
         public: ak.public_key().as_ref().try_into().unwrap(),
-        groups: vec!["ci".into(), "runners".into()],
+        groups: vec![[0x33; 16], [0x44; 16]],
         uses: Some(1),
         expires: now + 30 * 86_400,
         ephemeral: true,
     };
     assert_eq!(sign(authkey, 1).encode(), by_name("authkey"));
+    let okey_id: KeyId = unhex(d["ownedkey"]["key_id"].as_str().unwrap());
+    let osecret: [u8; 16] = unhex(d["ownedkey"]["secret"].as_str().unwrap());
+    let ok = Ed25519KeyPair::from_seed_unchecked(&authkey_seed(&okey_id, &osecret)).unwrap();
+    assert_eq!(hex::encode(ok.public_key().as_ref()), d["ownedkey"]["public"].as_str().unwrap());
+    let ownedkey = Object::OwnedKey {
+        key_id: okey_id,
+        public: ok.public_key().as_ref().try_into().unwrap(),
+        name: "build-2".into(),
+        expires: now + 3600,
+    };
+    assert_eq!(sign(ownedkey, 1).encode(), by_name("ownedkey"));
     let proof = ak.sign(&redeem_bytes(&key_id, &ci1, 77, now)).as_ref().try_into().unwrap();
     let redeem = Object::Redeem { key_id, device: ci1, nonce: 77, at: now, proof };
     assert_eq!(sign(redeem, 12).encode(), by_name("redeem"));
@@ -135,9 +146,9 @@ fn objects_built_here_match_the_reference_bytes() {
             BatchItem { queued_by: mac, object: Object::Freeze { device: x1 } },
             BatchItem {
                 queued_by: pop,
-                object: Object::Grant(Grant {
+                object: Object::Grant(Grant { accounts: None,
                     intro: None,
-                    from: Grantee::Group("laptops".into()),
+                    from: Grantee::Group([0x11; 16]),
                     verb: GrantVerb::Use(Verb::Files),
                     target: Target::Device(pop),
                     until: None,
@@ -147,7 +158,7 @@ fn objects_built_here_match_the_reference_bytes() {
     };
     assert_eq!(sign(batch, 1).encode(), by_name("batch"));
 
-    let jellyfin = |until| Grant {
+    let jellyfin = |until| Grant { accounts: None,
         intro: None,
         from: Grantee::Device(ana),
         verb: GrantVerb::Connect,
@@ -163,7 +174,7 @@ fn objects_built_here_match_the_reference_bytes() {
     let scope = Grant { intro: Some(pair.hash()), ..jellyfin(now + 2 * 86_400) };
     let answer = Object::Answer { request: request.hash(), scope: Some(scope) };
     assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
-    let under = Object::Grant(Grant {
+    let under = Object::Grant(Grant { accounts: None,
         intro: Some(pair.hash()),
         from: Grantee::Device(ana),
         verb: GrantVerb::Use(Verb::Files),
@@ -192,7 +203,7 @@ fn objects_built_here_match_the_reference_bytes() {
     // An ask for the owner's phone carries the exact object, typed here; the
     // phone's device key declines it by naming its hash.
     let nonce: [u8; 16] = std::array::from_fn(|i| i as u8);
-    let ask = Object::OwnerAsk { at: now, nonce, ask: AskPayload::Object(Box::new(Object::Enrol { device: x1, until: None })) };
+    let ask = Object::OwnerAsk { at: now, nonce, ask: AskPayload::Object(Box::new(Object::Enrol { device: x1, until: None, name: None })) };
     let ask = sign(ask, 10);
     assert_eq!(ask.encode(), by_name("owner-ask-enrol"));
     assert_eq!(sign(Object::Answer { request: ask.hash(), scope: None }, 11).encode(), by_name("owner-ask-declined"));
@@ -211,8 +222,8 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 44);
-    assert_eq!(st.of_kind(Kind::Grant).count(), 7);
+    assert_eq!(st.len(), 54);
+    assert_eq!(st.of_kind(Kind::Grant).count(), 8);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
 
@@ -232,14 +243,14 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 35);
+    assert_eq!(refusals.len(), 40);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 44);
+    assert_eq!(st.len(), 54);
 }
 
 #[test]

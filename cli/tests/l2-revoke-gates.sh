@@ -31,6 +31,8 @@ start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow shell
+# bravo is one of alpha's devices: its verbs ride its own daemon's link (a member is never dialed cold).
+start_member "$WORK/bravo" bravo
 
 # A counter server on the acceptor host (127.0.0.1:$COUNTER_PORT): each fresh
 # TICK-N proves continuous data-plane liveness, not a buffer replay.
@@ -50,14 +52,17 @@ while True:
 FIX_PIDS+=($!)
 sleep 1
 
-env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport 9123 >"$WORK/fwd.log" 2>&1 &
+env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport 0 >"$WORK/fwd.log" 2>&1 &
 FWD_PID=$!
 FIX_PIDS+=($FWD_PID)
-sleep 3
+# The forward's local port is the kernel's (`--lport 0`): no other gate or
+# outgoing connection of this job can hold it.
+FWD_LPORT=$(listen_port "$WORK/fwd.log" "l2-revoke gate A") \
+  || { bad "gateA: the forward never said which local port it listens on"; tail -5 "$WORK/fwd.log"; exit 1; }
 
 # ===================================================================== GATE A ==
 say A
-( timeout 45 nc 127.0.0.1 9123 >"$WORK/counter.out" 2>/dev/null ) &
+( timeout 45 nc 127.0.0.1 "$FWD_LPORT" >"$WORK/counter.out" 2>/dev/null ) &
 NC_PID=$!; FIX_PIDS+=($NC_PID)
 sleep 6
 echo "## before revoke: $(tail -3 "$WORK/counter.out" | tr '\n' ' ')"
@@ -113,11 +118,44 @@ fi
 say C
 # One fresh client as well, the case a user hits: a NEW connection after the
 # revoke is refused by policy. Harmless when the forward has already exited.
-( timeout 5 nc 127.0.0.1 9123 </dev/null >/dev/null 2>&1 ) || true
+( timeout 5 nc 127.0.0.1 "$FWD_LPORT" </dev/null >/dev/null 2>&1 ) || true
 for _ in $(seq 1 "$GRACE"); do kill -0 "$FWD_PID" 2>/dev/null || break; sleep 1; done
 if kill -0 "$FWD_PID" 2>/dev/null; then
   bad "gateC: the forward is still running after its access was revoked"
   echo "-- fwd.log --"; tail -5 "$WORK/fwd.log"
+  # What the forward's daemon holds: the refusals it keeps and the key the
+  # forward's CLI resolves alpha to, so a red here names its cause.
+  echo "-- bravo daemon: held refusals --"
+  "$PYV" - "$WORK/bravo" <<'PY' || true
+import json, os, socket, sys
+for root, _, files in os.walk(sys.argv[1]):
+    for f in files:
+        if not f.endswith(".sock"):
+            continue
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        try:
+            s.connect(os.path.join(root, f))
+            s.sendall(b'{"op":"list-warm"}\n')
+            buf = b""
+            while True:
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError as e:
+            print(f, e)
+            continue
+        for line in buf.decode(errors="replace").splitlines():
+            try:
+                v = json.loads(line)
+            except ValueError:
+                continue
+            print("refused:", json.dumps(v.get("refused")))
+            print("links:", json.dumps([{k: l.get(k) for k in ("name", "verified", "key")} for l in v.get("links", [])]))
+PY
+  echo "-- bravo: devices --"
+  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" devices --json 2>&1 | "$PYV" -c 'import json,sys; print([(d.get("name"), d.get("key")) for d in json.load(sys.stdin)["data"]["devices"]])' || true
 else
   wait "$FWD_PID"; FWD_RC=$?
   fwdlog=$(tr -d '\r' <"$WORK/fwd.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
@@ -154,20 +192,25 @@ while True:
 " >/dev/null 2>&1 &
 FIX_PIDS+=($!)
 enroll_delegate charlie --allow transfer
+# charlie is a member too: its forward rides its own daemon's link.
+start_member "$WORK/charlie" charlie
 env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --peer charlie >"$WORK/expose.out" 2>&1
 expose_rc=$?
 sleep 2
-env TUNLION_CONFIG_DIR="$WORK/charlie" "$BIN" --server "$SERVER" forward "alpha:$COUNTER2_PORT" --lport 9124 >"$WORK/fwd2.log" 2>&1 &
+env TUNLION_CONFIG_DIR="$WORK/charlie" "$BIN" --server "$SERVER" forward "alpha:$COUNTER2_PORT" --lport 0 >"$WORK/fwd2.log" 2>&1 &
 FWD2_PID=$!; FIX_PIDS+=($FWD2_PID)
-sleep 3
-( timeout 60 nc 127.0.0.1 9124 >"$WORK/counter2.out" 2>/dev/null ) &
+FWD2_LPORT=$(listen_port "$WORK/fwd2.log" "l2-revoke gate D") || FWD2_LPORT=""
+( [ -n "$FWD2_LPORT" ] && timeout 60 nc 127.0.0.1 "$FWD2_LPORT" >"$WORK/counter2.out" 2>/dev/null ) &
 NC2_PID=$!; FIX_PIDS+=($NC2_PID)
 sleep 6
-WITHDRAWN="l2: the peer's access for this stream was withdrawn, closing it"
+# The acceptor logs a live stream its recheck ended as stream_cut_line
+# (filament-peerloop liveness.rs): a withdrawn grant is not a revoke, an
+# expiry or a forget, so it is the line that names the engine's reason.
+WITHDRAWN="l2: access ended, closing the live stream ("
 withdrawn_before=$(grep -cF "$WITHDRAWN" "$WORK/up.log" 2>/dev/null || true)
 if [ "$expose_rc" != 0 ] || ! tail -3 "$WORK/counter2.out" | grep -q "TICK-"; then
   bad "gateD: the shared port never streamed to charlie (expose rc $expose_rc), the rest proves nothing"
-  tail -3 "$WORK/expose.out" "$WORK/fwd2.log"
+  tail -n 3 "$WORK/expose.out" "$WORK/fwd2.log"
 else
   env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --off --yes >"$WORK/unexpose.out" 2>&1
   unexpose_rc=$?

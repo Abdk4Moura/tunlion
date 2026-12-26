@@ -10,7 +10,7 @@ use serde_json::{from_str, to_string};
 /// serde and std only, and nothing of the CLI's. Comments are not code.
 #[test]
 fn the_file_stays_self_contained() {
-    let src = include_str!("api_types.rs");
+    let src = tunlion_source_scan::source!("api_types.rs");
     for (n, line) in src.lines().enumerate() {
         let code = line.trim();
         if code.starts_with("//") {
@@ -42,17 +42,16 @@ fn requests_report() {
             access_requests: vec![],
             api_version: API_VERSION,
             asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
-            devices: DeviceCounts { online: Some(1), total: 3 },
+            devices: DeviceCounts::own(Some(1), 3),
             ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
             ok: true,
-            join_asks: vec![],
             owner_asks: vec![],
             phone_available: false,
             verb: "requests".into(),
         },
-        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
+        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"paired":{"online":null,"total":0},"temporary":{"online":null,"total":0},"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
     );
-    pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
+    pin(&DeviceCounts::own(None, 0), r#"{"online":null,"paired":{"online":null,"total":0},"temporary":{"online":null,"total":0},"total":0}"#);
 }
 
 /// "Ask my phone" rows in `requests --json` (design spec 10.5, 10.9): the
@@ -83,10 +82,9 @@ fn owner_ask_rows() {
         access_requests: vec![],
         api_version: API_VERSION,
         asks: vec![],
-        devices: DeviceCounts { online: None, total: 0 },
+        devices: DeviceCounts::own(None, 0),
         ending_soon: vec![],
         ok: true,
-        join_asks: vec![],
         owner_asks: vec![row],
         phone_available: true,
         verb: "requests".into(),
@@ -140,10 +138,9 @@ fn access_request() {
         access_requests: vec![r],
         api_version: API_VERSION,
         asks: vec![],
-        devices: DeviceCounts { online: None, total: 0 },
+        devices: DeviceCounts::own(None, 0),
         ending_soon: vec![],
         ok: true,
-        join_asks: vec![],
         owner_asks: vec![],
         phone_available: false,
         verb: "requests".into(),

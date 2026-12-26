@@ -1,16 +1,13 @@
-//! Bringing a device or a person in from this device: a code for one of the
-//! owner's own devices, an invite for another person, and a join key.
+//! Bringing a person or an unattended device in from this device: an invite
+//! for another person, and a join key. One of the owner's own devices joins
+//! by code instead (`owner_join.rs`), where the owner's yes signs its `Enrol`.
 //!
-//! All three are the CLI's signed invitation, minted and armed through the
+//! Both are the CLI's signed invitation, minted and armed through the
 //! one shared policy (`filament_peerloop::invitation::mint_armed`) with the
 //! CLI's defaults, and claimed through this Core's running receiver (the
 //! shared `EnrollmentService`). Nothing about the token, its signature, its
 //! claim or its use count is decided here:
 //!
-//! - own device: `add --for device` (#1082). The token's kind is the owner's
-//!   own device, so a joiner is asked, in its own words, whether it joins as
-//!   one of the owner's devices; once it joins, its mesh enrolment takes owner
-//!   proof ([`OwnerProofStep`]).
 //! - person: `add --for person`. The kind `person` is signed into the token,
 //!   so the joiner is never asked to hand over control.
 //! - unattended device: the main menu's "An unattended device" (`add --for
@@ -35,9 +32,6 @@ use serde_json::Value;
 use crate::host::{existing_device_key, CoreSettings};
 use crate::{Core, CoreError, CoreInvitationReuse, EngineState};
 
-/// The CLI's default lifetime for an own-device invitation (`add --for
-/// device`): 30 days.
-pub const OWN_DEVICE_DEFAULT_SECS: u64 = 30 * 24 * 3600;
 /// The CLI's default lifetime for a person's invite and a join key: 1 hour.
 pub const SHORT_DEFAULT_SECS: u64 = 3600;
 /// The longest a single `wait_join_code` call blocks.
@@ -52,8 +46,6 @@ const LISTEN_EVERY: u32 = 8;
 /// Who the code brings in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum JoinCodeKind {
-    /// Another of the owner's own devices (`add --for device`).
-    OwnDevice,
     /// Another person (`add --for person`).
     Person,
     /// An unattended device: an invitation any device claims on its own, as a
@@ -65,7 +57,6 @@ pub enum JoinCodeKind {
 impl JoinCodeKind {
     fn policy(self) -> InvitationKind {
         match self {
-            Self::OwnDevice => InvitationKind::Device,
             Self::Person => InvitationKind::Person,
             Self::JoinKey => InvitationKind::Runner,
         }
@@ -73,7 +64,6 @@ impl JoinCodeKind {
 
     fn from_armed(kind: Option<&str>) -> Option<Self> {
         match kind? {
-            "device" => Some(Self::OwnDevice),
             "person" => Some(Self::Person),
             "runner" => Some(Self::JoinKey),
             _ => None,
@@ -81,10 +71,7 @@ impl JoinCodeKind {
     }
 
     fn default_secs(self) -> u64 {
-        match self {
-            Self::OwnDevice => OWN_DEVICE_DEFAULT_SECS,
-            Self::Person | Self::JoinKey => SHORT_DEFAULT_SECS,
-        }
+        SHORT_DEFAULT_SECS
     }
 }
 
@@ -92,8 +79,7 @@ impl JoinCodeKind {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct JoinCodeRequest {
     /// How long the code can be used, in seconds (1 second to 30 days).
-    /// `None` is the CLI's default: 30 days for an own device, 1 hour
-    /// otherwise.
+    /// `None` is the CLI's default: 1 hour.
     pub length_secs: Option<u64>,
     /// The name the joiner is listed under here. `None` lets it name itself.
     pub name: Option<String>,
@@ -366,18 +352,18 @@ fn reuse_total(reuse: &Reuse) -> Option<u64> {
 }
 
 fn record_pub(record: &Value) -> Option<&str> {
-    record["deviceCert"]["devicePub"].as_str()
+    filament_peerloop::recv::store::record_key_hex(record)
 }
 
 fn device_pubs(store: &DeviceStore) -> BTreeSet<String> {
     store.devices_records().iter().filter_map(record_pub).map(str::to_string).collect()
 }
 
-/// Whether `record` joined with the code `t`. A device the owner keeps (own
-/// device, person) carries the invitation's absolute expiry as its access end,
-/// the rule the CLI's `add` reports uptake by; a join key's box ends at its
-/// own lease, so it is a new ephemeral record. The invited kind, when
-/// recorded, must agree. Pure.
+/// Whether `record` joined with the code `t`. A person's device carries the
+/// invitation's absolute expiry as its access end, the rule the CLI's `add`
+/// reports uptake by; a join key's box ends at its own lease, so it is a new
+/// ephemeral record. A recorded kind other than a person's does not agree.
+/// Pure.
 pub(crate) fn joined_by(t: &Tracked, record: &Value) -> bool {
     let Some(key) = record_pub(record) else { return false };
     let ephemeral = record_is_ephemeral(record);
@@ -387,32 +373,8 @@ pub(crate) fn joined_by(t: &Tracked, record: &Value) -> bool {
     if ephemeral {
         return t.before.as_ref().is_some_and(|before| !before.contains(key));
     }
-    let want = if t.kind == JoinCodeKind::OwnDevice { "device" } else { "person" };
-    let kind_agrees = record["invitedAs"].as_str().is_none_or(|k| k == want);
+    let kind_agrees = record["invitedAs"].as_str().is_none_or(|k| k == "person");
     kind_agrees && record["principalExpires"].as_u64() == Some(t.expires)
-}
-
-/// Where the joined own device `device_pub` stands: the CLI's own-device
-/// check (`own_device::enrol_joined`) reads the same access store.
-fn owner_proof(dir: &Path, kind: JoinCodeKind, device_pub: &str) -> OwnerProofStep {
-    if kind != JoinCodeKind::OwnDevice {
-        return OwnerProofStep::NotNeeded;
-    }
-    if !PersistentAccessStore::exists(dir) {
-        return OwnerProofStep::NoMesh;
-    }
-    let (Ok(ps), Some(dev)) = (
-        PersistentAccessStore::open(dir),
-        hex::decode(device_pub).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()),
-    ) else {
-        return OwnerProofStep::NeedsOwnerProof;
-    };
-    let me = existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path()).and_then(|k| k.public_key_bytes().ok());
-    if is_owner_enrolled(ps.store(), me.as_ref(), ps.local_state(), &dev, now_utc_secs()) {
-        OwnerProofStep::Enrolled
-    } else {
-        OwnerProofStep::NeedsOwnerProof
-    }
 }
 
 /// The state, from the counted uses, who joined, the clock, a withdrawal and
@@ -478,44 +440,13 @@ pub struct RedeemStatus {
     pub failure_kind: Option<crate::CoreErrorKind>,
 }
 
-/// The joiner-side sentence when the inviter says the code is spent.
-pub const CODE_ALREADY_USED: &str = "This code was already used by another device.";
-
-/// The honest sentence for a server `pair-error` during redeem. Raw server
-/// reason tokens (`unknown`, `sender-gone`, ...) never reach the person.
-/// Already-used is claimed only when the server actually said taken/used;
-/// every other refusal says only what was observed (no waiting device, the
-/// other device gone, too many tries) and that nothing was joined.
-fn pair_error_sentence(why: &str, error: &str) -> String {
-    if error == "taken" || why.contains("used") || why.contains("taken") {
-        return CODE_ALREADY_USED.to_string();
-    }
-    match (why, error) {
-        ("sender-gone", _) => {
-            "That code is not waiting for anyone any more. Nothing was joined.".into()
-        }
-        ("unknown", _) => {
-            "That code does not match a waiting device. Check the words and number, then try again. Nothing was joined.".into()
-        }
-        (_, "slow-down") => {
-            "Too many tries just now. Wait a moment, then try again. Nothing was joined.".into()
-        }
-        (_, "update-required") => {
-            "This server needs a newer app for joining with a code. Nothing was joined.".into()
-        }
-        _ => "The code was not accepted. Nothing was joined.".into(),
-    }
-}
+pub use filament_pair::pair_words::CODE_ALREADY_USED;
 
 const REDEEM_UNKNOWN: &str = "unknown redeem id";
 
 impl Core {
     fn owner_display_name(&self) -> String {
-        CoreSettings::load(&self.dir)
-            .ok()
-            .and_then(|s| s.get("name"))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string())
+        Core::own_device_name(&self.dir)
     }
 
     /// A code nothing can claim is not offered: start this device's receiver
@@ -553,7 +484,8 @@ impl Core {
             return Err(CoreError::Identity(NO_OWNER.into()));
         }
         let store = DeviceStore::open(&self.dir);
-        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)?;
+        let owner = filament_peerloop::owner_authority::load_owner_device_signer(&self.dir)
+            .map_err(|_| CoreError::Identity(NO_OWNER.into()))?;
         let request = policy_request(kind, &request, self.owner_display_name())?;
         // Every refusal of the request comes before the receiver starts.
         policy::preview_request(&request, filament_id::now_secs()).map_err(usage)?;
@@ -634,13 +566,10 @@ impl Core {
             .filter_map(|r| {
                 let device_pub = record_pub(r)?.to_string();
                 Some(JoinedDevice {
-                    name: r["name"].as_str()?.to_string(),
-                    capabilities: r["principalCeiling"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
-                        .unwrap_or_default(),
+                    name: filament_peerloop::recv::store::record_label(&r)?.to_string(),
+                    capabilities: filament_peerloop::recv::store::delegated_ceiling(r).unwrap_or_default(),
                     access_ends: r["principalExpires"].as_u64().filter(|e| *e > 0),
-                    owner_proof: owner_proof(&self.dir, t.kind, &device_pub),
+                    owner_proof: OwnerProofStep::NotNeeded,
                     device_pub,
                 })
             })
@@ -716,10 +645,9 @@ impl Core {
     pub fn redeem_join_code(
         &self,
         code: &str,
-        join_as: crate::CoreJoinAs,
         timeout: Option<u64>,
     ) -> Result<String, CoreError> {
-        self.redeem_join_code_over(code, join_as, timeout, None, None, None, None)
+        self.redeem_join_code_over(code, timeout, None, None, None, None)
     }
 
     /// `redeem_join_code` with per-call overrides for embedders that carry
@@ -743,7 +671,6 @@ impl Core {
     pub fn redeem_join_code_over(
         &self,
         code: &str,
-        _join_as: crate::CoreJoinAs,
         _timeout: Option<u64>,
         server_over: Option<String>,
         display_name_over: Option<String>,
@@ -780,7 +707,6 @@ impl Core {
                     Ok(rt) => rt.block_on(run_redeem(
                         dir.clone(),
                         &code,
-                        _join_as,
                         _timeout,
                         server_over.as_deref(),
                         display_name_over.as_deref(),
@@ -871,7 +797,7 @@ impl Core {
 
 /// This device's certificate for identity-expose: the stored local cert,
 /// else a self-certification from the overlay key (the CLI's `expose_cert`).
-fn redeem_expose_cert(dir: &Path, store: &DeviceStore) -> Option<filament_id::DeviceCert> {
+pub(crate) fn local_expose_cert(dir: &Path, store: &DeviceStore) -> Option<filament_id::DeviceCert> {
     let path = store.local_device_cert_path();
     if path.is_file() {
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -921,7 +847,7 @@ fn redeem_persist_grant(
         }
         cert.verify(filament_id::now_secs())
             .map_err(|e| CoreError::Refused(format!("the certificate does not verify: {e}")))?;
-        if let Some(existing) = redeem_expose_cert(dir, store) {
+        if let Some(existing) = local_expose_cert(dir, store) {
             if !existing.is_self_cert() && existing.user_pub == cert.user_pub {
                 return Err(CoreError::Refused(
                     "this device already holds a certificate; refusing to overwrite it".into(),
@@ -933,43 +859,17 @@ fn redeem_persist_grant(
             "this device already holds a certificate; refusing to overwrite it".into(),
         ));
     }
-    if let Some(arr) = grant.get("mesh_frames").and_then(|v| v.as_array()) {
-        use base64::Engine as _;
-        let root_hex = grant["root"]
-            .as_str()
-            .ok_or_else(|| CoreError::Refused("the enrolment carried no mesh root".into()))?;
-        let root_bytes: [u8; 32] = hex::decode(root_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| CoreError::Refused("the enrolment carried an invalid mesh root".into()))?;
-        let expected_root: tunlion_objects::Hash = root_bytes;
-        let mut frames = Vec::with_capacity(arr.len());
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| CoreError::Refused("the enrolment carried a malformed frame".into()))?;
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(s)
-                .map_err(|_| CoreError::Refused("the enrolment carried an invalid frame".into()))?;
-            frames.push(bytes);
-        }
-        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-        filament_peerloop::access_store::replace_from_join_bundle(
-            dir,
-            &our_pub,
-            expected_root,
-            &frames,
-            filament_id::now_secs(),
-            &verifier,
-        )
-        .map_err(|e| CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}")))?;
-    } else {
-        return Err(CoreError::Refused("the enrolment carried no certificate".into()));
+    // The mesh the grant carries already holds this device's owner-signed
+    // Enrol: stored here, the device is a member before its link comes up.
+    match filament_peerloop::pair_host::store_granted_mesh(dir, &our_pub, grant, filament_id::now_secs()) {
+        Ok(true) => {}
+        Ok(false) => return Err(CoreError::Refused("the enrolment carried no certificate".into())),
+        Err(e) => return Err(CoreError::Refused(format!("the enrolment bundle did not verify: {e:#}"))),
     }
     if let Some(cert_val) = grant.get("device_cert").filter(|v| !v.is_null()) {
         if let Some(cert) = DeviceCert::from_json(cert_val) {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = secret_write::create_private_dir_all(parent);
             }
             let owner_name = filament_peerloop::own_enrol::claimed_name(
                 grant["owner_name"].as_str().unwrap_or("owner"),
@@ -1030,7 +930,6 @@ fn drop_identity_expose() -> bool {
 async fn run_redeem(
     dir: PathBuf,
     code: &str,
-    _join_as: crate::CoreJoinAs,
     timeout: Option<u64>,
     server_over: Option<&str>,
     display_name_over: Option<&str>,
@@ -1039,10 +938,10 @@ async fn run_redeem(
     record: &RedeemRecord,
 ) -> Result<crate::CoreJoinResult, CoreError> {
     use filament_peerloop::conn::{AdoptSource, Conn, Presence};
+    use filament_peerloop::expose::{open_expose_ack, seal_expose_ack};
     use filament_peerloop::send::ceremony::{
-        build_enrol_offer, build_identity_expose, open_enrol_offer, open_expose_ack,
-        open_identity_expose, pair_v2_caps, partner_for, seal_expose_ack, Ceremony, Inbound,
-        Partner,
+        build_enrol_offer, build_identity_expose, open_enrol_offer, open_identity_expose,
+        pair_v2_caps, partner_for, Ceremony, Inbound, Partner,
     };
     use filament_transport::net::Ev;
     use serde_json::json;
@@ -1062,10 +961,7 @@ async fn run_redeem(
     };
     let display_name = match display_name_over {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-        _ => settings
-            .get("name")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "device".to_string()),
+        _ => crate::Core::own_device_name(&dir),
     };
     let normalized = filament_pair::norm_code(code);
     let (my_nameplate, my_words) = filament_pair::split_code(&normalized);
@@ -1092,16 +988,16 @@ async fn run_redeem(
     let my_uid = format!("p{}-{}-{stamp:x}", std::process::id(), REDEEM_SEQ.load(std::sync::atomic::Ordering::SeqCst));
     let mut sess = filament_peerloop::session::Session::new(&display_name, &my_uid);
     let solo = format!("pairc-{stamp:x}");
-    sess.emit(&sio, "join", json!({ "room": solo, "name": display_name, "uid": my_uid })).await;
+    sess.join(&sio, &solo).await;
     sio.emit("pair-claim", json!({ "nameplate": my_nameplate, "v": 2 })).await.ok();
 
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&dir);
-    let local_cert = redeem_expose_cert(&dir, &store);
+    let local_cert = local_expose_cert(&dir, &store);
     let has_owner_authority = filament_peerloop::owner_authority::owner_authority(&dir).holds_authority_here();
     let certless_at_start = local_cert.is_none()
         || !store.local_device_cert_path().is_file()
         || !has_owner_authority;
-    let expose_cert = redeem_expose_cert(&dir, &store);
+    let expose_cert = local_expose_cert(&dir, &store);
     let caps = pair_v2_caps();
     let scope = filament_id::IntroScope::Device.to_byte();
     let mut cer = Ceremony::new(&my_words, &my_nameplate, caps.clone(), scope);
@@ -1257,6 +1153,17 @@ async fn run_redeem(
                         .map(|b| hex::encode(b))
                         .unwrap_or_default();
                     let _ = sio.disconnect().await;
+                    // Certified as the owner's own device: typing the code was this
+                    // device's consent. Record whose devices it joined and say so in
+                    // one line, as the CLI does.
+                    let joining_line = joined_grant
+                        .as_ref()
+                        .filter(|_| joined_mesh)
+                        .and_then(|g| filament_peerloop::own_enrol::inviter_of_grant(g, filament_id::now_secs()))
+                        .and_then(|inv| {
+                            filament_peerloop::own_enrol::record_inviter(&dir, inv).ok()?;
+                            Some(filament_peerloop::own_enrol::joining_line(&owner_name, &inv.fleet_user))
+                        });
                     return Ok(crate::CoreJoinResult {
                         name: n,
                         owner_name,
@@ -1264,8 +1171,7 @@ async fn run_redeem(
                         ceiling: caps.clone(),
                         expires,
                         ephemeral: false,
-                        approval: None,
-                        owner_consent: None,
+                        joining_line,
                     });
                 }
             }
@@ -1355,6 +1261,7 @@ async fn run_redeem(
         match ev {
             Ev::Welcome(v) => {
                 conn.my_id = v["id"].as_str().unwrap_or_default().to_string();
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         conn.maybe_adopt(p, true).await.map_err(|e| CoreError::Io(e.to_string()))?;
@@ -1378,7 +1285,7 @@ async fn run_redeem(
                 record.set(RedeemState::Proving, None, None);
                 sess.room = Some(room.clone());
                 sess.touch();
-                sess.emit(&sio, "join", json!({ "room": room, "name": display_name, "uid": my_uid })).await;
+                sess.join(&sio, &room).await;
             }
             Ev::PairUsed(_) => {
                 ceremony_deadline.get_or_insert_with(|| StdInstant::now() + ceremony_budget);
@@ -1386,7 +1293,7 @@ async fn run_redeem(
             Ev::PairError(v) => {
                 let why = v["why"].as_str().unwrap_or_default();
                 let error = v["error"].as_str().unwrap_or_default();
-                return Err(failed(pair_error_sentence(why, error)));
+                return Err(failed(filament_pair::pair_words::pair_error_sentence(error, why)));
             }
             Ev::PairCode(_) => {
                 return Err(failed("this server returned a legacy code; update the server or the other device to pair securely".into()));
@@ -1455,28 +1362,21 @@ async fn run_redeem(
                 }
                 if dtype == "enrol-grant" {
                     if let Some(k) = cer.k() {
-                        if let (Some(nh), Some(sh)) = (data.get("nonce").and_then(|x| x.as_str()), data.get("sealed").and_then(|x| x.as_str())) {
-                            if let (Ok(nb), Ok(sb)) = (hex::decode(nh), hex::decode(sh)) {
-                                if nb.len() == 12 {
-                                    let mut na = [0u8; 12];
-                                    na.copy_from_slice(&nb);
-                                    let sk = filament_id::sealing_key_from_k(k);
-                                    if let Ok(pt) = filament_id::open_sealed(&sk, &na, &sb) {
-                                        if let Ok(grant) = serde_json::from_slice::<Value>(&pt) {
-                                            enrol_settled = true;
-                                            match redeem_persist_grant(&dir, &store, &overlay, &grant) {
-                                                Ok(()) => {
-                                                    joined_mesh = true;
-                                                    joined_grant = Some(grant.clone());
-                                                    sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
-                                                }
-                                                Err(e) => {
-                                                    return Err(e);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        enrol_settled = true;
+                        let stored = filament_peerloop::own_enrol::open_enrol_grant(k, &data).and_then(|grant| {
+                            redeem_persist_grant(&dir, &store, &overlay, &grant)
+                                .map(|()| grant)
+                                .map_err(|e| format!("it could not store the certificate: {e}"))
+                        });
+                        match stored {
+                            Ok(grant) => {
+                                joined_mesh = true;
+                                joined_grant = Some(grant.clone());
+                                sio.emit("signal", json!({"to": from, "data": {"type": "enrol-ack", "v": 1}})).await.ok();
+                            }
+                            Err(why) => {
+                                sio.emit("signal", json!({"to": from, "data": filament_peerloop::own_enrol::enrol_nack(&why)})).await.ok();
+                                return Err(failed(why));
                             }
                         }
                     }
@@ -1621,14 +1521,12 @@ mod tests {
 
     #[test]
     fn each_kind_takes_the_clis_defaults() {
-        let own = policy_request(JoinCodeKind::OwnDevice, &req(), "ada".into()).unwrap();
-        assert_eq!((own.kind, own.expires_secs, own.ephemeral), (InvitationKind::Device, 30 * 24 * 3600, false));
-        assert_eq!(own.reuse, Reuse::Once);
         let person = policy_request(JoinCodeKind::Person, &req(), "ada".into()).unwrap();
         assert_eq!((person.kind, person.expires_secs, person.ephemeral), (InvitationKind::Person, 3600, false));
         let key = policy_request(JoinCodeKind::JoinKey, &req(), "ada".into()).unwrap();
         assert_eq!((key.kind, key.expires_secs, key.ephemeral), (InvitationKind::Runner, 3600, true));
-        for r in [own, person, key] {
+        assert_eq!(person.reuse, Reuse::Once);
+        for r in [person, key] {
             let preview = policy::preview_request(&r, 100).unwrap();
             assert_eq!(preview.capabilities, vec!["transfer".to_string()], "send files only by default");
         }
@@ -1637,9 +1535,7 @@ mod tests {
     #[test]
     fn only_a_join_key_admits_more_than_one() {
         let many = JoinCodeRequest { reuse: Some(CoreInvitationReuse { max_uses: Some(5), reusable: false }), ..req() };
-        for kind in [JoinCodeKind::OwnDevice, JoinCodeKind::Person] {
-            assert_eq!(policy_request(kind, &many, "ada".into()).unwrap_err(), CoreError::Usage(ONE_USE.into()));
-        }
+        assert_eq!(policy_request(JoinCodeKind::Person, &many, "ada".into()).unwrap_err(), CoreError::Usage(ONE_USE.into()));
         assert_eq!(policy_request(JoinCodeKind::JoinKey, &many, "ada".into()).unwrap().reuse, Reuse::N(5));
         let forever = JoinCodeRequest { reuse: Some(CoreInvitationReuse { max_uses: None, reusable: true }), ..req() };
         assert_eq!(policy_request(JoinCodeKind::JoinKey, &forever, "ada".into()).unwrap().reuse, Reuse::Reusable);
@@ -1648,7 +1544,7 @@ mod tests {
     #[test]
     fn route_prefixes_travel_in_the_signed_ceiling() {
         let r = JoinCodeRequest { capabilities: vec!["transfer".into(), "route:10.0.0.0/24, 10.1.0.0/16".into()], ..req() };
-        let p = policy_request(JoinCodeKind::OwnDevice, &r, "ada".into()).unwrap();
+        let p = policy_request(JoinCodeKind::Person, &r, "ada".into()).unwrap();
         assert_eq!(p.capabilities, vec!["transfer".to_string(), "route".to_string()]);
         assert_eq!(p.routes, vec!["10.0.0.0/24".to_string(), "10.1.0.0/16".to_string()]);
     }
@@ -1656,18 +1552,17 @@ mod tests {
     #[test]
     fn shell_needs_the_deliberate_yes() {
         let shell = JoinCodeRequest { capabilities: vec!["shell".into()], ..req() };
-        let p = policy_request(JoinCodeKind::OwnDevice, &shell, "ada".into()).unwrap();
+        let p = policy_request(JoinCodeKind::Person, &shell, "ada".into()).unwrap();
         assert!(policy::preview_request(&p, 100).is_err());
         let yes = JoinCodeRequest { confirm_remote_authority: true, ..shell };
-        let p = policy_request(JoinCodeKind::OwnDevice, &yes, "ada".into()).unwrap();
+        let p = policy_request(JoinCodeKind::Person, &yes, "ada".into()).unwrap();
         assert!(policy::preview_request(&p, 100).is_ok());
     }
 
     #[test]
     fn a_joined_device_is_matched_by_the_claims_record() {
-        let own = tracked(JoinCodeKind::OwnDevice, Some(1));
         let rec = |pub_: &str, expires: u64, invited: Option<&str>, ephemeral: bool| {
-            let mut r = json!({ "name": "laptop", "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
+            let mut r = json!({ "name": "laptop", "deviceKey": pub_, "deviceCert": { "devicePub": pub_ }, "principalExpires": expires });
             if let Some(k) = invited {
                 r["invitedAs"] = json!(k);
             }
@@ -1676,13 +1571,12 @@ mod tests {
             }
             r
         };
-        assert!(joined_by(&own, &rec("11", 1_000, Some("device"), false)));
-        assert!(joined_by(&own, &rec("11", 1_000, None, false)), "a failed kind write still shows who joined");
-        assert!(!joined_by(&own, &rec("11", 999, Some("device"), false)), "another invitation's device");
-        assert!(!joined_by(&own, &rec("11", 1_000, Some("person"), false)), "a person is not an own device");
-        assert!(!joined_by(&own, &rec("11", 1_000, Some("device"), true)), "a box is never an own device");
         let person = tracked(JoinCodeKind::Person, Some(1));
         assert!(joined_by(&person, &rec("11", 1_000, Some("person"), false)));
+        assert!(joined_by(&person, &rec("11", 1_000, None, false)), "a failed kind write still shows who joined");
+        assert!(!joined_by(&person, &rec("11", 999, Some("person"), false)), "another invitation's device");
+        assert!(!joined_by(&person, &rec("11", 1_000, Some("runner"), false)), "another kind is not a person's");
+        assert!(!joined_by(&person, &rec("11", 1_000, Some("person"), true)), "a box is never a person's device");
         let mut key = tracked(JoinCodeKind::JoinKey, None);
         key.before = Some(["22".to_string()].into_iter().collect());
         assert!(joined_by(&key, &rec("11", 5, None, true)), "a new box, whatever its lease");
@@ -1694,7 +1588,7 @@ mod tests {
 
     #[test]
     fn the_state_follows_uses_joins_time_and_listening() {
-        let mut t = tracked(JoinCodeKind::OwnDevice, Some(1));
+        let mut t = tracked(JoinCodeKind::Person, Some(1));
         assert_eq!(state_of(&mut t, 0, 0, false, true, 10), JoinCodeState::Waiting);
         assert_eq!(state_of(&mut t, 0, 0, false, false, 10), JoinCodeState::NotListening);
         assert_eq!(state_of(&mut t, 0, 0, true, true, 10), JoinCodeState::Withdrawn);
@@ -1702,7 +1596,7 @@ mod tests {
         assert_eq!(state_of(&mut t, 1, 1, false, true, 10), JoinCodeState::Joined);
         assert_eq!(state_of(&mut t, 1, 1, false, true, 2_000), JoinCodeState::Joined, "a used code stays joined after its end");
         // Counted, no record yet: still waiting, then failed once it settles.
-        let mut t = tracked(JoinCodeKind::OwnDevice, Some(1));
+        let mut t = tracked(JoinCodeKind::Person, Some(1));
         assert_eq!(state_of(&mut t, 1, 0, false, true, 10), JoinCodeState::Waiting);
         t.used_up_since = Some(Instant::now() - CLAIM_SETTLE);
         assert!(matches!(state_of(&mut t, 1, 0, false, true, 10), JoinCodeState::Failed { .. }));
@@ -1716,7 +1610,7 @@ mod tests {
     fn nothing_is_made_without_an_owner_identity() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path().join("cfg")).unwrap();
-        assert_eq!(core.make_join_code(JoinCodeKind::OwnDevice, req()), Err(CoreError::Identity(NO_OWNER.into())));
+        assert_eq!(core.make_join_code(JoinCodeKind::Person, req()), Err(CoreError::Identity(NO_OWNER.into())));
         assert!(core.invitations().unwrap().is_empty());
         assert!(!core.config_dir().join("access").exists(), "no identity is minted on the way");
     }
@@ -1753,14 +1647,12 @@ mod tests {
 
     #[test]
     fn the_signed_token_says_who_it_is_for() {
-        // #1082: the kind is signed. An own-device token is neither a
-        // person's nor ephemeral, so its joiner is asked whether it joins as
-        // one of the owner's devices; a person's never is.
+        // #1082: the kind is signed: a person's token says so, a join key's
+        // is ephemeral.
         let (_dir, core) = owner_core();
         let store = DeviceStore::open(core.config_dir());
         let owner = filament_peerloop::owner_authority::load_owner_device_signer(core.config_dir()).unwrap();
         for (kind, person, ephemeral) in [
-            (JoinCodeKind::OwnDevice, false, false),
             (JoinCodeKind::Person, true, false),
             (JoinCodeKind::JoinKey, false, true),
         ] {
@@ -1800,7 +1692,7 @@ mod tests {
         let overlay_path = dir.path().join("cfg").join(filament_peerloop::recv::store::OVERLAY_KEY_FILE);
         assert!(!overlay_path.exists(), "no device key before redeem");
         let id = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .redeem_join_code("brave-otter-3141", None)
             .expect("redeem creates the device key and starts a session");
         assert!(
             overlay_path.exists(),
@@ -1824,7 +1716,6 @@ mod tests {
         let id = core
             .redeem_join_code_over(
                 "brave-otter-3141",
-                crate::CoreJoinAs::Mine,
                 None,
                 Some("://not-a-server".into()),
                 None,
@@ -1853,7 +1744,7 @@ mod tests {
         )
         .unwrap();
         let id = core
-            .redeem_join_code("brave-otter-3141", crate::CoreJoinAs::Mine, None)
+            .redeem_join_code("brave-otter-3141", None)
             .expect("redeem starts a session");
         let status = core.wait_redeem(&id, 5).expect("wait returns the terminal status");
         assert_eq!(status.state, RedeemState::Failed);
@@ -1888,17 +1779,6 @@ mod tests {
             assert!(!label.is_empty());
         }
         assert_eq!(CODE_ALREADY_USED, "This code was already used by another device.");
-        // Server pair-error reasons become honest sentences; a raw server
-        // token (`unknown`, `sender-gone`, ...) never reaches the person,
-        // and already-used is claimed only when the server said taken/used.
-        for (why, error) in [("unknown", "invalid"), ("sender-gone", "invalid"), ("slow-down", "slow-down"), ("update-required", "update-required"), ("", "")] {
-            let s = pair_error_sentence(why, error);
-            assert!(!s.contains(why) || why.is_empty(), "raw why {why:?} leaked in {s:?}");
-            assert!(s.contains("Nothing was joined."), "honest closing in {s:?}");
-            assert!(!s.contains(CODE_ALREADY_USED), "already-used claimed without server saying so: {s:?}");
-        }
-        assert_eq!(pair_error_sentence("used", "taken"), CODE_ALREADY_USED);
-        assert_eq!(pair_error_sentence("", "taken"), CODE_ALREADY_USED);
     }
 
     #[test]

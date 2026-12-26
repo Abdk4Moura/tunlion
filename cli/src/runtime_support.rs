@@ -11,6 +11,7 @@
 //! exact condition. read_owner_only_file's attributes are statements inside it and
 //! travel with the body, and its dependency read_owner_only_fd is a cfg PAIR, so no
 //! import here needs a gate. Two spawns travel inside spawn_session_pumps.
+pub(crate) use filament_peerloop::recv::events::next_ev;
 use crate::conn::Conn;
 use crate::identity_state::certify_local_device;
 use crate::net::Ev;
@@ -146,7 +147,7 @@ pub(crate) fn add_pending_request(
     while requests.iter().filter(|r| r.status == "pending").count() >= MAX_PENDING {
         if let Some(pos) = requests.iter().position(|r| r.status == "pending") {
             let evicted = &requests[pos];
-            crate::render::consent_queue_evicted(MAX_PENDING, evicted.id, &evicted.peer, &evicted.capability);
+            crate::render::consent_queue_evicted(MAX_PENDING, evicted.id, &crate::device_names::DeviceAddr::new(evicted.peer.as_str()), &evicted.capability);
             requests.remove(pos);
         } else {
             break;
@@ -236,12 +237,12 @@ pub(crate) fn resolve_for_kind(
                     [
                         "--for needs to know who is joining:",
                         "",
-                        "  a device you own   tunlion add laptop --out laptop.invite",
+                        "  a device you own   `tunlion add --for device`, then `tunlion join <code>` on it",
                         "  someone else       tunlion add --for person --out alice.invite",
                         "  a CI runner        tunlion add --for runner --out ci.key",
                         "",
                         "  A bare name means a device, so `add laptop` is `--for laptop`.",
-                        "  They claim it with:  tunlion join <file>",
+                        "  They claim a file with:  tunlion join <file>",
                     ]
                     .join("\n")
                 )
@@ -250,6 +251,28 @@ pub(crate) fn resolve_for_kind(
         Some("device") | Some("person") | Some("runner") => Ok((for_.unwrap(), None)),
         Some(name) => Ok(("device".to_string(), Some(name.to_string()))),
     }
+}
+
+/// The line `down` adds once it unloaded a launchd service, so the owner
+/// knows the service is off and how it comes back. Pure.
+pub(crate) fn launchd_unloaded_note(target: &str) -> String {
+    format!("; its launchd service {target} was unloaded (launchd would have restarted it), `tunlion up --install` loads it again")
+}
+
+/// Unload the launchd service whose running job is `pid`. `Ok(Some(target))`
+/// when it was one and is now unloaded, `Ok(None)` when `pid` is not a
+/// launchd job (always off macOS), `Err` when it is one and could not be
+/// unloaded (a system daemon needs root): the daemon is then still running
+/// and still restarted by launchd, which the caller must say.
+pub(crate) fn stop_launchd_service(pid: u32) -> Result<Option<String>, String> {
+    let Some(target) = crate::platform::launchd_target_running(pid) else {
+        return Ok(None);
+    };
+    crate::platform::launchd::unload(&target).map(|()| Some(target.clone())).map_err(|e| {
+        format!(
+            "pid {pid} is the launchd service {target}, which restarts it whenever it stops, and {e}. Stop it with `sudo launchctl bootout {target}`"
+        )
+    })
 }
 
 pub(crate) fn stop_managed_service(pid: u32) -> bool {
@@ -273,56 +296,6 @@ pub(crate) fn stop_managed_service(pid: u32) -> bool {
         // Not a managed daemon (a detached foreground `up`, or no systemd):
         // the caller falls back to a plain kill.
         None => false,
-    }
-}
-
-/// Receive the next event; while a rejoin window is open, tick every second
-/// so the window can expire AND the countdown stays visible (C22, "45s"
-/// frozen on screen reads as broken).
-pub(crate) async fn next_ev(
-    rx: &mut mpsc::UnboundedReceiver<Ev>,
-    conn: &Conn,
-    suppress_countdown: bool,
-) -> Result<Option<Ev>> {
-    if let Some(since) = conn.rejoin.waiting_rejoin {
-        if since.elapsed() > conn.rejoin.rejoin_window {
-            ui::clear_sticky();
-            // "unreachable" is what the exit-code taxonomy classifies on (6):
-            // the peer is gone, which is not the same failure as a refusal or a
-            // network outage on this side, and a script must be able to tell.
-            bail!(
-                "peer unreachable: disconnected and did not come back within {}s (partial state kept for resume)",
-                conn.rejoin.rejoin_window.as_secs()
-            );
-        }
-        if !suppress_countdown {
-            let left = conn
-                .rejoin
-                .rejoin_window
-                .saturating_sub(since.elapsed())
-                .as_secs();
-            ui::sticky(&format!(
-                "  {} {}",
-                ui::pulse(),
-                ui::paint(
-                    ui::Tone::Dim,
-                    &format!("holding the line, {left}s for them to come back (Ctrl-C to stop)")
-                ),
-            ));
-        }
-        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-            Ok(Some(ev)) => Ok(Some(ev)),
-            Ok(None) => Err(anyhow!("signaling channel closed")),
-            Err(_) => Ok(None), // tick
-        }
-    } else {
-        // C30: never block indefinitely, a 2s tick lets the convergent
-        // session repair lost emits even when no events arrive.
-        match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-            Ok(Some(ev)) => Ok(Some(ev)),
-            Ok(None) => Err(anyhow!("signaling channel closed")),
-            Err(_) => Ok(None), // tick
-        }
     }
 }
 
@@ -406,4 +379,17 @@ pub(crate) fn unmount_fuse(local: &str) -> std::io::Result<()> {
 #[cfg(all(target_os = "windows", feature = "mount-windows"))]
 pub(crate) fn unmount_fuse(_local: &str) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod launchd_stop_tests {
+    use super::*;
+
+    #[test]
+    fn down_unloads_a_launchd_service_instead_of_killing_its_process() {
+        let note = launchd_unloaded_note("gui/501/autumated.tunlion");
+        assert!(note.contains("gui/501/autumated.tunlion") && note.contains("tunlion up --install"), "{note}");
+        // Not a launchd job (and always so off macOS): nothing is unloaded.
+        assert_eq!(stop_launchd_service(u32::MAX), Ok(None));
+    }
 }

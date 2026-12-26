@@ -4,9 +4,10 @@
 //! user. The helper is a LaunchDaemon that does exactly this for ONE uid (the
 //! one that installed it): create a utun, give it the overlay addresses, add or
 //! remove routes on it, and pass the utun's descriptor to the daemon over a
-//! Unix socket (SCM_RIGHTS). It holds no keys and no state beyond the open
-//! connection. Packets, the inbound gate and every access decision stay in the
-//! daemon, exactly as on Linux.
+//! Unix socket (SCM_RIGHTS). It holds no keys, and no state beyond the open
+//! connection except the labels the upstream DNS settled as absent
+//! ([`super::label_record`]). Packets, the inbound gate and every access
+//! decision stay in the daemon, exactly as on Linux.
 //!
 //! The protocol is one request per line, one reply per line:
 //!
@@ -50,15 +51,39 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
+/// The Darwin notification (notify(3)) the helper posts once it holds
+/// launchd's listening socket: the event a daemon waiting for it wakes on.
+/// Anyone may post it; it only makes a daemon without an endpoint try to open
+/// one.
+pub const SERVING_NOTE: &str = "autumated.tunlion.utun-helper.serving";
+
+/// The name of the helper's launchd socket, which it asks launchd for.
+pub const LISTENER: &str = "Listener";
+
+/// The launchd `Sockets` entry of the helper's plist: the socket the helper
+/// listens on and who may connect to it. Pure.
+pub fn launchd_sockets(owner: u32) -> String {
+    format!(
+        "  <key>Sockets</key>\n  <dict>\n    <key>{LISTENER}</key>\n    <dict>\n      \
+         <key>SockPathName</key><string>{SOCKET}</string>\n      \
+         <key>SockPathOwner</key><integer>{owner}</integer>\n      \
+         <key>SockPathMode</key><integer>384</integer>\n    </dict>\n  </dict>\n"
+    )
+}
+
 /// The helper's protocol and behaviour version, recorded in its plist at
 /// install. Bump it ONLY when what the helper accepts or does changes; a
 /// tunlion of another build with the same protocol needs no reinstall.
 /// 1: `dns set <label>`. 2: `dns set <label> [<local name>]`, the DNS keys
 /// removed on SIGTERM, and a long line refused without ending the session.
-/// An older helper refuses what it does not know (its parser is strict), so a
-/// newer request fails closed there; the daemon then registers the label
-/// alone.
-pub const PROTOCOL: u32 = 2;
+/// 3: the helper owns each utun for its connection's life: it removes the
+/// interface and its routes when the connection ends, and every descriptor it
+/// creates or hands over is close-on-exec. An older helper refuses what it
+/// does not know (its parser is strict), so a newer request fails closed
+/// there; the daemon then registers the label alone. 4: launchd holds the
+/// socket (the plist's `Sockets`), so it exists and listens whenever the job
+/// is loaded and a client never races the helper's start.
+pub const PROTOCOL: u32 = 4;
 
 /// The helper's reply reason for a request form it does not know. Every
 /// protocol so far has sent exactly this, so a newer request to an older
@@ -421,7 +446,8 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
         Request::Dns(Some(domains)) => {
             for (label, upstream) in domains.labels().iter().zip(host.upstream) {
                 let l = label.as_str();
-                // Fail closed: only a name the upstream DNS says does not exist.
+                // Fail closed: only a name the upstream DNS says does not
+                // exist, now or within `label_record::SETTLED_FOR_SECS`.
                 match upstream {
                     crate::l3::dns::Upstream::Absent => {}
                     crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
@@ -547,6 +573,394 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// One utun the helper created for one connection: its name, the addresses
+/// put on it and the routes pointed at it. The helper owns this lease; it
+/// lives exactly as long as the connection that opened it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub conn: u64,
+    pub name: String,
+    pub addrs: Vec<IpAddr>,
+    pub routes: Vec<Prefix>,
+}
+
+/// The helper's single owner of every utun it creates. A lease belongs to the
+/// connection that opened it. When that connection ends the lease is retired
+/// and must be torn down before another interface is admitted.
+#[derive(Debug, Default)]
+pub struct Ownership {
+    next_conn: u64,
+    live: Option<Lease>,
+    retired: Vec<Lease>,
+}
+
+impl Ownership {
+    pub const fn new() -> Self {
+        Ownership { next_conn: 1, live: None, retired: Vec::new() }
+    }
+
+    /// A fresh connection id.
+    pub fn connect(&mut self) -> u64 {
+        let c = self.next_conn;
+        self.next_conn += 1;
+        c
+    }
+
+    pub fn live(&self) -> Option<&Lease> {
+        self.live.as_ref()
+    }
+
+    pub fn live_for(&self, conn: u64) -> Option<&Lease> {
+        self.live.as_ref().filter(|l| l.conn == conn)
+    }
+
+    /// Leases whose connection ended and whose interface is still to remove.
+    pub fn retired(&self) -> Vec<Lease> {
+        self.retired.clone()
+    }
+
+    pub fn open(&mut self, conn: u64, name: &str, addr: IpAddr) -> Result<(), String> {
+        if let Some(l) = &self.live {
+            return Err(if l.conn == conn { "already open".into() } else { "another connection owns the utun".into() });
+        }
+        if let Some(old) = self.retired.iter().find(|l| l.addrs.contains(&addr)) {
+            return Err(format!("the previous utun {} holding {addr} was not removed", old.name));
+        }
+        self.live = Some(Lease { conn, name: name.to_string(), addrs: vec![addr], routes: Vec::new() });
+        Ok(())
+    }
+
+    fn owner(&mut self, conn: u64) -> Result<&mut Lease, String> {
+        match self.live.as_mut() {
+            Some(l) if l.conn == conn => Ok(l),
+            Some(_) => Err("this connection does not own the utun".into()),
+            None => Err("open first".into()),
+        }
+    }
+
+    pub fn add_addr(&mut self, conn: u64, addr: IpAddr) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        if !l.addrs.contains(&addr) {
+            l.addrs.push(addr);
+        }
+        Ok(())
+    }
+
+    pub fn add_route(&mut self, conn: u64, net: Prefix) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        if !l.routes.contains(&net) {
+            l.routes.push(net);
+        }
+        Ok(())
+    }
+
+    pub fn del_route(&mut self, conn: u64, net: Prefix) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        let before = l.routes.len();
+        l.routes.retain(|r| *r != net);
+        if l.routes.len() == before {
+            return Err(format!("{net} was not added by this connection"));
+        }
+        Ok(())
+    }
+
+    /// The connection ended: its lease stops being live and is returned for
+    /// teardown, so its interface and routes are removed before anything else
+    /// can claim them.
+    pub fn retire(&mut self, conn: u64) -> Option<Lease> {
+        if !self.live.as_ref().is_some_and(|l| l.conn == conn) {
+            return None;
+        }
+        let lease = self.live.take().expect("checked live");
+        self.retired.push(lease.clone());
+        Some(lease)
+    }
+
+    /// Every lease the helper still owns, for teardown at process exit.
+    pub fn retire_all(&mut self) -> Vec<Lease> {
+        let mut all: Vec<Lease> = self.retired.drain(..).collect();
+        if let Some(live) = self.live.take() {
+            all.push(live);
+        }
+        all
+    }
+
+    /// The interface and routes of `name` are gone.
+    pub fn retired_done(&mut self, name: &str) {
+        self.retired.retain(|l| l.name != name);
+    }
+}
+
+/// The live interface and routing state a retired lease's cleanup reads and
+/// changes. The macOS helper runs it against `ifconfig`, `route` and `netstat`;
+/// tests run it against an in-memory table.
+trait LeaseHost {
+    /// The addresses on `dev`, or `None` when `dev` does not exist.
+    fn interface_addrs(&mut self, dev: &str) -> Result<Option<Vec<IpAddr>>, String>;
+    fn routes(&mut self) -> Result<Vec<(Prefix, String)>, String>;
+    fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String>;
+    fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String>;
+    fn destroy(&mut self, dev: &str) -> Result<(), String>;
+}
+
+/// An address the kernel puts on a utun by itself: IPv6 link-local and
+/// multicast. Anything else left on the old interface is foreign state.
+fn kernel_managed_addr(addr: IpAddr) -> bool {
+    matches!(addr, IpAddr::V6(v6) if v6.is_unicast_link_local() || v6.is_multicast())
+}
+
+/// Remove what a retired lease still owns on its old utun, verify the addresses
+/// and routes are released, then destroy the interface only when no foreign
+/// state or live lease makes that unsafe. A held descriptor can keep the
+/// interface alive and make `destroy` fail; that is best effort once its state
+/// is gone, while real removal or verification failures are returned.
+fn cleanup_lease(host: &mut impl LeaseHost, lease: &Lease, live: Option<&Lease>) -> Result<(), String> {
+    if live.is_some_and(|l| l.name == lease.name) {
+        return Err(format!("retired utun {} is now owned by a live connection", lease.name));
+    }
+    let before_addrs = host.interface_addrs(&lease.name)?;
+    let before_routes = host.routes()?;
+    let owned_addrs: Vec<IpAddr> = match &before_addrs {
+        Some(cur) => lease.addrs.iter().copied().filter(|a| cur.contains(a)).collect(),
+        None => Vec::new(),
+    };
+    let owned_routes: Vec<Prefix> = lease
+        .routes
+        .iter()
+        .copied()
+        .filter(|net| before_routes.iter().any(|(r, dev)| r == net && dev == &lease.name))
+        .collect();
+    if owned_addrs.is_empty() && owned_routes.is_empty() {
+        // The interface is gone, or it no longer holds anything this lease put
+        // there. Either way it is released; never delete an unverified identity.
+        return Ok(());
+    }
+    for addr in &owned_addrs {
+        host.remove_addr(&lease.name, *addr)?;
+    }
+    for net in &owned_routes {
+        host.remove_route(&lease.name, *net)?;
+    }
+    let after_addrs = host.interface_addrs(&lease.name)?;
+    let after_routes = host.routes()?;
+    if let Some(addr) = after_addrs.as_ref().and_then(|cur| lease.addrs.iter().find(|a| cur.contains(a))) {
+        return Err(format!("{addr} is still on {}", lease.name));
+    }
+    if let Some((net, _)) = after_routes.iter().find(|(r, dev)| dev == &lease.name && lease.routes.contains(r)) {
+        return Err(format!("route {net} is still on {}", lease.name));
+    }
+    // Destruction is only safe when an owned address proved this is the old
+    // interface and nothing foreign remains on it.
+    let Some(addrs) = after_addrs else { return Ok(()); };
+    if owned_addrs.is_empty() {
+        return Ok(());
+    }
+    let foreign_addr = addrs.into_iter().any(|a| !kernel_managed_addr(a));
+    let foreign_route = after_routes.iter().any(|(r, dev)| dev == &lease.name && !kernel_managed_addr(r.addr));
+    if foreign_addr || foreign_route {
+        return Ok(());
+    }
+    if let Err(e) = host.destroy(&lease.name) {
+        eprintln!("could not destroy {} after releasing its addresses and routes: {e}", lease.name);
+    }
+    Ok(())
+}
+
+/// Wrap a descriptor the daemon or helper just received or opened, with
+/// FD_CLOEXEC set on it: no exec child (a shell, a command, an adb server)
+/// may inherit it and keep the utun alive after the daemon is gone.
+#[cfg(unix)]
+pub(crate) fn owned_fd_cloexec(raw: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+/// One protocol line, byte by byte (lines are tiny); both ends read with it.
+/// `None` when the connection ends, `Some(Err)` for a line that is too long
+/// or not UTF-8 (read to its end and refused, so the session and its overlay
+/// carry on).
+#[cfg(unix)]
+fn read_line(s: &mut impl std::io::Read) -> Option<Result<String, String>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut b = [0u8; 1];
+    loop {
+        match s.read(&mut b) {
+            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
+            Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
+            Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
+            Ok(1) => too_long = true,
+            _ => return None,
+        }
+    }
+}
+
+/// What `open` gave the daemon: the utun's descriptor and name, and the end
+/// of the helper session that owns that utun.
+#[cfg(unix)]
+pub struct Opened {
+    pub fd: std::os::fd::OwnedFd,
+    pub name: String,
+    pub session_end: SessionEnd,
+}
+
+/// The end of one helper session, as the utun it created sees it: the helper
+/// owns that utun, its addresses, routes and DNS keys for exactly the
+/// session's life (protocol 3), so the end of the session is the end of the
+/// endpoint, whoever ended it.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct SessionEnd(tokio::sync::watch::Receiver<()>);
+
+#[cfg(all(unix, test))]
+impl Opened {
+    /// An `open` answer whose session never ends, for a fake helper.
+    pub fn unended(fd: std::os::fd::OwnedFd, name: &str) -> Opened {
+        let (end, session_end) = tokio::sync::watch::channel(());
+        std::mem::forget(end);
+        Opened { fd, name: name.to_string(), session_end: SessionEnd(session_end) }
+    }
+}
+
+#[cfg(unix)]
+impl SessionEnd {
+    /// Resolves once the session has ended.
+    pub async fn ended(&self) {
+        let mut end = self.0.clone();
+        while end.changed().await.is_ok() {}
+    }
+}
+
+/// The daemon's side of one helper session, from `open` on. One thread
+/// reads the connection for the session's whole life, so its end is seen the
+/// moment it happens, idle or not: each reply line goes to the request
+/// waiting for it, and the end of the connection, whoever ended it, ends the
+/// thread and with it the session's [`SessionEnd`].
+#[cfg(unix)]
+pub struct HelperSession {
+    stream: std::os::unix::net::UnixStream,
+    replies: std::sync::mpsc::Receiver<Result<String, String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl HelperSession {
+    /// Ask the helper on `stream` for a utun carrying `cidr` and keep the
+    /// session that owns it.
+    pub fn open(stream: std::os::unix::net::UnixStream, cidr: &str, mtu: u32) -> anyhow::Result<(Opened, HelperSession)> {
+        use std::io::Write;
+        (&stream).write_all(format!("open {cidr} {mtu}\n").as_bytes())?;
+        let (reply, fd) = recv_with_fd(&stream)?;
+        let name = reply
+            .strip_prefix("ok ")
+            .ok_or_else(|| anyhow::anyhow!("the network helper refused: {}", reply.trim_start_matches("err ")))?
+            .to_string();
+        let fd = fd.ok_or_else(|| anyhow::anyhow!("the network helper sent no descriptor"))?;
+        let (end, session_end) = tokio::sync::watch::channel(());
+        let (tx, replies) = std::sync::mpsc::channel();
+        let mut incoming = stream.try_clone()?;
+        let reader = std::thread::Builder::new().name("utun-helper-session".into()).spawn(move || {
+            let _end = end;
+            while let Some(line) = read_line(&mut incoming) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok((Opened { fd, name, session_end: SessionEnd(session_end) }, HelperSession { stream, replies, reader: Some(reader) }))
+    }
+
+    /// One `addr` / `route` / `dns` request and the helper's answer to it.
+    pub fn request(&mut self, req: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        self.stream.write_all(format!("{req}\n").as_bytes())?;
+        let reply = self
+            .replies
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the network helper closed the connection"))?
+            .map_err(|e| anyhow::anyhow!("the network helper's reply: {e}"))?;
+        match reply.as_str() {
+            "ok" => Ok(()),
+            r => Err(Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
+        }
+    }
+}
+
+/// Ending the session from our side (a reopen replacing it) ends the
+/// connection, which ends the reader.
+#[cfg(unix)]
+impl Drop for HelperSession {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// One `sendmsg` carrying `data` and `fd` as SCM_RIGHTS.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn send_with_fd(s: &std::os::unix::net::UnixStream, data: &[u8], fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut std::os::fd::RawFd, fd);
+    }
+    if unsafe { libc::sendmsg(std::os::fd::AsRawFd::as_raw_fd(s), &msg, 0) } as usize != data.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read the `open` reply: its line and, with `ok`, the descriptor.
+#[cfg(unix)]
+fn recv_with_fd(s: &std::os::unix::net::UnixStream) -> anyhow::Result<(String, Option<std::os::fd::OwnedFd>)> {
+    let mut data = [0u8; MAX_LINE];
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut iov = libc::iovec { iov_base: data.as_mut_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    let n = unsafe { libc::recvmsg(std::os::fd::AsRawFd::as_raw_fd(s), &mut msg, flags) };
+    if n <= 0 {
+        anyhow::bail!("the network helper closed the connection: {}", std::io::Error::last_os_error());
+    }
+    let mut fd = None;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+            let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const std::os::fd::RawFd);
+            // Also set here, where the daemon takes the descriptor: the
+            // daemon's children must never inherit the utun.
+            fd = Some(owned_fd_cloexec(raw)?);
+        }
+    }
+    let text = String::from_utf8_lossy(&data[..n as usize]);
+    Ok((text.trim_end_matches('\n').to_string(), fd))
+}
+
 /// Is the helper installed here?
 pub fn installed() -> bool {
     std::path::Path::new(PLIST).exists()
@@ -560,7 +974,7 @@ pub enum HelperOp {
     Open {
         cidr: String,
         mtu: u32,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<(std::os::fd::OwnedFd, String)>>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<Opened>>,
     },
     Request {
         req: String,
@@ -605,7 +1019,7 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
-    pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+    pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<Opened> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Open {
@@ -618,11 +1032,11 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
+    /// Blocking: from a thread outside the runtime or a blocking-pool thread.
+    /// A runtime worker is refused (`refuse_on_runtime_worker`) before the
+    /// request is sent.
     pub fn request_blocking(&self, req: impl Into<String>) -> anyhow::Result<()> {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "HelperClient::request_blocking must not be called from a Tokio runtime; use request().await"
-        );
+        refuse_on_runtime_worker("HelperClient::request_blocking", "request().await");
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Request {
@@ -634,11 +1048,9 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
     }
 
-    pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "HelperClient::open_blocking must not be called from a Tokio runtime; use open().await"
-        );
+    /// Blocking, as [`Self::request_blocking`].
+    pub fn open_blocking(&self, cidr: &str, mtu: u32) -> anyhow::Result<Opened> {
+        refuse_on_runtime_worker("HelperClient::open_blocking", "open().await");
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(HelperOp::Open {
@@ -652,17 +1064,29 @@ impl HelperClient {
     }
 }
 
+/// Refuse a blocking helper call on a thread where blocking is not allowed (a
+/// runtime worker, or a `block_on` thread), and permit it everywhere else: a
+/// plain thread, or the blocking pool, which is where waiting belongs. A
+/// reachable handle (`Handle::try_current`) cannot tell those apart (the
+/// blocking pool has one too), so the question goes to tokio's own blocking
+/// check, on a receiver that is already answered, before anything is sent.
+fn refuse_on_runtime_worker(what: &str, instead: &str) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let _ = tx.send(());
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || rx.blocking_recv())).is_err() {
+        panic!("{what} must not be called from a Tokio runtime; use {instead}");
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, serve};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, first_answer, serve, watch_serving};
 
 #[cfg(target_os = "macos")]
 mod shell {
     use super::*;
     use anyhow::{anyhow, bail, Context, Result};
-    use std::collections::HashSet;
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{Mutex, OnceLock};
 
@@ -692,17 +1116,20 @@ mod shell {
                 let mut sig = 0;
                 libc::sigwait(&set, &mut sig);
                 let _ = scutil(&dns_script(None));
-                let _ = std::fs::remove_file(SOCKET);
+                let leases = ownership().retire_all();
+                for lease in &leases {
+                    if let Err(e) = cleanup_lease(&mut SystemLeaseHost, lease, None) {
+                        eprintln!("could not remove {} on helper exit: {e}", lease.name);
+                    }
+                }
                 std::process::exit(0);
             });
         }
-        let _ = std::fs::remove_file(SOCKET);
-        let listener = UnixListener::bind(SOCKET).with_context(|| format!("bind {SOCKET}"))?;
-        let c = std::ffi::CString::new(SOCKET).expect("no NUL");
-        if unsafe { libc::chown(c.as_ptr(), owner, 0) } != 0 {
-            bail!("chown {SOCKET}: {}", std::io::Error::last_os_error());
+        let listener = launchd_listener()?;
+        let note = std::ffi::CString::new(SERVING_NOTE).expect("no NUL");
+        if unsafe { notify_post(note.as_ptr()) } != 0 {
+            eprintln!("could not post {SERVING_NOTE}");
         }
-        std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600))?;
         eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
         let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
@@ -716,23 +1143,122 @@ mod shell {
         Ok(())
     }
 
+    unsafe extern "C" {
+        fn notify_post(name: *const libc::c_char) -> u32;
+        fn notify_register_file_descriptor(
+            name: *const libc::c_char,
+            notify_fd: *mut libc::c_int,
+            flags: libc::c_int,
+            out_token: *mut libc::c_int,
+        ) -> u32;
+        fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, cnt: *mut libc::size_t) -> libc::c_int;
+    }
+
+    /// The socket launchd holds for this job ([`launchd_sockets`]): created,
+    /// owned by the allowed uid and listening from the moment the job is
+    /// loaded, across every restart of the helper.
+    fn launchd_listener() -> Result<UnixListener> {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(LISTENER).expect("no NUL");
+        let (mut fds, mut cnt): (*mut libc::c_int, libc::size_t) = (std::ptr::null_mut(), 0);
+        let rc = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut cnt) };
+        if rc != 0 {
+            bail!("launchd holds no {LISTENER} socket for this job: {}", std::io::Error::from_raw_os_error(rc));
+        }
+        let all = unsafe { std::slice::from_raw_parts(fds, cnt) }.to_vec();
+        unsafe { libc::free(fds.cast()) };
+        let [fd] = all[..] else { bail!("launchd holds {} {LISTENER} sockets for this job, not one", all.len()) };
+        Ok(unsafe { UnixListener::from_raw_fd(fd) })
+    }
+
     fn peer_uid(s: &UnixStream) -> Option<u32> {
         let (mut uid, mut gid) = (0, 0);
         (unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
     }
 
-    /// What one connection owns: its utun and the addresses it assigned.
+    /// One connection to the helper. The utun it created lives in `OWNERSHIP`
+    /// (the helper's one record of who owns what); this holds only its copy
+    /// of the descriptor until the connection ends.
     struct Session {
-        utun: Option<(OwnedFd, String)>,
-        own: Vec<IpAddr>,
-        routes: HashSet<Prefix>,
+        conn: u64,
+        fd: Option<OwnedFd>,
         allow: &'static [Prefix],
     }
 
+    impl Drop for Session {
+        /// The connection ended (EOF, daemon stop, crash): its utun and DNS
+        /// keys go with it, even on an unwind.
+        fn drop(&mut self) {
+            let (lease, live) = {
+                let mut o = ownership();
+                let lease = o.retire(self.conn);
+                let live = o.live().cloned();
+                (lease, live)
+            };
+            if let Some(ref lease) = lease {
+                if let Err(e) = scutil(&dns_script(None)) {
+                    eprintln!("could not remove {DNS_KEY} / {DNS_KEY_BARE}: {e:#}");
+                }
+                match cleanup_lease(&mut SystemLeaseHost, lease, live.as_ref()) {
+                    Ok(()) => ownership().retired_done(&lease.name),
+                    Err(e) => eprintln!("could not remove {} after its connection ended: {e}", lease.name),
+                }
+            }
+            // Dropping the helper's copy closes the descriptor; the interface
+            // is already gone when removal succeeded.
+            drop(self.fd.take());
+        }
+    }
+
     static SLOT: Slot = Slot::new();
+    static OWNERSHIP: Mutex<Ownership> = Mutex::new(Ownership::new());
     /// How long a connection may sit idle before `open`. After `open` the
     /// session is the daemon's and idles for as long as the overlay is up.
     const OPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn ownership() -> std::sync::MutexGuard<'static, Ownership> {
+        OWNERSHIP.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The retired lease cleanup against the live macOS network state.
+    struct SystemLeaseHost;
+
+    impl LeaseHost for SystemLeaseHost {
+        fn interface_addrs(&mut self, dev: &str) -> Result<Option<Vec<IpAddr>>, String> {
+            super::super::macos::interface_addrs(dev)
+        }
+
+        fn routes(&mut self) -> Result<Vec<(Prefix, String)>, String> {
+            routing_table().map_err(|e| format!("{e:#}"))
+        }
+
+        fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String> {
+            super::super::macos::remove_addr(addr, dev).map_err(|e| format!("{e:#}"))
+        }
+
+        fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String> {
+            super::super::macos::route(false, &net.to_string(), dev).map_err(|e| format!("{e:#}"))
+        }
+
+        fn destroy(&mut self, dev: &str) -> Result<(), String> {
+            super::super::macos::destroy_utun(dev).map_err(|e| format!("{e:#}"))
+        }
+    }
+
+    /// Remove utuns whose owner connection ended; a new open waits for the
+    /// old one's addresses and routes to be released first.
+    fn remove_retired() -> Result<(), String> {
+        let (retired, live) = {
+            let o = ownership();
+            (o.retired(), o.live().cloned())
+        };
+        for lease in retired {
+            cleanup_lease(&mut SystemLeaseHost, &lease, live.as_ref())
+                .map_err(|e| format!("the previous utun {} holding its addresses could not be removed: {e}", lease.name))?;
+            ownership().retired_done(&lease.name);
+        }
+        Ok(())
+    }
 
     fn session(mut s: UnixStream, owner: u32, allow: &'static [Prefix]) {
         let uid = peer_uid(&s);
@@ -747,7 +1273,7 @@ mod shell {
             return;
         };
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
-        let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
+        let mut st = Session { conn: ownership().connect(), fd: None, allow };
         while let Some(line) = read_line(&mut s) {
             let reply = match line.clone().and_then(|l| handle(&mut st, &l)) {
                 Ok(Some((fd, name))) => {
@@ -765,15 +1291,10 @@ mod shell {
                 break;
             }
         }
-        // The mesh domains go with the connection, whatever it set: a `dns
-        // set` that half-failed may have written one key. Removing is
-        // idempotent ("No such key" is not an error).
-        if st.utun.is_some() {
-            if let Err(e) = scutil(&dns_script(None)) {
-                eprintln!("could not remove {DNS_KEY} / {DNS_KEY_BARE}: {e:#}");
-            }
-        }
-        // Dropping `st` closes the helper's copy of the utun.
+        // The connection ended: dropping `st` retires its lease and tears down
+        // the utun, its routes and the mesh domains, whatever the connection
+        // set (a `dns set` that half-failed may have written one key;
+        // removing an absent key is not an error).
     }
 
     /// A root daemon (no helper) registers the mesh name itself.
@@ -816,6 +1337,11 @@ mod shell {
     /// descriptor goes back with the reply.
     fn handle(st: &mut Session, line: &str) -> Result<Option<(RawFd, String)>, String> {
         let req = parse(line)?;
+        if matches!(req, Request::Open { .. }) {
+            // A utun whose connection ended is removed before a new one is
+            // considered: its addresses are not "another interface".
+            remove_retired()?;
+        }
         let (addrs, subnets) = crate::l3::gate::interface_addrs();
         let routes = match req {
             Request::Route { .. } => routing_table().map_err(|e| format!("{e:#}"))?,
@@ -826,56 +1352,74 @@ mod shell {
         let unknown = crate::l3::dns::Upstream::Unknown;
         let (resolver_domains, upstream) = match req {
             Request::Dns(Some(d)) => {
+                let labels = d.labels();
+                let fresh: Vec<_> = labels.iter().map(|l| (l.as_str(), crate::l3::public_domain_check(l.as_str()))).collect();
+                let record = crate::l3::tun::label_record::DIR;
+                let settled = crate::l3::tun::label_record::settle(std::path::Path::new(record), 0, &fresh, crate::access_store::now_utc_secs())
+                    .map_err(|e| format!("the settled-label record in {record}: {e}"))?;
                 let mut up = [unknown; 2];
-                for (slot, l) in up.iter_mut().zip(d.labels()) {
-                    *slot = crate::l3::public_domain_check(l.as_str());
+                for (slot, verdict) in up.iter_mut().zip(settled) {
+                    *slot = verdict;
                 }
                 (resolver_domains().map_err(|e| format!("{e:#}"))?, up)
             }
             _ => (Vec::new(), [unknown; 2]),
         };
+        let (own, own_if, opened) = {
+            let o = ownership();
+            let lease = o.live();
+            (
+                lease.map(|l| l.addrs.clone()).unwrap_or_default(),
+                lease.map(|l| l.name.clone()),
+                o.live_for(st.conn).is_some(),
+            )
+        };
         let host = Host {
             addrs: &addrs,
             subnets: &subnets,
             routes: &routes,
-            own: &st.own,
-            own_if: st.utun.as_ref().map(|(_, n)| n.as_str()),
+            own: &own,
+            own_if: own_if.as_deref(),
             allow: st.allow,
             resolver_domains: &resolver_domains,
             upstream,
         };
-        validate(&req, st.utun.is_some(), &host)?;
+        validate(&req, opened, &host)?;
         let e = |e: anyhow::Error| format!("{e:#}");
         match req {
             Request::Open { addr, mtu } => {
                 let (fd, name) = super::super::macos::create_utun().map_err(e)?;
                 super::super::macos::configure(&name, &format!("{addr}/128"), mtu).map_err(e)?;
-                st.own.push(IpAddr::V6(addr));
                 let raw = fd.as_raw_fd();
-                st.utun = Some((fd, name.clone()));
+                ownership().open(st.conn, &name, IpAddr::V6(addr))?;
+                st.fd = Some(fd);
                 Ok(Some((raw, name)))
             }
             Request::Addr(a) => {
-                let name = &st.utun.as_ref().expect("validated").1;
-                super::super::macos::alias(&format!("{a}/32"), name).map_err(e)?;
-                st.own.push(IpAddr::V4(a));
+                let name = ownership().live_for(st.conn).expect("validated").name.clone();
+                super::super::macos::alias(&format!("{a}/32"), &name).map_err(e)?;
+                ownership().add_addr(st.conn, IpAddr::V4(a))?;
                 Ok(None)
             }
             Request::Route { add, net } => {
-                if !add && !st.routes.contains(&net) {
-                    return Err(format!("{net} was not added by this connection"));
-                }
-                let name = &st.utun.as_ref().expect("validated").1;
-                super::super::macos::route(add, &net.to_string(), name).map_err(e)?;
+                let name = {
+                    let o = ownership();
+                    let lease = o.live_for(st.conn).expect("validated");
+                    if !add && !lease.routes.contains(&net) {
+                        return Err(format!("{net} was not added by this connection"));
+                    }
+                    lease.name.clone()
+                };
+                super::super::macos::route(add, &net.to_string(), &name).map_err(e)?;
                 // `route add` reports success for a route that already exists
                 // ("File exists"). Own it only if the kernel now sends it here.
-                if add && !routes_here(net, name) {
+                if add && !routes_here(net, &name) {
                     return Err(format!("{net} is not routed to {name} after `route add` (another route holds it, or {name} has no address of that family)"));
                 }
                 if add {
-                    st.routes.insert(net);
+                    ownership().add_route(st.conn, net)?;
                 } else {
-                    st.routes.remove(&net);
+                    ownership().del_route(st.conn, net)?;
                 }
                 Ok(None)
             }
@@ -901,58 +1445,64 @@ mod shell {
         routing_table().is_ok_and(|t| t.iter().any(|(r, d)| *r == net && d == dev))
     }
 
-    /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
-    /// on an error, or for a line longer than the protocol allows.
-    /// One request line: `None` when the connection ends, `Some(Err)` for a
-    /// line that is too long or not UTF-8 (read to its end and refused, so the
-    /// session and its overlay carry on).
-    fn read_line(s: &mut UnixStream) -> Option<Result<String, String>> {
-        let mut line = Vec::new();
-        let mut too_long = false;
-        let mut b = [0u8; 1];
-        loop {
-            match s.read(&mut b) {
-                Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
-                Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
-                Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
-                Ok(1) => too_long = true,
-                _ => return None,
+    // ---- the daemon (user) ----------------------------------------------
+
+    /// The helper's first line to a connection made now, read within `left`:
+    /// how an install knows the helper it loaded answers. The helper's socket
+    /// is dialed only in this file (a session's, `open_on_worker`, and this).
+    pub fn first_answer(left: std::time::Duration) -> std::result::Result<String, String> {
+        use std::io::BufRead;
+        let s = UnixStream::connect(SOCKET).map_err(|e| format!("connect: {e}"))?;
+        // macOS refuses SO_RCVTIMEO on a socket its peer already closed
+        // (EINVAL): the helper refusing root writes `err not permitted` and
+        // closes at once, so its reply is already buffered and a read of a
+        // closed socket cannot block. Any other failure is one.
+        if let Err(e) = s.set_read_timeout(Some(left)) {
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(format!("read timeout: {e}"));
             }
+        }
+        let mut line = String::new();
+        match std::io::BufReader::new(s).read_line(&mut line) {
+            Ok(0) => Err("the connection closed without a reply".into()),
+            Ok(_) => Ok(line.trim_end().to_string()),
+            Err(e) => Err(format!("no reply: {e}")),
         }
     }
 
-    /// One `sendmsg` carrying `data` and `fd` as SCM_RIGHTS.
-    fn send_with_fd(s: &UnixStream, data: &[u8], fd: RawFd) -> std::io::Result<()> {
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-        let mut cbuf = vec![0u8; space];
-        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = space as _;
-        unsafe {
-            let c = libc::CMSG_FIRSTHDR(&msg);
-            (*c).cmsg_level = libc::SOL_SOCKET;
-            (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+    /// Call `serving` each time the helper says it serves
+    /// ([`SERVING_NOTE`]), until it returns false. Blocks reading the
+    /// notification's descriptor on one thread of its own: no polling.
+    pub fn watch_serving(mut serving: impl FnMut() -> bool + Send + 'static) -> Result<()> {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        let note = std::ffi::CString::new(SERVING_NOTE).expect("no NUL");
+        let (mut fd, mut token) = (-1, 0);
+        let status = unsafe { notify_register_file_descriptor(note.as_ptr(), &mut fd, 0, &mut token) };
+        if status != 0 {
+            bail!("register for {SERVING_NOTE}: notify status {status}");
         }
-        if unsafe { libc::sendmsg(s.as_raw_fd(), &msg, 0) } as usize != data.len() {
-            return Err(std::io::Error::last_os_error());
-        }
+        // Each post writes the 4-byte token to the descriptor.
+        let mut posts = unsafe { std::fs::File::from_raw_fd(fd) };
+        std::thread::Builder::new().name("utun-helper-watch".into()).spawn(move || {
+            let mut token = [0u8; 4];
+            while posts.read_exact(&mut token).is_ok() {
+                if !serving() {
+                    return;
+                }
+            }
+            eprintln!("the overlay stopped waiting for the network helper");
+        })?;
         Ok(())
     }
 
-    // ---- the daemon (user) ----------------------------------------------
-
     /// The ONE helper client for this process: its worker thread owns the
-    /// `UnixStream` session and serves all `open` / `addr` / `route` / `dns`
-    /// requests sequentially, returning via `oneshot`.
+    /// [`super::HelperSession`] and serves all `open` / `addr` / `route` /
+    /// `dns` requests sequentially, returning via `oneshot`.
     pub fn client() -> &'static super::HelperClient {
         static CLIENT: std::sync::OnceLock<super::HelperClient> = std::sync::OnceLock::new();
         CLIENT.get_or_init(|| {
-            let mut session: Option<UnixStream> = None;
+            let mut session: Option<super::HelperSession> = None;
             super::HelperClient::spawn_with(move |op| match op {
                 super::HelperOp::Open { cidr, mtu, reply } => {
                     let _ = reply.send(open_on_worker(&mut session, &cidr, mtu));
@@ -964,10 +1514,10 @@ mod shell {
         })
     }
 
-    fn open_on_worker(session: &mut Option<UnixStream>, cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    fn open_on_worker(session: &mut Option<super::HelperSession>, cidr: &str, mtu: u32) -> Result<super::Opened> {
         // The helper serves one session: end ours before asking for another.
         drop(session.take());
-        let mut s = match UnixStream::connect(SOCKET) {
+        let s = match UnixStream::connect(SOCKET) {
             Ok(s) => s,
             Err(_) if !installed() => bail!(
                 "macOS needs the tunlion network helper for a kernel overlay when the daemon is \
@@ -975,38 +1525,25 @@ mod shell {
             ),
             Err(e) => bail!("the tunlion network helper is installed but did not answer at {SOCKET}: {e}"),
         };
-        s.write_all(format!("open {cidr} {mtu}\n").as_bytes())?;
-        let (reply, fd) = recv_with_fd(&s)?;
-        let name = reply
-            .strip_prefix("ok ")
-            .ok_or_else(|| anyhow!("the network helper refused: {}", reply.trim_start_matches("err ")))?
-            .to_string();
-        let fd = fd.ok_or_else(|| anyhow!("the network helper sent no descriptor"))?;
-        *session = Some(s);
-        Ok((fd, name))
+        let (opened, kept) = super::HelperSession::open(s, cidr, mtu)?;
+        *session = Some(kept);
+        Ok(opened)
     }
 
-    fn request_on_worker(session: &mut Option<UnixStream>, req: &str) -> Result<()> {
-        let s = session
+    fn request_on_worker(session: &mut Option<super::HelperSession>, req: &str) -> Result<()> {
+        session
             .as_mut()
-            .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
-        s.write_all(format!("{req}\n").as_bytes())?;
-        let reply = read_line(s)
-            .ok_or_else(|| anyhow!("the network helper closed the connection"))?
-            .map_err(|e| anyhow!("the network helper's reply: {e}"))?;
-        match reply.as_str() {
-            "ok" => Ok(()),
-            r => Err(super::Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
-        }
+            .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?
+            .request(req)
     }
 
     /// Ask the helper for a utun carrying `cidr` (`<overlay v6>/128`).
-    pub fn client_open(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    pub fn client_open(cidr: &str, mtu: u32) -> Result<super::Opened> {
         client().open_blocking(cidr, mtu)
     }
 
     /// Async counterpart of [`client_open`] for callers inside a Tokio runtime.
-    pub async fn client_open_async(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+    pub async fn client_open_async(cidr: &str, mtu: u32) -> Result<super::Opened> {
         client().open(cidr, mtu).await
     }
 
@@ -1020,36 +1557,149 @@ mod shell {
         client().request(req).await
     }
 
-    /// Read the `open` reply: its line and, with `ok`, the descriptor.
-    fn recv_with_fd(s: &UnixStream) -> Result<(String, Option<OwnedFd>)> {
-        let mut data = [0u8; MAX_LINE];
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-        let mut cbuf = vec![0u8; space];
-        let mut iov = libc::iovec { iov_base: data.as_mut_ptr() as *mut libc::c_void, iov_len: data.len() };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = space as _;
-        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, 0) };
-        if n <= 0 {
-            bail!("the network helper closed the connection: {}", std::io::Error::last_os_error());
-        }
-        let mut fd = None;
-        unsafe {
-            let c = libc::CMSG_FIRSTHDR(&msg);
-            if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const RawFd);
-                fd = Some(OwnedFd::from_raw_fd(raw));
-            }
-        }
-        let text = String::from_utf8_lossy(&data[..n as usize]);
-        Ok((text.trim_end_matches('\n').to_string(), fd))
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A blocking request from a blocking-pool thread is legal and answered:
+    /// that thread has a runtime handle but is not one of its workers. (A
+    /// macOS names rebuild made this call there and the client asserted no
+    /// handle, panicking every kernel-mode daemon.)
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocking_request_is_answered_on_the_blocking_pool() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Request { reply, .. } = op {
+                let _ = reply.send(Ok(()));
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || client.request_blocking("dns clear")).await;
+        assert!(matches!(got, Ok(Ok(()))), "{:?}", got.map(|r| r.map_err(|e| e.to_string())));
+    }
+
+    /// `open_blocking` is permitted on the blocking pool (a handle is
+    /// reachable there, but it is not a runtime worker) and answered.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocking_open_is_answered_on_the_blocking_pool() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Open { reply, .. } = op {
+                let (sock, _peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+                let _ = reply.send(Ok(Opened::unended(sock.into(), "utun99")));
+            }
+        });
+        let got = tokio::task::spawn_blocking(move || client.open_blocking("fd00::1/128", 1280).map(|o| o.name)).await;
+        assert!(matches!(&got, Ok(Ok(n)) if n == "utun99"), "{:?}", got.map(|r| r.map_err(|e| e.to_string())));
+    }
+
+    /// On a runtime worker the blocking request is refused with its own
+    /// message, before it reaches the worker.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[should_panic(expected = "HelperClient::request_blocking must not be called from a Tokio runtime")]
+    async fn a_blocking_request_on_a_runtime_worker_is_refused() {
+        let client = HelperClient::spawn_with(|op| {
+            if let HelperOp::Request { .. } = op {
+                panic!("the request reached the worker");
+            }
+        });
+        let _ = client.request_blocking("dns clear");
+    }
+
+    /// A fake helper on the other end of `ours`: answers `open` with a
+    /// descriptor and `utun9`, then each request with `ok`, until it is told
+    /// to end the session.
+    #[cfg(unix)]
+    fn fake_helper(theirs: std::os::unix::net::UnixStream, end: std::sync::mpsc::Receiver<()>) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::Write;
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut s = theirs;
+            let open = read_line(&mut s).expect("open line").expect("utf-8");
+            let (utun, _keep) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            send_with_fd(&s, b"ok utun9\n", std::os::fd::AsRawFd::as_raw_fd(&utun)).expect("send fd");
+            seen.push(open);
+            let req = read_line(&mut s).expect("request line").expect("utf-8");
+            s.write_all(b"ok\n").expect("reply");
+            seen.push(req);
+            let _ = end.recv();
+            seen
+        })
+    }
+
+    /// The helper ending the session (restarted by launchd, replaced by an
+    /// install, crashed) is seen by the utun it owned at once, with no
+    /// request to discover it: that utun's addresses, routes and names went
+    /// with the session, so the endpoint is gone and overlay health reopens it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_helper_session_is_seen_without_a_request() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let (end_helper, end) = std::sync::mpsc::channel();
+        let helper = fake_helper(theirs, end);
+        let (opened, mut session) = tokio::task::spawn_blocking(move || HelperSession::open(ours, "fdf1::1/128", 1280))
+            .await
+            .expect("open task")
+            .expect("open");
+        assert_eq!(opened.name, "utun9");
+        let (reply, session) = tokio::task::spawn_blocking(move || (session.request("dns clear").map_err(|e| e.to_string()), session))
+            .await
+            .expect("request task");
+        assert_eq!(reply, Ok(()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, opened.session_end.ended()).await.is_err(),
+            "a live session reads as ended"
+        );
+        end_helper.send(()).expect("end the helper");
+        assert_eq!(helper.join().expect("helper"), ["open fdf1::1/128 1280", "dns clear"]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), opened.session_end.ended())
+            .await
+            .expect("the helper ended the session and the utun it owned never saw it");
+        drop(session);
+    }
+
+    /// The race: a daemon reopening right after launchd restarted or loaded
+    /// the helper connected before the helper was listening, and the reopen
+    /// failed. launchd owns the socket instead: it exists, listening, for as
+    /// long as the job is loaded, so a connection made while the helper
+    /// starts waits for it. Only the installing uid may connect.
+    #[test]
+    fn launchd_holds_the_helper_socket_for_the_owner_only() {
+        let sockets = launchd_sockets(501);
+        let listener = format!("<key>{LISTENER}</key>");
+        assert!(sockets.contains("<key>Sockets</key>") && sockets.contains(&listener), "{sockets}");
+        assert!(sockets.contains(&format!("<key>SockPathName</key><string>{SOCKET}</string>")), "{sockets}");
+        assert!(sockets.contains("<key>SockPathOwner</key><integer>501</integer>"), "{sockets}");
+        assert!(sockets.contains("<key>SockPathMode</key><integer>384</integer>"), "0600: {sockets}");
+    }
+
+    /// Guard: the helper never creates its own socket; it serves the one
+    /// launchd holds.
+    #[test]
+    fn the_helper_serves_the_socket_launchd_holds() {
+        let code = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
+        assert!(!code.contains(concat!("UnixListener::", "bind(")), "the helper binds its own socket");
+        assert!(code.contains(concat!("launch_activate_", "socket(")), "the helper does not take launchd's socket");
+    }
+
+    /// The race on a fresh load: launchd binds the socket file before it
+    /// sets its owner and mode and listens on it, so the file appearing is
+    /// not the helper serving, and a daemon woken by it could be refused
+    /// with nothing to wake it again. The helper itself says it serves, once
+    /// it holds launchd's listening socket, and the daemon wakes on that.
+    #[test]
+    fn the_daemon_wakes_on_the_helper_saying_it_serves() {
+        let code = tunlion_source_scan::production(&tunlion_source_scan::source!("utun_helper.rs"));
+        let serve = &code[code.find("pub fn serve(").expect("serve")..];
+        let listener = serve.find("launchd_listener()?").expect("serve takes launchd's socket");
+        let said = serve.find("notify_post(").expect("the helper never says it serves");
+        assert!(listener < said, "the helper says it serves before it holds the listening socket");
+        let watch = &code[code.find("pub fn watch_serving(").expect("watch_serving")..];
+        let watch = &watch[..watch.find("\n    }\n").expect("end of watch_serving")];
+        assert!(watch.contains("notify_register_file_descriptor("), "the daemon does not wake on the helper's word");
+        assert!(!watch.contains("EVFILT_VNODE"), "the daemon wakes on the socket file appearing");
+    }
+
     use super::*;
 
     fn p(s: &str) -> Prefix {
@@ -1429,5 +2079,328 @@ ff00::/8                                ::1                                     
         assert!(!peer_allowed(Some(0), 501), "root does not need the helper");
         assert!(!peer_allowed(None, 501), "unknown peer");
         assert!(!peer_allowed(Some(0), 0), "never installed for root");
+    }
+
+    /// The utun lives exactly as long as the connection that asked for it:
+    /// ending the connection hands the lease back for teardown, and the next
+    /// connection asking for the same identity addresses gets them.
+    #[test]
+    fn the_helper_tears_down_a_utun_when_its_connection_ends() {
+        let mut own = Ownership::new();
+        let c1 = own.connect();
+        assert!(own.open(c1, "utun6", a(ME6)).is_ok(), "first connection opens");
+        own.add_addr(c1, a(ME4)).unwrap();
+        own.add_route(c1, p("fdf1:1af7:c30d::/48")).unwrap();
+        let ended = own.retire(c1).expect("ending the connection returns its lease to tear down");
+        assert_eq!(ended.name, "utun6");
+        assert_eq!(ended.addrs, vec![a(ME6), a(ME4)], "its addresses are removed with it");
+        assert_eq!(ended.routes, vec![p("fdf1:1af7:c30d::/48")], "and its routes");
+        assert!(own.live().is_none());
+        assert_eq!(own.retired(), vec![ended.clone()], "the old utun is torn down first");
+        own.retired_done(&ended.name);
+        assert!(own.retired().is_empty());
+        // The new daemon asks for the same identity addresses while the old
+        // owner is gone: it gets them, never a refusal.
+        let c2 = own.connect();
+        assert_eq!(own.open(c2, "utun7", a(ME6)), Ok(()));
+        assert_eq!(own.live().unwrap().conn, c2);
+    }
+
+    /// One owner: only the connection holding the lease may change its
+    /// addresses or routes, and only that connection ending retires it.
+    #[test]
+    fn only_the_owning_connection_changes_or_retires_the_lease() {
+        let mut own = Ownership::new();
+        let c1 = own.connect();
+        let c2 = own.connect();
+        assert!(own.open(c1, "utun6", a(ME6)).is_ok());
+        assert!(own.add_addr(c2, a(ME4)).is_err());
+        assert!(own.add_route(c2, p("10.66.0.0/24")).is_err());
+        assert!(own.del_route(c2, p("10.66.0.0/24")).is_err());
+        assert!(own.retire(c2).is_none(), "another connection cannot retire it");
+        assert!(own.live().is_some(), "the owner keeps it");
+        assert!(own.open(c2, "utun7", a(ME6)).is_err(), "still owned by c1");
+        assert!(own.add_route(c1, p("10.66.0.0/24")).is_ok());
+        assert!(own.del_route(c1, p("10.66.0.0/24")).is_ok());
+        assert!(own.retire(c1).is_some());
+        assert!(own.live().is_none());
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        ifaces: std::collections::BTreeMap<String, Vec<IpAddr>>,
+        routes: Vec<(Prefix, String)>,
+        ops: Vec<String>,
+        fail_iface_read: Option<String>,
+        fail_route_read: Option<String>,
+        fail_remove_addr: Option<String>,
+        fail_remove_route: Option<String>,
+        fail_destroy: Option<String>,
+        ignore_remove_addr: bool,
+        ignore_remove_route: bool,
+    }
+
+    impl LeaseHost for MockHost {
+        fn interface_addrs(&mut self, dev: &str) -> Result<Option<Vec<IpAddr>>, String> {
+            if let Some(e) = &self.fail_iface_read {
+                return Err(e.clone());
+            }
+            Ok(self.ifaces.get(dev).cloned())
+        }
+
+        fn routes(&mut self) -> Result<Vec<(Prefix, String)>, String> {
+            if let Some(e) = &self.fail_route_read {
+                return Err(e.clone());
+            }
+            Ok(self.routes.clone())
+        }
+
+        fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String> {
+            self.ops.push(format!("remove-addr {dev} {addr}"));
+            if let Some(e) = &self.fail_remove_addr {
+                return Err(e.clone());
+            }
+            if !self.ignore_remove_addr {
+                if let Some(cur) = self.ifaces.get_mut(dev) {
+                    cur.retain(|a| *a != addr);
+                }
+            }
+            Ok(())
+        }
+
+        fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String> {
+            self.ops.push(format!("remove-route {dev} {net}"));
+            if let Some(e) = &self.fail_remove_route {
+                return Err(e.clone());
+            }
+            if !self.ignore_remove_route {
+                self.routes.retain(|(r, d)| !(r == &net && d == dev));
+            }
+            Ok(())
+        }
+
+        fn destroy(&mut self, dev: &str) -> Result<(), String> {
+            self.ops.push(format!("destroy {dev}"));
+            if let Some(e) = &self.fail_destroy {
+                return Err(e.clone());
+            }
+            self.ifaces.remove(dev);
+            Ok(())
+        }
+    }
+
+    fn owned_lease(name: &str) -> Lease {
+        Lease {
+            conn: 1,
+            name: name.to_string(),
+            addrs: vec![a(ME6), a(ME4)],
+            routes: vec![p("fdf1:1af7:c30d::/48"), p("198.18.0.0/15")],
+        }
+    }
+
+    /// The holder keeps the utun fd open, so `destroy` fails with EINVAL. The
+    /// lease still releases its exact v4/v6 addresses and routes first, and
+    /// verifies they are gone before the best-effort destroy.
+    #[test]
+    fn retiring_a_lease_releases_its_addresses_and_routes_while_a_fd_holds_the_utun() {
+        let lo6 = a("fe80::1");
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let route4 = p("198.18.0.0/15");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), lo6])].into(),
+            routes: vec![
+                (route6, "utun4".into()),
+                (route4, "utun4".into()),
+                (p("fe80::/64"), "utun4".into()),
+                (p("ff00::/8"), "utun4".into()),
+            ],
+            fail_destroy: Some("ifconfig utun4 destroy: ifconfig: SIOCIFDESTROY: Invalid argument".into()),
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert_eq!(host.ifaces["utun4"], vec![lo6], "only the kernel link-local address stays");
+        assert_eq!(
+            host.routes,
+            vec![(p("fe80::/64"), "utun4".to_string()), (p("ff00::/8"), "utun4".to_string())],
+            "only the kernel IPv6 link routes stay"
+        );
+        assert_eq!(
+            host.ops,
+            vec![
+                format!("remove-addr utun4 {ME6}"),
+                format!("remove-addr utun4 {ME4}"),
+                format!("remove-route utun4 {route6}"),
+                format!("remove-route utun4 {route4}"),
+                "destroy utun4".to_string(),
+            ],
+            "remove exact owned state, then destroy last"
+        );
+    }
+
+    #[test]
+    fn cleanup_destroys_the_old_utun_when_only_kernel_state_remains() {
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), a("fe80::1")])].into(),
+            routes: vec![(route6, "utun4".into()), (p("ff00::/8"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(!host.ifaces.contains_key("utun4"), "a safely empty old utun is destroyed");
+        assert_eq!(host.ops.last().map(String::as_str), Some("destroy utun4"));
+    }
+
+    #[test]
+    fn cleanup_leaves_foreign_addresses_and_routes_and_never_destroys_them() {
+        let foreign4 = a("192.0.2.10");
+        let foreign_route = p("10.20.0.0/16");
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let lo6 = a("fe80::1");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), foreign4, lo6])].into(),
+            routes: vec![(route6, "utun4".into()), (foreign_route, "utun4".into()), (p("fe80::/64"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let mut lease = owned_lease("utun4");
+        lease.routes = vec![route6];
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert_eq!(host.ifaces["utun4"], vec![foreign4, lo6], "foreign address stays");
+        assert_eq!(
+            host.routes,
+            vec![(foreign_route, "utun4".to_string()), (p("fe80::/64"), "utun4".to_string())],
+            "foreign route stays"
+        );
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "unsafe to destroy: {:?}", host.ops);
+    }
+
+    #[test]
+    fn cleanup_never_deletes_unverified_or_foreign_state() {
+        let foreign4 = a("192.0.2.10");
+        let lo6 = a("fe80::1");
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![foreign4, lo6]), ("utun5".to_string(), vec![a("198.18.200.1")])].into(),
+            routes: vec![(route6, "utun5".into()), (p("10.20.0.0/16"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        let before_ifaces = host.ifaces.clone();
+        let before_routes = host.routes.clone();
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(host.ops.is_empty(), "no delete on an unverified interface or another interface's route: {:?}", host.ops);
+        assert_eq!(host.ifaces, before_ifaces);
+        assert_eq!(host.routes, before_routes);
+    }
+
+    #[test]
+    fn cleanup_never_touches_an_interface_a_live_lease_owns() {
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), a("fe80::1")])].into(),
+            routes: vec![(p("fdf1:1af7:c30d::/48"), "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        let live = Lease { conn: 2, ..lease.clone() };
+        let before_ifaces = host.ifaces.clone();
+        let before_routes = host.routes.clone();
+        let err = cleanup_lease(&mut host, &lease, Some(&live)).unwrap_err();
+        assert!(err.contains("live"), "{err}");
+        assert!(host.ops.is_empty(), "{:?}", host.ops);
+        assert_eq!(host.ifaces, before_ifaces);
+        assert_eq!(host.routes, before_routes);
+    }
+
+    #[test]
+    fn cleanup_removes_only_what_is_left_and_destroys_only_with_an_address_verified_identity() {
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a("fe80::1")])].into(),
+            routes: vec![(route6, "utun4".into())],
+            ..MockHost::default()
+        };
+        let lease = owned_lease("utun4");
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert_eq!(host.routes, vec![], "the stale owned route is removed");
+        assert_eq!(
+            host.ops,
+            vec![format!("remove-route utun4 {route6}")],
+            "an interface with no owned address left is not destroyed"
+        );
+    }
+
+    #[test]
+    fn cleanup_propagates_failures_and_verifies_removal_before_destroying() {
+        let route6 = p("fdf1:1af7:c30d::/48");
+        let route4 = p("198.18.0.0/15");
+        let lease = owned_lease("utun4");
+        let fresh = || MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4), a("fe80::1")])].into(),
+            routes: vec![(route6, "utun4".into()), (route4, "utun4".into())],
+            ..MockHost::default()
+        };
+
+        let mut host = fresh();
+        host.fail_iface_read = Some("getifaddrs failed".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("getifaddrs failed"));
+        assert!(host.ops.is_empty());
+
+        let mut host = fresh();
+        host.fail_route_read = Some("netstat unreadable".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("netstat unreadable"));
+        assert!(host.ops.is_empty());
+
+        let mut host = fresh();
+        host.fail_remove_addr = Some("ifconfig utun4 inet6: Operation not permitted".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("Operation not permitted"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.ignore_remove_addr = true;
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("still on utun4"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.fail_remove_route = Some("route delete: Operation not permitted".into());
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("Operation not permitted"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.ignore_remove_route = true;
+        assert!(cleanup_lease(&mut host, &lease, None).unwrap_err().contains("still on utun4"));
+        assert!(!host.ops.iter().any(|op| op.starts_with("destroy")), "{:?}", host.ops);
+
+        let mut host = fresh();
+        host.ifaces.remove("utun4");
+        host.routes.clear();
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(host.ops.is_empty(), "an already gone utun needs no commands: {:?}", host.ops);
+    }
+
+    /// A descriptor the daemon receives is close-on-exec: a child it spawns
+    /// (a shell, a command, an adb server) must not inherit the utun fd and
+    /// keep the interface alive after the daemon exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_received_utun_fd_is_close_on_exec_for_children() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (a, b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let owned = owned_fd_cloexec(a.into_raw_fd()).expect("wrap received fd");
+        let fd = owned.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "utun fd must be close-on-exec");
+        let out = crate::process::command("/bin/sh")
+            .arg("-c")
+            .arg(format!("if [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi"))
+            .output()
+            .expect("spawn child");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "closed",
+            "a child must not hold the utun fd"
+        );
+        drop(owned);
+        drop(b);
     }
 }

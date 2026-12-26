@@ -171,7 +171,8 @@ impl ServiceHost {
             ServiceHost::Launchd => {
                 // The plist file is named after LAUNCHD_LABEL.
                 let plist = std::path::Path::new("/Library/LaunchDaemons/autumated.tunlion.plist");
-                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
+                let log = daemon_log_for_service()?;
+                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv, &log))?;
                 launchctl_bootstrap("system", plist)
             }
             ServiceHost::Systemd => Err(anyhow::anyhow!(
@@ -248,10 +249,7 @@ impl ServiceHost {
             }
             #[cfg(target_os = "macos")]
             ServiceHost::Launchd => {
-                let _ = crate::platform::command("launchctl")
-                    .arg("bootout")
-                    .arg(format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }))
-                    .status();
+                let _ = crate::platform::launchd::unload(&format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }));
                 if let Some(home) = std::env::var_os("HOME") {
                     let plist = PathBuf::from(home).join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist"));
                     let _ = std::fs::remove_file(plist);
@@ -452,9 +450,12 @@ pub(crate) fn xml_escape(s: &str) -> String {
     out
 }
 
-/// A launchd plist that runs `exe` with `argv`, one `<string>` per element.
+/// A launchd plist that runs `exe` with `argv`, one `<string>` per element,
+/// and sends the daemon's stdout and stderr to `log`: a launchd job with no
+/// output path writes to /dev/null, so the daemon's own log went nowhere.
+/// `log` is where `tunlion logs` and `tunlion doctor` look.
 #[allow(dead_code)] // macOS only
-pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String]) -> String {
+pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String], log: &Path) -> String {
     let mut args = format!("    <string>{}</string>\n", xml_escape(&exe.display().to_string()));
     for a in argv {
         args.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
@@ -470,10 +471,13 @@ pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String]) -> String 
 {args}  </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
 </dict>
 </plist>
 "#,
-        xml_escape(label)
+        xml_escape(label),
+        log = xml_escape(&log.display().to_string())
     )
 }
 
@@ -538,7 +542,90 @@ pub(crate) fn systemd_user_unit(exe: &Path, argv: &[String]) -> String {
 /// The machine-wide unit `up --install --system` writes
 /// (`/etc/systemd/system/tunlion.service`).
 #[allow(dead_code)] // Linux only
-pub(crate) fn systemd_system_unit(user: &str, home: &str, exec_start: &str) -> String {
+/// Where the system service's polkit rule lives.
+pub(crate) const POLKIT_RESOLVED_RULE_PATH: &str = "/etc/polkit-1/rules.d/50-tunlion-resolved.rules";
+
+/// The polkit rule that lets the system service's user (not root, only
+/// CAP_NET_ADMIN) tell systemd-resolved about the overlay link's DNS: the four
+/// resolve1 actions the resolver adapter calls to point one link at the name responder,
+/// for that one user and nothing else. Without it resolved refuses a
+/// non-root caller and `ping dovm` cannot work. Pure.
+pub(crate) fn polkit_resolved_rule(user: &str) -> String {
+    let user: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
+    format!(
+        "// tunlion: lets the system unit ({user}) register device names with systemd-resolved.\n\
+         polkit.addRule(function(action, subject) {{\n\
+         \x20   if (subject.user == \"{user}\" &&\n\
+         \x20       [\"org.freedesktop.resolve1.set-dns-servers\",\n\
+         \x20        \"org.freedesktop.resolve1.set-domains\",\n\
+         \x20        \"org.freedesktop.resolve1.set-default-route\",\n\
+         \x20        \"org.freedesktop.resolve1.revert\"].indexOf(action.id) >= 0) {{\n\
+         \x20       return polkit.Result.YES;\n\
+         \x20   }}\n\
+         }});\n"
+    )
+}
+
+/// How the system service runs, from who installs it and the accounts it lends
+/// (the `shell-user` list).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Posture {
+    /// As that account, with CAP_NET_ADMIN and nothing else: it lends only
+    /// itself, so nothing needs to be switched to.
+    Account(String),
+    /// As plain root: it lends several accounts (or root), and only root can
+    /// switch to another account. No capability list: a bounding set on root
+    /// contains nothing and blocks the switch.
+    Root,
+}
+
+/// The posture for `installer` lending `lend` (empty = the installer alone).
+/// One account that is not root: the daemon runs as it. Anything else: root.
+/// Pure.
+pub(crate) fn service_posture(installer: &str, lend: &[String]) -> Posture {
+    let own = [installer.to_string()];
+    match if lend.is_empty() { &own[..] } else { lend } {
+        [one] if one != "root" => Posture::Account(one.clone()),
+        _ => Posture::Root,
+    }
+}
+
+/// The sentence the install says about how the service runs. Pure.
+pub(crate) fn posture_words(p: &Posture, lend: &[String]) -> String {
+    match p {
+        Posture::Account(a) => format!("The service runs as {a} and lends only {a}."),
+        Posture::Root => format!(
+            "The service runs as root because it lends {}: only root can switch to another account.",
+            if lend.is_empty() { "root".to_string() } else { lend.join(", ") }
+        ),
+    }
+}
+
+/// The accounts named by `--shell-user` in a daemon's argument list (a comma
+/// list), in the order given. Pure.
+pub(crate) fn lend_from_argv(argv: &[String]) -> Vec<String> {
+    let mut it = argv.iter();
+    let mut value: Option<&str> = None;
+    while let Some(a) = it.next() {
+        if a == "--shell-user" {
+            value = it.next().map(String::as_str);
+        } else if let Some(v) = a.strip_prefix("--shell-user=") {
+            value = Some(v);
+        }
+    }
+    value
+        .map(|v| v.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn systemd_system_unit(posture: &Posture, home: &str, exec_start: &str) -> String {
+    let (user_line, caps) = match posture {
+        Posture::Account(user) => (
+            format!("User={user}\n"),
+            "AmbientCapabilities=CAP_NET_ADMIN\nCapabilityBoundingSet=CAP_NET_ADMIN\n",
+        ),
+        Posture::Root => (String::new(), ""),
+    };
     format!(
         "[Unit]\n\
          Description=Tunlion drop target (trusted devices only)\n\
@@ -546,12 +633,13 @@ pub(crate) fn systemd_system_unit(user: &str, home: &str, exec_start: &str) -> S
          Wants=network-online.target\n\n\
          [Service]\n\
          Type=notify\n\
-         User={user}\n\
+         {user_line}\
          Environment=HOME={home}\n\
          Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
          ExecStart={exec_start}\n\
-         AmbientCapabilities=CAP_NET_ADMIN\n\
-         CapabilityBoundingSet=CAP_NET_ADMIN\n\
+         RuntimeDirectory=tunlion\n\
+         RuntimeDirectoryMode=0755\n\
+         {caps}\
          Restart=always\n\
          RestartSec=2\n\
          WatchdogSec=45\n\
@@ -715,20 +803,25 @@ fn install_scheduled_task(exe: &Path, argv: &[String]) -> Result<()> {
 }
 
 /// Load a plist into a launchd domain, replacing any copy already loaded
-/// (bootstrap refuses a label that is already there, which is every re-run of
-/// `up --install`). The bootout is allowed to fail: nothing loaded is fine.
+/// (every re-run of `up --install`).
 #[cfg(target_os = "macos")]
 fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    let _ = crate::platform::command("launchctl")
-        .arg("bootout")
-        .arg(format!("{domain}/{LAUNCHD_LABEL}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
     let path = plist.display().to_string();
-    run_checked("launchctl", &["bootstrap", domain, &path]).map_err(|e| {
+    crate::platform::launchd::replace(domain, LAUNCHD_LABEL, &path).map_err(|e| {
         anyhow::anyhow!("wrote {path} but {e}. Load it by hand: launchctl bootstrap {domain} {path}")
     })
+}
+
+/// The file the service's daemon writes its log to, made ready: the one
+/// `tunlion logs` follows and `tunlion doctor` names (`daemon.log` in the
+/// config directory). Its directory exists before the job starts.
+#[cfg(target_os = "macos")]
+fn daemon_log_for_service() -> Result<PathBuf> {
+    let log = crate::platform::Paths::config_path("daemon.log");
+    if let Some(dir) = log.parent() {
+        secret_write::create_private_dir_all(dir)?;
+    }
+    Ok(log)
 }
 
 #[cfg(target_os = "macos")]
@@ -737,7 +830,8 @@ fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
     let dir = PathBuf::from(&home).join("Library/LaunchAgents");
     std::fs::create_dir_all(&dir)?;
     let plist = dir.join(format!("{LAUNCHD_LABEL}.plist"));
-    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
+    let log = daemon_log_for_service()?;
+    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv, &log))?;
     launchctl_bootstrap(&format!("gui/{}", unsafe { libc::getuid() }), &plist)
 }
 
@@ -755,7 +849,7 @@ mod service_argv_encoding {
     #[test]
     fn plist_has_one_string_element_per_argument() {
         let a = argv(&["up", "--name-as=a,b", "--dir=/Users/k/A&B <x>", "--userspace"]);
-        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tun lion/tunlion"), &a);
+        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tun lion/tunlion"), &a, Path::new("/Users/k/.config/tunlion/daemon.log"));
         let start = p.find("<array>").expect("array");
         let end = p.find("</array>").expect("array end");
         let body = &p[start + "<array>".len()..end];
@@ -781,6 +875,22 @@ mod service_argv_encoding {
             .collect::<String>();
         assert!(stripped.trim().is_empty(), "raw text inside <array>: {stripped:?}");
         assert!(p.contains("<key>Label</key><string>autumated.tunlion</string>"));
+    }
+
+    /// A launchd job with no output path writes its stdout and stderr to
+    /// /dev/null: the Mac daemon's log went nowhere. The plist names the
+    /// daemon log for both streams.
+    #[test]
+    fn plist_sends_the_daemons_output_to_its_log() {
+        let a = argv(&["up"]);
+        let log = Path::new("/Users/k/Library/Application Support/tunlion/daemon.log");
+        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tunlion"), &a, log);
+        for key in ["StandardOutPath", "StandardErrorPath"] {
+            assert!(
+                p.contains(&format!("<key>{key}</key><string>{}</string>", log.display())),
+                "{key} missing in:\n{p}"
+            );
+        }
     }
 
     #[test]
@@ -810,12 +920,36 @@ mod service_argv_encoding {
         assert!(unit.contains("\nExecStart=/usr/local/bin/tunlion up --userspace\n"), "{unit}");
     }
 
+    /// The service's user may make exactly the resolve1 calls that point the
+    /// overlay link at the name responder, and the rule names that user only.
+    /// Without it systemd-resolved refuses the user-run daemon, so
+    /// `ping dovm` cannot work under `up --install --system`.
+    #[test]
+    fn the_polkit_rule_gives_the_service_user_only_the_four_resolve1_actions() {
+        let rule = polkit_resolved_rule("alice");
+        assert!(rule.contains("subject.user == \"alice\""), "{rule}");
+        let actions: Vec<&str> = rule.lines().flat_map(|l| l.split('"')).filter(|x| x.starts_with("org.freedesktop.")).collect();
+        assert_eq!(
+            actions,
+            [
+                "org.freedesktop.resolve1.set-dns-servers",
+                "org.freedesktop.resolve1.set-domains",
+                "org.freedesktop.resolve1.set-default-route",
+                "org.freedesktop.resolve1.revert"
+            ]
+        );
+        assert!(!rule.contains("action.id.indexOf(\"org.freedesktop.resolve1.\")"), "no wildcard over resolve1");
+        // A user name cannot break out of the string.
+        assert!(!polkit_resolved_rule("a\"b); evil(").contains("evil("), "{}", polkit_resolved_rule("a\"b); evil("));
+        assert!(POLKIT_RESOLVED_RULE_PATH.starts_with("/etc/polkit-1/rules.d/"));
+    }
+
     /// A restart must not kill the shells tunlion opened, and one OOM-killed
     /// child must not stop the service: both units say so, inside [Service].
     #[test]
     fn systemd_units_keep_sessions_across_restarts() {
         let user = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up"]));
-        let system = systemd_system_unit("u", "/home/u", "/usr/local/bin/tunlion up");
+        let system = systemd_system_unit(&Posture::Account("u".into()), "/home/u", "/usr/local/bin/tunlion up");
         for unit in [&user, &system] {
             let service = unit
                 .split("[Service]\n")
@@ -831,6 +965,40 @@ mod service_argv_encoding {
         assert!(system.contains("\nUser=u\n") && system.contains("\nExecStart=/usr/local/bin/tunlion up\n"));
         assert!(system.contains("\n\n[Install]\nWantedBy=multi-user.target\n"), "{system}");
         assert!(user.contains("\n\n[Install]\nWantedBy=default.target\n"), "{user}");
+    }
+
+    /// One lent account: the service runs as it, with CAP_NET_ADMIN only.
+    /// Several (or root): plain root, with no capability lines at all, because
+    /// a bounding set on root contains nothing and blocks switching accounts.
+    #[test]
+    fn the_service_runs_as_the_one_account_it_lends_or_as_plain_root() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(service_posture("builder", &[]), Posture::Account("builder".into()));
+        assert_eq!(service_posture("builder", &names(&["builder"])), Posture::Account("builder".into()));
+        assert_eq!(service_posture("root", &[]), Posture::Root);
+        assert_eq!(service_posture("builder", &names(&["builder", "root"])), Posture::Root);
+        assert_eq!(service_posture("root", &names(&["builder", "alice"])), Posture::Root);
+        let own = systemd_system_unit(&Posture::Account("builder".into()), "/home/builder", "x up");
+        assert!(own.contains("\nUser=builder\n") && own.contains("\nAmbientCapabilities=CAP_NET_ADMIN\nCapabilityBoundingSet=CAP_NET_ADMIN\n"));
+        let root = systemd_system_unit(&Posture::Root, "/root", "x up");
+        assert!(!root.contains("User=") && !root.contains("Capability"), "plain root:\n{root}");
+        // The read socket's directory exists for either posture.
+        assert!(own.contains("\nRuntimeDirectory=tunlion\nRuntimeDirectoryMode=0755\n") && root.contains("\nRuntimeDirectory=tunlion\n"));
+        // Never root with a bounding set.
+        for p in [Posture::Root, Posture::Account("builder".into())] {
+            let u = systemd_system_unit(&p, "/h", "x up");
+            assert!(!(u.contains("User=root") && u.contains("CapabilityBoundingSet")), "{u}");
+        }
+        let words = posture_words(&Posture::Root, &names(&["builder", "root"]));
+        assert!(words.contains("runs as root") && words.contains("builder, root"), "{words}");
+    }
+
+    #[test]
+    fn the_lend_list_is_read_from_the_daemons_arguments() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(lend_from_argv(&a(&["up", "--shell-user", "builder, root"])), a(&["builder", "root"]));
+        assert_eq!(lend_from_argv(&a(&["up", "--shell-user=alice"])), a(&["alice"]));
+        assert!(lend_from_argv(&a(&["up", "--shell"])).is_empty());
     }
 
     #[test]

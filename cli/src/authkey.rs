@@ -108,8 +108,8 @@ mod tests {
                     if p.is_dir() {
                         stack.push(p);
                     } else if p.extension().is_some_and(|x| x == "rs") {
-                        let src = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
-                        let code = &src[..src.find("#[cfg(test)]\nmod ").unwrap_or(src.len())];
+                        let code = tunlion_source_scan::production(&tunlion_source_scan::read(&p));
+                        let code = code.as_str();
                         scanned += 1;
                         for n in old {
                             if code.contains(n) {
@@ -124,12 +124,12 @@ mod tests {
         assert!(hits.is_empty(), "{hits:?}");
         // The key is taken out of the environment in `main_inner` before the
         // runtime is built, and nowhere later.
-        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let main = tunlion_source_scan::source!("main.rs");
         let take = main.find("crate::authkey::take_from_env_before_threads();").expect("main takes the key");
         let rt = main.find("tokio::runtime::Builder::").unwrap();
         let entry = main.find("fn main_inner()").unwrap();
         assert!(entry < take && take < rt, "taken in main_inner before the runtime");
-        assert!(!include_str!("dispatch.rs").replace("\r\n", "\n").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
+        assert!(!tunlion_source_scan::source!("dispatch.rs").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
     }
 
     /// The old verbs, flags and environment name are gone with no aliases, so
@@ -187,7 +187,7 @@ mod tests {
             if !p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = tunlion_source_scan::read_to_string(&p) else { continue };
             scanned += 1;
             for (n, line) in text.lines().enumerate() {
                 for h in hits_in(line) {

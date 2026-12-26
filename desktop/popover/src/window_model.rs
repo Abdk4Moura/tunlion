@@ -37,6 +37,9 @@ pub struct Device {
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
     pub route: Option<String>,
+    /// The route in words, as the CLI says it ("local network", "direct",
+    /// "relayed"): shown, never computed here.
+    pub route_shown: Option<String>,
     /// FLEET, MESH, NEEDS REVIEW, PAIRED, EXTERNAL, EPHEMERAL.
     pub tier: String,
     /// What it may do on this device now (the gate's effective set).
@@ -57,6 +60,11 @@ pub struct Device {
     /// What this own device last said of its lockdown (#1089): Some(true)
     /// when it is locked down. Information only.
     pub lockdown: Option<bool>,
+    /// A join-key member's own group, as the CLI counted it (`groupOnline`,
+    /// `groupTotal` on every member row of the group): shown, never counted
+    /// here. None for a device that is not a key member, or an older CLI.
+    pub group_online: Option<u32>,
+    pub group_total: Option<u32>,
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -66,9 +74,7 @@ pub struct Device {
 /// needed cleaning is addressed by its cleaned form, so it fails safe (no
 /// such device) rather than reaching a look-alike. Pure.
 pub fn safe_text(raw: &str) -> String {
-    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
-    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
-    cleaned.trim().chars().take(64).collect()
+    tunlion_desktop_common::safe_text(raw)
 }
 
 /// The characters [`safe_text`] removes from `raw`, as code points
@@ -121,6 +127,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 mark: (!removed.is_empty()).then(|| format!("Its name has hidden characters ({removed}).")),
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
+                route_shown: d["routeShown"].as_str().map(str::to_string),
                 tier: d["tier"].as_str().unwrap_or_default().to_string(),
                 caps: d["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
                 last_seen: d["lastSeen"].as_u64(),
@@ -132,6 +139,8 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 ephemeral: d["ephemeral"].as_bool().unwrap_or(false),
                 groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(safe_text)).filter(|g| !g.is_empty()).collect(),
                 lockdown: d["lockdown"].as_bool(),
+                group_online: d["groupOnline"].as_u64().map(|n| n as u32),
+                group_total: d["groupTotal"].as_u64().map(|n| n as u32),
             })
         })
         .collect();
@@ -185,24 +194,14 @@ pub fn span_words(secs: u64) -> String {
     }
 }
 
-/// The route as people read it: "local network", "direct", "relayed"
-/// (the devices view's words). "LAN" means nothing to a guest.
-pub fn route_word(r: &str) -> &str {
-    match r {
-        "lan" => "local network",
-        "relay" => "relayed",
-        other => other,
-    }
-}
-
 /// The status in words, always beside the dot: "online · direct", "online
 /// · relayed", "offline · last seen 3 hours ago", "not reached from here
 /// yet".
 pub fn status_line(d: &Device, now: u64) -> String {
     let lock = if d.lockdown == Some(true) { " · locked down" } else { "" };
     let s = match d.online {
-        Some(true) => match d.route.as_deref() {
-            Some(r) => format!("online · {}", route_word(r)),
+        Some(true) => match d.route_shown.as_deref() {
+            Some(w) => format!("online · {w}"),
             None => "online".into(),
         },
         Some(false) => match d.last_seen {
@@ -221,7 +220,7 @@ pub fn short_status(d: &Device, now: u64) -> String {
         return "locked down".into();
     }
     match d.online {
-        Some(true) => d.route.as_deref().map(route_word).unwrap_or("online").to_string(),
+        Some(true) => d.route_shown.clone().unwrap_or_else(|| "online".to_string()),
         Some(false) => d.last_seen.map(|t| ago(now.saturating_sub(t))).unwrap_or_else(|| "offline".into()),
         None => "not reached yet".into(),
     }
@@ -292,8 +291,14 @@ impl KeyGroup {
         if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
     }
 
-    pub fn online_count(&self) -> usize {
-        self.members.iter().filter(|m| m.online == Some(true)).count()
+    /// How many of the group are online and how many it has, as the CLI
+    /// counted them (every member row of a group carries the same two
+    /// numbers). `online` is None when no member's presence is known. A group
+    /// no count came with (an older CLI) is its member rows, uncounted.
+    pub fn counted(&self) -> (Option<usize>, usize) {
+        let first = self.members.first();
+        let total = first.and_then(|m| m.group_total).map_or(self.members.len(), |t| t as usize);
+        (first.and_then(|m| m.group_online).map(|o| o as usize), total)
     }
 
     /// "group ci", "groups ci, lab", "" for none.
@@ -307,7 +312,8 @@ impl KeyGroup {
 
     /// "7 of 8 online · group ci · through a join key".
     pub fn detail(&self) -> String {
-        let (k, n) = (self.online_count(), self.members.len());
+        let (k, n) = self.counted();
+        let k = k.unwrap_or(0);
         let mut parts = vec![];
         if k > 0 && k < n {
             parts.push(format!("{k} of {n} online"));
@@ -321,14 +327,13 @@ impl KeyGroup {
     }
 
     fn row(&self) -> SideRow {
-        let (k, n) = (self.online_count(), self.members.len());
-        let online = if k > 0 {
-            1
-        } else if self.members.iter().any(|m| m.online == Some(false)) {
-            0
-        } else {
-            -1
+        let (k, n) = self.counted();
+        let online = match k {
+            Some(k) if k > 0 => 1,
+            Some(_) => 0,
+            None => -1,
         };
+        let k = k.unwrap_or(0);
         let right = if k > 0 && k < n {
             format!("{k} of {n} online")
         } else {
@@ -369,7 +374,7 @@ pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
     out
 }
 
-fn side_row(d: &Device, now: u64) -> SideRow {
+pub fn side_row(d: &Device, now: u64) -> SideRow {
     let status = status_line(d, now);
     let line = row_line(d);
     SideRow {
@@ -426,8 +431,8 @@ pub fn glance(d: &Device, rtt_ms: Option<u64>, now: u64) -> Vec<(String, String)
     let mut f = vec![];
     match d.online {
         Some(true) => {
-            if let Some(r) = d.route.as_deref() {
-                f.push(("Route".into(), crate::upper_first(route_word(r))));
+            if let Some(w) = d.route_shown.as_deref() {
+                f.push(("Route".into(), crate::upper_first(w)));
             }
             if let Some(ms) = rtt_ms {
                 f.push(("Latency".into(), format!("{ms} ms")));
@@ -570,17 +575,7 @@ pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) 
     out
 }
 
-trait LowerFirst {
-    fn to_lowercase_first(&self) -> String;
-}
-
-impl LowerFirst for str {
-    /// "This Mac" as an object: "this Mac".
-    fn to_lowercase_first(&self) -> String {
-        let mut c = self.chars();
-        c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
-    }
-}
+use ux::CaseFirst;
 
 /// What this device can use on `name`, from that device's own view
 /// (`devices NAME --json`, #964): the verbs whose line is on and names this
@@ -745,8 +740,12 @@ pub fn recent(status: &Value, here: &str, only: Option<&str>, max: usize) -> Vec
 }
 
 /// `status --json`: does tunlion run here, and which version.
+///
+/// The same answer the tray gives: `DaemonStatus::up`, the one reading of
+/// `running`, `responding` and `health` (a stalled daemon's process is alive but
+/// it is not running to the person).
 pub fn running(status: &Value) -> bool {
-    status["running"].as_bool() == Some(true)
+    tunlion_desktop_common::parse_status(status).up()
 }
 
 pub fn version(status: &Value) -> String {
@@ -975,9 +974,9 @@ pub fn proof_of(proofs: &[String]) -> Option<(String, bool)> {
 /// (REQ-STALE's fail-closed side).
 pub fn proof_unavailable_line(code: Option<&str>) -> Option<&'static str> {
     match code {
-        Some("touchid_unavailable") => Some("Touch ID isn't available right now."),
-        Some("windows_hello_unavailable") => Some("Windows Hello isn't available right now."),
-        Some("passkey_missing") => Some("Your passkey isn't connected."),
+        Some("touchid_unavailable") => Some(ux::proof_unavailable("Touch ID")),
+        Some("windows_hello_unavailable") => Some(ux::proof_unavailable("Windows Hello")),
+        Some("passkey_missing") => Some(ux::proof_unavailable("your passkey")),
         Some(_) => Some(ux::PROOF_UNKNOWN),
         None => None,
     }
@@ -1075,17 +1074,8 @@ pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
 pub struct Fleet {
     pub here: bool,
     pub lines: Vec<(String, String, String)>,
-    /// The groups each device joined into, from the join keys it used
-    /// (`join-keys --json`: a key's groups and the devices that used it).
-    pub members: Vec<(String, Vec<String>)>,
 }
 
-impl Fleet {
-    /// The groups `device` is in, as the join keys it used say.
-    pub fn groups_of(&self, device: &str) -> Vec<String> {
-        self.members.iter().find(|(d, _)| d == device).map(|(_, g)| g.clone()).unwrap_or_default()
-    }
-}
 
 /// From `owner list --json`, `pending list --json` and `join-keys --json`.
 /// Groups are the join keys' groups (a key names the groups its devices
@@ -1146,7 +1136,6 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     ));
     let str_list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<String>>();
     let mut groups: Vec<String> = vec![];
-    let mut members: Vec<(String, Vec<String>)> = vec![];
     for k in ks {
         let kg = str_list(&k["groups"]);
         for g in &kg {
@@ -1154,22 +1143,11 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
                 groups.push(g.clone());
             }
         }
-        for d in str_list(&k["devices"]) {
-            let i = members.iter().position(|(n, _)| *n == d).unwrap_or_else(|| {
-                members.push((d.clone(), vec![]));
-                members.len() - 1
-            });
-            for g in &kg {
-                if !members[i].1.contains(g) {
-                    members[i].1.push(g.clone());
-                }
-            }
-        }
     }
     if !groups.is_empty() {
         lines.push(("Groups".into(), groups.len().to_string(), groups.join(", ")));
     }
-    Fleet { here: true, lines, members }
+    Fleet { here: true, lines }
 }
 
 /// One setting from `set --json`.
@@ -1314,31 +1292,11 @@ pub fn device_commands(name: &str, person: bool) -> Vec<String> {
 pub fn said_line(said: &str) -> String {
     let lines: Vec<String> = said
         .lines()
-        .map(|l| strip_ansi(l).trim().trim_start_matches(['✓', '✔', '!', '✗']).trim().to_string())
+        .map(|l| tunlion_desktop_common::answer::plain(l).trim().trim_start_matches(['✓', '✔', '!', '✗']).trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
     let line = lines.iter().rev().take(2).rev().cloned().collect::<Vec<_>>().join(" · ");
     line.strip_prefix("error: ").map(str::to_string).unwrap_or(line)
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if ('@'..='~').contains(&d) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// How often the window reads again: every 5 s while focused, every 30 s
@@ -1390,7 +1348,7 @@ pub fn mono_family() -> &'static str {
 }
 
 /// Quote one argument for a POSIX shell.
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c)) {
         s.to_string()
     } else {
@@ -1650,8 +1608,7 @@ pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, show
 
 /// Is `code` a spoken pairing code: words, dashes, then the trailing number
 /// group (the nameplate, as the CLI's split_code reads it)? Not a file path
-/// (an invitation, whose summary `--json` would skip) and not a `tljoin1-`
-/// mesh code. Pure.
+/// (an invitation, whose summary `--json` would skip). Pure.
 pub fn pairing_code_shape(code: &str) -> bool {
     let parts: Vec<&str> = code.split('-').collect();
     let Some((last, words)) = parts.split_last() else { return false };
@@ -1680,6 +1637,32 @@ pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// One copy of each small rule: the window borrows the common crate's
+    /// ANSI stripper, case helper and "proof unavailable" sentences instead of
+    /// typing them again (the audit found each twice).
+    #[test]
+    fn the_window_does_not_retype_what_common_says() {
+        let src = include_str!("window_model.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        for twin in ["fn strip_ansi", "trait LowerFirst", "isn't available right now", "isn't connected"] {
+            assert!(!production.contains(twin), "window_model retypes `{twin}`");
+        }
+    }
+
+    /// The tray and the window ask one question: is the daemon USABLE. A daemon
+    /// whose process is alive but whose loop stalled is not running to the
+    /// person; the tray already said so, the window said "running".
+    #[test]
+    fn a_stalled_daemon_is_not_running_in_the_window_either() {
+        let alive = serde_json::json!({"running": true, "responding": true, "health": "stalled_loop", "pid": 7});
+        assert!(!running(&alive));
+        let serving = serde_json::json!({"running": true, "responding": true, "health": "serving", "pid": 7});
+        assert!(running(&serving));
+        let old_daemon = serde_json::json!({"running": true, "responding": true, "pid": 7});
+        assert!(running(&old_daemon), "no health word: the old rule");
+        assert!(!running(&serde_json::json!({"running": false})));
+    }
+
     use super::*;
 
     /// Another device's words are drawn only once control, bidi and
@@ -1732,11 +1715,11 @@ mod tests {
 
     fn devs() -> Vec<Device> {
         devices(&json!({"data": {"devices": [
-            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false},
-            {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
+            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "routeShown": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false},
+            {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "routeShown": "local network", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
             {"name": "jane", "tier": "PAIRED", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800},
             {"name": "ci-1", "tier": "EPHEMERAL", "online": false, "caps": [], "state": "expired", "ephemeral": true},
-            {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
+            {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "routeShown": "relayed", "caps": [], "state": "active"},
             {"tier": "FLEET"}
         ]}}))
     }
@@ -1840,22 +1823,20 @@ mod tests {
         assert_eq!(span_words(3601), "2 hours");
         assert_eq!(span_words(86_400), "1 day");
         assert_eq!(span_words(86_401), "2 days");
-        assert_eq!(route_word("lan"), "local network");
-        assert_eq!(route_word("relay"), "relayed");
     }
 
     fn fleet_json() -> Vec<Device> {
         devices(&json!({"data": {"devices": [
-            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "lockdown": true},
+            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "routeShown": "direct", "lockdown": true},
             {"name": "laptop", "tier": "FLEET", "online": false, "lastSeen": 1000},
             {"name": "mini", "tier": "MESH", "online": null},
             {"name": "guest-box", "tier": "EPHEMERAL", "online": true, "ephemeral": true},
-            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay"},
+            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay", "routeShown": "relayed"},
             {"name": "phone", "tier": "PAIRED", "online": false},
             {"name": "devbox", "tier": "NEEDS REVIEW", "online": false},
-            {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "membership": {"groups": ["ci"]}},
-            {"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "membership": {"groups": ["ci"]}},
-            {"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}}
+            {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "groupOnline": 1, "groupTotal": 2, "membership": {"groups": ["ci"]}},
+            {"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "groupOnline": 1, "groupTotal": 2, "membership": {"groups": ["ci"]}},
+            {"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "groupOnline": 1, "groupTotal": 1, "membership": {"groups": ["servers"]}}
         ]}}))
     }
 
@@ -2104,9 +2085,6 @@ mod tests {
                 }
             }
         }
-        let asks = crate::bridge::join_ask::rows(&get("requests"));
-        assert_eq!(asks.len(), 1, "the pending join ask reads");
-        plain_of("the join ask", &format!("{} | {} | {}", asks[0].title, asks[0].detail, asks[0].label));
         let grants = tunlion_desktop_common::grants::parse(&get("grants")).expect("grants read");
         for g in &grants {
             plain_of("a grant", &g.summary);
@@ -2127,7 +2105,7 @@ mod tests {
         let cli_keys: Vec<&str> = v.as_array().unwrap().iter().filter(|r| r["scope"] == "global").map(|r| r["key"].as_str().unwrap()).collect();
         let rows = settings(&v);
         assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), cli_keys, "no key dropped or reordered");
-        assert!(rows.len() >= 26, "{} settings", rows.len());
+        assert!(rows.len() >= 25, "{} settings", rows.len());
         for r in &rows {
             assert!(!r.help.is_empty(), "{} has no help", r.key);
             assert!(["bool", "enum", "list", "path", "text"].contains(&r.kind.as_str()), "{}: kind {}", r.key, r.kind);
@@ -2145,10 +2123,10 @@ mod tests {
     fn the_real_empty_requests_report_reads() {
         let raw = include_str!("../fixtures/requests-real.json");
         let report: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(raw).expect("the desktop's own reader takes the CLI's output");
-        assert!(report.ok && report.asks.is_empty() && report.join_asks.is_empty() && report.owner_asks.is_empty() && !report.phone_available);
+        assert!(report.ok && report.asks.is_empty() && report.owner_asks.is_empty() && !report.phone_available);
         assert!(signed_requests_report(&report).is_empty());
         let v: Value = serde_json::from_str(raw).unwrap();
-        assert!(crate::bridge::join_ask::rows(&v).is_empty() && crate::bridge::owner_ask::rows(&v).is_empty());
+        assert!(crate::bridge::owner_ask::rows(&v).is_empty());
     }
 
     #[test]
@@ -2192,9 +2170,6 @@ mod tests {
         ]});
         let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
         assert_eq!(f.lines[3], ("Groups".to_string(), "2".to_string(), "home, servers".to_string()));
-        assert_eq!(f.groups_of("nas"), ["home", "servers"]);
-        assert_eq!(f.groups_of("gpu"), ["servers"]);
-        assert!(f.groups_of("studio").is_empty(), "joined without a key: no group is claimed");
         let elsewhere = json!({"credentials": [{"kind": "device", "here": false, "live": true}]});
         assert_eq!(fleet(Some(&elsewhere), None, None, "x"), Fleet::default(), "the owner key is on another device");
         let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});
@@ -2372,7 +2347,7 @@ mod tests {
     #[test]
     fn join_and_rename_are_one_verb_each() {
         assert_eq!(join_args(" Brave-Otter-1234 ").unwrap(), ["join", "-y", "--json", "--", "brave-otter-1234"]);
-        for not_a_code in ["-x", "two words", "", "laptop.invite", "/tmp/a-1", "./x-1", "tljoin1-abc-123", "brave-otter", "1234", "brave--1"] {
+        for not_a_code in ["-x", "two words", "", "laptop.invite", "/tmp/a-1", "./x-1", "brave-otter", "1234", "brave--1"] {
             assert_eq!(join_args(not_a_code), None, "{not_a_code:?}");
         }
         assert_eq!(rename_args("studio", "studio-2").unwrap(), ["devices", "rename", "--", "studio", "studio-2"]);

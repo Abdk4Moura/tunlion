@@ -14,14 +14,14 @@ the exit codes that command can return.
 
 1. Always pass `--json` on commands that support it: `init add join id status
    set reach send receive sync doctor addr devices skill requests setup owner pending join-key join-keys
-   grant grants revoke never enrol freeze unfreeze remove history`. Other commands refuse
+   grant grants revoke never rules groups group enrol freeze unfreeze remove history`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
    `ok` is true exactly when the exit code is 0, and a failure is one object:
    `{"ok":false,"error":{"code":"unknown_device","exit":3,"message":"..."}}`.
 3. In a noninteractive tool session, prompts do not appear; commands that need
-   confirmation (`down`, `reset`, `devices forget`, `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
-   action. A noninteractive `init` needs `--name`, `--recovery-file <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
+   confirmation (`down`, `restart`, `reset`, `devices forget`, `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
+   action. A noninteractive `setup` needs `--name`, `--posture`, `--phrase-out <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
    explicitly asked. `tunlion demo` is a tour for people at a terminal; do not
    run it.
 4. Device names come from `tunlion devices --json` (the list is under
@@ -49,7 +49,7 @@ the exit codes that command can return.
 | 12 | `local_resource` | disk, quota, open files or memory ran out here | stop and report |
 | 13 | `tls_certificate` | the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA) | stop; tell the user to set `SSL_CERT_FILE` to their CA bundle |
 | 16 | | `up` (no `--detach`): a daemon already runs here; nothing was started | it is up: carry on (`tunlion status --json` shows it) |
-| 17 | `queued` | `grant`, `revoke`, `never`, `enrol`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
+| 17 | `queued` | `grant`, `revoke`, `never`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
 | 126 / 127 | | `exec`: remote command not executable / not on PATH | fix the command name or path |
 | 130 / 143 | | interrupted / terminated | report; do not retry automatically |
 | 141 | | output closed early (`| head`) | expected for piped reads |
@@ -135,8 +135,8 @@ tunlion grant group:laptops shell --on group:servers --json   # owner proof: que
 tunlion grants --json                           # names for revoke
 tunlion revoke <name> --json
 tunlion never studio shell                      # this device: local switch; another: owner proof, on only
-tunlion freeze <device> --json                  # queued; a person confirms
-tunlion remove <device> --json                  # lists what it added, with keep defaults
+tunlion freeze <device> --json --yes            # queued; a person confirms
+tunlion remove <device> --json --yes            # queued; lists what it added, with keep defaults
 tunlion history <device> --json                 # verified against its hash chain
 ```
 
@@ -144,6 +144,9 @@ A change on this device (a grant on it, a revoke of one, its own never) is
 signed by the device at once. Anything else needs owner proof: with `--json`,
 `--yes` or no terminal it is only queued, and you must tell the user to run
 `tunlion pending confirm`. Never pass a phrase or assertion to get around that.
+`freeze` and `remove` with `--json` and no `--yes` are the desktop app's form:
+they ask the owner to unlock (the owner's phone, then Touch ID or the OS
+password) and refuse without one instead of queueing; use `--yes` to queue.
 `freeze`, `unfreeze` and `remove` without a terminal take a device's full key
 or a name the user gave it, not a key prefix.
 Do not add grants to bypass a denial; tell the user. A never switch wins over
@@ -227,7 +230,8 @@ Do not use `tunlion shell`; it is an interactive terminal for humans.
 ```bash
 tunlion forward <device>:<port>              # local listener on the same port
 tunlion forward <device>:<port> --lport <n>  # different local port
-tunlion forward <device>:<port> --stdio      # stdin/stdout, e.g. ssh ProxyCommand
+tunlion nc <device> <port>                   # stdin/stdout, e.g. ssh ProxyCommand
+tunlion ssh <device>                         # your own ssh client over tunlion
 ```
 
 `forward` runs until stopped; start it in the background and stop it by its
@@ -238,14 +242,15 @@ when that access is within the user's request and the service's policy permits i
 ### Publish a local port to the mesh
 
 ```bash
-tunlion expose <port> [--to <host:port>] --peer <device>,...|mine|all
+tunlion expose <port> [--to <host:port>] --peer <device>,...|mine
 tunlion expose --list
 tunlion expose <port> --off
 ```
 
-`--peer` is required in a script: device names or keys, `mine` (every device of
-the owner, no runners) or `all` (everyone in the mesh, CI runners included).
-A device actually named `mine` or `all` is `name:mine` / `name:all` (or its key).
+`--peer` is required in a script: device names or keys, or `mine` (every device
+of the owner as the mesh counts them when the peer connects, so one added later
+reaches it too; never a CI runner). A device actually named `mine` is
+`name:mine` (or its key).
 Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`),
 over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 
@@ -253,9 +258,15 @@ over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 
 ```bash
 tunlion up --detach     # background daemon, survives the terminal closing
+tunlion restart -y      # stop and start it the way it runs; prints new pid and version
 tunlion down -y         # stop it
 ```
 
+After replacing the binary, `tunlion restart -y` stops and starts the daemon in
+the mode it was running: an installed service through its service manager, a
+`--detach` daemon with its flags. It waits until the new daemon is serving and
+prints its pid and version. It does not stop an attached `tunlion up`: that
+terminal owns starting it, and the command says so.
 Do not add `--install` unless the user asked; it creates a login service.
 Who may open a shell or run a command here is decided by the access engine
 per open (a grant), never by an `up` flag.

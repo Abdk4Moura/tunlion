@@ -1,6 +1,7 @@
 pub mod fs_at;
 pub mod pty;
 pub mod win_pty;
+pub(crate) mod member_stream;
 pub(crate) mod recv_signals;
 #[cfg(feature = "forward-server")]
 pub(crate) mod panel_term;
@@ -12,9 +13,17 @@ pub(crate) mod names_facts;
 mod locks;
 pub(crate) use locks::assert_no_instance_lock_at_exit;
 mod process;
+pub(crate) mod launchd;
 mod service;
+mod install_service;
+pub(crate) use install_service::install_system_service;
+mod overlay;
+pub(crate) use overlay::{prepare_overlay, reexec_after_overlay_grant, GRANT_ATTEMPTED_ENV};
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// Whether the macOS network helper an install loaded serves.
+#[cfg(any(target_os = "macos", test))]
+mod helper_serves;
 /// The Touch ID helper process; its own arms live here, never in the caller.
 pub(crate) mod touchid;
 /// Catching SIGINT and SIGTERM for an open ask; whether stdin is a pipe.
@@ -25,10 +34,10 @@ pub(crate) mod fido;
 #[cfg(test)]
 mod tests;
 pub use control::{
-    SOCKET_PATH_MAX, control_socket_path, current_username, prepare_socket_dir,
-    sweep_stale_temp_files,
+    SOCKET_PATH_MAX, control_socket_path, current_username, prepare_socket_dir, read_sockets,
+    sweep_stale_temp_files, warm_daemon_missing,
 };
-pub(crate) use control::{control_sock_path_if_served, serve_control};
+pub(crate) use control::{control_sock_path_if_served, read_socket_path, serve_control};
 pub use locks::{
     DevicesFileLock, InstanceLock, LockHolder, create_private_dir_all,
     instance_lock_holder,
@@ -36,8 +45,8 @@ pub use locks::{
 pub use process::{
     Escalate, FORCED_STOP_NOTE, StopAsk, TreeSignal, ask_daemon_to_stop, boot_token,
     contain_with_daemon, die_with_daemon, escalate, own_process_group, owner_only_mode,
-    process_exists, process_group_alive, process_start_token, process_stopped,
-    signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone,
+    process_exists, process_group_alive, process_is_detached, process_start_token, process_stopped,
+    signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone, stop_self,
 };
 #[cfg(windows)]
 pub(crate) use process::listen_for_stop_request;
@@ -48,7 +57,7 @@ pub use service::{ANDROID_NO_INSTALL, ServiceHost};
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
 pub(crate) use service::{
-    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, windows_command_line,
+    SYSTEMD_UNIT, systemd_exec_start, systemd_system_unit, Posture, lend_from_argv, posture_words, polkit_resolved_rule, POLKIT_RESOLVED_RULE_PATH, process_is_elevated, service_posture, windows_command_line,
 };
 #[cfg(target_os = "macos")]
 use self::service::LAUNCHD_LABEL;
@@ -155,10 +164,24 @@ impl Paths {
     pub fn config_dir() -> PathBuf {
         #[cfg(test)]
         audit_unlocked_config_read();
-        if let Ok(d) = std::env::var("TUNLION_CONFIG_DIR") {
-            return PathBuf::from(d);
+        if let Some(d) = Self::explicit_config_dir() {
+            return d;
         }
         Self::platform_config_dir()
+    }
+
+    /// The config directory named by `TUNLION_CONFIG_DIR`, if one was chosen
+    /// explicitly (empty counts as unset).
+    fn explicit_config_dir() -> Option<PathBuf> {
+        std::env::var_os("TUNLION_CONFIG_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Whether this process was given an explicit config directory: it reads
+    /// only that directory's sockets, never the system service's.
+    pub fn config_dir_explicit() -> bool {
+        Self::explicit_config_dir().is_some()
     }
 
     fn platform_config_dir() -> PathBuf {
@@ -202,6 +225,11 @@ impl Paths {
             return Ok(0);
         }
         let repaired = repair_sensitive_permissions_in(&dir)?;
+        // A directory with nothing in it has nothing to repair and nothing to
+        // stamp: a read of a fresh directory leaves it empty.
+        if std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none()) {
+            return Ok(repaired);
+        }
         // Best-effort stamp: a failure to write it just means the sweep runs
         // once more next time, which is acceptable for a migration.
         let _ = SecretFile::write_str(&stamp, &MIGRATION_VERSION.to_string());
@@ -272,7 +300,7 @@ impl Paths {
         #[cfg(unix)]
         {
             let argv = match shell_user {
-                Some(user) => vec!["runuser".into(), "-l".into(), user.into()],
+                Some(user) => vec!["runuser".into(), "-l".into(), "--".into(), user.into()],
                 None => parts,
             };
             (argv, true)
@@ -493,6 +521,14 @@ fn openssh_default_shell() -> Option<String> {
 
 /// The data of `name` in `reg query` output (`    name    REG_SZ    data`).
 #[allow(dead_code)] // Windows only, tested everywhere
+/// This terminal's window as `(cols, rows)`, or `None` when it cannot tell
+/// (no terminal, or one that reports a zero dimension). A caller that must
+/// send a size sends `filament_peerloop::shell::UNKNOWN_SIZE`; a resize with
+/// no size is not sent.
+pub fn terminal_size() -> Option<(u16, u16)> {
+    crossterm::terminal::size().ok().filter(|(c, r)| *c > 0 && *r > 0)
+}
+
 pub fn parse_reg_sz(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let l = l.trim();
@@ -590,6 +626,21 @@ pub fn tighten_config_dir(dir: &Path) {
     #[cfg(not(unix))]
     {
         let _ = dir;
+    }
+}
+
+/// The file's identity number (its inode), so a replaced file reads as another
+/// even when its size and time match. Windows has none readable from
+/// metadata: 0, and the size and time stamp decide.
+pub fn file_inode(m: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::ino(m)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
     }
 }
 
@@ -1442,6 +1493,45 @@ pub fn win_pty_smoke(mode: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The account this process runs as (its effective uid's login name) and
+/// whether it is root. Off Unix, the user name the environment gives, never
+/// root.
+pub(crate) fn daemon_account() -> (String, bool) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        let uid = unsafe { libc::geteuid() };
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: getpwuid_r writes only into `pwd` and `buf`, both owned here.
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+        let name = (rc == 0 && !result.is_null() && !pwd.pw_name.is_null())
+            .then(|| unsafe { CStr::from_ptr(pwd.pw_name) }.to_str().ok().map(str::to_string))
+            .flatten()
+            .unwrap_or_else(|| uid.to_string());
+        (name, process_is_root())
+    }
+    #[cfg(not(unix))]
+    {
+        (std::env::var("USERNAME").unwrap_or_else(|_| "user".into()), false)
+    }
+}
+
+/// Ensure the systemd-resolved polkit rule for the current user is installed.
+/// Returns true when it is in place or root needs none; false where there is
+/// no such rule or it could not be written.
+pub(crate) fn ensure_resolved_polkit_rule() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        install_service::ensure_resolved_polkit_rule()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// This process is root: uid 0 for both the real and the effective user.
 /// Never true off Unix, where a temporary shell is not served.
 pub(crate) fn process_is_root() -> bool {
@@ -1870,18 +1960,11 @@ pub(crate) use recv_daemon::*;
 mod stdin;
 pub(crate) use stdin::{read_stdin_timeout, spawn_stdin, RawStdin};
 
-/// Ask the running daemon for its live L3 state, where this platform has a
-/// control socket. Windows has no unix-domain control socket; there the
-/// PID-checked `l3-state.json` record is the truth instead.
+/// Ask the running daemon for its live L3 state over the control socket.
+/// `None` when no daemon answered; the caller then reads the PID-checked
+/// `l3-state.json` record.
 pub async fn l3_state_over_control() -> Option<serde_json::Value> {
-    #[cfg(unix)]
-    {
-        crate::ctl::try_l3_state().await
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    crate::ctl::try_l3_state().await
 }
 
 /// `up --detach` from a caller that captures its output must return: the

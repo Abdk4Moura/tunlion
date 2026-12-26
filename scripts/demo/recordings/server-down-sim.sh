@@ -88,7 +88,7 @@ sim_setup() {
   local bin=${1:?BIN} py=${2:?PYTHON} backend=${3:?BACKEND_DIR}
   sim_teardown >/dev/null 2>&1
   mkdir -p "$SIM/bin" "$SIM/hA" "$SIM/hB" "$SIM/A" "$SIM/B"
-  cp "$bin" "$SIM/bin/tunlion"
+  cp "$bin" "$SIM/bin/tunlion.new.$$" && mv -f "$SIM/bin/tunlion.new.$$" "$SIM/bin/tunlion"
   sim_net || return 3
   ( cd "$backend" && exec env PORT="$SIM_PORT" FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
       FIL_CLAIM_LIMIT=1000000 "$py" app.py ) >"$SIM/backend.log" 2>&1 3>&- 9>&- &
@@ -96,9 +96,9 @@ sim_setup() {
   local i
   for i in $(seq 1 40); do curl -fsS "http://127.0.0.1:$SIM_PORT/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
   curl -fsS "http://127.0.0.1:$SIM_PORT/api/health" >/dev/null || { echo "no server; log:" >&2; tail -20 "$SIM/backend.log" >&2; return 2; }
-  A tunlion init --yes --name sim-a --recovery-file "$SIM/A/recovery.txt" </dev/null >"$SIM/init.log" 2>&1 || { echo "init failed:" >&2; tail -5 "$SIM/init.log" >&2; return 2; }
+  A tunlion setup --posture files --primary-device --yes --name sim-a --phrase-out "$SIM/A/recovery.txt" </dev/null >"$SIM/init.log" 2>&1 || { echo "init failed:" >&2; tail -5 "$SIM/init.log" >&2; return 2; }
   A tunlion up --detach >/dev/null
-  A tunlion add --for device --name sim-b --allow shell,transfer --expires 2h --yes --out "$SIM/b.invite" >/dev/null 2>&1 \
+  A tunlion add --for sim-b --allow shell,transfer --expires 2h --yes --out "$SIM/b.invite" >/dev/null 2>&1 \
     || { echo "add failed" >&2; return 2; }
   B tunlion join --invite-file "$SIM/b.invite" --name sim-b </dev/null >"$SIM/join.log" 2>&1 || { echo "join failed:" >&2; tail -5 "$SIM/join.log" >&2; return 2; }
   # Paired on an open network; now B goes behind its one-to-one NAT and A

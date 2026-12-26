@@ -224,10 +224,24 @@ pub fn parse_stat(stat: &str) -> Option<(i32, i32, i32, u64)> {
     Some((ppid, pgrp, session, start))
 }
 
-/// Whether a `/proc/<pid>/environ` block carries the served-session marker.
+/// The served-session marker's value in a session THIS daemon serves: its own
+/// pid. A marker that only said "served" made every daemon on the host end
+/// every other daemon's sessions at lockdown (two daemons of one account, or
+/// a test daemon beside another), since each could signal the other's.
+pub fn session_marker() -> String {
+    std::process::id().to_string()
+}
+
+/// Whether a `/proc/<pid>/environ` block carries the served-session marker
+/// of this daemon.
 pub fn environ_marked(environ: &[u8]) -> bool {
-    let key = format!("{}=", crate::shell::user_env::REMOTE_SESSION_ENV);
-    environ.split(|b| *b == 0).any(|e| e.starts_with(key.as_bytes()))
+    environ_marked_by(environ, &session_marker())
+}
+
+/// Whether `environ` carries the served-session marker set to `marker`. Pure.
+pub fn environ_marked_by(environ: &[u8], marker: &str) -> bool {
+    let want = format!("{}={marker}", crate::shell::user_env::REMOTE_SESSION_ENV);
+    environ.split(|b| *b == 0).any(|e| e == want.as_bytes())
 }
 
 #[cfg(test)]
@@ -296,8 +310,13 @@ mod tests {
             parse_stat("42 (a (b) c) S 7 42 40 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0"),
             Some((7, 42, 40, 12345))
         );
-        assert!(environ_marked(b"PATH=/bin\0TUNLION_REMOTE_SESSION=1\0"));
-        assert!(!environ_marked(b"PATH=/bin\0XTUNLION_REMOTE_SESSION=1\0"));
+        assert!(environ_marked_by(b"PATH=/bin\0TUNLION_REMOTE_SESSION=41\0", "41"));
+        assert!(!environ_marked_by(b"PATH=/bin\0XTUNLION_REMOTE_SESSION=41\0", "41"));
+        // A session another daemon on this host serves is not this one's.
+        assert!(!environ_marked_by(b"PATH=/bin\0TUNLION_REMOTE_SESSION=42\0", "41"));
+        assert!(!environ_marked_by(b"PATH=/bin\0TUNLION_REMOTE_SESSION=410\0", "41"));
+        let own = format!("TUNLION_REMOTE_SESSION={}\0", session_marker());
+        assert!(environ_marked(own.as_bytes()));
     }
 
     /// The real process table, on Linux and macOS (CI's macOS test is the

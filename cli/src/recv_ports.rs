@@ -58,7 +58,6 @@ pub struct CliRecv {
     pub fleet: FleetService,
     pub pty_sessions: std::sync::Arc<l2::PtySessions>,
     pub warm_ptys: crate::WarmPtys,
-    pub liveness: crate::LivenessProbes,
     pub pending_bootstrap: crate::platform::PendingBootstraps,
     pub daemon_mounts: crate::DaemonMounts,
     pub last_mount_check: Instant,
@@ -105,7 +104,6 @@ impl Default for CliRecv {
             log,
             pty_sessions: l2::PtySessions::new(),
             warm_ptys: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            liveness: crate::LivenessProbes::new(),
             pending_bootstrap: Default::default(),
             daemon_mounts: crate::DaemonMounts {
                 entries: HashMap::new(),
@@ -355,11 +353,8 @@ impl RecvIdentity for CliRecv {
     fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
         self.identity().device_cert_revoked(device_pub)
     }
-    fn device_tombstoned(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity().device_tombstoned(device_pub)
-    }
-    fn sibling_admissible(&self, device_pub: &[u8; 32]) -> bool {
-        self.identity.store().sibling_admissible(device_pub)
+    fn sibling_admissible(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        self.identity.store().sibling_admissible(device_pub, now)
     }
     fn owner_pub_for_resources(&self) -> Option<[u8; 32]> {
         self.identity().owner_pub_for_resources()
@@ -379,19 +374,6 @@ impl RecvIdentity for CliRecv {
     }
     fn is_armed(&self) -> bool {
         self.identity().is_armed()
-    }
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<bool> {
-        filament_peerloop::recv::roster::verify_and_store_roster(
-            self.identity.store(),
-            blob,
-            owner_pub,
-            now,
-        )
     }
     fn verify_depart(
         &self,
@@ -433,11 +415,8 @@ impl RecvStore for CliRecv {
     fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         crate::devices_store::store().read_snapshot_paths()
     }
-    fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
-        crate::device_view::devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
-    }
-    fn sibling_dial_names(&self) -> Vec<String> {
-        crate::devices_store::store().sibling_dial_names()
+    fn sibling_dial_targets(&self, now: u64) -> Vec<(String, [u8; 32])> {
+        crate::devices_store::store().sibling_dial_targets(now)
     }
     fn devices_touch(
         &self,
@@ -469,9 +448,6 @@ impl RecvStore for CliRecv {
     }
     fn devices_sweep_lapsed(&self, now: u64) -> usize {
         crate::device_view::devices_sweep_lapsed(now)
-    }
-    fn delisted_siblings_problem(&self) -> Option<String> {
-        crate::devices_store::store().delisted_siblings_problem()
     }
     fn devices_upsert_atomic(
         &self,
@@ -583,8 +559,8 @@ impl RecvServers for CliRecv {
         }
     }
 
-    fn forward_target_allowed(&self, name: &str, host: &str, port: u16) -> bool {
-        crate::l2_policy::l2_target_allowed(name, host, port)
+    fn forward_target_allowed(&self, key: Option<&[u8; 32]>, host: &str, port: u16) -> bool {
+        crate::l2_policy::l2_target_allowed(key, host, port)
     }
 
     async fn exec_control(
@@ -611,7 +587,6 @@ impl RecvServers for CliRecv {
         shell_user: &mut Option<String>,
         sess: &mut Session,
         sio: &SignalClient,
-        my_uid: &str,
     ) -> bool {
         crate::fleet_support::apply_reconfigure(
             key,
@@ -619,7 +594,6 @@ impl RecvServers for CliRecv {
             shell_user,
             sess,
             sio,
-            my_uid,
         )
         .await
     }
@@ -667,7 +641,7 @@ impl RecvDaemon for CliRecv {
         tx: &mpsc::UnboundedSender<Ev>,
         req: Req,
     ) {
-        crate::daemon_ctl::handle_warm_req(conn, muxes, &self.warm_ptys, &self.liveness, tx, req)
+        crate::daemon_ctl::handle_warm_req(conn, muxes, &self.warm_ptys, tx, req)
             .await
     }
     async fn list_warm(&mut self, req: Req, conn_for_list: &Conn) {
@@ -712,19 +686,6 @@ impl RecvDaemon for CliRecv {
     }
     fn is_armed(&self) -> bool {
         crate::armed::is_armed()
-    }
-    fn verify_and_store_roster(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<bool> {
-        filament_peerloop::recv::roster::verify_and_store_roster(
-            self.identity.store(),
-            blob,
-            owner_pub,
-            now,
-        )
     }
     fn verify_depart(
         &self,
@@ -784,27 +745,6 @@ impl RecvDaemon for CliRecv {
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()
-    }
-    async fn reach_ping(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        if let Some(t) = conn.transport_of(pid) {
-            let _ = t
-                .send_control(&filament_peerloop::daemon_ctl::liveness_pong(v))
-                .await;
-        }
-    }
-    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
-        // A PROVEN name, else the exact current-store device binding of a LAN
-        // link. Never the display/roster name: a pong may only wake the probe
-        // for the peer that link actually reaches.
-        let peer = conn.link_peer_name(pid);
-        let answered = self.liveness.answered(peer.as_deref(), pid, v);
-        self.log.debug(&format!(
-            "reach-pong receive pid={pid} peer={peer:?} matched={answered} outstanding={}",
-            self.liveness.outstanding(),
-        ));
-    }
-    fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool {
-        crate::link_manager::peer_present(alive, direct, heard_ms, idle_ms)
     }
     fn daemon_alive(&self) -> Option<u32> {
         crate::daemon_alive()

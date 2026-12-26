@@ -194,10 +194,16 @@ desktop-window-design.md with the owner's settled answers.
   locked down says so in one line, with Turn lockdown off: the CLI asks
   for Touch ID itself, naming the device (`set lockdown off --device NAME
   --json`, #1112); without Touch ID the window opens a terminal running the
-  same command. This Mac's page has Lockdown on or off, with Turn on (`set
-  lockdown on`) and Turn off (the same approval). A `⋯`
+  same command. A device of yours has Lost or stolen… (`tunlion freeze NAME
+  --json`) and Remove… (`tunlion remove NAME --json`) on its card and in the
+  `⋯` menu: the CLI performs the confirmation itself (the owner's phone
+  first when one can answer, then Touch ID or the OS password), and without
+  the owner unlock it refuses and the window says so. This Mac's page has
+  Lockdown on or off, with Turn on (`set lockdown on`) and Turn off (the
+  same approval). A `⋯`
   menu copies the CLI command for each verb, and has Rename (`devices
-  rename`, this device's name for it) and Copy details.
+  rename`, this device's name for it), Copy details, Lost or stolen… and
+  Remove….
 - **Connect a device or share access…** (This Mac) starts with the intent,
   in the main menu's words: Add one of my devices, Share with someone (both
   Make a code), Make a join key (only where the owner key is), and I have a
@@ -225,7 +231,7 @@ desktop-window-design.md with the owner's settled answers.
   opens it for a person only, and says that the access and length picked
   are not applied (temporary-access codes are not made from the window).
 - **I have a code** runs `tunlion join -y --json -- CODE`, for a pairing
-  code only (not a file path or a `tljoin1-` mesh code).
+  code only (not a file path).
 - **Fleet** is read-only: owner keys, what waits for your OK, join keys.
 - **Requests** use the popover's ask card: a sentence ("studio asks to
   open folders"), Decline, then Accept, whose button names the length.
@@ -399,6 +405,11 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 | Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer offers "Add tunlion to the command line" (`/PATH` when silent). Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
 | macOS | `.dmg` | Ad-hoc signed, not notarized. The first time, open it, then go to System Settings > Privacy & Security and click **Open Anyway**. On older macOS, right-click the app and choose Open. "Add tunlion to the command line" symlinks `~/.local/bin/tunlion` |
 
+**First launch on the unsigned builds:** on macOS, open the app, then go to
+System Settings > Privacy & Security and click **Open Anyway**. On Windows,
+SmartScreen shows "Windows protected your PC": click **More info**, then
+**Run anyway**.
+
 - **One tunlion on PATH:** if a `tunlion` from install.sh (or anything else)
   is already on PATH, the menu names it, and the app never writes over it.
   Every desktop install writes an install receipt, `install.json` with
@@ -499,11 +510,6 @@ signing.
 - **"Extend 7 days" and "Let it end":** the Ending soon submenu opens the
   device's screen, because the CLI has no extend verb the tray can call.
 - **Requests this device sent** have no store, as noted above.
-- **Lost or stolen, and Remove** (`tunlion freeze`, `tunlion remove`) need
-  owner proof the window cannot give yet. They are hidden from the device
-  menu as an interim gap, and are a **launch item**: they come back at
-  launch as one-touch actions on the device's card, once Touch ID (#1037)
-  and the requests work land. Until then, run them in a terminal.
 - **Make a code, cancelled or its window gone:** the command ends and the
   code is dead, but the server holds its nameplate until its timeout
   (SIGTERM and a closed pipe alike release nothing server-side).

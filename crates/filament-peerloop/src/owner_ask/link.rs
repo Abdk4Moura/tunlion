@@ -17,7 +17,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use filament_transport::clock::Instant;
 
 use serde_json::{json, Value};
 use tunlion_objects::{AskPayload, DeviceKey, Hash, Object, PublicKey, Signed, Verifier};
@@ -94,7 +95,7 @@ pub fn on_ask(
 ) -> (Option<Value>, &'static str) {
     let Some(raw) = frame["ask"].as_str().and_then(|h| hex::decode(h).ok()) else { return (None, "malformed") };
     let Some(ask) = decode_ask(&raw, peer) else { return (None, "malformed") };
-    let Ok(ps) = PersistentAccessStore::open(dir) else { return (None, "no_mesh") };
+    let Ok(ps) = PersistentAccessStore::open_shared(dir) else { return (None, "no_mesh") };
     let (b, now) = bridged(ps.store(), Some(me), ps.local_state(), now_utc_secs());
     let engine = engine_of(&b, now);
     let Object::OwnerAsk { at, .. } = &ask.object else { return (None, "malformed") };
@@ -205,7 +206,7 @@ pub fn on_reply(dir: &Path, me: &DeviceKey, peer: &DeviceKey, frame: &Value) -> 
 /// verified by the fleet verifier (user verification required), on exactly the
 /// object asked for. Returns the approval as the book keeps it.
 pub fn check_approval(dir: &Path, me: &DeviceKey, peer: &DeviceKey, ask: &Signed, a: &Value) -> Option<String> {
-    let ps = PersistentAccessStore::open(dir).ok()?;
+    let ps = PersistentAccessStore::open_shared(dir).ok()?;
     let (b, now_e) = bridged(ps.store(), Some(me), ps.local_state(), now_utc_secs());
     let engine = engine_of(&b, now_e);
     let keys: Vec<PublicKey> = chip_keys(ps.store(), &engine).into_iter().filter(|(d, _)| d == peer).map(|(_, k)| k).collect();
@@ -244,9 +245,10 @@ struct Gate {
     flood: HashMap<DeviceKey, (usize, Option<Instant>)>,
 }
 
+static GATE: std::sync::OnceLock<Mutex<Gate>> = std::sync::OnceLock::new();
+
 fn gate() -> &'static Mutex<Gate> {
-    static G: std::sync::OnceLock<Mutex<Gate>> = std::sync::OnceLock::new();
-    G.get_or_init(|| Mutex::new(Gate::default()))
+    GATE.get_or_init(|| Mutex::new(Gate::default()))
 }
 
 /// The token bucket for every owner-ask frame, kept per authenticated peer
@@ -340,10 +342,11 @@ pub fn note_flood(dir: &Path, asker: &DeviceKey, n: usize) {
     let _ = book::update(dir, now, |b| b.flooded(asker, n, now));
 }
 
+static PUSH_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// True at most every 2 s: the daemon's push runs then.
 pub fn push_tick() -> bool {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = PUSH_LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
         return false;
     }
@@ -351,9 +354,24 @@ pub fn push_tick() -> bool {
     true
 }
 
+static PUSHED: std::sync::OnceLock<Mutex<HashMap<(String, String), Instant>>> =
+    std::sync::OnceLock::new();
+
 fn pushed() -> &'static Mutex<HashMap<(String, String), Instant>> {
-    static P: std::sync::OnceLock<Mutex<HashMap<(String, String), Instant>>> = std::sync::OnceLock::new();
-    P.get_or_init(|| Mutex::new(HashMap::new()))
+    PUSHED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Reset the in-memory owner-ask state between simulated worlds so a replay
+/// starts from the same clocks and rate buckets as the first run.
+#[cfg(feature = "sim")]
+pub fn reset_sim_state() {
+    if let Some(g) = GATE.get() {
+        *g.lock().unwrap_or_else(|e| e.into_inner()) = Gate::default();
+    }
+    if let Some(p) = PUSHED.get() {
+        p.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    *PUSH_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Whether `(what, link)` is due for a push now, and note it pushed.

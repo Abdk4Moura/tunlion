@@ -23,7 +23,7 @@ use crate::host::{HostServices, LogSink};
 use crate::present::Presentation;
 use crate::recv::dispatch::proof_for;
 use crate::recv::identity::IdentityService;
-use crate::send::ceremony::{pair_v2_caps, Ceremony, Inbound as PakeInbound};
+use crate::send::ceremony::{pair_v2_caps, pake_partner, PakePartner, Ceremony, Inbound as PakeInbound};
 use crate::send::source::{as_source_read, head_hash, source_digest};
 use crate::session::Session;
 use anyhow::Result;
@@ -60,8 +60,9 @@ const POST_CLAIM_IDLE: Duration = Duration::from_secs(900);
 pub enum SendMode {
     /// Mint a one-time code and wait for its claimer.
     Code { word: Option<String> },
-    /// A known, paired device by petname.
-    Device { name: String },
+    /// A paired device, found by its key. `label` is what the caller called it,
+    /// for messages only.
+    Device { key: [u8; 32], label: String },
 }
 
 /// One one-shot send request. Paths are regular files; directories/stdin remain
@@ -259,37 +260,6 @@ fn build_outgoing(request: &SendRequest, log: &dyn LogSink) -> Result<Vec<Outgoi
     Ok(outgoing)
 }
 
-fn code_partner(
-    latched: Option<&str>,
-    from: &str,
-    is_msg: bool,
-    addressed: Option<bool>,
-    code_claimed: bool,
-) -> Partner {
-    match latched {
-        Some(p) if p == from => Partner::Ours,
-        Some(_) => Partner::NotOurs,
-        None => {
-            let ours = match addressed {
-                Some(mine) => mine,
-                None => code_claimed,
-            };
-            if ours && is_msg {
-                Partner::Latch
-            } else {
-                Partner::NotOurs
-            }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Partner {
-    Ours,
-    Latch,
-    NotOurs,
-}
-
 /// May a link carry the transfer yet? A code ceremony, a direct link (born
 /// verified by the pair-secret key) and a LAN link (authenticated device
 /// reservation) may; anything that only matched a roster channel hash must
@@ -369,14 +339,13 @@ pub async fn drive(
     // Resolve a known device BEFORE any network work: an unknown petname is a
     // usage error, not "the server is unreachable".
     let known_target: Option<(String, String)> = match &request.mode {
-        SendMode::Device { name } => ports
+        SendMode::Device { key, label } => ports
             .host
-            .devices_load()
-            .into_iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .pairing_for_key(key)
+            .map(|p| (p.label, p.secret))
             .ok_or_else(|| {
                 SendFailure::usage(format!(
-                    "send to '{name}': no known device by that name; pair it first"
+                    "send to '{label}': no pairing with that device; pair it first"
                 ))
             })
             .map(Some)?,
@@ -417,12 +386,7 @@ pub async fn drive(
     let sio = signaling.client().clone();
     let mut sess = Session::new(&request.display_name, &request.uid);
     sess.room = Some(room.clone());
-    sess.emit(
-        &sio,
-        "join",
-        json!({ "room": room, "name": request.display_name, "uid": request.uid }),
-    )
-    .await;
+    sess.join(&sio, &room).await;
 
     let mut conn = Conn::for_command(
         ports.transport_context.clone(),
@@ -546,7 +510,7 @@ async fn drive_over(
     // its page, the key is not.
     let mut key_gate = known_target
         .as_ref()
-        .and_then(|(name, _)| KeyGate::for_record(ports.host.as_ref(), name));
+        .and_then(|(_, secret)| KeyGate::for_secret(ports.host.as_ref(), secret));
     let mut code_info: Option<CodeInfo> = None;
     let mut code_deadline: Option<Instant> = None;
     let mut code_sent_to_caller = false;
@@ -806,6 +770,7 @@ async fn drive_over(
                 if let Some(id) = v["id"].as_str() {
                     conn.my_id = id.to_string();
                 }
+                sess.note_issued(&v);
                 if let Some(peers) = v["peers"].as_array() {
                     for p in peers {
                         if !code_peer_event_allowed(
@@ -930,7 +895,7 @@ async fn drive_over(
                         == Some(crate::recv::store::channel_of(secret).as_str())
                     {
                         let pid = v["id"].as_str().unwrap_or_default().to_string();
-                        conn.start_direct(&pid, name, secret).await;
+                        conn.start_direct(&pid, secret).await;
                         conn.maybe_adopt(&v, true).await.map_err(internal)?;
                         if let Some(l) = conn.link_mut(&pid) {
                             l.expected_secret = Some((name.clone(), secret.clone()));
@@ -971,7 +936,7 @@ async fn drive_over(
                     let proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
                     if !conn.direct_pending.contains_key(&from) {
                         if let Some((name, secret)) = known_target.as_ref() {
-                            conn.start_direct(&from, name, secret).await;
+                            conn.start_direct(&from, secret).await;
                         }
                     }
                     if conn.direct_pending.contains_key(&from) {
@@ -988,20 +953,20 @@ async fn drive_over(
                 ) {
                     if let Some(cer) = send_cer.as_mut() {
                         pake_heard.insert(from.clone());
-                        match code_partner(
+                        match pake_partner(
                             pake_peer.as_deref(),
                             &from,
                             data["type"].as_str() == Some("pake-msg"),
                             crate::send::ceremony::addressed_to(&data, &send_nameplate),
                             code_used,
                         ) {
-                            Partner::Ours => {}
-                            Partner::Latch => {
+                            PakePartner::Ours => {}
+                            PakePartner::Latch => {
                                 pake_peer = Some(from.clone());
                                 pake_deadline = Some(Instant::now() + PAKE_GRACE);
                                 ports.log.say("  authenticating...");
                             }
-                            Partner::NotOurs => continue,
+                            PakePartner::NotOurs => continue,
                         }
                         let fps = match conn.link(&from).and_then(|l| l.peer.as_ref()) {
                             Some(peer) => peer.fingerprints().await,
@@ -1419,7 +1384,6 @@ async fn drive_over(
                     if !crate::conn::link_proves_recorded_key(
                         ports.host.as_ref(),
                         l,
-                        &target_name,
                         Some((my_fp.as_str(), their_fp.as_str())),
                     ) {
                         continue;
@@ -1576,14 +1540,15 @@ pub enum KeyAnswer {
 }
 
 impl KeyGate {
-    /// The gate for the device recorded as `name`, when its key must be proven.
-    pub fn for_record(host: &dyn HostServices, name: &str) -> Option<KeyGate> {
-        if !host.device_proves_key(name) {
+    /// The gate for the device whose record holds pair secret `secret`, when
+    /// its key must be proven.
+    pub fn for_secret(host: &dyn HostServices, secret: &str) -> Option<KeyGate> {
+        if !host.proves_key_for_secret(secret) {
             return None;
         }
         // Fail closed: a provesKey record without a key, or a sender without
         // one, gates every link shut.
-        let key = host.device_cert_for(name).map(|c| c.device_pub).unwrap_or([0; 32]);
+        let key = host.pairing_by_secret(secret).and_then(|p| host.cert_for_key(&p.key())).map(|c| c.device_pub).unwrap_or([0; 32]);
         let own = host.device_pubkey_bytes().unwrap_or([0; 32]);
         Some(KeyGate { key, own, nonces: HashMap::new(), proven: None })
     }
@@ -1659,19 +1624,18 @@ mod key_gate_tests {
 
     impl HostServices for Records {
         fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
-        fn devices_load(&self) -> Vec<(String, String)> { Vec::new() }
         fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
         fn rejoin_unwarned(&self) -> Duration { crate::host::NoHost.rejoin_unwarned() }
         fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
         fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
         fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
-        fn roster_snapshot_json(&self) -> Option<String> { None }
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { PathBuf::new() }
-        fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
-            (name == "browser").then(|| self.cert.clone())
+        fn proves_key_for_secret(&self, secret: &str) -> bool { secret == "browser-secret" && self.proves_key }
+        fn pairings(&self) -> Vec<crate::recv::store::Pairing> {
+            vec![crate::recv::store::Pairing::bind(self.cert.device_pub, "browser-secret".into(), "browser".into())]
         }
-        fn device_proves_key(&self, name: &str) -> bool { name == "browser" && self.proves_key }
+        fn cert_for_key(&self, key: &[u8; 32]) -> Option<filament_id::DeviceCert> { (*key == self.cert.device_pub).then(|| self.cert.clone()) }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.own) }
     }
 
@@ -1696,7 +1660,7 @@ mod key_gate_tests {
     fn only_a_link_that_proved_the_recorded_key_is_sent_to() {
         let (d, kp, host) = vector();
         let fps = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
-        let mut gate = KeyGate::for_record(&host, "browser").expect("a provesKey record is gated");
+        let mut gate = KeyGate::for_secret(&host, "browser-secret").expect("a provesKey record is gated");
         assert!(!gate.proven_on("l1", Some(fps)), "nothing is proven before a challenge");
         assert!(gate.challenge("l1", None).is_none(), "no challenge while the fingerprints are unknown");
         let ch = gate.challenge("l1", Some(fps)).expect("one challenge per link and fingerprints");
@@ -1746,7 +1710,7 @@ mod key_gate_tests {
     fn a_record_that_does_not_prove_its_key_is_not_gated() {
         let (_, _, mut host) = vector();
         host.proves_key = false;
-        assert!(KeyGate::for_record(&host, "browser").is_none());
+        assert!(KeyGate::for_secret(&host, "browser-secret").is_none());
     }
 }
 

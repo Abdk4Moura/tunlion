@@ -2,13 +2,13 @@
 
 Status: SUPERSEDED. tunlion no longer writes to the system ssh setup: no
 managed `authorized_keys` block, no CA trust line, no `sshd_config` edit, no
-sshd reload. `tunlion shell --ssh` now runs the user's own ssh client with the
+sshd reload. `tunlion ssh` now runs the user's own ssh client with the
 user's own keys over the tunnel; the bootstrap only pins the device's host
 keys in tunlion's own known_hosts. For a shell that needs no ssh setup, use
 `tunlion shell <device>` (tunlion's own PTY) or the browser shell. The rest of
 this document is kept as the record of the earlier design. Owner: transport.
 Companion to: `docs/L1-pake-protocol.md` (caps model), `docs/L2-tunnel-design.md`
-(the netcat/forward/ssh tunnel), `docs/design-direct-cli-transport.md` (rung-1
+(the nc/forward/ssh tunnel), `docs/design-direct-cli-transport.md` (rung-1
 direct QUIC).
 
 ## Goal
@@ -18,7 +18,7 @@ Make `tunlion ssh <peer>` as seamless as `tailscale ssh`: from a client with
 a shell and returns the peer's hostname — **no key copying, no host-key prompt,
 no `~/.ssh` involvement**.
 
-Today `tunlion ssh` is `ssh -o ProxyCommand="tunlion netcat <peer> 22"`. The
+Today `tunlion ssh` is `ssh -o ProxyCommand="tunlion nc <peer> 22"`. The
 data path works, but it inherits OpenSSH's two friction points:
 
 1. **user-key auth** ("who are you") — needs a keypair in `~/.ssh` and its pubkey
@@ -75,7 +75,7 @@ Two **separate** known-device bring-ups (no threading one link through both the
 bootstrap and the ssh subprocess — simpler and equally correct):
 
 1. `tunlion ssh <peer>` first runs the bootstrap over its own link, then exits
-   that link and spawns ssh whose ProxyCommand is a fresh `tunlion netcat` link.
+   that link and spawns ssh whose ProxyCommand is a fresh `tunlion nc` link.
 
 Bootstrap, initiator side (`shell_bootstrap`):
 - `bring_up_to_known(server, peer, relay)` → authenticated transport.
@@ -127,7 +127,7 @@ ssh -o IdentityFile=<cfg>/ssh/id_ed25519 \
     -o UserKnownHostsFile=<cfg>/ssh/known_hosts \
     -o GlobalKnownHostsFile=/dev/null \
     -o StrictHostKeyChecking=accept-new \
-    -o ProxyCommand="tunlion --server <s> [--relay] netcat <peer> 22" \
+    -o ProxyCommand="tunlion --server <s> [--relay] nc <peer> 22" \
     <login>@<dest-token> [args]
 ```
 
@@ -146,7 +146,7 @@ ssh -o IdentityFile=<cfg>/ssh/id_ed25519 \
 
 STATUS: **deferred this pass** (optimization, not correctness). The seamless ssh
 feature is fully functional over the existing WebRTC L2 transport — that is the
-status quo for `netcat`/`forward`/`ssh`, NOT a regression. A genuine direct-first
+status quo for `nc`/`forward`/`ssh`, NOT a regression. A genuine direct-first
 preference for the L2 path is two-sided (both the initiator's `bring_up_to_known`
 AND the acceptor's `up` must dial direct), and `up` is also the file-transfer
 acceptor, so enabling direct there for `TUNLION_L2` links without a flag risks
@@ -154,7 +154,7 @@ the file-transfer/`TUNLION_DIRECT` hard-rule. Doing only the initiator half is
 worse than nothing (it adds a transport-offer round-trip then falls back). Left
 as a follow-up; the design below is the intended shape.
 
-The L2/ssh path (the bootstrap link AND the ProxyCommand `netcat` child) should
+The L2/ssh path (the bootstrap link AND the ProxyCommand `nc` child) should
 prefer the **direct-QUIC** transport to a known device, falling back to WebRTC,
 **without the user setting `TUNLION_DIRECT`**. Scope this to `bring_up_to_known`
 ONLY (the tunnel path) — do NOT flip the global file-transfer default, so file
@@ -196,7 +196,7 @@ New `cli/tests/ssh-gates.sh`, hermetic, fixture backend, sandboxed `HOME`:
 
 ## Non-goals / for review
 
-- Port-22 `l2-open` cap-gating (refusing a raw `netcat <peer> 22` from a device
+- Port-22 `l2-open` cap-gating (refusing a raw `nc <peer> 22` from a device
   without `shell`) is defense-in-depth, noted but NOT the load-bearing boundary —
   the bootstrap key-install gate is. Adding it must not regress `forward` to other
   loopback ports. Left as a follow-up unless cheap.
