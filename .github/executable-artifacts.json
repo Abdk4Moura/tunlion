@@ -813,10 +813,14 @@
     },
     {
       "path": "cli/tests/mount-gates.sh",
-      "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/318",
-      "owner": "pi-director",
-      "expires": "2026-12-26"
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/mount-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     },
     {
       "path": "cli/tests/mount-revoke-gates.sh",

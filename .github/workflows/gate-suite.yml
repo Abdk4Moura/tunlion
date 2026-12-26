@@ -125,12 +125,14 @@
 #                              stalled reader on the cold path (a reader slower
 #                              than the link once reset the stream and was
 #                              reported as "the warm link died")
-# mount-gates.sh is deliberately NOT here. Measured on main 2e8820d it is
-# 6 PASS / 2 FAIL -- every mutation through the mount (create/write, mkdir,
-# rename, unlink) returns EIO while reads are byte-exact and teardown is clean,
-# so it is not a privilege or read-only artifact. A gate that is red cannot be
-# required, and retiring it would delete coverage of a live feature, so its
-# registry entry stays a diagnostic.
+#   mount-gates.sh             a real FUSE mount of a peer folder: a 1 MiB
+#                              read and a write-through byte-exact, a
+#                              non-UTF-8 name, mkdir/rename/unlink reaching
+#                              the server, a refused symlink, a clean unmount,
+#                              a bad remote path refused before mounting. It
+#                              was a diagnostic while every mutation returned
+#                              EIO (#318, 6 PASS / 2 FAIL on main 2e8820d);
+#                              on fresh-mesh it passes 8 of 8 in three runs.
 #
 # Counting PASS lines, not trusting an exit code: `bad` only increments a
 # counter in these scripts, so a script that dies early or skips a branch can
@@ -611,6 +613,8 @@ jobs:
             # detached shell survives).
             [cli/tests/shell-hangup-gates.sh]=16
             [cli/tests/mount-revoke-gates.sh]=4
+            # 8 = 1, 1b, 2, the symlink refusal, 3, 4, 5, 6.
+            [cli/tests/mount-gates.sh]=8
             # 4: gate C (the revoked forward exits 4 and says why) joined A, A2, B.
             # 5: gate D, revoking the grant (not freezing) ends a live forward.
             [cli/tests/l2-revoke-gates.sh]=5
@@ -704,6 +708,7 @@ jobs:
               ;;
             core-b)
               SHARD_GATES=(
+                cli/tests/mount-gates.sh
                 cli/tests/mount-revoke-gates.sh
                 cli/tests/l2-revoke-gates.sh
                 cli/tests/forward-refusal-gates.sh
