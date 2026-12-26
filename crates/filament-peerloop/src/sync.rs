@@ -943,11 +943,14 @@ pub mod serving {
             bail!("manifest names an unsafe path");
         }
         let root = cfg.root.clone();
-        let (have, _) = if root.is_dir() {
-            tokio::task::spawn_blocking(move || super::walk_manifest(&root)).await??
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (have, _) = tokio::task::spawn_blocking(move || {
+            if root.is_dir() {
+                super::walk_manifest(&root)
+            } else {
+                Ok((Vec::new(), Vec::new()))
+            }
+        })
+        .await??;
         let plan = super::diff(&files, &have);
         send_json(&cfg.transport, cfg.sid, &serde_json::to_value(&plan)?).await?;
 
@@ -1159,12 +1162,12 @@ pub mod serving {
                 other => bail!("unexpected record inside a file: {other:?}"),
             }
         }
-        staged.file().set_len(size)?;
-        staged.file().sync_all()?;
         let (mut staged, digest) = tokio::task::spawn_blocking(move || {
+            staged.file().set_len(size)?;
+            staged.file().sync_all()?;
             let digest = hash_open_file(staged.file_mut());
-            (staged, digest)
-        }).await?;
+            Ok::<_, std::io::Error>((staged, digest))
+        }).await??;
         #[cfg(test)]
         if let Some((entered, release)) = &cfg.finalization_gate {
             entered.notify_one();

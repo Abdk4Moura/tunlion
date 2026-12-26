@@ -348,11 +348,10 @@ pub(crate) async fn up_cmd(
                 &platform::Paths::config_path("up.lock"),
             );
         }
-        dlog!(
-            "[up] already-up: pidfile={:?} pid={pid} cmdline={:?}",
-            crate::pidfile(),
-            std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default()
-        );
+        let cmdline = tokio::task::spawn_blocking(move || std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        dlog!("[up] already-up: pidfile={:?} pid={pid} cmdline={:?}", crate::pidfile(), cmdline);
         // Asked of the RUNNING daemon (like `revoke`'s #244 check): its shell
         // posture comes from launch flags that never touch the settings file,
         // so only the daemon can say what it is serving.

@@ -210,7 +210,8 @@ fn no_handler_touches_disk_outside_the_allowlist() {
     // - handlers/control_fleet.rs announce_store_check: the off-loop
     //   helper itself, called only from the priority lane job.
     // - handlers/control_files.rs std::fs::: partial-file metadata and
-    //   removal on the cancel/offer paths.
+    //   removal on the offer path (inside run_blocking closures), and the
+    //   cancel path's remove_part_blocking, called only from them.
     // - handlers/control_fleet.rs on_fleet_hello: upsert inside its StoreLane job.
     // - handlers/control_pair.rs: provisional load on pair-keep, devices
     //   store-new on pair-intro.
@@ -221,8 +222,8 @@ fn no_handler_touches_disk_outside_the_allowlist() {
         ("dispatch/code_stream.rs", "apply_code_stream_action", ".sync_all("),
         ("dispatch/fleet_link.rs", "fleet_trace_append", "std::fs::"),
         ("dispatch/handlers/channel_ready.rs", "on_channel_ready", "devices_touch("),
-        ("dispatch/handlers/control_files.rs", "on_file_cancel", "std::fs::"),
         ("dispatch/handlers/control_files.rs", "on_file_offer", "std::fs::"),
+        ("dispatch/handlers/control_files.rs", "remove_part_blocking", "std::fs::"),
         (
             "dispatch/handlers/control_fleet.rs",
             "announce_store_check",

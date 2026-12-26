@@ -45,12 +45,20 @@ impl DaemonMounts {
     /// Remove mounts whose host path vanished; daemon-only, periodic. Moved
     /// from `RecvDaemon::mount_health_tick` so the loop's adapter is one line.
     pub async fn health_tick(&mut self, host: &dyn HostServices, log: &dyn LogSink) {
+        // Which mount points are gone from the disk: asked on a blocking
+        // thread, never this runtime worker.
+        let locals: Vec<String> = self.entries.keys().cloned().collect();
+        let present: std::collections::HashSet<String> = crate::sim_rt::run_blocking(move || {
+            locals.into_iter().filter(|l| Path::new(l).exists()).collect()
+        })
+        .await
+        .unwrap_or_default();
         let dead_locals: Vec<String> = self
             .entries
             .iter()
             .filter_map(|(local, _entry)| {
                 let is_alive = host.is_mount_point(local);
-                let path_exists = Path::new(local).exists();
+                let path_exists = present.contains(local);
                 if !path_exists || !is_alive {
                     Some(local.clone())
                 } else {
@@ -103,8 +111,18 @@ pub async fn handle_mount(
     let port = *port;
 
     // Ensure mount point exists.
-    if !Path::new(&local).exists() {
-        if let Err(e) = std::fs::create_dir_all(&local) {
+    let made = {
+        let local = local.clone();
+        crate::sim_rt::run_io(move || {
+            if Path::new(&local).exists() {
+                return Ok(false);
+            }
+            std::fs::create_dir_all(&local).map(|_| true)
+        })
+        .await
+    };
+    if made.as_ref().is_ok_and(|made| *made) || made.is_err() {
+        if let Err(e) = made {
             req.reject(&format!("failed to create mount point: {e}"))
                 .await;
             return;
@@ -282,7 +300,11 @@ async fn unmount_persistent(host: &dyn HostServices, target: &str, log: &dyn Log
             }
         }
         None => {
-            if Path::new(target).exists() {
+            let exists = {
+                let target = target.to_string();
+                crate::sim_rt::run_blocking(move || Path::new(&target).exists()).await.unwrap_or(false)
+            };
+            if exists {
                 let status = crate::process::tokio_command("fusermount")
                     .arg("-u")
                     .arg(target)
@@ -382,16 +404,20 @@ pub async fn handle_mount_health(
     match entry {
         Some(e) => {
             let is_alive = host.is_mount_point(&e.local);
-            let path_exists = Path::new(&e.local).exists();
+            let (path_exists, readable) = {
+                let local = e.local.clone();
+                crate::sim_rt::run_blocking(move || (Path::new(&local).exists(), std::fs::metadata(&local).is_ok()))
+                    .await
+                    .unwrap_or((false, false))
+            };
             let status = if !path_exists {
                 "missing"
             } else if !is_alive {
                 "dead"
+            } else if readable {
+                "healthy"
             } else {
-                match std::fs::metadata(&e.local) {
-                    Ok(_) => "healthy",
-                    Err(_) => "stale",
-                }
+                "stale"
             };
             req.reply(&json!({ "ok": true, "status": status, "local": e.local, "peer": e.peer, "remote": e.remote })).await;
         }

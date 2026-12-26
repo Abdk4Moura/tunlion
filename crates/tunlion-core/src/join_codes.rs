@@ -994,9 +994,11 @@ async fn run_redeem(
     let overlay = filament_peerloop::recv::store::OverlayKey::in_dir(&dir);
     let local_cert = local_expose_cert(&dir, &store);
     let has_owner_authority = filament_peerloop::owner_authority::owner_authority(&dir).holds_authority_here();
-    let certless_at_start = local_cert.is_none()
-        || !store.local_device_cert_path().is_file()
-        || !has_owner_authority;
+    let cert_file = {
+        let cert = store.local_device_cert_path();
+        tokio::task::spawn_blocking(move || cert.is_file()).await.unwrap_or(false)
+    };
+    let certless_at_start = local_cert.is_none() || !cert_file || !has_owner_authority;
     let expose_cert = local_expose_cert(&dir, &store);
     let caps = pair_v2_caps();
     let scope = filament_id::IntroScope::Device.to_byte();

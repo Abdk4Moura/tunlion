@@ -943,14 +943,18 @@ pub async fn verify_incoming(inc: &IncomingFile) -> VerifyResult {
             let once = crate::test_hooks::corrupt_recv_once();
             let already = crate::test_hooks::corrupt_already_fired();
             if target == inc.id && recvd == inc.size && !(once && already) {
-                if let Ok(mut bytes) = std::fs::read(&inc.part_path) {
-                    if let Some(b) = bytes.last_mut() {
-                        *b ^= 0xFF;
-                        let _ = std::fs::write(&inc.part_path, &bytes);
-                        if once {
-                            crate::test_hooks::corrupt_mark_fired();
-                        }
-                    }
+                let part = inc.part_path.clone();
+                let flipped = crate::sim_rt::run_blocking(move || {
+                    let Ok(mut bytes) = std::fs::read(&part) else { return false };
+                    let Some(b) = bytes.last_mut() else { return false };
+                    *b ^= 0xFF;
+                    let _ = std::fs::write(&part, &bytes);
+                    true
+                })
+                .await
+                .unwrap_or(false);
+                if flipped && once {
+                    crate::test_hooks::corrupt_mark_fired();
                 }
             }
         }
