@@ -40,6 +40,13 @@ const unhex = (h) => new Uint8Array(Buffer.from(h, 'hex'))
 }
 
 // ---- two ends over an in-memory channel ------------------------------------
+// An open channel whose writes land in `push`.
+function wireChannel(push) {
+  const ch = new EventTarget()
+  ch.readyState = 'open'
+  ch.send = push
+  return ch
+}
 function link({ offererApi = api, answererApi = api, fpsO, fpsA, now } = {}) {
   const wire = { toO: [], toA: [] }
   const out = { o: {}, a: {} }
@@ -48,7 +55,7 @@ function link({ offererApi = api, answererApi = api, fpsO, fpsA, now } = {}) {
   const clearTimer = (i) => { if (timers[i]) timers[i].fn = null }
   const mk = (side, offerer, fps, a) => new ChannelKex({
     api: a, offerer, fps,
-    send: (b) => (offerer ? wire.toA : wire.toO).push(b),
+    channel: wireChannel((b) => (offerer ? wire.toA : wire.toO).push(b)),
     onKeyed: (k) => { out[side].keys = k },
     onRefused: (line) => { out[side].refused = line },
     setTimer, clearTimer,
@@ -140,7 +147,7 @@ check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) 
   const sent = []
   const k = new ChannelKex({
     api, offerer: true, fps: { mine: V.fp_offerer, theirs: V.fp_answerer },
-    send: (b) => sent.push(b), onKeyed: () => {}, onRefused: () => {},
+    channel: wireChannel((b) => sent.push(b)), onKeyed: () => {}, onRefused: () => {},
     setTimer: strictTimer, clearTimer: strictClear,
   })
   let threw = null
@@ -148,6 +155,89 @@ check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) 
   check('timers are called the way a browser allows', threw === null, String(threw))
   check('  and the offer goes out', sent.length === 1 && sent[0][0] === 0x54)
   k.cancel()
+}
+
+// ---- the exchange follows the channel's real state --------------------------
+// A DataChannel as a browser has it: send() throws unless the channel is open,
+// and open/close arrive as events.
+class FakeChannel extends EventTarget {
+  constructor(readyState) { super(); this.readyState = readyState; this.sent = [] }
+  send(b) {
+    if (this.readyState !== 'open') throw new DOMException("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError')
+    this.sent.push(b)
+  }
+  open() { this.readyState = 'open'; this.dispatchEvent(new Event('open')) }
+  close() { this.readyState = 'closed'; this.dispatchEvent(new Event('close')) }
+}
+const CLOSED = /the channel closed during the ML-KEM-768 link key exchange/
+function onChannel(channel, offerer) {
+  const out = {}
+  const k = new ChannelKex({
+    api, offerer, channel,
+    fps: offerer ? { mine: V.fp_offerer, theirs: V.fp_answerer } : { mine: V.fp_answerer, theirs: V.fp_offerer },
+    onKeyed: (keys) => { out.keys = keys },
+    onRefused: (line) => { out.refused = line },
+    setTimer: () => 1, clearTimer: () => {},
+  })
+  // A throw out of the exchange is what the link reported as its refusal.
+  const guard = (fn) => (...a) => { try { return fn(...a) } catch (e) { out.threw = String(e?.message ?? e); out.refused ??= out.threw } }
+  return { k: { start: guard(() => k.start()), onMessage: guard((m) => k.onMessage(m)), cancel: () => k.cancel() }, out }
+}
+{
+  // Started before the channel opened: the offer waits for open.
+  const ch = new FakeChannel('connecting')
+  const { k, out } = onChannel(ch, true)
+  k.start()
+  check('an offer waits for the channel to open', ch.sent.length === 0 && !out.refused, out.refused || '')
+  ch.open()
+  check('  and goes out when it opens', ch.sent.length === 1 && ch.sent[0][0] === 0x54 && !out.refused, out.refused || '')
+  k.cancel()
+}
+{
+  // The channel closes before the answer goes out: a clear refusal, no keys,
+  // and not the browser's send() exception.
+  const och = new FakeChannel('open')
+  const o = onChannel(och, true)
+  o.k.start()
+  const ach = new FakeChannel('open')
+  const a = onChannel(ach, false)
+  a.k.start()
+  ach.readyState = 'closing'
+  a.k.onMessage(och.sent[0].buffer ?? och.sent[0])
+  check('an answer on a closing channel refuses with the reason', CLOSED.test(a.out.refused || '') && !a.out.keys, a.out.refused || '')
+}
+{
+  // The channel closes mid-exchange: the exchange ends at once with the
+  // reason, without waiting out its deadline, and a late message is ignored.
+  const ch = new FakeChannel('open')
+  const { k, out } = onChannel(ch, true)
+  k.start()
+  ch.close()
+  check('a channel that closes mid-exchange refuses with the reason', CLOSED.test(out.refused || '') && !out.keys, out.refused || '')
+  const first = out.refused
+  k.onMessage(new Uint8Array(10).buffer)
+  check('  and nothing after it changes the verdict', out.refused === first && !out.keys)
+}
+{
+  // An answer due before open waits, and the link keys only once it is sent.
+  const och = new FakeChannel('open')
+  const o = onChannel(och, true)
+  o.k.start()
+  const ach = new FakeChannel('connecting')
+  const a = onChannel(ach, false)
+  a.k.start()
+  a.k.onMessage(och.sent[0].buffer ?? och.sent[0])
+  check('an answer due before open waits, unkeyed', ach.sent.length === 0 && !a.out.keys && !a.out.refused, a.out.refused || '')
+  ach.open()
+  check('  and on open it goes out, then the link keys', ach.sent.length === 1 && !!a.out.keys && !a.out.refused, a.out.refused || '')
+}
+{
+  // Closed before it ever opened: the waiting offer is never sent.
+  const ch = new FakeChannel('connecting')
+  const { k, out } = onChannel(ch, true)
+  k.start()
+  ch.close()
+  check('a channel that closes before opening refuses with the reason', CLOSED.test(out.refused || '') && ch.sent.length === 0, out.refused || '')
 }
 
 // The description's link version is the exchange's: the version byte of the

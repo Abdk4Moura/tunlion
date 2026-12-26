@@ -26,7 +26,9 @@ function files(dir) {
 }
 // A write to a channel: `channel.send(`, `.channel?.send(`, `_raw.send(`, `ch.send(`.
 const WRITE = /\b(channel|_raw|ch)\??\.send\(/
-const ALLOWED_KEX = ['send: (bytes) => channel.send(bytes),']
+// The key exchange writes its own two messages (ChannelKex.send, which waits
+// for the channel to open and refuses one that closed).
+const ALLOWED_KEX = ['this.channel.send(bytes)']
 const bad = []
 let sealed = 0
 for (const f of files(SRC)) {

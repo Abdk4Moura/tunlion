@@ -2,8 +2,12 @@
 """Drive the host's `tunlion add --for device` code confirmation in a PTY.
 
 The owner's confirmation is the person's yes on the host screen. This runs the
-interactive add on a pseudo-terminal, publishes the spoken code to --code-file,
+interactive add on a pseudo-terminal, publishes the spoken code to --code-out,
 and answers the "Add it? [y/N]" prompt when the phone claims the code.
+
+--code-out is the gate's FIFO. It is opened at start and closed as soon as the
+code is written, or when add ends without one, so the reader waits on exactly
+that event: one line holding the code, or end of file.
 """
 import argparse
 import os
@@ -15,8 +19,17 @@ import sys
 import time
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-CODE = re.compile(r"\b([a-z]+-[a-z]+-\d{3,5})\b")
+# The code screen's join link, printed once the server allocated the nameplate.
+# It carries the code exactly, whatever words were chosen, and the line ending
+# says the code is complete.
+CODE = re.compile(r"https://tunlion\.net/j#([a-z0-9-]+)\r?\n")
 PROMPT = re.compile(r"Add it\?|\[y/N\]", re.IGNORECASE)
+
+
+def find_code(text):
+    """The pairing code in the host's output so far (ANSI removed), or None."""
+    m = CODE.search(text)
+    return m.group(1) if m else None
 
 
 def main():
@@ -24,11 +37,12 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--config-dir", required=True)
     ap.add_argument("--word", required=True)
-    ap.add_argument("--code-file", required=True)
+    ap.add_argument("--code-out", required=True)
     ap.add_argument("--log", required=True)
     ap.add_argument("--expires", default="1h")
     args = ap.parse_args()
 
+    code_out = open(args.code_out, "w")
     env = os.environ.copy()
     env["TUNLION_CONFIG_DIR"] = args.config_dir
     env.pop("TUNLION_NONINTERACTIVE", None)
@@ -56,10 +70,10 @@ def main():
                 log.flush()
                 text += ANSI.sub("", data.decode("utf-8", "replace"))
                 if not code_written:
-                    m = CODE.search(text)
-                    if m:
-                        with open(args.code_file, "w") as out:
-                            out.write(m.group(1) + "\n")
+                    code = find_code(text)
+                    if code:
+                        code_out.write(code + "\n")
+                        code_out.close()
                         code_written = True
                 if not answered and PROMPT.search(text):
                     os.write(master, b"y\n")
@@ -68,15 +82,16 @@ def main():
                 break
         else:
             proc.terminate()
+    if not code_written:
+        print("no pairing code was printed; add's output is in " + args.log, file=sys.stderr)
+        sys.stderr.flush()
+        code_out.close()
     os.close(master)
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
-    if not code_written:
-        print("no pairing code was printed", file=sys.stderr)
-        return 1
-    return 0
+    return 0 if code_written else 1
 
 
 if __name__ == "__main__":

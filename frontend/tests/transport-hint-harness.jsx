@@ -12,6 +12,16 @@
 import { PeerLink, transportHint } from '../src/lib/webrtc.js'
 import { channelKexApi } from '../src/lib/pairing.js'
 
+// Every RTCPeerConnection configuration PeerLink builds, as constructed.
+const pcConfigs = []
+const RealPeerConnection = window.RTCPeerConnection
+window.RTCPeerConnection = class extends RealPeerConnection {
+  constructor(config, ...rest) {
+    super(config, ...rest)
+    pcConfigs.push({ ...(config || {}), iceServers: undefined })
+  }
+}
+
 function captureHint() {
   const sent = []
   const t0 = performance.now()
@@ -36,6 +46,7 @@ function captureHint() {
     elapsed,
     first: sent[0] ? sent[0].data : null,
     firstDescription: sent.findIndex((x) => x.data && x.data.type === 'description'),
+    pcConfigs: pcConfigs.slice(),
   }
 }
 

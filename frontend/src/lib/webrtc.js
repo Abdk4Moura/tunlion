@@ -510,11 +510,12 @@ export class PeerLink {
     }
     this.pc = new RTCPeerConnection({
       iceServers,
-      // Pre-gather a candidate so the srflx/relay path is ready the moment the
-      // offer is built, instead of gathering from cold afterward — shaves a beat
-      // off first connect on a high-RTT link. (Trickle already sends each
-      // candidate as it arrives; this just starts the gather earlier.)
-      iceCandidatePoolSize: 1,
+      // No pre-gathered candidate pool. A link answers an offer as soon as
+      // it is built, and on a fresh page Chromium can hand that answer a
+      // pooled session that gathered nothing and never gathers again: no
+      // candidate goes out and the link stays connecting until the watchdog.
+      // Gathering starts at setLocalDescription instead, and trickle sends
+      // each candidate as it arrives (transport-hint.spec.cjs pins this).
       ...(this.relayOnly ? { iceTransportPolicy: 'relay' } : {}),
     })
     // Link-diagnostics (telemetry capture): a per-link getStats sampler that
@@ -827,7 +828,7 @@ export class PeerLink {
             api,
             offerer: !this.polite, // the impolite side created the channel
             fps,
-            send: (bytes) => channel.send(bytes),
+            channel, // writes follow its real state (open, closing, closed)
             onKeyed: (keys) => this._onKeyed(channel, keys, api.LinkHeartbeat),
             onRefused: (line) => this._refuseLink(line),
           })
