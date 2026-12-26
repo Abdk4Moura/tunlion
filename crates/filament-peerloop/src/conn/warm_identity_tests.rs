@@ -12000,3 +12000,37 @@ async fn a_link_carrying_a_fleet_binding_gets_no_dial_beside_it() {
         );
     }
 }
+
+/// Owner decision 1: a CLI peer's session ends only when it is closed, cut
+/// or superseded by a proof, never because the peer's signaling socket came
+/// back under a new sid. At 64 kbit/s under a 2 MB exec (slow-link gate
+/// direct S2) the session missed heartbeats behind its bulk (Suspect, a
+/// transfer in flight) when the peer's address changed; the same device's
+/// new sid superseded it as Replaced, its transport closed, and the warm exec
+/// on it died ("the link's liveness verdict is down"). The session stays,
+/// whatever its verdict, and nothing is built for the new sid.
+#[tokio::test]
+async fn a_signaling_reconnect_never_replaces_a_session() {
+    for answering in [true, false] {
+        let (mut conn, _far, _rx) = test_conn().await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Rec::new("session", &log);
+        session.durable.store(true, Ordering::Relaxed);
+        let session_t: Arc<dyn Transport> = session.clone();
+        let mut l = linked_direct("sid-old", "m2", "uid-m2", session_t.clone());
+        l.expected_secret = Some(("m2".into(), "s-m2".into()));
+        conn.links.insert("sid-old".into(), l);
+        if answering {
+            conn.observe_heartbeats();
+            conn.observe_heartbeats();
+        }
+        conn.resil.in_flight_since.insert("sid-old".into(), Instant::now());
+        conn.maybe_adopt(&json!({ "id": "sid-new", "uid": "uid-m2", "name": "m2" }), true).await.unwrap();
+        assert!(
+            conn.links.get("sid-old").and_then(|l| l.transport.as_ref()).is_some_and(|t| Arc::ptr_eq(t, &session_t)),
+            "answering={answering}: the session was replaced by the peer's new sid"
+        );
+        assert!(!session.is_dead(), "answering={answering}: the session was closed");
+        assert!(!conn.links.contains_key("sid-new"), "answering={answering}: a link was built beside the session");
+    }
+}
