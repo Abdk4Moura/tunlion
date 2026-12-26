@@ -13,38 +13,79 @@ struct Observed {
     devs: Vec<String>,
     addrs: Vec<(String, IpAddr)>,
     routes: Vec<(Prefix, String)>,
+    /// Each interface's kernel index now, by name, where the platform has one.
+    indexes: Vec<(String, u32)>,
+}
+
+/// THE ownership decision. The interface called `name`, whose kernel index is
+/// `live` now, is the device this process opened (`dev`, index `opened` read
+/// while its descriptor was held) or it is another owner's: every own-or-
+/// foreign judgement in overlay health is this one function.
+pub(in crate::l3) fn ours(name: &str, live: Option<u32>, dev: &str, opened: Option<u32>) -> bool {
+    let _ = (live, opened);
+    name == dev
+}
+
+/// The interface's kernel index now, where the platform has one.
+fn live_index(name: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        crate::l3::tun::interface_index(name)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Refuse to act on `dev` unless it is still the device this process opened:
+/// checked right before a repair names it to the OS.
+pub(in crate::l3) fn still_ours(dev: &str, opened: Option<u32>) -> Result<()> {
+    if ours(dev, live_index(dev), dev, opened) {
+        Ok(())
+    } else {
+        bail!("{dev} is not the device this daemon opened; nothing is added to it")
+    }
 }
 
 impl Observed {
     /// `(device present, address on dev, prefix routed via dev, foreign conflict)`.
-    fn inspect(&self, dev: &str, address: IpAddr, prefix: Prefix) -> (bool, bool, bool, bool) {
-        let device = self.devs.iter().any(|d| d == dev);
-        let installed = self.addrs.iter().any(|(d, a)| d == dev && *a == address);
-        let routed = self.routes.iter().any(|(r, d)| d == dev && *r == prefix);
+    /// `dev` is ours only as [`ours`] decides, from `opened`.
+    fn inspect(&self, dev: &str, opened: Option<u32>, address: IpAddr, prefix: Prefix) -> (bool, bool, bool, bool) {
+        let mine = |name: &str| {
+            let live = self.indexes.iter().find(|(n, _)| n == name).map(|(_, i)| *i);
+            ours(name, live, dev, opened)
+        };
+        let device = self.devs.iter().any(|d| mine(d));
+        let installed = self.addrs.iter().any(|(d, a)| mine(d) && *a == address);
+        let routed = self.routes.iter().any(|(r, d)| mine(d) && *r == prefix);
         let foreign_address = self
             .addrs
             .iter()
-            .any(|(d, a)| d != dev && (*a == address || prefix.contains(*a)));
+            .any(|(d, a)| !mine(d) && (*a == address || prefix.contains(*a)));
         let foreign_route = self.routes.iter().any(|(r, d)| {
             let own_loopback_host_route = matches!(d.as_str(), "lo" | "lo0")
                 && r.len == host_len(address)
                 && r.addr == address;
-            d != dev && r.len > 0 && overlaps(*r, prefix) && !own_loopback_host_route
+            !mine(d) && r.len > 0 && overlaps(*r, prefix) && !own_loopback_host_route
         });
         (device, installed, routed, foreign_address || foreign_route)
     }
 }
 
-/// Inspect live OS state for `dev`, `address` and `prefix`.
+/// Inspect live OS state for `dev` (the device this process opened, index
+/// `opened`), `address` and `prefix`.
 pub(in crate::l3) fn inspect(
     dev: &str,
+    opened: Option<u32>,
     address: IpAddr,
     prefix: &str,
 ) -> Result<(bool, bool, bool, bool)> {
     let prefix: Prefix = prefix
         .parse()
         .map_err(|e: String| anyhow!("bad prefix {prefix:?}: {e}"))?;
-    Ok(observe(dev)?.inspect(dev, address, prefix))
+    Ok(observe(dev)?.inspect(dev, opened, address, prefix))
 }
 
 /// Families never overlap.
@@ -60,7 +101,7 @@ fn host_len(address: IpAddr) -> u8 {
     }
 }
 
-type InterfaceTable = (Vec<String>, Vec<(String, IpAddr)>);
+type InterfaceTable = (Vec<String>, Vec<(String, IpAddr)>, Vec<(String, u32)>);
 
 /// The shared interface listing supplies addresses; existence covers a device
 /// that is down or has no address yet.
@@ -76,19 +117,16 @@ fn interface_state(dev: &str) -> InterfaceTable {
             addrs.push((iface.name.clone(), addr.ip));
         }
     }
-    let exists = std::ffi::CString::new(dev).is_ok_and(|name| {
-        // SAFETY: if_nametoindex reads a NUL-terminated interface name.
-        unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
-    });
-    if exists && !devs.iter().any(|d| d == dev) {
+    if live_index(dev).is_some() && !devs.iter().any(|d| d == dev) {
         devs.push(dev.to_string());
     }
-    (devs, addrs)
+    let indexes = devs.iter().filter_map(|d| live_index(d).map(|i| (d.clone(), i))).collect();
+    (devs, addrs, indexes)
 }
 
 #[cfg(target_os = "linux")]
 fn observe(dev: &str) -> Result<Observed> {
-    let (devs, addrs) = interface_state(dev);
+    let (devs, addrs, indexes) = interface_state(dev);
     let mut routes = Vec::new();
     for (flag, v4) in [("-4", true), ("-6", false)] {
         let out = crate::l3::command("ip")
@@ -107,6 +145,7 @@ fn observe(dev: &str) -> Result<Observed> {
         devs,
         addrs,
         routes,
+        indexes,
     })
 }
 
@@ -166,7 +205,7 @@ fn parse_ip_routes(text: &str, v4: bool) -> Result<Vec<(Prefix, String)>> {
 
 #[cfg(target_os = "macos")]
 fn observe(dev: &str) -> Result<Observed> {
-    let (devs, addrs) = interface_state(dev);
+    let (devs, addrs, indexes) = interface_state(dev);
     let out = crate::l3::command("/usr/sbin/netstat")
         .arg("-rnW")
         .output()
@@ -183,6 +222,7 @@ fn observe(dev: &str) -> Result<Observed> {
         devs,
         addrs,
         routes,
+        indexes,
     })
 }
 
@@ -269,10 +309,12 @@ fn parse_windows_state(text: &str) -> Result<Observed> {
         .into_iter()
         .filter_map(|(i, r)| index_names.get(&i).map(|d| (r, d.clone())))
         .collect();
+    let indexes = index_names.iter().map(|(i, d)| (d.clone(), *i)).collect();
     Ok(Observed {
         devs,
         addrs,
         routes,
+        indexes,
     })
 }
 
@@ -293,15 +335,51 @@ mod tests {
         s.parse().expect("address")
     }
 
+    impl Observed {
+        /// A platform that cannot name the device by index: ownership by name.
+        fn inspect_by_name(&self, dev: &str, address: IpAddr, prefix: Prefix) -> (bool, bool, bool, bool) {
+            self.inspect(dev, None, address, prefix)
+        }
+    }
+
+    /// A foreign tunlion0 holding our name and our address, after the device
+    /// this daemon opened (index 7) is gone: not ours, so nothing is repaired
+    /// on it, and its address and route are a foreign owner's.
+    #[test]
+    fn a_foreign_device_with_our_name_is_not_ours() {
+        let own = a("fdf1:1af7:c30d:1:2:3:4:5");
+        let facts = Observed {
+            devs: vec!["tunlion0".into(), "eth0".into()],
+            addrs: vec![("tunlion0".into(), own)],
+            routes: vec![(p("fdf1:1af7:c30d::/48"), "tunlion0".into())],
+            indexes: vec![("tunlion0".into(), 9), ("eth0".into(), 2)],
+        };
+        let (device, installed, routed, conflict) =
+            facts.inspect("tunlion0", Some(7), own, p("fdf1:1af7:c30d::/48"));
+        assert!(!device, "a tunlion0 at index 9 is not the index-7 device this daemon opened");
+        assert!(!installed && !routed, "its address and route are not ours");
+        assert!(conflict, "our address on another owner's interface is a foreign conflict");
+        let desired = super::super::Desired { kernel: true, dev: "tunlion0".into(), index: Some(7), ..Default::default() };
+        let observed = super::super::Observed { endpoint_live: true, device_present: device, ..Default::default() };
+        assert_eq!(super::super::decide(&desired, &observed), super::super::Decision::EndpointLost);
+        // The device this daemon opened, still at its index, is ours.
+        assert_eq!(facts.inspect("tunlion0", Some(9), own, p("fdf1:1af7:c30d::/48")), (true, true, true, false));
+        assert!(ours("tunlion0", Some(9), "tunlion0", Some(9)));
+        assert!(!ours("tunlion0", Some(9), "tunlion0", Some(7)));
+        assert!(!ours("tunlion0", None, "tunlion0", Some(7)), "gone");
+        assert!(!ours("eth0", Some(7), "tunlion0", Some(7)), "another name");
+    }
+
     #[test]
     fn own_state_is_exact_and_has_no_foreign_conflict() {
         let facts = Observed {
+            indexes: Vec::new(),
             devs: vec!["tunlion0".into()],
             addrs: vec![("tunlion0".into(), a("198.18.7.9"))],
             routes: vec![(p("198.18.0.0/15"), "tunlion0".into())],
         };
         assert_eq!(
-            facts.inspect("tunlion0", a("198.18.7.9"), p("198.18.0.0/15")),
+            facts.inspect_by_name("tunlion0", a("198.18.7.9"), p("198.18.0.0/15")),
             (true, true, true, false)
         );
     }
@@ -309,6 +387,7 @@ mod tests {
     #[test]
     fn members_are_exact_not_substring_or_other_prefixes() {
         let facts = Observed {
+            indexes: Vec::new(),
             devs: vec!["tunlion0".into(), "tunlion00".into()],
             addrs: vec![
                 ("tunlion0".into(), a("198.18.7.90")),
@@ -317,7 +396,7 @@ mod tests {
             routes: vec![(p("198.18.0.0/16"), "tunlion0".into())],
         };
         let (dev, addr, route, conflict) =
-            facts.inspect("tunlion0", a("198.18.7.9"), p("198.18.0.0/15"));
+            facts.inspect_by_name("tunlion0", a("198.18.7.9"), p("198.18.0.0/15"));
         assert!(dev);
         assert!(!addr, "198.18.7.90 is not 198.18.7.9");
         assert!(!route, "/16 is not /15");
@@ -331,6 +410,7 @@ mod tests {
     fn foreign_conflicts_are_overlaps_but_not_defaults_or_own_host_routes() {
         let own6 = a("fdf1:1af7:c30d:1:2:3:4:5");
         let base = || Observed {
+            indexes: Vec::new(),
             devs: vec!["utun4".into(), "en0".into(), "lo0".into()],
             addrs: vec![
                 ("utun4".into(), own6),
@@ -345,7 +425,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            base().inspect("utun4", own6, p("fdf1:1af7:c30d::/48")),
+            base().inspect_by_name("utun4", own6, p("fdf1:1af7:c30d::/48")),
             (true, true, true, false)
         );
 
@@ -353,20 +433,20 @@ mod tests {
         routed
             .routes
             .push((p("fdf1:1af7:c30d:beef::/64"), "wg0".into()));
-        assert!(routed.inspect("utun4", own6, p("fdf1:1af7:c30d::/48")).3);
+        assert!(routed.inspect_by_name("utun4", own6, p("fdf1:1af7:c30d::/48")).3);
 
         let mut addressed = base();
         addressed
             .addrs
             .push(("wg0".into(), a("fdf1:1af7:c30d:beef::1")));
-        assert!(addressed.inspect("utun4", own6, p("fdf1:1af7:c30d::/48")).3);
+        assert!(addressed.inspect_by_name("utun4", own6, p("fdf1:1af7:c30d::/48")).3);
 
         let mut wg_host = base();
         wg_host
             .routes
             .push((p("fdf1:1af7:c30d:1:2:3:4:5/128"), "wg0".into()));
         assert!(
-            wg_host.inspect("utun4", own6, p("fdf1:1af7:c30d::/48")).3,
+            wg_host.inspect_by_name("utun4", own6, p("fdf1:1af7:c30d::/48")).3,
             "a host route to our address via wg0 is a foreign conflict"
         );
     }
@@ -411,16 +491,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            facts.inspect("tunlion0", a("198.18.7.9"), p("198.18.0.0/15")),
+            facts.inspect_by_name("tunlion0", a("198.18.7.9"), p("198.18.0.0/15")),
             (true, true, true, false)
         );
         assert_eq!(
-            facts.inspect("Wi-Fi corp", a("192.168.1.20"), p("192.168.1.0/24")),
+            facts.inspect_by_name("Wi-Fi corp", a("192.168.1.20"), p("192.168.1.0/24")),
             (true, true, true, false)
         );
         assert!(
             !facts
-                .inspect("Wi-Fi", a("192.168.1.20"), p("192.168.1.0/24"))
+                .inspect_by_name("Wi-Fi", a("192.168.1.20"), p("192.168.1.0/24"))
                 .0
         );
     }
@@ -444,12 +524,13 @@ fdf1:1af7:c30d::/48 utun4 USc utun4\n\
 fdf1:1af7:c30d:1:2:3:4:5 link#18 UHL lo0\n";
         let routes = crate::l3::tun::utun_helper::parse_routes(netstat).unwrap();
         let facts = Observed {
+            indexes: Vec::new(),
             devs: vec!["utun4".into()],
             addrs: vec![("utun4".into(), a("198.18.7.9"))],
             routes,
         };
         assert_eq!(
-            facts.inspect("utun4", a("198.18.7.9"), p("198.18.0.0/15")),
+            facts.inspect_by_name("utun4", a("198.18.7.9"), p("198.18.0.0/15")),
             (true, true, true, false)
         );
     }
@@ -457,12 +538,19 @@ fdf1:1af7:c30d:1:2:3:4:5 link#18 UHL lo0\n";
     #[cfg(target_os = "linux")]
     #[test]
     fn live_loopback_is_present_and_holds_its_address() {
+        let lo = crate::l3::tun::interface_index("lo");
+        assert!(lo.is_some(), "lo has an index");
         let (dev, addr, _, _) =
-            inspect("lo", "127.0.0.1".parse().unwrap(), "203.0.113.0/24").unwrap();
+            inspect("lo", lo, "127.0.0.1".parse().unwrap(), "203.0.113.0/24").unwrap();
         assert!(dev, "lo is present");
         assert!(addr, "127.0.0.1 is on lo");
+        let other = lo.map(|i| i + 1000);
+        let (dev, addr, _, _) =
+            inspect("lo", other, "127.0.0.1".parse().unwrap(), "203.0.113.0/24").unwrap();
+        assert!(!dev && !addr, "an lo at another index than the one opened is not ours");
         let (dev, addr, route, _) = inspect(
             "tunlion-health-absent",
+            None,
             "203.0.113.254".parse().unwrap(),
             "203.0.113.0/24",
         )

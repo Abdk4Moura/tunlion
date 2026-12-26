@@ -173,6 +173,9 @@ struct IfReq {
 pub struct KernelTun {
     fd: AsyncFd<OwnedFd>,
     name: String,
+    /// The interface index of the device this descriptor holds, read right
+    /// after TUNSETIFF while the descriptor kept the name ours.
+    index: Option<u32>,
 }
 
 impl KernelTun {
@@ -222,6 +225,9 @@ impl KernelTun {
             }
             bail!("TUNSETIFF {name}: {e}");
         }
+        // Read while this descriptor holds the device: the name cannot be
+        // another interface's now.
+        let index = super::interface_index(name);
 
         // Configure via iproute2: robust across distros and avoids a second round
         // of ioctl/netlink. The interface exists now (the ioctl created it). Raise
@@ -239,7 +245,7 @@ impl KernelTun {
         ip(&["link", "set", "dev", name, "up"]).context("ip link set up")?;
 
         let fd = AsyncFd::new(owned).context("register tun fd with the reactor")?;
-        Ok(KernelTun { fd, name: name.to_string() })
+        Ok(KernelTun { fd, name: name.to_string(), index })
     }
 
     /// Read one IP packet from the kernel (one packet per read for IFF_NO_PI TUN).
@@ -298,6 +304,9 @@ impl crate::l3::tun::TunDevice for KernelTun {
     }
     async fn send(&self, packet: &[u8]) -> Result<usize> {
         KernelTun::send(self, packet).await
+    }
+    fn index(&self) -> Option<u32> {
+        self.index
     }
 }
 

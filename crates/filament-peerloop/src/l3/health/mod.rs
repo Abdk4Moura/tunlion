@@ -35,6 +35,9 @@ pub(super) struct Asset {
 pub(super) struct Desired {
     pub kernel: bool,
     pub dev: String,
+    /// The kernel index of the device this process opened: an interface
+    /// named `dev` is ours only if it still has this index.
+    pub index: Option<u32>,
     pub assets: Vec<Asset>,
     pub registration: bool,
 }
@@ -373,7 +376,7 @@ impl Backend for super::L3 {
                 });
             }
         }
-        Desired { kernel, dev, assets, registration: kernel }
+        Desired { kernel, dev, index: self.endpoint.index(), assets, registration: kernel }
     }
 
     async fn observe(&self, desired: &Desired) -> Result<Observed> {
@@ -388,13 +391,14 @@ impl Backend for super::L3 {
             });
         }
         let dev = desired.dev.clone();
+        let index = desired.index;
         let assets = desired.assets.clone();
         let inspected = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<AssetState>)> {
             let mut device_present = true;
             let mut states = Vec::with_capacity(assets.len());
             for asset in &assets {
                 let (present, address, route, conflict) =
-                    observe::inspect(&dev, asset.address, &asset.prefix)?;
+                    observe::inspect(&dev, index, asset.address, &asset.prefix)?;
                 device_present &= present;
                 states.push(AssetState { address, route, conflict });
             }
@@ -429,10 +433,12 @@ impl Backend for super::L3 {
     }
 
     async fn add_address(&self, cidr: &str, dev: &str) -> Result<()> {
+        observe::still_ours(dev, self.endpoint.index())?;
         super::tun::add_addr_async(cidr, dev).await
     }
 
     async fn add_route(&self, prefix: &str, dev: &str) -> Result<()> {
+        observe::still_ours(dev, self.endpoint.index())?;
         super::tun::add_route_async(prefix, dev).await
     }
 
@@ -575,6 +581,7 @@ mod tests {
         Desired {
             kernel: true,
             dev: "tunlion0".into(),
+            index: None,
             assets: vec![
                 Asset {
                     address: "fdf1:1af7:c30d::9".parse().unwrap(),
