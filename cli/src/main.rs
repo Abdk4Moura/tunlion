@@ -283,6 +283,9 @@ use daemon_ctl::{
     reap_warm_bootstraps,
 };
 mod recv_files;
+/// No blocking file IO on a runtime worker in the daemon (a source scan).
+#[cfg(test)]
+mod blocking_io_guard_tests;
 #[cfg(test)]
 use recv_files::unique_path;
 #[cfg(test)]
