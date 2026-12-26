@@ -995,6 +995,14 @@ pub async fn handle_exec_open(
     };
     let host = conn.host.clone();
     let log = conn.log.clone();
+    // The session rides a frame gate on the path it was opened on, the way a
+    // warm send does: while it runs, a path that replaces this one (a direct
+    // path adopted in place) keeps the old one draining and moves the session
+    // at a frame boundary (`warm_send::hand_off_sessions`). On the bare
+    // transport the session counted as nothing riding: the replaced path was
+    // released at once, what still arrived on it was dropped as stale, and it
+    // closed under the command.
+    let t: Arc<dyn Transport> = crate::l2::warm_send::gate_for(pid, t);
     tokio::spawn(serve_exec(
         t,
         mux,
@@ -2410,6 +2418,53 @@ process.stdout.write('ok\n');
         let decided = crate::access_gate::decisions_in_thread() - before;
         assert!(opened, "admitted: {:?}", t.controls());
         assert_eq!(decided, 1, "an admitted exec-open was decided {decided} times");
+    }
+
+    /// A served exec counts as riding the path its open came in on, for as
+    /// long as it runs, so a path adopted in place beside it (WebRTC replaced
+    /// by direct QUIC) keeps the old one draining and moves the session
+    /// instead of closing the path under the command. It counted as nothing:
+    /// Capability CI run 51888710561, `warm_exec_rides_the_daemon_link_over_
+    /// the_control_channel`, "WARM-HANDOFF ...: 0 session(s) on the link" on
+    /// the acceptor right after it took the exec-open, then the WebRTC path
+    /// closed with the answer still on it.
+    #[tokio::test]
+    async fn a_served_exec_rides_the_path_it_was_opened_on_until_it_ends() {
+        use crate::access_gate::test_store::TestMesh;
+        const ME: [u8; 32] = [0x63; 32];
+        const PEER: [u8; 32] = [0x64; 32];
+        let m = TestMesh::new(ME, &[PEER]);
+        m.grant(PEER, tunlion_objects::Verb::Shell);
+        crate::access_store::PersistentAccessStore::open(&m.dir).unwrap().mark_setup_complete_and_activate(&ME).unwrap();
+        let host: Arc<dyn crate::host::HostServices> =
+            Arc::new(crate::shell_gate::link_fixture::StoreHost { dir: m.dir.clone(), me: ME });
+        let t = Arc::new(TestTransport::new());
+        let path: Arc<dyn Transport> = t.clone();
+        let mut link = crate::shell_gate::link_fixture::link(host.clone(), Some(PEER), None);
+        link.transport = Some(t.clone());
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host.clone(), link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
+        let sid = crate::l2::L2_SID_BASE | 7;
+        let open = json!({ "type": "exec-open", "sid": sid, "err_sid": crate::l2::L2_SID_BASE | 8, "argv": ["true"] });
+        let mut muxes = HashMap::new();
+        let mut parked = Vec::new();
+        assert!(!crate::l2::warm_send::rides(&pid, &path), "premise: nothing rides the path yet");
+        let opened = handle_exec_open(&mut conn, &pid, &open, &None, &mut muxes, true, &mut parked, Arc::new(NoExec)).await;
+        assert!(opened, "admitted: {:?}", t.controls());
+        assert!(
+            crate::l2::warm_send::rides(&pid, &path),
+            "a served exec is a session on the path it was opened on"
+        );
+        // NoExec refuses the spawn: the session ends, and with it the ride.
+        let mut ended = false;
+        for _ in 0..1000 {
+            if !crate::l2::warm_send::rides(&pid, &path) {
+                ended = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(ended, "the session ended but still rides the path: {:?}", t.controls());
     }
 
     #[tokio::test]

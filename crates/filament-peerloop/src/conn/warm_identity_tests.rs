@@ -12918,6 +12918,101 @@ async fn adopting_direct_over_a_serving_webrtc_link_hands_off_a_warm_send() {
     assert!(moved, "the warm send stayed on the replaced path");
 }
 
+/// A warm exec placed on a WebRTC link, whose open is still waiting for its
+/// answer when a direct path is adopted in place on the same link, keeps the
+/// replaced path draining and is asked to move, as a warm send is.
+///
+/// Capability CI run 51888710561 (smoke, ubuntu, attempt 1),
+/// `warm_exec_rides_the_daemon_link_over_the_control_channel`: "warm-exec:
+/// ... placed on pid=C2gOL... route=webrtc gen=1", then in the same second the
+/// direct path was adopted on that pid with "WARM-HANDOFF ...: 0 session(s) on
+/// the link". Nothing rode the WebRTC path, so it was released at once: the
+/// acceptor's answer, sent back over it, was dropped as a stale source, the
+/// path closed two seconds later ("[pc-state] C2gOL... -> closed") and the exec
+/// failed "the warm link died before the peer answered".
+#[tokio::test]
+async fn a_warm_exec_on_a_path_replaced_in_place_keeps_it_draining_and_moves() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-exec-handoff";
+    let old: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    let mut link = relay_link(pid, "test-b", "test-b", old.clone());
+    link.established_at = Some(Instant::now() - Duration::from_secs(140));
+    conn.links.insert(pid.into(), link);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    conn.note_peer_caps(pid, &json!({ "type": "caps", "shell": true, "daemon": true }));
+    assert_eq!(
+        warm_link_for(&conn, "test-b").map(|(p, _)| p).as_deref(),
+        Some(pid),
+        "premise: the WebRTC link is the warm path"
+    );
+
+    let dir = std::env::temp_dir().join(format!("hxr-{}-{}", std::process::id(), pid));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&sock_path, tunlion_client::Access::Owner).unwrap();
+    let _client = tunlion_client::ControlStream::connect(&sock_path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req {
+        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        sock,
+    };
+    let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
+    let mut muxes = crate::l2::MuxMap::default();
+    crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, req).await;
+    let mut opened = false;
+    for _ in 0..1000 {
+        if rec_log(&log).iter().any(|l| l == "webrtc:exec-open") {
+            opened = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(opened, "premise: the exec-open went out on the WebRTC path: {:?}", rec_log(&log));
+
+    // The direct path is adopted in place while the open waits for its answer.
+    let quic: Arc<dyn Transport> = Rec::new("quic", &log);
+    let attempt = quic.attempt_id().unwrap();
+    let mut pending = direct_pending_with(attempt, ("test-b", "fleet-rv"));
+    pending.fleet = true;
+    pending.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.into(), pending);
+    assert!(matches!(
+        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
+        DirectAdoption::Adopted { .. }
+    ));
+    let old_source = old.source_id().unwrap();
+    let mut promoted = false;
+    for _ in 0..1000 {
+        if rec_log(&log).iter().any(|l| l == "webrtc:path-promote") {
+            promoted = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        conn.draining_for(pid, old_source),
+        "the replaced path was released under an exec waiting for its answer"
+    );
+    assert!(promoted, "adoption did not ask the exec to move: {:?}", rec_log(&log));
+    assert!(
+        crate::l2::warm_send::answer_handoff(pid, Some(quic.clone())),
+        "no exec was waiting for the move to land"
+    );
+    let mut moved = false;
+    for _ in 0..1000 {
+        if crate::l2::warm_send::rides(pid, &quic) && !crate::l2::warm_send::rides(pid, &old) {
+            moved = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(moved, "the exec stayed on the replaced path");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A peer's path-promote that arrives while this end is still adopting the
 /// direct path is answered when the adoption lands, not declined early.
 #[tokio::test]
