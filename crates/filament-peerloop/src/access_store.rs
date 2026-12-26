@@ -568,6 +568,23 @@ pub fn with_bridge_memo<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Marks (`TUNLION_TEST_LATMARK`) one translation of a whole store for the
+/// engine, with how long it took and on which thread: where an exec's time
+/// went when a translation sits on its path. Test-hooks builds only.
+#[cfg(feature = "test-hooks")]
+struct BridgeMark(std::time::Instant);
+
+#[cfg(feature = "test-hooks")]
+impl Drop for BridgeMark {
+    fn drop(&mut self) {
+        crate::test_hooks::latmark(&format!(
+            "exec bridge {}ms thread={}",
+            self.0.elapsed().as_millis(),
+            std::thread::current().name().unwrap_or("-")
+        ));
+    }
+}
+
 fn bridge_store_uncached(
     store: &Store,
     local_device: Option<&DeviceKey>,
@@ -578,6 +595,8 @@ fn bridge_store_uncached(
     now: u64,
 ) -> BridgeOutput {
     BRIDGES.with(|n| n.set(n.get() + 1));
+    #[cfg(feature = "test-hooks")]
+    let _mark = BridgeMark(std::time::Instant::now());
     let creds = credential_keys(store);
     // An `Answer` makes a grant only while its request's state is `Accepted`
     // by it (REQ-ONCE, REQ-STALE, REQ-WITHDRAW). The gate is built without
