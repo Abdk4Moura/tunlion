@@ -949,3 +949,15 @@ fn a_reconfigure_rebuilds_the_loop_facts_before_it_applies() {
     let done = text.find("StoreDone::ReconfigureSynced { req } => {").expect("the synced handler");
     assert!(text[done..done + 700].contains("apply_reconfigure("), "the key is not applied once the facts are rebuilt");
 }
+
+/// A file offer deferred for its link's identity is decided on that link's
+/// identity proof, not at the end of its grace: a stranger's send waited the
+/// whole grace (8 s) on every transfer with its proof applied 2 ms in.
+#[test]
+fn a_deferred_offer_is_decided_on_the_identity_proof() {
+    let text = super::source::production();
+    let at = text.find("StoreDone::IdentityExposed { pid, nonce, cert, record, fps } => {").expect("the proof applied");
+    let end = text[at..].find("StoreDone::Swept {").expect("its end");
+    let body = &text[at..at + end];
+    assert!(body.contains("crate::recv::fleet::take_deferred_for(fleet_deferred_offers, &pid)"), "{body}");
+}

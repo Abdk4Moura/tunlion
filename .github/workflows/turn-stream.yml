@@ -175,6 +175,9 @@ jobs:
       - name: Make the CLI binary executable
         run: chmod +x "${{ runner.temp }}/turn-bin/tunlion"
 
+      - name: The restart cells' waits (self-test)
+        run: bash cli/tests/turn-stream-gates.sh --self-test-waits
+
       - name: TURN TCP/TLS gates
         env:
           TUNLION_BIN: ${{ runner.temp }}/turn-bin/tunlion

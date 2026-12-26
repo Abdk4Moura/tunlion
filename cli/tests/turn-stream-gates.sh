@@ -24,7 +24,8 @@
 #   C4 tls443   CLI->browser  UDP dropped, TCP!=443    relay over TLS 443
 #   C5 open     CLI->CLI      nothing blocked          direct; no TURN stream dialled
 #   C6 open     CLI->CLI      nothing blocked, --relay relay over UDP; no TURN stream dialled
-#   C7 timing   open --relay, bridge on vs TUNLION_TURN_STREAM=0, K runs each
+#   C7 timing   open --relay, bridge on vs TUNLION_TURN_STREAM=0, K runs each:
+#               the link phase within 1000 ms; the data phase off the bridges
 #   C8 tcp      CLI->browser  UDP dropped              ICE restarts mid-transfer
 #   C9 tls443   CLI->browser  UDP dropped, TCP!=443    ICE restarts mid-transfer
 #
@@ -72,14 +73,87 @@
 set -uo pipefail
 exec 3>&- 2>/dev/null || true
 HERE="$(cd "$(dirname "$0")" && pwd)"
+
+wait_bounded() {
+  local pid="$1" end=$((SECONDS + $2))
+  while [ "$SECONDS" -lt "$end" ]; do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
+    # allowance: time (the sampling period of a wall-clock bound)
+    sleep 0.25
+  done
+  kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124
+}
+
+# The bytes the browser has received on its file channel: the largest count in
+# its "[stats ...]" lines (TSG_STATS), empty before the first.
+rx_of() { grep -oE 'dc\[tunlion:open\]=tx[0-9]+/rx[0-9]+' "$1" 2>/dev/null | sed 's/.*rx//' | sort -n | tail -1; }
+
+# wait_progress PID LOG STALL: wait for the sender PID while the transfer the
+# browser logs in LOG keeps moving. Returns the sender's status, or 125 once no
+# new file data (64 KiB: more than the control frames a stopped stream still
+# carries) reached the browser for STALL seconds (STALLED_AT is then the bytes
+# it had; the caller stops the sender). A restart cell asserts that ICE
+# restarts are survived: the failure it looks for is a transfer that STOPS. A
+# wall-clock bound instead failed C9 on 2ca529010 while every second of it was
+# moving 1.3 to 1.8 MB: the public TURN relay ran at 1.5 MiB/s that run (every
+# relayed cell did, the UDP ones that never touch a bridge included), and
+# 240 MiB at 1.5 MiB/s is 169 s against a 150 s bound.
+STALLED_AT=0
+wait_progress() {
+  local pid="$1" log="$2" stall="$3" last=0 since=$SECONDS rx
+  while kill -0 "$pid" 2>/dev/null; do
+    rx=$(rx_of "$log"); rx=${rx:-0}
+    if [ "$rx" -ge $((last + 65536)) ]; then last=$rx; since=$SECONDS
+    elif [ $((SECONDS - since)) -ge "$stall" ]; then STALLED_AT=$last; return 125; fi
+    # allowance: time (the sampling period of a watch whose verdict is a span of time)
+    sleep 0.25
+  done
+  wait "$pid"
+}
+
+# --self-test-waits: the two waits above against a fake sender and a fake
+# browser log; needs nothing the gate itself needs (no sudo, no binary).
+if [ "${1:-}" = --self-test-waits ]; then
+  T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT; st_fail=0
+  feed() { # feed LOG STEPS: one stats line every 0.3 s, rx growing, STEPS lines
+    local i=0
+    while [ "$i" -lt "$2" ]; do
+      i=$((i + 1)); echo "[stats t] x dc[tunlion:open]=tx1/rx$((i * 100000)) buf=0" >>"$1"
+      # allowance: time (a fake transfer paced in time is the input under test)
+      sleep 0.3
+    done; }
+  # 1. A sender slower than a wall bound but always moving: the bound kills it,
+  #    the progress wait lets it finish.
+  : >"$T/a.log"; feed "$T/a.log" 12 & sleep 3.6 & p=$!
+  wait_bounded "$p" 2; rc=$?
+  [ "$rc" = 124 ] && echo "ok: a wall bound fails a moving transfer that outlasts it (rc=$rc)" || { echo "FAIL: wall bound rc=$rc"; st_fail=1; }
+  wait
+  : >"$T/b.log"; feed "$T/b.log" 12 & sleep 3.6 & p=$!
+  wait_progress "$p" "$T/b.log" 2; rc=$?
+  [ "$rc" = 0 ] && echo "ok: the progress wait lets a moving transfer finish (rc=$rc)" || { echo "FAIL: progress wait rc=$rc on a moving transfer"; st_fail=1; }
+  wait
+  # 2. A transfer that stops: the progress wait names it a stall, at the bytes it had.
+  : >"$T/c.log"; feed "$T/c.log" 3 & sleep 30 & p=$!
+  t0=$SECONDS; wait_progress "$p" "$T/c.log" 2; rc=$?; took=$((SECONDS - t0)); kill "$p" 2>/dev/null
+  [ "$rc" = 125 ] && [ "$STALLED_AT" = 300000 ] && [ "$took" -le 5 ] \
+    && echo "ok: a stopped transfer is a stall after the bound (rc=$rc at $STALLED_AT bytes, ${took}s)" \
+    || { echo "FAIL: stopped transfer rc=$rc at=$STALLED_AT took=${took}s"; st_fail=1; }
+  wait 2>/dev/null
+  exit $st_fail
+fi
 BIN="${TUNLION_BIN:?set TUNLION_BIN to the tunlion binary under test}"
 SERVER="${TUNLION_SERVER:-https://api.tunlion.autumated.com}"
 APP="${TUNLION_APP:-https://tunlion.autumated.com}"
 K="${TURN_GATE_K:-3}"
 CELLS="${TURN_GATE_CELLS:-}"; [ -n "$CELLS" ] || CELLS="C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11 C12"
+# C8/C9 are judged against the same run's UDP relay (C6, C7): selecting one
+# selects C6 too, so the reference is never missing.
+case " $CELLS " in *" C8 "*|*" C9 "*) case " $CELLS " in *" C6 "*|*" C7 "*) ;; *) CELLS="$CELLS C6" ;; esac ;; esac
 APP_DIST="${TURN_GATE_APP_DIST:-}"
 RESTART_MIB="${RESTART_MIB:-80}"
 RESTART_MIB_TLS="${RESTART_MIB_TLS:-240}"
+# A restart cell fails as stalled when no byte reaches the browser for this long.
+STALL_S="${TURN_GATE_STALL_S:-30}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/turn-stream.XXXXXX")"
 EVID="${TURN_GATE_EVIDENCE:-$WORK/evidence}"
 mkdir -p "$EVID"
@@ -271,14 +345,6 @@ if want_cell C9; then
   BIG_HASH_C9="$(sha256sum "$BIG_PAY_C9" | cut -d' ' -f1)"
 fi
 
-wait_bounded() {
-  local pid="$1" secs="$2" i
-  for i in $(seq 1 $((secs * 4))); do
-    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
-    sleep 0.25
-  done
-  kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124
-}
 
 # Each line of the sender's log carries the wall-clock time it was written
 # (UTC, ms), so its events line up with the browser's timestamped console.
@@ -322,6 +388,21 @@ cli_transfer() {
   T_SRC=$src; T_RRC=$rrc
 }
 
+# Each line of the sender's stamped log starts HH:MM:SS.mmm.
+phase_ms() { # phase_ms LOG FROM_RE TO_RE: ms between the first lines matching each (FROM_RE '' = the first line)
+  python3 - "$@" <<'PY'
+import re, sys
+log, a, b = sys.argv[1], sys.argv[2], sys.argv[3]
+ts = lambda l: (lambda h, m, s: (int(h) * 3600 + int(m) * 60 + float(s)))(*re.match(r"(\d\d):(\d\d):(\d\d\.\d+) ", l).groups())
+t0 = t1 = None
+for l in open(log, errors="replace"):
+    if not re.match(r"\d\d:\d\d:\d\d\.\d+ ", l): continue
+    if t0 is None and (not a or re.search(a, l)): t0 = ts(l)
+    elif t0 is not None and t1 is None and re.search(b, l): t1 = ts(l)
+print(-1 if t0 is None or t1 is None else round(((t1 - t0) % 86400) * 1000))
+PY
+}
+
 route_of() { grep -hoE 'route: [^[:cntrl:]]*' "$1" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g' | head -1; }
 
 cli_cell() {
@@ -354,7 +435,18 @@ browser_cell() {
   sleep 8
   send_in_ns "$EVID/$cell-send" "$room" &
   local spid=$!; PIDS+=("$spid")
-  wait_bounded "$spid" 150; local src=$?
+  local src t0=$SECONDS
+  if [ -n "$force$resume" ]; then
+    # The big restart payloads: judged on progress, not on the relay's speed.
+    wait_progress "$spid" "$EVID/$cell-browser.log" "$STALL_S"; src=$?
+    if [ "$src" = 125 ]; then
+      note "STALL: no file data reached the browser for ${STALL_S}s (it had ${STALLED_AT}); stopping the sender"
+      kill "$spid" 2>/dev/null; ns_kill_all; wait "$spid" 2>/dev/null
+    fi
+  else
+    wait_bounded "$spid" 150; src=$?
+  fi
+  note "sender wall $((SECONDS - t0))s"
   wait_bounded "$bpid" 60; local brc=$?
   counters_dump "$EVID/$cell-counters.txt"
   local route; route="$(route_of "$EVID/$cell-send.err")"
@@ -365,7 +457,10 @@ browser_cell() {
   if [ "$src" -eq 0 ] && [ "$brc" -eq 0 ] && grep -q "sha256=$PAYHASH" <<<"$res"; then
     ok "$cell: browser received byte for byte (sha256 $PAYHASH)"
   else bad "$cell: CLI->browser failed (send rc=$src browser rc=$brc)" "$cell"; tail -5 "$EVID/$cell-browser.log"; fi
-  if grep -q 'relay_badge=true' <<<"$res"; then ok "$cell: browser shows the RELAY route badge"
+  # The badge is watched from the start and logged when it shows; a browser
+  # that timed out prints no RESULT, and C12 on 7ad46f091 read "no badge" off
+  # a log that said "[pw] relay badge visible" two seconds in.
+  if grep -q 'relay_badge=true' <<<"$res" || grep -q '^\[pw\] relay badge visible' "$EVID/$cell-browser.log"; then ok "$cell: browser shows the RELAY route badge"
   else bad "$cell: browser did not show the relay badge" "$cell"; fi
   if grep -Eq "$want" <<<"$route"; then ok "$cell: sender route matches /$want/ ($route)"
   else bad "$cell: sender route '$route' does not match /$want/" "$cell"; fi
@@ -406,6 +501,7 @@ if want_cell C3; then cli_cell C3 tls443 'relay \(TURN over tls\)'; assert_block
 if want_cell C4; then browser_cell C4 tls443 'relay \(TURN over tls\)'; assert_blocked_tls C4; fi
 # A restart cell: the big payload, the prober due at 1.5 s, two forced
 # restarts. browser_cell checks the bytes, the badge and the route.
+declare -A RESTART_KIBS=()
 restart_cell() {
   local cell="$1" mode="$2" want="$3" marks="$4"
   local pay="$PAY" hash="$PAYHASH" bp="BIG_PAY_$1" bh="BIG_HASH_$1"
@@ -422,6 +518,9 @@ restart_cell() {
   builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")
   note "restart offers the CLI held until its gathering finished: $(grep -c 'held a renegotiation offer' "$EVID/$cell-send.err")"
   note "forced restarts=$forced prober restarts=$probed CLI gathering rounds after connect=$regather link builds=$builds"
+  local dms bytes; dms=$(phase_ms "$EVID/$cell-send.err" 'type=file-accept' 'type=delivery-ack'); bytes=$(stat -c %s "${!bp}")
+  [ "$dms" -gt 0 ] && RESTART_KIBS[$cell]=$(( bytes * 1000 / 1024 / dms ))
+  note "data phase: $bytes bytes in ${dms} ms (${RESTART_KIBS[$cell]:-?} KiB/s)"
   if [ "$builds" -eq 1 ]; then ok "$cell: the restarts were absorbed in place (one link build, no rebuild)"
   else bad "$cell: the CLI built the link $builds times: a restart cost the link" "$cell"; fi
   if [ "$forced" -eq 2 ]; then ok "$cell: the browser restarted ICE twice mid-transfer ($marks)"
@@ -455,6 +554,18 @@ resume_cell() {
   else bad "$cell: overlap $overlap of $size: the first stream kept sending beside the resumed one" "$cell"; fi
   if [ "$builds" -eq 1 ]; then ok "$cell: one link build (a same-link resume, not a rebuild)"
   else bad "$cell: the CLI built the link $builds times" "$cell"; fi
+  # The browser (controlling) nominates its first working pair and then a
+  # better one, usually with the file already moving; the CLI must move with
+  # it. On 7ad46f091 it kept the first (the browser's TURN-over-TLS relay):
+  # the pair the browser had selected received 0 bytes in 115 of 115 samples
+  # while the file crawled in at 0.6 MB/s over the one it had left.
+  local samples followed
+  samples=$(sed '/\] info \[tunlion\] transfer complete /q' "$EVID/$cell-browser.log" | grep -c '^\[stats .* st=succeeded .*dc\[tunlion:open\]')
+  followed=$(sed '/\] info \[tunlion\] transfer complete /q' "$EVID/$cell-browser.log" | grep '^\[stats .* st=succeeded .*dc\[tunlion:open\]' | grep -cv ' tx=[0-9]* rx=0 ')
+  note "stats samples with the file moving: $samples; with bytes on the browser's selected pair: $followed"
+  if [ "$samples" -gt 0 ] && [ $((followed * 2)) -ge "$samples" ]; then
+    ok "$cell: the CLI sent on the pair the browser selected ($followed of $samples samples)"
+  else bad "$cell: the browser's selected pair received nothing in $((samples - followed)) of $samples samples: the CLI sent on a pair the browser had left" "$cell"; fi
 }
 
 # shell_cell CELL FORM: see C10/C11 above.
@@ -520,23 +631,75 @@ if want_cell C6; then
   else bad "C6: no UDP reached a TURN UDP endpoint" C6; fi
 fi
 
+# C7 phases, from the sender's stamped log (HH:MM:SS.mmm): the LINK phase is
+# from its first line to the receiver's file-accept: the bridges' setup, their
+# hold on the stream relays, gathering, ICE, the settle that closes their
+# streams, keying. The DATA phase is from file-accept to delivery-ack: the
+# 4 MiB over the UDP relay, after the bridges closed their streams. The
+# allowance applies to the link phase, the only one a bridge can touch; the
+# data phase is shown, and every bridge-on run must have settled off the
+# bridges before it, so no byte of it rode one. Measured on 19 runs
+# (2026-12-21 to 2026-12-26): link phase medians on vs off within 0.2 s in
+# every run; the data phase alone spread up to 2.8 s between runs of ONE arm
+# (51459719933: 3.61, 0.79, 3.40 s), which a 1000 ms bound on the sum judged
+# as the bridge's cost (C7 on 2ca529010: on 14944 ms, off 13170 ms, with link
+# phases 10.99/10.87/10.89 s on vs 10.84/10.87/10.86 s off).
 if want_cell C7; then
-  say "C7: time to deliver over a UDP relay, bridge on vs off (K=$K each, alternating)"
+  say "C7: a UDP relay with the bridge on vs TUNLION_TURN_STREAM=0 (K=$K each, alternating)"
   firewall open
-  ON=(); OFF=()
+  ON=(); OFF=(); DON=(); DOFF=(); WALL_ON=(); WALL_OFF=(); unsettled=""
   for i in $(seq 1 "$K"); do
-    cli_transfer "C7-on-$i" --relay
-    if [ "$T_SRC" -eq 0 ] && [ "$T_HASH" = "$PAYHASH" ]; then ON+=("$LAST_SEND_MS"); else bad "C7: run on-$i failed" C7; fi
-    cli_transfer "C7-off-$i" --relay TUNLION_TURN_STREAM=0
-    if [ "$T_SRC" -eq 0 ] && [ "$T_HASH" = "$PAYHASH" ]; then OFF+=("$LAST_SEND_MS"); else bad "C7: run off-$i failed" C7; fi
+    for arm in on off; do
+      if [ "$arm" = on ]; then cli_transfer "C7-on-$i" --relay; else cli_transfer "C7-off-$i" --relay TUNLION_TURN_STREAM=0; fi
+      log="$EVID/C7-$arm-$i-send.err"
+      if [ "$T_SRC" -ne 0 ] || [ "$T_HASH" != "$PAYHASH" ]; then bad "C7: run $arm-$i failed" C7; continue; fi
+      lp=$(phase_ms "$log" '' 'type=file-accept'); dp=$(phase_ms "$log" 'type=file-accept' 'type=delivery-ack')
+      if [ "$lp" -lt 0 ] || [ "$dp" -lt 0 ]; then bad "C7: run $arm-$i: no file-accept or delivery-ack in $log" C7; continue; fi
+      if [ "$arm" = on ]; then
+        ON+=("$lp"); DON+=("$dp"); WALL_ON+=("$LAST_SEND_MS")
+        grep -q '^-' <<<"$(phase_ms "$log" 'link settled off the TURN bridges' 'type=file-accept')" && unsettled="$unsettled on-$i"
+      else OFF+=("$lp"); DOFF+=("$dp"); WALL_OFF+=("$LAST_SEND_MS"); fi
+    done
   done
   med() { printf '%s\n' "$@" | sort -n | awk '{a[NR]=$1} END {if (NR==0) print -1; else print a[int((NR+1)/2)]}'; }
   MON=$(med "${ON[@]:-}"); MOFF=$(med "${OFF[@]:-}")
-  note "bridge on:  ${ON[*]:-} ms (median $MON)"
-  note "bridge off: ${OFF[*]:-} ms (median $MOFF)"
+  note "link phase, bridge on:  ${ON[*]:-} ms (median $MON)"
+  note "link phase, bridge off: ${OFF[*]:-} ms (median $MOFF)"
+  note "data phase (4 MiB on the UDP relay), on: ${DON[*]:-} ms; off: ${DOFF[*]:-} ms"
+  note "whole delivery, on: ${WALL_ON[*]:-} ms; off: ${WALL_OFF[*]:-} ms"
   if [ "${#ON[@]}" -eq "$K" ] && [ "${#OFF[@]}" -eq "$K" ] && [ "$MON" -le $((MOFF + 1000)) ]; then
-    ok "C7: no time-to-deliver regression with UDP available (median on=${MON}ms off=${MOFF}ms, bound off+1000ms)"
-  else bad "C7: bridge-on median ${MON}ms exceeds off ${MOFF}ms + 1000ms (or runs failed)" C7; fi
+    ok "C7: the bridge costs the link no time with UDP available (link phase median on=${MON}ms off=${MOFF}ms, bound off+1000ms)"
+  else bad "C7: bridge-on link phase median ${MON}ms exceeds off ${MOFF}ms + 1000ms (or runs failed)" C7; fi
+  if [ "${#ON[@]}" -eq "$K" ] && [ -z "$unsettled" ]; then
+    ok "C7: every bridge-on run settled off the bridges before its data moved (no byte of it rode a bridge)"
+  else bad "C7: bridge-on run(s)${unsettled:- (failed)} carried data before the bridges settled" C7; fi
+fi
+
+# The restart cells' speed, against the same run's UDP relay: the median of
+# the 4 MiB data phases of C6 and C7 (both arms). Public-relay speed moves
+# whole runs (the UDP relay ran 1.0 to 14.5 MiB/s over 19 runs, 2026-12-21 to
+# 2026-12-26), so the reference is taken in the run it judges. Over those runs
+# the restart cells ran at 0.42 to 1.33 (C8, TURN over TCP) and 0.50 to 1.39
+# (C9, TLS 443) times their run's UDP relay, lowest when the UDP relay was
+# fastest. A cell under a third of it fails: 1.26 times below the worst seen,
+# so a bridge or stack three times slower than today fails, noise does not.
+RESTART_FACTOR=3
+if [ "${#RESTART_KIBS[@]}" -gt 0 ]; then
+  say "C8/C9 speed against this run's UDP relay (at least 1/$RESTART_FACTOR of it)"
+  udp=()
+  for f in "$EVID"/C6-send.err "$EVID"/C7-on-*-send.err "$EVID"/C7-off-*-send.err; do
+    [ -f "$f" ] || continue
+    d=$(phase_ms "$f" 'type=file-accept' 'type=delivery-ack')
+    [ "$d" -gt 0 ] && udp+=("$(( $(stat -c %s "$PAY") * 1000 / 1024 / d ))")
+  done
+  ref=$(printf '%s\n' "${udp[@]:-}" | sort -n | awk 'NF{a[++n]=$1} END {print n ? a[int((n+1)/2)] : 0}')
+  note "UDP relay data phases: ${udp[*]:-none} KiB/s (median $ref)"
+  for c in "${!RESTART_KIBS[@]}"; do
+    r=${RESTART_KIBS[$c]}
+    if [ "$ref" -le 0 ]; then bad "$c: NOT EXERCISED: no UDP-relay data phase in this run to judge its speed by" "$c"
+    elif [ $(( r * RESTART_FACTOR )) -ge "$ref" ]; then ok "$c: ${r} KiB/s, within a factor of $RESTART_FACTOR of this run's UDP relay (${ref} KiB/s)"
+    else bad "$c: ${r} KiB/s, under 1/$RESTART_FACTOR of this run's UDP relay (${ref} KiB/s): the stream path got slower" "$c"; fi
+  done
 fi
 
 echo | tee -a "$EVID/summary.txt"
