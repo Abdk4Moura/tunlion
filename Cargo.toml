@@ -180,15 +180,21 @@ opt-level = "z"
 # the closed ICE transport, holding the DTLS, SCTP and ICE transports and
 # every socket (same test). webrtc's own dependencies (dtls, sctp, srtp,
 # data, interceptor and the rest) come with it from the fork, by path.
+# An eighth (branch fix/controlled-follows-nomination): a controlled agent
+# takes a better pair the controlling agent nominates later (RFC 8445
+# 8.1.1). It kept the first nomination for the session, so a CLI answering a
+# browser sent every byte over whichever pair the browser nominated first,
+# its TURN-over-TLS relay in turn-stream C12 on 7ad46f091 (0.6 MB/s), while
+# the browser had moved to its server-reflexive pair.
 # A seventh, in webrtc-util: an optional census hook, a token each UDP socket
 # Net binds holds for its life (filament-transport live::IceSocketToken).
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
-webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "941d740a6e8a120bcd6d547d005c5c1a0dc6cfc4" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "941d740a6e8a120bcd6d547d005c5c1a0dc6cfc4" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "941d740a6e8a120bcd6d547d005c5c1a0dc6cfc4" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "941d740a6e8a120bcd6d547d005c5c1a0dc6cfc4" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "941d740a6e8a120bcd6d547d005c5c1a0dc6cfc4" }
+webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "941d740a6e8a120bcd6d547d005c5c1a0dc6cfc4" }
