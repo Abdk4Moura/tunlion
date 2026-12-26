@@ -430,6 +430,20 @@ Remove work-macbook-pro
   credited), and a rewrite that is reverted before the next exchange, or a
   fork branch deleted after the fact, cannot be told apart from a transient
   gap and leaves no alert. The owner decides.
+- **Durability.** A served command never waits on the disk for its own
+  history entry. The entry is appended to the object log at once and made
+  durable by a batch writer at most 250 ms later (`HISTORY_SYNC_BATCH`), one
+  fsync for the batch, without the store's lock; the command's reply waits
+  for neither. An entry, and the chain head that counts it, leaves the device
+  only once it is durable: a device flushes any batched entry before it sends
+  objects or its own head. The accepted window: if the box
+  loses power (or the kernel dies) within 250 ms of a command, that command's
+  entry can be lost, and the chain resumes from the last durable entry (a
+  shorter chain, never a fork, so no peer raises a rewrite alert). A crash of
+  the daemon alone loses nothing: the kernel holds the write. Every object
+  that can change a decision (grants, revokes, freezes, enrolments) is still
+  durable before it is accepted. This follows the realism rule: an attacker
+  who can cut the power of the device being audited has it in hand already.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
