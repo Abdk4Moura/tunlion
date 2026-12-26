@@ -78,8 +78,8 @@ pub fn store_holds_key(store: &Store, token: &AuthKeyToken) -> bool {
         return false;
     }
     let Ok(public) = token.public_key() else { return false };
-    store.of_kind(Kind::AuthKey).chain(store.of_kind(Kind::OwnedKey)).any(|(_, r)| {
-        matches!(&r.object, Object::AuthKey { key_id, public: p, .. } | Object::OwnedKey { key_id, public: p, .. }
+    store.items_of_kind(Kind::AuthKey).chain(store.items_of_kind(Kind::OwnedKey)).any(|(_, o)| {
+        matches!(o, Object::AuthKey { key_id, public: p, .. } | Object::OwnedKey { key_id, public: p, .. }
             if *key_id == token.key_id && p[..] == public[..])
     })
 }
@@ -401,8 +401,8 @@ impl AuthKeySummary {
 fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySummary> {
     let mut out = Vec::new();
     let group_names = crate::access_store::group_display_names(store, engine);
-    for (_, s) in store.of_kind(Kind::AuthKey) {
-        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = &s.object else {
+    for (s, o) in store.items_of_kind(Kind::AuthKey) {
+        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = o else {
             continue;
         };
         let kid = key_id_str(key_id);
@@ -441,8 +441,8 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
         });
     }
     // Owned keys: one use, no groups; the admitted device is the engine's.
-    for (_, s) in store.of_kind(Kind::OwnedKey) {
-        let Object::OwnedKey { key_id, public, name, expires } = &s.object else { continue };
+    for (s, o) in store.items_of_kind(Kind::OwnedKey) {
+        let Object::OwnedKey { key_id, public, name, expires } = o else { continue };
         let kid = key_id_str(key_id);
         let creator_id = cred_id(&s.signer);
         let signer_live = engine.cred_ok(&tunlion_access::Signer::Credential(creator_id.clone()));
@@ -776,7 +776,7 @@ impl AdmitterState {
         let sig = v.get("sig").and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
         let signed = sig.is_some_and(|sig| {
             let msg = hello_signing_bytes(&key_id, &device);
-            ps.store().of_kind(Kind::AuthKey).chain(ps.store().of_kind(Kind::OwnedKey)).any(|(_, r)| match &r.object {
+            ps.store().items_of_kind(Kind::AuthKey).chain(ps.store().items_of_kind(Kind::OwnedKey)).any(|(_, o)| match o {
                 Object::AuthKey { key_id: k, public, .. } | Object::OwnedKey { key_id: k, public, .. } if *k == key_id => {
                     UnparsedPublicKey::new(&ED25519, public).verify(&msg, &sig).is_ok()
                 }
@@ -1125,7 +1125,7 @@ fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now:
     if !engine.key_until(&did).is_some_and(|until| until > now as i64) {
         return false;
     }
-    store.of_kind(Kind::AuthKey).any(|(_, s)| match &s.object {
+    store.items_of_kind(Kind::AuthKey).any(|(_, o)| match o {
         Object::AuthKey { key_id, ephemeral: true, .. } => engine
             .key_admitted(&key_id_str(key_id))
             .is_some_and(|a| a.iter().any(|(d, _)| *d == did)),
@@ -1143,8 +1143,8 @@ fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now:
 fn departure_recorded(engine: &Engine<'_>, store: &Store, member: &DeviceKey, device: &DeviceKey, heard: u64) -> bool {
     let did = device_id(device);
     let admitted = store
-        .of_kind(Kind::AuthKey)
-        .filter_map(|(_, s)| match &s.object {
+        .items_of_kind(Kind::AuthKey)
+        .filter_map(|(_, o)| match o {
             Object::AuthKey { key_id, ephemeral: true, .. } => engine
                 .key_admitted(&key_id_str(key_id))
                 .and_then(|a| a.into_iter().find(|(d, _)| *d == did).map(|(_, t)| t)),
@@ -1259,8 +1259,8 @@ pub fn due_ephemeral_departures(
             return Vec::new();
         }
         let mut due = Vec::new();
-        for (_, s) in store.of_kind(Kind::AuthKey) {
-            let Object::AuthKey { key_id, ephemeral: true, .. } = &s.object else { continue };
+        for (_, o) in store.items_of_kind(Kind::AuthKey) {
+            let Object::AuthKey { key_id, ephemeral: true, .. } = o else { continue };
             for (did, first) in e.key_admitted(&key_id_str(key_id)).unwrap_or_default() {
                 let Some(dk) = parse_device_id(&did) else { continue };
                 let last = last_seen
@@ -1319,7 +1319,7 @@ fn key_member_in(e: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) ->
     // Its groups now: its key's, as the group records leave them.
     let names = crate::access_store::group_display_names(store, e);
     let groups: BTreeSet<String> = e.groups(&did).iter().map(|g| crate::access_store::group_display_hex(&names, g)).collect();
-    let (key_id, ephemeral) = store.of_kind(Kind::AuthKey).find_map(|(_, s)| match &s.object {
+    let (key_id, ephemeral) = store.items_of_kind(Kind::AuthKey).find_map(|(_, o)| match o {
         Object::AuthKey { key_id, ephemeral, .. } => e
             .key_admitted(&key_id_str(key_id))
             .is_some_and(|a| a.iter().any(|(d, _)| *d == did))
@@ -1414,7 +1414,7 @@ pub fn lapsed_key_joined_devices(
             if e.key_until(&did).is_some_and(|until| until > now as i64) {
                 continue;
             }
-            let surplus = store.of_kind(Kind::AuthKey).any(|(_, s)| match &s.object {
+            let surplus = store.items_of_kind(Kind::AuthKey).any(|(_, o)| match o {
                 Object::AuthKey { key_id, .. } => e
                     .key_redemptions(&key_id_str(key_id))
                     .is_some_and(|r| r.iter().any(|(d, _, ok)| *d == did && !ok)),
@@ -1449,7 +1449,7 @@ mod tests {
     use ring::rand::SystemRandom;
     use std::fs;
     use std::path::PathBuf;
-    use tunlion_objects::{owner_fingerprint, CredKind, Credential};
+    use tunlion_objects::{owner_fingerprint, BatchItem, CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
 
     struct TempDir(PathBuf);
@@ -1813,6 +1813,45 @@ mod tests {
     /// fit, reassembles to the same objects, and still admits the device.
     /// Revert arm: return the ack unsplit in `split_redeem_ack` and the part
     /// assertions fail.
+    /// `join-key create --group <new>` signs the key and the group it makes
+    /// in one batch. Such a key is a key like any other: it is listed, its
+    /// hello verifies, a redemption against it is recorded and counts, and
+    /// the joiner is in the group by its name.
+    #[test]
+    fn a_key_signed_with_the_group_it_makes_admits_into_that_group() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j1_kp, j1) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let tok = AuthKeyToken::generate(&mesh.root).unwrap();
+        let fresh = [0x5a; 16];
+        let key = Object::AuthKey {
+            key_id: tok.key_id,
+            public: tok.public_key().unwrap(),
+            groups: vec![fresh],
+            uses: Some(1),
+            expires: 10_000,
+            ephemeral: true,
+        };
+        let batch = Object::Batch {
+            items: vec![
+                BatchItem { queued_by: adm, object: Object::GroupMake { group: fresh, name: "fresh-ci".into() } },
+                BatchItem { queued_by: adm, object: key },
+            ],
+        };
+        let d_adm = TempDir::new("adm-batched-key");
+        let mut ps = mesh.store(&d_adm.0);
+        ps.insert_signed(&sign_phrase(&mesh.phrase, batch)).unwrap();
+        assert!(store_holds_key(ps.store(), &tok), "the batched key is a key this store holds");
+        let listed = list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1000);
+        assert_eq!(listed.len(), 1, "the batched key is listed (members answer for it)");
+        let mut state = AdmitterState::default();
+        let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "c1", 1000);
+        assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+        let d_j1 = TempDir::new("j1-batched-key");
+        let (groups, _) = apply_redeem_ack(&d_j1.0, &j1, &root.unwrap(), &ack, 1001).unwrap();
+        assert_eq!(groups, vec!["fresh-ci".to_string()]);
+    }
+
     #[test]
     fn a_redeem_ack_larger_than_a_data_channel_splits_and_still_admits() {
         let (adm_kp, adm) = gen_ed25519();

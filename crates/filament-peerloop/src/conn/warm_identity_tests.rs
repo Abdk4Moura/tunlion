@@ -11763,6 +11763,11 @@ async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
         let mut l = linked_direct(pid, "mac", "uid-mac", FakeQuic::flowing());
         l.peer_daemon = true;
         l.identity_device_pub = key;
+        if key.is_some() {
+            // Its key proven on its own channel: the link answers.
+            l.identity_binding = BindingStrength::Proven;
+            l.identity_state = IdentityState::Resolved;
+        }
         l.trusted = false;
         l.expected_secret = None;
         l
@@ -11775,6 +11780,9 @@ async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
     let (old_pid, pid) = ("sid-old-ridden", "sid-new-ridden");
     conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
     conn.links.insert(pid.into(), link(pid, None));
+    // Both links answer: the session can finish on the earlier one.
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let (tx, _answers) = tokio::sync::mpsc::unbounded_channel();
     let session = crate::l2::warm_send::register(old_pid, &["t1".to_string()], tx);
     let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(&mut conn, &none, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
@@ -11792,6 +11800,9 @@ async fn a_superseded_link_a_session_rides_is_retired_when_the_session_ends() {
     let (old_pid, pid) = ("sid-old-exec", "sid-new-exec");
     conn.links.insert(old_pid.into(), link(old_pid, Some(key)));
     conn.links.insert(pid.into(), link(pid, None));
+    // Both links answer: the session can finish on the earlier one.
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
     let exec: std::collections::HashSet<String> = [old_pid.to_string()].into_iter().collect();
     let (_, crate::recv::dispatch::Superseded { retired, .. }) = admit_verified_fleet_hello(&mut conn, &exec, &mut Standing::default(), &mut Default::default(), pid, Some("mac".into()), [1u8; 32], key, u64::MAX)
         .expect("the replacement is admitted");
@@ -11815,6 +11826,7 @@ fn a_superseded_link_ends_only_where_its_sessions_are_read() {
     let end = body.find("\n}\n").expect("its body");
     assert!(body[..end].contains("DropReason::ReplacementProven"), "the retirement moved out of retire_quiet_superseded");
     assert!(body[..end].contains("ridden.contains(") && body[..end].contains("has_live_session("), "the session check left the decision");
+    assert!(body[..end].contains("conn.link_answers(&old)"), "a session keeps a superseded link that no longer answers");
 }
 
 /// A superseded daemon link kept for the session riding it keeps ONLY that
@@ -11999,4 +12011,49 @@ async fn a_link_carrying_a_fleet_binding_gets_no_dial_beside_it() {
             "proved={proved}: the session was replaced"
         );
     }
+}
+
+/// A superseded link is kept for its session only while it answers. Once its
+/// verdict leaves Up (the peer's daemon was stopped past the idle timeout and
+/// its link stopped answering, while the transport still reads open), it is
+/// retired, session or not: the session's bridge ends and the client
+/// reattaches over the proven replacement. Kept, the session sat on a link
+/// that would never answer again and never reattached (shell-exit S0/S1,
+/// pty-resume R1/R2; whether the replacement's proof came before or after
+/// the old link went Down decided it).
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_superseded_link_that_stops_answering_is_retired_though_a_session_rides_it() {
+    use crate::recv::dispatch::{retire_quiet_superseded, retire_superseded_daemon_links};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let link = |pid: &str, t: Arc<dyn Transport>| {
+        let mut l = direct_link(pid, "studio", "someone@studio", t);
+        l.peer_daemon = true;
+        l.identity_device_pub = Some(key);
+        l
+    };
+    let old_t = FlapQuic::healthy();
+    conn.links.insert("old-3".into(), link("old-3", old_t.clone()));
+    conn.links.insert("new-3".into(), link("new-3", FlapQuic::healthy()));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let ridden: std::collections::HashSet<String> = ["old-3".to_string()].into_iter().collect();
+    // Proven while the old link still answers: the session keeps it.
+    assert!(retire_superseded_daemon_links(&mut conn, "new-3", &key, &ridden).retired.is_empty());
+    assert!(retire_quiet_superseded(&mut conn, &ridden).is_empty(), "premise: kept while it answers");
+    // The old link stops answering; its transport still reads open.
+    old_t.acks_on.store(false, Ordering::Release);
+    let tid = conn.links["old-3"].transport_id;
+    let now = filament_transport::clock::now_ms() + 10_000;
+    conn.heartbeat.observe("old-3", tid, old_t.as_ref(), true, now);
+    assert_eq!(conn.link_liveness("old-3"), crate::link_manager::liveness::Liveness::Down, "premise: Down");
+    assert!(old_t.is_alive(), "premise: the transport still reads open");
+    assert_eq!(
+        retire_quiet_superseded(&mut conn, &ridden),
+        ["old-3"],
+        "a superseded link that stopped answering was kept for a session that can never finish on it"
+    );
+    assert!(!conn.links.contains_key("old-3"));
+    assert!(conn.links.contains_key("new-3"), "the replacement stays");
 }

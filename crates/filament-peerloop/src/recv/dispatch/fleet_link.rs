@@ -284,7 +284,8 @@ pub fn retire_superseded_daemon_links(
 /// THE list of what a superseded link keeps and what moves at the proof;
 /// returns whether it was marked (both links installed).
 ///
-/// Keeps, until no session rides it (`retire_quiet_superseded`):
+/// Keeps, until no session rides it or it stops answering
+/// (`retire_quiet_superseded`):
 /// - the link itself: its transport, peer connection and heartbeat verdict;
 /// - its L2 mux and every stream already on it (exec, shell, forward, mount);
 /// - a warm send registered on it, and a sync task on it (cancelled when the
@@ -322,8 +323,8 @@ pub fn supersede(conn: &mut Conn, old: &str, by: &str) -> bool {
     true
 }
 
-/// Retire each superseded daemon link that no session rides: make before
-/// break. The replacement already carries every new placement; a session
+/// Retire each superseded daemon link that no session rides, or that no
+/// longer answers: make before break. The replacement already carries every new placement; a session
 /// already riding the earlier link (a warm exec streaming its output, a
 /// shell, a warm send) finishes on it, and the link is retired once it ends.
 /// Retiring it at the proof cut such a session mid-stream ("link to 'boxa'
@@ -344,7 +345,10 @@ pub fn retire_quiet_superseded(conn: &mut Conn, ridden: &HashSet<String>) -> Vec
             conn.bump_link_epoch();
             continue;
         }
-        if ridden.contains(&old) || crate::l2::warm_send::has_live_session(&old) {
+        // Kept for a session only while it answers: a session can finish
+        // on a live link, never on one that stopped answering (its bridge
+        // must end so the client reattaches over the replacement).
+        if conn.link_answers(&old) && (ridden.contains(&old) || crate::l2::warm_send::has_live_session(&old)) {
             continue;
         }
         conn.resil.superseded.remove(&old);
