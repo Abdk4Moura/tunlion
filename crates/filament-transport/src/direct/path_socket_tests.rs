@@ -854,3 +854,38 @@ fn the_path_announce_goes_through_signaling_only_when_no_path_carries_it() {
     assert!(q.announced(&nonce, body, mac));
     assert_eq!(q.peers[j].relay.as_ref().map(|r| r.theirs), Some(ours));
 }
+
+/// An announce through signaling is taken, never answered by a round of
+/// probes and announces of our own. It ran one (`probe_round`), and while
+/// neither end had a carrying path each end's round owed an announce the
+/// other took and answered with a round: the two ends announced to each
+/// other as fast as signaling carried it, about four rounds a second (803
+/// in three minutes on slow-link gate S1 at 64 kbit/s), and every round
+/// put its challenges, size proofs and announces on the starved direct
+/// path, which filled the 8 s queue and never carried the bulk again.
+#[tokio::test]
+async fn an_announce_through_signaling_is_not_answered_by_a_round() {
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    std_sock.set_nonblocking(true).expect("nonblocking");
+    let sock = PathSocket::over(UdpSocket::new(std_sock).expect("socket")).expect("path socket");
+    let stable = addr("127.0.0.1:9");
+    let size: SessionSize = Arc::new(|| 1200);
+    sock.arm(stable, KEY, size);
+    {
+        let mut p = sock.paths.lock().expect("paths");
+        let i = p.index_of(stable).expect("armed");
+        p.peers[i].direct = Trust::default();
+        p.peers[i].owed.clear();
+        p.ours = vec![addr("10.0.0.5:7000")];
+    }
+    let mut body = vec![1u8];
+    body.extend_from_slice(&addr_bytes(addr("10.0.0.6:7000")));
+    sock.signaled_announce(&probe_with(CANDIDATES, &[7; NONCE_LEN], &body, &KEY));
+    assert!(
+        sock.signal_announces(stable).is_empty(),
+        "an announce through signaling was answered through signaling at once"
+    );
+    let p = sock.paths.lock().expect("paths");
+    let i = p.index_of(stable).expect("armed");
+    assert_eq!(p.peers[i].learned.len(), 1, "the announced address was not learned");
+}

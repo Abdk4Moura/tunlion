@@ -1535,28 +1535,29 @@ impl PathSocket {
 
     /// A path announce the peer sent through signaling: taken as an in-band
     /// one is (its MAC under a session key of this socket, a relayed
-    /// address made the relay path's candidate, direct addresses
-    /// challenged), and the session's paths probed at once. Anything else
+    /// address made the relay path's candidate, direct addresses learned),
+    /// and challenged by the session's next probe round, never answered at
+    /// once: while neither end has a carrying path, a round in answer owes
+    /// the peer an announce of ours, which it would answer the same way,
+    /// and the two ends would announce to each other, and probe their
+    /// starved paths, as fast as signaling carries it. Anything else
     /// (another kind of probe, a MAC under no key here) is ignored.
     pub(crate) fn signaled_announce(&self, bytes: &[u8]) {
         let Some((kind, nonce, body, mac)) = parse_probe_with(bytes) else { return };
-        let outs = {
+        let relayed = {
             let mut paths = self.paths.lock().expect("paths");
             match kind {
-                RELAYED => {
-                    if !paths.announced(&nonce, body, mac) {
-                        return;
-                    }
-                    Vec::new()
+                RELAYED => paths.announced(&nonce, body, mac),
+                CANDIDATES => {
+                    let _ = paths.learn_direct(&nonce, body, mac, Instant::now());
+                    false
                 }
-                CANDIDATES => paths.learn_direct(&nonce, body, mac, Instant::now()),
-                _ => return,
+                _ => false,
             }
         };
-        for out in outs {
-            self.send_probe(out);
+        if relayed {
+            self.reconcile_relays(self.our_relay().as_ref());
         }
-        self.probe_round();
     }
 
     /// Our allocation now, if a relay is kept warm and one is ready.
