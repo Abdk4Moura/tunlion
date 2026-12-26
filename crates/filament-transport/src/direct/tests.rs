@@ -2864,3 +2864,44 @@ async fn a_control_message_never_waits_for_a_data_streams_credit() {
     .await
     .expect("bounded");
 }
+
+/// A stream's every close follows its data, not only the first. An exec's
+/// end is two closes on one L2 stream: `exec-close` (the exit status) and
+/// then `l2-close`. The first close finished the stream and left the table,
+/// so the second took the control stream and overtook the data and the exit
+/// status still in flight: the peer dropped the pipe and the exec ended
+/// "without a delivered exit status" (exec-gates gateH, 1 MiB through cat).
+#[tokio::test]
+async fn every_close_of_a_stream_arrives_after_its_data() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_frame(0x8000_0001, i, &chunk).await.expect("data frame");
+        }
+        ours.send_control(&serde_json::json!({"type": "exec-close", "sid": 0x8000_0001u32, "code": 0})).await.expect("exit");
+        ours.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
+        let mut seen = Vec::new();
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(..) => seen.push("data"),
+                crate::net::Ev::Control(_, v) if v["type"] == "exec-close" => seen.push("exec-close"),
+                crate::net::Ev::Control(_, v) if v["type"] == "l2-close" => {
+                    seen.push("l2-close");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut want = vec!["data"; 8];
+        want.extend(["exec-close", "l2-close"]);
+        assert_eq!(seen, want, "a close overtook its stream's data or the close before it");
+    })
+    .await
+    .expect("the stream's data or closes never arrived");
+}
