@@ -57,6 +57,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use filament_transfer::Outgoing;
 use filament_transport::direct;
 use filament_transport::net;
+
+/// At most this many pre-auth control frames are held for a code-path link
+/// (`held_pre_auth`). A receiver sends a handful before it hears our confirm.
+const HELD_PRE_AUTH_MAX: usize = 32;
 use net::{Ev, Transport};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1066,6 +1070,15 @@ pub(crate) async fn send_cmd(
     // local / known-device sends; only after the ephemeral PAKE confirms for the
     // code path. The agreed secret is then DISCARDED (never stored).
     let mut pake_done = !use_code;
+    // Control frames a code-path link sent before our side of the ceremony
+    // confirmed, kept with their source and handed back to the loop when that
+    // link confirms. The receiver confirms first and sends its identity
+    // challenge at once, over the data channel, while our confirm still
+    // travels through signaling: dropped, that challenge went unanswered and
+    // the receiver held our offer for its whole identity grace (8 s). The
+    // receiver holds a pre-auth file-offer the same way. Bounded; frames from
+    // any other link are discarded at the confirm.
+    let mut held_pre_auth: Vec<(String, net::SourceId, serde_json::Value)> = Vec::new();
     // Interop / downgrade: a code-path peer that never runs the v2 ceremony is on
     // an older build. Once the channel is up, give the ceremony a bounded budget;
     // if it doesn't confirm, fail LOUDLY ("update to transfer securely") rather
@@ -1931,7 +1944,7 @@ pub(crate) async fn send_cmd(
         // UID a later room member advertises. A replacement needs a fresh code.
         if use_code {
             match &ev {
-                Ev::Control(pid, _)
+                Ev::Control(pid, v)
                     if !code_peer_event_allowed(
                         use_code,
                         pake_done,
@@ -1940,6 +1953,15 @@ pub(crate) async fn send_cmd(
                         CodePeerEvent::Control,
                     ) =>
                 {
+                    if !pake_done && held_pre_auth.len() < HELD_PRE_AUTH_MAX {
+                        if let Some(source) = event_source {
+                            ui::debug(&format!(
+                                "send: holding a pre-auth {} from {pid} until its ceremony confirms",
+                                v["type"].as_str().unwrap_or("?")
+                            ));
+                            held_pre_auth.push((pid.clone(), source, v.clone()));
+                        }
+                    }
                     continue
                 }
                 Ev::ChannelReady(pid, _)
@@ -2448,6 +2470,19 @@ pub(crate) async fn send_cmd(
                                         // the ChannelReady handler ignores a non-active
                                         // pid, so this must follow the claim above.
                                         conn.rearm_channel_ready(&from, promo);
+                                        // The frames this link sent before the confirm,
+                                        // in order, through the exact-source gate again:
+                                        // a frame from a link replaced since is dropped
+                                        // there.
+                                        for (pid, source, v) in held_pre_auth.drain(..) {
+                                            if pid == from {
+                                                let _ = tx.send(Ev::Sourced {
+                                                    pid: pid.clone(),
+                                                    source,
+                                                    inner: Box::new(Ev::Control(pid, v)),
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             }
