@@ -236,7 +236,14 @@ else
   bad "L2 reads: $reads in ${WINDOW_SECS}s at rest"
 fi
 
+# The gate network's UDP drops (its own namespace's /proc/net/snmp): a
+# datagram a daemon's socket had no room for is a QUIC packet lost, and a
+# lost packet is a retransmission one probe timeout later (about 2 RTT).
+udp_drops() {
+  awk '/^Udp:/ { if (!h) { for (i = 2; i <= NF; i++) n[i] = $i; h = 1 } else { for (i = 2; i <= NF; i++) if (n[i] ~ /InErrors|RcvbufErrors|SndbufErrors/) printf "%s=%s ", n[i], $i } }' /proc/net/snmp
+}
 # ----------------------------------------------------------------------- L3 --
+echo "## udp drops before L3: $(udp_drops)"
 rtt_int=$(python3 -c "print(round(float('$rtt')))")
 exec_budget=$((2 * rtt_int + 50))
 # While the warm execs run, a sampler records every 10 ms what a spike would
@@ -418,7 +425,9 @@ else
   bad "L3 exec: ${over} of ${CALLS} warm execs over ${exec_budget} ms (2 RTT + 50), ${fails} failed: ${times[*]}"
 fi
 
+echo "## udp drops after L3: $(udp_drops)"
 # ----------------------------------------------------------------------- L4 --
+echo "## udp drops before L4: $(udp_drops)"
 echo_budget=$((rtt_int + 20))
 eout=$(ECHO_PROBE_WINDOWS="$WORK/echo.windows" TUNLION_TEST_LATMARK=1 timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
 echo "## keystroke echo over a warm shell (ms): $eout"
@@ -457,6 +466,7 @@ else
   bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + 20) or not echoed: $eout"
 fi
 
+echo "## udp drops after L4: $(udp_drops)"
 # ----------------------------------------------------------------- L5, L6 --
 # L5: a warm shell running a command that prints nothing until it is typed to
 # opens (the open is the acceptor's ack, not the command's first output).
@@ -511,6 +521,7 @@ else
 fi
 
 # ---------------------------------------------------------------------- L10 --
+echo "## udp drops before L10: $(udp_drops)"
 # A slow disk is not a slow exec. After the shells (L4-L6), so the stalled
 # writes it leaves behind (gossip of its execs' records, applied at 300 ms an
 # fsync) land on no latency gate; before L7, which freezes m1. Every fsync of both members' access stores
@@ -565,6 +576,7 @@ else
   bad "L10 slow disk: ${stall_over} of ${CALLS} warm execs over ${exec_budget} ms with every store fsync stalled 300 ms, ${stall_fails} failed: ${stall_times[*]}"
 fi
 
+echo "## udp drops after L10: $(udp_drops)"
 # ----------------------------------------------------------------------- L7 --
 # Removed means refused: the moment an access change made on a device by
 # another process returns (the owner freezing m1, on the owner's device), the
