@@ -298,6 +298,20 @@ pub(crate) fn loop_charged_ms() -> u64 {
     })
 }
 
+/// Whether a simulated daemon's loop is being polled on this thread: its time
+/// is the sim clock's, and nothing the host's scheduler decides (a thread's
+/// CPU time) is an input to it.
+pub(crate) fn in_sim_loop() -> bool {
+    #[cfg(feature = "sim")]
+    {
+        SIM_LOOP_SCOPE.with(|cell| cell.borrow().is_some())
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        false
+    }
+}
+
 /// A future that marks every poll of `inner` as "the daemon loop is running on
 /// this thread" for [`charge_blocking_ms`]. Tasks `inner` spawns are separate
 /// tasks and are not inside the scope.

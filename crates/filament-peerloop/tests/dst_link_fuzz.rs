@@ -473,7 +473,6 @@ fn build_plan(seq: &Sequence) -> Result<Plan, String> {
             });
         }
     }
-    let inbox_tag = format!("linkfuzz-{}", seq.sim_seed);
     let mut auto_execs = Vec::new();
     for (i, cp) in checkpoints.iter().enumerate() {
         if !cp.reach || cp.not_up {
@@ -536,7 +535,6 @@ fn build_plan(seq: &Sequence) -> Result<Plan, String> {
         list_warm_queries,
         exec_queries,
         sends,
-        inbox_tag,
         reach: true,
         fleet: true,
         fleet_primary: Some(NAMES[0].to_string()),
@@ -1051,12 +1049,6 @@ fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn clean_inboxes(seq: &Sequence) {
-    for name in NAMES {
-        let dir = format!("/tmp/sim-send-inbox-linkfuzz-{}-{name}", seq.sim_seed);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
 
 #[test]
 fn link_lifecycle_fuzz() {
@@ -1130,7 +1122,6 @@ fn link_lifecycle_fuzz() {
                 eprintln!("LINKFUZZ_ERROR root_seed={root} case={idx} sim_seed={} reason={e}", seq.sim_seed);
             }
         }
-        clean_inboxes(&seq);
     }
     let elapsed_ms = started.elapsed().as_millis();
     println!("link fuzz: {} seeds checked", passed + failed);
@@ -1200,7 +1191,6 @@ fn link_lifecycle_exhaustive_small_depth() {
     let seqs = exhaustive_sequences(depth, 0x5eed_0000);
     let mut failed = 0usize;
     for (i, seq) in seqs.iter().enumerate() {
-        clean_inboxes(seq);
         let first = replay(seq, &format!("exhaustive #{i}"));
         if let Outcome::Fail { verdicts, trace_hash, .. } = first {
             failed += 1;
@@ -1216,7 +1206,6 @@ fn link_lifecycle_exhaustive_small_depth() {
             );
             eprintln!("{line}");
         }
-        clean_inboxes(seq);
     }
     println!("link fuzz exhaustive: {} sequences checked", seqs.len());
     println!("LINKFUZZ_EXHAUSTIVE_SUMMARY depth={depth} cases={} failed={failed}", seqs.len());

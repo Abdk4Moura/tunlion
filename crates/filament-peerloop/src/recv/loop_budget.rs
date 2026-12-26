@@ -118,6 +118,18 @@ impl Exceeded {
 
 const NO_EVENT: &str = "none";
 
+/// The loop thread's CPU time as the budget reads it ([`thread_cpu`]), none
+/// on a simulated daemon's loop: there every duration the budget judges is
+/// sim time, and the host's CPU time is not a sim input. Read there, it put
+/// `cpu_ms=7` in one run's report and `cpu_ms=8` in its replay, so a
+/// loop-budget finding never replayed bit-exact on a loaded host.
+fn loop_thread_cpu() -> Option<Duration> {
+    if crate::sim_rt::in_sim_loop() {
+        return None;
+    }
+    thread_cpu()
+}
+
 /// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID` on Linux and macOS,
 /// `GetThreadTimes` kernel plus user time on Windows). Without it a Windows
 /// report could not say whether an over-budget pass was the loop working or
@@ -369,7 +381,7 @@ impl IterationBudget {
             self.sim_charge_at_open = crate::sim_rt::loop_charged_ms();
         }
         self.open = Some((self.now(), phase, paused_before));
-        self.open_cpu = thread_cpu().map(|c| (std::thread::current().id(), c));
+        self.open_cpu = loop_thread_cpu().map(|c| (std::thread::current().id(), c));
     }
 
     /// The loop is about to wait for its next event: stop counting.
@@ -404,7 +416,7 @@ impl IterationBudget {
             self.busy += took;
             // The thread's own CPU time over the stretch: measurable when it
             // ended on the thread it started on.
-            let ran = match (self.open_cpu.take(), thread_cpu()) {
+            let ran = match (self.open_cpu.take(), loop_thread_cpu()) {
                 (Some((thread, at)), Some(now)) if thread == std::thread::current().id() => Some(now.saturating_sub(at)),
                 _ => None,
             };
@@ -670,6 +682,37 @@ mod tests {
         b.enter("handler");
         std::thread::sleep(SHORT + Duration::from_millis(50));
         b.finish_and_report(&log);
+    }
+
+    /// A simulated daemon's over-budget report is the same however much real
+    /// CPU its thread happened to burn (a loaded host, a slow runner): the
+    /// dst_fuzz_bench finding on seed 6340975404939724238 replayed with
+    /// `cpu_ms=8` where it ran with `cpu_ms=7`, and failed bit-exact replay.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_simulated_loops_report_does_not_read_the_host() {
+        let report = |burn_ms: u64| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(crate::sim_rt::LoopScoped::new(async move {
+                let mut b = IterationBudget::new(BUDGET, false, None);
+                b.event("Signal");
+                b.enter("handler");
+                let start = thread_cpu().expect("a thread CPU clock");
+                while thread_cpu().unwrap().saturating_sub(start) < Duration::from_millis(burn_ms) {
+                    std::hint::black_box(0u64);
+                }
+                // A blocking call charged to the loop, as the sim store charges its fsync.
+                assert!(crate::sim_rt::charge_blocking_ms(1_500));
+                b.finish().expect("1.5 s charged to the loop is over budget").line()
+            }))
+        };
+        let quiet = report(0);
+        assert_eq!(report(40), quiet, "the report read the host's CPU time");
+        assert!(quiet.starts_with("LOOP-BUDGET-EXCEEDED 1500 handler/Signal"), "{quiet}");
     }
 
     /// A pass that burns its budget on the loop's thread is loop work; one

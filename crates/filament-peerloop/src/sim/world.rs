@@ -101,6 +101,68 @@ pub struct SimOutcome {
     pub state_edges: BTreeSet<StateEdge>,
     pub state_transitions: Vec<StateTransition>,
     pub link_events: Vec<crate::sim::link_trace::LinkEvent>,
+    /// What this run put on the real disk (inboxes, access stores), kept
+    /// while the outcome is, so a test can read a stored file.
+    pub world_dir: Arc<WorldDir>,
+}
+
+/// The one directory a world run keeps on the real disk: its inboxes and its
+/// access stores, under a name no other run shares (this process, this run).
+/// The real disk is outside the simulation: a fixed path is shared by every
+/// world that names it, in this process and in any other test process on the
+/// host, and what one leaves there (a partial file, a removed inbox) changes
+/// what another logs, so the run does not replay. Inside the trace the
+/// directory reads as `<world>`, so two runs of one world log the same lines
+/// wherever their directories are. Removed when the last holder drops it.
+#[derive(Debug)]
+pub struct WorldDir {
+    path: std::path::PathBuf,
+}
+
+impl WorldDir {
+    fn new() -> Self {
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "tunlion-sim-{}-{}",
+            std::process::id(),
+            RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::create_dir_all(&path);
+        Self { path }
+    }
+
+    /// The directory itself.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// A node's receive inbox.
+    pub fn inbox(&self, node: &str) -> std::path::PathBuf {
+        self.path.join(format!("inbox-{node}"))
+    }
+
+    /// A node's config directory holding its access store.
+    fn access(&self, node: &str) -> std::path::PathBuf {
+        self.path.join(format!("access-{node}"))
+    }
+
+    /// `line` as the trace records it: this directory as `<world>`.
+    fn canonical(&self, line: &str) -> String {
+        line.replace(&*self.path.to_string_lossy(), "<world>")
+    }
+}
+
+impl Default for WorldDir {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WorldDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// The overlay routes one node holds at one moment: the names of the peers the
@@ -152,10 +214,6 @@ pub struct SimConfig {
     /// with `identity-expose`), with the production checks. Off, the sim
     /// identity issues no challenge, as before.
     pub identity_proofs: bool,
-    /// With `sends`: names this world's inboxes, so two worlds that send
-    /// files can run at once (`/tmp/sim-send-inbox-<tag>-<node>`). Empty is
-    /// `/tmp/sim-send-inbox-<node>`.
-    pub inbox_tag: String,
     /// `exec` / warm-ping probes `(node, peer, at_ms)` routed via `warm_link_for`.
     pub exec_queries: Vec<(String, String, u64)>,
     /// `list-warm` status queries `(node, at_ms)` routed via `handle_list_warm`.
@@ -224,6 +282,7 @@ struct CapturingLog {
     node: String,
     sink: Arc<Mutex<Vec<SimTraceEntry>>>,
     quiet_logs: bool,
+    world: Arc<WorldDir>,
 }
 
 impl LogSink for CapturingLog {
@@ -267,7 +326,7 @@ impl CapturingLog {
         g.push(SimTraceEntry {
             at_ms: clock::now_ms(),
             node: self.node.clone(),
-            message: format!("[{level}] {line}"),
+            message: format!("[{level}] {}", self.world.canonical(line)),
         });
     }
 }
@@ -1000,19 +1059,6 @@ impl RecvDaemon for SimDaemon {
     fn request_reload(&mut self) {}
 }
 
-/// A node's receive inbox. A world that sends files has its own, which it
-/// empties at start: worlds run side by side in one test process, and one
-/// that removes an inbox another is using changes what that one logs.
-fn sim_inbox(node: &str, sends: bool, tag: &str) -> PathBuf {
-    if sends && tag.is_empty() {
-        PathBuf::from(format!("/tmp/sim-send-inbox-{node}"))
-    } else if sends {
-        PathBuf::from(format!("/tmp/sim-send-inbox-{tag}-{node}"))
-    } else {
-        PathBuf::from(format!("/tmp/sim-inbox-{node}"))
-    }
-}
-
 struct RunningNode {
     spec: NodeSpec,
     engine: Option<Engine<DriverOutcome<Result<()>>>>,
@@ -1049,14 +1095,12 @@ fn build_recv_env(spec: &NodeSpec, pid: u32, announced: &str) -> RecvEnv {
 /// fleet membership.
 #[derive(Clone, Default)]
 struct NodeState {
-    /// The world sends files (`SimConfig::sends`): its own inboxes.
-    sends: bool,
+    /// This run's directory on the real disk.
+    world: Arc<WorldDir>,
     stores: Arc<Mutex<BTreeMap<String, Arc<SimStore>>>>,
     fleet: Option<Arc<SimFleet>>,
     /// `SimConfig::identity_proofs`.
     identity_proofs: bool,
-    /// `SimConfig::inbox_tag`.
-    inbox_tag: String,
     /// Per node, the config directory holding its access store.
     access_dirs: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
     /// The overlay control plane's endpoints (`SimConfig::l3`).
@@ -1092,12 +1136,7 @@ impl NodeState {
         if let Some(d) = dirs.get(node) {
             return Some(d.clone());
         }
-        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tunlion-sim-access-{}-{}-{node}",
-            std::process::id(),
-            RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let dir = self.world.access(node);
         let built = (|| -> anyhow::Result<()> {
             use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Object, Signed, Target, Verb};
             std::fs::create_dir_all(&dir)?;
@@ -1272,6 +1311,7 @@ fn spawn_daemon(
         node: spec.name.clone(),
         sink: logs,
         quiet_logs,
+        world: state.world.clone(),
     });
     let host: Arc<dyn HostServices> = Arc::new(SimHost {
         peers: spec.peers.clone(),
@@ -1311,7 +1351,7 @@ fn spawn_daemon(
         Arc::new(crate::present::NoScreen),
         env,
     );
-    let dir = sim_inbox(&spec.name, state.sends, &state.inbox_tag);
+    let dir = state.world.inbox(&spec.name);
     let cancel = Cancellation::default();
     // Every poll of the daemon future is "the loop is running" for the
     // blocking-time charge (sim_rt::LoopScoped).
@@ -1663,9 +1703,8 @@ impl SimWorld {
                 net.set_half_open_on_restart(true);
             }
             let node_state = NodeState {
-                sends: !config.sends.is_empty(),
+                world: Arc::new(WorldDir::new()),
                 identity_proofs: config.identity_proofs,
-                inbox_tag: config.inbox_tag.clone(),
                 stores: Default::default(),
                 access_dirs: Default::default(),
                 meshes: (config.fleet && config.l3).then(Default::default),
@@ -1703,14 +1742,6 @@ impl SimWorld {
                     if let Some(m) = f.member(name) {
                         store.seed_record(name, m.device_pub());
                     }
-                }
-            }
-            // A world that sends files starts with empty inboxes: a partial
-            // or a stored file from an earlier run would be resumed or
-            // renamed around, and the run would not replay.
-            if !config.sends.is_empty() {
-                for n in &config.nodes {
-                    let _ = std::fs::remove_dir_all(sim_inbox(&n.name, true, &config.inbox_tag));
                 }
             }
             let logs = Arc::new(Mutex::new(Vec::<SimTraceEntry>::new()));
@@ -2145,11 +2176,6 @@ impl SimWorld {
                     }
                 }
             }
-            // The access stores live on the real disk: this run's own
-            // directories, gone with it.
-            for dir in node_state.access_dirs.lock().unwrap_or_else(|e| e.into_inner()).values() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
             let budget_violations: Vec<String> = events
                 .iter()
                 .filter(|e| e.message.contains("LOOP-BUDGET-EXCEEDED"))
@@ -2176,6 +2202,7 @@ impl SimWorld {
                 state_edges,
                 state_transitions,
                 link_events: crate::sim::link_trace::take(),
+                world_dir: node_state.world.clone(),
             }
         })
     }
