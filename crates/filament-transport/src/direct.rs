@@ -690,6 +690,22 @@ fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
 #[inline]
 fn quic_mark(_what: &str, _lane: &str, _payload: &[u8]) {}
 
+/// Test-hooks (`TUNLION_TEST_LATMARK`): marks a keystroke-sized data frame
+/// (at most 64 bytes) where QUIC takes it and where the reader hands it on,
+/// so a keystroke's echo splits into the same parts an exec's frames do.
+#[cfg(feature = "test-hooks")]
+fn quic_mark_data(what: &str, sid: u32, len: usize) {
+    if len > 64 || std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+        return;
+    }
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+    eprintln!("LATMARK {us} {} exec {what} sid={sid} len={len}", std::process::id());
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn quic_mark_data(_what: &str, _sid: u32, _len: usize) {}
+
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
@@ -868,6 +884,7 @@ impl DirectTransport {
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_total_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
+        quic_mark_data("quic-send-start-data", sid, payload.len());
         let mut s = self.lock_send(frame_lane(true, self.lanes), KIND_DATA).await?;
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1525,6 +1542,7 @@ fn reader_task(
                         last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                         data_heard.store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                         let sid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                        quic_mark_data("quic-recv-data", sid, body.len() - 12);
                         let offset = u64::from_be_bytes([
                             body[4], body[5], body[6], body[7],
                             body[8], body[9], body[10], body[11],

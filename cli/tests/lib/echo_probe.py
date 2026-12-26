@@ -81,11 +81,17 @@ MARKERS = [m for m in CANDIDATES if m not in prompt]
 if n > len(MARKERS):
     print(json.dumps({"error": f"the remote prompt leaves {len(MARKERS)} marker characters for {n} keystrokes", "seen": prompt.decode(errors="replace")})); sys.exit(1)
 lat = []
+# ECHO_PROBE_WINDOWS names a file each keystroke's wall-clock window goes
+# to ("i start_us end_us"), so a slow echo can be matched with the marks.
+windows = open(os.environ["ECHO_PROBE_WINDOWS"], "w") if os.environ.get("ECHO_PROBE_WINDOWS") else None
 for i in range(n):
     ch = MARKERS[i]
+    wall = time.time_ns() // 1000
     t = time.monotonic(); os.write(fd, ch)
     if read_until(ch, 10) is None:
         print(json.dumps({"error": f"keystroke {i} not echoed", "ms": lat})); sys.exit(1)
     lat.append(round((time.monotonic() - t) * 1000, 1))
+    if windows:
+        windows.write(f"{i + 1} {wall} {time.time_ns() // 1000}\n"); windows.flush()
 os.write(fd, b"\x15exit\r")
 print(json.dumps({"ms": lat}))

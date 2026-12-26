@@ -409,8 +409,34 @@ fi
 
 # ----------------------------------------------------------------------- L4 --
 echo_budget=$((rtt_int + 20))
-eout=$(timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
+eout=$(ECHO_PROBE_WINDOWS="$WORK/echo.windows" TUNLION_TEST_LATMARK=1 timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
 echo "## keystroke echo over a warm shell (ms): $eout"
+# Where each slow keystroke waited: both members' marks in its window.
+python3 - "$WORK" "$echo_budget" <<'PY' || true
+import os, sys
+w, budget = sys.argv[1], int(sys.argv[2])
+def marks(path):
+    out = []
+    try:
+        for line in open(path, errors="replace"):
+            if line.startswith("LATMARK "):
+                _, us, _, what = line.rstrip("\n").split(" ", 3)
+                out.append((int(us), what))
+    except OSError:
+        pass
+    return out
+m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+try:
+    rows = [tuple(int(x) for x in l.split()) for l in open(os.path.join(w, "echo.windows"))]
+except OSError:
+    rows = []
+for i, s, e in rows:
+    if (e - s) < budget * 1000:
+        continue
+    seen = [(us, "m1 " + what) for us, what in m1 if s <= us <= e] + [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
+    seen.sort()
+    print(f"## keystroke phases {i} total={(e - s) / 1000:.0f}ms: " + " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen)[:3000])
+PY
 if python3 -c "
 import json,sys
 d=json.loads(sys.argv[1]); ms=d.get('ms',[])
