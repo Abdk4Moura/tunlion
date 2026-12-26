@@ -72,6 +72,31 @@ struct QueuedControl {
 struct ControlWriter {
     transport: std::sync::Weak<dyn filament_transport::net::Transport>,
     tx: tokio::sync::mpsc::UnboundedSender<QueuedControl>,
+    /// Which writer task this entry is: a later writer for the same key
+    /// replaces it, and only its own task removes it.
+    id: u64,
+}
+
+/// A writer task's entry in the registry, owned by the task: removed when the
+/// task ends, however it ends (its channel closed, a failed write, or the
+/// runtime it runs on dropped with the task unfinished). The registry is
+/// process-wide (one writer per transport, whatever component sends), but an
+/// entry is a runtime's: its sender keeps the channel, and the channel keeps
+/// the writer task's waker and with it that runtime's driver. An entry that
+/// outlived its task kept a dropped runtime's epoll and eventfd open, two
+/// files for every simulated world.
+struct WriterEntry {
+    key: usize,
+    id: u64,
+}
+
+impl Drop for WriterEntry {
+    fn drop(&mut self) {
+        let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
+        if writers.get(&self.key).is_some_and(|w| w.id == self.id) {
+            writers.remove(&self.key);
+        }
+    }
 }
 
 static CONTROL_WRITERS: std::sync::OnceLock<
@@ -118,9 +143,13 @@ pub(crate) fn spawn_control_send(
         return;
     }
     let weak = Arc::downgrade(&t);
-    writers.insert(key, ControlWriter { transport: weak.clone(), tx });
+    static NEXT_WRITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_WRITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    writers.insert(key, ControlWriter { transport: weak.clone(), tx, id });
     drop(writers);
+    let entry = WriterEntry { key, id };
     tokio::spawn(async move {
+        let _entry = entry;
         'writer: while let Some(q) = rx.recv().await {
             let Some(t) = weak.upgrade() else { break };
             if t.send_control_wait(&q.msg).await.is_err() {
@@ -134,10 +163,6 @@ pub(crate) fn spawn_control_send(
                 }
                 break 'writer;
             }
-        }
-        let mut writers = control_writers().lock().unwrap_or_else(|e| e.into_inner());
-        if writers.get(&key).is_some_and(|w| w.tx.is_closed()) {
-            writers.remove(&key);
         }
     });
 }

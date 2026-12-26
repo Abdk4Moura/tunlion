@@ -1548,3 +1548,33 @@ fn a_world_run_beside_itself_replays_alike() {
     });
     assert_eq!(side_by_side, vec![alone; 3], "a world run beside itself logged differently");
 }
+
+/// A world gives back what it took from the process: after a warm-up run,
+/// ten more runs of a world with live links leave the open file count
+/// where it was. Every run used to keep its runtime's I/O driver open (an
+/// epoll and an eventfd, through a control writer the process-wide registry
+/// still held), so dst_fuzz_bench ran out of files after about 500 worlds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_world_run_leaves_no_file_open() {
+    let open = || std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count();
+    let mut fleet = fleet_config(3, vec![]);
+    fleet.duration_ms = 30_000;
+    fleet.identity_proofs = true;
+    fleet.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 1 << 20,
+        ..Default::default()
+    }];
+    for (name, cfg) in [("two nodes", two_node_config(7, 5_000)), ("a fleet that sends", fleet)] {
+        let _ = SimWorld::run(cfg.clone());
+        let before = open();
+        for _ in 0..10 {
+            let _ = SimWorld::run(cfg.clone());
+        }
+        let after = open();
+        assert!(after <= before, "{name}: 10 worlds left {} more files open ({before} -> {after})", after as i64 - before as i64);
+    }
+}
