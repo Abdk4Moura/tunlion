@@ -962,12 +962,16 @@ impl RecvLoop<'_> {
                         fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
                         // A device the owner cut redials until it is told why. Say so
                         // (the same refusal the cut itself sends) instead of dropping
-                        // it unexplained, which it can only read as a dead link.
+                        // it unexplained, which it can only read as a dead link. The
+                        // cut key is the one the hello's certificate names: the link
+                        // proved none, so a cut that looked for the key on the link
+                        // found nothing and the refusal went without the signed
+                        // objects that cut it, and the device never learnt it.
                         let cut_claimant = identity::DeviceCert::from_json(&v["cert"])
                             .map(|c| c.device_pub)
-                            .is_some_and(|k| access_cache.is_peer_cut(&k));
-                        if cut_claimant {
-                            conn.cut_link(&pid, None);
+                            .filter(|k| access_cache.is_peer_cut(k));
+                        if let Some(k) = cut_claimant {
+                            conn.cut_link(&pid, Some((&k, v["name"].as_str().unwrap_or(""))));
                         } else {
                             // Drop first: its close releases a sync task parked in a write.
                             conn.retire_link(&pid, crate::conn::DropReason::Refused);

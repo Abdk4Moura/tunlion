@@ -598,7 +598,9 @@
       "code": [
         "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::links_due_hello",
         "crates/filament-peerloop/src/access_store.rs::make_fingerprint_asking_msg",
-        "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs::answer_finished_access_syncs"
+        "crates/filament-peerloop/src/recv/dispatch/recv_loop.rs::answer_finished_access_syncs",
+        "crates/filament-peerloop/src/access_store.rs::cut_objects_for",
+        "crates/filament-peerloop/src/access_store.rs::cut_notice_takes"
       ],
       "guard": "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs::a_replacement_link_is_a_new_instance_and_a_gone_link_is_forgotten",
       "second_sources": [

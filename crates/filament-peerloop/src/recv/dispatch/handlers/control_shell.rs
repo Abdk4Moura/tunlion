@@ -486,7 +486,7 @@ impl RecvLoop<'_> {
         // verified insert), so this device knows its own standing and not only
         // that a link closed.
         if let Some(notice) = v.get("notice").filter(|n| n.is_object()) {
-            self.on_object_gossip(pid.clone(), notice.clone());
+            self.on_cut_notice(pid.clone(), notice.clone());
         }
         let RecvLoop {
             ref log,

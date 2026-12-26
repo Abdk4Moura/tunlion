@@ -2994,14 +2994,10 @@ fn insert_needs(
     needs
 }
 
-/// What a peer in `scope` is shown at `now` (`0` skips the retention cut):
-/// what the scope lets it see ([`object_visible_to_scope`]), and of that only
-/// what it can hold. An object is shown only with everything its insert check
-/// needs ([`insert_needs`]): a peer shown an object it must refuse can never
-/// reach our fingerprint, so anti-entropy goes round for ever and a change it
-/// applied is never confirmed by its fingerprint equalling ours.
-pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPeerScope, now: u64) -> BTreeSet<Hash> {
-    let retained = (scope == GossipPeerScope::OwnerEnrolled).then(|| history_within_retention(store, now));
+/// The store indexed for [`insert_needs`]: each credential object by the key
+/// it names, each key record by its id. Pure.
+#[allow(clippy::type_complexity)]
+fn insert_need_index(store: &Store) -> (BTreeMap<&PublicKey, Vec<Hash>>, BTreeMap<KeyId, Vec<Hash>>) {
     let mut creds: BTreeMap<&PublicKey, Vec<Hash>> = BTreeMap::new();
     let mut records: BTreeMap<KeyId, Vec<Hash>> = BTreeMap::new();
     for (h, s) in store.iter() {
@@ -3019,6 +3015,18 @@ pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPe
             _ => {}
         }
     }
+    (creds, records)
+}
+
+/// What a peer in `scope` is shown at `now` (`0` skips the retention cut):
+/// what the scope lets it see ([`object_visible_to_scope`]), and of that only
+/// what it can hold. An object is shown only with everything its insert check
+/// needs ([`insert_needs`]): a peer shown an object it must refuse can never
+/// reach our fingerprint, so anti-entropy goes round for ever and a change it
+/// applied is never confirmed by its fingerprint equalling ours.
+pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPeerScope, now: u64) -> BTreeSet<Hash> {
+    let retained = (scope == GossipPeerScope::OwnerEnrolled).then(|| history_within_retention(store, now));
+    let (creds, records) = insert_need_index(store);
     let mut shown: BTreeSet<Hash> = store
         .iter()
         .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
@@ -4213,31 +4221,135 @@ pub fn check_peer_admitted(
 
 /// The signed objects that cut `device`, encoded for a gossip `objs` message:
 /// each `Remove` or `Freeze` naming it (alone or inside a batch), and the
-/// `Unfreeze` of any of those freezes. What a member tells a cut device before
-/// it refuses it, so the device learns its own standing from signed state
-/// rather than from a closed link. Pure over the store.
+/// `Unfreeze` of any of those freezes, each after what the device needs to
+/// take it ([`with_insert_needs`]): the credential that signed it, which the
+/// device has not seen when it was made an owner key while the device was
+/// away. What a member tells a cut device before it refuses it, so the device
+/// learns its own standing from signed state rather than from a closed link.
+/// Pure over the store.
 pub fn cut_objects_for(store: &Store, device: &DeviceKey) -> Vec<Vec<u8>> {
     let names = |o: &Object| match o {
         Object::Remove { device: d } | Object::Freeze { device: d } => d == device,
         _ => false,
     };
     let mut hashes: Vec<Hash> = Vec::new();
-    let mut out: Vec<Vec<u8>> = Vec::new();
     for (h, s) in store.iter() {
         let hit = names(&s.object)
             || matches!(&s.object, Object::Batch { items } if items.iter().any(|i| names(&i.object)));
         if hit {
             hashes.push(*h);
-            out.push(s.encode());
         }
     }
-    for (_, s) in store.iter() {
-        if matches!(&s.object, Object::Unfreeze { freeze } if hashes.contains(freeze)) {
-            out.push(s.encode());
-        }
-    }
+    let unfreezes: Vec<Hash> = store
+        .iter()
+        .filter(|(_, s)| matches!(&s.object, Object::Unfreeze { freeze } if hashes.contains(freeze)))
+        .map(|(h, _)| *h)
+        .collect();
+    hashes.extend(unfreezes);
+    let mut out: Vec<Vec<u8>> =
+        with_insert_needs(store, &hashes).iter().filter_map(|h| store.get(h)).map(Signed::encode).collect();
     out.truncate(MAX_GOSSIP_OBJECTS_PER_MSG);
     out
+}
+
+/// `hashes` with, before each, the held objects its insert check needs
+/// ([`insert_needs`]: of each set of alternatives, the first that can itself
+/// be taken), and theirs in turn, each once. The genesis is never added:
+/// every store of the mesh is built on it. An alternative that leads back to
+/// itself (a credential declared by its own key needs itself) is passed over;
+/// an object none of whose alternatives can be taken is left out. Pure over
+/// the store.
+pub fn with_insert_needs(store: &Store, hashes: &[Hash]) -> Vec<Hash> {
+    struct Walk<'s> {
+        store: &'s Store,
+        creds: BTreeMap<&'s PublicKey, Vec<Hash>>,
+        records: BTreeMap<KeyId, Vec<Hash>>,
+        // Whether each object visited can be taken (its needs met).
+        done: BTreeMap<Hash, bool>,
+        path: BTreeSet<Hash>,
+        out: Vec<Hash>,
+    }
+    impl Walk<'_> {
+        fn visit(&mut self, h: Hash) -> bool {
+            if let Some(ok) = self.done.get(&h) {
+                return *ok;
+            }
+            if !self.path.insert(h) {
+                return false;
+            }
+            let ok = match self.store.get(&h) {
+                None => false,
+                Some(s) if matches!(s.object, Object::Genesis { .. }) => true,
+                Some(s) => {
+                    let needs = insert_needs(s, &self.creds, &self.records);
+                    let met = needs.iter().all(|alts| alts.iter().any(|a| self.visit(*a)));
+                    if met {
+                        self.out.push(h);
+                    }
+                    met
+                }
+            };
+            self.path.remove(&h);
+            self.done.insert(h, ok);
+            ok
+        }
+    }
+    let (creds, records) = insert_need_index(store);
+    let mut w = Walk { store, creds, records, done: BTreeMap::new(), path: BTreeSet::new(), out: Vec::new() };
+    for h in hashes {
+        w.visit(*h);
+    }
+    w.out
+}
+
+/// What this device takes from a cut notice ([`cert_revoked_frame`]),
+/// whoever carried it: each object that cuts `me` (a `Remove` or `Freeze`
+/// naming it, alone or in a batch, and the `Unfreeze` of such a freeze), and
+/// the credential objects in the notice that name their signers, and theirs
+/// in turn. The carrier is not what is trusted: the device that cut `me` may
+/// hold a key `me` has never seen (an owner key made while `me` was away),
+/// so its link reads as an outsider's, whose gossip gives no owner objects.
+/// Each object taken is still checked by the store's insert: its signature,
+/// and a signer whose credential chains to the mesh's genesis. Pure.
+pub fn cut_notice_takes<'a>(objects: &'a [Vec<u8>], me: &DeviceKey) -> Vec<&'a Vec<u8>> {
+    let read: Vec<(&Vec<u8>, Option<(Hash, Signed)>)> = objects
+        .iter()
+        .take(MAX_GOSSIP_OBJECTS_PER_MSG)
+        .map(|raw| (raw, Signed::decode(raw).ok().map(|s| (s.hash(), s))))
+        .collect();
+    let decoded: Vec<&(Hash, Signed)> = read.iter().filter_map(|(_, d)| d.as_ref()).collect();
+    let names_me = |o: &Object| matches!(o, Object::Remove { device } | Object::Freeze { device } if device == me);
+    let cuts: Vec<Hash> = decoded
+        .iter()
+        .filter(|(_, s)| names_me(&s.object) || matches!(&s.object, Object::Batch { items } if items.iter().any(|i| names_me(&i.object))))
+        .map(|(h, _)| *h)
+        .collect();
+    let mut taken: BTreeSet<Hash> = cuts.iter().copied().collect();
+    taken.extend(
+        decoded
+            .iter()
+            .filter(|(_, s)| matches!(&s.object, Object::Unfreeze { freeze } if cuts.contains(freeze)))
+            .map(|(h, _)| *h),
+    );
+    loop {
+        let signers: BTreeSet<&PublicKey> =
+            decoded.iter().filter(|(h, _)| taken.contains(h)).map(|(_, s)| &s.signer).collect();
+        let more: Vec<Hash> = decoded
+            .iter()
+            .filter(|(h, s)| {
+                !taken.contains(h) && matches!(&s.object, Object::CredAdd { cred } if signers.contains(&cred.key))
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        taken.extend(more);
+    }
+    read.iter()
+        .filter(|(_, d)| d.as_ref().is_some_and(|(h, _)| taken.contains(h)))
+        .map(|(raw, _)| *raw)
+        .collect()
 }
 
 /// The `link-revoked` refusal a member sends a device it cut: the reason, and
@@ -5658,6 +5770,51 @@ impl PersistentAccessStore {
         (audit, changed)
     }
 
+    /// Append objects just inserted into the in-memory store to the log, and
+    /// what a new object changes beside it.
+    fn persist_inserted(&mut self, inserted: &[Hash]) -> Result<()> {
+        if inserted.is_empty() {
+            return Ok(());
+        }
+        let frames: Vec<Vec<u8>> = inserted.iter().filter_map(|h| self.store.get(h).map(|s| s.encode())).collect();
+        let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
+        self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
+        if self.loaded_log_ino.is_none() {
+            self.loaded_log_ino = file_ino(&self.objects_path);
+        }
+        self.cached_store = Arc::new(self.store.clone());
+        self.revision = self.revision.saturating_add(1);
+        self.note_redeem_sights(inserted)?;
+        self.retire_pairings_of_new_enrols(inserted)?;
+        Ok(())
+    }
+
+    /// Record what a cut notice gives this device ([`cut_notice_takes`]),
+    /// each object checked by the store's insert. Nothing is answered: the
+    /// link that carried it is closing. Same shape as
+    /// [`Self::apply_gossip_verified`], so the receive loop publishes alike.
+    pub fn apply_cut_notice(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        msg: GossipMsg,
+    ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        let mut step = GossipStep::default();
+        let (Some(me), GossipMsg::Objects { root, objects }) = (self_key, msg) else {
+            return Ok((step, None, false));
+        };
+        if root != *self.store.root() {
+            return Ok((step, None, false));
+        }
+        let before: BTreeSet<Hash> = self.store.iter().map(|(h, _)| *h).collect();
+        let refs: Vec<&[u8]> = cut_notice_takes(&objects, me).into_iter().map(|b| b.as_slice()).collect();
+        step.refused = self.store.insert_many(&refs, self.verifier.as_ref());
+        step.inserted = self.store.iter().map(|(h, _)| *h).filter(|h| !before.contains(h)).collect();
+        self.persist_inserted(&step.inserted)?;
+        Ok((step, None, false))
+    }
+
     fn apply_gossip_unlocked(
         &mut self,
         self_key: Option<&DeviceKey>,
@@ -5675,23 +5832,7 @@ impl PersistentAccessStore {
             now,
         );
 
-        if !step.inserted.is_empty() {
-            let frames: Vec<Vec<u8>> = step
-                .inserted
-                .iter()
-                .filter_map(|h| self.store.get(h).map(|s| s.encode()))
-                .collect();
-            let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
-            self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
-            if self.loaded_log_ino.is_none() {
-                self.loaded_log_ino = file_ino(&self.objects_path);
-            }
-            self.cached_store = Arc::new(self.store.clone());
-            self.revision = self.revision.saturating_add(1);
-            let inserted = step.inserted.clone();
-            self.note_redeem_sights(&inserted)?;
-            self.retire_pairings_of_new_enrols(&inserted)?;
-        }
+        self.persist_inserted(&step.inserted)?;
 
         let mut audit = None;
         if scope == GossipPeerScope::OwnerEnrolled && step.exchange_valid {
@@ -9772,6 +9913,81 @@ mod tests {
         assert_eq!(decode(cut_objects_for(ps.store(), &a)), vec![Object::Freeze { device: a }]);
         assert_eq!(decode(cut_objects_for(ps.store(), &b)), vec![Object::Remove { device: b }]);
         assert!(cut_objects_for(ps.store(), &me).is_empty(), "a device in good standing is told nothing");
+    }
+
+    /// mesh-matrix fuzz: setup b, code_join c, offline b, owner_add c, remove
+    /// b, online b. c became an owner-key device while b was away and removed
+    /// b with that new credential, so b's store holds neither c's credential
+    /// nor c's device. The notice c sends before it refuses b must be one b
+    /// can take: b records it and reads its own standing as removed.
+    #[test]
+    fn a_cut_notice_signed_by_a_credential_the_device_never_saw_is_taken() {
+        let (dir_c, dir_b) = (TempDir::new("notice-c"), TempDir::new("notice-b"));
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (b_owner, b_owner_pub) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let (_, c_old) = gen_ed25519();
+        let (_, c) = gen_ed25519();
+        let cred = |pk: [u8; 32], on: [u8; 32], l: &str| Credential {
+            kind: CredKind::Device, key: PublicKey::ed25519(pk), label: l.into(), held_on: Some(on),
+        };
+        // c's owner key, declared by the phrase and by itself, with its own
+        // declaration first in the store's order: the first credential object
+        // naming the Remove's signer then names itself as its own need, a
+        // cycle the notice must end (it overflowed the daemon's stack).
+        let (c_owner, c_owner_pub, by_phrase, by_itself) = loop {
+            let (kp, pk) = gen_ed25519();
+            let p = sign_phrase(&phrase, Object::CredAdd { cred: cred(pk, c, "primary-device") });
+            let s = sign_ed(&kp, Object::CredAdd { cred: cred(pk, c, "primary-device") });
+            if s.hash() < p.hash() {
+                break (kp, pk, p, s);
+            }
+        };
+        // What b held when it went offline: the mesh it set up and c joined by code.
+        let before = vec![
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: b, until: None, name: Some("dev-b".into()) }),
+            sign_phrase(&phrase, Object::CredAdd { cred: cred(b_owner_pub, b, "dev-b") }),
+            sign_ed(&b_owner, Object::Enrol { device: c_old, until: None, name: Some("dev-c".into()) }),
+        ];
+        // What c added while b was away: its owner key with the phrase, its
+        // device under that key, and b's removal signed by it.
+        let after = vec![
+            sign_phrase(&phrase, Object::Enrol { device: c, until: None, name: Some("dev-c".into()) }),
+            by_phrase,
+            by_itself,
+            sign_ed(&c_owner, Object::Remove { device: b }),
+        ];
+        let mut pc = PersistentAccessStore::open(&dir_c.0).unwrap();
+        let mut pb = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for ps in [&mut pc, &mut pb] {
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        }
+        for o in before.iter().chain(&after) {
+            pc.insert_signed(o).unwrap();
+        }
+        for o in &before {
+            pb.insert_signed(o).unwrap();
+        }
+        let now = 1_000;
+        assert_eq!(standing_of(pc.store(), Some(&c), pc.local_state(), &b, now), Standing::Removed);
+        assert_eq!(standing_of(pb.store(), Some(&b), pb.local_state(), &b, now), Standing::InMesh);
+
+        let notice = GossipMsg::Objects { root: *pc.store().root(), objects: cut_objects_for(pc.store(), &b) };
+        assert!(
+            matches!(classify_peer_scope(pb.store(), Some(&b), pb.local_state(), &c, now), GossipPeerScope::Outsider(_)),
+            "c's new key is a stranger to b"
+        );
+        pb.apply_cut_notice(Some(&b), notice).unwrap();
+        assert_eq!(
+            standing_of(pb.store(), Some(&b), pb.local_state(), &b, now),
+            Standing::Removed,
+            "b took the notice and reads its own removal"
+        );
     }
 
     /// A removed or frozen device keeps the name the owner gave it: the name
