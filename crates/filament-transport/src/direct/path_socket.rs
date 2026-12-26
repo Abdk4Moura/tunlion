@@ -393,6 +393,24 @@ struct Relay {
     /// slot keeps it alive).
     view: Option<(Slot, SocketAddr, Weak<crate::relay::socket::RelaySocket>)>,
     trust: Trust,
+    /// Views of our earlier allocations (a rotation), newest last: they
+    /// still receive what the peer sends there, and keep the allocation
+    /// alive, until the peer is heard on `view` ([`Relay::heard`]). The peer
+    /// learns our new relayed address from an announce, and may send to the
+    /// old one until it has; when both ends rotate at once, each end's
+    /// announce reaches the other only through the old allocation.
+    leaving: Vec<Slot>,
+    /// The peer was heard on `view` since it was made.
+    heard: bool,
+}
+
+/// The earlier allocations' views one relay path keeps receiving on.
+const LEAVING_MAX: usize = 2;
+
+impl Relay {
+    fn new(theirs: SocketAddr, view: Option<(Slot, SocketAddr, Weak<crate::relay::socket::RelaySocket>)>) -> Self {
+        Relay { theirs, view, trust: Trust::default(), leaving: Vec::new(), heard: false }
+    }
 }
 /// A peer as this socket knows it.
 struct Peer {
@@ -485,7 +503,7 @@ struct Candidate {
 }
 
 /// Where a datagram from some address belongs.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
     /// The peer's current path.
     Current(usize),
@@ -720,7 +738,7 @@ impl Paths {
         let (current, relay, route) = match &self.born {
             Some((slot, alloc)) => (
                 None,
-                Some(Relay { theirs: stable, view: Some((*slot, stable, alloc.clone())), trust: Trust::default() }),
+                Some(Relay::new(stable, Some((*slot, stable, alloc.clone())))),
                 Route::Relay,
             ),
             None => (Some(stable), None, Route::Direct),
@@ -752,10 +770,16 @@ impl Paths {
             // A relay view receives only what its peer sends: from the
             // address its relay path goes to, or from a new one (the peer's
             // allocation moved or rotated).
+            // A view of an earlier allocation of ours still receives the
+            // peer's datagrams there, as they are (it is not a path to
+            // validate: nothing is sent on it but answers).
             return match self.peers.iter().position(|p| p.relay_path().is_some_and(|(s, _)| s == slot)) {
                 Some(i) if self.peers[i].relay_path() == Some((slot, from)) => Owner::Current(i),
                 Some(i) => Owner::Moved(i),
-                None => Owner::Stranger,
+                None => match self.peers.iter().position(|p| p.relay.as_ref().is_some_and(|r| r.leaving.contains(&slot))) {
+                    Some(i) => Owner::Current(i),
+                    None => Owner::Stranger,
+                },
             };
         }
         if let Some(i) = self.peers.iter().position(|p| p.current == Some(from)) {
@@ -771,6 +795,17 @@ impl Paths {
         match self.index_of(from) {
             Some(i) => Owner::Moved(i),
             None => Owner::Stranger,
+        }
+    }
+
+    /// Peer `i` was heard on `slot`: on its relay path's view, the peer
+    /// sends to our allocation now, and the views of the earlier ones can go
+    /// ([`PathSocket::reconcile_relays`]).
+    fn heard_on(&mut self, i: usize, slot: Slot) {
+        if let Some(r) = self.peers[i].relay.as_mut() {
+            if r.view.as_ref().is_some_and(|(s, _, _)| *s == slot) {
+                r.heard = true;
+            }
         }
     }
 
@@ -798,7 +833,11 @@ impl Paths {
         len: usize,
         now: Instant,
     ) -> (SocketAddr, Vec<Out>) {
-        match self.datagram_peer(slot, from, seg) {
+        let owner = self.datagram_peer(slot, from, seg);
+        if let Owner::Current(i) | Owner::Moved(i) = owner {
+            self.heard_on(i, slot);
+        }
+        match owner {
             Owner::Stranger => (from, Vec::new()),
             Owner::Current(i) => {
                 let stable = self.peers[i].stable;
@@ -883,6 +922,7 @@ impl Paths {
             ANSWER => {
                 let i = self.validated(slot, from, nonce, mac, now);
                 if let Some(i) = i.or_else(|| self.answered(slot, from, nonce, mac, now)) {
+                    self.heard_on(i, slot);
                     self.rerouted(i, now);
                 }
                 (Vec::new(), false)
@@ -977,7 +1017,7 @@ impl Paths {
             }
             None => {
                 crate::hooks::debug(&format!("tunlion: path: peer {} relayed at {theirs}", peer.stable));
-                peer.relay = Some(Relay { theirs, view: None, trust: Trust::default() });
+                peer.relay = Some(Relay::new(theirs, None));
                 true
             }
         }
@@ -1415,10 +1455,13 @@ impl PathSocket {
                 peer.key = None;
                 peer.candidate = None;
                 peer.direct = Trust::default();
-                if let Some((slot, _, _)) = peer.relay.take().and_then(|r| r.view) {
-                    self.slots.write().expect("slots")[slot] = None;
-                    if paths.born.as_ref().is_some_and(|(b, _)| *b == slot) {
-                        paths.born = None;
+                if let Some(relay) = peer.relay.take() {
+                    let mut slots = self.slots.write().expect("slots");
+                    for slot in relay.view.map(|(slot, _, _)| slot).into_iter().chain(relay.leaving) {
+                        slots[slot] = None;
+                        if paths.born.as_ref().is_some_and(|(b, _)| *b == slot) {
+                            paths.born = None;
+                        }
                     }
                 }
             }
@@ -1456,6 +1499,20 @@ impl PathSocket {
             let mut dropped = Vec::new();
             for peer in paths.peers.iter_mut().filter(|p| p.key.is_some()) {
                 let Some(relay) = peer.relay.as_mut() else { continue };
+                // The peer sends to our allocation now: the earlier ones go.
+                if relay.heard && !relay.leaving.is_empty() {
+                    if let Some(ours) = ours {
+                        crate::hooks::debug(&format!(
+                            "tunlion: path: peer {} heard on our relay allocation {}; the earlier one is let go",
+                            peer.stable,
+                            ours.relayed()
+                        ));
+                    }
+                    for slot in relay.leaving.drain(..) {
+                        slots[slot] = None;
+                        dropped.push(slot);
+                    }
+                }
                 let current = match (&relay.view, ours) {
                     (Some((_, theirs, alloc)), Some(ours)) => {
                         std::ptr::eq(alloc.as_ptr(), Arc::as_ptr(ours)) && *theirs == relay.theirs
@@ -1466,10 +1523,28 @@ impl PathSocket {
                 if current {
                     continue;
                 }
-                if let Some((slot, _, _)) = relay.view.take() {
-                    slots[slot] = None;
-                    dropped.push(slot);
+                if let Some((slot, _, alloc)) = relay.view.take() {
+                    // Make before break on the receiving side too: a view of
+                    // an allocation of ours that is still there keeps
+                    // receiving until the peer is heard on the new one. One
+                    // on the allocation we keep (the peer's address moved)
+                    // or on a lost one has nothing more to receive.
+                    let earlier = alloc.upgrade().filter(|a| {
+                        !a.lost() && ours.is_none_or(|o| !std::ptr::eq(Arc::as_ptr(a), Arc::as_ptr(o)))
+                    });
+                    if earlier.is_some() && ours.is_some() {
+                        relay.leaving.push(slot);
+                        if relay.leaving.len() > LEAVING_MAX {
+                            let oldest = relay.leaving.remove(0);
+                            slots[oldest] = None;
+                            dropped.push(oldest);
+                        }
+                    } else {
+                        slots[slot] = None;
+                        dropped.push(slot);
+                    }
                 }
+                relay.heard = false;
                 relay.trust = Trust::default();
                 if let Some(ours) = ours {
                     let view = ours.view(Some(relay.theirs));

@@ -276,7 +276,7 @@ fn with_relay(direct: SocketAddr, theirs: SocketAddr) -> Paths {
     let i = p.remember(direct);
     p.peers[i].key = Some(KEY);
     p.peers[i].direct.proven(Instant::now());
-    p.peers[i].relay = Some(Relay { theirs, view: Some((1, theirs, Weak::new())), trust: Trust::default() });
+    p.peers[i].relay = Some(Relay::new(theirs, Some((1, theirs, Weak::new()))));
     p
 }
 

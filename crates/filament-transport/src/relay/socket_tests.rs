@@ -491,6 +491,100 @@ async fn a_relay_born_session_rides_its_allocation_rotating() {
     srv.close().await.expect("close");
 }
 
+/// Both ends' allocations rotate at once, as they do when both were made
+/// from the same server with credentials of the same life (relay-quic gate
+/// R4: both rotated in the same second). Each end's session moves to its
+/// fresh allocation while the peer still sends to the old one, and neither
+/// knows the other's new relayed address yet: what tells it is an announce
+/// that rides the session's relay path. So an end keeps receiving on its
+/// old allocation until the peer is heard on the new one (make before
+/// break, on the receiving side too), and the session carries on, both
+/// ways, on the same connection.
+///
+/// Before, each end let go of its old allocation at once and it was
+/// released two seconds later: each end sent to an address the other no
+/// longer read, the announce of the new address went the same way, and the
+/// session went silent (R4: Unreachable 9 s after the rotation, send rc 6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_ends_rotating_at_once_keep_the_session() {
+    let (srv, addr) = server().await;
+    let short = creds(Duration::from_secs(4));
+    let long = creds(Duration::from_secs(3600));
+    let a = bounded("allocate a", RelaySocket::allocate(addr, short.clone())).await.expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, short.clone())).await.expect("b");
+    let (pool_a, pool_b) = (super::pool::RelayPool::default(), super::pool::RelayPool::default());
+    pool_a.set(Some(relay_path(addr, a.clone(), short.clone())));
+    pool_b.set(Some(relay_path(addr, b.clone(), short.clone())));
+    let (a_relayed, b_relayed) = (a.relayed(), b.relayed());
+    let ea = pool_a.current().expect("a's allocation").endpoint(Some(b_relayed)).expect("a endpoint");
+    let eb = pool_b.current().expect("b's allocation").endpoint(Some(a_relayed)).expect("b endpoint");
+    bounded("permit", b.permit(vec![a_relayed.ip()])).await.expect("permission");
+    let dial = async {
+        let conn = ea.connect(b_relayed, "filament-direct").expect("connect").await.expect("dial handshake");
+        let (s, r) = crate::direct::authenticate(&conn, &TKEY, true).await.expect("dialer MAC");
+        (conn, s, r)
+    };
+    let accept = async {
+        let conn = eb.accept().await.expect("incoming").await.expect("accept handshake");
+        let (s, r) = crate::direct::authenticate(&conn, &TKEY, false).await.expect("acceptor MAC");
+        (conn, s, r)
+    };
+    let ((a_conn, a_s, a_r), (b_conn, b_s, b_r)) = bounded("handshake", async { tokio::join!(dial, accept) }).await;
+    let ids = (a_conn.stable_id(), b_conn.stable_id());
+    let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _a_link = crate::direct::make_transport("b".into(), a_conn.clone(), a_s, a_r, a_tx, false, Some(ea.clone()), true, None);
+    let _b_link = crate::direct::make_transport("a".into(), b_conn.clone(), b_s, b_r, b_tx, true, Some(eb.clone()), true, None);
+    let a_paths = crate::direct::path_socket::of(&ea, a_conn.remote_address()).expect("a's path socket");
+    let b_paths = crate::direct::path_socket::of(&eb, b_conn.remote_address()).expect("b's path socket");
+    a_paths.warm_relay(pool_a.clone());
+    b_paths.warm_relay(pool_b.clone());
+
+    let (mut a_send, mut a_recv) = bounded("open", a_conn.open_bi()).await.expect("open stream");
+    bounded("hello", a_send.write_all(b"hello")).await.expect("write hello");
+    let (mut b_send, mut b_recv) = bounded("accept stream", b_conn.accept_bi()).await.expect("accept stream");
+    let mut hello = [0u8; 5];
+    bounded("read hello", b_recv.read_exact(&mut hello)).await.expect("read hello");
+    let chunk = payload(256 * 1024);
+    let mut got = vec![0u8; chunk.len()];
+    bounded("write before", b_send.write_all(&chunk)).await.expect("write before");
+    bounded("read before", a_recv.read_exact(&mut got)).await.expect("read before");
+
+    // Both keepers rotate in the same instant: fresh allocations published,
+    // each old one released once nothing rides it.
+    let fresh_a = bounded("allocate a anew", RelaySocket::allocate(addr, long.clone())).await.expect("a anew");
+    let fresh_b = bounded("allocate b anew", RelaySocket::allocate(addr, long.clone())).await.expect("b anew");
+    let (old_a, old_b) = (pool_a.current().expect("a's allocation"), pool_b.current().expect("b's allocation"));
+    pool_a.set(Some(relay_path(addr, fresh_a.clone(), long.clone())));
+    pool_b.set(Some(relay_path(addr, fresh_b.clone(), long.clone())));
+    drop((a, b));
+    let releases = (tokio::spawn(super::pool::release_when_unused(old_a)), tokio::spawn(super::pool::release_when_unused(old_b)));
+
+    let (wrote, read) = tokio::join!(
+        bounded("write after the rotation", b_send.write_all(&chunk)),
+        bounded("the stream after the rotation", a_recv.read_exact(&mut got)),
+    );
+    wrote.expect("write after");
+    read.expect("read after");
+    assert_eq!(got, chunk);
+    bounded("write back", a_send.write_all(&chunk)).await.expect("write back");
+    let mut back = vec![0u8; chunk.len()];
+    bounded("read back", b_recv.read_exact(&mut back)).await.expect("read back");
+    assert_eq!(back, chunk);
+    // Each old allocation is let go of once the peer is heard on the new.
+    bounded("a's old allocation let go of and released", releases.0).await.expect("release a");
+    bounded("b's old allocation let go of and released", releases.1).await.expect("release b");
+    bounded("write after the old ones went", b_send.write_all(b"later")).await.expect("write later");
+    let mut later = [0u8; 5];
+    bounded("read after the old ones went", a_recv.read_exact(&mut later)).await.expect("read later");
+    assert_eq!(&later, b"later");
+    assert!(a_conn.close_reason().is_none() && b_conn.close_reason().is_none(), "the session ended at the rotation");
+    assert_eq!((a_conn.stable_id(), b_conn.stable_id()), ids, "a new connection replaced the session");
+    assert_eq!((ea.open_connections(), eb.open_connections()), (1, 1), "a new link was built beside the session");
+    assert!(!fresh_a.lost() && !fresh_b.lost());
+    srv.close().await.expect("close");
+}
+
 /// Relay-quic gate R5 in one process: the TURN server refuses the
 /// allocation a relay-born session rides (it is lost: released here, as a
 /// refused refresh or the server's port refusing us latch the same), and a
