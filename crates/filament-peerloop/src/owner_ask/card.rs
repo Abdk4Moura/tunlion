@@ -354,7 +354,7 @@ impl Words<'_, '_> {
                 if groups.is_empty() {
                     return Err(NotShown::Unsupported);
                 }
-                let labels = crate::access_store::group_labels(self.view.store, |_| true);
+                let labels = crate::access_store::group_labels(self.view.store, &|_| true);
                 let named: Vec<String> = groups
                     .iter()
                     .map(|g| match labels.get(g) {

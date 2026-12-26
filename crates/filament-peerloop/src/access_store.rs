@@ -187,9 +187,13 @@ pub enum GroupLabel {
 /// rename names as `prev`), from the `GroupMake`s and `GroupRename`s whose
 /// signer `counts` (top level, or batch items by their item names). A rename
 /// replaces every record it names; no clock or arrival order decides. Pure.
+///
+/// `counts` is a trait object, not a generic: five callers each pass their
+/// own closure, and a generic copy per closure was this whole function and
+/// its sort compiled five times into the binary.
 pub fn group_labels(
     store: &Store,
-    counts: impl Fn(&PublicKey) -> bool,
+    counts: &dyn Fn(&PublicKey) -> bool,
 ) -> BTreeMap<tunlion_objects::GroupId, (GroupLabel, Vec<Hash>)> {
     let mut recs: Vec<(Hash, tunlion_objects::GroupId, String, Vec<Hash>)> = Vec::new();
     for (h, s) in store.iter() {
@@ -233,7 +237,7 @@ pub fn group_labels(
 /// Each group's name for display, as the live credentials in `engine` name
 /// it: its name, or every disputed name joined with " / ". Pure.
 pub fn group_display_names(store: &Store, engine: &Engine) -> BTreeMap<tunlion_objects::GroupId, String> {
-    group_labels(store, |pk| engine.cred_ok(&AccessSigner::Credential(cred_id(pk))))
+    group_labels(store, &|pk| engine.cred_ok(&AccessSigner::Credential(cred_id(pk))))
         .into_iter()
         .map(|(g, (l, _))| {
             (g, match l {
@@ -838,7 +842,7 @@ fn world_after(
         .min();
     let names = signed_names(store, &probe);
     let counts = |pk: &PublicKey| probe.cred_ok(&AccessSigner::Credential(cred_id(pk)));
-    let group_names = group_labels(store, counts)
+    let group_names = group_labels(store, &counts)
         .into_iter()
         .filter_map(|(g, (label, _))| match label {
             GroupLabel::Named(n) => Some((group_id(&g), n)),
