@@ -651,7 +651,8 @@ fi
 #   W1  warm: stdout/stderr/exit byte-exact, and no "waiting" line on a pipe.
 #   W2  explicit cold fallback (TUNLION_NO_WARM_REUSE=1) stays exact.
 #   W3  `-q`: no transient status leaks into a successful run's stderr.
-#   W5  a FROZEN serving peer (link still alive) fails around the 12s silence
+#   W5  a FROZEN serving daemon (SIGSTOP) pauses the exec, which carries on
+#       after SIGCONT (owner decision 1: a frozen daemon is running)
 #       bound and never replays.
 #   W4  killing the local daemon mid-exec NEVER replays the command.
 #   W6  on a real PTY: the 300ms wait line appears late and is erased before
@@ -722,31 +723,34 @@ else
   bad "gateW3: -q leaked status or changed the result (rc=$rcQ out='$OUTQ')"
 fi
 
-# W5: the SERVING peer freezes while the link stays alive. The warm session
-# must notice the missing heartbeats around the 12 s bound and fail, not wait
-# for QUIC's ~23 s idle. A replay would run the whole sleep again.
+# W5: the SERVING peer's daemon freezes (SIGSTOP) while the link stays alive.
+# Owner decision 1 (2026-12-26): a frozen daemon is a running one, so the
+# session is paused, never ended: the exec keeps waiting through the freeze,
+# nothing is lost or replayed, and it carries on when the daemon is
+# continued (SIGCONT). It ended at the 12 s silence on the link model.
 say W5
-( timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- \
-    /bin/sh -c 'echo START; sleep 80; echo DONE' >"$WORK/W5.out" 2>"$WORK/W5.err" </dev/null
+( timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- \
+    /bin/sh -c 'echo START; sleep 20; echo DONE' >"$WORK/W5.out" 2>"$WORK/W5.err" </dev/null
   echo $? >"$WORK/W5.rc" ) &
 W5P=$!
-sleep 4
+timeout 15 bash -c "until grep -q START '$WORK/W5.out' 2>/dev/null; do sleep 0.2; done" # allowance: time (polling the exec's output for its first line, bounded at 15 s)
 BDPID=$(cat "$DB/up.pid" 2>/dev/null || true)
 t0=$(now_ms)
 [ -n "$BDPID" ] && kill -STOP "$BDPID" 2>/dev/null
-for _ in $(seq 1 100); do [ -f "$WORK/W5.rc" ] && break; sleep 0.2; done
-took=$(( $(now_ms) - t0 ))
+# The freeze lasts 15 s, past the old 12 s bound; the exec must still run.
+sleep 15 # allowance: time (the freeze lasting is the subject)
+ended_frozen=no; [ -f "$WORK/W5.rc" ] && ended_frozen=yes
 [ -n "$BDPID" ] && kill -CONT "$BDPID" 2>/dev/null
 wait "$W5P" 2>/dev/null
+took=$(( $(now_ms) - t0 ))
 rc5=$(cat "$WORK/W5.rc" 2>/dev/null || echo missing)
-echo "## (peer frozen pid=$BDPID) rc=$rc5 ${took}ms out='$(cat "$WORK/W5.out")'"
-if [ -n "$BDPID" ] && [ "$rc5" = "6" ] && [ "$took" -ge 7000 ] && [ "$took" -le 18000 ] \
-   && grep -q START "$WORK/W5.out" && ! grep -q DONE "$WORK/W5.out" \
-   && grep -q "no answer from the peer\|warm link died" "$WORK/W5.err"; then
-  ok "gateW5: a frozen serving peer was bounded at ${took}ms (12s silence), no replay"
+echo "## (peer frozen 15 s pid=$BDPID) rc=$rc5 ${took}ms ended-while-frozen=$ended_frozen out='$(cat "$WORK/W5.out" | tr '\n' ' ')'"
+if [ -n "$BDPID" ] && [ "$ended_frozen" = no ] && [ "$rc5" = "0" ] \
+   && [ "$(grep -c START "$WORK/W5.out")" = 1 ] && [ "$(grep -c DONE "$WORK/W5.out")" = 1 ]; then
+  ok "gateW5: a frozen serving daemon paused the exec for 15 s, which carried on after SIGCONT (rc=0, START and DONE once each)"
 else
   echo "-- W5.err --"; cat "$WORK/W5.err"
-  bad "gateW5: frozen-peer silence was not bounded around 12s or replayed (rc=$rc5 ${took}ms)"
+  bad "gateW5: a frozen serving daemon ended or broke the exec (rc=$rc5, ended while frozen: $ended_frozen, ${took}ms)"
 fi
 
 # No replay: a warm command's stdout starts, then the DAEMON dies. The remote
