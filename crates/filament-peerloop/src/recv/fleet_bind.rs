@@ -290,6 +290,45 @@ impl Standing {
     }
 }
 
+/// The links whose challenge is re-sent now: [`retry_allowed`], and either
+/// the peer is still pending or its link has the fleet shape by the device
+/// store's pairings (`shaped`). The pairings are read only when a challenge
+/// passed the cheap checks, and at most once: the loop asks this every pass
+/// while any fleet link holds a challenge (it does for the link's life, a
+/// verified one included), and reading the pairings lists the device records
+/// against the access store, a whole translation of the store for the engine
+/// on the loop each pass the store changed (the link-latency L9
+/// `exit-checks/...` passes of 28-33 ms). Pure but for `pairings`.
+pub fn due_retries<'a, P>(
+    challenges: impl IntoIterator<Item = (&'a String, &'a Challenge)>,
+    installed: impl Fn(&str) -> Option<Epoch>,
+    verified: impl Fn(&str) -> bool,
+    pending: impl Fn(&str) -> bool,
+    shaped: impl Fn(&str, &P) -> bool,
+    pairings: impl FnOnce() -> P,
+    now: Instant,
+) -> Vec<String> {
+    let mut pairings = Some(pairings);
+    let mut read: Option<P> = None;
+    let mut due = Vec::new();
+    for (pid, c) in challenges {
+        if !retry_allowed(c, installed(pid), verified(pid), now) {
+            continue;
+        }
+        if pending(pid) {
+            due.push(pid.clone());
+            continue;
+        }
+        if read.is_none() {
+            read = pairings.take().map(|f| f());
+        }
+        if read.as_ref().is_some_and(|ps| shaped(pid, ps)) {
+            due.push(pid.clone());
+        }
+    }
+    due
+}
+
 #[cfg(test)]
 mod tests {
     /// A hello signed with this device's own key is refused also without the
@@ -320,6 +359,35 @@ mod tests {
         h.update([0u8]);
         h.update(nonce);
         h.finalize().to_vec()
+    }
+
+    /// A challenge kept for a verified link (kept for the link's life) costs
+    /// the loop nothing: the device store's pairings are read only for a
+    /// challenge that may be re-sent, and once for all of them.
+    #[test]
+    fn a_verified_links_challenge_never_reads_the_pairings() {
+        let t0 = Instant::now();
+        let e = epoch(1, SourceId::next());
+        let challenges: std::collections::HashMap<String, Challenge> = [
+            ("verified".to_string(), Challenge::new(e, vec![1; 32], t0)),
+            ("also-verified".to_string(), Challenge::new(e, vec![2; 32], t0)),
+        ]
+        .into();
+        let later = t0 + RETRY_BACKOFF[0];
+        let reads = std::cell::Cell::new(0);
+        let due = due_retries(&challenges, |_| Some(e), |_| true, |_| false, |_, _: &()| true, || reads.set(reads.get() + 1), later);
+        assert!(due.is_empty(), "a verified peer is never challenged again: {due:?}");
+        assert_eq!(reads.get(), 0, "the pairings were read for links that are all verified");
+        // Unverified and due: re-sent, by the pairings read once for both.
+        let due = due_retries(&challenges, |_| Some(e), |_| false, |_| false, |_, _: &()| true, || reads.set(reads.get() + 1), later);
+        assert_eq!(due.len(), 2, "{due:?}");
+        assert_eq!(reads.get(), 1, "the pairings are read once per pass");
+        // A pending peer needs no pairings; one not yet due is not re-sent.
+        let due = due_retries(&challenges, |_| Some(e), |_| false, |_| true, |_, _: &()| false, || reads.set(reads.get() + 1), later);
+        assert_eq!(due.len(), 2, "{due:?}");
+        let due = due_retries(&challenges, |_| Some(e), |_| false, |_| false, |_, _: &()| true, || reads.set(reads.get() + 1), t0);
+        assert!(due.is_empty(), "not yet due: {due:?}");
+        assert_eq!(reads.get(), 1, "nothing due and nothing pending read the pairings");
     }
 
     #[test]
