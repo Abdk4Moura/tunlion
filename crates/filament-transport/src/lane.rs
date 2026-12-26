@@ -144,6 +144,65 @@ fn ordered_with_a_stream_end(msg_type: &str) -> bool {
     matches!(msg_type, "exec-signal")
 }
 
+/// How long a keystroke may wait behind background bytes already sent.
+///
+/// Priority orders only the bytes still queued: background bytes already on
+/// the wire hold the congestion window and the pacer until they are
+/// acknowledged, and a keystroke sent then waits for them. So a direct
+/// link's background lane never has more than `background_cap` bytes written
+/// within one round trip: the link's rate (its congestion window over its
+/// round trip) times this wait, at least one datagram (a frame always
+/// moves), at most `BACKGROUND_CEILING`. A keystroke then waits at most
+/// `BACKGROUND_WAIT` behind gossip (one datagram's worth more on a link
+/// slower than a datagram per `BACKGROUND_WAIT`), and its echo is bounded by
+/// the round trip plus that wait plus the two ends' handling: the bound the
+/// link-latency echo gate (L4) asserts.
+pub const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+/// The most background bytes one round trip may carry, however fast the link.
+pub const BACKGROUND_CEILING: usize = 64 * 1024;
+/// The least: one QUIC datagram, so a background frame always moves.
+pub const BACKGROUND_FLOOR: usize = 1200;
+
+/// The background bytes one round trip may carry on a link whose congestion
+/// window is `cwnd` bytes over a round trip of `rtt` (`BACKGROUND_WAIT`).
+/// Pure.
+pub fn background_cap(cwnd: u64, rtt: std::time::Duration) -> usize {
+    let rtt_us = rtt.as_micros().max(1);
+    let wait_us = BACKGROUND_WAIT.as_micros();
+    let cap = (u128::from(cwnd) * wait_us / rtt_us).min(BACKGROUND_CEILING as u128) as usize;
+    cap.max(BACKGROUND_FLOOR)
+}
+
+/// The background bytes written within the last round trip, and how many
+/// more may go now. Pure: the caller passes the clock.
+#[derive(Debug, Default)]
+pub struct BackgroundWindow {
+    sent: std::collections::VecDeque<(std::time::Duration, usize)>,
+    /// The most bytes ever written within one window (tests read it).
+    pub peak: usize,
+}
+
+impl BackgroundWindow {
+    /// Of `want` bytes, how many may be written at `now` (a monotonic time
+    /// since any fixed origin) under `cap` per `window`: `Ok(n)`, n >= 1, and
+    /// they are counted as written; or `Err(at)`, the time the oldest write
+    /// leaves the window and room opens.
+    pub fn take(&mut self, now: std::time::Duration, window: std::time::Duration, cap: usize, want: usize) -> Result<usize, std::time::Duration> {
+        while self.sent.front().is_some_and(|(at, _)| *at + window <= now) {
+            self.sent.pop_front();
+        }
+        let in_window: usize = self.sent.iter().map(|(_, n)| n).sum();
+        if in_window >= cap {
+            let oldest = self.sent.front().map_or(now, |(at, _)| *at);
+            return Err(oldest + window);
+        }
+        let n = want.min(cap - in_window).max(1).min(want.max(1));
+        self.sent.push_back((now, n));
+        self.peak = self.peak.max(in_window + n);
+        Ok(n)
+    }
+}
+
 /// The share of a WebRTC association's send queue bulk data may hold: half of
 /// webrtc-sctp's 128 KiB pending queue. A bulk write that does not fit waits
 /// for acknowledgements instead of blocking inside the association's queue,
@@ -217,6 +276,36 @@ fn a_forwarded_signal_rides_the_lane_of_the_close_that_follows_it() {
     }
     assert_eq!(lane_of(ctl("exec-signal"), false), Lane::Control, "one stream: one lane");
     assert_eq!(lane_of(ctl("exec-alive"), true), Lane::Control, "a heartbeat is not ordered with an end");
+}
+
+/// The cap is the link's rate times `BACKGROUND_WAIT`, within its floor and
+/// ceiling; and the window never lets more than the cap be written within
+/// one round trip, so a keystroke waits at most the cap over the rate.
+#[cfg(test)]
+#[test]
+fn background_bytes_in_one_round_trip_are_bounded_by_the_links_rate() {
+    use std::time::Duration;
+    let rtt = Duration::from_millis(100);
+    // 14 720 bytes per 100 ms: 1 472 bytes in 10 ms.
+    assert_eq!(background_cap(14_720, rtt), 1_472);
+    assert_eq!(background_cap(10, rtt), BACKGROUND_FLOOR, "a frame always moves");
+    assert_eq!(background_cap(u64::MAX / 2, rtt), BACKGROUND_CEILING);
+    let cap = background_cap(14_720, rtt);
+    let mut w = BackgroundWindow::default();
+    let mut now = Duration::ZERO;
+    let mut left = 40_000usize;
+    while left > 0 {
+        match w.take(now, rtt, cap, left.min(4_096)) {
+            Ok(n) => left -= n,
+            Err(at) => {
+                assert!(at > now);
+                now = at;
+            }
+        }
+    }
+    assert!(w.peak <= cap, "{} bytes went within one round trip, cap {cap}", w.peak);
+    let wait = Duration::from_secs_f64(cap as f64 / (14_720.0 / 0.1));
+    assert!(wait <= BACKGROUND_WAIT, "a keystroke behind the cap waits {wait:?}");
 }
 
 #[cfg(test)]

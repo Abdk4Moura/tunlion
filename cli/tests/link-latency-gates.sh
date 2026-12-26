@@ -23,7 +23,8 @@
 #   L3 exec      20 consecutive warm `exec <member> -- true` from a member:
 #                each one <= 2 RTT + 50 ms
 #   L4 echo      a keystroke typed into a warm `shell <member>` is echoed
-#                within RTT + 20 ms, 20 keystrokes
+#                within RTT + 20 ms (10 ms the most a keystroke waits behind
+#                gossip, lane::BACKGROUND_WAIT; 10 ms handling), 20 keystrokes
 #   L5 silent    a warm shell running a command that prints nothing until
 #                typed to (`cat`) opens and carries input
 #   L6 size      a client terminal that reports 0x0 is served 80x24
@@ -429,7 +430,12 @@ fi
 echo "## udp drops after L3: $(udp_drops)"
 # ----------------------------------------------------------------------- L4 --
 echo "## udp drops before L4: $(udp_drops)"
-echo_budget=$((rtt_int + 20))
+# The bound is derived, not a margin: the round trip, plus the most a
+# keystroke can wait behind access gossip already on the wire (the background
+# lane carries at most the link's rate times lane::BACKGROUND_WAIT, 10 ms,
+# per round trip), plus 10 ms for the two ends' handling (the pty, the loops).
+background_wait_ms=10
+echo_budget=$((rtt_int + background_wait_ms + 10))
 eout=$(ECHO_PROBE_WINDOWS="$WORK/echo.windows" TUNLION_TEST_LATMARK=1 timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
 echo "## keystroke echo over a warm shell (ms): $eout"
 # Where each slow keystroke waited: both members' marks in its window.
@@ -462,9 +468,9 @@ if python3 -c "
 import json,sys
 d=json.loads(sys.argv[1]); ms=d.get('ms',[])
 sys.exit(0 if 'error' not in d and len(ms)==$CALLS and max(ms) <= $echo_budget else 1)" "$eout" 2>/dev/null; then
-  ok "L4 echo: ${CALLS} keystrokes each echoed within ${echo_budget} ms (RTT + 20)"
+  ok "L4 echo: ${CALLS} keystrokes each echoed within ${echo_budget} ms (RTT + ${background_wait_ms} ms behind gossip + 10 ms handling)"
 else
-  bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + 20) or not echoed: $eout"
+  bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + ${background_wait_ms} ms behind gossip + 10 ms handling) or not echoed: $eout"
 fi
 
 echo "## udp drops after L4: $(udp_drops)"

@@ -574,6 +574,9 @@ pub(crate) fn send_lock_budget(kind: u8) -> std::time::Duration {
 #[cfg(test)]
 thread_local! {
     static TEST_STALL_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Tests: the link's congestion window and round trip, as a slow path
+    /// would report them (`path_rate`).
+    static TEST_PATH: std::cell::Cell<Option<(u64, std::time::Duration)>> = const { std::cell::Cell::new(None) };
 }
 
 pub struct DirectTransport {
@@ -598,6 +601,17 @@ pub struct DirectTransport {
     /// The lane each stream's data went on, so the message that ends the
     /// stream follows its data there (`Frame::Control { wrote_on }`).
     wrote_on: std::sync::Mutex<std::collections::HashMap<u32, Lane>>,
+    /// The background lane's bytes within the last round trip
+    /// (`lane::BackgroundWindow`, `lane::background_cap`).
+    background: std::sync::Mutex<BackgroundWindow>,
+    /// When the transport was made: the origin of `background`'s clock.
+    made_at: crate::clock::Instant,
+    /// The background lane's writer: frames queue here and one task writes
+    /// them, paced, in order. A caller's timeout or cancel never leaves half a
+    /// frame on the stream, and no caller waits for the pacing.
+    background_queue: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// This transport, for its background writer task.
+    me: std::sync::Weak<DirectTransport>,
     /// The link carries a data lane, decided once by
     /// `crate::lane::has_data_lane` when the transport is made.
     lanes: bool,
@@ -716,7 +730,7 @@ fn quic_mark_data(_what: &str, _sid: u32, _len: usize) {}
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
-use crate::lane::{ends_a_stream, follows_its_stream, has_data_lane, lane_of, DataClass, Frame, Lane};
+use crate::lane::{background_cap, ends_a_stream, follows_its_stream, has_data_lane, lane_of, BackgroundWindow, DataClass, Frame, Lane};
 
 
 use crate::clock::now_ms;
@@ -807,6 +821,16 @@ impl DirectTransport {
         // --- TRACE ---
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
+        // The background lane has one writer, paced (`background_sender`).
+        if lane == Lane::Background {
+            let mut framed = Vec::with_capacity(hdr.len() + payload.len());
+            framed.extend_from_slice(&hdr);
+            framed.extend_from_slice(payload);
+            return self
+                .background_sender()
+                .send(framed)
+                .map_err(|_| anyhow!("direct connection closed"));
+        }
         let mut s = if wait_lock {
             self.lane_stream(lane).await?.lock().await
         } else {
@@ -853,6 +877,67 @@ impl DirectTransport {
                 "direct send lock still busy after {budget:?}: other writes on this link are still in progress (link kept)"
             )),
         }
+    }
+
+    /// The link's congestion window (bytes) and round trip, as QUIC
+    /// measures them now.
+    fn path_rate(&self) -> (u64, std::time::Duration) {
+        #[cfg(test)]
+        if let Some(p) = TEST_PATH.with(|c| c.get()) {
+            return p;
+        }
+        let path = self.conn.stats().path;
+        (path.cwnd, path.rtt)
+    }
+
+    /// The background lane's writer task, started with its first frame: it
+    /// writes each queued frame whole, paced (`write_background`), and ends
+    /// with the transport or its link.
+    fn background_sender(&self) -> &tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
+        self.background_queue.get_or_init(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                while let Some(framed) = rx.recv().await {
+                    let Some(t) = me.upgrade() else { break };
+                    if t.dead.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(lane) = t.lane_stream(Lane::Background).await else { break };
+                    let mut s = lane.lock().await;
+                    if t.write_background(&mut s, &framed, write_stall_budget(KIND_CONTROL)).await.is_err() {
+                        break;
+                    }
+                    if framed.len() > 5 && framed[0] == KIND_CONTROL {
+                        quic_mark("quic-sent", Lane::Background.name(), &framed[5..]);
+                    }
+                }
+            });
+            tx
+        })
+    }
+
+    /// Write `buf` on the background lane at most `lane::background_cap`
+    /// bytes per round trip, a piece at a time: a keystroke sent meanwhile
+    /// finds at most that much gossip ahead of it on the wire. Each piece is
+    /// progress-bounded like every write (`write_progressing`); the wait
+    /// between pieces is the link's rate, not a stall.
+    async fn write_background(&self, s: &mut SendStream, mut buf: &[u8], budget: std::time::Duration) -> Result<()> {
+        while !buf.is_empty() {
+            let (cwnd, rtt) = self.path_rate();
+            let cap = background_cap(cwnd, rtt);
+            let window = rtt.max(std::time::Duration::from_millis(1));
+            let now = self.made_at.elapsed();
+            let step = self.background.lock().unwrap_or_else(|e| e.into_inner()).take(now, window, cap, buf.len());
+            match step {
+                Ok(n) => {
+                    self.write_progressing(s, &buf[..n], budget, "background").await?;
+                    buf = &buf[n..];
+                }
+                Err(at) => tokio::time::sleep(at.saturating_sub(now)).await,
+            }
+        }
+        Ok(())
     }
 
     /// A lane's stream: the control stream, or the lane's own, opened on
@@ -1846,7 +1931,7 @@ pub fn make_transport_unread(
     let reader = async move {
         tokio::join!(control_reader, bulk_reader);
     };
-    let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
+    let transport: Arc<dyn Transport> = Arc::new_cyclic(|me| DirectTransport {
         conn,
         relayed: std::sync::atomic::AtomicBool::new(false),
         relay_socket: std::sync::OnceLock::new(),
@@ -1856,6 +1941,10 @@ pub fn make_transport_unread(
         send: Arc::new(Mutex::new(send)),
         lane_streams: Default::default(),
         wrote_on: Default::default(),
+        background: Default::default(),
+        made_at: crate::clock::Instant::now(),
+        background_queue: std::sync::OnceLock::new(),
+        me: me.clone(),
         lanes,
         source,
         attempt,

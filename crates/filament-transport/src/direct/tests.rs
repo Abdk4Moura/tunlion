@@ -265,10 +265,16 @@ async fn a_keystroke_overtakes_a_file_transfer_and_a_gossip_burst() {
         for i in 0..32u64 {
             ours.send_bulk_frame(FILE, i * chunk.len() as u64, &chunk).await.expect("file data");
         }
+        // The gossip goes from its own task, as the daemon's gossip writer
+        // does: a paced background write never holds up a session's writer.
         let objs = "x".repeat(8 * 1024);
-        for n in 0..200 {
-            ours.send_control(&serde_json::json!({"type": "obj-gossip-objs", "n": n, "objs": objs})).await.expect("gossip");
-        }
+        let gossip = ours.clone();
+        let burst = tokio::spawn(async move {
+            for n in 0..200 {
+                gossip.send_control(&serde_json::json!({"type": "obj-gossip-objs", "n": n, "objs": objs})).await.expect("gossip");
+            }
+        });
+        tokio::task::yield_now().await;
         ours.send_frame(SHELL, 0, b"k").await.expect("keystroke");
         let (mut file_bytes, mut gossip) = (0usize, 0usize);
         loop {
@@ -279,6 +285,7 @@ async fn a_keystroke_overtakes_a_file_transfer_and_a_gossip_burst() {
                 crate::net::Ev::Chunk(_, SHELL, _, _) => {
                     assert!(file_bytes < 2 * 1024 * 1024, "the keystroke waited for the whole file ({file_bytes} bytes)");
                     assert!(gossip < 200, "the keystroke waited for the whole gossip burst ({gossip} messages)");
+                    burst.abort();
                     break;
                 }
                 _ => {}
@@ -287,6 +294,54 @@ async fn a_keystroke_overtakes_a_file_transfer_and_a_gossip_burst() {
     })
     .await
     .expect("the keystroke never arrived");
+}
+
+/// On a slow path (a 14 720-byte window over 100 ms, about 147 KB/s), a burst
+/// of access gossip puts at most `lane::background_cap` bytes on the wire per
+/// round trip (1 472 here), so a keystroke typed during the burst waits at
+/// most `lane::BACKGROUND_WAIT` behind it; the whole burst still arrives.
+/// (Unpaced, the whole burst went at once and held the window: the
+/// link-latency echo gate's remaining slow keystroke, its echo 80 to 100 ms
+/// on the 50 ms leg while gossip already sent was unacknowledged.)
+#[tokio::test]
+async fn a_gossip_burst_holds_at_most_the_background_cap_per_round_trip() {
+    let rtt = std::time::Duration::from_millis(100);
+    TEST_PATH.with(|c| c.set(Some((14_720, rtt))));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let objs = "x".repeat(1_000);
+        let gossip = ours.clone();
+        let burst = tokio::spawn(async move {
+            for n in 0..6 {
+                gossip.send_control(&serde_json::json!({"type": "obj-gossip-objs", "n": n, "objs": objs})).await.expect("gossip");
+            }
+        });
+        tokio::task::yield_now().await;
+        ours.send_frame(0x8000_0005, 0, b"k").await.expect("keystroke");
+        let mut gossip_seen = 0;
+        let mut keystroke_at = None;
+        while gossip_seen < 6 {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Control(_, v) if v["type"] == "obj-gossip-objs" => gossip_seen += 1,
+                crate::net::Ev::Chunk(_, 0x8000_0005, ..) => keystroke_at = Some(gossip_seen),
+                _ => {}
+            }
+        }
+        burst.await.expect("the burst");
+        let dt = ours.as_any().downcast_ref::<DirectTransport>().expect("a DirectTransport");
+        let cap = crate::lane::background_cap(14_720, rtt);
+        let peak = dt.background.lock().unwrap().peak;
+        assert!(peak <= cap, "{peak} background bytes went within one round trip, cap {cap}");
+        assert!(keystroke_at.is_some_and(|n| n < 6), "the keystroke waited for the whole burst");
+    })
+    .await
+    .expect("the burst or the keystroke never arrived");
+    TEST_PATH.with(|c| c.set(None));
 }
 
 /// A stream's end follows its data on the lane the data went on: a file's
@@ -512,7 +567,9 @@ fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
     }
     for named in ["Lane::Interactive", "Lane::Background", "Lane::Bulk"] {
         for line in body.lines().filter(|l| l.contains(named) && !l.trim_start().starts_with("//")) {
-            assert!(line.contains("=> &self.lane_streams["), "a write names a lane instead of asking `lane_of`: {line}");
+            // Choosing a lane's stream, or how a lane's bytes are paced.
+            let paces = line.contains("lane == Lane::Background") || line.contains("lane_stream(Lane::Background)") || line.contains("Lane::Background.name()");
+            assert!(line.contains("=> &self.lane_streams[") || paces, "a write names a lane instead of asking `lane_of`: {line}");
         }
     }
     assert!(!body.contains("Lane::Control, KIND"), "a control write names its lane instead of asking `lane_of`");
