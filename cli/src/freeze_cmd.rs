@@ -289,10 +289,11 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     }
 }
 
-/// `tunlion remove <device> [--keep <name>]...`.
+/// `tunlion remove <device> [--keep <name>]... [--drop <name>]...`.
 pub(crate) async fn remove_cmd(
     device: String,
     keep: Vec<String>,
+    drop: Vec<String>,
     auth: OwnerAuthArgs,
     json_out: bool,
     yes: bool,
@@ -305,7 +306,7 @@ pub(crate) async fn remove_cmd(
     other_device(&dev, &me, "remove")?;
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Remove)?;
     let name = label(&dev);
-    let plan = removal_items(&ps, &me, &dev, &keep, c.attended());
+    let plan = removal_items(&ps, &me, &dev, &keep, &drop);
     let mut keeps: Vec<bool> = plan.iter().map(|p| p.keep).collect();
     if c.attended() {
         let mut entries = vec![

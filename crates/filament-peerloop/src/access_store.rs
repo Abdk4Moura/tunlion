@@ -10435,6 +10435,8 @@ mod tests {
     /// the screen's defaults: b stays a member, c is removed. Before the
     /// defaults pre-ticked a device's enrolment, b was cut with c, a closed its
     /// link to b as revoked, and the removal never reached b.
+    /// The plan has no attended mode: `remove --yes` and a run with no
+    /// terminal accept the same defaults the screen pre-ticks.
     #[test]
     fn removing_the_device_that_enrolled_the_others_keeps_them_by_default() {
         let dir = TempDir::new("remove-keeps-enrolled");
@@ -10473,8 +10475,8 @@ mod tests {
         ps.insert_signed(&sign_ed(&a_owner, enrol(a_dev, "dev-a"))).unwrap();
         let standing = |ps: &PersistentAccessStore, d: &DeviceKey| standing_of(ps.store(), Some(&a_dev), ps.local_state(), d, 100);
         assert_eq!(standing(&ps, &b_dev), Standing::InMesh);
-        // remove c on a, the person at the prompt taking every default
-        let plan = crate::owner_plan::removal_items(&ps, &a_dev, &c_dev, &[], true);
+        // remove c on a, taking every default (at the prompt or with --yes)
+        let plan = crate::owner_plan::removal_items(&ps, &a_dev, &c_dev, &[], &[]);
         let keeps: Vec<bool> = plan.iter().map(|p| p.keep).collect();
         let objects = crate::owner_plan::removal_objects(c_dev, &plan, &keeps);
         let items = objects.into_iter().map(|object| BatchItem { queued_by: a_dev, object }).collect();

@@ -391,7 +391,9 @@ Remove work-macbook-pro
   mesh was set up on, once another device holds an owner key, leaves every
   device it added in the mesh; after a theft, the person unticks what the
   thief added. Everything else is offered unticked
-  (`owner_plan::default_keep`, the one rule every client renders).
+  (`owner_plan::default_keep`, the one rule every client renders). A
+  removal with no person at the prompt (`--yes`, no terminal) takes the
+  same defaults; `--keep` and `--drop` name items to keep or drop instead.
 - Removal is permanent, by key, never forgotten. A recovered stolen device
   comes back only through "this is still work-macbook-pro, replace it" (a new
   key); unfreeze is not the way back.
