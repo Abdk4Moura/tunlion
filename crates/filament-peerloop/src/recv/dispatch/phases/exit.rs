@@ -207,21 +207,18 @@ impl RecvLoop<'_> {
         // ticks as well as events.
         if ports.identity.fleet_rv().is_some() {
             if !bind_challenge.is_empty() {
-                let pairings = host.pairings();
                 let now = Instant::now();
-                let due: Vec<String> = bind_challenge
-                    .iter()
-                    .filter(|(p, c)| {
-                        let installed = conn.link(p.as_str()).map(|l| fleet_bind::Epoch {
-                            generation: l.generation,
-                            source: l.source,
-                        });
-                        fleet_bind::retry_allowed(c, installed, fleet_verified.contains(p.as_str()), now)
-                            && (fleet_pending.contains(p.as_str())
-                                || crate::recv::fleet::shaped_link(&conn, p.as_str(), &pairings))
-                    })
-                    .map(|(p, _)| p.clone())
-                    .collect();
+                // The pairings only for a challenge that may go out: a
+                // verified link keeps its challenge, and this runs every pass.
+                let due = fleet_bind::due_retries(
+                    bind_challenge.iter(),
+                    |p| conn.link(p).map(|l| fleet_bind::Epoch { generation: l.generation, source: l.source }),
+                    |p| fleet_verified.contains(p),
+                    |p| fleet_pending.contains(p),
+                    |p, pairings: &Vec<crate::recv::store::Pairing>| crate::recv::fleet::shaped_link(&conn, p, pairings),
+                    || host.pairings(),
+                    now,
+                );
                 for p in due {
                     let Some(t) = conn.transport_of(&p) else { continue };
                     if t.proof_exporter().is_some() {
