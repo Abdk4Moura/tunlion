@@ -645,24 +645,32 @@ fn bridge_store_uncached(
     out
 }
 
-/// What a translation is a function of: the objects the store holds (their
-/// hashes, in order) and its root, this device, its local state and the
-/// time (and the departure window a test may set). The same inputs
-/// translate the same.
+/// What a translation is a function of: the objects the store holds that
+/// can change a decision (their hashes, in order; [`changes_decisions`]) and
+/// its root, this device, its local state and the time (and the departure
+/// window a test may set). The same inputs translate the same.
 type TranslationKey = (Hash, Option<DeviceKey>, Hash, u64, u64);
 
 ///
 /// Complete by construction: a translation reads the store only through its
 /// objects (each named by the hash of its object and signer; a signature is
 /// never read) and its root, and reads nothing else but these arguments and
-/// the departure window. `None` (never held) when the local state does not
+/// the departure window. An object that changes no decision (an audit
+/// record) translates to nothing and is read by no step of a translation, so
+/// it is not part of the key: every served command's record, as it goes
+/// round, would otherwise make every daemon it reaches translate the whole
+/// store again, several times (each gossip message's classification and
+/// listing, the devices scan, the cut list), a few ms each and more on a busy
+/// runner, while a shell's keystrokes wait for the CPU. `None` (never held) when the local state does not
 /// serialize: a key that could not tell two states apart is never made.
 fn translation_key(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> Option<TranslationKey> {
     use sha2::Digest as _;
     let mut objects = sha2::Sha256::new();
     objects.update(store.root());
-    for (hash, _) in store.iter() {
-        objects.update(hash);
+    for (hash, s) in store.iter() {
+        if changes_decisions(s.object.kind()) {
+            objects.update(hash);
+        }
     }
     let local: Hash = sha2::Sha256::digest(serde_json::to_vec(local_state).ok()?).into();
     Some((objects.finalize().into(), local_device.copied(), local, now, crate::test_hooks::ephemeral_unheard_secs()))
@@ -8610,6 +8618,36 @@ mod tests {
         let before = fsyncs();
         a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None })).unwrap();
         assert!(fsyncs() - before >= 1, "an enrolment was accepted before it was durable");
+    }
+
+    /// A store that gained only an audit record translates as it did: the
+    /// held translation is used, not a new one made (the verify mode of tests
+    /// checks it against a fresh one of the new store).
+    #[test]
+    fn an_audit_record_does_not_make_the_store_translate_again() {
+        let dir = TempDir::new("translate-history");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let local = LocalState::default();
+        let first = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
+        let before = bridges_in_process();
+        ps.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec()).unwrap();
+        let again = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
+        assert_eq!(first, again);
+        assert_eq!(bridges_in_process() - before, 0, "an audit record made the store translate again");
     }
 
     /// A peer's history entries applied from gossip wait for no fsync of the
