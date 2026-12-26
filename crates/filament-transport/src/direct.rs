@@ -666,6 +666,30 @@ impl Drop for DirectTransport {
     }
 }
 
+/// Test-hooks (`TUNLION_TEST_LATMARK`): marks an exec's control frames where
+/// QUIC takes them (`quic-send-start`, before the lane's send lock;
+/// `quic-sent`, written) and where the reader hands them on (`quic-recv`),
+/// in the gate's `LATMARK <us> <pid> <what>` form, with the lane. A network
+/// leg of a warm exec then splits into waiting to write, the wire, and
+/// waiting to be handled. Only the exec's own frames (`exec-*`, `l2-close`).
+#[cfg(feature = "test-hooks")]
+fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
+    if std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(payload) else { return };
+    let kind = v["type"].as_str().unwrap_or("");
+    if !(kind.starts_with("exec-") || kind == "l2-close") {
+        return;
+    }
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+    eprintln!("LATMARK {us} {} exec {what} {kind} sid={} lane={lane}", std::process::id(), v["sid"]);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn quic_mark(_what: &str, _lane: &str, _payload: &[u8]) {}
+
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
@@ -722,6 +746,10 @@ impl DirectTransport {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
+        let lane_name = if matches!(lane, Lane::Control) { "control" } else { "bulk" };
+        if kind == KIND_CONTROL {
+            quic_mark("quic-send-start", lane_name, payload);
+        }
         let budget = write_stall_budget(kind);
         let mut hdr = [0u8; 5];
         hdr[0] = kind;
@@ -750,6 +778,9 @@ impl DirectTransport {
         let body_us = t_body_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if trace && lock_us + hdr_us + body_us > 1000 {
             dlog!("[TRACE direct write_framed] lock={}us hdr={}us body={}us payload_len={} kind={}", lock_us, hdr_us, body_us, payload.len(), kind);
+        }
+        if kind == KIND_CONTROL {
+            quic_mark("quic-sent", lane_name, payload);
         }
         Ok(())
     }
@@ -1469,6 +1500,7 @@ fn reader_task(
             frames += 1;
             match kind {
                 KIND_CONTROL => {
+                    quic_mark("quic-recv", "-", &body);
                     match crate::control_limits::decode_control(&body) {
                         Some(v) => {
                             let _ = tx.send(crate::net::Ev::Sourced {
