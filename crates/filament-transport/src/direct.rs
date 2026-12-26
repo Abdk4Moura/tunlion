@@ -691,11 +691,11 @@ fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
 fn quic_mark(_what: &str, _lane: &str, _payload: &[u8]) {}
 
 /// Test-hooks (`TUNLION_TEST_LATMARK`): marks a keystroke-sized data frame
-/// (at most 64 bytes) where QUIC takes it and where the reader hands it on,
+/// (at most 512 bytes: an echo carries the terminal's redraw) where QUIC takes it and where the reader hands it on,
 /// so a keystroke's echo splits into the same parts an exec's frames do.
 #[cfg(feature = "test-hooks")]
 fn quic_mark_data(what: &str, sid: u32, len: usize) {
-    if len > 64 || std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
+    if len > 512 || std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
         return;
     }
     let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);

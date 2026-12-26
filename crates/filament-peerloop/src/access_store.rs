@@ -4200,6 +4200,8 @@ fn sync_all_sim(f: &std::fs::File) -> std::io::Result<()> {
 thread_local! {
     /// fsyncs of the access store made on this thread.
     static FSYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Appends to an object log that were made durable before returning.
+    static LOG_FSYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `e` is a lock not acquired by its deadline: the store is busy, not
@@ -5907,7 +5909,22 @@ impl PersistentAccessStore {
         }
         let frames: Vec<Vec<u8>> = inserted.iter().filter_map(|h| self.store.get(h).map(|s| s.encode())).collect();
         let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
-        self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
+        // Objects that change no decision (another device's audit records,
+        // as every served command's gossip brings) are durable in the next
+        // batch, like this device's own; anything that can change a decision
+        // is durable before the append returns. A gossip apply fsynced every
+        // peer's history record, one per exec per device, under the store's
+        // lock (docs/design-access.md, section 6).
+        let durability = if inserted
+            .iter()
+            .filter_map(|h| self.store.get(h))
+            .all(|s| !changes_decisions(s.object.kind()))
+        {
+            Durability::Batched
+        } else {
+            Durability::Now
+        };
+        self.loaded_log_offset += append_object_log_as(&self.objects_path, &frame_refs, durability)?;
         if self.loaded_log_ino.is_none() {
             self.loaded_log_ino = file_ino(&self.objects_path);
         }
@@ -6761,6 +6778,8 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
         note_batched_append(path);
         return Ok(batch.len() as u64);
     }
+    #[cfg(test)]
+    LOG_FSYNCS.with(|n| n.set(n.get() + 1));
     sync_all_sim(&f)?;
     #[cfg(unix)]
     if was_new {
@@ -8591,6 +8610,45 @@ mod tests {
         let before = fsyncs();
         a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None })).unwrap();
         assert!(fsyncs() - before >= 1, "an enrolment was accepted before it was durable");
+    }
+
+    /// A peer's history entries applied from gossip wait for no fsync of the
+    /// object log: like
+    /// this device's own, they change no decision and are durable in the next
+    /// batch. (Each served command's record was fsynced on every device it
+    /// reached, under the store's lock; on a CI runner the owner's thread sat
+    /// in submit_bio_wait inside a 311 ms IO stall during a warm exec.)
+    #[test]
+    fn a_peers_history_from_gossip_waits_for_no_fsync() {
+        let dir_a = TempDir::new("gossip-hist-a");
+        let dir_b = TempDir::new("gossip-hist-b");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } });
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let open = |dir: &TempDir| {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &mesh, &enrol_a, &enrol_b] {
+                ps.insert_signed(o).unwrap();
+            }
+            ps
+        };
+        let mut a = open(&dir_a);
+        let mut b = open(&dir_b);
+        a.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec()).unwrap();
+        let entry: Vec<u8> = a.store().of_kind(Kind::History).map(|(_, s)| s.encode()).next().expect("the entry");
+        let before = LOG_FSYNCS.with(|n| n.get());
+        let (step, _, _) = b
+            .apply_gossip_verified(Some(&b_dev), &a_dev, GossipMsg::Objects { root, objects: vec![entry] }, 100)
+            .unwrap();
+        assert_eq!(step.inserted.len(), 1, "the entry was taken");
+        assert_eq!(LOG_FSYNCS.with(|n| n.get()) - before, 0, "a peer's history entry waited for the disk");
     }
 
     #[test]
