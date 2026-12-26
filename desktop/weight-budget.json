@@ -98,6 +98,13 @@
     "darwin.installed_mb": "42.6 -> 42.7: +0.1 measured (42.7 -> 42.8). The base itself measured over budget (42.7 > 42.6, .dmg 20.68 > 20.64; the CLI is 25.65 against 25.45 at the eca7cfd5e raise): that is fresh-mesh growth, not raised here",
     "darwin.installer_mb": ".dmg 20.64 -> 20.77: +0.13 measured (20.68 -> 20.81)"
   },
+  "_raised_2026_12_26_weight_measured": {
+    "_how": "Raised 2026-12-26 for Windows and macOS, same ruling (trim first, then the old budget plus the measured growth); Linux trimmed under its budget, not raised. Baseline: desktop-weight run 51769896342 on feat/access-ui 5c6e2ea9b, the measurement the budgets above were set from; measured: run 51899133696 on fix/weight-measured 014012598 (fresh-mesh bf8dfea2a plus the trims below). Growth in between: fresh-mesh 3d4b5c423 -> 58261eced (the access rules, groups and allowances: the CLI verbs rules and groups, grant and never on groups, the access contract, rules_view, the tunlion-access selector, the access store's group names; the popover's access pages) and 58261eced -> bf8dfea2a (the link stack: path states, the warm relay path under the direct one, the quinn fork). Release builds on build-1 at the three commits, cargo bloat --crates, Linux, stripped: CLI 34,211,192 -> 34,852,600 -> 34,900,312 bytes (+641,408 then +47,712); 3d4b -> 58261: filament_peerloop +243,071, std/core/alloc instantiations for the new types +147,713 (BTreeMap and stable sort), tunlion +135,072 (rules_cmd, grant_cmd, the clap subcommands +29,851), tunlion_access +26,970, tunlion_objects +10,723; 58261 -> bf8d: filament_transport +101,529, quinn_proto +15,481, tokio +19,563, filament_peerloop -108,263. tunlion-popover 17,477,632 -> 17,746,720 (+269,088: tunlion_popover +134,465, i_slint_core +90,403, tunlion_desktop_common +39,280), unchanged by the link stack. No dependency was added (Cargo.lock: the quinn fork replaces quinn 0.11.9 at the same features, windows-sys pins move between versions already in the lock); nothing test-only is linked. Trimmed first, both on this branch: (1) identical code folding on x86_64 Linux (.cargo/config.toml: LLVM's address-significance table and lld --icf=safe); rustc emits each generic and each cross-crate inline function once per using crate, and only the Linux linker kept every copy (ld64 and MSVC fold them by default): CLI 34,900,312 -> 33,682,576, popover 17,746,720 -> 17,525,536; (2) access_store::group_labels took a generic closure from five callers, so it and its sort were compiled five times; a trait object makes one: CLI 33,682,576 -> 33,623,440 on Linux, and on the folding platforms CLI 42.56 -> 42.53 MB (Windows) and 26.15 -> 26.11 MB (macOS) against run 51877318709 on fresh-mesh 165b8b9e1. Linux measured installed 57.5 (59.3 before), .deb 26.45, .rpm 26.46, under the budgets, so Linux is not raised. Windows and macOS already fold, so what remains there is the product growth above.",
+    "windows.installed_mb": "59.8 -> 60.6: +0.8 measured (59.7 -> 60.5; CLI 41.78 -> 42.53, popover 12.05 -> 12.09), the growth above",
+    "windows.installer_mb": "-setup.exe 17.01 -> 17.25: +0.24 measured (16.96 -> 17.2), same cause",
+    "darwin.installed_mb": "42.7 -> 43.4: +0.6 measured (42.8 -> 43.4; CLI 25.65 -> 26.11, popover 11.07 -> 11.13), the growth above, plus the 0.1 the access UI block left unraised (its base measured 42.7 against 42.6: the macOS CLI 25.45 at eca7cfd5e -> 25.65 at 51d150e5b, macOS-only growth: the Linux release CLI, stripped, measured 34,178,384 bytes in the eca7cfd5e block's build and 34,211,192 at 3d4b5c423 here; not attributed by crate, as there is no macOS build here)",
+    "darwin.installer_mb": ".dmg 20.77 -> 21.0: +0.19 measured (20.81 -> 21.0), the growth above, plus the 0.04 the access UI block left unraised (20.68 against 20.64), same cause as the installed line"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -120,9 +127,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 59.8,
+    "installed_mb": 60.6,
     "installer_mb": {
-      "-setup.exe": 17.01
+      "-setup.exe": 17.25
     }
   },
   "darwin": {
@@ -132,9 +139,9 @@
       "open_window": 79.3
     },
     "open_popover_private_mb": 40,
-    "installed_mb": 42.7,
+    "installed_mb": 43.4,
     "installer_mb": {
-      ".dmg": 20.77
+      ".dmg": 21.0
     }
   }
 }
