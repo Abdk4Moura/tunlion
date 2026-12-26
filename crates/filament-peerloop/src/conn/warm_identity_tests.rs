@@ -12140,6 +12140,44 @@ async fn a_cli_pairs_establishment_opens_no_webrtc_link() {
     );
 }
 
+/// A daemon whose address changed goes silent on signaling: the server
+/// says its sid left when the old socket's pings time out ("why": "silent"),
+/// and the device's new presence may come only after that (slow-link gate
+/// S2 relayed at 64 kbit/s: the departure at 10:20:39, the new sid the same
+/// second, after it). Behind a bulk at 64 kbit/s the session reads
+/// Unreachable, so the departure, no new presence yet and the silence
+/// ended the session of a running daemon at once (owner decision 1: it
+/// never expires while both daemons run; a long cut ends only after one
+/// failed reconnect). A silent departure awaits the device's new presence;
+/// a closed one (a killed daemon's socket) does not.
+#[tokio::test]
+async fn a_silent_departure_awaits_the_devices_new_presence() {
+    use crate::resilience::{session_end, Successor};
+    use filament_proto::link_liveness::Liveness;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for (sid, why) in [("sid-cut", Some("silent")), ("sid-killed", None)] {
+        let session = Rec::new(sid, &log);
+        session.durable.store(true, Ordering::Relaxed);
+        let mut l = linked_direct(sid, sid, &format!("uid-{sid}"), session.clone());
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.into(), "fleet-rv".into()));
+        conn.links.insert(sid.into(), l);
+        let mut left = json!({ "id": sid });
+        if let Some(why) = why {
+            left["why"] = json!(why);
+        }
+        conn.on_known_peer_left(&left);
+    }
+    assert!(
+        !session_end(true, Liveness::Unreachable, conn.session_successor("sid-cut")),
+        "a silent departure with no new presence yet ended the session"
+    );
+    assert_eq!(conn.session_successor("sid-killed"), Successor::None, "a closed departure is a killed daemon's");
+    // Its new presence comes: one reconnect attempt, as for any departure.
+    conn.roster.insert("sid-new".into(), json!({ "id": "sid-new", "uid": "uid-sid-cut", "name": "m2" }));
+    assert_eq!(conn.session_successor("sid-cut"), Successor::Dialing);
+}
+
 /// A fleet member's daemon whose address changed (slow-link gate S2 at
 /// 64 kbit/s: m2 rebound during a bulk) reconnects to signaling under a new
 /// sid, and its old sid leaves; behind the bulk the session reads

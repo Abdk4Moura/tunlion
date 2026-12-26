@@ -992,6 +992,16 @@ def poll_check(eio, watch, hold, grace, sio_sid=None):
     return closed
 
 
+def departure_why(reason):
+    """What a peer is told about a departure: "silent" when the socket's
+    pings timed out (the client went quiet: a network change or a cut, so
+    the device may be reconnecting from a new address), nothing for a socket
+    that closed (a client that left, a killed process). A durable session
+    ends at once only on a closed departure; a silent one awaits the
+    device's new presence (owner decision 1)."""
+    return "silent" if str(reason or "") == "ping timeout" else None
+
+
 def make_registry(redis_url):
     return _RedisRegistry(redis_url) if redis_url else _MemRegistry()
 
@@ -1558,19 +1568,22 @@ def register(socketio, registry, poll_watch=None):
         _do_leave(request.sid)
 
     @socketio.on("disconnect")
-    def on_disconnect():
-        _tel("disconnect", sid=request.sid)
-        _do_leave(request.sid)
+    def on_disconnect(reason=None):
+        _tel("disconnect", sid=request.sid, reason=str(reason))
+        _do_leave(request.sid, departure_why(reason))
 
-    def _channel_goodbye(sid):
+    def _channel_goodbye(sid, why=None):
+        left = {"id": sid}
+        if why:
+            left["why"] = why
         for ch, others in registry.unsubscribe_all(sid).items():
             for other in others:
-                emit("known-peer-left", {"id": sid, "channel": ch}, to=other)
+                emit("known-peer-left", {**left, "channel": ch}, to=other)
 
-    def _do_leave(sid):
+    def _do_leave(sid, why=None):
         """Full departure (leave event, disconnect): channels and room."""
         _legacy_sessions.pop(sid, None)
-        _channel_goodbye(sid)
+        _channel_goodbye(sid, why)
         local_sids.discard(sid)
         _leave_room(sid)
 

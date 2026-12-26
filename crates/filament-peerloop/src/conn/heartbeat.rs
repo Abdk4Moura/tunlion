@@ -296,7 +296,9 @@ impl Conn {
             .map(|(p, _)| p)
             .collect();
         if others.is_empty() {
-            return Successor::None;
+            // A sid that went silent may be its device reconnecting from a
+            // new address: its new presence is awaited, never taken as gone.
+            return if self.builds.left_silent.contains(pid) { Successor::Awaited } else { Successor::None };
         }
         if others.iter().any(|o| self.link_answers(o)) {
             return Successor::Up;
@@ -321,6 +323,8 @@ impl Conn {
     pub(crate) async fn end_departed_sessions(&mut self) {
         let links = &self.links;
         self.builds.left_sids.retain(|p| links.contains_key(p));
+        let left_sids = &self.builds.left_sids;
+        self.builds.left_silent.retain(|p| left_sids.contains(p));
         let left: Vec<String> = self.builds.left_sids.iter().cloned().collect();
         for pid in left {
             if self.live_link_kind(&pid) != Some(crate::resilience::LinkKind::Session) {
@@ -341,6 +345,7 @@ impl Conn {
                     "the session to '{name}' ended: it left the server, answers on no path, and did not come back; the device is unreachable"
                 ));
                 self.builds.left_sids.remove(&pid);
+                self.builds.left_silent.remove(&pid);
                 self.drop_link(&pid, DropReason::PeerGone);
             }
         }

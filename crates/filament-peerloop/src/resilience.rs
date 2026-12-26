@@ -75,6 +75,11 @@ pub enum Successor {
     None,
     /// A new presence, a session toward it being dialled or built.
     Dialing,
+    /// No new presence yet, after a departure by silence (the server's
+    /// pings to the old socket timed out: a network change or a cut, not a
+    /// closed socket): the device may be reconnecting, so the session waits
+    /// for its new presence and the one reconnect attempt to it.
+    Awaited,
     /// A new presence, and the one reconnect attempt toward it failed.
     Failed,
     /// A new presence that answers on a session of its own (its proof
@@ -115,6 +120,8 @@ fn a_session_ends_only_when_its_sid_left_it_answers_nowhere_and_a_reconnect_fail
     assert!(session_end(true, Liveness::Unreachable, Successor::Failed), "cut, reconnect failed");
     // A new presence that answers supersedes it instead.
     assert!(!session_end(true, Liveness::Unreachable, Successor::Up));
+    // Silent departure, no new presence yet: a reconnecting device, awaited.
+    assert!(!session_end(true, Liveness::Unreachable, Successor::Awaited), "silent, awaited");
     // Slow: it answers, late or not.
     for v in [Liveness::Up { rtt_ms: 4000 }, Liveness::Suspect, Liveness::Proving] {
         assert!(!session_end(true, v, Successor::None), "{v:?}");

@@ -501,6 +501,9 @@ pub struct BuildPipeline {
     pub(super) revoked_peers: SimHashMap<String, RetiredIntent>,
     /// Sessions whose sid the server said left signaling (`session_end`).
     pub(crate) left_sids: SimHashSet<String>,
+    /// Those of `left_sids` whose departure was by silence (the server's
+    /// `known-peer-left` says "why": "silent"): `Successor::Awaited`.
+    pub(crate) left_silent: SimHashSet<String>,
     /// New presences of a departed session's device one reconnect attempt
     /// was made toward (`session_successor`).
     pub(crate) reconnects_tried: SimHashSet<String>,
@@ -555,6 +558,7 @@ impl BuildPipeline {
             current_intent: SimHashMap::default(),
             revoked_peers: SimHashMap::default(),
             left_sids: SimHashSet::default(),
+            left_silent: SimHashSet::default(),
             reconnects_tried: SimHashSet::default(),
             revoked_bindings: SimHashSet::default(),
             candidate_wake: Arc::new(AtomicBool::new(false)),

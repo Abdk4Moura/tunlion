@@ -3977,6 +3977,9 @@ impl Conn {
         // leaves while its session still reads Up).
         if self.links.contains_key(pid) {
             self.builds.left_sids.insert(pid.to_string());
+            if v["why"].as_str() == Some("silent") {
+                self.builds.left_silent.insert(pid.to_string());
+            }
         }
         // Only a link that carries traffic keeps the entry. An attempt still
         // in flight toward a sid the server just reported gone cannot finish
