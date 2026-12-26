@@ -1758,6 +1758,135 @@ mod tests {
         assert_eq!(access_store::bridges_in_process() - before, 4, "each change translates once");
     }
 
+    /// A held translation answers exactly as a fresh one, for every
+    /// question, before and after every kind of change: a grant revoked, a
+    /// device frozen, a never (signed, and this device's own), a group made
+    /// and a device tagged into a granted group, a departure (signed, heard
+    /// stamps, this device leaving), and the clock crossing a grant's end.
+    /// Randomized stores and change orders; each question is asked twice
+    /// over the held translations (the second reads a held one, which unit
+    /// tests also check against a fresh one on every use) and once with
+    /// none held.
+    #[test]
+    fn a_held_translation_answers_as_a_fresh_one_across_every_kind_of_change() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let sign = |m: &mut Mesh, o: Object| -> tunlion_objects::Hash {
+            let sk = m.phrase.signing_key();
+            let signed = Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec());
+            let h = signed.hash();
+            m.store.insert(&signed.encode(), &OwnerVerifier::tunlion()).unwrap();
+            h
+        };
+        let t0 = now();
+        let mut asked = 0usize;
+        for seed in 0..24u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed);
+            let mut m = Mesh::new();
+            let me = m.me;
+            let others: Vec<DeviceKey> = (0..2).map(|_| key()).collect();
+            for d in &others {
+                sign(&mut m, Object::Enrol { device: *d, until: None, name: None });
+            }
+            // Facts the translation itself judges at its time (not only the
+            // engine asked of it): a named device whose enrolment ends as the
+            // clock crosses, and a mesh whose own end may be crossed.
+            let ending = key();
+            sign(&mut m, Object::Enrol { device: ending, until: Some(t0 + 1), name: Some(format!("ending-{seed}")) });
+            if rng.below(2) == 0 {
+                sign(&mut m, Object::Mesh { window: 24 * 3600, until: Some(t0 + 1) });
+            }
+            let mut subjects = vec![m.peer, ending];
+            subjects.extend(others.iter().copied());
+            let verbs = [ObjVerb::Shell, ObjVerb::Files, ObjVerb::Folders];
+            let mut grants = Vec::new();
+            for _ in 0..(2 + rng.below(4)) {
+                let from = subjects[rng.below(subjects.len() as u64) as usize];
+                let verb = verbs[rng.below(3) as usize];
+                // Some end one or two seconds from now: the clock crosses them.
+                let until = match rng.below(3) {
+                    0 => None,
+                    1 => Some(t0 + 1),
+                    _ => Some(t0 + 2 + rng.below(3)),
+                };
+                grants.push(sign(&mut m, Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(from), verb: GrantVerb::Use(verb), target: Target::Device(me), until })));
+            }
+            let mut local = LocalState { last_heard: t0, ..LocalState::default() };
+            let mut at = t0;
+            let check = |m: &Mesh, local: &LocalState, at: u64, asked: &mut usize| {
+                for subject in &subjects {
+                    for verb in [Verb::Shell, Verb::Files, Verb::Folders] {
+                        let ask = use_ask(verb);
+                        let held = decide_in(&m.store, local, &m.me, subject, &ask, at);
+                        let again = decide_in(&m.store, local, &m.me, subject, &ask, at);
+                        let fresh = access_store::without_held_translations(|| decide_in(&m.store, local, &m.me, subject, &ask, at));
+                        assert_eq!(held, fresh, "seed {seed}: a held answer differs from a fresh one");
+                        assert_eq!(again, fresh, "seed {seed}: a held answer differs from a fresh one");
+                        *asked += 1;
+                    }
+                    let cover = shell_cover_in_at(&m.store, local, &m.me, subject, at);
+                    let fresh = access_store::without_held_translations(|| shell_cover_in_at(&m.store, local, &m.me, subject, at));
+                    assert_eq!(cover, fresh, "seed {seed}: a held cover differs from a fresh one");
+                    let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), local, subject, at);
+                    let fresh = access_store::without_held_translations(|| access_store::classify_peer_scope(&m.store, Some(&m.me), local, subject, at));
+                    assert_eq!(scope, fresh, "seed {seed}: a held scope differs from a fresh one");
+                }
+            };
+            check(&m, &local, at, &mut asked);
+            let mut kinds: Vec<u8> = (0..8).collect();
+            for i in (1..kinds.len()).rev() {
+                kinds.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            for kind in kinds {
+                let subject = subjects[rng.below(subjects.len() as u64) as usize];
+                match kind {
+                    0 => {
+                        let g = grants[rng.below(grants.len() as u64) as usize];
+                        sign(&mut m, Object::Revoke { grant: g });
+                    }
+                    1 => {
+                        sign(&mut m, Object::Freeze { device: subject });
+                    }
+                    2 => {
+                        sign(&mut m, Object::Never { who: Grantee::Device(subject), verb: ObjVerb::Files, on: Target::Device(me) });
+                    }
+                    3 => {
+                        local.never.insert("shell".into());
+                    }
+                    4 => {
+                        let group = tunlion_objects::test_group(&format!("g{seed}"));
+                        sign(&mut m, Object::GroupMake { group, name: format!("g{seed}") });
+                        sign(&mut m, Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Group(group), verb: GrantVerb::Use(ObjVerb::Folders), target: Target::Device(me), until: None }));
+                        sign(&mut m, Object::Tag { device: subject, group, nonce: [seed as u8; 16] });
+                    }
+                    5 => {
+                        sign(&mut m, Object::Left { device: subject, at });
+                        local.seen.insert(access_store::device_id(&subject), at);
+                    }
+                    6 => {
+                        local.departed_at = Some(at);
+                    }
+                    _ => {
+                        // The clock crosses a grant's end: asked in the same
+                        // second again, then in the next.
+                        check(&m, &local, at, &mut asked);
+                        at += 1;
+                    }
+                }
+                check(&m, &local, at, &mut asked);
+            }
+        }
+        assert!(asked > 1000, "{asked} questions");
+    }
+
     #[test]
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
