@@ -93,6 +93,13 @@ pub async fn handle_warm_exec(
         conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
     let mux = crate::l2::mux_for_link(muxes, &pid, &t, conn.host.clone(), &conn.log);
+    // Through a frame gate, as a warm send rides: a path that replaces this one
+    // while the exec runs keeps it draining and moves the session at a frame
+    // boundary (`warm_send::hand_off_sessions`) instead of closing it under the
+    // command. On the bare transport nothing counted as riding it, so the
+    // replaced path was released at once and the answer to the open, still
+    // on its way over it, was dropped as stale.
+    let t: Arc<dyn Transport> = crate::l2::warm_send::gate_for(&pid, t);
     let board = conn.verdict_board.clone();
     board.note(&pid, conn.link_liveness(&pid));
     let tx = tx.clone();
