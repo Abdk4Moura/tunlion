@@ -2443,15 +2443,23 @@ process.stdout.write('ok\n');
             crate::l2::warm_send::rides(&pid, &path),
             "a served exec is a session on the path it was opened on"
         );
-        // NoExec refuses the spawn: the session ends, and with it the ride.
-        let mut ended = false;
-        for _ in 0..1000 {
-            if !crate::l2::warm_send::rides(&pid, &path) {
-                ended = true;
-                break;
+        // NoExec refuses the spawn (on a blocking thread): the session ends,
+        // and with it the ride. Awaited on the gate's drop, never on a count
+        // of yields (the refusal finishes off the runtime, so no count of
+        // them is enough under load).
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let dropped = crate::handoff::GATE_DROPPED.notified();
+                tokio::pin!(dropped);
+                dropped.as_mut().enable();
+                if !crate::l2::warm_send::rides(&pid, &path) {
+                    return;
+                }
+                dropped.await;
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .is_ok();
         assert!(ended, "the session ended but still rides the path: {:?}", t.controls());
     }
 
