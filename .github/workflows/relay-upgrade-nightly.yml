@@ -1,5 +1,8 @@
-# Nightly relay->direct upgrade gate over a real TURN relay
-# (runner/sim/relay_upgrade_test.sh, #898/#902).
+# Nightly gate: a session born over a real TURN relay (coturn) gains a direct
+# path when the network heals, under the same connection, and rides a flaky
+# direct path the same way (runner/sim/relay_upgrade_test.sh). The relay is
+# the session's warm path (docs/design/durable-peer-session.md, owner
+# decision 7): there is no relay->direct upgrade to a new link any more.
 #
 # Pull requests and pushes to main run the same gate inside Capability CI's
 # Linux smoke job, on the release + test-hooks binary that job already builds,
@@ -8,7 +11,7 @@
 # skipped, and a coturn or runner image change. It builds its own release +
 # test-hooks binary once a night (sccache-backed), which is the only extra
 # compile this gate costs.
-name: Relay Upgrade Nightly
+name: Relay Direct Path Nightly
 
 on:
   schedule:
@@ -25,7 +28,7 @@ env:
 
 jobs:
   relay-upgrade:
-    name: relay upgrade gate (ubuntu, coturn)
+    name: relay direct-path gate (ubuntu, coturn)
     runs-on: ubuntu-latest
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
@@ -68,11 +71,11 @@ jobs:
       - name: Build tunlion (release, test-hooks)
         working-directory: cli
         run: cargo build --release --locked --features test-hooks
-      - name: Relay upgrade gate
+      - name: Relay direct-path gate
         run: |
           t0=$(date +%s)
           bash runner/sim/relay_upgrade_test.sh
-          echo "relay upgrade gate took $(( $(date +%s) - t0 ))s"
+          echo "relay direct-path gate took $(( $(date +%s) - t0 ))s"
         env:
           FILJOB_BIN: ${{ github.workspace }}/target/release/tunlion
           TUNLION_REQUIRE_TURN: "1"

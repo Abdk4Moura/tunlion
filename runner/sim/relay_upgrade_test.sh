@@ -1,44 +1,40 @@
 #!/usr/bin/env bash
-# Tunlion — P5 RELAY->DIRECT AUTO-UPGRADE gate (deterministic).
+# Tunlion: a relayed session gains a direct path, over a real TURN relay.
 #
-# SLO-measurement gate for transport-resilience §P5 (GAP-6). P1 makes a peer FALL
-# to relay when direct stalls, and `relay_committed` deliberately stops the
-# known-bad direct path from re-winning the race during cutover. But that makes
-# relay a ONE-WAY TRAPDOOR: once on relay the peer STAYS on relay even after the
-# network heals and direct would work again. P5 fixes that: a background prober
-# keeps probing for a direct path while serving on relay, and SEAMLESSLY upgrades
-# back to direct the moment one is confirmed STABLE (verify-before-upgrade). Relay
-# becomes a way-station, not a destination.
+# Owner decision 7 (docs/design/durable-peer-session.md, section 8): QUIC over
+# TURN is the session's warm relay path, and "a relayed path is a new link" is
+# never built. So there is no relay->direct upgrade any more (no prober, no
+# verify window, no handoff to a second link): a session born over the relay
+# learns the peer's direct addresses from its MACed announce, challenges them,
+# and sends on the direct path once one answers, under the same QUIC
+# connection (design 6.3, step 4). This gate holds that over coturn, the
+# relay production runs, where relay-quic-gates.sh U1 uses the in-process
+# fixture.
 #
-# How the relay phase + the heal are forced deterministically:
-#   - TUNLION_TEST_FREEZE_PERSIST=1 + TUNLION_TEST_FREEZE_AFTER_BYTES=N make
-#     EVERY direct-QUIC transport go dark — so the direct ladder EXHAUSTS and the
-#     session falls to the TURN relay (P1 rung d, `relay_committed`).
-#   - TUNLION_TEST_WEBRTC_RELAY_ONLY=1 + a local coturn make "relay" concretely
-#     the TURN route (a real relay carries the session).
-#   - TUNLION_TEST_DIRECT_UNBLOCK_MS=M LIFTS the persistent freeze for any direct
-#     transport born after M ms — i.e. the network HEALS mid-session. The prober's
-#     fresh DIRECT standby (born after the lift) then carries data, so the
-#     verify-before-upgrade confirms it and CUTS OVER back to direct.
-#   - TUNLION_TEST_DIRECT_FLAKY=1 (RUN F only) makes the post-lift standby connect
-#     then RE-FREEZE immediately — a flaky direct path. The verify guard MUST catch
-#     this and DISCARD it (stay on relay) — proving no flap.
+# How the relay phase and the heal are made:
+#   - TUNLION_DIRECT_TEST_BLOCK=file:<path> blocks every direct path while the
+#     file exists: the race's direct candidates and a relayed session's own
+#     direct path (path_socket::UdpSocket::learned_only). Punching is off
+#     (TUNLION_HOLEPUNCH=0), so the two daemons' session is born over coturn.
+#   - Removing the file mid-transfer is the network healing.
+#   - RUN F adds TUNLION_TEST_DIRECT_PATH_FLAP_MS (test-hooks): the direct
+#     path the session gains then carries for N ms and swallows everything
+#     for N ms, over and over (a flaky direct path).
 #
-# ASSERTS (deterministic; RUNS x):
-#   RUN U (heal -> UPGRADE):
-#     (a) the session FELL to the relay route (the trapdoor we're escaping),
-#     (a2) that relay route is the same QUIC link relayed through TURN (step 3
-#         of docs/design/quic-over-turn.md): rung (d) re-races with only the
-#         relay candidate, and no WebRTC link is ever built between two CLIs,
-#     (b) the prober DETECTED a direct path and UPGRADED back ("upgraded back to a
-#         direct path") within the expected window,
-#     (c) the session stayed intact + byte-EXACT across the upgrade (sha256),
-#     (d) `relay_committed` was cleared — the upgrade banner is the ground truth
-#         (it's printed only by perform_upgrade, which clears relay_committed).
-#   RUN F (flaky direct -> NO FLAP):
-#     (e) the session fell to relay, the prober found the (flaky) direct path and
-#         entered VERIFY, but the verify guard DISCARDED it ("staying on relay (no
-#         flap)") and NEVER upgraded — and still completed byte-exact on relay.
+# ASSERTS, RUNS times each:
+#   RUN U (the network heals):
+#     (a) the session was born over the relay, as relayed QUIC (no WebRTC
+#         link between two CLIs), and had no direct path while blocked,
+#     (b) once direct opens it gains a direct path within U_BOUND_MS, while
+#         the transfer is still running,
+#     (c) the same session throughout: no link built or proven after the
+#         heal on either end, one link to the peer from first to last,
+#     (d) the transfer completes byte-exact (sha256), with no cut and no
+#         resume.
+#   RUN F (a flaky direct path):
+#     (e) the session moves between its paths as the direct one comes and
+#         goes, never to a new link, and the transfer completes byte-exact
+#         with no cut and no resume.
 #
 # Isolated: own backend on a private port, own coturn on private ports, own
 # TUNLION_CONFIG_DIRs, the BUILT --features test-hooks binary. Never the live
@@ -50,13 +46,6 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CLI_DIR="$ROOT/cli"
 BIN="${FILJOB_BIN:-$CLI_DIR/target/release/tunlion}"
-# Verbosity: the resilience PROOF lines this gate greps for (stall detected,
-# repairing in place, warm cutover, signaling reconnected, falling back to the
-# TURN relay, resuming at, parked for resume, …) emit at the CLI's `debug`
-# level. Export TUNLION_LOG=debug so every $BIN child prints them; the
-# value-prop lines (route, relay banner, P5 upgrade) are `critical` and show
-# regardless. Respect an explicit override if the caller set one.
-export TUNLION_LOG="${TUNLION_LOG:-debug}"
 PORT="${TUNLION_TEST_PORT:-8096}"
 SERVER="http://127.0.0.1:$PORT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/relay-upgrade.XXXXXX")"
@@ -69,39 +58,15 @@ TURN_MINP="${TURN_MINP:-34600}"
 TURN_MAXP="${TURN_MAXP:-34699}"
 TURN_SECRET="${TURN_SECRET:-filament-sim-secret}"
 
-# Knobs. Freeze early + detect fast so the fall-to-relay happens in seconds; a
-# large payload keeps the transfer in flight on relay long enough for the prober
-# to find direct and upgrade MID-SESSION; the heal (unblock) fires soon after the
-# relay commit; the verify window is short so the upgrade lands inside the run.
-#
-# Timing budget that makes the upgrade land DETERMINISTICALLY (validated): the
-# initial 700KB freezes the direct path at ~1-2s uptime → fall to relay. The heal
-# (UNBLOCK_MS=4000) lifts the freeze for direct transports born after 4s uptime;
-# until then every prober standby is born pre-heal and re-freezes at byte 0, which
-# the verify-before-upgrade guard correctly DISCARDS ("no flap"). The FIRST
-# post-heal standby (born >4s) holds through the verify window and UPGRADES — so
-# the upgrade lands at ~uptime 5-6s. The 80MB payload over loopback-TURN takes
-# ~10s+ (the pre-heal no-flap churn extends it further), so the transfer is still
-# in flight when the upgrade lands. UNBLOCK_MS must stay ABOVE the ~2s initial-
-# freeze moment (so we fall to relay first) and BELOW the relay-phase duration.
-FREEZE_AT="${FREEZE_AT:-700000}"          # bytes before the direct data path goes dark
-STALL_MS="${STALL_MS:-1500}"              # watchdog threshold (well under patience)
-UNBLOCK_MS="${UNBLOCK_MS:-4000}"          # heal: direct transports born after this stream
-UPGRADE_FIRST_MS="${UPGRADE_FIRST_MS:-1500}"   # first re-probe after falling to relay
-UPGRADE_STEADY_MS="${UPGRADE_STEADY_MS:-4000}" # steady cadence cap
-UPGRADE_VERIFY_MS="${UPGRADE_VERIFY_MS:-1200}" # sustained-progress window before cutover
-UPGRADE_VERIFY_IDLE_MS="${UPGRADE_VERIFY_IDLE_MS:-900}"  # idle guard during verify
-# 240MB: the file must span the relay phase AND the upgrade. The relay is now
-# built at the first stall (about 2 s in, on both ends), so 80MB finished before
-# the heal (UNBLOCK_MS) and the prober's verify window and the upgrade was not
-# observable (2 of 8 U runs). The assertions are unchanged.
-# 800MB since the relay phase is relayed QUIC (rung d over QUIC): it moves
-# about 70 MiB/s through the loopback coturn, where the WebRTC relay crawled,
-# so 240MB finished about 3 s into the relay phase, before the heal, and there
-# was no transfer left for the upgrade to land in. The assertions are unchanged.
-BIG_BYTES="${BIG_BYTES:-800000000}"
+# 2 GB: in flight on loopback coturn (about 70 MiB/s) across the heal and the
+# first probe rounds after it.
+BIG_BYTES="${BIG_BYTES:-2000000000}"
 RUNS="${RUNS:-2}"                          # determinism: repeat the whole gate
-RETRIES="${RETRIES:-10}"                   # re-seats for the independently-flaky initial dial
+# A relayed session's paths are challenged every 2 s (path_socket
+# PROBE_EVERY), its learned direct addresses among them while it has no
+# trusted direct path: the first round after the heal validates one.
+U_BOUND_MS="${U_BOUND_MS:-5000}"
+FLAP_MS="${FLAP_MS:-1500}"
 
 PASS=0; FAIL=0
 say()  { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
@@ -109,8 +74,12 @@ ok()   { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
 hashof() { sha256sum "$1" | cut -d' ' -f1; }
 pids=()
+DA="$WORK/devA"; DB="$WORK/devB"
 cleanup() {
   for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null; done
+  for d in "$DA" "$DB"; do
+    [ -d "$d" ] && TUNLION_CONFIG_DIR="$d" timeout 20 "$BIN" down --yes >/dev/null 2>&1
+  done
   [ -n "${OWN_BACKEND:-}" ] && kill "$OWN_BACKEND" 2>/dev/null
   [ -n "${OWN_TURN:-}" ] && kill "$OWN_TURN" 2>/dev/null
   # TUNLION_KEEP_WORK=1 keeps the logs (daemons, sends, coturn, backend).
@@ -122,8 +91,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Resilience gates drive the env-gated test hooks (TUNLION_TEST_*), which ship
-# ONLY in a `--features test-hooks` build (stripped from default/release).
+# The flaky-direct run drives an env-gated test hook (TUNLION_TEST_*), which
+# ships ONLY in a `--features test-hooks` build (stripped from default/release).
 if [ -z "${FILJOB_BIN:-}" ]; then
   ( cd "$CLI_DIR" && cargo build --release --features test-hooks ) || { echo "build failed"; exit 2; }
 fi
@@ -132,11 +101,26 @@ if ! command -v turnserver >/dev/null; then
   # In CI (TUNLION_REQUIRE_TURN=1) a missing relay is a failure, never a skip:
   # without TURN the gate measures nothing.
   if [ "${TUNLION_REQUIRE_TURN:-0}" = "1" ]; then
-    echo "::error::turnserver (coturn) is not installed; the relay upgrade gate cannot run"
+    echo "::error::turnserver (coturn) is not installed; the relay gate cannot run"
     exit 1
   fi
-  echo "turnserver (coturn) not installed, skipping upgrade gate"; exit 2
+  echo "turnserver (coturn) not installed, skipping the relay gate"; exit 2
 fi
+
+# Wait for a line matching $3 in file $1 from line $2 on, up to $4 s: lines are
+# read as `tail -F` hands them over, so nothing polls.
+wait_line() {
+  local end=$((SECONDS + $4)) line left rc=1 tfd tpid
+  exec {tfd}< <(exec tail -n +"$2" -F "$1" 2>/dev/null)
+  tpid=$!
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    IFS= read -r -t "$left" -u "$tfd" line || break
+    if [[ $line =~ $3 ]]; then rc=0; break; fi
+  done
+  kill "$tpid" 2>/dev/null
+  exec {tfd}<&-
+  return $rc
+}
 
 # ---- local coturn (real TURN relay on loopback) -----------------------------
 say "setup: local coturn (static-auth-secret) on 127.0.0.1:$TURN_PORT"
@@ -148,16 +132,16 @@ turnserver -n --no-tls --no-dtls --no-cli \
   --static-auth-secret="$TURN_SECRET" \
   >"$WORK/turn.log" 2>&1 &
 OWN_TURN=$!
-sleep 2
 # Alive AND listening on the UDP port: a turnserver that started but could not
 # bind (port taken, a distro service holding it) leaves no relay at all, and
-# every later "fell to relay" check would then be measuring nothing.
+# every later "born over the relay" check would then be measuring nothing.
 turn_listening() {
   # grep reads all of its input (no -q): under pipefail an early-exiting grep
   # fails the pipeline when awk takes SIGPIPE, which a host with many sockets
   # (a long ss listing) hits every time.
   ss -ulnH 2>/dev/null | awk '{print $4}' | grep -E "(^|:)$TURN_PORT\$" >/dev/null
 }
+wait_line "$WORK/turn.log" 1 'Total General servers|listener opened on|IPv4. UDP listener' 15 || true
 if kill -0 "$OWN_TURN" 2>/dev/null && turn_listening; then
   ok "coturn up and listening on udp 127.0.0.1:$TURN_PORT (relay candidates available)"
 else
@@ -167,16 +151,15 @@ else
 fi
 
 # ---- own fixture backend, pointed at the local TURN --------------------------
-for pid in $(ss -tlnp 2>/dev/null | grep ":$PORT " | grep -oP 'pid=\K[0-9]+' | sort -u); do kill "$pid" 2>/dev/null; done
-sleep 1
 ( cd "$ROOT/backend" && PORT="$PORT" FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
     FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25 \
     FIL_TURN_HOST="turn:127.0.0.1:$TURN_PORT?transport=udp" \
     FIL_TURN_SECRET="$TURN_SECRET" FIL_TURN_TTL=3600 \
-    "$PYV" app.py >"$WORK/backend.log" 2>&1 ) &
+    exec "$PYV" app.py >"$WORK/backend.log" 2>&1 ) &
 OWN_BACKEND=$!
-for _ in $(seq 1 40); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; tail "$WORK/backend.log"; exit 2; }
+if ! curl -fsS --retry 40 --retry-connrefused --retry-delay 0 --max-time 30 "$SERVER/api/health" >/dev/null 2>&1; then
+  echo "no backend at $SERVER"; tail "$WORK/backend.log"; exit 2
+fi
 if curl -fsS "$SERVER/api/config" | grep -q '"turn:127.0.0.1'; then
   ok "backend hands out the local TURN relay (/api/config)"
 else
@@ -185,215 +168,115 @@ else
   echo "RESULT: $PASS passed, $FAIL failed"; exit 1
 fi
 
-# ---- payload (large: spans the relay phase + the upgrade) -------------------
+# ---- payload ----------------------------------------------------------------
 BIG="$WORK/big.bin"; head -c "$BIG_BYTES" /dev/urandom >"$BIG"; H_BIG=$(hashof "$BIG")
 
-# ---- pair A<->B (the known-device direct prerequisite) ----------------------
-DA="$WORK/devA"; DB="$WORK/devB"; mkdir -p "$DA" "$DB"
-PAIRFILE="$WORK/pair.bin"; head -c 1000000 /dev/urandom >"$PAIRFILE"
-# `--word` chooses the code's WORDS only; the connect number (nameplate) is
-# always machine-assigned. So the receiver must claim the code the sender
-# PRINTS (`words-nameplate`), read here from the `--json` code event, never
-# the chosen word itself: a chosen "pair-123-456" is the words "pair-123"
-# plus whatever number the server allocates, and claiming "pair-123-456"
-# names a nameplate that does not exist ("code rejected: invalid").
+# ---- pair A<->B: boxa's invitation, boxb joins (both daemons hold the link) --
+say "setup: pair boxa and boxb"
 pair() {
-  local W="lantern orchard"
-  TUNLION_CONFIG_DIR="$DA" "$BIN" send "$PAIRFILE" --json --word "$W" --remember boxB --server "$SERVER" \
-    >"$WORK/pair-a.json" 2>"$WORK/pair-a.log" &
-  local SP=$! CODE="" i
-  for i in $(seq 1 40); do
-    CODE=$(python3 -c 'import json,sys
-for l in open(sys.argv[1]):
-    try: v = json.loads(l)
-    except Exception: continue
-    if v.get("event") == "code": print(v["code"]); break' "$WORK/pair-a.json" 2>/dev/null)
-    [ -n "$CODE" ] && break
-    sleep 0.5
-  done
-  if [ -z "$CODE" ]; then
-    echo "  the sender printed no code event" >&2
-    kill "$SP" 2>/dev/null
-    return 1
-  fi
-  TUNLION_CONFIG_DIR="$DB" timeout 60 "$BIN" receive "$CODE" -y --remember boxA --dir "$DB" --server "$SERVER" >"$WORK/pair-b.log" 2>&1
-  wait $SP 2>/dev/null
+  mkdir -p "$DA" "$DB" "$WORK/pairdrop"
+  TUNLION_CONFIG_DIR="$DA" "$BIN" setup --posture files --primary-device --name boxa --phrase-out "$DA.rec.txt" --yes || return 1
+  TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" up --detach --dir "$WORK/pairdrop" || return 1
+  TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for boxb --out "$WORK/inv.txt" --yes || return 1
+  TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" --name boxb --no-interactive || return 1
+  TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes
 }
-say "setup: pairing A<->B (--remember over a code)"
-pair
-if [ -s "$DA/devices.json" ] && [ -s "$DB/devices.json" ]; then
-  ok "paired (A knows boxB, B knows boxA)"
+if pair >"$WORK/pair.log" 2>&1; then
+  ok "paired (boxa and boxb)"
 else
-  bad "pairing setup"; tail -n 6 "$WORK/pair-a.log" "$WORK/pair-b.log"
+  bad "pairing setup"; tail -n 8 "$WORK/pair.log"
   echo "RESULT: $PASS passed, $FAIL failed"; exit 1
 fi
 
-# ---- one upgrade attempt. flaky="0" -> heal to direct; flaky="1" -> flaky direct.
-# Sets: A_RC A_FROZE A_RELAYED A_UPGRADED A_NOFLAP. Leaves logs.
-one_attempt() {
-  local tag="$1" flaky="$2"
-  local DG="$WORK/$tag-drop"; rm -rf "$DG"; mkdir -p "$DG"
-  local UPLOG="$WORK/$tag-up.log"; local SENDLOG="$WORK/$tag-send.log"
-  local FLAKY_ENV=""
-  [ "$flaky" = "1" ] && FLAKY_ENV="TUNLION_TEST_DIRECT_FLAKY=1"
-  # The `up` daemon is the canonical long-lived session (warm_standby + prober
-  # default ON). Both ends carry the persistent freeze + the unblock heal so direct
-  # first stalls (-> relay) then a FRESH direct standby (born after the heal)
-  # carries data and the prober upgrades back. The prober knobs are tightened so the
-  # detect->verify->upgrade lands inside the run.
-  #
-  # TUNLION_WARM_STANDBY=1 on BOTH ends: this models an INTERACTIVE transfer
-  # session (the case the upgrade prober serves). It makes the fall-to-relay
-  # SYMMETRIC + fast — both ends do the P3 warm-relay instant failover and COMMIT
-  # to relay — instead of the sender taking the slower cold WebRTC-fallback ladder,
-  # which on this multi-homed loopback box often gets "stuck while connecting" and
-  # drops the peer BEFORE ever reaching relay (so no symmetric probe could form).
-  # It also makes BOTH ends prober-eligible, so the relay->direct probe is bilateral
-  # (the QUIC simultaneous-open needs both sides dialing). The relay-fallback gate
-  # pins WARM_STANDBY=0 to test the cold ladder; this gate pins it =1 to test the
-  # warm path's upgrade-back, which is the P5 surface.
-  TUNLION_CONFIG_DIR="$DB" TUNLION_DIRECT=1 TUNLION_DIRECT_LOOPBACK_ONLY=1 \
-    TUNLION_STALL_MS="$STALL_MS" TUNLION_WARM_STANDBY=1 \
-    TUNLION_UPGRADE_FIRST_MS="$UPGRADE_FIRST_MS" TUNLION_UPGRADE_STEADY_MS="$UPGRADE_STEADY_MS" \
-    TUNLION_UPGRADE_VERIFY_MS="$UPGRADE_VERIFY_MS" TUNLION_UPGRADE_VERIFY_IDLE_MS="$UPGRADE_VERIFY_IDLE_MS" \
-    TUNLION_TEST_FREEZE_PERSIST=1 TUNLION_TEST_WEBRTC_RELAY_ONLY=1 \
-    TUNLION_TEST_FREEZE_AFTER_BYTES="$FREEZE_AT" TUNLION_TEST_DIRECT_UNBLOCK_MS="$UNBLOCK_MS" \
-    env $FLAKY_ENV timeout 90 "$BIN" up --dir "$DG" --server "$SERVER" >"$UPLOG" 2>&1 &
-  local UP=$!; pids+=($UP); sleep 3
-  A_RC=0
-  TUNLION_CONFIG_DIR="$DA" TUNLION_DIRECT=1 TUNLION_DIRECT_LOOPBACK_ONLY=1 \
-    TUNLION_STALL_MS="$STALL_MS" TUNLION_WARM_STANDBY=1 \
-    TUNLION_UPGRADE_FIRST_MS="$UPGRADE_FIRST_MS" TUNLION_UPGRADE_STEADY_MS="$UPGRADE_STEADY_MS" \
-    TUNLION_UPGRADE_VERIFY_MS="$UPGRADE_VERIFY_MS" TUNLION_UPGRADE_VERIFY_IDLE_MS="$UPGRADE_VERIFY_IDLE_MS" \
-    TUNLION_TEST_FREEZE_PERSIST=1 TUNLION_TEST_WEBRTC_RELAY_ONLY=1 \
-    TUNLION_TEST_FREEZE_AFTER_BYTES="$FREEZE_AT" TUNLION_TEST_DIRECT_UNBLOCK_MS="$UNBLOCK_MS" \
-    env $FLAKY_ENV timeout 90 "$BIN" send "$BIG" --to boxB --server "$SERVER" >"$SENDLOG" 2>&1 || A_RC=1
-  sleep 1; kill $UP 2>/dev/null; wait $UP 2>/dev/null
-  A_FROZE=0;  grep -hq "data-path FREEZE engaged" "$SENDLOG" "$UPLOG" 2>/dev/null && A_FROZE=1
-  # The relay banner (`relay_banner`) reads "⚠ on relay, via a TURN server,
-  # not a direct link ...". Match the stable core, not the punctuation around
-  # it: the em-dash wording this grepped for was reworded away and every run
-  # then read as "never reached relay".
-  A_RELAYED=0; grep -hqi "on relay, via a TURN server" "$SENDLOG" "$UPLOG" 2>/dev/null && A_RELAYED=1
-  A_UPGRADED=0; grep -hq "upgraded back to a direct path" "$SENDLOG" "$UPLOG" 2>/dev/null && A_UPGRADED=1
-  A_NOFLAP=0;  grep -hq "staying on relay (no flap)" "$SENDLOG" "$UPLOG" 2>/dev/null && A_NOFLAP=1
-  # Which relay: a QUIC link over the TURN allocation, or a WebRTC build.
-  A_QUIC_RELAY=0; grep -hq "DIRECT-CONNECT ok (route: relay via" "$SENDLOG" "$UPLOG" 2>/dev/null && A_QUIC_RELAY=1
-  A_WEBRTC=0;  grep -hq "tunlion: ESTABLISH peer=" "$SENDLOG" "$UPLOG" 2>/dev/null && A_WEBRTC=1
-}
-
-# Evidence for a re-seat: what the attempt's two ends said, and what landed in
-# the drop dir. Printed only on a failed attempt, so a red gate explains itself.
-dump_attempt() {
-  local tag="$1" DG="$WORK/$1-drop"
-  echo "    --- $tag: send rc=$A_RC; drop dir:" >&2
-  ls -la "$DG" 2>&1 | sed 's/^/        /' >&2
-  local f
-  for f in send up; do
-    echo "    --- $tag $f log ($(wc -l <"$WORK/$tag-$f.log") lines; first 120):" >&2
-    head -n 120 "$WORK/$tag-$f.log" 2>&1 | cut -c1-240 | sed 's/^/        /' >&2
-  done
-}
-
-# RUN U: re-seat only when the setup (freeze + fall-to-relay) didn't materialize —
-# the initial direct establishment under a persistent freeze on a multi-homed
-# loopback box is independently flaky (orthogonal to the upgrade under test).
-run_upgrade() {
-  local tag="$1" try
-  for try in $(seq 1 "$RETRIES"); do
-    one_attempt "$tag" "0"
-    local GOT="$WORK/$tag-drop/big.bin"
-    if [ "$A_FROZE" = "1" ] && [ "$A_RELAYED" = "1" ] && [ "$A_UPGRADED" = "1" ] \
-       && [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ]; then
-      return 0
-    fi
-    echo "    (upgrade attempt $try: froze=$A_FROZE relayed=$A_RELAYED upgraded=$A_UPGRADED — re-seating)" >&2
-  done
-  return 1
-}
-
-# RUN F: flaky direct. Re-seat only when the fall-to-relay setup didn't materialize.
-run_flaky() {
-  local tag="$1" try
-  for try in $(seq 1 "$RETRIES"); do
-    one_attempt "$tag" "1"
-    local GOT="$WORK/$tag-drop/big.bin"
-    # Need: fell to relay AND the verify guard fired (no-flap) AND it did NOT
-    # upgrade AND the file still completed byte-exact on relay.
-    if [ "$A_FROZE" = "1" ] && [ "$A_RELAYED" = "1" ] && [ "$A_NOFLAP" = "1" ] \
-       && [ "$A_UPGRADED" = "0" ] && [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ]; then
-      return 0
-    fi
-    echo "    (flaky attempt $try: froze=$A_FROZE relayed=$A_RELAYED noflap=$A_NOFLAP upgraded=$A_UPGRADED — re-seating)" >&2
-    [ "$try" -le 1 ] && dump_attempt "$tag"
-  done
-  return 1
+# ---- one run: $1 tag, $2 extra env for both daemons (KEY=VAL ...) -----------
+# Sets A_BORN A_QUIC A_WEBRTC A_DIRECT_BEFORE A_DIRECT_MS A_RUNNING A_NEW
+# A_LINKS A_CUT A_RC A_EXACT A_SWITCHES. Leaves the logs.
+BLOCK="$WORK/direct-blocked"
+one_run() {
+  local tag="$1" extra="$2" DGA="$WORK/$1-dropA" DGB="$WORK/$1-dropB" pid
+  mkdir -p "$DGA" "$DGB"; touch "$BLOCK"
+  local env="TUNLION_LOG=debug TUNLION_DIRECT_TEST_BLOCK=file:$BLOCK TUNLION_HOLEPUNCH=0 $extra"
+  local LA LB LA_U LB_U U0
+  LA=$( { wc -l <"$DA/daemon.log"; } 2>/dev/null || echo 0); LB=$( { wc -l <"$DB/daemon.log"; } 2>/dev/null || echo 0)
+  # shellcheck disable=SC2086
+  env TUNLION_CONFIG_DIR="$DB" $env "$BIN" up --detach --dir "$DGB" --server "$SERVER" >"$WORK/$tag-upB.log" 2>&1
+  # shellcheck disable=SC2086
+  env TUNLION_CONFIG_DIR="$DA" $env "$BIN" up --detach --dir "$DGA" --server "$SERVER" >"$WORK/$tag-upA.log" 2>&1
+  logs_since() { tail -n +"$(($1 + 1))" "$DA/daemon.log"; tail -n +"$(($2 + 1))" "$DB/daemon.log"; }
+  A_BORN=no; pid=""
+  if wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb".*route=relay via' 30; then
+    A_BORN=yes
+    pid=$(tail -n +"$((LA + 1))" "$DA/daemon.log" | grep -m1 'verdict Proving -> Up.*name="boxb".*route=relay via' | sed -n 's/.* pid=\([^ ]*\) .*/\1/p')
+  fi
+  A_QUIC=$(logs_since "$LA" "$LB" | grep -c 'DIRECT-CONNECT ok (route: relay via' || true)
+  A_WEBRTC=$(logs_since "$LA" "$LB" | grep -c 'tunlion: ESTABLISH peer=' || true)
+  # The send rides boxa's daemon link: the session under test.
+  # shellcheck disable=SC2086
+  env TUNLION_CONFIG_DIR="$DA" $env timeout 240 "$BIN" -v send "$BIG" --to boxb --server "$SERVER" >"$WORK/$tag-send.log" 2>&1 &
+  local SEND=$!; pids+=("$SEND")
+  touch "$WORK/$tag-send.log"
+  wait_line "$WORK/$tag-send.log" 1 'warm' 10 || true
+  LA_U=$(wc -l <"$DA/daemon.log"); LB_U=$(wc -l <"$DB/daemon.log")
+  A_DIRECT_BEFORE=$(logs_since "$LA" "$LB" | grep -c 'path: peer .* now on Direct' || true)
+  # The network heals.
+  rm -f "$BLOCK"; U0=$(date +%s%N)
+  A_DIRECT_MS=""; A_RUNNING=no
+  if wait_line "$DA/daemon.log" "$((LA_U + 1))" 'path: peer .* now on Direct' 30; then
+    A_DIRECT_MS=$(( ($(date +%s%N) - U0) / 1000000 ))
+    kill -0 "$SEND" 2>/dev/null && A_RUNNING=yes
+  fi
+  A_RC=0; wait "$SEND" || A_RC=$?
+  A_CUT=no
+  if grep "interrupted\|resuming at\|warm link ended\|warm link died\|no warm link" "$WORK/$tag-send.log" >/dev/null \
+     || logs_since "$LA" "$LB" | grep "warm-send to 'boxb' ended (the warm link died" >/dev/null; then A_CUT=yes; fi
+  A_NEW=$(logs_since "$LA_U" "$LB_U" | grep -c 'DIRECT-CONNECT ok\|verdict new -> Proving' || true)
+  A_LINKS=$(tail -n +"$((LA + 1))" "$DA/daemon.log" | grep 'link verdict .*name="boxb"' | sed -n 's/.* pid=\([^ ]*\) .*/\1/p' | sort -u | tr '\n' ' ')
+  A_SWITCHES=$(logs_since "$LA_U" "$LB_U" | grep -c 'path: peer .* now on ' || true)
+  A_EXACT=no
+  [ -f "$DGB/big.bin" ] && [ "$(hashof "$DGB/big.bin")" = "$H_BIG" ] && A_EXACT=yes
+  A_ONE=no; [ -n "$pid" ] && [ "$A_LINKS" = "$pid " ] && A_ONE=yes
+  TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes >>"$WORK/$tag-upA.log" 2>&1
+  TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/$tag-upB.log" 2>&1
+  rm -f "$DGB/big.bin"
+  echo "  born over the relay: $A_BORN (relayed QUIC: ${A_QUIC}x, WebRTC builds: ${A_WEBRTC}x, direct while blocked: ${A_DIRECT_BEFORE}x)"
+  echo "  direct path ${A_DIRECT_MS:-never} ms after the heal (send still running: $A_RUNNING); path changes after it: $A_SWITCHES; links built after it: $A_NEW; one link: $A_ONE (boxa's links to boxb: ${A_LINKS:-none})"
+  echo "  send rc=$A_RC; cut or resumed: $A_CUT; byte-exact: $A_EXACT"
+  if [ "$A_ONE" != yes ] || [ "$A_EXACT" != yes ]; then
+    logs_since "$LA" "$LB" | grep -h "path: peer\|DIRECT-CONNECT\|DIRECT-BLOCKED\|link verdict\|relay allocat" | tail -16 | sed 's/^/    /'
+  fi
 }
 
 GATE_OK=1
 for n in $(seq 1 "$RUNS"); do
-  # ---------- RUN U: heal -> UPGRADE back to direct -------------------------
-  say "RUN U $n/$RUNS: fall to relay, network heals, prober UPGRADES back to direct"
-  tagU="upU$n"
-  if run_upgrade "$tagU"; then :; fi
-  GOT="$WORK/$tagU-drop/big.bin"
-  if [ "$A_FROZE" = "1" ]; then
-    ok "[$tagU] (a-pre) direct froze (the fall-to-relay setup is real)"
+  say "RUN U $n/$RUNS: a session born over the relay gains a direct path when the network heals"
+  one_run "upU$n" ""
+  if [ "$A_BORN" = yes ] && [ "$A_QUIC" -ge 1 ] && [ "$A_WEBRTC" -eq 0 ] && [ "$A_DIRECT_BEFORE" -eq 0 ]; then
+    ok "[upU$n] (a) born over the relay as relayed QUIC, no direct path while blocked"
   else
-    bad "[$tagU] (a-pre) freeze never engaged — not exercising the trapdoor"; GATE_OK=0
+    bad "[upU$n] (a) not born over the relay alone (born=$A_BORN quic=$A_QUIC webrtc=$A_WEBRTC direct_before=$A_DIRECT_BEFORE)"; GATE_OK=0
   fi
-  if [ "$A_RELAYED" = "1" ]; then
-    ok "[$tagU] (a) session FELL to the relay route (the one-way trapdoor)"
+  if [ -n "$A_DIRECT_MS" ] && [ "$A_DIRECT_MS" -le "$U_BOUND_MS" ] && [ "$A_RUNNING" = yes ]; then
+    ok "[upU$n] (b) gained a direct path ${A_DIRECT_MS} ms after the heal, mid-transfer"
   else
-    bad "[$tagU] (a) never reached relay — nothing to upgrade away from"; GATE_OK=0
+    bad "[upU$n] (b) no direct path within ${U_BOUND_MS} ms of the heal mid-transfer (${A_DIRECT_MS:-never} ms, running=$A_RUNNING)"; GATE_OK=0
   fi
-  if [ "$A_QUIC_RELAY" = "1" ] && [ "$A_WEBRTC" = "0" ]; then
-    ok "[$tagU] (a2) the relay route is relayed QUIC, no WebRTC link built"
+  if [ "$A_ONE" = yes ] && [ "$A_NEW" -eq 0 ]; then
+    ok "[upU$n] (c) the same session throughout, no new link"
   else
-    bad "[$tagU] (a2) the relay route was not relayed QUIC (quic_relay=$A_QUIC_RELAY webrtc_build=$A_WEBRTC)"; GATE_OK=0
+    bad "[upU$n] (c) not one session (links: $A_LINKS; built after the heal: $A_NEW)"; GATE_OK=0
   fi
-  if [ "$A_UPGRADED" = "1" ]; then
-    ok "[$tagU] (b) prober DETECTED direct + UPGRADED back ('upgraded back to a direct path')"
-    grep -hE "probing for a direct path|direct path connected — verifying|upgraded back to a direct path" \
-      "$WORK/$tagU-send.log" "$WORK/$tagU-up.log" 2>/dev/null | head -3 | sed 's/^/        /'
+  if [ "$A_EXACT" = yes ] && [ "$A_RC" -eq 0 ] && [ "$A_CUT" = no ]; then
+    ok "[upU$n] (d) the transfer is byte-exact (sha256), no cut, no resume"
   else
-    bad "[$tagU] (b) prober never upgraded back to direct"; GATE_OK=0
-  fi
-  if [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ]; then
-    ok "[$tagU] (c) session intact + byte-EXACT across the upgrade (sha256 match)"
-  else
-    bad "[$tagU] (c) file missing or corrupt across the upgrade"; GATE_OK=0
-  fi
-  # (d) relay_committed cleared — the upgrade banner is printed ONLY by
-  # perform_upgrade, which clears relay_committed/relay_only as its first act, so
-  # its presence IS the proof the commitment was released.
-  if [ "$A_UPGRADED" = "1" ]; then
-    ok "[$tagU] (d) relay_committed cleared (perform_upgrade ran — 'relay released')"
-  else
-    bad "[$tagU] (d) no upgrade => relay_committed still latched"; GATE_OK=0
+    bad "[upU$n] (d) the transfer (rc=$A_RC exact=$A_EXACT cut=$A_CUT)"; GATE_OK=0
   fi
 
-  # ---------- RUN F: flaky direct -> NO FLAP (stay on relay) -----------------
-  say "RUN F $n/$RUNS: fall to relay, direct comes up FLAKY — verify guard must NOT upgrade"
-  tagF="flakyF$n"
-  if run_flaky "$tagF"; then :; fi
-  GOTF="$WORK/$tagF-drop/big.bin"
-  if [ "$A_FROZE" = "1" ] && [ "$A_RELAYED" = "1" ]; then
-    ok "[$tagF] (e-pre) fell to relay (same trapdoor setup)"
+  say "RUN F $n/$RUNS: the direct path the session gains is flaky"
+  one_run "flakyF$n" "TUNLION_TEST_DIRECT_PATH_FLAP_MS=$FLAP_MS"
+  if [ "$A_BORN" = yes ] && [ "$A_ONE" = yes ] && [ "$A_NEW" -eq 0 ] && [ "$A_EXACT" = yes ] && [ "$A_RC" -eq 0 ] && [ "$A_CUT" = no ]; then
+    ok "[flakyF$n] (e) a flaky direct path: $A_SWITCHES path changes, one session, byte-exact, no cut"
   else
-    bad "[$tagF] (e-pre) didn't fall to relay"; GATE_OK=0
-  fi
-  if [ "$A_NOFLAP" = "1" ] && [ "$A_UPGRADED" = "0" ]; then
-    ok "[$tagF] (e) flaky direct DISCARDED by the verify guard — stayed on relay (NO FLAP)"
-    grep -hE "verifying it holds|staying on relay \(no flap\)" \
-      "$WORK/$tagF-send.log" "$WORK/$tagF-up.log" 2>/dev/null | head -3 | sed 's/^/        /'
-  else
-    bad "[$tagF] (e) flaky direct was NOT correctly rejected (noflap=$A_NOFLAP upgraded=$A_UPGRADED)"; GATE_OK=0
-  fi
-  if [ -f "$GOTF" ] && [ "$(hashof "$GOTF")" = "$H_BIG" ]; then
-    ok "[$tagF] (e2) still completed byte-EXACT on relay despite the flaky direct path"
-  else
-    bad "[$tagF] (e2) file missing/corrupt on relay under the flaky direct path"; GATE_OK=0
+    bad "[flakyF$n] (e) a flaky direct path (born=$A_BORN one=$A_ONE new=$A_NEW exact=$A_EXACT rc=$A_RC cut=$A_CUT)"; GATE_OK=0
   fi
 done
 
