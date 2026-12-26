@@ -14,12 +14,17 @@ use crate::access_store::{
 };
 use crate::authkey_access::{parse_key_id, AuthKeySummary};
 
-/// Whether keeping an item is offered as the default: only a freeze or a
-/// removal (design section 4), and never one of the confirming device or of
-/// a device holding a live owner credential (that would redo a thief's spite
-/// freeze of your own devices). Pure.
-pub fn default_keep(o: &Object, protected: &BTreeSet<DeviceKey>) -> bool {
+/// THE rule for what a removal keeps when the person takes the defaults.
+/// Pre-ticked: the enrolment and the name the removed device's owner key
+/// signed for each OTHER device (removing the device the owner set the mesh
+/// up on, or a lost one, leaves the devices it added in the mesh: the person
+/// unticks one a thief added), and a freeze or a removal (design section 4),
+/// never one of the confirming device or of a device holding a live owner
+/// credential (that would redo a thief's spite freeze of your own devices).
+/// Everything else is offered unticked. Pure.
+pub fn default_keep(o: &Object, removed: &DeviceKey, protected: &BTreeSet<DeviceKey>) -> bool {
     match o {
+        Object::Enrol { device, .. } | Object::Rename { device, .. } => device != removed,
         Object::Freeze { device } | Object::Remove { device } => !protected.contains(device),
         _ => false,
     }
@@ -57,15 +62,16 @@ pub fn undone(store: &Store, it: &AddedItem) -> bool {
     }
 }
 
-/// The keep decision for each item. With a person at the prompt the default
-/// is [`default_keep`] (the person then answers for each item); without
-/// one, only what `keep` names is kept. `keep` names items by a prefix of
-/// their name. Pure.
+/// The keep decision for each item: [`default_keep`], whether or not a
+/// person is at a prompt (`--yes` accepts the defaults; a person at the
+/// prompt then answers for each item), plus what `keep` names by a prefix
+/// of the item's name. One rule for every path into a removal: a device
+/// kept by default that should go is removed on its own. Pure.
 pub fn plan_keep(
     items: &[AddedItem],
     keep: &[String],
+    removed: &DeviceKey,
     protected: &BTreeSet<DeviceKey>,
-    prompted: bool,
 ) -> Vec<bool> {
     let named = |list: &[String], it: &AddedItem| {
         let n = hash_id(&it.name);
@@ -74,7 +80,7 @@ pub fn plan_keep(
     items
         .iter()
         .map(|it| {
-            keepable(&it.object) && (named(keep, it) || (prompted && default_keep(&it.object, protected)))
+            keepable(&it.object) && (named(keep, it) || default_keep(&it.object, removed, protected))
         })
         .collect()
 }
@@ -134,20 +140,18 @@ pub struct PlanItem {
 }
 
 /// The items `device` added that a removal still has to decide, each with its
-/// default. `keep` names items by a hash prefix (a run with no person);
-/// `prompted` is a person at the prompt (the defaults then apply). Pure over
-/// the store.
+/// default ([`plan_keep`]). `keep` names more items to keep by a hash prefix.
+/// Pure over the store.
 pub fn removal_items(
     ps: &PersistentAccessStore,
     me: &DeviceKey,
     device: &DeviceKey,
     keep: &[String],
-    prompted: bool,
 ) -> Vec<PlanItem> {
     let items: Vec<AddedItem> =
         added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it)).collect();
     let protected = protected_devices(ps, me);
-    let keeps = plan_keep(&items, keep, &protected, prompted);
+    let keeps = plan_keep(&items, keep, device, &protected);
     items
         .into_iter()
         .zip(keeps)
@@ -416,8 +420,9 @@ mod tests {
     }
 
     #[test]
-    fn only_freezes_and_removals_of_other_devices_keep_by_default_and_only_with_a_person() {
+    fn the_devices_it_added_freezes_and_removals_keep_by_default_with_or_without_a_person() {
         let me = [7; 32];
+        let gone = [5; 32];
         let x1 = item(1, Object::Enrol { device: [1; 32], until: None, name: None });
         let fr = item(2, Object::Freeze { device: [2; 32] });
         let gr = item(3, Object::Grant(Grant { accounts: None,
@@ -435,15 +440,21 @@ mod tests {
         let ak = item(8, Object::AuthKey {
             key_id: [8; 8], public: [8; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 9, ephemeral: false,
         });
-        let items = vec![x1, fr, gr, cred, spite, kr, ak];
+        let rn = item(9, Object::Rename { device: [1; 32], name: "x1-r1".into(), at: 1 });
+        let own = item(10, Object::Enrol { device: gone, until: None, name: None });
+        let items = vec![x1, fr, gr, cred, spite, kr, ak, rn, own];
         let protected: BTreeSet<DeviceKey> = [me].into();
-        // a person at the prompt: only the freeze of another device is pre-ticked
-        assert_eq!(plan_keep(&items, &[], &protected, true), vec![false, true, false, false, false, false, false]);
-        // no person: nothing is kept unless named
-        assert_eq!(plan_keep(&items, &[], &protected, false), vec![false; 7]);
-        // named: the rule is kept; a credential or a join key never
+        // the defaults, with a person at the prompt or not (`--yes`): another
+        // device's enrolment and name, and the freeze of another device, are
+        // pre-ticked; the removed device's own enrolment is not
+        let defaults = vec![true, true, false, false, false, false, false, true, false];
+        assert_eq!(plan_keep(&items, &[], &gone, &protected), defaults);
+        // --keep adds: the rule is kept; a credential or a join key never
         let keep = vec![hex::encode([3u8; 4]), hex::encode([4u8; 4]), hex::encode([8u8; 4])];
-        assert_eq!(plan_keep(&items, &keep, &protected, false), vec![false, false, true, false, false, false, false]);
+        assert_eq!(
+            plan_keep(&items, &keep, &gone, &protected),
+            vec![true, true, true, false, false, false, false, true, false]
+        );
     }
 
     #[test]

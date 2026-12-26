@@ -1032,12 +1032,12 @@ pub(crate) enum Cmd {
     },
     /// Remove a device from your mesh for good, for every device (an owner-signed
     /// object; `devices forget` is the local-only version). You choose keep or
-    /// remove for each thing its owner key added. Without a prompt, only what --keep
-    /// names is kept.
+    /// remove for each thing its owner key added. Without a prompt (--yes) the
+    /// screen's defaults are taken: the devices it enrolled and named are kept.
     Remove {
         device: String,
         /// Keep (re-sign) an item it added, by the first characters of its
-        /// name. Without a prompt, nothing else is kept.
+        /// name. Without a prompt, only the defaults and these are kept.
         #[arg(long, value_name = "NAME")]
         keep: Vec<String>,
         #[command(flatten)]

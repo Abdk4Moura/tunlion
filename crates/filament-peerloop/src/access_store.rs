@@ -10427,6 +10427,66 @@ mod tests {
         assert!(other_live, "another device's credential is untouched");
     }
 
+    /// The rule book's sequence setup c, owned_join a, code_join b, owner_add a,
+    /// remove c (mesh-matrix fuzz seed 2739): c set the mesh up and its owner
+    /// key enrolled a and b; a then got an owner key of its own and removes c.
+    /// Removing c cuts the owner key held on c, and with it the enrolments that
+    /// key signed, unless the removal keeps (re-signs) them. The person takes
+    /// the screen's defaults: b stays a member, c is removed. Before the
+    /// defaults pre-ticked a device's enrolment, b was cut with c, a closed its
+    /// link to b as revoked, and the removal never reached b.
+    /// The plan has no attended mode: `remove --yes` and a run with no
+    /// terminal accept the same defaults the screen pre-ticks.
+    #[test]
+    fn removing_the_device_that_enrolled_the_others_keeps_them_by_default() {
+        let dir = TempDir::new("remove-keeps-enrolled");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (c_owner, c_owner_pub) = gen_ed25519();
+        let (a_owner, a_owner_pub) = gen_ed25519();
+        let (_, c_dev) = gen_ed25519();
+        let (_, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        let cred = |pk: [u8; 32], on: [u8; 32]| Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(pk),
+            label: "x".into(),
+            held_on: Some(on),
+        };
+        let enrol = |d: [u8; 32], n: &str| Object::Enrol { device: d, until: None, name: Some(n.into()) };
+        // setup c: its owner key, declared by the phrase and by itself
+        ps.insert_signed(&sign_phrase(&phrase, enrol(c_dev, "dev-c"))).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(c_owner_pub, c_dev) })).unwrap();
+        ps.insert_signed(&sign_ed(&c_owner, Object::CredAdd { cred: cred(c_owner_pub, c_dev) })).unwrap();
+        // owned_join a, code_join b: enrolled by c's owner key
+        ps.insert_signed(&sign_ed(&c_owner, enrol(a_dev, "dev-a"))).unwrap();
+        ps.insert_signed(&sign_ed(&c_owner, enrol(b_dev, "dev-b"))).unwrap();
+        // owner_add a: its own owner key, and its own enrolment re-signed with it
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd { cred: cred(a_owner_pub, a_dev) })).unwrap();
+        ps.insert_signed(&sign_ed(&a_owner, Object::CredAdd { cred: cred(a_owner_pub, a_dev) })).unwrap();
+        ps.insert_signed(&sign_ed(&a_owner, enrol(a_dev, "dev-a"))).unwrap();
+        let standing = |ps: &PersistentAccessStore, d: &DeviceKey| standing_of(ps.store(), Some(&a_dev), ps.local_state(), d, 100);
+        assert_eq!(standing(&ps, &b_dev), Standing::InMesh);
+        // remove c on a, taking every default (at the prompt or with --yes)
+        let plan = crate::owner_plan::removal_items(&ps, &a_dev, &c_dev, &[]);
+        let keeps: Vec<bool> = plan.iter().map(|p| p.keep).collect();
+        let objects = crate::owner_plan::removal_objects(c_dev, &plan, &keeps);
+        let items = objects.into_iter().map(|object| BatchItem { queued_by: a_dev, object }).collect();
+        ps.insert_signed(&sign_ed(&a_owner, Object::Batch { items })).unwrap();
+        assert_eq!(standing(&ps, &c_dev), Standing::Removed);
+        assert_eq!(standing(&ps, &a_dev), Standing::InMesh);
+        assert_eq!(standing(&ps, &b_dev), Standing::InMesh, "b, enrolled by the removed device, stays: plan {plan:?}");
+        assert!(!all_cut_devices(ps.store(), Some(&a_dev), ps.local_state(), 100).contains(&b_dev), "b's link is not cut");
+    }
+
     /// Every order of the owner's ledger actions over three devices, to depth 5,
     /// on the real store and engine (not a model of them): after each one, a
     /// credential the engine counts live is held on a device the engine counts

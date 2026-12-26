@@ -239,7 +239,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
     match req.kind {
         OwnerActionKind::Revoke => unreachable!("a revoke is planned above"),
         OwnerActionKind::Remove => {
-            let items = removal_items(&ps, &me, &device, &[], true);
+            let items = removal_items(&ps, &me, &device, &[]);
             let names = Names::for_objects(items.iter().map(|p| &p.item.object), |dk| owner_key::record_name(dir, dk));
             let rows: Vec<OwnerActionItem> = items
                 .iter()

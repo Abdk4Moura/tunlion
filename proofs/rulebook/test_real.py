@@ -125,12 +125,12 @@ class OwnerScreenQuestions(unittest.TestCase):
     for `now?` only and reported "remove never asked" while the screen sat at
     a `keep?` (a rename the removed device had signed with its owner key)."""
 
-    def _screen(self, items):
+    def _screen(self, items, choice="y/N"):
         pid, fd = pty.fork()
         if pid == 0:
             import sys
             for i in range(items):
-                sys.stdout.write("    15e90dd375f%d  rename a to b  keep? [y/N]: " % i)
+                sys.stdout.write("    15e90dd375f%d  rename a to b  keep? [%s]: " % (i, choice))
                 sys.stdout.flush()
                 sys.stdin.readline()
             sys.stdout.write("  Remove c now? [y/N]: ")
@@ -142,8 +142,9 @@ class OwnerScreenQuestions(unittest.TestCase):
         return pid, fd
 
     def test_the_item_questions_are_answered_and_the_one_yes_is_given(self):
-        for items in (0, 1, 3):
-            pid, fd = self._screen(items)
+        # A pre-ticked item (another device's enrolment or name) asks [Y/n].
+        for items, choice in ((0, "y/N"), (1, "y/N"), (3, "y/N"), (2, "Y/n")):
+            pid, fd = self._screen(items, choice)
             try:
                 got, buf = LocalMesh._drive_owner_screen(fd, r"now\? \[y/N\]", 10)
                 self.assertTrue(got, f"{items} item question(s): never reached the final question: {buf[-200:]}")

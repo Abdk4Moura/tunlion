@@ -522,11 +522,13 @@ class LocalMesh:
     @classmethod
     def _drive_owner_screen(cls, fd, final, bound):
         """Read an owner screen to its one final question. A screen that lists
-        items the removed device added asks `keep? [y/N]` for each keepable one
-        first; a person takes the default (Enter), and so does this. Returns
-        (match of `final` or None, everything read)."""
+        items the removed device added asks `keep?` for each keepable one
+        first, `[Y/n]` for a pre-ticked one (owner_plan::default_keep: another
+        device's enrolment or name) and `[y/N]` otherwise; a person takes the
+        default (Enter), and so does this. Returns (match of `final` or None,
+        everything read)."""
         end, seen = time.time() + bound, ""
-        item = r"keep\? \[y/N\]"
+        item = r"keep\? \[(?:y/N|Y/n)\]"
         while time.time() < end:
             got, buf = cls._read_until(fd, rf"{final}|{item}", max(0.3, end - time.time()))
             seen += buf
