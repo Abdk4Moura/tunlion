@@ -190,13 +190,14 @@ opt-level = "z"
 # smoothed RTT), and a path change that starts the new path fresh (RFC 9000
 # 9.4), events when in-flight data has no ack progress for 1 PTO and for
 # 3 PTO, and a receiver that keeps a late packet's ack until an ACK frame
-# reported it, on quinn-proto 0.11.15.
-quinn-proto = { git = "https://github.com/Abdk4Moura/quinn", rev = "b961d8599812fb8fe2d03b634a2ebcd13f27b6bf" }
+# reported it, and old read keys that outlive the reordering the receiver
+# measured, on quinn-proto 0.11.15.
+quinn-proto = { git = "https://github.com/Abdk4Moura/quinn", rev = "63c4ac27b6737c2d91757118d605797b97d67fda" }
 # Connection::path_changed (RFC 9000 9.4) for the path socket,
 # Connection::never_idle_out for a session, and Connection::ack_overdue and
 # ack_stalled (in-flight data with no ack progress for 1 PTO, for 3 PTO) for
 # the path states, on the same fork (branch tunlion/late-ack).
-quinn = { git = "https://github.com/Abdk4Moura/quinn", rev = "b961d8599812fb8fe2d03b634a2ebcd13f27b6bf" }
+quinn = { git = "https://github.com/Abdk4Moura/quinn", rev = "63c4ac27b6737c2d91757118d605797b97d67fda" }
 webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
 webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
 stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
