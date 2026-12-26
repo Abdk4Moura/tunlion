@@ -202,6 +202,23 @@ thread_local! {
 }
 
 #[cfg(feature = "sim")]
+thread_local! {
+    static SIM_FLAP_PARAMS: std::cell::Cell<Option<crate::link_manager::FlapParams>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override the direct flap clock for one simulated world.
+#[cfg(feature = "sim")]
+pub fn set_sim_flap_params(params: Option<crate::link_manager::FlapParams>) {
+    SIM_FLAP_PARAMS.with(|cell| cell.set(params));
+}
+
+#[cfg(feature = "sim")]
+pub fn sim_flap_params() -> Option<crate::link_manager::FlapParams> {
+    SIM_FLAP_PARAMS.with(|cell| cell.get())
+}
+
+#[cfg(feature = "sim")]
 pub fn reset_sim_telemetry() {
     SIM_TELEMETRY.with(|cell| *cell.borrow_mut() = SimTelemetry::default());
 }

@@ -53,8 +53,7 @@ impl Drop for AgentToken {
 }
 
 /// The census token of a direct QUIC endpoint's UDP socket, held by the
-/// socket for exactly its life (`direct::counted_endpoint`, or a path socket's
-/// `path_socket::UdpSocket`, the two ways such a
+/// socket for exactly its life (`direct::counted_endpoint`, the one way such a
 /// socket reaches quinn). The socket is closed when its last holder lets go:
 /// the endpoint and every connection made on it. A gate reads the two lines,
 /// with the link-ended line of `direct::keep_endpoint_alive`, to know when the

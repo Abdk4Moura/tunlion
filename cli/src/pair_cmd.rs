@@ -1487,7 +1487,8 @@ async fn pair_with_purpose(
         tx.clone(),
         my_uid.clone(),
         relay,                    // relay_only
-        None,
+        None,                     // to_filter
+        false,                    // warm_standby default (pair is one-shot)
         direct::direct_enabled(), // direct_ok: env gate only (no L2 acceptor here)
         crate::host_impl::cli_log(),
         crate::host_impl::cli_host(),

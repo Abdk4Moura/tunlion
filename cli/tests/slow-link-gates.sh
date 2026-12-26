@@ -5,7 +5,7 @@
 #
 #   sudo TUNLION_BIN=/path/to/tunlion TUNLION_TEST_VENV=/path/to/python RATE=256kbit VARIANT=direct ./slow-link-gates.sh
 #   (the `--features test-hooks` binary; run it at RATE=64kbit, 256kbit and 1mbit,
-#   VARIANT=direct, VARIANT=relayed and VARIANT=failover)
+#   VARIANT=direct and VARIANT=relayed)
 #
 # Topology, in a network namespace of the gate's own: the backend and the
 # owner's device in the gate's namespace (the hub, address 10.77.0.1), member
@@ -17,26 +17,15 @@
 # queue. Signaling and the owner's links are not shaped. RTT is measured by
 # ping over the shaped path, not assumed.
 #
-# VARIANT=relayed is a CLI pair with no direct path at all: its session is
-# born over the TURN relay, as a QUIC path under the session (docs/design/
-# durable-peer-session.md 6.2; owner decision 7: a relayed path is never a
-# link of its own). The hub drops everything forwarded between m1 and m2
-# (proved by the drop counters), runs coturn on 10.77.0.2 and hands it to the
-# backend as the ICE servers. Each member's path to the relay is shaped the
-# same way, both directions (the member's egress and the hub's egress towards
-# it), so the relayed m1 <-> m2 path crosses two shaped legs. The pair's
-# session must be a relayed QUIC session (route "relay via ..."), never a
-# WebRTC link, coturn must log an ALLOCATE success and relay-port UDP must
-# cross the shaped qdiscs, or the gate refuses. (It forced a relay-only
-# WebRTC link before, the owner's Mac's transport of 2026-12-22, which CLI
-# peers no longer carry a session on.)
-#
-# VARIANT=failover is the durable session's step 2 (docs/design/
-# durable-peer-session.md 6.2, 6.3): the members link directly, as in
-# VARIANT=direct, with coturn on 10.77.0.2 handed to them as well, so each
-# direct link holds a warm relay path under its connection. The relay's
-# traffic to and from the members is shaped as the direct path is. S1 runs,
-# then S4; S2 and S3 do not.
+# VARIANT=relayed is the owner's Mac's real transport: WebRTC over a TURN
+# relay. The hub drops everything forwarded between m1 and m2 (proved by the
+# drop counters), runs coturn on 10.77.0.2, hands it to the backend as the
+# ICE servers, and the member daemons are relay-only
+# (TUNLION_TEST_WEBRTC_RELAY_ONLY). Each member's path to the relay is shaped
+# the same way, both directions (the member's egress and the hub's egress
+# towards it), so the relayed m1 <-> m2 path crosses two shaped legs. The
+# pair's link must be route=webrtc, coturn must log an ALLOCATE success and
+# relay-port UDP must cross the shaped qdiscs, or the gate refuses.
 #
 # Gates:
 #   S1 bulk     while a warm `exec m2 -- sh -c 'head -c N /dev/urandom | base64'`
@@ -50,13 +39,6 @@
 #               SNATed to ports 20000-29999 as it leaves m2: a NAT rebind), and a
 #               warm `shell m2 cat` from m1 opened before the rebind echoes a
 #               line typed after it
-#   S4 failover (VARIANT=failover) the same with N = 2 MB, while the hub
-#               drops everything between m1 and m2 for 30 s and then carries
-#               it again: the bulk and a warm `shell m2 cat` opened before the
-#               drop carry on over the relay path under the same link (no
-#               "link closed", no verdict Down, no second build), the shell
-#               echoes a line typed during the drop, both daemons log the
-#               switch to the relay and the return to the direct path
 #   S3 kx       reports, does not fail: m3's daemon (in m1's namespace, so its
 #               path to m2 shares the full queue) starts during a 2 MB bulk;
 #               the time from its peer connection to m2 connecting to
@@ -115,8 +97,8 @@ esac
 VARIANT=${VARIANT:-direct}
 case "$VARIANT" in
   direct) ;;
-  relayed|failover) command -v turnserver >/dev/null || refuse "VARIANT=$VARIANT needs coturn (turnserver)" ;;
-  *) echo "setup: VARIANT is direct, relayed or failover, got '$VARIANT'"; exit 2 ;;
+  relayed) command -v turnserver >/dev/null || refuse "VARIANT=relayed needs coturn (turnserver)" ;;
+  *) echo "setup: VARIANT is direct or relayed, got '$VARIANT'"; exit 2 ;;
 esac
 # Runs a command in namespace $1, the gate's own (the hub) included.
 nsx() { local ns=$1; shift; if [ "$ns" = hub ]; then "$@"; else ip netns exec "$ns" "$@"; fi; }
@@ -148,13 +130,12 @@ done
 ip netns exec m2 sysctl -qw net.ipv4.conf.n2.promote_secondaries=1
 # S2's new address leaves m2 from a new port range: a NAT rebind.
 ip netns exec m2 iptables -t nat -A POSTROUTING -s 10.77.2.3 -p udp -j SNAT --to-source 10.77.2.3:20000-29999
-if [ "$VARIANT" != relayed ]; then
+if [ "$VARIANT" = direct ]; then
   # The member-to-member path is exactly what the hub forwards.
   iptables -t mangle -A FORWARD -j MARK --set-mark 1
   SHAPED=(hub:h1 hub:h2)
   PING_PATHS=(m2:10.77.1.2)
-fi
-if [ "$VARIANT" = relayed ]; then
+else
   iptables -A FORWARD -s 10.77.1.0/24 -d 10.77.2.0/24 -j DROP
   iptables -A FORWARD -s 10.77.2.0/24 -d 10.77.1.0/24 -j DROP
   ip netns exec m1 ping -c 2 -W 1 -q 10.77.2.2 >/dev/null 2>&1 && refuse "m1 reached m2 directly through the hub"
@@ -163,10 +144,6 @@ if [ "$VARIANT" = relayed ]; then
   read -r d12 d21 <<<"$drops"
   [ "${d12:-0}" -gt 0 ] && [ "${d21:-0}" -gt 0 ] || refuse "the hub's member-to-member DROP rules counted '${drops}'"
   echo "## no direct m1 <-> m2 path: the hub dropped $d12 and $d21 packets"
-  SHAPED=(hub:h1 hub:h2 m1:n1 m2:n2)
-  PING_PATHS=(m2:10.77.0.2 m1:10.77.0.2)
-fi
-if [ "$VARIANT" != direct ]; then
   # The relay has an address of its own, so its traffic is told apart from
   # the owner's: what leaves the relay towards a member and what a member
   # sends to it cross the shaped qdiscs.
@@ -174,7 +151,8 @@ if [ "$VARIANT" != direct ]; then
   iptables -t mangle -A OUTPUT -s 10.77.0.2 -p udp --sport 3478 -j MARK --set-mark 1
   iptables -t mangle -A OUTPUT -s 10.77.0.2 -p icmp -j MARK --set-mark 1
   for n in 1 2; do ip netns exec "m$n" iptables -t mangle -A OUTPUT -d 10.77.0.2 -j MARK --set-mark 1; done
-  [ "$VARIANT" = failover ] && SHAPED=(hub:h1 hub:h2 m1:n1 m2:n2)
+  SHAPED=(hub:h1 hub:h2 m1:n1 m2:n2)
+  PING_PATHS=(m2:10.77.0.2 m1:10.77.0.2)
   TURN_USER=tlrelay
   TURN_PASS="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   turnserver -n --log-file=stdout --simple-log -v \
@@ -202,6 +180,7 @@ for line in iter(r.readline, b""):
     w.flush()
 PY
 MEMBER_ENV=()
+[ "$VARIANT" = relayed ] && MEMBER_ENV=(TUNLION_TEST_WEBRTC_RELAY_ONLY=1)
 up_member() {  # $1 name, $2 namespace, $3 log level
   mkdir -p "$WORK/$1-drop"
   ip netns exec "$2" env "${MEMBER_ENV[@]}" TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG="$3" "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
@@ -225,13 +204,11 @@ done
 for m in m1 m2; do
   access_store_reached "$DA" "$WORK/$m" 120 "$WORK/up-$m.log" || fixture_die "setup: $ACCESS_REACHED_WHY"
 done
-if [ "$VARIANT" != relayed ]; then
+if [ "$VARIANT" = direct ]; then
   "${M1[@]}" reach "$(access_key "$WORK/m2")" --until-direct --timeout 45 >/dev/null 2>&1 \
     || fixture_die "setup: m1 has no direct link to m2"
 else
   wait_line "$WORK/up-m1.log" 'link opened \([a-z-]+\): .*"m2"' 120 || fixture_die "setup: m1 opened no link to m2"
-  wait_line "$WORK/up-m1.log" 'link verdict [A-Za-z]+ -> Up .*name="m2".*route=relay via' 120 \
-    || refuse "m1 holds no relayed QUIC session with m2: $(grep -F '"m2"' "$WORK/up-m1.log" | grep -E 'link (opened|verdict)' | tail -1)"
 fi
 "${M1[@]}" exec m2 -- true </dev/null >/dev/null 2>"$WORK/first.err" \
   || fixture_die "setup: the first exec m1 -> m2 failed: $(cat "$WORK/first.err")"
@@ -240,8 +217,7 @@ fi
 pair_link=$(grep -F 'link opened' "$WORK/up-m1.log" | grep -F '"m2"' | tail -1)
 echo "## m1 -> m2 link: $pair_link"
 if [ "$VARIANT" = relayed ]; then
-  pair_route=$(grep -F '"m2"' "$WORK/up-m1.log" | grep -E 'link verdict' | tail -1)
-  case "$pair_route" in *route=relay\ via*) ;; *) refuse "the m1 -> m2 session is not a relayed QUIC session: $pair_route" ;; esac
+  case "$pair_link" in *route=webrtc*) ;; *) refuse "the m1 -> m2 link is not route=webrtc" ;; esac
   grep -Eqi 'ALLOCATE.*success' "$WORK/coturn.log" || refuse "coturn logged no ALLOCATE success"
 fi
 
@@ -254,21 +230,10 @@ for at in "${SHAPED[@]}"; do
     && nsx "$ns" tc filter add dev "$dev" parent 1: protocol ip prio 1 handle 1 fw flowid 1:3 \
     || { echo "SKIP: netem, tbf or the fw filter is not available"; exit 0; }
 done
-# How far the shaped path reorders, reported: echo requests 2 ms apart from
-# namespace $1 to $2, their sequence numbers in the order the replies arrived.
-# netem's queue is sorted by send time, so under jitter a packet that drew a
-# shorter delay overtakes one sent before it, as Wi-Fi, cellular and ECMP paths
-# reorder too; a link must keep its rate through it.
-arrival_order() {
-  nsx "$1" ping -n -c 40 -i 0.002 -W 2 "$2" | grep -oE 'icmp_seq=[0-9]+' | cut -d= -f2 | tr '\n' ' '
-}
 rtt=""
 for path in "${PING_PATHS[@]}"; do
   r=$(nsx "${path%%:*}" ping -c 10 -i 0.2 -q "${path##*:}" | awk -F/ '/rtt|round-trip/ {print $5}')
   rtt="${rtt:+$rtt + }${path%%:*} -> ${path##*:} $r"
-  order=$(arrival_order "${path%%:*}" "${path##*:}")
-  late=$(awk '{n = 0; m = 0; for (i = 1; i <= NF; i++) {if ($i < m) n++; if ($i > m) m = $i}; print n}' <<<"$order")
-  echo "## shaped path ${path%%:*} -> ${path##*:}: $late of 40 echo replies 2 ms apart arrived after a later one (arrival order: $order)"
 done
 rtt_owner=$(ip netns exec m2 ping -c 5 -i 0.2 -q 10.77.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
 echo "## $VARIANT shaped path at rest: ping RTT ${rtt} ms (each leg asked 200 +- 30), rate $RATE, queue 8 s"
@@ -364,6 +329,7 @@ for bytes in 400000 2000000; do
   fi
 done
 
+# ----------------------------------------------------------------------- S2 --
 # Echoes a line typed before $1 (a fifo) is written and one typed after.
 cat >"$WORK/holdshell.py" <<'PY'
 import os, pty, select, sys, time, json, fcntl, termios, struct
@@ -398,59 +364,6 @@ os.write(fd, b"after\r")
 ok = until(b"after\r\nafter", 120)
 done(ok, "after", round((time.monotonic() - t) * 1000))
 PY
-summary() {
-  echo
-  echo "slow-link gates, $VARIANT at $RATE (path RTT ${rtt} ms at rest): $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
-  [ "$FAIL" = 0 ]
-}
-
-# ----------------------------------------------------------------------- S4 --
-if [ "$VARIANT" = failover ]; then
-  mkfifo "$WORK/s4.go"
-  m1_path0=$(stat -c %s "$WORK/up-m1.log"); m2_path0=$(stat -c %s "$WORK/up-m2.log")
-  silence() {
-    python3 "$WORK/holdshell.py" "$WORK/s4.go" "${M1[@]}" shell m2 cat >"$WORK/s4.shell" 2>"$WORK/s4.shell.err" &
-    SHELL_PID=$!
-    wait_line "$WORK/s4.shell" '^ready|"ok"' 120
-    kill -0 "$BULK_PID" 2>/dev/null || WHY="$WHY; the bulk ended before the drop"
-    iptables -I FORWARD -s 10.77.1.0/24 -d 10.77.2.0/24 -j DROP
-    iptables -I FORWARD -s 10.77.2.0/24 -d 10.77.1.0/24 -j DROP
-    echo "## s4: the hub drops everything between m1 and m2"
-    timeout 30 sh -c 'echo go >"$1"' _ "$WORK/s4.go"
-    interval 30
-    drops=$(iptables -L FORWARD -v -n -x | awk '/DROP/ && /10\.77\.[12]\.0\/24 +10\.77\.[12]\.0\/24/ {printf "%s ", $1}')
-    iptables -D FORWARD -s 10.77.1.0/24 -d 10.77.2.0/24 -j DROP
-    iptables -D FORWARD -s 10.77.2.0/24 -d 10.77.1.0/24 -j DROP
-    echo "## s4: the direct path carries again (the hub dropped ${drops}packets)"
-    read -r d12 d21 <<<"$drops"
-    [ "${d12:-0}" -gt 0 ] || [ "${d21:-0}" -gt 0 ] || refuse "s4: the hub dropped nothing between m1 and m2: the direct path was not cut"
-  }
-  bulk_window s4 2000000 silence
-  wait "$SHELL_PID"
-  shell_out=$(tail -1 "$WORK/s4.shell")
-  echo "## s4: shell across the drop: $shell_out"
-  python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') else 1)" "$shell_out" 2>/dev/null \
-    || WHY="${WHY:+$WHY; }the shell did not echo during the drop"
-  for m in m1 m2; do
-    off=m1_path0; [ "$m" = m2 ] && off=m2_path0
-    # The bulk can finish over the relay before the direct path is back: the
-    # return comes once a probe round after the hub carries again validates
-    # it, so wait for that line, bounded, before reading the route changes.
-    grep -qE 'path: peer \S+ now on Direct' < <(timeout 30 tail -c +"$(( ${!off} + 1 ))" -F "$WORK/up-$m.log" 2>/dev/null)
-    switches=$(tail -c +"$(( ${!off} + 1 ))" "$WORK/up-$m.log" | grep -oE 'path: peer \S+ now on (Relay|Direct|Both)' | awk '{print $NF}' | tr '\n' ' ')
-    echo "## s4: $m's route changes: ${switches:-none}"
-    case " $switches" in *" Relay "*Direct*) ;; *) WHY="${WHY:+$WHY; }$m did not log the relay and then the direct path" ;; esac
-  done
-  if [ -z "$WHY" ]; then
-    ok "S4 failover at $RATE: the direct path was cut for 30 s during a 2 MB bulk; the link held over the relay path, the shell echoed, and the session returned to the direct path"
-  else
-    bad "S4 failover at $RATE: $WHY"
-  fi
-  summary
-  exit
-fi
-
-# ----------------------------------------------------------------------- S2 --
 mkfifo "$WORK/s2.go"
 rebind() {
   python3 "$WORK/holdshell.py" "$WORK/s2.go" "${M1[@]}" shell m2 cat >"$WORK/s2.shell" 2>"$WORK/s2.shell.err" &
@@ -550,4 +463,6 @@ print(f"REPORT: S3 kx: m3 -> m2 fresh link: pc connected {at(connected)}, connec
       f"link opened {at(opened)}; ping RTT {rtt}")
 PY
 
-summary
+echo
+echo "slow-link gates, $VARIANT at $RATE (path RTT ${rtt} ms at rest): $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
+[ "$FAIL" = 0 ]

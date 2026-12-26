@@ -93,9 +93,6 @@ impl Registry {
         if entry.generation != current {
             entry.generation = current;
             entry.state = LinkLiveness::default();
-            if transport.durable_session() {
-                entry.state.durable_session();
-            }
             entry.ended = false;
         }
         entry.logical_now = now_ms;
@@ -182,7 +179,6 @@ impl Registry {
             Liveness::Dialing => "Dialing",
             Liveness::Up { .. } => "Up",
             Liveness::Suspect => "Suspect",
-            Liveness::Unreachable => "Unreachable",
             Liveness::Down => "Down",
         }
     }
@@ -212,8 +208,6 @@ mod tests {
         sent: Mutex<Option<u64>>,
         incoming: Mutex<Option<HeartbeatAck>>,
         gathering: Mutex<bool>,
-        /// A CLI peer's QUIC session (`Transport::durable_session`).
-        durable: bool,
         ended: Mutex<bool>,
     }
 
@@ -236,9 +230,6 @@ mod tests {
         }
         fn heartbeat_ready(&self) -> bool {
             true
-        }
-        fn durable_session(&self) -> bool {
-            self.durable
         }
         fn is_gathering(&self) -> bool {
             *self.gathering.lock().unwrap()
@@ -267,7 +258,6 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
-            durable: false,
             ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
@@ -292,7 +282,6 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
-            durable: false,
             ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
@@ -314,42 +303,12 @@ mod tests {
         assert_eq!(registry.verdict("p", 2, &carrier), Liveness::Proving);
     }
 
-    /// A CLI peer's session whose peer falls silent (a path down, a laptop
-    /// asleep) is paused, not given up: Unreachable, never Down, for as long
-    /// as its transport is open, and its silence asks for no new link. Down
-    /// used to end everything riding the link (warm exec, the L2 mux, L3
-    /// routes, transfers) nine seconds into a silence.
-    #[test]
-    fn a_silent_cli_session_is_unreachable_not_down_until_its_transport_closes() {
-        let carrier = Carrier {
-            sent: Mutex::new(None),
-            incoming: Mutex::new(None),
-            gathering: Mutex::new(false),
-            durable: true,
-            ended: Mutex::new(false),
-        };
-        let mut registry = Registry::default();
-        assert!(registry.observe("p", 1, &carrier, true, 0).is_none());
-        *carrier.incoming.lock().unwrap() = Some(HeartbeatAck {
-            nonce: carrier.sent.lock().unwrap().unwrap(),
-            received_ms: 20,
-        });
-        assert!(registry.observe("p", 1, &carrier, true, 20).is_none());
-        for now in (1_000..300_000).step_by(1_000) {
-            assert!(registry.observe("p", 1, &carrier, true, now).is_none(), "a redial asked at {now} ms of silence");
-        }
-        let v = registry.verdict("p", 1, &carrier);
-        assert_eq!(v, Liveness::Unreachable);
-        assert!(v.usable_for_continuity(), "what rides the session is kept");
-    }
-
     #[test]
     fn a_frozen_ack_reads_down_at_query_time() {
         let carrier = Carrier {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
-            durable: false,
             ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
@@ -373,7 +332,6 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
-            durable: false,
             ended: Mutex::new(false),
         };
         let mut registry = Registry::default();
@@ -405,7 +363,6 @@ mod tests {
             sent: Mutex::new(None),
             incoming: Mutex::new(None),
             gathering: Mutex::new(false),
-            durable: false,
             ended: Mutex::new(false),
         };
         let mut registry = Registry::default();

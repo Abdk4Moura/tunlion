@@ -156,6 +156,7 @@ pub fn race_legs(
                 let o = setup().await?;
                 let label = o.path.route_label();
                 Some(LegReady {
+                    relay: Some(o.path.socket.clone()),
                     endpoint: Some(o.ep),
                     dials: Vec::new(),
                     accepts: 1,
@@ -189,6 +190,7 @@ pub fn race_legs(
                 let label = o.path.route_label();
                 crate::hooks::trace(&format!("tunlion: racing over {label} to {} beside the direct candidates", cand.addr));
                 return Some(LegReady {
+                    relay: Some(o.path.socket.clone()),
                     endpoint: Some(o.ep),
                     dials: vec![(cand.addr, RacePath::Relay, label)],
                     accepts: 0,
@@ -201,6 +203,7 @@ pub fn race_legs(
             ));
             Some(LegReady {
                 // The link rides the peer's allocation, not ours.
+                relay: None,
                 endpoint: None,
                 dials: vec![(cand.addr, RacePath::Relay, cand.label)],
                 accepts: 0,

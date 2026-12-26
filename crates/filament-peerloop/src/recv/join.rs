@@ -278,6 +278,7 @@ async fn run(
         sess.uid.clone(),
         request.relay,
         request.peer_name.clone(),
+        false,
         filament_transport::direct::direct_enabled(),
         log.clone(),
         host.clone(),

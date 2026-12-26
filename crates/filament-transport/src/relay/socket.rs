@@ -27,14 +27,6 @@
 //! server refused or never answered, or the server's port refusing our packets.
 //! The link above reads it as a dead path (4.7).
 //!
-//! A move of our own is not a loss: when the host no longer has the local
-//! address the socket sends from (a new address, a network change), the
-//! allocation belongs to a 5-tuple that is gone, so the socket allocates anew
-//! from the address the host has now and carries on under the same views
-//! ([`RelaySocket::moved`]). Each link's path socket above sees its peer's
-//! datagrams unchanged and the peer sees ours from the new relayed address,
-//! which its own path socket validates (`direct::path_socket`).
-//!
 //! No ECN (a TURN server does not carry it between its legs), one datagram per
 //! send and receive (no GSO or GRO), and `may_fragment` is true unless the
 //! server granted DONT-FRAGMENT, which also decides whether quinn runs path MTU
@@ -82,9 +74,6 @@ enum Cmd {
     Permit(Vec<IpAddr>, oneshot::Sender<Result<(), TurnError>>),
     Release(oneshot::Sender<Result<(), TurnError>>),
     Check(oneshot::Sender<Result<(), TurnError>>),
-    /// Allocate anew: the local address this socket sent from is gone. Says
-    /// when it is done, to a caller that waits ([`RelaySocket::move_now`]).
-    Move(Option<oneshot::Sender<Result<(), TurnError>>>),
 }
 
 #[derive(Default)]
@@ -117,18 +106,13 @@ impl Channels {
 
 /// See the module docs.
 pub struct RelaySocket {
-    /// The socket to the server; replaced when the allocation moves.
-    io: Mutex<Arc<UdpSocket>>,
+    io: Arc<UdpSocket>,
     /// Where the reader task delivers each peer's packets (see [`RelayView`]).
     views: Mutex<Views>,
-    /// Ends the reader task when the socket is dropped (or the reader of a
-    /// socket the allocation moved away from).
-    reader_stop: Mutex<oneshot::Sender<()>>,
+    /// Ends the reader task when the socket is dropped.
+    _reader_stop: oneshot::Sender<()>,
     server: SocketAddr,
-    creds: Credentials,
-    allocation: Mutex<Allocation>,
-    /// A move is asked for and not done yet ([`RelaySocket::moved`]).
-    moving: AtomicBool,
+    allocation: Allocation,
     channels: Mutex<Channels>,
     waiters: Mutex<HashMap<[u8; 12], oneshot::Sender<Message>>>,
     control: mpsc::UnboundedSender<Cmd>,
@@ -144,7 +128,7 @@ impl fmt::Debug for RelaySocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelaySocket")
             .field("server", &self.server)
-            .field("relayed", &self.relayed())
+            .field("relayed", &self.allocation.relayed)
             .field("lost", &self.lost())
             .finish_non_exhaustive()
     }
@@ -157,18 +141,21 @@ impl RelaySocket {
         server: SocketAddr,
         creds: Credentials,
     ) -> Result<Arc<RelaySocket>, TurnError> {
-        let (io, session, allocation) = allocate_on(server, creds.clone()).await?;
+        let mut client = TurnClient::connect(server, creds).await?;
+        let allocation = match client.allocate(true, None).await {
+            Err(TurnError::Refused { code: 420, .. }) => client.allocate(false, None).await?,
+            other => other?,
+        };
+        let (io, session, _early) = client.into_parts();
         let io = Arc::new(io);
         let (tx, rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let sock = Arc::new(RelaySocket {
-            io: Mutex::new(io.clone()),
+            io: io.clone(),
             views: Mutex::new(Views::default()),
-            reader_stop: Mutex::new(stop_tx),
+            _reader_stop: stop_tx,
             server,
-            creds,
-            allocation: Mutex::new(allocation),
-            moving: AtomicBool::new(false),
+            allocation,
             channels: Mutex::new(Channels::default()),
             waiters: Mutex::new(HashMap::new()),
             control: tx,
@@ -195,11 +182,7 @@ impl RelaySocket {
 
     /// Our relayed address: what peers send to.
     pub fn relayed(&self) -> SocketAddr {
-        self.allocation.lock().expect("allocation").relayed
-    }
-
-    fn io(&self) -> Arc<UdpSocket> {
-        self.io.lock().expect("relay io").clone()
+        self.allocation.relayed
     }
 
     /// The TURN server this allocation is on.
@@ -209,7 +192,7 @@ impl RelaySocket {
 
     /// Whether the server granted DONT-FRAGMENT.
     pub fn dont_fragment(&self) -> bool {
-        self.allocation.lock().expect("allocation").dont_fragment
+        self.allocation.dont_fragment
     }
 
     /// The allocation is gone (see the module docs). Never unlatches.
@@ -277,21 +260,6 @@ impl RelaySocket {
             .map_err(|_| TurnError::Io("relay control task ended".into()))?
     }
 
-    /// The host lost the local address this socket sends from: ask the
-    /// control task to allocate anew (once, until it has).
-    pub(crate) fn moved(&self) {
-        if !self.moving.swap(true, Ordering::Relaxed) {
-            let _ = self.control.send(Cmd::Move(None));
-        }
-    }
-
-    /// [`Self::moved`], returning once the new allocation is in place.
-    #[cfg(test)]
-    pub(crate) async fn move_now(&self) -> Result<(), TurnError> {
-        self.moving.store(true, Ordering::Relaxed);
-        self.ask(|tx| Cmd::Move(Some(tx))).await
-    }
-
     fn mark_lost(&self, why: String) {
         if !self.lost.swap(true, Ordering::Relaxed) {
             *self.why.lock().expect("why") = Some(why);
@@ -327,7 +295,9 @@ impl RelaySocket {
         let (tx, rx) = mpsc::channel(VIEW_QUEUE);
         let mut v = self.views.lock().expect("views");
         match peer {
-            Some(p) => v.claim(p, tx.clone()),
+            Some(p) => {
+                v.by_peer.insert(p, tx.clone());
+            }
             None => v.any = Some(tx.clone()),
         }
         Arc::new(RelayView {
@@ -387,92 +357,35 @@ impl RelaySocket {
         };
         let mut out = Vec::with_capacity(CHANNEL_DATA_HEADER + contents.len());
         encode_channel_data(channel, contents, &mut out);
-        match self.io().try_send(&out) {
-            Err(e) if crate::direct::path_socket::source_refused(&e) => {
-                // Lost as UDP loses it; the allocation moves under it.
-                self.moved();
-                Ok(())
-            }
-            r => r.map(|_| ()),
-        }
+        self.io.try_send(&out).map(|_| ())
     }
 
     /// Hand a peer's datagram to the view that receives it; dropped when the
     /// view's queue is full or nothing receives it, as UDP would.
-    ///
-    /// Which view: [`Views::view_for`]. An address no view owned is claimed
-    /// for the view that took its datagram (a peer whose own allocation
-    /// moved: its datagrams now come from a new relayed address); the view's
-    /// path socket accepts it and validates the address.
     fn deliver(&self, from: SocketAddr, data: Vec<u8>) {
         let mut v = self.views.lock().expect("views");
-        let Some((tx, claim)) = v.view_for(from, &data) else { return };
-        if claim {
-            v.claim(from, tx.clone());
+        if !v.by_peer.contains_key(&from) {
+            if let Some(tx) = v.by_ip.get(&from.ip()).cloned() {
+                // Pin the address to the view that took it (`view_from`).
+                v.by_peer.insert(from, tx);
+            }
         }
-        let _ = tx.try_send((from, data));
+        let tx = v.by_peer.get(&from).or(v.any.as_ref());
+        if let Some(tx) = tx {
+            let _ = tx.try_send((from, data));
+        }
     }
 }
 
 /// Packets queued for one view before it reads them.
 const VIEW_QUEUE: usize = 1024;
 
-
-type ViewTx = mpsc::Sender<(SocketAddr, Vec<u8>)>;
-
 #[derive(Default)]
 struct Views {
-    /// Each peer address's one owner: the oldest view that claims it.
-    by_peer: HashMap<SocketAddr, ViewTx>,
-    /// Every claim of a peer address, oldest first. A second view for one
-    /// address (two links between the same pair of allocations) is reached
-    /// by its connection IDs, never by the address.
-    claims: Vec<(SocketAddr, ViewTx)>,
+    by_peer: HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     /// A view for a peer's plain socket, by IP (`RelaySocket::view_from`).
-    by_ip: HashMap<IpAddr, ViewTx>,
-    any: Option<ViewTx>,
-    /// Each view's endpoint tag, which every connection ID its endpoint
-    /// issues carries (`path_socket::TaggedCids`).
-    by_tag: HashMap<u32, ViewTx>,
-}
-
-impl Views {
-    /// `tx` claims the peer address `addr`; it owns it when no view does.
-    fn claim(&mut self, addr: SocketAddr, tx: ViewTx) {
-        if !self.claims.iter().any(|(a, c)| *a == addr && c.same_channel(&tx)) {
-            self.claims.push((addr, tx.clone()));
-        }
-        self.by_peer.entry(addr).or_insert(tx);
-    }
-
-    /// THE decision of which view a datagram from `from` goes to, and
-    /// whether `from` is to be claimed for it:
-    ///
-    /// 1. A QUIC packet whose destination connection ID carries a view's
-    ///    endpoint tag goes to that view, whoever owns the address.
-    /// 2. A packet that opens a connection (an Initial to an ID our endpoints
-    ///    did not issue) goes to the newest view claiming the address: the
-    ///    one that came to build a connection.
-    /// 3. Anything else (path probes, an untagged endpoint) goes to the
-    ///    address's owner, then to a view for the sender's IP (the address
-    ///    claimed for it), then to the view for any peer.
-    fn view_for(&self, from: SocketAddr, data: &[u8]) -> Option<(ViewTx, bool)> {
-        if let Some(tx) = crate::direct::path_socket::cid_tag(data).and_then(|t| self.by_tag.get(&t)) {
-            return Some((tx.clone(), !self.by_peer.contains_key(&from)));
-        }
-        if crate::direct::path_socket::opens_connection(data) {
-            if let Some((_, tx)) = self.claims.iter().rev().find(|(a, _)| *a == from) {
-                return Some((tx.clone(), false));
-            }
-        }
-        if let Some(tx) = self.by_peer.get(&from) {
-            return Some((tx.clone(), false));
-        }
-        if let Some(tx) = self.by_ip.get(&from.ip()) {
-            return Some((tx.clone(), true));
-        }
-        self.any.clone().map(|tx| (tx, false))
-    }
+    by_ip: HashMap<IpAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+    any: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
 }
 
 /// The socket's only reader: ChannelData and Data indications go to the view
@@ -555,18 +468,12 @@ impl RelayView {
     /// Receive what `addr` sends too (a peer's relayed address learned
     /// after the view was made).
     pub fn receive_from(&self, addr: SocketAddr) {
-        self.sock.views.lock().expect("views").claim(addr, self.tx.clone());
-    }
-
-    /// The allocation this is a view of.
-    pub(crate) fn allocation(&self) -> &Arc<RelaySocket> {
-        &self.sock
-    }
-
-    /// The endpoint over this view issues connection IDs tagged `tag`
-    /// (`path_socket::TaggedCids`): packets to them come here.
-    pub(crate) fn serve(&self, tag: u32) {
-        self.sock.views.lock().expect("views").by_tag.insert(tag, self.tx.clone());
+        self.sock
+            .views
+            .lock()
+            .expect("views")
+            .by_peer
+            .insert(addr, self.tx.clone());
     }
 }
 
@@ -576,21 +483,8 @@ impl Drop for RelayView {
     fn drop(&mut self) {
         let mut v = self.sock.views.lock().expect("views");
         let mine = |tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>| tx.same_channel(&self.tx);
-        v.claims.retain(|(_, tx)| !mine(tx));
-        // An address this view owned passes to its oldest other claimant.
-        let owned: Vec<SocketAddr> = v.by_peer.iter().filter(|(_, tx)| mine(tx)).map(|(a, _)| *a).collect();
-        for addr in owned {
-            match v.claims.iter().find(|(a, _)| *a == addr).map(|(_, tx)| tx.clone()) {
-                Some(next) => {
-                    v.by_peer.insert(addr, next);
-                }
-                None => {
-                    v.by_peer.remove(&addr);
-                }
-            }
-        }
+        v.by_peer.retain(|_, tx| !mine(tx));
         v.by_ip.retain(|_, tx| !mine(tx));
-        v.by_tag.retain(|_, tx| !mine(tx));
         if v.any.as_ref().is_some_and(mine) {
             v.any = None;
         }
@@ -633,11 +527,11 @@ impl AsyncUdpSocket for RelayView {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.sock.relayed())
+        Ok(self.sock.allocation.relayed)
     }
 
     fn may_fragment(&self) -> bool {
-        !self.sock.dont_fragment()
+        !self.sock.allocation.dont_fragment
     }
 }
 
@@ -646,7 +540,7 @@ struct Poller(Arc<RelaySocket>);
 
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        self.0.io().poll_send_ready(cx)
+        self.0.io.poll_send_ready(cx)
     }
 }
 
@@ -666,11 +560,8 @@ async fn transact(
         sock.waiters.lock().expect("waiters").insert(id, tx);
         let mut answer = None;
         for wait in RTO {
-            if let Err(e) = sock.io().send(&msg.raw).await {
+            if let Err(e) = sock.io.send(&msg.raw).await {
                 sock.waiters.lock().expect("waiters").remove(&id);
-                if crate::direct::path_socket::source_refused(&e) {
-                    return Err(TurnError::Moved(e.to_string()));
-                }
                 return Err(TurnError::Io(e.to_string()));
             }
             match tokio::time::timeout(wait, &mut rx).await {
@@ -720,69 +611,12 @@ async fn bind_one(
     let mut out = Vec::new();
     for p in held {
         encode_channel_data(number, &p, &mut out);
-        let _ = sock.io().send(&out).await;
+        let _ = sock.io.send(&out).await;
     }
     Ok(())
 }
 
-/// A failed transaction of the control task: our own move asks for a new
-/// allocation ([`RelaySocket::moved`]); anything else latches the socket lost.
-fn failed(sock: &RelaySocket, e: &TurnError, what: impl FnOnce() -> String) {
-    match e {
-        TurnError::Moved(_) => sock.moved(),
-        _ => sock.mark_lost(what()),
-    }
-}
-
-/// Allocate on `server`, asking for DONT-FRAGMENT and allocating without it
-/// when the server refuses with 420.
-async fn allocate_on(
-    server: SocketAddr,
-    creds: Credentials,
-) -> Result<(UdpSocket, Session, Allocation), TurnError> {
-    let mut client = TurnClient::connect(server, creds).await?;
-    let allocation = match client.allocate(true, None).await {
-        Err(TurnError::Refused { code: 420, .. }) => client.allocate(false, None).await?,
-        other => other?,
-    };
-    let (io, session, _early) = client.into_parts();
-    Ok((io, session, allocation))
-}
-
-/// The socket moved (see the module docs): a new allocation from the address
-/// the host has now replaces the old one under the same views. Channels are
-/// bound again as datagrams go out, permissions are installed again here.
-async fn move_allocation(
-    sock: &Arc<RelaySocket>,
-    permitted: &HashSet<IpAddr>,
-) -> Result<Session, TurnError> {
-    if sock.bridges.lock().expect("bridges").is_some() {
-        return Err(TurnError::Io("a stream leg's allocation is not moved".into()));
-    }
-    let (io, mut session, allocation) = allocate_on(sock.server, sock.creds.clone()).await?;
-    let io = Arc::new(io);
-    let (stop_tx, stop_rx) = oneshot::channel();
-    let was = {
-        let mut a = sock.allocation.lock().expect("allocation");
-        std::mem::replace(&mut *a, allocation).relayed
-    };
-    *sock.io.lock().expect("relay io") = io.clone();
-    *sock.channels.lock().expect("channels") = Channels::default();
-    // Replacing the sender ends the old socket's reader.
-    *sock.reader_stop.lock().expect("reader stop") = stop_tx;
-    tokio::spawn(reader(io, Arc::downgrade(sock), stop_rx));
-    crate::hooks::debug(&format!(
-        "tunlion: relay allocation moved: {was} -> {} (the local address it was sent from is gone)",
-        allocation.relayed
-    ));
-    if !permitted.is_empty() {
-        let ips: Vec<IpAddr> = permitted.iter().copied().collect();
-        transact(sock, &mut session, METHOD_CREATE_PERMISSION, permission_attrs(&ips)).await?;
-    }
-    Ok(session)
-}
-
-/// Refresh the allocation; any failure but our own move latches it lost.
+/// Refresh the allocation; any failure latches it lost.
 async fn refresh_once(
     sock: &RelaySocket,
     session: &mut Session,
@@ -796,7 +630,7 @@ async fn refresh_once(
         }
         Ok(_) => Ok(()),
         Err(e) => {
-            failed(sock, &e, || format!("refresh: {e}"));
+            sock.mark_lost(format!("refresh: {e}"));
             Err(e)
         }
     }
@@ -844,22 +678,6 @@ async fn control(
                     Cmd::Check(done) => {
                         let _ = done.send(refresh_once(&s, &mut session, lifetime).await);
                     }
-                    Cmd::Move(done) => {
-                        let r = match move_allocation(&s, &permitted).await {
-                            Ok(moved) => {
-                                session = moved;
-                                Ok(())
-                            }
-                            Err(e) => {
-                                s.mark_lost(format!("allocating anew after the local address went: {e}"));
-                                Err(e)
-                            }
-                        };
-                        s.moving.store(false, Ordering::Relaxed);
-                        if let Some(done) = done {
-                            let _ = done.send(r);
-                        }
-                    }
                     Cmd::Release(done) => {
                         // Lost from the moment it is given up, answered or not.
                         s.mark_lost("released".into());
@@ -880,7 +698,7 @@ async fn control(
                     s.channels.lock().expect("channels").by_peer.iter().map(|(p, n)| (*p, *n)).collect();
                 for (peer, number) in bound {
                     if let Err(e) = transact(&s, &mut session, METHOD_CHANNEL_BIND, channel_bind_attrs(number, peer)).await {
-                        failed(&s, &e, || format!("channel rebind for {peer}: {e}"));
+                        s.mark_lost(format!("channel rebind for {peer}: {e}"));
                     }
                 }
             }
@@ -889,7 +707,7 @@ async fn control(
                 if !permitted.is_empty() {
                     let ips: Vec<IpAddr> = permitted.iter().copied().collect();
                     if let Err(e) = transact(&s, &mut session, METHOD_CREATE_PERMISSION, permission_attrs(&ips)).await {
-                        failed(&s, &e, || format!("permission refresh: {e}"));
+                        s.mark_lost(format!("permission refresh: {e}"));
                     }
                 }
             }

@@ -1,7 +1,6 @@
-//! Make-before-break promotion of a pairing ceremony's serving WebRTC link to
-//! direct QUIC (`Conn::start_direct_promote`). It is the only move between
-//! links toward a CLI peer (`resilience::may_build_link`), until design step 6
-//! removes WebRTC for CLI peers.
+//! Make-before-break promotion of a serving WebRTC link to direct QUIC, and
+//! the same frame-boundary move for a send riding a relayed link when it
+//! upgrades to direct (`l2::warm_send::hand_off_sessions`).
 //!
 //! After a one-time code's PAKE confirms, both ends hold an authenticated
 //! WebRTC link and race direct QUIC keyed by the ceremony secret. The link that

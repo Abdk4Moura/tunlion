@@ -435,6 +435,13 @@ impl RecvLoop<'_> {
         crate::test_hooks::latmark("exec loop-routes");
         let retired_any = !intents.is_empty();
         for intent in intents {
+            // Pending-switch pids are owned by the prober tick's finish
+            // step later this pass (rollback to the held relay or release
+            // on proof): acting the redial intent here would drop the
+            // adopted link out from under that decision.
+            if self.conn.switch_pending(intent.pid()) {
+                continue;
+            }
             self.conn.act_on_redial(&intent).await;
         }
         // A member with no pairing has no binding to redial on, so the redial
@@ -469,7 +476,7 @@ impl RecvLoop<'_> {
         self.upkeep().await?;
         self.completion_sweep().await?;
         self.stall_watch().await;
-        self.link_upkeep().await;
+        self.upgrade_prober().await;
         step!(self.exit_checks().await?);
         let Some((ev, event_source)) = ev else { return Ok(Step::NextPass) };
         self.fleet_gates().await?;

@@ -2840,7 +2840,7 @@ fn petname_collision_ignores_case() {
     // This pins the RULE, mirroring the closure at the call site. That call
     // site takes an in-memory `arr` mid-modification and cannot be reached
     // from a unit test, which is the same "move the rule, not the goalpost"
-    // shape as the rule-not-goalpost tests elsewhere.
+    // shape as `upgrade_never_promotes_a_link_to_owner` below.
     let taken = |names: &[&str], n: &str| names.iter().any(|e| e.eq_ignore_ascii_case(n));
 
     assert!(
@@ -2864,6 +2864,59 @@ fn petname_collision_ignores_case() {
         taken(&["laptop", "Laptop-2"], "laptop-2"),
         "suffix search too"
     );
+}
+
+// This test, `help_banner_names_commands_that_exist` and
+// `printed_hints_name_verbs_that_exist` had lost their `#[test]` attributes:
+// the attributes had drifted up onto `hooks_that_nothing_calls` (three of
+// them), `petname_collision_ignores_case` (two) and
+// `ephemeral_enrolment_never_carries_the_fleet_meeting_point` (two), the
+// shape a bad conflict resolution leaves. So three tests compiled as plain
+// functions and ran nowhere while the suite reported green.
+#[test]
+fn upgrade_never_promotes_a_link_to_owner() {
+    // Regression test for the escalation fixed in the relay->direct cutover.
+    // `adopt_direct_transport` hardcoded `(true, OwnerDevice)`, so ANY link
+    // came back owner-equivalent after an upgrade. The sibling constructor
+    // `adopt_direct` already fail-safes against that, and its comment records
+    // the incident: "a device whose transfer grant had been REVOKED still
+    // delivered a file, because the acceptor had granted it owner-equivalence
+    // at link birth." The fix landed there and not here.
+    //
+    // The calling method cannot be unit-tested (Conn::for_command needs a
+    // live socket.io client), which is WHY the rule was only ever enforced by
+    // reading it. Hence the pure `upgrade_principal`.
+    use crate::capability::PrincipalKind;
+
+    // A fleet device stays a fleet device, and stays untrusted.
+    let fleet = upgrade_principal(&Some((false, PrincipalKind::FleetSibling)));
+    assert!(
+        !fleet.0,
+        "an untrusted link must not become trusted by upgrading"
+    );
+    assert_eq!(
+        fleet.1,
+        PrincipalKind::FleetSibling,
+        "a fleet device must not be promoted to OwnerDevice by upgrading"
+    );
+
+    // A trusted fleet device keeps its KIND even though it is trusted, which
+    // is the case the old code silently collapsed into OwnerDevice.
+    let trusted_fleet = upgrade_principal(&Some((true, PrincipalKind::FleetSibling)));
+    assert!(trusted_fleet.0);
+    assert_eq!(trusted_fleet.1, PrincipalKind::FleetSibling);
+
+    // An owner device is unchanged, so the fix is not a behaviour regression
+    // for the ordinary path.
+    let owner = upgrade_principal(&Some((true, PrincipalKind::OwnerDevice)));
+    assert!(owner.0);
+    assert_eq!(owner.1, PrincipalKind::OwnerDevice);
+
+    // None means the link vanished; the previous default is deliberately kept
+    // so this stays scoped to the escalation it fixes.
+    let gone = upgrade_principal(&None);
+    assert!(gone.0);
+    assert_eq!(gone.1, PrincipalKind::OwnerDevice);
 }
 
 #[test]

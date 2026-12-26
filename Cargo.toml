@@ -186,16 +186,6 @@ opt-level = "z"
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-# Spurious-loss undo and an adaptive reorder window (RFC 8985 6.2, from the
-# smoothed RTT), and a path change that starts the new path fresh (RFC 9000
-# 9.4), and events when in-flight data has no ack progress for 1 PTO and for
-# 3 PTO, on quinn-proto 0.11.15.
-quinn-proto = { git = "https://github.com/Abdk4Moura/quinn", rev = "716e176b661e6c149e8e9403c48193e6473f67e9" }
-# Connection::path_changed (RFC 9000 9.4) for the path socket,
-# Connection::never_idle_out for a session, and Connection::ack_overdue and
-# ack_stalled (in-flight data with no ack progress for 1 PTO, for 3 PTO) for
-# the path states, on the same fork (branch tunlion/ack-overdue).
-quinn = { git = "https://github.com/Abdk4Moura/quinn", rev = "716e176b661e6c149e8e9403c48193e6473f67e9" }
 webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
 webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }
 stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "3afca7f053d5f558c535afc820340ead56543cf7" }

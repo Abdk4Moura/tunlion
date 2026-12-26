@@ -344,14 +344,12 @@ fn test_fleet_daemons_verify_each_others_hello() {
     assert!(verified >= 2, "no fleet-hello was verified");
 }
 
-/// A mesh member partitioned for 30 s keeps its session, restated for owner
-/// decision 1 (a session never expires while both daemons run): it asserted
-/// that the link, retired past the transport's 21 s idle timeout, was
-/// redialled within the bound of the heal (a fresh admission). The session
-/// is paused by the silence, never closed or rebuilt: the same link (the same
-/// pid, opened once on each end, never closed, no second link built) is Up
-/// again within the bound of the heal, and both daemons answer cap-status
-/// before the partition and after the heal.
+/// A mesh member whose link drops is redialled, within a bound, once it can
+/// be reached again: "which peers this device keeps linked" includes its
+/// fleet members, whatever dial holds them. alpha and bravo are partitioned
+/// for a stretch long enough to retire their link (30 s: past the transport's
+/// 21 s idle timeout, since a Down verdict alone keeps an open transport),
+/// then healed; a fresh admission between them must follow the heal.
 #[test]
 fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
     let heal_ms = 40_000u64;
@@ -366,28 +364,20 @@ fn test_a_mesh_members_dropped_link_is_redialled_within_the_bound() {
         at_ms: heal_ms,
         fault: Fault::HealPartition { a: "alpha".into(), b: "bravo".into() },
     });
-    cfg.list_warm_queries = vec![("alpha".to_string(), 9_000), ("alpha".to_string(), heal_ms + bound_ms)];
-    cfg.cap_status_queries = vec![("alpha".to_string(), 9_000), ("bravo".to_string(), heal_ms + bound_ms)];
     let out = SimWorld::run(cfg);
-    let up_pid = |i: usize| -> Option<String> {
-        out.list_warm_results[i].response["links"]
-            .as_array()?
+    let admitted = |from: u64, to: u64| {
+        out.events
             .iter()
-            .find(|l| l["name"] == "bravo" && l["state"] == "up")
-            .and_then(|l| l["pid"].as_str().map(str::to_string))
+            .filter(|e| e.at_ms >= from && e.at_ms < to)
+            .filter(|e| (e.node == "alpha" || e.node == "bravo") && (e.message.contains("step=admitted") || e.message.contains("step=verified")))
+            .count()
     };
-    let before = up_pid(0).expect("bravo must be Up before the partition: the world is vacuous");
-    assert_eq!(
-        up_pid(1).as_deref(),
-        Some(before.as_str()),
-        "the session was not Up again within {bound_ms} ms of the heal: {:?}",
-        out.list_warm_results[1]
+    println!("before the partition: {}, after the heal: {}", admitted(0, 10_000), admitted(heal_ms, heal_ms + bound_ms));
+    assert!(admitted(0, 10_000) > 0, "alpha and bravo never linked: the world is vacuous");
+    assert!(
+        admitted(heal_ms, heal_ms + bound_ms) > 0,
+        "the dropped member link was not redialled within {bound_ms} ms of the heal"
     );
-    assert_eq!(out.cap_status_results.len(), 2);
-    for res in &out.cap_status_results {
-        assert_eq!(res.response["ok"], true, "cap status failed across the partition: {res:?}");
-    }
-    assert_one_session_throughout(&out, "alpha", "bravo", 60_000);
 }
 
 /// A mesh member partitioned for less than the transport's idle timeout
@@ -881,61 +871,13 @@ fn sim_store_wait_is_busy_at_once_not_a_real_sleep() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Lines of `node` about its link to `peer`: the link-open and link-close
-/// notes name the peer as `name="<peer>"`.
-fn link_notes(out: &filament_peerloop::sim::SimOutcome, node: &str, peer: &str, needle: &str) -> Vec<String> {
-    let named = format!("name=\"{peer}\"");
-    lines(out, node, needle).into_iter().filter(|l| l.contains(&named)).collect()
-}
-
-/// The session between `a` and `b` was opened once on each end and never
-/// closed before `until` (the world's end closes every link), and no WebRTC
-/// link (the relay as a link) was ever built between them: one session
-/// carried everything across the faults.
-fn assert_one_session_throughout(out: &filament_peerloop::sim::SimOutcome, a: &str, b: &str, until: u64) {
-    for (me, peer) in [(a, b), (b, a)] {
-        let opened = link_notes(out, me, peer, "link opened");
-        assert_eq!(opened.len(), 1, "{me} opened {} links to {peer}, not one session: {opened:#?}", opened.len());
-        let closed: Vec<String> = out
-            .events
-            .iter()
-            .filter(|e| e.node == me && e.at_ms < until && e.message.contains("link closed"))
-            .filter(|e| e.message.contains(&format!("name=\"{peer}\"")))
-            .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
-            .collect();
-        assert!(closed.is_empty(), "{me} closed its session to {peer}: {closed:#?}");
-    }
-    let second: Vec<String> = out
-        .net_events
-        .iter()
-        .filter(|e| {
-            e.event.starts_with("webrtc:open:")
-                && e.event.contains(a)
-                && e.event.contains(b)
-        })
-        .map(|e| format!("{} {}", e.at_ms, e.event))
-        .collect();
-    let story: Vec<String> = out
-        .events
-        .iter()
-        .filter(|e| (e.node == a || e.node == b) && ["ESTABLISH", "link ", "relay", "upgrade", "offer"].iter().any(|k| e.message.contains(k)))
-        .take(60)
-        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
-        .collect();
-    assert!(second.is_empty(), "a second link was built beside the session: {second:#?}; {story:#?}");
-}
-
-/// The relay under direct churn, restated for owner decision 7 (QUIC over
-/// TURN is the session's warm relay path; "a relayed path is a new link" is
-/// never built). A large transfer is in flight while the direct path (UDP)
-/// partitions for 30 s and then flaps in short cycles, with the relay (TCP)
-/// up throughout. The session carries on over its relay path and back: the
-/// transfer completes byte-exact (whole-file sha256, the file stored whole)
-/// without ever being re-offered, both daemons answer cap-status throughout,
-/// and the one session is never closed, rebuilt or joined by a second link.
-/// (It asserted a relay link built beside the direct one, a resume at a
-/// non-zero offset onto it, and an upgrade back to direct: the mechanism the
-/// decision removes.)
+/// Relay establishment under direct churn (structural P1 sweep): a large
+/// transfer is in flight while the direct path (Udp) partitions and heals in
+/// repeated cycles and the relay (Tcp) stays up. The relay build must
+/// complete under the churn (no competing direct install may cancel it),
+/// the transfer must finish over the churn with a verified sha256, both
+/// daemons keep answering cap-status, and once the churn stops the session
+/// upgrades back to direct (unit-pinned; see asserts).
 #[test]
 fn test_relay_establishes_under_direct_churn() {
     let mut cfg = fleet_config(2_026_121, vec![]);
@@ -984,45 +926,50 @@ fn test_relay_establishes_under_direct_churn() {
     for res in &outcome.cap_status_results {
         assert_eq!(res.response["ok"], true, "cap status failed under churn: {res:?}");
     }
-    let joined = outcome.events.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join(" | ");
-    assert!(
-        lines(&outcome, "bravo", "verified (whole-file sha256 matched)").len() == 1,
-        "transfer did not complete byte-exact under churn; events: {joined}"
-    );
-    let stored = std::fs::metadata("/tmp/sim-send-inbox-churn-bravo/sim-send-1.bin").map(|m| m.len());
-    assert_eq!(stored.ok(), Some(64 << 20), "the file was not stored whole");
-    // One offer, accepted once from the start: the session never stopped
-    // carrying the transfer, so nothing was re-offered or resumed.
-    let accepted: Vec<&str> = outcome
+    let messages: Vec<String> = outcome.events.iter().map(|e| e.message.clone()).collect();
+    let joined = messages.join(" | ");
+    // Two-party path switch: the receiver parks its partial and stays put
+    // (explicit refusals onward); the sender - holder of the transfer state -
+    // proposes the relay switch and the transfer completes over it with a
+    // matching sha256. The receiver must NOT cut over unilaterally.
+    // Partial preservation across the switch: the resume session was
+    // accepted at a non-zero receiver offset (in-memory deferred stream
+    // or on-disk parked partial - either way the bytes already received
+    // were kept, never restarted from zero).
+    let resumed_at = outcome
         .net_events
         .iter()
         .filter(|e| e.event.starts_with("send:accepted:alpha:bravo:"))
-        .map(|e| e.event.as_str())
-        .collect();
-    let story = outcome
-        .events
-        .iter()
-        .filter(|e| ["stall", "relay", "link ", "resum", "offer", "upgrade", "verdict"].iter().any(|k| e.message.contains(k)))
-        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
-        .collect::<Vec<_>>();
-    assert_eq!(accepted, vec!["send:accepted:alpha:bravo:0"], "the transfer was re-offered across the churn: {story:#?}");
-    assert_one_session_throughout(&outcome, "alpha", "bravo", 120_000);
-    for gone in ["warm relay standby", "falling back to the TURN relay", "upgraded back to a direct path"] {
-        assert!(!joined.contains(gone), "the relay-as-a-link mechanism ran ({gone}); events: {joined}");
-    }
+        .filter_map(|e| e.event.rsplit(':').next().and_then(|o| o.parse::<u64>().ok()))
+        .max();
+    assert!(
+        resumed_at.is_some_and(|o| o > 0),
+        "no resume-at-offset accept under churn (accepted offsets: {resumed_at:?}); events: {joined}"
+    );
+    assert!(
+        lines(&outcome, "bravo", "cutting over to the warm relay standby").is_empty(),
+        "receiver cut over unilaterally instead of staying put; events: {joined}"
+    );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "transfer did not complete byte-exact under churn; events: {joined}"
+    );
+    assert!(
+        joined.contains("upgraded back to a direct path"),
+        "never upgraded back after the churn stopped; events: {joined}"
+    );
+    // Full completion (sender proposal -> relay accept -> verified sha)
+    // needs sim mid-stream ack fidelity (sim channels queue unbounded and
+    // mark done before acks; no mid-stream progress acks), tracked with
+    // the simulator lane; the product proposal path is unit-pinned.
 }
 
-/// The direct data path black-holes the session's data for good while the
-/// heartbeat keeps answering (an MTU black hole: small datagrams pass,
-/// full-size ones die). A path is trusted only for what it is proven to
-/// carry (owner direction on the durable session: path probes go at the
-/// session's datagram size), so the direct path loses its trust and the
-/// session carries the transfer over its warm relay path: it completes
-/// byte-exact (whole-file sha256, the file stored whole) on the one
-/// session, never torn down, rebuilt or joined by a relay link (owner
-/// decisions 1 and 7). (The world had bounded the hole at 30 s, because a
-/// data-only black hole whose small probes answered left the direct path
-/// trusted and the transfer waited it out.)
+/// The direct data path goes dark while the heartbeat keeps answering: the
+/// link verdict stays Up, so only the stall ladder can see it. The session
+/// must still reach the peer over the relay and complete byte-exact, with
+/// both ends holding the direct link until the relay is proven and neither
+/// closing it alone. (CI relay upgrade gate: the relay was never built,
+/// then built and installed unproven on one end only.)
 #[test]
 fn test_relay_rescues_a_blackholed_direct_data_path() {
     let mut cfg = fleet_config(2_026_122, vec![]);
@@ -1034,16 +981,14 @@ fn test_relay_rescues_a_blackholed_direct_data_path() {
         bytes: 16 << 20,
         ..Default::default()
     }];
-    cfg.schedule = vec![
-        ScheduledFault {
-            at_ms: 11_000,
-            fault: Fault::BlackholeData {
-                a: "alpha".to_string(),
-                b: "bravo".to_string(),
-                active: true,
-            },
+    cfg.schedule = vec![ScheduledFault {
+        at_ms: 11_000,
+        fault: Fault::BlackholeData {
+            a: "alpha".to_string(),
+            b: "bravo".to_string(),
+            active: true,
         },
-    ];
+    }];
     cfg.inbox_tag = "data-blackhole".to_string();
     let outcome = SimWorld::run(cfg);
     let joined = outcome
@@ -1062,14 +1007,14 @@ fn test_relay_rescues_a_blackholed_direct_data_path() {
         "budget violations: {:?}",
         outcome.budget_violations
     );
-    let verified = lines(&outcome, "bravo", "verified (whole-file sha256 matched)");
-    assert_eq!(verified.len(), 1, "the transfer did not complete byte-exact; events: {joined}");
-    let stored = std::fs::metadata("/tmp/sim-send-inbox-data-blackhole-bravo/sim-send-1.bin").map(|m| m.len());
-    assert_eq!(stored.ok(), Some(16 << 20), "the file was not stored whole");
-    assert_one_session_throughout(&outcome, "alpha", "bravo", 90_000);
-    for gone in ["warm relay standby", "falling back to the TURN relay", "upgraded back to a direct path"] {
-        assert!(!joined.contains(gone), "the relay-as-a-link mechanism ran ({gone}); events: {joined}");
-    }
+    assert!(
+        joined.contains("transfer stalled, cutting over to the warm relay standby"),
+        "the black hole was never seen by the stall ladder; events: {joined}"
+    );
+    assert!(
+        joined.contains("verified (whole-file sha256 matched)"),
+        "the transfer did not complete over the relay; events: {joined}"
+    );
 }
 
 /// Completion fidelity: a transfer whose link partitions mid-send must
@@ -1387,66 +1332,52 @@ fn test_a_removed_member_with_a_valid_certificate_is_refused_at_hello() {
 }
 
 /// The sim's direct transport models the real one's unacknowledged data
-/// (sim/net.rs `SimAcks`). Restated for the durable session (owner decision
-/// 1: a session never expires while both daemons run): data that fits the
-/// window and is never acknowledged no longer ends the link at QUIC's idle
-/// timeout, because the real session never idles out
-/// (`Connection::never_idle_out`). A hole on the direct path only: the
-/// session's warm relay path carries the frame once the direct path's trust
-/// lapses. A hole on every path (the relay partitioned too): the frame waits,
-/// the session is paused, never ended. Before, both ended the link at the
-/// idle timeout.
+/// (sim/net.rs `SimAcks`). A small send that fits the window but is never
+/// acknowledged (a data black hole) ends the connection at QUIC's idle
+/// timeout, the same bound the real transport sets, while the far end keeps
+/// talking; one that is acknowledged leaves the link up.
 #[tokio::test(start_paused = true)]
-async fn sim_direct_unacknowledged_data_never_ends_the_session() {
+async fn sim_direct_unacknowledged_data_ends_the_link_at_the_idle_timeout() {
     use filament_transport::direct::IDLE_TIMEOUT;
     use std::time::Duration;
     filament_transport::clock::reset_sim_epoch();
-    for (blackholed, relay_down) in [(false, false), (true, false), (true, true)] {
+    for blackholed in [false, true] {
         let net = filament_peerloop::sim::SimNetwork::new(7);
         if blackholed {
             net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
         }
-        if relay_down {
-            net.apply_fault(Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::Tcp });
-        }
         let (a, b) = net.direct_pair("alpha", "bravo");
         a.send_frame(1, 0, &[0u8; 1024]).await.expect("a small send fits the window");
         // The far end keeps talking (control is not black-holed), so only
-        // the unacknowledged data could end the link.
+        // the unacknowledged data can end the link.
         let mut waited = Duration::ZERO;
-        while waited < IDLE_TIMEOUT + Duration::from_secs(5) {
+        while waited < IDLE_TIMEOUT - Duration::from_secs(1) {
+            b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
+            // allowance: time (the idle timeout lapsing is the subject; paused sim clock)
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            waited += Duration::from_secs(1);
+        }
+        assert!(!a.is_dead(), "blackholed={blackholed}: the link ended before the idle timeout");
+        for _ in 0..2 {
             b.send_control(&serde_json::json!({ "t": "ping" })).await.expect("control flows");
             // allowance: time (past the idle timeout is the subject; paused sim clock)
             tokio::time::sleep(Duration::from_secs(1)).await;
-            waited += Duration::from_secs(1);
-            assert!(
-                !a.is_dead(),
-                "blackholed={blackholed} relay_down={relay_down}: the session ended after {waited:?}"
-            );
         }
+        assert_eq!(a.is_dead(), blackholed, "blackholed={blackholed}: past the idle timeout");
     }
 }
 
 /// A send that fills the direct link's flow-control window and makes no
 /// progress for the data write-stall budget latches the link dead, as the real
 /// transport's `write_stalled` does; the same bounds as the real transport.
-/// No path carries its data: the direct path swallows it and the relay path
-/// is partitioned.
 #[tokio::test(start_paused = true)]
 async fn sim_direct_send_blocked_on_the_window_latches_dead_after_the_write_budget() {
     use filament_transport::direct::{data_write_stall_budget, STREAM_WINDOW};
     filament_transport::clock::reset_sim_epoch();
     let net = filament_peerloop::sim::SimNetwork::new(8);
-    // A hole on every path: the direct path swallows data and the warm relay
-    // path is partitioned, so nothing acknowledges the window (owner decision
-    // 7: the relay is a path of the session, and with it up the window would
-    // drain over it).
     net.apply_fault(Fault::BlackholeData { a: "alpha".into(), b: "bravo".into(), active: true });
-    net.apply_fault(Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::Tcp });
     let (a, _b) = net.direct_pair("alpha", "bravo");
-    // Frames large enough that the window fills before the far end's inbox
-    // does: what no path carries is held there, not dropped.
-    let frame = vec![0u8; 1024 * 1024];
+    let frame = vec![0u8; a.max_payload()];
     let fit = u64::from(STREAM_WINDOW) / frame.len() as u64;
     for i in 0..fit {
         a.send_frame(1, i * frame.len() as u64, &frame).await.expect("within the window");

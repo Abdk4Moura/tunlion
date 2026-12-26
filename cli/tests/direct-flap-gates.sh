@@ -17,6 +17,8 @@
 #                                           a lost path, as with the carrier NAT)
 #   TUNLION_TEST_DIRECT_DIE_UNTIL_MS=50000  ...until 50 s of uptime: the network
 #                                           heals, a later path holds
+#   TUNLION_DIRECT_COOLDOWN_MS=45000        the first cooldown, shortened from
+#                                           30 minutes so the gate can see it end
 #   TUNLION_TRANSPORTS=direct,relay         no local discovery: on loopback the
 #                                           LAN listener would add its own
 #                                           direct links beside the ones under
@@ -106,6 +108,7 @@ start_daemon() {
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" \
     "${hook[@]}" \
     TUNLION_TEST_ASSERT_EXIT_UNLOCKED=1 \
+    TUNLION_DIRECT_COOLDOWN_MS=$COOLDOWN_MS \
     TUNLION_TRANSPORTS=direct,relay \
     "$BIN" up --dir "$3" --server "$SERVER" > >(python3 -u "$WORK/stamp.py" >>"$4") 2>&1 &
   case "$2" in boxa) a_pid=$! a_log=$4 ;; boxb) b_pid=$! b_log=$4 ;; esac

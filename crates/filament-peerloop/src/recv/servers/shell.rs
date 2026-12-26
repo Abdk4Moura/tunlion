@@ -1111,6 +1111,7 @@ mod tests {
             false,
             None,
             false,
+            false,
             log,
             host.clone(),
         );

@@ -89,6 +89,7 @@ pub async fn join_with_authkey(
         sess.uid.clone(),
         relay,
         None,
+        false,
         filament_transport::direct::direct_enabled(),
         log.clone(),
         host.clone(),

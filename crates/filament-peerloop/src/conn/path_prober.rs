@@ -15,27 +15,16 @@ impl Conn {
     /// one: a device link that is not direct and has no transport (a build
     /// that has not connected), with no direct attempt already in flight.
     /// Pure over the link table.
-    /// A link whose last probe the dial path refused (it armed nothing:
-    /// direct off, the peer cut or WebRTC-only, the drain full) wants none
-    /// again for that generation: asked on every pass, it fired four times a
-    /// second for as long as the build ran (#892 gate F4-F6 logs).
     pub(super) fn path_probe_binding(&self, pid: &str) -> Option<(String, String)> {
         let link = self.links.get(pid)?;
         if link.direct || link.transport.is_some() || self.direct_pending.contains_key(pid) {
             return None;
         }
-        if self.resil.path_probe_refused.get(pid) == Some(&link.generation) {
-            return None;
-        }
         link.expected_secret.clone()
     }
 
-    /// Arm a direct probe beside every link that wants one, and record the
-    /// ones the dial path refused (`path_probe_binding`).
+    /// Arm a direct probe beside every link that wants one.
     pub(crate) async fn tick_path_prober(&mut self) {
-        self.resil
-            .path_probe_refused
-            .retain(|pid, generation| self.links.get(pid).is_some_and(|l| l.generation == *generation));
         let wanted: Vec<(String, (String, String))> = self
             .links
             .keys()
@@ -43,11 +32,6 @@ impl Conn {
             .collect();
         for (pid, (name, secret)) in wanted {
             self.start_direct_inner(&pid, &name, &secret, DirectIntent::Probe).await;
-            if !self.direct_pending.contains_key(&pid) {
-                if let Some(generation) = self.links.get(&pid).map(|l| l.generation) {
-                    self.resil.path_probe_refused.insert(pid, generation);
-                }
-            }
         }
     }
 

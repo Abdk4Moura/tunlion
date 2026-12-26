@@ -295,17 +295,13 @@ async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
     srv.close().await.expect("close");
 }
 
-/// A link riding an allocation of ours reports that allocation, and the
-/// allocation's loss (here released; a refused refresh or rebind, or the
-/// server's port refusing us, latch the same) is a path event, never the
-/// link's end: restated for owner decision 1 (a session ends only when
-/// closed, cut or superseded) and the durable session's rotation rule (a
-/// rotation or loss of our allocation moves the session's relay path to the
-/// pool's next one, `relay::socket_tests::a_relay_born_session_rides_its_allocation_rotating`).
-/// It asserted the link dead at once, the end of the session the decision
-/// keeps.
+/// Design 4.7: a link riding an allocation of ours is dead the moment the
+/// allocation is gone (here released; a refused refresh or rebind, or the
+/// server's port refusing us, latch the same), not at the heartbeat's Down
+/// or quinn's idle timeout. A link that rides the peer's allocation is not
+/// ours to judge by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_link_on_a_lost_allocation_lives_on_and_reports_it() {
+async fn a_link_on_a_lost_allocation_is_dead_at_once() {
     use super::leg::{race_legs, PeerRelay, PeerRelayCand};
     use super::pool::RelayPool;
 
@@ -396,7 +392,7 @@ async fn a_link_on_a_lost_allocation_lives_on_and_reports_it() {
         .expect("release bounded")
         .expect("released");
     assert!(socket.lost());
-    assert!(!rider.is_dead(), "a lost allocation is a path event: the session lives on (owner decision 1)");
+    assert!(rider.is_dead(), "a link on a lost allocation must be dead at once");
     ta.force_close();
     tb.force_close();
     srv.close().await.expect("close");

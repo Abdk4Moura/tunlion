@@ -146,6 +146,15 @@ pub(crate) static FORCE_INTERACTIVE: std::sync::atomic::AtomicBool =
 /// a re-dial is cheap, so a few extra are worth a deterministic recovery.
 pub(crate) use filament_peerloop::limits::STALL_MAX_REPAIRS;
 
+/// P5 (GAP-6): reserved sid for the relay->direct upgrade VERIFY heartbeat. A
+/// real DATA frame on this sid lets the prober confirm the new direct path is
+/// actually MOVING data (not just connected) before cutting over. It lives in the
+/// non-L2 sid space and far above any file-transfer counter, so it never collides;
+/// the receiver has no `by_sid` entry for it, so the inbound chunk is dropped
+/// harmlessly (after stamping inbound activity, which is the point: symmetric
+/// verify). See `Conn::judge_upgrade_standby`.
+pub(crate) use filament_peerloop::limits::VERIFY_PROBE_SID;
+
 /// P4 (GAP-5): how many times the receiver re-requests a transfer whose
 /// whole-file sha256 didn't match on completion (truncated/corrupt) before it
 /// gives up and fails CLEARLY (kept partial, no silent bad file). A transient

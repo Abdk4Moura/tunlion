@@ -61,9 +61,6 @@ impl LinkHeartbeat {
             Liveness::Up { .. } => "up",
             Liveness::Suspect => "suspect",
             Liveness::Down => "down",
-            // A durable CLI session's paused verdict; a browser's link is
-            // never one, so it never reads this.
-            Liveness::Unreachable => "unreachable",
         }
         .into()
     }

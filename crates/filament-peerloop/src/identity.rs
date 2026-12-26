@@ -140,44 +140,9 @@ pub fn record_device_key(
     secret: &str,
     view: Option<&crate::conn::StoreView>,
 ) -> Option<[u8; 32]> {
-    record_key(link.host.as_ref(), secret, view)
-}
-
-/// [`record_device_key`] read through `host`: the key the paired record
-/// holding `secret` names.
-fn record_key(host: &dyn crate::host::HostServices, secret: &str, view: Option<&crate::conn::StoreView>) -> Option<[u8; 32]> {
     match view.and_then(|v| v.identity.as_ref()).and_then(|m| m.get(secret)) {
         Some(f) => f.cert.as_ref().map(|c| c.device_pub),
-        None => host.pairing_by_secret(secret).map(|p| p.key()),
-    }
-}
-
-/// Which device a link (or a link about to be one) is, by key.
-#[derive(Clone, Copy)]
-pub enum DeviceOf<'a> {
-    /// A link this end holds.
-    Link(&'a str),
-    /// A link keyed by a pair secret before it is a link (a LAN link).
-    Secret(&'a str),
-}
-
-/// THE decision which device a link is, by key: a fleet-admitted sibling is
-/// the key it was admitted on; a link paired as a record (or keyed by its
-/// pair secret) is the key that record holds, read from the record
-/// ([`record_device_key`]), the rule [`binds_another_device`] checks every
-/// proof against. None while it has proven no device. One device holds one
-/// session whatever local id each of its links carries.
-pub fn device_of(conn: &crate::conn::Conn, of: DeviceOf<'_>) -> Option<[u8; 32]> {
-    let view = conn.store_view();
-    match of {
-        DeviceOf::Link(pid) => {
-            let l = conn.link(pid)?;
-            if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
-                return l.identity_device_pub;
-            }
-            record_key(conn.host.as_ref(), l.pair_secret()?, view.as_deref())
-        }
-        DeviceOf::Secret(secret) => record_key(conn.host.as_ref(), secret, view.as_deref()),
+        None => link.host.pairing_by_secret(secret).map(|p| p.key()),
     }
 }
 

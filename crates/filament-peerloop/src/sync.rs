@@ -2453,6 +2453,7 @@ mod tests {
             false,
             None,
             false,
+            false,
             Arc::new(NoLog),
             host.clone(),
         );

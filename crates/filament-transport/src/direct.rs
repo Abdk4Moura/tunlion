@@ -42,7 +42,6 @@ use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -206,23 +205,35 @@ fn test_path_drop_after_ms(born_ms: u64) -> Option<u64> {
 }
 
 /// The application close code the path-drop hook closes with. Both ends read
-/// it as a LOST path (`is_test_path_drop`), not a close either end chose, as
-/// a real idle timeout shows them.
+/// it as a LOST path (`is_test_path_drop`), not a close either end chose, so
+/// both ends' flap memory sees what a real idle timeout shows them.
 #[cfg(feature = "test-hooks")]
 const TEST_PATH_DROP_CODE: u32 = 0x7e57_892;
 
 #[cfg(feature = "test-hooks")]
-fn arm_test_path_drop(conn: &quinn::Connection, born_ms: u64) {
+fn arm_test_path_drop(
+    conn: &quinn::Connection,
+    born_ms: u64,
+    lost_at_ms: &Arc<std::sync::atomic::AtomicU64>,
+) {
     let Some(after) = test_path_drop_after_ms(born_ms) else {
         return;
     };
     let conn = conn.clone();
+    let lost_at_ms = lost_at_ms.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(after)).await;
         if conn.close_reason().is_some() {
             return;
         }
         eprintln!("[test] direct path drop after {after} ms (TUNLION_TEST_DIRECT_DIE_AFTER_MS)");
+        // This end lost the path too; its reader will see LocallyClosed.
+        let _ = lost_at_ms.compare_exchange(
+            0,
+            now_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         conn.close(TEST_PATH_DROP_CODE.into(), b"test path drop");
     });
 }
@@ -325,8 +336,6 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod candidates;
 mod datagrams;
 mod handshake;
-pub(crate) mod path_socket;
-mod queue_bound;
 /// The WireGuard preshared key exported from a direct link.
 pub mod wg_psk;
 use candidates::{dials_claimed, record_observed_ip};
@@ -335,13 +344,11 @@ pub use candidates::{
     gather_candidates, local_ip_snapshot, local_ip_snapshot_with_context, observed_public_ip, warm_public_ip,
     OVERLAY_PREFIXES,
 };
-pub(crate) use handshake::{endpoint_over, 
+pub(crate) use handshake::{
     auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-/// How long an answer to a path probe trusts its path (`path_socket`).
-pub use path_socket::TRUST_FOR as PATH_TRUST_FOR;
-pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, STREAM_WINDOW, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU, SESSION_MAX_UDP_PAYLOAD};
+pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, STREAM_WINDOW, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -575,15 +582,17 @@ pub struct DirectTransport {
     /// never read back from its route label (peerloop's `RouteKind` is the
     /// one reader of labels).
     relayed: std::sync::atomic::AtomicBool,
+    /// The allocation of ours the link rides (`UnreadTransport::ride_allocation`).
+    relay_socket: std::sync::OnceLock<Arc<crate::relay::socket::RelaySocket>>,
     datagrams: std::sync::OnceLock<datagrams::PrimaryDatagrams>,
     /// Where this link's datagrams went (`Transport::datagram_report`).
     dg: Arc<datagrams::DatagramCounters>,
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
     send: Arc<Mutex<SendStream>>,
-    /// The data lane (`crate::lane::frame_lane`), on a link with `lanes`
-    /// only: one QUIC stream per L2 stream (`data_stream`).
-    data: Mutex<DataStreams>,
+    /// The data lane (`crate::lane::frame_lane`): its own stream, opened with
+    /// the first data frame, on a link with `lanes` only.
+    bulk: tokio::sync::OnceCell<Mutex<SendStream>>,
     /// The link carries a data lane, decided once by
     /// `crate::lane::has_data_lane` when the transport is made.
     lanes: bool,
@@ -628,13 +637,17 @@ pub struct DirectTransport {
     #[cfg(feature = "test-hooks")]
     frozen: std::sync::atomic::AtomicBool,
     /// Process-uptime (ms, `clock::now_ms`) at which THIS transport was born.
-    /// The P5 relay->direct upgrade gate uses it with
+    /// `path_life` measures the path's lifetime from it (the direct flap
+    /// memory). The P5 relay->direct upgrade gate also uses it with
     /// `TUNLION_TEST_DIRECT_UNBLOCK_MS` to LIFT the persistent freeze for
     /// transports born AFTER that moment, so the peer first falls to relay
     /// (early transports freeze) and then the prober's DIRECT standby (a late
     /// transport) actually carries data.
-    #[cfg(feature = "test-hooks")]
     born_ms: u64,
+    /// `now_ms` at which the reader saw the network lose this path (idle
+    /// timeout, reset, read error), or 0 while it has not. A close either end
+    /// chose never sets it. See `Transport::path_life`.
+    lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Drop for DirectTransport {
@@ -656,112 +669,7 @@ impl Drop for DirectTransport {
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
-/// The data streams a link holds open at once: under quinn's default of 100
-/// concurrent unidirectional streams, so opening one never waits for credit.
-const DATA_STREAMS_MAX: usize = 64;
-
-/// A primary link's data lane: a QUIC stream of its own for each L2 stream
-/// (its `sid`), all at the data priority. quinn shares the link round robin
-/// among streams of one priority, so one stream's queued bulk never delays
-/// another's few bytes (a shell's echo beside an exec's output). One QUIC
-/// stream carried every sid's data before, and quinn takes megabytes into a
-/// stream's send buffer at once: a keystroke's echo queued behind all of it.
-/// Order holds within a sid, which is all the L2 protocol relies on.
-#[derive(Default)]
-struct DataStreams {
-    /// Open streams, least recently written first: (sid, stream, ended).
-    open: Vec<(u32, Arc<Mutex<SendStream>>, bool)>,
-    /// The PTY sessions this end opened on the link, oldest first, with the
-    /// stream their input rides: a `pty-close` names its session, not a sid.
-    sessions: VecDeque<(String, u32)>,
-}
-
-/// The PTY sessions a link remembers for [`DataStreams::follows`].
-const SESSIONS_MAX: usize = 256;
-
-impl DataStreams {
-    /// THE decision of which stream a data-lane write for `sid` rides: the
-    /// sid's open stream, or `None` (open one). The stream moves to the back,
-    /// most recently written.
-    fn stream_for(&mut self, sid: u32) -> Option<Arc<Mutex<SendStream>>> {
-        let i = self.open.iter().position(|(s, _, _)| *s == sid)?;
-        let entry = self.open.remove(i);
-        let stream = entry.1.clone();
-        self.open.push(entry);
-        Some(stream)
-    }
-
-    /// Hold `stream` for `sid`, and the streams to finish to stay within
-    /// [`DATA_STREAMS_MAX`]: ended ones first (a sid that sent its end has
-    /// nothing more to send), then the least recently written.
-    fn insert(&mut self, sid: u32, stream: Arc<Mutex<SendStream>>) -> Vec<Arc<Mutex<SendStream>>> {
-        self.open.push((sid, stream, false));
-        let mut out = Vec::new();
-        while self.open.len() > DATA_STREAMS_MAX {
-            let i = self.open.iter().position(|(_, _, ended)| *ended).unwrap_or(0);
-            out.push(self.open.remove(i).1);
-        }
-        out
-    }
-
-    /// THE decision of which data stream a control message must follow: a
-    /// message that ends a stream (`lane::ends_a_stream`) follows the data
-    /// this end wrote on it, so it rides that stream and arrives after every
-    /// byte written before it. The stream is the one it names (`sid`), or for
-    /// a `pty-close` the input stream of the session it names, from that
-    /// session's `pty-open` on this link. `None`: the control stream (not a
-    /// close, or a stream this end holds no data stream for: it wrote nothing
-    /// there for the close to overtake, as a refusal of the peer's open has
-    /// not). Opening a data stream only to carry such a close waited for the
-    /// peer's stream credit, which a slow link gives back slowly, on the
-    /// writer's task: the daemon's loop, for a refusal (slow-link gate
-    /// failover at 64 kbit/s: the loop stalled 120 s and the daemon exited).
-    fn follows(&mut self, msg: &Value) -> Option<u32> {
-        let kind = msg["type"].as_str().unwrap_or("");
-        if kind == "pty-open" {
-            if let (Some(session), Some(sid)) = (msg["session"].as_str(), sid_of(msg)) {
-                self.sessions.retain(|(s, _)| s != session);
-                if self.sessions.len() >= SESSIONS_MAX {
-                    self.sessions.pop_front();
-                }
-                self.sessions.push_back((session.to_string(), sid));
-            }
-            return None;
-        }
-        if !ends_a_stream(kind) {
-            return None;
-        }
-        let sid = match sid_of(msg) {
-            Some(sid) => sid,
-            None => {
-                let session = msg["session"].as_str()?;
-                let i = self.sessions.iter().position(|(s, _)| s == session)?;
-                self.sessions.remove(i)?.1
-            }
-        };
-        self.open.iter().any(|(s, _, _)| *s == sid).then_some(sid)
-    }
-
-    /// `sid` sent its end (an empty data frame, or a message that ends it).
-    fn ended(&mut self, sid: u32) {
-        if let Some(e) = self.open.iter_mut().find(|(s, _, _)| *s == sid) {
-            e.2 = true;
-        }
-    }
-}
-
-/// The L2 stream a message names.
-fn sid_of(msg: &Value) -> Option<u32> {
-    msg["sid"].as_u64().and_then(|s| u32::try_from(s).ok())
-}
-
-/// Does this data frame end its stream? An empty payload is the L2 mux's
-/// end-of-pipe (`on_frame` maps it to None).
-fn data_frame_ends(payload: &[u8]) -> bool {
-    payload.is_empty()
-}
-
-use crate::lane::{ends_a_stream, frame_lane, has_data_lane, Lane};
+use crate::lane::{control_lane, frame_lane, has_data_lane, Lane};
 
 /// The data lane's priority (quinn: higher is sent first; streams default to 0).
 const BULK_PRIORITY: i32 = -1;
@@ -769,14 +677,6 @@ const BULK_PRIORITY: i32 = -1;
 use crate::clock::now_ms;
 
 impl DirectTransport {
-    /// The allocation of ours the session's relay path rides now: it moves
-    /// when the allocation rotates, and its loss is a path event, never the
-    /// session's end (owner decision 1).
-    fn riding(&self) -> Option<Arc<crate::relay::socket::RelaySocket>> {
-        let stable = self.conn.remote_address();
-        self.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)).and_then(|s| s.riding(stable))
-    }
-
     fn primary_datagrams(&self) -> Option<&datagrams::PrimaryDatagrams> {
         self.primary.then(|| {
             self.datagrams
@@ -807,21 +707,18 @@ impl DirectTransport {
     /// re-established like any other dead link, and a detached shell keeps its
     /// output for a reattach. A slow reader that keeps draining is NOT a stall:
     /// every write that moves bytes restarts the clock (`write_progressing`).
-    async fn write_control(&self, payload: &[u8]) -> Result<()> {
-        self.write_control_inner(payload, false).await
+    async fn write_framed(&self, kind: u8, payload: &[u8]) -> Result<()> {
+        self.write_framed_inner(frame_lane(kind == KIND_DATA, self.lanes), kind, payload, false).await
     }
 
     /// A control write that waits for the shared send lock instead of failing
     /// with "busy, link kept": the lock holder is itself progress-bounded, so
     /// this waits for capacity and then writes, or reports the transport dead.
     async fn write_control_waiting(&self, payload: &[u8]) -> Result<()> {
-        self.write_control_inner(payload, true).await
+        self.write_framed_inner(Lane::Control, KIND_CONTROL, payload, true).await
     }
 
-    /// A control frame on the control stream. Data has its own writer,
-    /// `write_data_frame`, on its stream's lane.
-    async fn write_control_inner(&self, payload: &[u8], wait_lock: bool) -> Result<()> {
-        let kind = KIND_CONTROL;
+    async fn write_framed_inner(&self, lane: Lane, kind: u8, payload: &[u8], wait_lock: bool) -> Result<()> {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
@@ -833,9 +730,9 @@ impl DirectTransport {
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let mut s = if wait_lock {
-            self.send.clone().lock_owned().await
+            self.send.lock().await
         } else {
-            self.lock_stream(self.send.clone(), send_lock_budget(kind)).await?
+            self.lock_send(lane, kind).await?
         };
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
@@ -852,21 +749,12 @@ impl DirectTransport {
         self.write_progressing(&mut s, payload, budget, "body").await?;
         let body_us = t_body_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if trace && lock_us + hdr_us + body_us > 1000 {
-            dlog!("[TRACE direct write_control] lock={}us hdr={}us body={}us payload_len={} kind={}", lock_us, hdr_us, body_us, payload.len(), kind);
+            dlog!("[TRACE direct write_framed] lock={}us hdr={}us body={}us payload_len={} kind={}", lock_us, hdr_us, body_us, payload.len(), kind);
         }
         Ok(())
     }
 
-    /// THE stream a lane's frames are written to: the control stream, or the
-    /// data stream of the lane's L2 stream (`data_stream`).
-    async fn lane_stream(&self, lane: Lane) -> Result<Arc<Mutex<SendStream>>> {
-        match lane {
-            Lane::Control => Ok(self.send.clone()),
-            Lane::Data(sid) => self.data_stream(sid).await,
-        }
-    }
-
-    /// Take a stream's send lock, waiting at most `budget`.
+    /// Take the shared send lock, waiting at most `send_lock_budget(kind)`.
     ///
     /// A timeout here does NOT mark the link dead. Every holder of this lock is
     /// itself progress-bounded (`write_progressing`), so a holder parked on a
@@ -875,12 +763,13 @@ impl DirectTransport {
     /// therefore means writers ahead of us are MOVING bytes (a slow link with
     /// large frames queued): contention, not a dead peer. Only this caller's
     /// write is refused; the link and the writes ahead of it are kept.
-    async fn lock_stream(
-        &self,
-        lane: Arc<Mutex<SendStream>>,
-        budget: Duration,
-    ) -> Result<tokio::sync::OwnedMutexGuard<SendStream>> {
-        match tokio::time::timeout(budget, lane.lock_owned()).await {
+    async fn lock_send(&self, lane: Lane, kind: u8) -> Result<tokio::sync::MutexGuard<'_, SendStream>> {
+        let budget = send_lock_budget(kind);
+        let lane = match lane {
+            Lane::Control => &*self.send,
+            Lane::Bulk => self.bulk_lane().await?,
+        };
+        match tokio::time::timeout(budget, lane.lock()).await {
             Ok(guard) => Ok(guard),
             Err(_) => Err(anyhow!(
                 "direct send lock still busy after {budget:?}: other writes on this link are still in progress (link kept)"
@@ -888,42 +777,15 @@ impl DirectTransport {
         }
     }
 
-    /// The data stream of L2 stream `sid` (`DataStreams`), opened on its
-    /// first write. Opening holds the table, so one sid never gets two.
-    async fn data_stream(&self, sid: u32) -> Result<Arc<Mutex<SendStream>>> {
-        let mut data = self.data.lock().await;
-        if let Some(s) = data.stream_for(sid) {
-            return Ok(s);
-        }
-        let s = self.conn.open_uni().await.map_err(|e| anyhow!("direct data lane: {e}"))?;
-        s.set_priority(BULK_PRIORITY).map_err(|e| anyhow!("direct data lane priority: {e}"))?;
-        let s = Arc::new(Mutex::new(s));
-        for old in data.insert(sid, s.clone()) {
-            // Finished once its writer is done; the peer reads it to its end.
-            tokio::spawn(async move {
-                let _ = old.lock().await.finish();
-            });
-        }
-        Ok(s)
-    }
-
-    /// Write one control message on stream `sid`'s data lane (a close that
-    /// must follow that stream's data), and mark the stream ended.
-    async fn write_data_lane_control(&self, sid: u32, payload: &[u8]) -> Result<()> {
-        if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(anyhow!("direct connection closed"));
-        }
-        let budget = write_stall_budget(KIND_CONTROL);
-        let mut hdr = [0u8; 5];
-        hdr[0] = KIND_CONTROL;
-        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        let stream = self.lane_stream(Lane::Data(sid)).await?;
-        let mut s = self.lock_stream(stream, send_lock_budget(KIND_CONTROL)).await?;
-        self.write_progressing(&mut s, &hdr, budget, "hdr").await?;
-        self.write_progressing(&mut s, payload, budget, "body").await?;
-        drop(s);
-        self.data.lock().await.ended(sid);
-        Ok(())
+    /// The link's data stream (`frame_lane`), opened on first use.
+    async fn bulk_lane(&self) -> Result<&Mutex<SendStream>> {
+        self.bulk
+            .get_or_try_init(|| async {
+                let s = self.conn.open_uni().await.map_err(|e| anyhow!("direct data lane: {e}"))?;
+                s.set_priority(BULK_PRIORITY).map_err(|e| anyhow!("direct data lane priority: {e}"))?;
+                Ok::<_, anyhow::Error>(Mutex::new(s))
+            })
+            .await
     }
 
     /// Write all of `buf`, bounding each individual stream write (not the
@@ -968,16 +830,14 @@ impl DirectTransport {
     }
 
     /// The data frame's write: `[hdr][sid][offset][payload]` as four
-    /// progress-bounded writes under one hold of its lane's stream lock
-    /// (scatter-gather, no copy of the payload): the one way a data frame is
-    /// written.
+    /// progress-bounded writes under one hold of the send lock (scatter-gather,
+    /// no copy of the payload). Only `send_frame`'s production path calls this.
     async fn write_data_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
         let budget = write_stall_budget(KIND_DATA);
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_total_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
-        let stream = self.lane_stream(frame_lane(sid, self.lanes)).await?;
-        let mut s = self.lock_stream(stream, send_lock_budget(KIND_DATA)).await?;
+        let mut s = self.lock_send(frame_lane(true, self.lanes), KIND_DATA).await?;
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
@@ -999,9 +859,6 @@ impl DirectTransport {
         self.write_progressing(&mut s, payload, budget, "body").await?;
         let body_us = t_body_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         drop(s);
-        if data_frame_ends(payload) {
-            self.data.lock().await.ended(sid);
-        }
         let total_us = t_total_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if trace {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1018,12 +875,8 @@ impl DirectTransport {
 impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
         let text = msg.to_string();
-        // A close follows its stream's data, on that stream (`follows`).
-        let follows = if self.lanes { self.data.lock().await.follows(msg) } else { None };
-        match follows {
-            Some(sid) => self.write_data_lane_control(sid, text.as_bytes()).await,
-            None => self.write_control(text.as_bytes()).await,
-        }
+        let lane = control_lane(msg["type"].as_str().unwrap_or(""), self.lanes);
+        self.write_framed_inner(lane, KIND_CONTROL, text.as_bytes(), false).await
     }
 
     async fn send_control_wait(&self, msg: &Value) -> Result<()> {
@@ -1048,7 +901,11 @@ impl Transport for DirectTransport {
         if unblocked && !self.frozen.load(std::sync::atomic::Ordering::Relaxed) {
             // Healthy upgrade standby: stream normally (no freeze ever).
             if !direct_flaky_upgrade() {
-                self.write_data_frame(sid, offset, payload).await?;
+                let mut framed = Vec::with_capacity(4 + 8 + payload.len());
+                framed.extend_from_slice(&sid.to_be_bytes());
+                framed.extend_from_slice(&offset.to_be_bytes());
+                framed.extend_from_slice(payload);
+                self.write_framed(KIND_DATA, &framed).await?;
                 self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
@@ -1067,7 +924,11 @@ impl Transport for DirectTransport {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
             }
-            self.write_data_frame(sid, offset, payload).await?;
+            let mut framed = Vec::with_capacity(4 + 8 + payload.len());
+            framed.extend_from_slice(&sid.to_be_bytes());
+            framed.extend_from_slice(&offset.to_be_bytes());
+            framed.extend_from_slice(payload);
+            self.write_framed(KIND_DATA, &framed).await?;
             self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
@@ -1131,7 +992,7 @@ impl Transport for DirectTransport {
         // Previously this was behind a test-hook guard (dead code in prod), causing
         // an extra 1 MiB alloc+memcpy per chunk. Now we write directly.
         //
-        // Bounded like every other write on this link (`write_control`, `write_data_frame`): the
+        // Bounded like every other write on this link (`write_framed`): the
         // lock wait has its own bound (`send_lock_budget`), and each of the
         // four writes must make progress within the data stall budget. A stall
         // closes the connection instead of parking forever while holding the
@@ -1189,16 +1050,17 @@ impl Transport for DirectTransport {
         // moving: give up on this drain, but do not declare the link dead.
         // The data lane drains first: its bytes were written before the
         // control stream's end, and the peer reads both until each ends.
-        let lanes: Vec<Arc<Mutex<SendStream>>> =
-            self.data.lock().await.open.drain(..).map(|(_, s, _)| s).collect();
-        for lane in lanes {
-            let stopped = {
+        let bulk_stopped = match self.bulk.get() {
+            Some(lane) => {
                 let mut s = tokio::time::timeout(send_lock_budget(KIND_DATA), lane.lock())
                     .await
                     .map_err(|_| anyhow!("direct drain: the data lane is still busy"))?;
                 let _ = s.finish();
-                s.stopped()
-            };
+                Some(s.stopped())
+            }
+            None => None,
+        };
+        if let Some(stopped) = bulk_stopped {
             match tokio::time::timeout(std::time::Duration::from_secs(180), stopped).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => return Err(anyhow!("direct drain: peer dropped before full ack: {e}")),
@@ -1268,6 +1130,9 @@ impl Transport for DirectTransport {
         // its delivery-ack write half is still owed.
         self.dead.load(std::sync::atomic::Ordering::Relaxed)
             || (self.primary && self.rx_ended.load(std::sync::atomic::Ordering::Relaxed))
+            // The allocation it rides is gone (a refused refresh or rebind,
+            // or the server's port refusing us): nothing will cross again.
+            || self.relay_socket.get().is_some_and(|s| s.lost())
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -1345,12 +1210,6 @@ impl Transport for DirectTransport {
         Some(self.data_heard.load(std::sync::atomic::Ordering::Relaxed)).filter(|at| *at > 0)
     }
 
-    /// A direct QUIC link is a CLI peer's session: its path socket moves it
-    /// between paths, and silence on them is not its end.
-    fn durable_session(&self) -> bool {
-        true
-    }
-
     fn idle_ms(&self) -> u64 {
         if self.is_dead() {
             return u64::MAX;
@@ -1378,16 +1237,25 @@ impl Transport for DirectTransport {
             && self.conn.close_reason().is_none()
     }
 
+    fn path_life(&self) -> Option<crate::net::PathLife> {
+        let lost_at = self.lost_at_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let end = if lost_at == 0 { now_ms() } else { lost_at };
+        Some(crate::net::PathLife {
+            lived_ms: end.saturating_sub(self.born_ms),
+            lost: lost_at != 0,
+        })
+    }
+
     fn relayed(&self) -> bool {
         self.relayed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn relay_allocation(&self) -> Option<std::net::SocketAddr> {
-        self.riding().map(|s| s.relayed())
+        self.relay_socket.get().map(|s| s.relayed())
     }
 
     fn check_path(&self) {
-        if let Some(s) = self.riding() {
+        if let Some(s) = self.relay_socket.get().cloned() {
             tokio::spawn(async move {
                 if let Err(e) = s.check().await {
                     crate::hooks::debug(&format!("tunlion: relay allocation {} gone: {e}", s.relayed()));
@@ -1401,10 +1269,7 @@ impl Transport for DirectTransport {
         // this is the punched peer address, like what `tailscale ping` prints).
         // Canonical: a dual-stack endpoint (the lan listener) sees IPv4 peers
         // as `::ffff:a.b.c.d`, which would read as an IPv6 path.
-        // quinn knows the peer by its first address; the path socket says
-        // where its datagrams go now (a peer that moved, once validated).
-        let stable = self.conn.remote_address();
-        let a = self.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)).map_or(stable, |s| s.current(stable));
+        let a = self.conn.remote_address();
         Some(std::net::SocketAddr::new(a.ip().to_canonical(), a.port()))
     }
 
@@ -1483,8 +1348,19 @@ fn reader_task(
     answerer: bool,
     rx_ended: Arc<std::sync::atomic::AtomicBool>,
     primary: bool,
+    lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
     hold_data_ms: u64,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // The network lost the path: stamp when, once. `max(1)` keeps a loss in
+    // the first millisecond of process uptime distinct from "not lost".
+    let note_lost = move || {
+        let _ = lost_at_ms.compare_exchange(
+            0,
+            now_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    };
     async move {
         let mut frames: u64 = 0;
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
@@ -1522,6 +1398,7 @@ fn reader_task(
                 // exec, which a first-time-user test read as a crash.
                 #[cfg(feature = "test-hooks")]
                 if is_test_path_drop(&e) {
+                    note_lost();
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
                         "l2: link idle-timed out peer={peer_id} primary={primary} answerer={answerer} frames={frames} (test path drop)"
@@ -1536,6 +1413,7 @@ fn reader_task(
                     break;
                 }
                 if is_idle_timeout(&e) {
+                    note_lost();
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
                         "l2: link idle-timed out peer={peer_id} primary={primary} answerer={answerer} frames={frames} ({e})"
@@ -1543,6 +1421,7 @@ fn reader_task(
                     break;
                 }
                 crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} answerer={answerer} read hdr error: {e:?}", peer_id));
+                note_lost();
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(hdr)", frames, true);
                 break;
@@ -1581,6 +1460,7 @@ fn reader_task(
                     break;
                 }
                 crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} read body error kind={} err={e:?}", peer_id, kind));
+                note_lost();
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(body)", frames, true);
                 break;
@@ -1647,7 +1527,7 @@ fn reader_task(
 /// An authenticated direct link whose read loop has NOT started yet.
 ///
 /// The primary link is announced to the event loop with `Ev::DirectReady` (or
-/// `DirectPromoteReady`), and the consumer attaches the transport to its link
+/// `DirectUpgradeReady`), and the consumer attaches the transport to its link
 /// while handling that event. Its reader feeds the same FIFO. When the reader
 /// started inside `make_transport`, a frame the peer sent the moment ITS side
 /// was up could be queued as `Ev::Control` before the caller had sent
@@ -1690,37 +1570,13 @@ impl UnreadTransport {
     /// The transport, for callers that must inspect it before announcing.
     /// Mark a link the race made over a TURN allocation as relayed
     /// (`Transport::relayed`).
-    /// Keep a relay path warm under this direct link's connection, over the
-    /// allocation `pool` holds (design 6.2, owner decision 3): when the
-    /// direct path stops answering the session carries on over the relay,
-    /// and returns once the direct path answers again.
-    pub fn warm_relay(&self, pool: crate::relay::pool::RelayPool) {
+    /// The link rides this allocation of ours: it is dead once the
+    /// allocation is lost, and moves when the allocation rotates
+    /// (`Transport::relay_allocation`).
+    pub fn ride_allocation(&self, socket: Arc<crate::relay::socket::RelaySocket>) {
         if let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() {
-            let stable = d.conn.remote_address();
-            if let Some(socket) = d.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)) {
-                socket.warm_relay(pool);
-            }
+            let _ = d.relay_socket.set(socket);
         }
-    }
-
-    /// Announce our direct addresses to the peer under the session's key
-    /// (design step 4): the session's own socket's port at each local
-    /// address and at the public address last observed, so the peer can
-    /// challenge them and the session gains a direct path under the same
-    /// connection, a session born over the relay among them.
-    pub async fn announce_direct_candidates(&self, context: &crate::TransportContext) {
-        let Some(d) = self.transport.as_any().downcast_ref::<DirectTransport>() else { return };
-        let stable = d.conn.remote_address();
-        let Some(socket) = d.ep.as_ref().and_then(|ep| path_socket::of(ep, stable)) else { return };
-        let Ok(port) = d.ep.as_ref().map_or(Err(()), |ep| ep.local_addr().map(|a| a.port()).map_err(|_| ())) else { return };
-        let mut ips = candidates::local_ips();
-        if let Some(public) = candidates::observed_public_ip(context).await {
-            if !ips.contains(&public) {
-                ips.push(public);
-            }
-        }
-        // The socket is IPv4 (`handshake::udp_socket`).
-        socket.set_direct_candidates(ips.into_iter().filter(IpAddr::is_ipv4).map(|ip| SocketAddr::new(ip, port)).collect());
     }
 
     pub fn mark_relayed(&self) {
@@ -1807,56 +1663,6 @@ pub fn make_transport(
     unread.transport.clone()
 }
 
-/// Give the path socket under `ep` this session's probe key for its peer, so
-/// a new address of the peer can be validated and our own answered
-/// (`path_socket`), and tell the connection when the socket switches its
-/// path, for as long as the connection lives.
-fn arm_path_probes(ep: Option<&quinn::Endpoint>, conn: &quinn::Connection) {
-    let stable = conn.remote_address();
-    let Some(socket) = ep.and_then(|ep| path_socket::of(ep, stable)) else { return };
-    let mut key = [0u8; 32];
-    if conn.export_keying_material(&mut key, path_socket::PROBE_KEY_LABEL, b"").is_err() {
-        return;
-    }
-    let size = {
-        let conn = conn.clone();
-        Arc::new(move || conn.stats().path.current_mtu) as path_socket::SessionSize
-    };
-    let changed = socket.arm(stable, key, size);
-    let conn = conn.clone();
-    tokio::spawn(async move {
-        // A switch of the session's route is a new path to the connection
-        // (`path_socket::Paths::rerouted`, RFC 9000 9.4), and the
-        // connection's evidence about the path its data rides (in-flight
-        // data with no ack progress for 1 PTO, then for 3) is the path
-        // socket's to act on (`path_socket::Paths::evidence`). Told from
-        // here, off the socket's own calls, which quinn makes holding the
-        // connection.
-        let (mut overdue, mut stalled) = (conn.ack_overdues(), conn.ack_stalls());
-        loop {
-            tokio::select! {
-                _ = conn.closed() => break,
-                _ = changed.notified() => conn.path_changed(),
-                n = conn.ack_overdue(overdue) => match n {
-                    Ok(n) => {
-                        overdue = n;
-                        socket.evidence_of(stable, path_socket::Evidence::Overdue);
-                    }
-                    Err(_) => break,
-                },
-                n = conn.ack_stalled(stalled) => match n {
-                    Ok(n) => {
-                        stalled = n;
-                        socket.evidence_of(stable, path_socket::Evidence::Stalled);
-                    }
-                    Err(_) => break,
-                },
-            }
-        }
-        socket.disarm(stable, key);
-    });
-}
-
 /// `make_transport` without starting the reader: see `UnreadTransport`.
 #[allow(clippy::too_many_arguments)]
 pub fn make_transport_unread(
@@ -1874,22 +1680,13 @@ pub fn make_transport_unread(
     let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rx_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    #[cfg(feature = "test-hooks")]
+    let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let born_ms = now_ms();
     let source = SourceId::next();
-    arm_path_probes(ep.as_ref(), &conn);
-    // A primary link is the peer's session: it never expires while both
-    // daemons run (owner decision 1). Silence on every path pauses it
-    // (`Liveness::Unreachable`); it ends when either end closes it, when it
-    // is cut or superseded, never by quinn's idle timer, which still bounds
-    // the handshake before this.
-    if primary {
-        conn.never_idle_out();
-    }
     let lanes = has_data_lane(primary);
     #[cfg(feature = "test-hooks")]
     if primary {
-        arm_test_path_drop(&conn, born_ms);
+        arm_test_path_drop(&conn, born_ms, &lost_at_ms);
     }
     let control_reader = reader_task(
         peer_id.clone(),
@@ -1902,34 +1699,36 @@ pub fn make_transport_unread(
         answerer,
         rx_ended.clone(),
         primary,
+        lost_at_ms.clone(),
         0,
     );
-    // The peer's data lane (`frame_lane`, `DataStreams`), on a link with one
-    // (`lanes`): a reader for each of its streams. A stream's end says nothing
-    // of the link: the control stream's reader owns liveness.
+    // The peer's data lane (`frame_lane`), on a link with one (`lanes`). Its
+    // end says nothing of the link: the control stream's reader owns liveness.
     let bulk_reader = {
         let conn = conn.clone();
         let last_activity = last_activity.clone();
         let data_heard = data_heard.clone();
+        let lost_at_ms = lost_at_ms.clone();
         async move {
             if !lanes {
                 return;
             }
-            while let Ok(recv) = conn.accept_uni().await {
-                tokio::spawn(reader_task(
-                    peer_id.clone(),
-                    source,
-                    recv,
-                    tx.clone(),
-                    last_activity.clone(),
-                    data_heard.clone(),
-                    Arc::default(),
-                    answerer,
-                    Arc::default(),
-                    false,
-                    data_lane_delay_ms(),
-                ));
-            }
+            let Ok(recv) = conn.accept_uni().await else { return };
+            reader_task(
+                peer_id,
+                source,
+                recv,
+                tx,
+                last_activity,
+                data_heard,
+                Arc::default(),
+                answerer,
+                Arc::default(),
+                false,
+                lost_at_ms,
+                data_lane_delay_ms(),
+            )
+            .await;
         }
     };
     let reader = async move {
@@ -1938,11 +1737,12 @@ pub fn make_transport_unread(
     let transport: Arc<dyn Transport> = Arc::new(DirectTransport {
         conn,
         relayed: std::sync::atomic::AtomicBool::new(false),
+        relay_socket: std::sync::OnceLock::new(),
         datagrams: std::sync::OnceLock::new(),
         dg: Arc::default(),
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
-        data: Mutex::default(),
+        bulk: tokio::sync::OnceCell::new(),
         lanes,
         source,
         attempt,
@@ -1957,8 +1757,8 @@ pub fn make_transport_unread(
         sent_data: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "test-hooks")]
         frozen: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(feature = "test-hooks")]
         born_ms,
+        lost_at_ms,
     });
     let reader: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
         Box::pin(reader);
@@ -2322,6 +2122,10 @@ pub struct LegReady {
     /// The path and route label of an inbound connection from this remote
     /// address.
     pub inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
+    /// The allocation of ours `endpoint` rides, when it does: a link won on
+    /// it dies with the allocation and moves when the allocation rotates
+    /// (`Transport::relay_allocation`).
+    pub relay: Option<Arc<crate::relay::socket::RelaySocket>>,
 }
 
 /// The simultaneous-open race: run the acceptor AND dial every peer candidate
@@ -2636,6 +2440,8 @@ pub async fn race_connect_legs(
         ep: Endpoint,
         /// It rides the shared endpoint (`endpoint`), which then stays open.
         shared: bool,
+        /// The allocation of ours it rides (`LegReady::relay`).
+        relay: Option<Arc<crate::relay::socket::RelaySocket>>,
     }
     type Attempt<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Authed>> + Send + 'a>>;
 
@@ -2660,6 +2466,7 @@ pub async fn race_connect_legs(
         tkey: [u8; 32],
         exchange: bool,
         inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
+        relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
     ) -> Result<Authed> {
         let incoming = ep.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
@@ -2667,7 +2474,7 @@ pub async fn race_connect_legs(
         let (path, label) = inbound(conn.remote_address());
         handshook(path, false);
         let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, false, exchange).await?;
-        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared })
+        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
     // Dial `addr` from `ep`, then auth as dialer.
@@ -2681,13 +2488,14 @@ pub async fn race_connect_legs(
         label: &'static str,
         tkey: [u8; 32],
         exchange: bool,
+        relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
     ) -> Result<Authed> {
         let connecting = ep.connect(addr, "filament-direct").context("connect")?;
         let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
         handshook(path, true);
         let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, true, exchange).await?;
-        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared })
+        Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
     let mut futs: Vec<Attempt<'_>> = Vec::new();
@@ -2701,7 +2509,7 @@ pub async fn race_connect_legs(
         // new selection rule.
         let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
             Arc::new(move |_| (RacePath::Direct, route));
-        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, exchange, direct, handshook.clone())));
+        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, exchange, direct, None, handshook.clone())));
         // Dialer side: one future per candidate, auth as dialer.
         for cand in peer_cands {
             let Ok(addr) = cand.parse::<SocketAddr>() else { continue };
@@ -2723,6 +2531,7 @@ pub async fn race_connect_legs(
                 route,
                 tkey,
                 exchange,
+                None,
                 handshook.clone(),
             )));
         }
@@ -2742,6 +2551,7 @@ pub async fn race_connect_legs(
                     if let Some(r) = ready {
                         let shared = r.endpoint.is_none();
                         let ep = r.endpoint.unwrap_or_else(|| shared_ep.clone());
+                        let relay = r.relay.clone();
                         for _ in 0..r.accepts {
                             set.push(Box::pin(accept_one(
                                 context,
@@ -2750,6 +2560,7 @@ pub async fn race_connect_legs(
                                 tkey,
                                 exchange,
                                 r.inbound.clone(),
+                                relay.clone(),
                                 handshook.clone(),
                             )));
                         }
@@ -2763,6 +2574,7 @@ pub async fn race_connect_legs(
                                 label,
                                 tkey,
                                 exchange,
+                                relay.clone(),
                                 handshook.clone(),
                             )));
                         }
@@ -2814,7 +2626,7 @@ pub async fn race_connect_legs(
         endpoint.close(0u32.into(), b"direct-timeout");
     }
 
-    let Authed { conn, send, recv, path, label, ep: endpoint, .. } = winner;
+    let Authed { conn, send, recv, path, label, ep: endpoint, relay, .. } = winner;
     // DEBUG, direct-connect diagnostic (the user-facing route label is the
     // `route:` line emitted in main.rs; this is the internal detail).
     crate::hooks::debug(&format!(
@@ -2845,6 +2657,9 @@ pub async fn race_connect_legs(
     );
     if path.relayed() {
         unread.mark_relayed();
+    }
+    if let Some(socket) = relay {
+        unread.ride_allocation(socket);
     }
     Some((unread, label))
 }

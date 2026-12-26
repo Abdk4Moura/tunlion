@@ -17,11 +17,6 @@ pub enum Liveness {
     Proving,
     Up { rtt_ms: u64 },
     Suspect,
-    /// A durable session (a CLI peer's QUIC session, `durable_session`)
-    /// whose peer said nothing for the Down window: paused, never ended
-    /// (docs/design/durable-peer-session.md 6.4, owner decision 1). Only its
-    /// transport closing ends it.
-    Unreachable,
     Down,
 }
 
@@ -81,9 +76,6 @@ pub struct LinkLiveness {
     transport: TransportStage,
     verified: bool,
     heartbeat_supported: bool,
-    /// A durable session: silence pauses it (Unreachable), only a closed
-    /// transport ends it (Down).
-    durable: bool,
     /// When the peer's latest answer was received, and that answer's round trip.
     last_ack: Option<(u64, u64)>,
     next_beat_ms: u64,
@@ -98,7 +90,6 @@ impl Default for LinkLiveness {
             transport: TransportStage::Dialing,
             verified: false,
             heartbeat_supported: false,
-            durable: false,
             last_ack: None,
             next_beat_ms: 0,
             pending: std::collections::VecDeque::new(),
@@ -118,7 +109,6 @@ impl LinkLiveness {
             (TransportStage::Dialing, _, _) => Liveness::Dialing,
             (TransportStage::Ready, true, Some((sent, rtt_ms))) => {
                 match now_ms.saturating_sub(sent) {
-                    DOWN_MS.. if self.durable => Liveness::Unreachable,
                     DOWN_MS.. => Liveness::Down,
                     SUSPECT_MS.. => Liveness::Suspect,
                     _ => Liveness::Up { rtt_ms },
@@ -166,12 +156,6 @@ impl LinkLiveness {
 
     pub fn heartbeat_supported(&mut self) {
         self.heartbeat_supported = true;
-    }
-
-    /// This generation is a durable session: its peer's silence pauses it,
-    /// and only its transport closing ends it.
-    pub fn durable_session(&mut self) {
-        self.durable = true;
     }
 
     /// Returns true when the adapter should immediately send this challenge.
@@ -252,11 +236,6 @@ impl LinkLiveness {
     pub fn advance(&mut self, now_ms: u64) -> Transition {
         let before = self.verdict;
         self.verdict = self.verdict_at(now_ms);
-        // A durable session's silence is a path's to repair, under it: no
-        // new link is built for it (docs/design/durable-peer-session.md 6.5).
-        if self.durable {
-            return Transition::None;
-        }
         let entered_suspect = matches!(before, Liveness::Up { .. })
             && matches!(self.verdict, Liveness::Suspect | Liveness::Down);
         let entered_down = before == Liveness::Suspect && self.verdict == Liveness::Down;
@@ -474,48 +453,5 @@ mod tests {
         let dispatched = 80 + DOWN_MS + 2_000;
         link.acknowledge(2, 2_500, dispatched);
         assert_eq!(link.verdict_at(dispatched), Liveness::Suspect);
-    }
-}
-
-#[cfg(test)]
-mod durable_session_tests {
-    use super::*;
-
-    fn answered(durable: bool) -> LinkLiveness {
-        let mut link = LinkLiveness::default();
-        if durable {
-            link.durable_session();
-        }
-        link.transport_ready(0);
-        link.heartbeat_supported();
-        assert!(link.try_probe(1, 0));
-        link.acknowledge(1, 10, 10);
-        link.identity_changed(true, 10);
-        link
-    }
-
-    /// A durable session whose peer goes silent is paused, not ended: past
-    /// the Down window it reads Unreachable, which keeps everything riding it
-    /// (`usable_for_continuity`), and the silence asks for no redial. Only
-    /// its transport closing ends it. A browser's link keeps the old rule.
-    #[test]
-    fn a_durable_session_that_goes_silent_is_unreachable_and_never_ended_by_silence() {
-        let mut link = answered(true);
-        let mut edges = 0;
-        for now in (10..600_000).step_by(1_000) {
-            if link.advance(now) == Transition::Redial {
-                edges += 1;
-            }
-        }
-        assert_eq!(link.verdict_at(600_000), Liveness::Unreachable, "ten minutes of silence");
-        assert!(link.verdict_at(600_000).usable_for_continuity());
-        assert!(!link.verdict_at(600_000).answering());
-        assert_eq!(edges, 0, "a durable session's silence asks for no new link");
-        link.transport_closed();
-        assert_eq!(link.verdict_at(600_001), Liveness::Down, "a closed transport ends it");
-
-        let mut browser = answered(false);
-        assert_eq!(browser.verdict_at(DOWN_MS + 10), Liveness::Down);
-        assert_eq!(browser.advance(SUSPECT_MS + 10), Transition::Redial);
     }
 }
