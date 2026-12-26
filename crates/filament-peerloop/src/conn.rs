@@ -1802,6 +1802,49 @@ fn proof_in_flight_until(conn: &Conn, now: Instant) -> Option<Instant> {
     .max()
 }
 
+/// Is a link still proving its identity, as `access-sync` must see it, and
+/// until when? `access-sync` asks the links that are Up with a device key; a
+/// link that is open but not proven yet (verdict Dialing or Proving with a
+/// live transport, or a daemon link Up before its key lands) was left out of
+/// both `confirmed` and `lost`, and the CLI said its device gets the change
+/// "when it reconnects" though it held it 100 ms later. Such a link is waited
+/// for within its proof window ([`PROOF_IN_FLIGHT`] from its
+/// establishment): past it the link is not about to prove anything. A link
+/// Up with no key that is not a daemon's (a browser) proves no device key
+/// and is not waited for. Pure.
+pub fn proving_until(
+    alive: bool,
+    liveness: filament_proto::link_liveness::Liveness,
+    peer_daemon: bool,
+    keyed: bool,
+    established_at: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let until = established_at? + PROOF_IN_FLIGHT;
+    // Asked of the verdict, never matched on its states: a link the peer
+    // answers on is proving only while a daemon's key has not landed; one
+    // it does not answer on yet, but that may still be used, is proving.
+    let proving = if liveness.answering() {
+        peer_daemon && !keyed
+    } else {
+        liveness.usable_for_continuity()
+    };
+    (alive && proving && now < until).then_some(until)
+}
+
+/// [`proving_until`] for link `pid` of `conn`.
+pub fn access_sync_proving_until(conn: &crate::conn::Conn, pid: &str, now: Instant) -> Option<Instant> {
+    let l = conn.links.get(pid)?;
+    proving_until(
+        l.transport.as_ref().is_some_and(|t| t.is_alive()),
+        conn.link_liveness(pid),
+        l.peer_daemon,
+        crate::access_gate::peer_device_key(l).is_some(),
+        l.established_at,
+        now,
+    )
+}
+
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
     warm_link_for_in(conn, peer, &devices, &|secret: &str| conn.store_secret_revoked(secret))

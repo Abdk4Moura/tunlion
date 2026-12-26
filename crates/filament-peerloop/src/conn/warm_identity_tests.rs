@@ -13695,3 +13695,36 @@ async fn a_superseded_link_that_stops_answering_is_retired_though_a_session_ride
     assert!(!conn.links.contains_key("old-3"));
     assert!(conn.links.contains_key("new-3"), "the replacement stays");
 }
+
+/// The owner held bravo's link open, Dialing, with no key, for 106 ms before
+/// its proof landed (Gate Suite core-b on 2ca529010): an `access-sync` asked
+/// then left bravo out of both `confirmed` and `lost`. Such a link is proving,
+/// and access-sync waits for it; once its key is proven and its heartbeat
+/// answers it is not, nor past its proof window, nor once its transport died.
+#[tokio::test]
+async fn an_open_keyless_link_is_proving_for_access_sync() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "bravo-link";
+    let t = FakeQuic::flowing();
+    let mut link = direct_link(pid, "bravo", "bravo", t.clone());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    link.identity_device_pub = None;
+    link.identity_state = filament_cap::capability::IdentityState::Pending;
+    link.identity_binding = filament_cap::capability::BindingStrength::None;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    assert!(!conn.link_liveness(pid).answering(), "not Up yet: access-sync would skip it");
+    let until = crate::conn::access_sync_proving_until(&conn, pid, now);
+    assert_eq!(until, Some(now + crate::conn::PROOF_IN_FLIGHT), "open and keyless: proving");
+    assert!(crate::conn::access_sync_proving_until(&conn, pid, now + crate::conn::PROOF_IN_FLIGHT).is_none(), "past its window");
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    assert!(conn.link_liveness(pid).answering(), "Up");
+    assert!(crate::access_gate::peer_device_key(&conn.links[pid]).is_some(), "keyed");
+    assert!(crate::conn::access_sync_proving_until(&conn, pid, now).is_none(), "proven: asked at once");
+}

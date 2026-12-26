@@ -1350,7 +1350,24 @@ impl RecvLoop<'_> {
                         })
                         .collect();
                     spawn_send_controls(conn, gossip_sent_fp, gossip_owed, gossip_messages);
-                    let waiter = AccessSyncWaiter { req, pending: told, confirmed: Vec::new(), lost: Vec::new(), closed };
+                    // Links still proving are not told by this sync: the
+                    // reply waits for their proof (AccessSyncWaiter::proving).
+                    let now = Instant::now();
+                    let proving: std::collections::BTreeMap<String, Instant> = conn
+                        .links
+                        .keys()
+                        .filter(|pid| !told.contains_key(*pid))
+                        .filter_map(|pid| crate::conn::access_sync_proving_until(conn, pid, now).map(|u| (pid.clone(), u)))
+                        .collect();
+                    let waiter = AccessSyncWaiter {
+                        req,
+                        pending: told,
+                        confirmed: Vec::new(),
+                        lost: Vec::new(),
+                        closed,
+                        proving,
+                        covered_early: Default::default(),
+                    };
                     access_sync_waiters.push(waiter);
                     answer_finished_access_syncs(access_sync_waiters, conn);
                 }
