@@ -233,11 +233,14 @@ fn test_oracle_catches_injected_inline_stall() {
     );
 }
 
-#[test]
-fn test_throughput_benchmark() {
-    const RUNS: usize = 100;
-    let t0 = Instant::now();
-    for i in 0..RUNS {
+/// The sim's own speed: how many two-node worlds (5 s of simulated time
+/// each) it runs per second of the time the measuring thread spent, with
+/// `burn_ms` of extra work charged to each run (0 in the benchmark; a test
+/// slows the world with it). Measured on `clock`.
+#[cfg(unix)]
+fn sim_runs_per_sec(runs: usize, burn_ms: u64, clock: fn() -> std::time::Duration) -> f64 {
+    let t0 = clock();
+    for i in 0..runs {
         let cfg = two_node_config(10_000 + i as u64, 5_000);
         let outcome = SimWorld::run(cfg);
         assert!(
@@ -245,16 +248,70 @@ fn test_throughput_benchmark() {
             "run {i} had violations: {:?}",
             outcome.budget_violations
         );
+        let until = clock() + std::time::Duration::from_millis(burn_ms);
+        while clock() < until {
+            std::hint::black_box(0u64);
+        }
     }
-    let elapsed = t0.elapsed();
-    let runs_per_sec = RUNS as f64 / elapsed.as_secs_f64();
-    println!(
-        "DST_BENCHMARK: runs={} wall_ms={} runs_per_sec={:.2}",
-        RUNS,
-        elapsed.as_millis(),
-        runs_per_sec
-    );
-    assert!(runs_per_sec > 5.0, "too slow: {runs_per_sec:.2} runs/sec");
+    runs as f64 / (clock() - t0).as_secs_f64()
+}
+
+/// The clock the benchmark reads: the CPU time of the calling thread, which
+/// runs the whole world (a current-thread runtime, blocking work inline).
+/// Wall time also counted every other process on the host: on a busy build
+/// host the benchmark failed at 4.87 runs/sec with the sim unchanged. CPU
+/// time moves only with the work the sim itself does.
+#[cfg(unix)]
+fn bench_clock() -> std::time::Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes one timespec through a valid pointer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "the thread CPU clock is unavailable");
+    std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// The bound the benchmark holds the sim to, in runs per second.
+#[cfg(unix)]
+const MIN_RUNS_PER_SEC: f64 = 5.0;
+
+#[cfg(unix)]
+#[test]
+fn test_throughput_benchmark() {
+    const RUNS: usize = 100;
+    let runs_per_sec = sim_runs_per_sec(RUNS, 0, bench_clock);
+    println!("DST_BENCHMARK: runs={RUNS} runs_per_sec={runs_per_sec:.2}");
+    assert!(runs_per_sec > MIN_RUNS_PER_SEC, "too slow: {runs_per_sec:.2} runs/sec");
+}
+
+/// The benchmark guards the sim's speed, so other work on the host does not
+/// change its verdict: with every core kept busy by spinning threads, the
+/// sim still measures above the bound. A world made slower than the bound
+/// (each run charged 250 ms of work on the measuring thread) still fails it.
+#[cfg(unix)]
+#[test]
+fn the_throughput_verdict_holds_under_load_and_catches_a_slow_world() {
+    const RUNS: usize = 20;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let spinners: Vec<_> = (0..cores * 30)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::black_box(0u64);
+                }
+            })
+        })
+        .collect();
+    let loaded = sim_runs_per_sec(RUNS, 0, bench_clock);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for s in spinners {
+        let _ = s.join();
+    }
+    println!("DST_BENCHMARK_LOADED: runs={RUNS} runs_per_sec={loaded:.2}");
+    assert!(loaded > MIN_RUNS_PER_SEC, "the verdict changed under load: {loaded:.2} runs/sec");
+    let slowed = sim_runs_per_sec(RUNS, 250, bench_clock);
+    assert!(slowed <= MIN_RUNS_PER_SEC, "a world slower than the bound passed: {slowed:.2} runs/sec");
 }
 
 fn fleet_config(seed: u64, dials: Vec<(u64, &str)>) -> SimConfig {
