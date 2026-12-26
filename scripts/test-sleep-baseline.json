@@ -1,5 +1,5 @@
 {
- "total": 556,
+ "total": 554,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -31,7 +31,7 @@
   "cli/tests/cross-owner-mesh-gates.sh": 4,
   "cli/tests/daemon-path-gates.sh": 17,
   "cli/tests/daemon-stop-gates.sh": 5,
-  "cli/tests/direct-flap-gates.sh": 7,
+  "cli/tests/direct-flap-gates.sh": 5,
   "cli/tests/durability_soak.py": 13,
   "cli/tests/enrol-matrix-gates.sh": 1,
   "cli/tests/ephemeral-runner-gates.sh": 4,
