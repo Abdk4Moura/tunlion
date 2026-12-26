@@ -589,6 +589,8 @@
       "says": "When may a link be told to sync (fingerprint hello)? When it is Up and its peer's device key is known, whichever came last, once per link instance (pid and transport); the periodic gossip is only the backstop. A membership change is CONFIRMED by the same exchange: the daemon sends its fingerprint asking for the member's own back (want_fp); the member's post-apply fingerprint equal to ours means it holds the change; a dead link counts as not told.",
       "model": [
         "told_of_removal",
+        "takes_notice",
+        "cred_fact",
         "spread",
         "knows_of",
         "concerns",

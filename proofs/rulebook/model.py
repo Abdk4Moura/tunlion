@@ -63,6 +63,7 @@ class Dev:
     held: frozenset = frozenset()
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
     was: str = ""                    # a removed device: the history it was removed from
+    by: str = ""                     # a removed device: the owner-key device whose credential signed its removal
     # Of the earlier incarnations in `held`, the names of those reset while they
     # held an owner credential: that credential stays live until the owner
     # removes the old device (by that name).
@@ -158,7 +159,10 @@ def _need(cond, why):
 def r_setup(s, d):
     _need(not s.set_up, "a mesh already exists")
     _need(s.d(d).hist == FRESH, f"{d} is not fresh")
-    return replace(s.with_dev(d, replace(s.d(d), hist=PRIMARY, name=host_name(d))), set_up=True)
+    # Its owner credential is a signed fact like any other: it reaches a
+    # device by gossip (`cred_fact`).
+    t = replace(s.with_dev(d, replace(s.d(d), hist=PRIMARY, name=host_name(d))), set_up=True)
+    return replace(t, knows=t.knows | {(d, cred_fact(d))})
 
 
 def _joinable(s, d, how):
@@ -227,7 +231,8 @@ def r_upgrade(s, d):
 def r_owner_add(s, d):
     _need(s.d(d).hist in (CODE, OWNEDKEY), f"{d} is not one of the owner's devices without an owner key")
     _need(s.d(d).online, f"{d} is offline")
-    return s.with_dev(d, replace(s.d(d), hist=PRIMARY))
+    t = s.with_dev(d, replace(s.d(d), hist=PRIMARY))
+    return replace(t, knows=t.knows | {(d, cred_fact(d))})
 
 
 def signer(s: State):
@@ -265,7 +270,7 @@ def r_remove(s, d):
     # The credential held on the device is cut with it.
     cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)
     # The removal is the remover's own until a live link carries it (spread).
-    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist)), grants=g, cut_creds=cut,
+    return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist, by=by)), grants=g, cut_creds=cut,
                    knows=s.knows | {(by, ("out", d))})
 
 
@@ -389,6 +394,20 @@ def joined_as(s: State, d) -> str:
     return x.was if x.hist == REVOKED and x.was else x.hist
 
 
+def cred_fact(x):
+    """The fact that x holds an owner credential (its `cred_add`). Pure."""
+    return ("cred", x)
+
+
+def takes_notice(s: State, gone, knows) -> bool:
+    """Whether a removed device takes the refusal that tells it of its removal
+    (`access_store::cut_notice_takes`): only when it already holds the owner
+    credential that signed the removal. The notice adds no credential: a
+    carrier can leave out a credential's later removal, which voids every cut
+    it signed, and nothing in the notice proves it did not. Pure."""
+    return (gone, cred_fact(s.d(gone).by)) in knows
+
+
 def concerns(fact, d) -> bool:
     """Whether a fact is about device d: its enrolment, removal or a name. Pure."""
     return fact == d or (isinstance(fact, tuple) and fact[1] == d)
@@ -468,7 +487,7 @@ def spread(s: State) -> State:
                 if (a, ("out", b)) in knows or (b, ("out", a)) in knows:
                     # Refused, and told: the removed end hears of its removal.
                     for gone, teller in ((b, a), (a, b)):
-                        if (teller, ("out", gone)) in knows and (gone, ("out", gone)) not in knows:
+                        if (teller, ("out", gone)) in knows and (gone, ("out", gone)) not in knows and takes_notice(s, gone, knows):
                             knows.add((gone, ("out", gone)))
                             grew = True
                     continue
@@ -587,7 +606,11 @@ def expect(s: State) -> dict:
             # device it has heard is removed.
             # Two builds hold no link, as a partition cuts one: a name keeps
             # resolving from memory between devices that have met.
-            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b)
+            # A device that knows a is removed refuses a's link, so a reaches
+            # it by no name, whatever a's memory holds; a, told by a notice it
+            # cannot take (`takes_notice`), still counts itself a member.
+            refused = not separated(s, a, b) and knows_of(s, b, ("out", a))
+            dns[k] = (a in viewers and s.d(b).online and lists(s, a, b) and not refused
                       and GROUP not in (joined_as(s, a), joined_as(s, b))
                       and ((not separated(s, a, b) and same_build(s, a, b)) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"

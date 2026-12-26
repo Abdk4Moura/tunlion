@@ -2,11 +2,11 @@
 //! refusal of a device (`link-revoked` `notice`, written by
 //! `access_store::cert_revoked_frame`) are read only by the receive loop's
 //! `on_link_revoked`, which hands them to `on_cut_notice`
-//! (`access_store::cut_notice_takes`): what they say about this device, from
-//! whoever carried them. Handed to plain gossip instead, they are judged by
-//! the carrier's scope, and a carrier this device has not seen (an owner key
-//! made while it was away) is an outsider whose owner objects are dropped, so
-//! the removed device never learns it was removed.
+//! (`access_store::cut_notice_takes`): the objects that cut this device and
+//! nothing else, judged against the credentials this device already holds.
+//! Handed to plain gossip instead, they are judged by the carrier's scope: a
+//! carrier this device trusts could bring a credential with them, and a
+//! credential removed since (its removal left out) would remove this device.
 
 const SCOPES: &[&str] = &["cli/src", "crates/filament-peerloop/src"];
 const READS: &[&str] = &["get(\"notice\")", "[\"notice\"]"];
