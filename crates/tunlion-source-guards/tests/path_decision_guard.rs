@@ -38,7 +38,8 @@ fn outside(rel: &str, text: &str, needle: &str, allowed: &[&str]) -> Vec<String>
 }
 
 /// The path decisions, each one function of the path socket.
-const DECISIONS: [&str; 11] = [
+const DECISIONS: [&str; 12] = [
+    "round_probes",
     "announce_through_signaling",
     "best_path",
     "path_trusted",

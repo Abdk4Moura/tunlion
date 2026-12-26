@@ -231,6 +231,16 @@ pub(crate) fn proving_len(session: u16) -> usize {
     (session as usize).max(PROBE_LEN)
 }
 
+/// What one probe round puts on a path ([`Trust::round_probes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoundProbes {
+    /// The path's own challenge.
+    challenge: bool,
+    /// Announces on it, and challenges to the peer's other direct addresses
+    /// over it.
+    announce: bool,
+}
+
 /// A path's trust: the challenges out on it, until when its last answer
 /// vouches for it, and how long its answers take.
 #[derive(Default)]
@@ -289,6 +299,40 @@ impl Trust {
         let min = self.min_rtt?;
         let (_, asked, _) = self.asked.iter().find(|(_, at, _)| self.answered_asked.is_none_or(|a| *at > a))?;
         Some(*asked + allowed_queue(min) * SUSPECT_RTTS)
+    }
+
+    /// The connection's data on the path is overdue or stalled
+    /// ([`Paths::evidence`]): the path is congested until it answers a
+    /// challenge asked since.
+    fn congested(&self) -> bool {
+        self.overdue.is_some() || self.stalled.is_some()
+    }
+
+    /// A challenge to the path is still out that could still trust it:
+    /// asked within [`TRUST_FOR`], newer than the last one it answered, and
+    /// not before the path last failed ([`Trust::failed_since`]: an answer
+    /// to one asked earlier never trusts it again).
+    fn probe_outstanding(&self, now: Instant) -> bool {
+        let failed = self.failed_since(now);
+        self.asked.iter().any(|(_, at, _)| {
+            now.saturating_duration_since(*at) < TRUST_FOR
+                && self.answered_asked.is_none_or(|a| *at > a)
+                && failed.is_none_or(|f| *at >= f)
+        })
+    }
+
+    /// THE decision of what a probe round puts on a path (`round`): the
+    /// path's own challenge only while none to it is outstanding, so a slow
+    /// or silent path holds at most one challenge at a time; announces, and
+    /// challenges to the peer's other direct addresses, never while the
+    /// path is congested. Probes go outside quinn's congestion control, so
+    /// what they put on a path must stay small beside the data and never
+    /// grow with the congestion: every round's full share on a congested
+    /// 64 kbit/s path was about a third of it (slow-link run 19). The
+    /// connection's evidence still asks its own challenge at once
+    /// (`Paths::evidence`).
+    fn round_probes(&self, now: Instant) -> RoundProbes {
+        RoundProbes { challenge: !self.probe_outstanding(now), announce: !self.congested() }
     }
 
     /// THE decision of how long the path's next challenge is (PLPMTUD,
@@ -1023,6 +1067,10 @@ impl Paths {
         if peer.current.is_some() && peer.direct.path_trusted(now) {
             return Vec::new();
         }
+        // Over the direct network path: never while it is congested.
+        if !peer.direct.round_probes(now).announce {
+            return Vec::new();
+        }
         let len = proving_len(peer.size);
         // One nonce per address, asked again until it is answered: a late
         // answer to an earlier challenge still counts.
@@ -1175,17 +1223,22 @@ impl Paths {
         for i in 0..self.peers.len() {
             let peer = &mut self.peers[i];
             let Some(key) = peer.key else { continue };
-            let direct = peer.current;
             let size = peer.size;
-            if let Some(to) = direct {
+            let direct_probes = peer.direct.round_probes(now);
+            if let Some(to) = peer.current.filter(|_| direct_probes.challenge) {
                 let (nonce, len) = peer.direct.challenge(now, size);
                 out.push(Out { slot: PRIMARY, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
             }
-            let relay = peer.relay_path();
-            if let (Some((slot, to)), Some(r)) = (relay, peer.relay.as_mut()) {
-                let (nonce, len) = r.trust.challenge(now, size);
-                out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
+            let relay_probes = peer.relay.as_ref().map(|r| r.trust.round_probes(now));
+            if let (Some((slot, to)), Some(r)) = (peer.relay_path(), peer.relay.as_mut()) {
+                if relay_probes.is_some_and(|p| p.challenge) {
+                    let (nonce, len) = r.trust.challenge(now, size);
+                    out.push(Out { slot, to, from: None, bytes: probe(CHALLENGE, &nonce, &key, len) });
+                }
             }
+            // Announces go only on a path that is not congested.
+            let direct = peer.current.filter(|_| direct_probes.announce);
+            let relay = peer.relay_path().filter(|_| relay_probes.is_some_and(|p| p.announce));
             let (direct_state, relay_state) = peer.path_states(now);
             let signal = announce_through_signaling(direct_state, relay_state);
             peer.owed.clear();

@@ -889,3 +889,38 @@ async fn an_announce_through_signaling_is_not_answered_by_a_round() {
     let i = p.index_of(stable).expect("armed");
     assert_eq!(p.peers[i].learned.len(), 1, "the announced address was not learned");
 }
+
+/// Probe bytes stay a small fraction of a 64 kbit/s link however long its
+/// paths stay congested. Probes go outside quinn's congestion control, and
+/// every probe round put a challenge on each path, a size proof once it was
+/// no longer trusted, an announce of each kind on each path, and a
+/// full-size challenge to every direct address the peer announced: on a
+/// congested 64 kbit/s path (slow-link run 19) that was about a third of
+/// the link, all of it in front of the data the congestion was about.
+#[test]
+fn probe_bytes_stay_a_bounded_fraction_of_a_congested_64k_link() {
+    let (direct, theirs) = (addr("10.77.2.2:5000"), addr("192.0.2.7:49152"));
+    let mut p = with_relay(direct, theirs);
+    let i = p.index_of(direct).expect("peer");
+    let t0 = Instant::now();
+    p.peers[i].size = 1252;
+    p.peers[i].learned = (1..=3).map(|n| (addr(&format!("10.77.2.{n}:6000")), [n as u8; NONCE_LEN])).collect();
+    p.ours = (1..=3).map(|n| addr(&format!("10.77.1.{n}:6000"))).collect();
+    // The connection's data on the direct path stalled; nothing answers.
+    p.peers[i].direct.stalled = Some(t0);
+    let mut bytes = 0usize;
+    let secs = 120u64;
+    for round in 0..secs / 2 {
+        let now = t0 + Duration::from_secs(round * 2);
+        bytes += p.round(Some(addr("192.0.2.9:40000")), now).iter().map(|o| o.bytes.len()).sum::<usize>();
+    }
+    // Each path holds at most one challenge at a time, at most a datagram
+    // every TRUST_FOR (under 3 % of 64 kbit/s each), and only a path that is
+    // not congested carries announces: well under a sixteenth of the link.
+    let link = 64_000 / 8 * secs as usize;
+    assert!(
+        bytes * 16 <= link,
+        "probes took {bytes} of {link} bytes ({:.1} %) of a congested 64 kbit/s link in {secs} s",
+        bytes as f64 * 100.0 / link as f64
+    );
+}
