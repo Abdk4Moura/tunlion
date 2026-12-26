@@ -596,6 +596,62 @@ fn bridge_store_uncached(
     overlays: Vec<AccessPrefix>,
     now: u64,
 ) -> BridgeOutput {
+    let mut out = translated(store, local_device, local_state, now);
+    out.world.listening = listening;
+    out.world.interfaces = interfaces;
+    out.world.overlays = overlays;
+    out
+}
+
+/// What a translation is a function of: the objects the store holds (their
+/// hashes, in order) and its root, this device, its local state and the
+/// time (and the departure window a test may set). The same inputs
+/// translate the same.
+type TranslationKey = (Hash, Option<DeviceKey>, Hash, u64, u64);
+
+fn translation_key(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> TranslationKey {
+    use sha2::Digest as _;
+    let mut objects = sha2::Sha256::new();
+    objects.update(store.root());
+    for (hash, _) in store.iter() {
+        objects.update(hash);
+    }
+    let local: Hash = sha2::Sha256::digest(serde_json::to_vec(local_state).unwrap_or_default()).into();
+    (objects.finalize().into(), local_device.copied(), local, now, crate::test_hooks::ephemeral_unheard_secs())
+}
+
+/// The last few translations this process made, by what they were made of.
+/// A daemon asks about an unchanged store many times in a row: every gossip
+/// message classifies its peer and lists what it shows (several per warm
+/// exec, as each exec's history record goes round), every admission, every
+/// listing. Each was a whole translation (a few ms, more on a busy runner,
+/// with a fleet-sized log); now only a store, local state or second that
+/// changed translates again.
+const TRANSLATIONS_HELD: usize = 4;
+
+static TRANSLATIONS: std::sync::Mutex<Vec<(TranslationKey, BridgeOutput)>> = std::sync::Mutex::new(Vec::new());
+
+/// The store translated for the engine at `now`, with no ports, interfaces
+/// or overlays (each caller sets its own).
+fn translated(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> BridgeOutput {
+    let key = translation_key(store, local_device, local_state, now);
+    {
+        let held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, out)) = held.iter().find(|(k, _)| *k == key) {
+            return out.clone();
+        }
+    }
+    let out = translate(store, local_device, local_state, now);
+    let mut held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(k, _)| *k != key);
+    held.insert(0, (key, out.clone()));
+    held.truncate(TRANSLATIONS_HELD);
+    out
+}
+
+/// One translation of the whole store for the engine: what
+/// [`bridges_in_process`] counts.
+fn translate(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> BridgeOutput {
     BRIDGES.with(|n| n.set(n.get() + 1));
     #[cfg(feature = "test-hooks")]
     let _mark = BridgeMark(std::time::Instant::now());
@@ -607,10 +663,7 @@ fn bridge_store_uncached(
     let accepted = accepted_answers(store, local_device, local_state, now);
     let (objects, device_groups, mesh_windows) = convert_store(store, local_device, &creds, &accepted);
     let local = local_map(local_device, local_state);
-    let mut world = world_after(store, local_device, local_state, device_groups, mesh_windows, &objects, &local, now);
-    world.listening = listening;
-    world.interfaces = interfaces;
-    world.overlays = overlays;
+    let world = world_after(store, local_device, local_state, device_groups, mesh_windows, &objects, &local, now);
     BridgeOutput { objects, world, local }
 }
 

@@ -1732,6 +1732,32 @@ mod tests {
         access_store::now_utc_secs()
     }
 
+    /// Questions about an unchanged store, one after another and not inside
+    /// one listing (a daemon's gossip messages, admissions and listings),
+    /// translate it once; a new object, a moved local state or another
+    /// second translates it again and answers from what changed.
+    #[test]
+    fn an_unchanged_store_is_translated_once_across_questions() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let local = LocalState { last_heard: now(), ..LocalState::default() };
+        let at = now();
+        let ask = |m: &Mesh, local: &LocalState, at: u64| decide_in(&m.store, local, &m.me, &m.peer, &use_ask(Verb::Shell), at);
+        let before = access_store::bridges_in_process();
+        assert!(ask(&m, &local, at).allowed);
+        assert!(ask(&m, &local, at).allowed);
+        let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), &local, &m.peer, at);
+        assert_eq!(scope, access_store::GossipPeerScope::OwnerEnrolled);
+        assert_eq!(access_store::bridges_in_process() - before, 1, "three questions about one store translated it more than once");
+        // Something the answers are drawn from changed: translated again.
+        m.owner(Object::Freeze { device: m.peer });
+        assert!(!ask(&m, &local, at).allowed, "the freeze is seen");
+        let moved = LocalState { last_heard: at + 1, ..local.clone() };
+        let _ = ask(&m, &moved, at);
+        let _ = ask(&m, &local, at + 1);
+        assert_eq!(access_store::bridges_in_process() - before, 4, "each change translates once");
+    }
+
     #[test]
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
