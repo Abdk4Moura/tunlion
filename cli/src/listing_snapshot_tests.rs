@@ -243,6 +243,36 @@ fn the_daemons_answers_are_not_computed_again_while_nothing_changes() {
     assert_eq!(crate::daemon_view::views_computed_in_thread() - computed, 0, "the answers were computed again with nothing changed");
 }
 
+/// The daemon's answers (its `list-warm` reply's `view`) are one translation
+/// of the store for the engine, however many questions they answer. Each
+/// question translated it again (nine per computation): with a fleet-sized
+/// log that was 50-75 ms on a CI runner, in front of the warm `exec` whose
+/// name lookup asked for them, every time a liveness stamp or a device
+/// record moved and they were computed again.
+#[test]
+fn the_daemons_answers_translate_the_store_once() {
+    let _cfg = crate::tests::scratch_config_dir("daemon-view-one-bridge");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let before = filament_peerloop::access_store::bridges_in_process();
+    let first = crate::daemon_view::View::compute().expect("answers");
+    let translated = filament_peerloop::access_store::bridges_in_process() - before;
+    assert_eq!(translated, 1, "the daemon's answers translated the store {translated} times");
+    // A liveness stamp moved (soft state the answers are drawn from): they
+    // are computed again, still over one translation, and say the same.
+    let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&dir).unwrap();
+    let now = crate::identity::now_secs();
+    let seen = std::collections::BTreeMap::from([([0x33u8; 32], now + 100)]);
+    ps.record_seen(None, &seen, now + 100).unwrap();
+    let computed = crate::daemon_view::views_computed_in_thread();
+    let before = filament_peerloop::access_store::bridges_in_process();
+    let again = crate::daemon_view::View::compute().expect("answers");
+    assert_eq!(crate::daemon_view::views_computed_in_thread() - computed, 1, "a moved stamp computes the answers again");
+    let translated = filament_peerloop::access_store::bridges_in_process() - before;
+    assert_eq!(translated, 1, "the daemon's answers translated the store {translated} times");
+    assert_eq!(again, first, "the answers are the same");
+}
+
 /// A name a removed device held is free for a new device; a frozen device's is
 /// not. The names the CLI shows and resolves still include the removed one's
 /// (a verb naming it says why it is out).
@@ -308,3 +338,4 @@ fn a_device_listing_bridges_the_store_once() {
     assert_eq!(rows.len(), DEVICES + 2);
     assert_eq!(bridged, 1, "one listing of {} devices bridged the store {bridged} times", rows.len());
 }
+
