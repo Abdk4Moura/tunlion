@@ -680,7 +680,7 @@ jobs:
           out="$(sudo -E env "PATH=$PATH" TMPDIR="$work_root" IDLE_PCT=10 LOG_GRANTS=100 TUNLION_TEST_VENV="$(command -v python)" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-ll" timeout 900 bash cli/tests/link-latency-gates.sh 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           got=$(printf '%s\n' "$out" | grep -c '^PASS: L' || true)
-          [ "$got" -eq 9 ] || { echo "::error::link-latency-gates passed $got of 9"; exit 1; }
+          [ "$got" -eq 10 ] || { echo "::error::link-latency-gates passed $got of 10"; exit 1; }
       # On a failed gate, its kept work dir (the daemon logs) is the evidence:
       # uploaded compressed, capped, kept 7 days (scripts/check_gate_work_logs.py).
       - name: Upload failing gate work logs

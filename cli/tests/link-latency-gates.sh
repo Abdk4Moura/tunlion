@@ -35,6 +35,9 @@
 #                thread's CPU time while the warm execs run
 #                (TUNLION_TEST_LOOP_BUDGET_MS); wall time alone is preemption
 #                on a busy machine, noted and not failed
+#   L10 slow disk 20 more warm execs with every fsync of both members' access
+#                stores stalled 300 ms (TUNLION_TEST_DISK_STALL_FILE): each
+#                one still <= 2 RTT + 50 ms
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -89,7 +92,7 @@ enroll_delegate m1
 enroll_delegate m2
 up_member() {  # $1 name
   mkdir -p "$WORK/$1-drop"
-  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 TUNLION_TEST_LOOP_BUDGET_MS=25 "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 TUNLION_TEST_LOOP_BUDGET_MS=25 TUNLION_TEST_DISK_STALL_FILE="$WORK/disk-stall-ms" "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
     >"$WORK/up-$1.log" 2>&1 &
   FIX_PIDS+=($!)
 }
@@ -458,6 +461,61 @@ if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get('ok') 
   ok "L6 size: a terminal that cannot tell its size is served 80x24"
 else
   bad "L6 size: a 0x0 terminal was not served 80x24: $zout"
+fi
+
+# ---------------------------------------------------------------------- L10 --
+# A slow disk is not a slow exec. After the shells (L4-L6), so the stalled
+# writes it leaves behind (gossip of its execs' records, applied at 300 ms an
+# fsync) land on no latency gate; before L7, which freezes m1. Every fsync of both members' access stores
+# now first waits 300 ms (`TUNLION_TEST_DISK_STALL_FILE`): the writer stalls
+# holding the store's lock, as a disk whose journal is behind does (seen on
+# CI runners: 150-260 ms IO stalls, daemon threads in jbd2_log_wait_commit).
+# 20 more warm execs must each take what a warm exec takes, 2 RTT + 50 ms:
+# nothing an exec waits for may wait on the disk (the audit record of the
+# exec it serves included).
+echo 300 >"$WORK/disk-stall-ms"
+stall_times=()
+stall_fails=0
+for ((i = CALLS + 1; i <= 2 * CALLS; i++)); do
+  s=$(date +%s%N)
+  "${M1_ENV[@]}" TUNLION_TEST_LATMARK=1 "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || stall_fails=$((stall_fails + 1))
+  e=$(date +%s%N)
+  stall_times+=($(( (e - s) / 1000000 )))
+  echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
+done
+rm -f "$WORK/disk-stall-ms"
+echo "## warm exec m1 -> m2 x${CALLS} with every store fsync stalled 300 ms (ms): ${stall_times[*]}"
+# Where each slow one waited: its marks, as for L3.
+python3 - "$WORK" "$((CALLS + 1))" <<'PY'
+import os, sys
+w, first = sys.argv[1], int(sys.argv[2])
+def marks(path):
+    out = []
+    try:
+        for line in open(path, errors="replace"):
+            if line.startswith("LATMARK "):
+                _, us, _, what = line.rstrip("\n").split(" ", 3)
+                if not any(k in what for k in ("loop-heartbeats", "loop-verdicts", "loop-routes")):
+                    out.append((int(us), what))
+    except OSError:
+        pass
+    return out
+m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+for line in open(os.path.join(w, "exec.windows")):
+    i, s, e = (int(x) for x in line.split())
+    if i < first or (e - s) < 200_000:
+        continue
+    seen = [(us, "cli " + what) for us, what in marks(os.path.join(w, f"exec.{i}.err"))]
+    seen += [(us, "m1 " + what) for us, what in m1 if s <= us <= e]
+    seen += [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
+    seen.sort()
+    print(f"## stalled-disk phases {i} total={(e - s) / 1000:.0f}ms: " + " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen))
+PY
+stall_over=$(for t in "${stall_times[@]}"; do [ "$t" -gt "$exec_budget" ] && echo "$t"; done | wc -l)
+if [ "$stall_fails" = 0 ] && [ "$stall_over" = 0 ]; then
+  ok "L10 slow disk: ${CALLS} warm execs with every store fsync stalled 300 ms each <= ${exec_budget} ms, max $(printf '%s\n' "${stall_times[@]}" | sort -n | tail -1) ms"
+else
+  bad "L10 slow disk: ${stall_over} of ${CALLS} warm execs over ${exec_budget} ms with every store fsync stalled 300 ms, ${stall_fails} failed: ${stall_times[*]}"
 fi
 
 # ----------------------------------------------------------------------- L7 --

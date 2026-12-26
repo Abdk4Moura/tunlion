@@ -4179,6 +4179,7 @@ fn sync_all_sim(f: &std::fs::File) -> std::io::Result<()> {
     }
     #[cfg(not(feature = "sim"))]
     {
+        crate::test_hooks::disk_stall();
         f.sync_all()
     }
 }
