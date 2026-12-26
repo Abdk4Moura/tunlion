@@ -621,3 +621,64 @@ class ScopedKnownRed(unittest.TestCase):
                               "the entry outlived the previous build it names")
         finally:
             os.unlink(f.name)
+
+
+class ResetSaysWhatTheDeviceKnows(unittest.TestCase):
+    """mesh-matrix fuzz minimal: setup b, code_join c, offline b, owner_add c,
+    remove b, reset_device b. The model said b's reset does not say its owner
+    credential stays listed, because c removed b. b was offline from before
+    that removal to its reset (a reset runs with the daemon stopped, and the
+    signaling server carries no access objects), so nothing carried the
+    removal to it: its config dir is the one it would hold had c not removed
+    it, and a reset's line is made from that dir alone. A device's own screen
+    is made from what its store holds; the removal reaches it when it returns
+    (`told_of_removal`), and from then on its reset says nothing."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    CUT = [("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("offline", {"d": "b"}), ("owner_add", {"d": "c"})]
+
+    def test_a_removal_the_device_has_not_heard_leaves_its_reset_line(self):
+        removed = self.run_(*self.CUT, ("remove", {"d": "b"}), ("reset_device", {"d": "b"}))
+        kept = self.run_(*self.CUT, ("reset_device", {"d": "b"}))
+        self.assertTrue(m.expect(kept)["reset_says"]["b"])
+        self.assertTrue(m.expect(removed)["reset_says"]["b"], "b never heard of its removal")
+        # The mesh cut the credential all the same: the phrase and c's are live,
+        # b's counts in the total, and there is nothing left for c to remove.
+        self.assertEqual(m.expect(removed)["creds"], {"c": "2/3"})
+        self.assertNotIn(("remove_ghost", {"d": "b"}), m.enabled(removed))
+
+    def test_a_removal_the_device_heard_leaves_no_reset_line(self):
+        told = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owner_add", {"d": "c"}),
+                         ("remove", {"d": "b"}), ("reset_device", {"d": "b"}))
+        self.assertFalse(m.expect(told)["reset_says"]["b"])
+        back = self.run_(*self.CUT, ("remove", {"d": "b"}), ("online", {"d": "b"}), ("reset_device", {"d": "b"}))
+        self.assertFalse(m.expect(back)["reset_says"]["b"], "told when it returned")
+
+    def test_the_reset_line_is_made_from_the_device_own_view(self):
+        """Every sequence of six steps over three devices ending in a reset:
+        two in which the reset device holds the same view (the history it has
+        as far as its store knows, and the facts its store holds) give the
+        same line, whatever the others did that it has not heard."""
+        lines, frontier, seen = {}, [(m.initial(["a", "b", "c"]), ())], set()
+        for _ in range(6):
+            nxt = []
+            for s, path in frontier:
+                for name, args in m.enabled(s):
+                    t = m.apply(s, name, args)
+                    if name == "reset_device":
+                        d = args["d"]
+                        x = s.d(d)
+                        view = (d, x.was if x.hist == m.REVOKED else x.hist, frozenset(f for v, f in s.knows if v == d))
+                        said = m.expect(t)["reset_says"][d]
+                        first = lines.setdefault(view, (said, path + ((name, args),)))
+                        self.assertEqual(first[0], said, f"{d} holds one view after {first[1]} and {path + ((name, args),)}")
+                    if t not in seen:
+                        seen.add(t)
+                        nxt.append((t, path + ((name, args),)))
+            frontier = nxt
+        self.assertTrue(lines)

@@ -67,7 +67,7 @@ class Dev:
     # held an owner credential: that credential stays live until the owner
     # removes the old device (by that name).
     held_creds: frozenset = frozenset()
-    reset_cred: bool = False         # the last reset was of a device holding an owner credential (its screen says it stays listed)
+    reset_cred: bool = False         # the last reset was of a device whose store held an owner credential (its screen says it stays listed)
 
     @property
     def ghost(self) -> bool:
@@ -320,12 +320,24 @@ def r_reset_device(s, d):
     met = frozenset(p for p in s.met if d not in p)
     was = s.d(d)
     keeps = was.hist not in (GROUP, REVOKED)
+    # The credential the mesh still lists: one held by an owner-key device. A
+    # removal cut it, heard or not.
     cred = was.hist == PRIMARY
     return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0,
                                          held=was.held | ({was.name} if keeps else set()),
                                          held_creds=was.held_creds | ({was.name} if cred else set()),
-                                         reset_cred=cred)),
+                                         reset_cred=holds_credential_here(s, d))),
                    grants=g, knows=knows, met=met)
+
+
+def holds_credential_here(s: State, d) -> bool:
+    """Whether d's own store says d holds a live owner credential: it is an
+    owner-key device, or it was one and has not heard of its removal (the
+    removal reaches it over a live link, `told_of_removal`; until then its
+    store is the one it held before). What a reset says on d's screen, which
+    is made from d's config dir alone. Pure."""
+    x = s.d(d)
+    return x.hist == PRIMARY or (x.hist == REVOKED and x.was == PRIMARY and not knows_own_removal(s, d))
 
 
 def r_remove_ghost(s, d):
@@ -643,7 +655,8 @@ def expect(s: State) -> dict:
         "reset_empty": {l: True for l in ls if s.d(l).hist == FRESH},
         # A join across builds is refused with the version reason (`cross_join`).
         "join": {l: "version" for l in s.cross_refused if s.d(l).hist == FRESH},
-        # A reset device that held an owner credential says it stays listed.
+        # A reset device whose store held an owner credential says it stays
+        # listed (holds_credential_here): its screen is made from its own store.
         "reset_says": {l: s.d(l).reset_cred for l in ls if s.d(l).hist == FRESH},
         # A look (status, devices, id, ...) makes nothing on a fresh device.
         "looks_empty": {l: True for l in ls if s.d(l).hist == FRESH},
