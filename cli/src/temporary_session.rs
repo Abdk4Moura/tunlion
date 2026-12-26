@@ -2,7 +2,7 @@
 //! comes from the shared PAKE proof and AgreementEngine, never a device label.
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
-use filament_peerloop::access::{AccessSpec, AgreementEngine, AgreementSnapshot, AgreementState, AuthenticatedReview, Lifetime, ProvenPeer};
+use filament_peerloop::access::{AccessSpec, AgreementEngine, AgreementSnapshot, AgreementState, AuthenticatedReview, Lifetime, ProvenPeer, Revision};
 use filament_peerloop::l2::{Mux, OpenOutcome, serve_stream};
 use filament_peerloop::send::ceremony::{Ceremony, TemporaryBinding, TemporaryRole};
 use serde_json::{Value, json};
@@ -279,9 +279,18 @@ impl Session {
                 bound_snapshot(&payload["snapshot"])?;
                 let snapshot: AgreementSnapshot = serde_json::from_value(payload["snapshot"].clone())?;
                 let signature = signature(&payload)?;
-                let review = match &self.review {
+                let revision = match &self.review {
                     Some(previous) => previous.review_revision(snapshot, signature, crate::identity::now_secs())?,
-                    None => ceremony.review_temporary_offer(snapshot, signature, local, crate::identity::now_secs())?,
+                    None => Revision::Review(ceremony.review_temporary_offer(snapshot, signature, local, crate::identity::now_secs())?),
+                };
+                let review = match revision {
+                    Revision::Review(review) => review,
+                    Revision::Lapsed => {
+                        // Revoke here and stay: the host's end closes the agreement
+                        // and needs this side's receipt.
+                        self.shutdown().await;
+                        return Ok(());
+                    }
                 };
                 self.folder_controls = None;
                 if !review.snapshot().spec.shell { self.terminal = None; }

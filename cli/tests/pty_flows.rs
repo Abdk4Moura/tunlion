@@ -1167,7 +1167,7 @@ fn temporary_shell_expiry_tears_down_the_pty_and_the_agreement() {
     let at = recipient.text().len();
     host.send("1s\r");
     assert!(recipient.wait_for_from(at, "Shared terminal ended", 20), "expiry did not end the PTY:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
-    assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\n{}", tail(&host.text()));
+    assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
     for label in ["temporary-shell-expiry-host", "temporary-shell-expiry-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
         for file in [filament_peerloop::recv::store::DEVICES_FILE, "access/owner-device.pkcs8", "identity/device-cert.json", filament_peerloop::recv::store::ARMED_FILE, "exec.groups"] {

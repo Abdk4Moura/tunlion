@@ -537,7 +537,9 @@ impl AccessDispatch {
         if kind=="access-offer" && self.engine.is_none(){
             if self.ending{return Ok(false);}let snapshot:AgreementSnapshot=serde_json::from_value(payload["snapshot"].clone()).map_err(|_|AccessError::InvalidSpec)?;
             let signature=signature(&payload)?;
-            let review=if let Some(old)=&self.review{old.review_revision(snapshot,signature,self.host.now_secs())?}else{self.connection.ceremony.review_temporary_offer(snapshot,signature,local,self.host.now_secs())?};
+            let revision=if let Some(old)=&self.review{old.review_revision(snapshot,signature,self.host.now_secs())?}else{crate::access::Revision::Review(self.connection.ceremony.review_temporary_offer(snapshot,signature,local,self.host.now_secs())?)};
+            // A lapsed revision ended the agreement: revoke and stay for the host's end.
+            let review=match revision{crate::access::Revision::Review(review)=>review,crate::access::Revision::Lapsed=>{self.ending=true;self.cleanup().await;self.view(AccessPhase::Ending,false,None);return Ok(false);}};
             self.snapshot=Some(review.snapshot().clone());self.review=Some(review);self.view(AccessPhase::Review,false,None);return Ok(false);
         }
         let current=self.snapshot.as_ref().ok_or(AccessError::NotFound)?;

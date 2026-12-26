@@ -1257,7 +1257,7 @@ mod tests {
         let mut stripped = root.clone();
         stripped.spec.shell_as_root = false;
         assert_eq!(review.review_revision(stripped, root_sig, now).err(), Some(AccessError::InvalidProof));
-        let revised = review.review_revision(root, root_sig, now).unwrap();
+        let Ok(crate::access::Revision::Review(revised)) = review.review_revision(root, root_sig, now) else { panic!("an in-time revision is reviewed") };
         assert!(revised.snapshot().spec.shell_as_root, "a signed revision that adds root reaches the guest's review");
     }
 
