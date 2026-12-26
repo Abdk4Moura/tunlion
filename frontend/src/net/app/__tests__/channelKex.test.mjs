@@ -40,6 +40,13 @@ const unhex = (h) => new Uint8Array(Buffer.from(h, 'hex'))
 }
 
 // ---- two ends over an in-memory channel ------------------------------------
+// An open channel whose writes land in `push`.
+function wireChannel(push) {
+  const ch = new EventTarget()
+  ch.readyState = 'open'
+  ch.send = push
+  return ch
+}
 function link({ offererApi = api, answererApi = api, fpsO, fpsA, now } = {}) {
   const wire = { toO: [], toA: [] }
   const out = { o: {}, a: {} }
@@ -48,7 +55,7 @@ function link({ offererApi = api, answererApi = api, fpsO, fpsA, now } = {}) {
   const clearTimer = (i) => { if (timers[i]) timers[i].fn = null }
   const mk = (side, offerer, fps, a) => new ChannelKex({
     api: a, offerer, fps,
-    send: (b) => (offerer ? wire.toA : wire.toO).push(b),
+    channel: wireChannel((b) => (offerer ? wire.toA : wire.toO).push(b)),
     onKeyed: (k) => { out[side].keys = k },
     onRefused: (line) => { out[side].refused = line },
     setTimer, clearTimer,
@@ -140,7 +147,7 @@ check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) 
   const sent = []
   const k = new ChannelKex({
     api, offerer: true, fps: { mine: V.fp_offerer, theirs: V.fp_answerer },
-    send: (b) => sent.push(b), onKeyed: () => {}, onRefused: () => {},
+    channel: wireChannel((b) => sent.push(b)), onKeyed: () => {}, onRefused: () => {},
     setTimer: strictTimer, clearTimer: strictClear,
   })
   let threw = null
@@ -166,7 +173,7 @@ const CLOSED = /the channel closed during the ML-KEM-768 link key exchange/
 function onChannel(channel, offerer) {
   const out = {}
   const k = new ChannelKex({
-    api, offerer, channel, send: (b) => channel.send(b),
+    api, offerer, channel,
     fps: offerer ? { mine: V.fp_offerer, theirs: V.fp_answerer } : { mine: V.fp_answerer, theirs: V.fp_offerer },
     onKeyed: (keys) => { out.keys = keys },
     onRefused: (line) => { out.refused = line },
@@ -210,6 +217,19 @@ function onChannel(channel, offerer) {
   const first = out.refused
   k.onMessage(new Uint8Array(10).buffer)
   check('  and nothing after it changes the verdict', out.refused === first && !out.keys)
+}
+{
+  // An answer due before open waits, and the link keys only once it is sent.
+  const och = new FakeChannel('open')
+  const o = onChannel(och, true)
+  o.k.start()
+  const ach = new FakeChannel('connecting')
+  const a = onChannel(ach, false)
+  a.k.start()
+  a.k.onMessage(och.sent[0].buffer ?? och.sent[0])
+  check('an answer due before open waits, unkeyed', ach.sent.length === 0 && !a.out.keys && !a.out.refused, a.out.refused || '')
+  ach.open()
+  check('  and on open it goes out, then the link keys', ach.sent.length === 1 && !!a.out.keys && !a.out.refused, a.out.refused || '')
 }
 {
   // Closed before it ever opened: the waiting offer is never sent.

@@ -828,7 +828,7 @@ export class PeerLink {
             api,
             offerer: !this.polite, // the impolite side created the channel
             fps,
-            send: (bytes) => channel.send(bytes),
+            channel, // writes follow its real state (open, closing, closed)
             onKeyed: (keys) => this._onKeyed(channel, keys, api.LinkHeartbeat),
             onRefused: (line) => this._refuseLink(line),
           })
