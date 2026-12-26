@@ -5178,6 +5178,15 @@ impl PersistentAccessStore {
         if let Some(held) = pinned_store(config_dir) {
             return Ok(held);
         }
+        // In the daemon, off its loop as on it: the store its decisions use
+        // (its loop's facts, holding every write it made and every change
+        // another process told it of), read without the store's lock. Only
+        // the facts' own refresh reads the disk.
+        if !crate::recv::store::loop_facts::refreshing() {
+            if let Some(held) = crate::recv::store::loop_facts::decision_store(config_dir) {
+                return Ok(held);
+            }
+        }
         type Entry = (SharedFingerprint, Arc<PersistentAccessStore>, u64);
         static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

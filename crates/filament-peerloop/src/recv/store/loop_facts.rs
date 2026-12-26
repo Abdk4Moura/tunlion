@@ -62,6 +62,31 @@ impl Facts {
     }
 }
 
+thread_local! {
+    static REFRESHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread is building the facts from the disk: every read it makes
+/// goes to the disk, never to the facts it is replacing.
+pub(crate) fn refreshing() -> bool {
+    REFRESHING.with(|r| r.get())
+}
+
+struct Refreshing(bool);
+
+impl Refreshing {
+    fn begin() -> Self {
+        Refreshing(REFRESHING.with(|r| r.replace(true)))
+    }
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        let was = self.0;
+        REFRESHING.with(|r| r.set(was));
+    }
+}
+
 /// The store facts one daemon loop reads.
 #[derive(Default)]
 pub struct LoopFacts {
@@ -102,6 +127,7 @@ impl LoopFacts {
     /// refresh it is a few stats.
     pub fn refresh(&self) {
         crate::test_hooks::latmark("FACTS-REFRESH");
+        let _reading = Refreshing::begin();
         let files: Vec<PathBuf> = self.files.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let stores: Vec<PathBuf> = self.stores.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         let mut next = Facts::default();
