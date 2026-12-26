@@ -48,12 +48,17 @@ def serve(labels):
 
 def snapshot(s: m.State):
     return {
-        "devices": {l: {"hist": d.hist, "name": d.name, "online": d.online} for l, d in s.devs},
+        "devices": {l: {"hist": d.hist, "was": d.was, "name": d.name, "online": d.online} for l, d in s.devs},
         "grants": sorted(map(list, s.grants)),
         "partition": sorted(s.partition),
         # A signed change some online member has not heard yet (made across a
         # partition): the devices' stores differ until a link carries it.
         "unheard": not m.heard_alike(s),
+        # The removals the running stores hold: a device removed on a device
+        # that is now cut off or offline is, in every store that has not heard
+        # of it, what it was before (with "unheard" false the online members'
+        # stores agree).
+        "removed_heard": m.removals_heard(s),
     }
 
 
