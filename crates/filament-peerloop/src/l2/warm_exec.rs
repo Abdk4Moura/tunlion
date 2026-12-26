@@ -223,6 +223,11 @@ async fn run_warm_exec(
             return;
         }
         Ack::Failed(why) => {
+            // Release the streams first: on a starved link the close below
+            // waits out its send bound, and streams held meanwhile count
+            // against the link's cap, refusing the peer's own opens.
+            mux.drop_stream(sid).await;
+            mux.drop_stream(err_sid).await;
             // The open MAY have been served even though its answer was lost.
             // Tell the peer to end whatever it started before reporting the
             // failure; there is no second link and no replay.
@@ -233,8 +238,6 @@ async fn run_warm_exec(
                     "err": "the initiator lost the exec open answer",
                 }))
                 .await;
-            mux.drop_stream(sid).await;
-            mux.drop_stream(err_sid).await;
             log.debug(&format!(
                 "warm-exec to '{peer}' failed before the ack: {why}"
             ));
@@ -839,6 +842,34 @@ mod tests {
             sites += prod.matches("hold_or_answer_miss(").count();
         }
         assert_eq!(sites, 3, "exec, pty and send each take the one decision");
+    }
+
+    /// Every exit of the warm exec before its session releases both of its
+    /// streams before anything else awaits the link. The lost-answer exit
+    /// sent its best-effort `l2-close` first, and on a starved link that send
+    /// waits out its bound: at 64 kbit/s (slow-link run 19, relayed) probe
+    /// execs failed before the ack about once a second while each still held
+    /// its two streams, the link's eight were taken by execs already given
+    /// up, and the peer's own exec was refused "too many streams".
+    #[test]
+    fn every_early_exit_releases_its_streams_before_awaiting_the_link() {
+        let (_, text) = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src/l2"])
+            .into_iter()
+            .find(|(rel, _)| rel.ends_with("l2/warm_exec.rs"))
+            .expect("warm_exec.rs is scanned");
+        let prod = tunlion_source_scan::production(&text);
+        let body = prod.split("async fn run_warm_exec(").nth(1).expect("run_warm_exec");
+        let body = body.split("let sock = match ends").next().expect("the early exits");
+        // Each exit: the text from a branch's start to its `return;`.
+        // The open's own send is what the streams are for; every other
+        // exit releases them before it awaits the link.
+        for exit in body.split("return;").filter(|e| e.contains("mux.drop_stream(sid)") && !e.contains("send_control(&open)")) {
+            let tail = exit.rsplit("=>").next().unwrap_or(exit);
+            let drop_at = tail.find("mux.drop_stream(sid)").expect("dropped");
+            if let Some(send_at) = tail.find(".send_control(") {
+                assert!(send_at > drop_at, "an early exit awaits the link before releasing its streams:\n{}", tail.trim());
+            }
+        }
     }
 
     /// The exec keeps no liveness timer of its own beside the link verdict.
