@@ -22,14 +22,15 @@
 #   T4 punch cost: a cold send to an open (direct) peer is not slower with
 #                  hole-punching on (the default) than off: the offer's STUN
 #                  never holds it up (median of 3 each, within 250 ms).
-#   U1 upgrade   : two daemons linked over the relay while direct is blocked
-#                  (TUNLION_DIRECT_TEST_BLOCK=file:..., punching off); a large
-#                  send runs over that link; direct is unblocked; the link must
-#                  be upgraded to direct within 30 s, make before break, while
-#                  the send is still running, and the send completes byte-exact
-#                  with no cut and no resume: it moves to the direct link at a
-#                  frame boundary (crate::handoff), and neither end releases the
-#                  relay while a send still rides it.
+#   U1 direct    : two daemons' session born over the relay while direct is
+#                  blocked (TUNLION_DIRECT_TEST_BLOCK=file:..., which blocks the
+#                  race's direct candidates and the session's own direct path,
+#                  punching off); a large send runs over it; direct is
+#                  unblocked: the session gains a direct path within 5 s while
+#                  the send is still running (owner decision 7: never a new
+#                  link for a path), the same session throughout (no link built
+#                  or proven after the unblock, one link from first to last),
+#                  and the send completes byte-exact with no cut and no resume.
 #   R5 loss      : two daemons on the relay (direct blocked), a send riding
 #                  their link; the TURN server goes away mid-send and comes
 #                  back: the end whose allocation the link rides notices within
@@ -42,14 +43,17 @@
 #                  how a link one end dropped is re-established.
 #   R4 rotation  : the same, with 8 s TURN credentials: each allocation is
 #                  replaced at 80 % of its credential's life, make before
-#                  break: the link moves onto the fresh allocation mid-send with
-#                  no cut and no resume, and the old allocation is released.
-#   L1 relink    : two daemons linked; one end loses the link while the
-#                  other cannot say so (boxb's daemon is stopped until boxa's
-#                  verdict is Down and boxa drops it), then boxb resumes: the
-#                  pair is linked again within 5 s (a few round trips plus the
-#                  dial), not at the next warm-hold tick. Whoever dials, the
-#                  other end answers at once.
+#                  break: the session's relay path moves to the fresh
+#                  allocation mid-send (its end hears the peer there and only
+#                  then lets go of the old one), the old allocation is
+#                  released, the send stays on the relay on one session (no
+#                  direct path, no link built), with no cut and no resume.
+#   L1 one-sided : two daemons linked; one end hears nothing on any path
+#                  while the other cannot say so (boxb's daemon is stopped until
+#                  boxa reads the session Unreachable: paused, never ended, owner
+#                  decision 1), then boxb resumes: the session is usable again
+#                  within 5 s (both ends read it Up and keep it Up 3 s), with no
+#                  new link on either end and boxa's one link the one it had.
 #   T3 beside    : the relay races beside rung 1 instead of after it, so a
 #                  relayed cold send (direct blocked) costs the direct one plus
 #                  the relay's own setup and the race's relay grace (250 ms,
@@ -177,7 +181,7 @@ else
   grep -h "DIRECT-\|route\|HOLEPUNCH\|punch" "$WORK/p1-send.log" | head -20
 fi
 
-say "U1: a relayed link upgrades to direct when direct appears, mid-transfer"
+say "U1: a relayed session gains a direct path when direct appears, mid-transfer"
 BLOCK="$WORK/direct-blocked"; touch "$BLOCK"
 # 2 GB: long enough on loopback (about 80 MB/s through the fixture) to be in
 # flight across the first probe, the verify window and the switch.
@@ -219,38 +223,61 @@ wait_line2() {
   exec {tfd}<&-
   return $rc
 }
+# The bound: a relayed session challenges the direct addresses its peer
+# announced at every probe round (path_socket PROBE_EVERY, 2 s) while it has
+# no trusted direct path, so the first round after the unblock validates one;
+# 5 s is two rounds and the round trips. The old 30 s bound measured the
+# upgrade prober's cadence and verify window, both deleted.
+U1_BOUND_MS=5000
 # The daemons link to each other over the relay; the send then rides boxa's
-# daemon link (the warm path), the link the daemons' prober upgrades.
-U1_RELAYED=no
-wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb".*route=relay via' 30 && U1_RELAYED=yes
+# daemon link (the warm path), the session that gains the direct path.
+U1_RELAYED=no; U1_PID=""
+if wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb".*route=relay via' 30; then
+  U1_RELAYED=yes
+  U1_PID=$(tail -n +"$((LA + 1))" "$DA/daemon.log" | grep -m1 'verdict Proving -> Up.*name="boxb".*route=relay via' | sed -n 's/.* pid=\([^ ]*\) .*/\1/p')
+fi
 # shellcheck disable=SC2086
 env TUNLION_CONFIG_DIR="$DA" $UENV timeout 240 "$BIN" -v send "$HUGE" --to boxb --server "$SERVER" >"$WORK/u1-send.log" 2>&1 &
 U1_SEND=$!; FIX_PIDS+=("$U1_SEND")
 touch "$WORK/u1-send.log"
 wait_line "$WORK/u1-send.log" 1 'warm' 10 || true
+# Until now the block held the session's direct path too (a relayed
+# session's own socket, path_socket::UdpSocket::learned_only): it rode the
+# relay alone. From here on, everything the daemons log is after the unblock.
+LA_U=$(wc -l <"$DA/daemon.log"); LB_U=$(wc -l <"$DB/daemon.log")
+U1_DIRECT_BEFORE=$(dlogs | grep -c 'path: peer .* now on Direct' || true)
 rm -f "$BLOCK"; U0=$(date +%s%N)
 U1_UP=""; U1_RUNNING=no
-if wait_line "$DA/daemon.log" "$((LA + 1))" 'upgraded back to a direct path' 30; then
+# The session gains the direct path: boxa's path socket validates a direct
+# address boxb announced and sends on it (design 6.3, step 4).
+if wait_line "$DA/daemon.log" "$((LA_U + 1))" 'path: peer .* now on Direct' 30; then
   U1_UP=$(( ($(date +%s%N) - U0) / 1000000 ))
   kill -0 "$U1_SEND" 2>/dev/null && U1_RUNNING=yes
 fi
 wait "$U1_SEND"; U1_RC=$?
 U1_WARM=$(grep -q "no warm link" "$WORK/u1-send.log" && echo no || echo yes)
-# What the switch did to the transfer: it must move at a frame boundary, with
-# no cut (the warm link dying, the send interrupted) and no resume.
+# What the path change did to the transfer: nothing the send can see, no cut
+# (the warm link dying, the send interrupted) and no resume.
 U1_CUT=no
 if grep "interrupted\|resuming at\|warm link ended\|warm link died" "$WORK/u1-send.log" >/dev/null \
    || dlogs | grep "warm-send to 'boxb' ended (the warm link died" >/dev/null; then U1_CUT=yes; fi
-U1_MOVED=$(dlogs | grep -c "WARM-HANDOFF.*outcome=Moved" || true)
-echo "  the transfer across the switch: cut or resumed: $U1_CUT; moved at a frame boundary: ${U1_MOVED}x"
+# The same session throughout: no link built or proven after the unblock (a
+# DIRECT-CONNECT, a new link's verdict) on either end, and boxa's verdicts
+# for boxb name one link from first to last.
+U1_NEW=$( { tail -n +"$((LA_U + 1))" "$DA/daemon.log"; tail -n +"$((LB_U + 1))" "$DB/daemon.log"; } | grep -c 'DIRECT-CONNECT ok\|verdict new -> Proving' || true)
+U1_PIDS=$(tail -n +"$((LA + 1))" "$DA/daemon.log" | grep 'link verdict .*name="boxb"' | sed -n 's/.* pid=\([^ ]*\) .*/\1/p' | sort -u | tr '\n' ' ')
+U1_SAME=no
+[ -n "$U1_PID" ] && [ "$U1_PIDS" = "$U1_PID " ] && [ "$U1_NEW" -eq 0 ] && U1_SAME=yes
+echo "  the transfer across the path change: cut or resumed: $U1_CUT; links built after it: $U1_NEW; boxa's links to boxb: ${U1_PIDS:-none}"
 grep -h "interrupted\|resuming at" "$WORK/u1-send.log" | head -2 | sed 's/^/    send: /'
-echo "  relayed first: $U1_RELAYED; send on the daemon link: $U1_WARM; upgraded ${U1_UP:-never} ms after direct opened; send still running then: $U1_RUNNING; send rc=$U1_RC"
-if [ "$U1_RELAYED" = yes ] && [ "$U1_WARM" = yes ] && [ -n "$U1_UP" ] && [ "$U1_UP" -le 30000 ] && [ "$U1_RUNNING" = yes ] \
+echo "  relayed first: $U1_RELAYED (direct before the unblock: ${U1_DIRECT_BEFORE}x); send on the daemon link: $U1_WARM; direct path ${U1_UP:-never} ms after direct opened; send still running then: $U1_RUNNING; send rc=$U1_RC"
+if [ "$U1_RELAYED" = yes ] && [ "$U1_DIRECT_BEFORE" -eq 0 ] && [ "$U1_WARM" = yes ] && [ -n "$U1_UP" ] && [ "$U1_UP" -le "$U1_BOUND_MS" ] \
+   && [ "$U1_RUNNING" = yes ] && [ "$U1_SAME" = yes ] \
    && [ "$U1_CUT" = no ] && [ "$U1_RC" -eq 0 ] && [ -f "$WORK/u1drop/huge.bin" ] && [ "$(hashof "$WORK/u1drop/huge.bin")" = "$H_HUGE" ]; then
-  ok "U1 relayed link upgraded to direct in ${U1_UP} ms mid-transfer, no cut, byte-exact"
+  ok "U1 the session gained a direct path in ${U1_UP} ms mid-transfer, the same session throughout, byte-exact"
 else
-  bad "U1 relayed link did not upgrade to direct mid-transfer"
-  dlogs | grep -h "UPGRADE\|upgraded\|DIRECT-CONNECT\|DIRECT-BLOCKED" | tail -12
+  bad "U1 the session did not gain a direct path mid-transfer"
+  dlogs | grep -h "path: peer\|DIRECT-CONNECT\|DIRECT-BLOCKED\|link verdict" | tail -16
 fi
 env TUNLION_CONFIG_DIR="$DA" "$BIN" down --yes >>"$WORK/u1-upA.log" 2>&1
 env TUNLION_CONFIG_DIR="$DB" "$BIN" down --yes >>"$WORK/u1-upB.log" 2>&1
@@ -315,25 +342,30 @@ else
 fi
 
 
-say "L1: a link one end lost is linked again within 5 s"
+say "L1: a one-sided path loss leaves the session usable within 5 s, with no new link"
 mkdir -p "$WORK/l1drop" "$WORK/l1Adrop"
 LA=$(wc -l <"$DA/daemon.log" 2>/dev/null || echo 0); LB=$(wc -l <"$DB/daemon.log" 2>/dev/null || echo 0)
 env TUNLION_CONFIG_DIR="$DB" TUNLION_LOG=debug TUNLION_TRANSPORTS=direct,relay "$BIN" up --detach --dir "$WORK/l1drop" --server "$SERVER" >"$WORK/l1-upB.log" 2>&1
 env TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug TUNLION_TRANSPORTS=direct,relay "$BIN" up --detach --dir "$WORK/l1Adrop" --server "$SERVER" >"$WORK/l1-upA.log" 2>&1
-L1_UP=no; L1_DOWN=no; L1_MS=""
-wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb"' 30 && L1_UP=yes
+L1_UP=no; L1_PAUSED=no; L1_MS=""; L1_PID=""
+if wait_line "$DA/daemon.log" "$((LA + 1))" 'verdict Proving -> Up.*name="boxb"' 30; then
+  L1_UP=yes
+  L1_PID=$(tail -n +"$((LA + 1))" "$DA/daemon.log" | grep -m1 'verdict Proving -> Up.*name="boxb"' | sed -n 's/.* pid=\([^ ]*\) .*/\1/p')
+fi
 BPID=$(cat "$DB/up.pid" 2>/dev/null)
 if [ "$L1_UP" = yes ] && [ -n "$BPID" ]; then
-  LA1=$(wc -l <"$DA/daemon.log")
+  LA1=$(wc -l <"$DA/daemon.log"); LB1=$(wc -l <"$DB/daemon.log")
   kill -STOP "$BPID"
-  # boxa alone decides the link is gone and drops it.
-  wait_line "$DA/daemon.log" "$((LA1 + 1))" 'verdict .*-> Down.*name="boxb"' 30 && L1_DOWN=yes
+  # boxa alone hears nothing on any path: it reads the session Unreachable,
+  # which pauses it and never ends it (owner decision 1: a frozen daemon is
+  # a running one). boxb cannot say anything meanwhile.
+  wait_line "$DA/daemon.log" "$((LA1 + 1))" 'verdict .*-> Unreachable.*name="boxb"' 30 && L1_PAUSED=yes
   LA2=$(wc -l <"$DA/daemon.log"); LB2=$(wc -l <"$DB/daemon.log")
   kill -CONT "$BPID"; L0=$(date +%s%N)
-  # Linked again = each end's latest verdict for the other is Up, and no
-  # verdict leaves Up for 3 s after: a link that comes up and dies at once (a
-  # glare loser, a stale connection) is not a re-link. Both logs are read as
-  # they are written, under one 60 s bound.
+  # Usable again = each end's latest verdict for the other is Up, and no
+  # verdict leaves Up for 3 s after: a session that answers and goes silent
+  # at once is not usable. Both logs are read as they are written, under one
+  # 60 s bound.
   L1_MS=$(
     exec {tfd}< <(exec timeout 60 bash -c 'tail -n "+$1" -F "$2" 2>/dev/null & tail -n "+$3" -F "$4" 2>/dev/null & wait' _ \
       "$((LA2 + 1))" "$DA/daemon.log" "$((LB2 + 1))" "$DB/daemon.log")
@@ -365,11 +397,20 @@ if [ "$L1_UP" = yes ] && [ -n "$BPID" ]; then
     exec {tfd}<&-
   )
 fi
-echo "  linked: $L1_UP; boxa dropped the link alone: $L1_DOWN; linked again ${L1_MS:-never} ms after boxb resumed"
-if [ "$L1_UP" = yes ] && [ "$L1_DOWN" = yes ] && [ -n "$L1_MS" ] && [ "$L1_MS" -le 5000 ]; then
-  ok "L1 a one-sided link loss relinked in ${L1_MS} ms"
+# The same session: no link built or proven by either end from the stop on (a
+# DIRECT-CONNECT, a new link's verdict), and boxa's verdicts for boxb name
+# the one link it had before.
+L1_NEW=""; L1_PIDS=""; L1_SAME=no
+if [ -n "${LA1:-}" ]; then
+  L1_NEW=$( { tail -n +"$((LA1 + 1))" "$DA/daemon.log"; tail -n +"$((LB1 + 1))" "$DB/daemon.log"; } | grep -c 'DIRECT-CONNECT ok\|verdict new -> Proving' || true)
+  L1_PIDS=$(tail -n +"$((LA + 1))" "$DA/daemon.log" | grep 'link verdict .*name="boxb"' | sed -n 's/.* pid=\([^ ]*\) .*/\1/p' | sort -u | tr '\n' ' ')
+  [ -n "$L1_PID" ] && [ "$L1_PIDS" = "$L1_PID " ] && [ "$L1_NEW" -eq 0 ] && L1_SAME=yes
+fi
+echo "  linked: $L1_UP; boxa alone read the session unreachable (paused): $L1_PAUSED; usable again ${L1_MS:-never} ms after boxb resumed; links built from the stop on: ${L1_NEW:-?}; boxa's links to boxb: ${L1_PIDS:-none}"
+if [ "$L1_UP" = yes ] && [ "$L1_PAUSED" = yes ] && [ -n "$L1_MS" ] && [ "$L1_MS" -le 5000 ] && [ "$L1_SAME" = yes ]; then
+  ok "L1 a one-sided path loss left the session usable in ${L1_MS} ms, no new link"
 else
-  bad "L1 a one-sided link loss was not relinked within 5 s"
+  bad "L1 a one-sided path loss did not leave the session usable within 5 s with no new link"
   tail -n +"$((LA + 1))" "$DA/daemon.log" | grep "verdict\|buffering\|warm-hold\|DIRECT-CONNECT\|redial" | tail -10
   tail -n +"$((LB + 1))" "$DB/daemon.log" | grep "verdict\|buffering\|warm-hold\|DIRECT-CONNECT\|redial" | tail -10
 fi
@@ -449,7 +490,7 @@ else
 fi
 relay_session_end r5
 
-say "R4: allocations rotate before their credentials expire, mid-send, with no cut"
+say "R4: an allocation rotates mid-send; the session's relay path moves to the new one"
 backend_stop "${BACKEND_PID:-}"
 # 8 s credentials: each allocation rotates about 6.4 s after it is made, so
 # the move (a relay-only race plus the 2.5 s verify window) lands well inside
@@ -457,21 +498,37 @@ backend_stop "${BACKEND_PID:-}"
 # each later rotation.
 FIL_TURN_TTL=8 start_backend
 relay_session r4
-R4_ROT=no; R4_MOVED=no; R4_REL=no
-wait_line "$DA/daemon.log" "$((LA + 1))" 'relay allocation rotated' 40 && R4_ROT=yes
-wait_line "$DA/daemon.log" "$((LA + 1))" 'moved onto a fresh relay allocation' 30 && R4_MOVED=yes
-R4_RUNNING=no; kill -0 "$CELL_SEND" 2>/dev/null && R4_RUNNING=yes
-wait_line "$DA/daemon.log" "$((LA + 1))" 'relay allocation .* released' 60 && R4_REL=yes
+R4_ROT=no; R4_MOVED=no; R4_REL=no; R4_RUNNING=no; R4_NEW=""
+LS_A=$(wc -l <"$DA/daemon.log"); LS_B=$(wc -l <"$DB/daemon.log")
+# Either end's allocation rotates (the first made is the first due): the
+# rotated line names the fresh allocation's relayed address.
+if wait_line2 "$DA/daemon.log" "$((LA + 1))" "$DB/daemon.log" "$((LB + 1))" 'relay allocation rotated' 40; then
+  R4_ROT=yes
+  R4_NEW=$( { tail -n +"$((LA + 1))" "$DA/daemon.log"; tail -n +"$((LB + 1))" "$DB/daemon.log"; } | grep -m1 'relay allocation rotated' | sed -n 's/.* -> \([^ ]*\)$/\1/p')
+fi
+# The session's relay path moved: the rotating end hears the peer on the
+# fresh allocation (the peer learned its new relayed address and sends
+# there), under the same connection, and only then lets go of the old one.
+if [ -n "$R4_NEW" ] && wait_line2 "$DA/daemon.log" "$((LA + 1))" "$DB/daemon.log" "$((LB + 1))" "path: peer [^ ]+ heard on our relay allocation ${R4_NEW};" 30; then
+  R4_MOVED=yes
+  kill -0 "$CELL_SEND" 2>/dev/null && R4_RUNNING=yes
+fi
+wait_line2 "$DA/daemon.log" "$((LA + 1))" "$DB/daemon.log" "$((LB + 1))" 'relay allocation .* released' 60 && R4_REL=yes
 wait "$CELL_SEND"; R4_RC=$?
 R4_CUT=$(cut_or_resumed r4)
-echo "  rotated: $R4_ROT; link moved: $R4_MOVED (send still running: $R4_RUNNING); old allocation released: $R4_REL; send rc=$R4_RC; cut or resumed: $R4_CUT"
+# The send rode the relay (the block held the direct path), on one session:
+# no direct path, and no link built or proven after the send started.
+R4_DIRECT=$( { tail -n +"$((LA + 1))" "$DA/daemon.log"; tail -n +"$((LB + 1))" "$DB/daemon.log"; } | grep -c 'path: peer .* now on Direct' || true)
+R4_LINKS=$( { tail -n +"$((LS_A + 1))" "$DA/daemon.log"; tail -n +"$((LS_B + 1))" "$DB/daemon.log"; } | grep -c 'DIRECT-CONNECT ok\|verdict new -> Proving' || true)
+echo "  rotated: $R4_ROT (to ${R4_NEW:-none}); the session's relay path moved to it: $R4_MOVED (send still running: $R4_RUNNING); old allocation released: $R4_REL; send rc=$R4_RC; cut or resumed: $R4_CUT; direct paths: $R4_DIRECT; links built during the send: $R4_LINKS"
 if [ "$R4_ROT" = yes ] && [ "$R4_MOVED" = yes ] && [ "$R4_RUNNING" = yes ] && [ "$R4_REL" = yes ] \
+   && [ "$R4_DIRECT" -eq 0 ] && [ "$R4_LINKS" -eq 0 ] \
    && [ "$R4_CUT" = no ] && [ "$R4_RC" -eq 0 ] \
    && [ -f "$WORK/r4drop/huge.bin" ] && [ "$(hashof "$WORK/r4drop/huge.bin")" = "$H_HUGE" ]; then
-  ok "R4 allocation rotated mid-send, link moved, no cut, byte-exact"
+  ok "R4 allocation rotated mid-send, the session's relay path moved to it, no cut, byte-exact"
 else
-  bad "R4 allocation rotation"
-  tail -n +"$((LA + 1))" "$DA/daemon.log" | grep "relay allocation\|RELAY-\|moved\|DIRECT-CONNECT" | tail -12
+  bad "R4 the session's relay path did not move to the rotated allocation"
+  { tail -n +"$((LA + 1))" "$DA/daemon.log"; tail -n +"$((LB + 1))" "$DB/daemon.log"; } | grep "relay allocation\|path: peer\|DIRECT-CONNECT" | tail -16
 fi
 relay_session_end r4
 rm -f "$HUGE"
