@@ -2855,7 +2855,7 @@ checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 [[package]]
 name = "quinn"
 version = "0.11.11"
-source = "git+https://github.com/Abdk4Moura/quinn?rev=716e176b661e6c149e8e9403c48193e6473f67e9#716e176b661e6c149e8e9403c48193e6473f67e9"
+source = "git+https://github.com/Abdk4Moura/quinn?rev=b961d8599812fb8fe2d03b634a2ebcd13f27b6bf#b961d8599812fb8fe2d03b634a2ebcd13f27b6bf"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2874,7 +2874,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.15"
-source = "git+https://github.com/Abdk4Moura/quinn?rev=716e176b661e6c149e8e9403c48193e6473f67e9#716e176b661e6c149e8e9403c48193e6473f67e9"
+source = "git+https://github.com/Abdk4Moura/quinn?rev=b961d8599812fb8fe2d03b634a2ebcd13f27b6bf#b961d8599812fb8fe2d03b634a2ebcd13f27b6bf"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -2895,7 +2895,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.14"
-source = "git+https://github.com/Abdk4Moura/quinn?rev=716e176b661e6c149e8e9403c48193e6473f67e9#716e176b661e6c149e8e9403c48193e6473f67e9"
+source = "git+https://github.com/Abdk4Moura/quinn?rev=b961d8599812fb8fe2d03b634a2ebcd13f27b6bf#b961d8599812fb8fe2d03b634a2ebcd13f27b6bf"
 dependencies = [
  "cfg_aliases",
  "libc",
