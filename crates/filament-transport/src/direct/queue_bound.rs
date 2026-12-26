@@ -180,6 +180,9 @@ struct Window {
     bound: Option<u64>,
     /// The last verdict was `Within`: the bound may grow.
     growing: bool,
+    /// When the window was last cut for a loss (the bound's cut or
+    /// CUBIC's): a loss of a packet sent before it is part of that loss.
+    recovery: Option<Instant>,
 }
 
 /// CUBIC's loss response (its beta), for a loss while the bound is the window.
@@ -364,12 +367,22 @@ impl Controller for QueueBounded {
         let cubic = self.cubic.window();
         let min_window = self.queue().min_window();
         if let Some(b) = self.window.bound.as_mut().filter(|b| **b < cubic && !is_persistent_congestion) {
+            // One response per recovery, as CUBIC's (RFC 9002 7.3.2): a
+            // packet sent before the last cut was in the flight that cut
+            // answered.
+            if self.window.recovery.is_some_and(|r| sent <= r) {
+                return;
+            }
             *b = (*b * LOSS_BETA_NUM / LOSS_BETA_DEN).max(min_window);
+            self.window.recovery = Some(now);
             return;
         }
         self.cubic.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
-        let cubic = self.cubic.window();
-        self.window.release_if_loose(cubic);
+        let after = self.cubic.window();
+        if after < cubic {
+            self.window.recovery = Some(now);
+        }
+        self.window.release_if_loose(after);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -494,6 +507,29 @@ mod tests {
         assert_eq!(base.get(), Some(MS(205)));
         base.note(MS(190));
         assert_eq!(base.get(), Some(MS(190)));
+    }
+
+    /// One loss response per recovery, as CUBIC's (RFC 9002 7.3.2): while
+    /// the bound is the window, a loss of a packet sent before the bound's
+    /// last cut belongs to the loss that cut it and cuts nothing more. A
+    /// second cut for it replaced the copy quinn keeps to undo the first,
+    /// and when the losses proved to be reordering the first cut stood
+    /// (relay::throughput_tests, the reordering legs: 6 cuts, 5 undone).
+    #[test]
+    fn a_loss_sent_before_the_bounds_last_cut_cuts_nothing_more() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + MS(ms);
+        let mut c = QueueBounded::new(Box::new(Cubic::new(Arc::new(CubicConfig::default()), t0, 1200)), 1200);
+        c.window.bound = Some(10_000);
+        assert!(c.window.binding(c.cubic.window()), "the bound is the window");
+        // Two packets of one flight, sent 5 and 6 ms in, declared lost apart.
+        c.on_congestion_event(at(300), at(5), false, 1200);
+        assert_eq!(c.window(), 7_000, "the first loss cuts the bound");
+        c.on_congestion_event(at(320), at(6), false, 1200);
+        assert_eq!(c.window(), 7_000, "a loss sent before that cut is part of it");
+        // A packet sent after the cut, lost: a new loss, a new cut.
+        c.on_congestion_event(at(600), at(310), false, 1200);
+        assert_eq!(c.window(), 4_900);
     }
 
     #[test]
