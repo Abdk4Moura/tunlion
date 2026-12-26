@@ -347,7 +347,9 @@ impl Conn {
     }
 
     /// The one reconnect attempt toward each new presence of `pid`'s device
-    /// not yet tried: a direct dial with the session's binding.
+    /// not yet tried: a direct dial with the session's binding, the way the
+    /// session was made (`redial_direct`: a pairing's secret, or a fleet
+    /// member's rendezvous secret, which no pairing record holds).
     pub(crate) async fn reconnect_once(&mut self, pid: &str) {
         let Some(uid) = self.links.get(pid).and_then(|l| l.uid.clone()) else { return };
         let binding = self.links.get(pid).and_then(|l| l.expected_secret.clone());
@@ -360,9 +362,9 @@ impl Conn {
             .collect();
         for other in untried {
             self.builds.reconnects_tried.insert(other.clone());
-            if let Some((name, secret)) = binding.clone() {
-                self.note_binding(&other, (name, secret.clone()));
-                self.start_direct(&other, &secret).await;
+            if let Some(binding) = binding.clone() {
+                self.note_binding(&other, binding.clone());
+                self.redial_direct(&other, &binding).await;
             }
         }
     }

@@ -12140,6 +12140,39 @@ async fn a_cli_pairs_establishment_opens_no_webrtc_link() {
     );
 }
 
+/// A fleet member's daemon whose address changed (slow-link gate S2 at
+/// 64 kbit/s: m2 rebound during a bulk) reconnects to signaling under a new
+/// sid, and its old sid leaves; behind the bulk the session reads
+/// Unreachable. The one reconnect attempt toward the new presence must dial
+/// it the way the session was made. It called `start_direct` with the
+/// session's binding, a fleet member's rendezvous secret that no pairing
+/// record holds, so nothing was dialled ("no record holds the pair secret
+/// ... not dialed"), the attempt counted as failed, and the session to a
+/// running daemon ended (owner decision 1); m1 held no link to m2 for two
+/// minutes.
+#[tokio::test]
+async fn a_fleet_members_reconnect_dials_the_fleet_way() {
+    use crate::resilience::Successor;
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    conn.direct_ok = true;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session = Rec::new("session", &log);
+    session.durable.store(true, Ordering::Relaxed);
+    let mut l = linked_direct("sid-old", "m2", "uid-m2", session.clone());
+    l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.into(), "fleet-rv".into()));
+    conn.links.insert("sid-old".into(), l);
+    conn.observe_heartbeats();
+    conn.on_known_peer_left(&json!({ "id": "sid-old" }));
+    conn.roster.insert("sid-new".into(), json!({ "id": "sid-new", "uid": "uid-m2", "name": "m2" }));
+    assert_eq!(conn.session_successor("sid-old"), Successor::Dialing);
+    conn.reconnect_once("sid-old").await;
+    assert!(
+        conn.direct_pending.contains_key("sid-new"),
+        "the reconnect to a fleet member's new presence dialled nothing"
+    );
+    assert_eq!(conn.session_successor("sid-old"), Successor::Dialing, "a dial in flight is not a failure");
+}
+
 /// A killed daemon's sid leaves signaling while its session still reads Up
 /// (the server sees the socket close at once; the session goes silent a few
 /// seconds later). The departure was recorded only for a link that did not
