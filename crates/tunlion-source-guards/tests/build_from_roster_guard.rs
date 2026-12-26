@@ -8,7 +8,7 @@
 //!   the ladder (`on_retry_due`, builds.rs). A rung either rebuilds or ends.
 
 /// The bare stand-in for a roster entry that the relay-committed rebuild was
-/// made from. Adopting a direct transport that already answered
+/// made from (that rebuild is gone, owner decision 7). Adopting a direct transport that already answered
 /// (`adopt_direct`) is not a build toward an absent sid, and keeps its form.
 const BARE_BUILD_INFO: &str = "json!({ \"id\": pid, \"name\": name })";
 
@@ -43,9 +43,13 @@ fn loop_builds_come_from_the_roster_and_a_declined_rung_ends_its_ladder() {
         !start.contains(BARE_BUILD_INFO),
         "start_direct_inner builds from a bare {{id, name}}: use Conn::roster_info_to_build"
     );
+    // The relay-committed rebuild that built a WebRTC link from
+    // start_direct_inner is gone (owner decision 7: a relayed path is never
+    // a new link), so a direct dial builds no link toward a pid at all, from
+    // any entry.
     assert!(
-        start.contains("let Some(info) = self.roster_info_to_build(pid) else {"),
-        "the relay-committed rebuild in start_direct_inner must take its entry from roster_info_to_build"
+        !start.contains("self.establish_as("),
+        "start_direct_inner builds a link itself: a build toward a pid takes its entry from roster_info_to_build"
     );
     let conn = tunlion_source_scan::workspace_read("crates/filament-peerloop/src/conn.rs");
     assert!(

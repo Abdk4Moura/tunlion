@@ -396,7 +396,6 @@ pub async fn drive(
         request.uid.clone(),
         request.relay,
         None,
-        false,
         direct::direct_enabled(),
         ports.log.clone(),
         ports.host.clone(),
@@ -635,7 +634,7 @@ async fn drive_over(
         // code receiver.
         for (pid, info, (name, secret)) in conn.expired_direct() {
             conn.note_binding(&pid, (name.clone(), secret.clone()));
-            conn.establish_as(info, None).await.map_err(|error| {
+            conn.direct_fallback(&pid, info, (name.clone(), secret.clone())).await.map_err(|error| {
                 SendFailure::engine(format!(
                     "direct fallback establish failed for {pid}: {error}"
                 ))
@@ -1047,8 +1046,8 @@ async fn drive_over(
             Ev::DirectWorkersReady(pid, workers, primary_source) => {
                 conn.accept_workers_ready(&pid, workers, primary_source);
             }
-            Ev::DirectUpgradeReady(pid, t, route) => {
-                conn.stash_upgrade_standby(&pid, t, route);
+            Ev::DirectPromoteReady(pid, t, route) => {
+                conn.stash_promote_standby(&pid, t, route);
             }
             Ev::ChannelReady(pid, t) => {
                 conn.mark_ready(&pid, &t, false);

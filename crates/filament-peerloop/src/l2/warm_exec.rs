@@ -764,7 +764,7 @@ fn link_ended_for_exec(board: &crate::conn::VerdictBoard, pid: &str, transport_d
     }
     board.lost(pid).then(|| crate::link_end::End::LinkDied {
         when: "during exec".into(),
-        cause: Some("the link's liveness verdict is down".into()),
+        cause: Some("the device is unreachable: its session ended".into()),
     })
 }
 

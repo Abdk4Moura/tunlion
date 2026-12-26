@@ -35,6 +35,15 @@ impl PassGap {
     }
 }
 
+/// THE decision whether a link verdict asks for a new link: Suspect and
+/// Down do on a browser's link (a candidate beside it, then a redial); a CLI
+/// peer's durable session never does, its paths are repaired under it by
+/// the path socket (docs/design/durable-peer-session.md 6.5: no
+/// redial_for_verdict for CLI peers).
+pub(crate) fn verdict_redials(verdict: Liveness, durable: bool) -> bool {
+    !durable && matches!(verdict, Liveness::Suspect | Liveness::Down)
+}
+
 /// The link verdicts as the receive loop last said them, for the tasks that
 /// ride a link detached from the loop (a warm exec session). One writer (the
 /// loop, each pass), many readers; a reader never judges liveness by a timer
@@ -188,9 +197,8 @@ impl Conn {
     }
 
     /// Act on one redial intent, revalidated against the current
-    /// generation at dispatch: Suspect builds a direct candidate alongside
-    /// the incumbent (never the generic rebuild, never a teardown);
-    /// Down may retire the incumbent first, then dials direct. A peer with
+    /// generation at dispatch: Down retires a link whose transport ended,
+    /// then dials direct; nothing is built beside a live link. A peer with
     /// no pair binding gets no dial from here: roster and warm-hold events
     /// own its return, and no fallback may target a retired generation.
     pub(crate) async fn act_on_redial(&mut self, intent: &RedialIntent) {
@@ -211,6 +219,10 @@ impl Conn {
     }
 
     async fn redial_for_verdict(&mut self, pid: &str, verdict: Liveness) {
+        let durable = self.links.get(pid).and_then(|l| l.transport.as_deref()).is_some_and(|t| t.durable_session());
+        if !verdict_redials(verdict, durable) {
+            return;
+        }
         let binding = self
             .links
             .get(pid)
@@ -222,20 +234,10 @@ impl Conn {
                     .find(|(n, _)| n.eq_ignore_ascii_case(&name))
             });
         match verdict {
-            // A link that stops answering keeps its transport: a candidate is
-            // built beside it, at Suspect and again at Down while the
-            // transport is open (`down_retires_link`).
-            Liveness::Suspect | Liveness::Down
-                if verdict == Liveness::Suspect || !self.down_retires_link(pid) =>
-            {
-                if let Some(binding) = binding {
-                    self.log.debug(&format!(
-                        "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
-                    ));
-                    self.fire_upgrade_probe(pid, &binding).await;
-                }
-            }
-            Liveness::Down => {
+            // A link that stops answering keeps its transport while it is
+            // open (`down_retires_link`): nothing is built beside it
+            // (`resilience::may_build_link`).
+            Liveness::Down if self.down_retires_link(pid) => {
                 // A sid whose leave was deferred while its link still flowed
                 // has left: the transport's end completes that departure,
                 // through the deferred-leave reaper and the peer-left handler
@@ -254,14 +256,10 @@ impl Conn {
                     if departed { " (its sid left)" } else { " and redialling direct" }
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
-                // The Suspect verdict's probe for direct was built alongside
-                // this link and has nothing left to upgrade. Kept, it held
-                // the peer's pending: the redial below started nothing, the
-                // peer's re-dial offers fed the probe, and the link came back
-                // only after the probe ran out its budget (gate L1). A
-                // relay-only probe (rung d) stays: it is the dial that
-                // replaces a link on a lost allocation (gate R5).
-                if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
+                // A path probe in flight for the dropped link has nothing
+                // left to serve; kept, it would hold the peer's pending and
+                // the redial below would start nothing.
+                if self.direct_pending.get(pid).is_some_and(|p| p.probe) {
                     let _ = self.take_direct_pending(pid);
                 }
                 if let Some(binding) = binding.filter(|_| !departed) {
@@ -280,6 +278,93 @@ impl Conn {
     /// transport ending removes it.
     pub(crate) fn down_retires_link(&self, pid: &str) -> bool {
         self.link_ended(pid)
+    }
+
+    /// What became of the device's new presence after `pid`'s sid left
+    /// (`resilience::Successor`): another sid of the same device (its uid) in
+    /// the roster that answers, one being dialled, or one the single
+    /// reconnect attempt failed toward. Pure over the link table.
+    pub(crate) fn session_successor(&self, pid: &str) -> crate::resilience::Successor {
+        use crate::resilience::Successor;
+        let Some(uid) = self.links.get(pid).and_then(|l| l.uid.clone()) else {
+            return Successor::None;
+        };
+        let others: Vec<&String> = self
+            .roster
+            .iter()
+            .filter(|(p, v)| p.as_str() != pid && v["uid"].as_str() == Some(uid.as_str()))
+            .map(|(p, _)| p)
+            .collect();
+        if others.is_empty() {
+            return Successor::None;
+        }
+        if others.iter().any(|o| self.link_answers(o)) {
+            return Successor::Up;
+        }
+        let in_flight = |o: &str| {
+            self.direct_pending.contains_key(o)
+                || self.builds.builds.contains_key(o)
+                || self.links.get(o).is_some_and(|l| l.transport.as_ref().is_some_and(|t| !t.is_dead()))
+        };
+        if others.iter().any(|o| in_flight(o) || !self.builds.reconnects_tried.contains(o.as_str())) {
+            return Successor::Dialing;
+        }
+        Successor::Failed
+    }
+
+    /// End each CLI session `resilience::session_end` says has ended: its sid
+    /// left signaling, it answers on no path, and the one reconnect attempt
+    /// to the device's new presence failed or there was none. Makes that one
+    /// attempt toward each new presence not yet tried. The end is the
+    /// device's unreachability (`DropReason::PeerGone`), never a claim that
+    /// its daemon is gone: a long network cut ends the same way.
+    pub(crate) async fn end_departed_sessions(&mut self) {
+        let links = &self.links;
+        self.builds.left_sids.retain(|p| links.contains_key(p));
+        let left: Vec<String> = self.builds.left_sids.iter().cloned().collect();
+        for pid in left {
+            if self.live_link_kind(&pid) != Some(crate::resilience::LinkKind::Session) {
+                continue;
+            }
+            let verdict = self.link_liveness(&pid);
+            if verdict != Liveness::Unreachable {
+                continue;
+            }
+            let successor = self.session_successor(&pid);
+            if successor == crate::resilience::Successor::Dialing {
+                self.reconnect_once(&pid).await;
+                continue;
+            }
+            if crate::resilience::session_end(true, verdict, successor) {
+                let name = self.links.get(&pid).map(|l| l.name.clone()).unwrap_or_default();
+                self.log.say(&format!(
+                    "the session to '{name}' ended: it left the server, answers on no path, and did not come back; the device is unreachable"
+                ));
+                self.builds.left_sids.remove(&pid);
+                self.drop_link(&pid, DropReason::PeerGone);
+            }
+        }
+    }
+
+    /// The one reconnect attempt toward each new presence of `pid`'s device
+    /// not yet tried: a direct dial with the session's binding.
+    pub(crate) async fn reconnect_once(&mut self, pid: &str) {
+        let Some(uid) = self.links.get(pid).and_then(|l| l.uid.clone()) else { return };
+        let binding = self.links.get(pid).and_then(|l| l.expected_secret.clone());
+        let untried: Vec<String> = self
+            .roster
+            .iter()
+            .filter(|(p, v)| p.as_str() != pid && v["uid"].as_str() == Some(uid.as_str()))
+            .map(|(p, _)| p.clone())
+            .filter(|p| !self.builds.reconnects_tried.contains(p))
+            .collect();
+        for other in untried {
+            self.builds.reconnects_tried.insert(other.clone());
+            if let Some((name, secret)) = binding.clone() {
+                self.note_binding(&other, (name, secret.clone()));
+                self.start_direct(&other, &secret).await;
+            }
+        }
     }
 
     pub fn link_liveness(&self, pid: &str) -> Liveness {
@@ -343,6 +428,23 @@ fn verified_identity(
                 &|secret| conn.store_secret_revoked(secret),
             )
             .is_some()
+}
+
+#[cfg(test)]
+mod verdict_redial_tests {
+    use super::*;
+
+    /// A browser's silent link is answered with a new link; a CLI peer's
+    /// durable session never is, whatever its verdict (design 6.5).
+    #[test]
+    fn only_a_browser_link_is_redialled_for_its_verdict() {
+        for v in [Liveness::Suspect, Liveness::Down] {
+            assert!(verdict_redials(v, false), "{v:?} on a browser link");
+        }
+        for v in [Liveness::Suspect, Liveness::Unreachable, Liveness::Down, Liveness::Up { rtt_ms: 5 }, Liveness::Proving] {
+            assert!(!verdict_redials(v, true), "{v:?} on a CLI session built a new link");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -172,7 +172,6 @@ pub(crate) async fn enroll_and_send_cmd(
         my_uid,
         relay,
         to_name.clone(),
-        false,
         direct::direct_enabled(),
         crate::host_impl::cli_log(),
         crate::host_impl::cli_host(),

@@ -12,7 +12,6 @@ use tokio::sync::{mpsc, oneshot};
 pub enum PathRefusal {
     DirectAdoption,
     IncumbentUp,
-    RescueParked,
     HalfOpen,
 }
 
@@ -21,7 +20,6 @@ impl PathRefusal {
         match self {
             Self::DirectAdoption => "direct-adoption-refused",
             Self::IncumbentUp => "incumbent-up",
-            Self::RescueParked => "rescue-parked",
             Self::HalfOpen => "half-open",
         }
     }
@@ -37,7 +35,6 @@ impl PathRefusal {
         match frame["path_refusal"].as_str()? {
             "direct-adoption-refused" => Some(Self::DirectAdoption),
             "incumbent-up" => Some(Self::IncumbentUp),
-            "rescue-parked" => Some(Self::RescueParked),
             "half-open" => Some(Self::HalfOpen),
             _ => None,
         }
@@ -579,15 +576,6 @@ impl Conn {
     /// bounds are the existing build-event budget; overflow fails closed by
     /// dropping the pending source and its standby transport.
     pub(super) fn buffer_pending_source(&mut self, pid: String, source: net::SourceId, inner: Ev) {
-        // The peer's upgrade-verify heartbeat on an unadopted standby carries
-        // nothing to replay: it exists to move bytes (the transport stamped
-        // its activity on read), and the handler drops it anyway. Buffering it
-        // filled this source's event bound in half a second of the peer's
-        // verify window and the overflow closed the standby on both ends, so
-        // no relay->direct upgrade between two daemons ever held (#892).
-        if matches!(&inner, Ev::Chunk(_, sid, ..) if *sid == crate::limits::VERIFY_PROBE_SID) {
-            return;
-        }
         let weight = ev_weight(&inner);
         let total_events = self.sources.total_buffered_events();
         let total_bytes = self.sources.total_buffered_bytes();
@@ -631,17 +619,6 @@ impl Conn {
                 .is_some_and(|(transport, _)| transport.source_id() == Some(source));
             if matches {
                 if let Some((transport, _)) = promotion.standby.take() {
-                    transport.force_close();
-                }
-            }
-        }
-        if let Some(probe) = self.resil.upgrade_probe.get_mut(&pending.pid) {
-            let matches = probe
-                .standby
-                .as_ref()
-                .is_some_and(|transport| transport.source_id() == Some(source));
-            if matches {
-                if let Some(transport) = probe.standby.take() {
                     transport.force_close();
                 }
             }

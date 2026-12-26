@@ -62,8 +62,7 @@ pub use self::direct::{
 };
 use self::direct::{is_offer_data, supersedes_held};
 pub use self::stall::{
-    CONTROL_PROBE_BUDGET, DrainingPath, ResilienceState, Rung, StallState, UpgradeProbe,
-    upgrade_principal,
+    CONTROL_PROBE_BUDGET, DrainingPath, ResilienceState, Rung, StallState,
 };
 
 pub use self::builds::{
@@ -1044,6 +1043,8 @@ fn presence_glyph(
     }
     match verdict {
         Liveness::Suspect => ("●", Tone::Warn, "not answering"),
+        // A CLI peer's session, paused: it resumes on the peer's next packet.
+        Liveness::Unreachable => ("●", Tone::Warn, "unreachable"),
         Liveness::Down => ("◌", Tone::Warn, "reconnecting..."),
         _ => ("◌", Tone::Dim, "connecting..."),
     }
@@ -1067,6 +1068,10 @@ mod roster_glyph_tests {
             assert!(!g.2.is_empty(), "{v:?} says nothing");
         }
         assert_eq!(presence_glyph(Presence::Away, Liveness::Up { rtt_ms: 5 }, &log).2, "away");
+        // A CLI peer's paused session says so, not that it is connecting.
+        let paused = presence_glyph(Presence::Ready, Liveness::Unreachable, &log);
+        assert_ne!(paused.0, ok.0, "an unreachable session shown as an answering link");
+        assert_eq!(paused.2, "unreachable");
     }
 }
 
@@ -1759,13 +1764,13 @@ pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what
     let held_out = hold_until.is_some_and(|u| now >= u);
     if !held_out {
         if let Some(f) = link_in_flight(conn, &peer, now) {
-            // Relative to now: an absolute Instant in the trace differs from
-            // run to run, so a simulated world logging one never replays.
-            let held_for = match f {
+            // How long, never the deadline itself: an absolute instant in
+            // the log is a different line on every run.
+            let until = match f {
                 InFlight::Build => "until its build ends".to_string(),
-                InFlight::Until(at) => format!("for {} ms", at.saturating_duration_since(now).as_millis()),
+                InFlight::Until(at) => format!("for up to {} ms", at.saturating_duration_since(now).as_millis()),
             };
-            conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({held_for})"));
+            conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({until})"));
             crate::control::send_reply(&mut req.sock, &serde_json::json!({ "held": "its link is in flight" })).await;
             conn.hold_request(req);
             return;
@@ -2005,23 +2010,6 @@ pub fn link_reaches_in(
 /// The link that carries device `key`'s overlay host route now
 /// ([`crate::link_manager::route_link`] over every link as placement observes
 /// it); `bound` is each link's verified announce binding.
-/// Is this signal the peer's relay rescue for a direct link this end holds
-/// with no WebRTC peer, so that this end builds the answering relay beside it?
-/// Only an offer the peer made relay-only (`net::relay_only_offer`): an
-/// ordinary establishment offer that a direct connection overtook arrives on
-/// the same direct link, and answering it built a relay for a peer
-/// connection the peer had already freed, which then displaced the healthy
-/// direct link (mesh-matrix fleet_mixed step 18). Pure.
-pub(crate) fn offer_rescues_direct_link(
-    data: &Value,
-    is_offer: bool,
-    direct: bool,
-    has_peer: bool,
-    build_pending: bool,
-) -> bool {
-    is_offer && direct && !has_peer && !build_pending && net::relay_only_offer(data)
-}
-
 pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option<[u8; 32]>) -> Option<String> {
     with_link_observations(conn, &[], &|_| false, |links| {
         let pid = crate::link_manager::route_link(key, links, bound);
@@ -2118,12 +2106,8 @@ fn with_link_observations<R>(
 impl Conn {
     /// Single constructor for the `pair`/`send`/`recv` command event loops, which
     /// built the identical ~17-field `Conn` literal three times (the only
-    /// per-command differences are `relay_only`, `to_filter`, and the
-    /// warm-standby default). Everything else is the fixed fresh-session state.
-    /// `warm_standby_default` is the per-session-kind default that the
-    /// `TUNLION_WARM_STANDBY` override (via `net::warm_standby_override`) can
-    /// still force either way. NOTE: the long-lived `up` daemon loop keeps its
-    /// own literal on purpose, it is a different (non-command) session.
+    /// per-command differences are `relay_only` and `to_filter`). Everything
+    /// else is the fixed fresh-session state.
     ///
     /// `transport_context` is the engine-owned transport settings/membership/DNS
     /// and public-IP state for every foreground and detached task this session
@@ -2136,7 +2120,6 @@ impl Conn {
         my_uid: String,
         relay_only: bool,
         to_filter: Option<String>,
-        warm_standby_default: bool,
         direct_ok: bool,
         log: Arc<dyn LogSink>,
         host: Arc<dyn HostServices>,
@@ -2182,26 +2165,7 @@ impl Conn {
             lan_hello_answered: SimHashSet::default(),
             lan_dialed: SimHashSet::default(),
             promote: PromotionController::default(),
-            resil: ResilienceState {
-                stall_repairs: SimHashMap::default(),
-                rescue_hold: SimHashMap::default(),
-                rescue_parked: SimHashMap::default(),
-                superseded: SimHashMap::default(),
-                relay_committed: SimHashSet::default(),
-                draining: SimHashMap::default(),
-                deferred_handoff: SimHashSet::default(),
-                warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
-                warm_cutover: SimHashSet::default(),
-                upgrade_probe: SimHashMap::default(),
-                iface_snapshot: Vec::new(),
-                net_changed_at: None,
-                in_flight_since: SimHashMap::default(),
-                direct_flap: SimHashMap::default(),
-                flap_params: stall::direct_flap_params(),
-                flap_committed: SimHashSet::default(),
-                departed: SimHashSet::default(),
-                name_devices: SimHashMap::default(),
-            },
+            resil: ResilienceState::default(),
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
             local_listener: None,
@@ -2903,6 +2867,30 @@ impl Conn {
                 self.log.debug(&format!("{name} reconnected, keeping active link"));
                 return Ok(self.is_active(&old_sid));
             }
+            // A CLI peer's session ends only when a new session proves the
+            // device (owner decision 1, `Superseded`), never on a verdict: the
+            // same device under a new sid is dialled now, and its proof
+            // supersedes the old session, which keeps the sessions already
+            // riding it until they end (`retire_quiet_superseded`). Closed here
+            // as Replaced, it cut a warm exec at 64 kbit/s (slow-link gate
+            // direct S2); kept here as the device's link, a send waited on a
+            // restarted daemon's dead session (gates.sh 14b daemon-restart).
+            if self.live_link_kind(&old_sid) == Some(crate::resilience::LinkKind::Session) {
+                self.log.debug(&format!(
+                    "{name} reconnected under a new sid; dialling it, its proof supersedes the session on {old_sid}"
+                ));
+                let was_active = self.is_active(&old_sid);
+                let secret = self.links.get(&old_sid).and_then(|l| l.expected_secret.clone());
+                if was_active {
+                    self.note_active(&peer_id);
+                }
+                if let Some((name, secret)) = secret {
+                    self.note_binding(&peer_id, (name, secret.clone()));
+                    self.start_direct(&peer_id, &secret).await;
+                }
+                self.establish_as(v.clone(), None).await?;
+                return Ok(self.is_active(&peer_id));
+            }
             self.log.debug(&format!("{name} reconnected, superseding old link"));
             let was_active = self.is_active(&old_sid);
             let secret = self
@@ -3501,24 +3489,12 @@ impl Conn {
         cancel_builds: bool,
         why: &str,
     ) -> (Option<Link>, Option<LinkEvents>) {
-        // #892: every link leaves through here, so this is where a direct
-        // path's end is counted (early loss, proof, or nothing).
-        self.note_direct_link_end(pid);
         self.lan_hello_answered.remove(pid);
         self.lan_dialed.remove(pid);
         // A drop invalidates the build that produced the dying link, never a
         // NEWER in-flight build: a build ends only by its own failure or by
         // a proven replacement installing, not by an unrelated teardown.
         if cancel_builds {
-            // A real teardown ends any relay-rescue hold or standby for this
-            // pid: the displaced direct link closes with it (an install
-            // replaces through `cancel_builds = false` and sets its own).
-            if let Some(held) = self.resil.rescue_hold.remove(pid) {
-                close_dropped_link(held.link);
-            }
-            if let Some((parked, _, _)) = self.resil.rescue_parked.remove(pid) {
-                builds::discard_built(parked);
-            }
             let link_gen = self.links.get(pid).map(|l| l.generation);
             let newer_in_flight = link_gen.is_some_and(|g| {
                 self.builds
@@ -3995,9 +3971,12 @@ impl Conn {
         // moot, and a direct link to it ends by its departure, not its path.
         self.digest.retired_at.remove(pid);
         self.digest.retired_from_live.remove(pid);
-        let pid_owned = pid.to_string();
-        self.note_sid_departed(&pid_owned);
-        let pid = pid_owned.as_str();
+        // The session's sid left signaling: one input of `session_end`,
+        // recorded whatever the session reads now (a killed daemon's sid
+        // leaves while its session still reads Up).
+        if self.links.contains_key(pid) {
+            self.builds.left_sids.insert(pid.to_string());
+        }
         // Only a link that carries traffic keeps the entry. An attempt still
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let
@@ -4014,7 +3993,6 @@ impl Conn {
             self.builds.departed.insert(pid.to_string());
         }
         self.direct.webrtc_only.remove(pid);
-        self.direct.cooldown_hinted.remove(pid);
         let removed = self.roster.remove(pid).is_some();
         if removed {
             self.log.debug(&format!("roster: forgot {pid} (known-peer-left)"));
@@ -4154,9 +4132,6 @@ impl Conn {
         let Some(pid_val) = v["id"].as_str() else {
             return false;
         };
-        // #892: a direct link to a sid that left ends by the departure, not
-        // by its path (a restarted daemon sends no QUIC close).
-        self.note_sid_departed(pid_val);
         // A device that returns does so on a new sid: its refusals are not this one's.
         self.digest.unadmitted_ends.remove(pid_val);
         // A force/revoked departure is an IMMEDIATE teardown order. It must not
@@ -4223,7 +4198,6 @@ impl Conn {
         let pid = pid_val.to_string();
         self.roster.remove(&pid);
         self.direct.webrtc_only.remove(&pid);
-        self.direct.cooldown_hinted.remove(&pid);
         if let Some(_state) = self.builds.builds.get(&pid) {
             #[cfg(feature = "test-hooks")]
             let generation = format!(" gen={}", _state.generation);
@@ -4639,31 +4613,9 @@ impl Conn {
                     .insert(from.to_string(), json!({ "id": from, "uid": uid }));
             }
         }
-        let is_offer = data["type"].as_str() == Some("description")
-            && data["description"]["type"].as_str() == Some("offer");
-        if let Some(link) = self.links.get(from) {
-            // The peer is building the relay beside a direct link of ours that
-            // has no WebRTC peer to answer with (its stall ladder fired before
-            // ours). Dropping the offer strands its relay: the offer is sent
-            // once per connection. Build the answering side beside the
-            // incumbent, the same make-before-break the escalating end runs;
-            // `deliver_sdp_signal` stages the offer into that build.
-            if offer_rescues_direct_link(&data, is_offer, link.direct, link.peer.is_some(), self.build_pending(from)) {
-                let info = self
-                    .roster
-                    .get(from)
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "id": from }));
-                self.log.debug(&format!(
-                    "tunlion: RELAY-OFFER-BESIDE-DIRECT peer={from}: building the answering relay link beside the direct link"
-                ));
-                // The peer committed to the relay for this pair: this end is
-                // committed too, so the install arms its upgrade prober and the
-                // pair can return to direct together (the escalating end does
-                // the same in `escalate_to_relay`).
-                self.resil.relay_committed.insert(from.to_string());
-                self.establish_relay_rescue(info, Some(true)).await?;
-            }
+        // A peer we hold a link with gets no answering link built beside it:
+        // a CLI peer has one link, its session (`resilience::may_build_link`).
+        if self.links.contains_key(from) {
             return Ok(());
         }
         if data["type"].as_str() == Some("description")
@@ -4838,7 +4790,6 @@ mod relay_privacy_tests {
                 "uid-relay-test".to_string(),
                 true, // --relay
                 None,
-                false,
                 true, // direct requested (as `up` and L2 acceptors do)
                 Arc::new(crate::host::NoLog),
                 Arc::new(crate::host::NoHost),
@@ -4895,7 +4846,6 @@ mod relay_privacy_tests {
                 "uid-host-test".to_string(),
                 false, // not relay mode
                 None,
-                false,
                 true, // direct requested, as the `up` daemon does
                 Arc::new(crate::host::NoLog),
                 Arc::new(crate::host::NoHost),

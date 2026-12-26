@@ -661,7 +661,14 @@ pub async fn serve_exec(
                 None => exec_ctl_open = false,
             },
             _ = liveness.tick() => {
-                let silent = heartbeat_deadline.is_some_and(|d| last_heard.elapsed() >= d);
+                // A CLI peer's session is paused by silence, never ended
+                // (owner decision 1: a frozen daemon is a running one): the
+                // exec ends with the session (`session_end`), not on a timer
+                // of its own. A frozen serving daemon read its own freeze as
+                // the initiator's silence and ended the exec on SIGCONT
+                // (exec-gates W5).
+                let silent = !t.durable_session()
+                    && heartbeat_deadline.is_some_and(|d| last_heard.elapsed() >= d);
                 let link_gone = t.is_dead() || !t.is_alive();
                 if silent || link_gone {
                     let why = if link_gone {

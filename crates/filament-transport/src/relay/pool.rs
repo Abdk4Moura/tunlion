@@ -159,7 +159,7 @@ async fn allocate_fresh(
 
 /// Release a rotated-out allocation once no link rides it any more (its
 /// views and links hold the socket), or at `RELEASE_BOUND`.
-async fn release_when_unused(old: RelayPath) {
+pub(crate) async fn release_when_unused(old: RelayPath) {
     let until = tokio::time::Instant::now() + RELEASE_BOUND;
     while Arc::strong_count(&old.socket) > 1 && tokio::time::Instant::now() < until && !old.socket.lost() {
         // allowance: time (links let go of the old allocation as they move; nothing signals the last)
@@ -205,10 +205,8 @@ async fn keeper(
                         // allowance: time (rotation is due at a time, the credential's 80 %)
                         _ = tokio::time::sleep_until(rotate_at) => {
                             // Make before break: the next allocation is made and
-                            // published while this one still carries; the links
-                            // on this one move to it (each a relay-only re-race,
-                            // `Conn::tick_upgrade_prober`), and this one is
-                            // released once none rides it.
+                            // published while this one still carries, and this
+                            // one is released once none rides it.
                             match allocate_fresh(&context, &server, None).await {
                                 Some(fresh) => {
                                     crate::hooks::debug(&format!(
