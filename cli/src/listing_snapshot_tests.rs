@@ -273,6 +273,45 @@ fn the_daemons_answers_translate_the_store_once() {
     assert_eq!(again, first, "the answers are the same");
 }
 
+/// In the daemon, its answers (the `list-warm` view a warm exec's name lookup
+/// waits for) are drawn from the store it decides over and never wait on
+/// the access store's lock. A read from the disk waited for any writer
+/// holding it: a gossip apply holds it through the log append and its
+/// fsyncs, 140-180 ms on a CI runner, in front of the warm exec.
+#[test]
+fn the_daemons_answers_never_wait_behind_a_writer_holding_the_store_lock() {
+    let _cfg = crate::tests::scratch_config_dir("daemon-view-no-lock");
+    let dir = crate::settings::config_dir();
+    fixture(&dir);
+    let facts = filament_peerloop::recv::store::loop_facts::LoopFacts::new();
+    facts.serve_decisions(&dir);
+    facts.refresh();
+    assert!(crate::daemon_view::View::compute().is_some(), "the daemon has answers");
+    // A write lands (a served command's history record, as each warm exec
+    // appends and gossip carries), and the writer still holds the lock.
+    let me = crate::overlay::existing_pubkey_bytes().unwrap();
+    let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&dir).unwrap();
+    let device = filament_peerloop::recv::store::DeviceStore::open(&dir);
+    ps.append_history(&me, crate::identity::now_secs(), [7u8; 32], "shell", "allowed", |m| {
+        device.overlay_key().sign(m).unwrap().to_vec()
+    })
+    .unwrap();
+    let lock_path = dir.join("access").join("access.lock");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _lock = filament_peerloop::access_store::AccessLock::acquire(&lock_path).expect("the lock");
+        held_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    held_rx.recv().unwrap();
+    let started = std::time::Instant::now();
+    let view = crate::daemon_view::View::compute();
+    let waited = started.elapsed();
+    writer.join().unwrap();
+    assert!(view.is_some(), "the daemon has answers");
+    assert!(waited < std::time::Duration::from_secs(1), "the daemon's answers waited {waited:?} behind a writer holding the store's lock");
+}
+
 /// A name a removed device held is free for a new device; a frozen device's is
 /// not. The names the CLI shows and resolves still include the removed one's
 /// (a verb naming it says why it is out).

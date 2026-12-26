@@ -553,6 +553,44 @@ thread_local! {
     static BRIDGE_MEMO: std::cell::RefCell<Option<std::collections::HashMap<BridgeKey, BridgeOutput>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// The store every [`PersistentAccessStore::open_shared`] of its config
+    /// directory reads on this thread inside [`with_store_pinned`].
+    static PINNED: std::cell::RefCell<Option<(PathBuf, Arc<PersistentAccessStore>)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn pinned_store(config_dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    PINNED.with(|p| p.borrow().as_ref().filter(|(d, _)| d == config_dir).map(|(_, s)| s.clone()))
+}
+
+/// Run `f` with every [`PersistentAccessStore::open_shared`] of `config_dir`
+/// on this thread reading `store`: one snapshot, never the disk, never the
+/// store's lock. Synchronous and per thread, so it reaches nothing outside
+/// `f`. A run inside another keeps the outer one's store.
+pub fn with_store_pinned<R>(config_dir: &Path, store: Arc<PersistentAccessStore>, f: impl FnOnce() -> R) -> R {
+    if PINNED.with(|p| p.borrow().is_some()) {
+        return f();
+    }
+    struct Unpin;
+    impl Drop for Unpin {
+        fn drop(&mut self) {
+            PINNED.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    PINNED.with(|p| *p.borrow_mut() = Some((config_dir.to_path_buf(), store)));
+    let _unpin = Unpin;
+    f()
+}
+
+/// The access store a running daemon decides over for `config_dir` (its
+/// loop's facts: every write it made through its cache, and every change
+/// another process told it of), from any task, or `None` outside a daemon.
+/// Reading it never takes the store's lock, so it never waits behind a
+/// write (and that write's fsyncs) the way a read from the disk does.
+pub fn daemon_store(config_dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    crate::recv::store::loop_facts::decision_store(config_dir)
+}
+
 /// Run `f` as one listing: every [`bridge_store`] of the same store in it
 /// reads the first one's translation (one translation of the store, not one
 /// per answer). A run inside another keeps the outer one's. Per thread and
@@ -5116,6 +5154,9 @@ impl PersistentAccessStore {
     pub fn open_shared(config_dir: &Path) -> Result<Arc<PersistentAccessStore>> {
         // The daemon's loop reads its facts, never the disk (recv/store/loop_facts.rs).
         if let Some(held) = crate::recv::store::loop_facts::serve_store(config_dir) {
+            return Ok(held);
+        }
+        if let Some(held) = pinned_store(config_dir) {
             return Ok(held);
         }
         type Entry = (SharedFingerprint, Arc<PersistentAccessStore>, u64);
