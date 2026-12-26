@@ -1329,7 +1329,7 @@ impl PathSocket {
     /// session learns; the view is the relay path its sessions are born on.
     pub(crate) fn over_view(view: Arc<crate::relay::socket::RelayView>) -> io::Result<Arc<Self>> {
         let udp = super::handshake::udp_socket().map_err(io::Error::other)?;
-        let me = Self::over(UdpSocket::new(udp)?)?;
+        let me = Self::over(UdpSocket::learned_only(udp)?)?;
         view.serve(me.tag);
         let alloc = Arc::downgrade(view.allocation());
         let slot = {
@@ -1722,6 +1722,11 @@ pub(crate) struct UdpSocket {
     /// Local addresses a pinned send was refused from while the routed one
     /// went through: the host no longer has them.
     gone: Mutex<Vec<IpAddr>>,
+    /// The socket of a relayed link's endpoint, which carries only the
+    /// direct paths its sessions learn ([`PathSocket::over_view`]): the
+    /// direct path the gates' test block (`TUNLION_DIRECT_TEST_BLOCK`)
+    /// covers, as it covers the race's direct candidates.
+    learned_only: bool,
     /// The census token (`live::SocketToken`): held for exactly the
     /// socket's life, as `direct::counted_endpoint` holds it for an endpoint
     /// off the path socket.
@@ -1739,7 +1744,14 @@ impl UdpSocket {
         let state = UdpSocketState::new((&sock).into())?;
         let token = crate::live::SocketToken::new(sock.local_addr()?.port());
         let io = tokio::net::UdpSocket::from_std(sock)?;
-        Ok(Arc::new(Self { io, state, gone: Mutex::default(), _token: token }))
+        Ok(Arc::new(Self { io, state, gone: Mutex::default(), learned_only: false, _token: token }))
+    }
+
+    /// The socket of a relayed link's endpoint ([`PathSocket::over_view`]).
+    fn learned_only(sock: std::net::UdpSocket) -> io::Result<Arc<Self>> {
+        let mut me = Self::new(sock)?;
+        Arc::get_mut(&mut me).expect("just made").learned_only = true;
+        Ok(me)
     }
 
     /// THE decision of the local address a send leaves from: quinn's pinned
@@ -1803,6 +1815,12 @@ impl AsyncUdpSocket for UdpSocket {
         #[cfg(feature = "test-hooks")]
         if test_direct_path_down() {
             // The path-flap hook: the direct path swallows what is sent.
+            return Ok(());
+        }
+        if self.learned_only && super::test_block() {
+            // The gates' direct block: while it holds, a relayed session's
+            // direct path is a black hole, as the race's direct candidates
+            // are, so the session stays on the relay until it lifts.
             return Ok(());
         }
         let t = Transmit { src_ip: self.send_source(transmit.src_ip), ..*transmit };

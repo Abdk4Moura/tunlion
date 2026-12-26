@@ -65,13 +65,22 @@ pub fn direct_enabled() -> bool {
 /// Test-only: force the direct race to fail (simulate a blocked direct path)
 /// so the fallback gate can assert WebRTC still completes WITH the flag ON.
 /// `1` blocks for the process's life; `file:<path>` blocks while that file
-/// exists, read at each race, so a gate can unblock a running daemon (the
-/// relayed-to-direct upgrade gate). Not a product knob, only gates set it.
+/// exists, read at each race and at each send on a relayed session's direct
+/// path (`path_socket`), so a gate can unblock a running daemon (a relayed
+/// session gaining a direct path). Not a product knob, only gates set it.
+/// The variable is read once: a send pays nothing when it is unset.
 fn test_block() -> bool {
-    match std::env::var("TUNLION_DIRECT_TEST_BLOCK") {
-        Ok(v) if v == "1" => true,
-        Ok(v) => v.strip_prefix("file:").is_some_and(|p| std::path::Path::new(p).exists()),
-        Err(_) => false,
+    static BLOCK: std::sync::OnceLock<Option<Option<std::path::PathBuf>>> = std::sync::OnceLock::new();
+    match BLOCK.get_or_init(|| {
+        let v = std::env::var("TUNLION_DIRECT_TEST_BLOCK").ok()?;
+        match v.strip_prefix("file:") {
+            Some(path) => Some(Some(std::path::PathBuf::from(path))),
+            None => (v == "1").then_some(None),
+        }
+    }) {
+        None => false,
+        Some(None) => true,
+        Some(Some(path)) => path.exists(),
     }
 }
 
