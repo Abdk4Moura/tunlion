@@ -209,7 +209,10 @@ wait_line() {
 # whose allocation it rides is the one that sees what happens to it.
 wait_line2() {
   local end=$((SECONDS + $6)) line left rc=1 tfd tpid
-  exec {tfd}< <(tail -n +"$2" -F "$1" 2>/dev/null & tail -n +"$4" -F "$3" 2>/dev/null & wait)
+  # The subshell waits for its own two tails only: a bare `wait` there also
+  # names the jobs it inherited from this shell (the TURN fixture, the send),
+  # which are not its children ("wait: pid N is not a child of this shell").
+  exec {tfd}< <(tail -n +"$2" -F "$1" 2>/dev/null & t1=$!; tail -n +"$4" -F "$3" 2>/dev/null & t2=$!; wait "$t1" "$t2")
   tpid=$!
   while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
     IFS= read -r -t "$left" -u "$tfd" line || break
