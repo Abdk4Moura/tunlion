@@ -1992,6 +1992,49 @@ mod control_writer_tests {
         assert_eq!(got, vec![1, 2, 3], "frames were reordered on one link");
     }
 
+    /// A writer replaced while its task is still finishing (the link left and
+    /// came back on the same transport) does not take its replacement's
+    /// entry with it when it ends: the registry keeps the live writer, and
+    /// later frames on the link go through it, in order.
+    #[tokio::test]
+    async fn an_ending_writer_leaves_its_replacement_registered() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (done, mut order) = tokio::sync::mpsc::unbounded_channel();
+        let link = Arc::new(Ordered { release: release.clone(), done, seen: Mutex::new(Vec::new()) });
+        let t: Arc<dyn Transport> = link.clone();
+        let key = super::writer_key(&t);
+        // Writer 1 holds frame 1 in a write that has not finished.
+        super::spawn_control_send(t.clone(), json!({"n": 1}), None);
+        tokio::task::yield_now().await;
+        let first = super::control_writers().lock().unwrap().get(&key).map(|w| w.id).expect("writer 1 registered");
+        // The link leaves (its writer forgotten) and a new frame starts writer 2.
+        super::forget_control_writer(&t);
+        super::spawn_control_send(t.clone(), json!({"n": 2}), None);
+        let second = super::control_writers().lock().unwrap().get(&key).map(|w| w.id).expect("writer 2 registered");
+        assert_ne!(first, second);
+        // Writer 1 finishes its write and ends, after writer 2 took the key.
+        release.notify_one();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            super::control_writers().lock().unwrap().get(&key).map(|w| w.id),
+            Some(second),
+            "writer 1 ending removed writer 2's entry"
+        );
+        super::spawn_control_send(t.clone(), json!({"n": 3}), None);
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(tokio::time::timeout(std::time::Duration::from_secs(1), order.recv())
+                .await
+                .expect("a frame was lost")
+                .expect("writer ended"));
+        }
+        got.sort();
+        assert_eq!(got, vec![1, 2, 3]);
+        assert_eq!(super::control_writers().lock().unwrap().get(&key).map(|w| w.id), Some(second));
+    }
+
     struct BusyOnce {
         done: tokio::sync::mpsc::UnboundedSender<u64>,
         first: std::sync::atomic::AtomicBool,
