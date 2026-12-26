@@ -336,6 +336,17 @@ impl RecvLoop<'_> {
 
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
+        self.take_object_gossip(pid, v, false)
+    }
+
+    /// The signed objects a member sent with its refusal of this device
+    /// (`link-revoked` `notice`): taken for what they say about this device
+    /// alone ([`crate::access_store::cut_notice_takes`]), off the loop.
+    pub(in crate::recv::dispatch) fn on_cut_notice(&mut self, pid: String, v: Value) {
+        self.take_object_gossip(pid, v, true)
+    }
+
+    fn take_object_gossip(&mut self, pid: String, v: Value, cut_notice: bool) {
         if let Some(line) = crate::access_store::gossip_trace_line("recv", &pid, &v) {
             self.log.debug(&line);
         }
@@ -409,8 +420,11 @@ impl RecvLoop<'_> {
                 }
                 let live: std::collections::BTreeMap<[u8; 32], u64> =
                     connected.iter().map(|(_, key)| (*key, now)).collect();
-                let (step, audit, _) =
-                    ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?;
+                let (step, audit, _) = if cut_notice {
+                    ps.apply_cut_notice(self_key.as_ref(), msg)?
+                } else {
+                    ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?
+                };
                 if ps.last_truncated_bytes() > 0 {
                     log.say(&format!(
                         "access store: trimmed {} trailing bytes in {}",

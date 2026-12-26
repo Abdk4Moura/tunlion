@@ -4374,6 +4374,40 @@ pub fn cut_objects_for(store: &Store, device: &DeviceKey) -> Vec<Vec<u8>> {
     out
 }
 
+/// What this device takes from a cut notice ([`cert_revoked_frame`]),
+/// whoever carried it: only the objects that cut `me` (a `Remove` or
+/// `Freeze` naming it, alone or in a batch, and the `Unfreeze` of such a
+/// freeze), never a credential. A cut is judged against this device's own
+/// credential view: the store's insert refuses one whose signer it holds no
+/// credential for, and the engine does not count one whose signer it holds as
+/// removed. A notice is a claim by its carrier, and a carrier can leave
+/// things out: a credential it hands over may have been removed since (a
+/// `cred_rm` voids every cut that credential signed, whenever it signed it),
+/// and nothing in the notice can prove it was not. So the notice adds no
+/// credential, and a carrier's claim never removes this device. Pure.
+pub fn cut_notice_takes<'a>(objects: &'a [Vec<u8>], me: &DeviceKey) -> Vec<&'a Vec<u8>> {
+    let read: Vec<(&Vec<u8>, Option<(Hash, Signed)>)> = objects
+        .iter()
+        .take(MAX_GOSSIP_OBJECTS_PER_MSG)
+        .map(|raw| (raw, Signed::decode(raw).ok().map(|s| (s.hash(), s))))
+        .collect();
+    let names_me = |o: &Object| matches!(o, Object::Remove { device } | Object::Freeze { device } if device == me);
+    let cuts: BTreeSet<Hash> = read
+        .iter()
+        .filter_map(|(_, d)| d.as_ref())
+        .filter(|(_, s)| names_me(&s.object) || matches!(&s.object, Object::Batch { items } if items.iter().any(|i| names_me(&i.object))))
+        .map(|(h, _)| *h)
+        .collect();
+    read.iter()
+        .filter(|(_, d)| {
+            d.as_ref().is_some_and(|(h, s)| {
+                cuts.contains(h) || matches!(&s.object, Object::Unfreeze { freeze } if cuts.contains(freeze))
+            })
+        })
+        .map(|(raw, _)| *raw)
+        .collect()
+}
+
 /// The `link-revoked` refusal a member sends a device it cut: the reason, and
 /// (when `device` is known and the store holds objects that cut it) the signed
 /// cut objects as a gossip message under `notice`, so the device records them
@@ -5792,6 +5826,52 @@ impl PersistentAccessStore {
         (audit, changed)
     }
 
+    /// Append objects just inserted into the in-memory store to the log, and
+    /// what a new object changes beside it.
+    fn persist_inserted(&mut self, inserted: &[Hash]) -> Result<()> {
+        if inserted.is_empty() {
+            return Ok(());
+        }
+        let frames: Vec<Vec<u8>> = inserted.iter().filter_map(|h| self.store.get(h).map(|s| s.encode())).collect();
+        let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
+        self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
+        if self.loaded_log_ino.is_none() {
+            self.loaded_log_ino = file_ino(&self.objects_path);
+        }
+        self.cached_store = Arc::new(self.store.clone());
+        self.revision = self.revision.saturating_add(1);
+        self.note_redeem_sights(inserted)?;
+        self.retire_pairings_of_new_enrols(inserted)?;
+        Ok(())
+    }
+
+    /// Record what a cut notice gives this device ([`cut_notice_takes`]),
+    /// each object checked by the store's insert against what this store
+    /// already holds. Nothing is answered: the link that carried it is
+    /// closing. Same shape as [`Self::apply_gossip_verified`], so the receive
+    /// loop publishes alike.
+    pub fn apply_cut_notice(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        msg: GossipMsg,
+    ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        let mut step = GossipStep::default();
+        let (Some(me), GossipMsg::Objects { root, objects }) = (self_key, msg) else {
+            return Ok((step, None, false));
+        };
+        if root != *self.store.root() {
+            return Ok((step, None, false));
+        }
+        let before: BTreeSet<Hash> = self.store.iter().map(|(h, _)| *h).collect();
+        let refs: Vec<&[u8]> = cut_notice_takes(&objects, me).into_iter().map(|b| b.as_slice()).collect();
+        step.refused = self.store.insert_many(&refs, self.verifier.as_ref());
+        step.inserted = self.store.iter().map(|(h, _)| *h).filter(|h| !before.contains(h)).collect();
+        self.persist_inserted(&step.inserted)?;
+        Ok((step, None, false))
+    }
+
     fn apply_gossip_unlocked(
         &mut self,
         self_key: Option<&DeviceKey>,
@@ -5809,23 +5889,7 @@ impl PersistentAccessStore {
             now,
         );
 
-        if !step.inserted.is_empty() {
-            let frames: Vec<Vec<u8>> = step
-                .inserted
-                .iter()
-                .filter_map(|h| self.store.get(h).map(|s| s.encode()))
-                .collect();
-            let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
-            self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
-            if self.loaded_log_ino.is_none() {
-                self.loaded_log_ino = file_ino(&self.objects_path);
-            }
-            self.cached_store = Arc::new(self.store.clone());
-            self.revision = self.revision.saturating_add(1);
-            let inserted = step.inserted.clone();
-            self.note_redeem_sights(&inserted)?;
-            self.retire_pairings_of_new_enrols(&inserted)?;
-        }
+        self.persist_inserted(&step.inserted)?;
 
         let mut audit = None;
         if scope == GossipPeerScope::OwnerEnrolled && step.exchange_valid {
@@ -9906,6 +9970,112 @@ mod tests {
         assert_eq!(decode(cut_objects_for(ps.store(), &a)), vec![Object::Freeze { device: a }]);
         assert_eq!(decode(cut_objects_for(ps.store(), &b)), vec![Object::Remove { device: b }]);
         assert!(cut_objects_for(ps.store(), &me).is_empty(), "a device in good standing is told nothing");
+    }
+
+    /// A cut notice as a device returning to its mesh receives it: the
+    /// mesh b set up, c joined by code, and later objects only the refusing
+    /// member holds. `later` is signed while b is away; `b_holds` says which
+    /// of them b heard before it left. Returns b's standing after the notice
+    /// `carried` (what the carrier chose to send) is applied the way the
+    /// receive loop applies one.
+    fn standing_after_notice(
+        phrase: &RecoveryPhrase,
+        b: [u8; 32],
+        b_holds: &[Signed],
+        carried: &[Signed],
+    ) -> Standing {
+        let dir = TempDir::new("notice-b");
+        let phrase_pk = phrase.signing_key().public_key();
+        let mut pb = PersistentAccessStore::open(&dir.0).unwrap();
+        pb.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in b_holds {
+            pb.insert_signed(o).unwrap();
+        }
+        let now = 1_000;
+        assert_eq!(standing_of(pb.store(), Some(&b), pb.local_state(), &b, now), Standing::InMesh, "b left in good standing");
+        let notice = GossipMsg::Objects {
+            root: *pb.store().root(),
+            objects: carried.iter().map(Signed::encode).collect(),
+        };
+        pb.apply_cut_notice(Some(&b), notice).unwrap();
+        standing_of(pb.store(), Some(&b), pb.local_state(), &b, now)
+    }
+
+    fn device_cred(pk: [u8; 32], on: [u8; 32]) -> Credential {
+        Credential { kind: CredKind::Device, key: PublicKey::ed25519(pk), label: "x".into(), held_on: Some(on) }
+    }
+
+    fn base_mesh(phrase: &RecoveryPhrase, b: [u8; 32], b_owner: [u8; 32], c: [u8; 32]) -> Vec<Signed> {
+        let phrase_pk = phrase.signing_key().public_key();
+        vec![
+            sign_phrase(phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            }),
+            sign_phrase(phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(phrase, Object::Enrol { device: b, until: None, name: Some("dev-b".into()) }),
+            sign_phrase(phrase, Object::CredAdd { cred: device_cred(b_owner, b) }),
+            sign_phrase(phrase, Object::Enrol { device: c, until: None, name: Some("dev-c".into()) }),
+        ]
+    }
+
+    /// The one cut a notice proves: signed by an owner credential b already
+    /// holds live. b takes it from any carrier (a link that reads as an
+    /// outsider's included) and reads its own removal.
+    #[test]
+    fn a_cut_signed_by_a_credential_the_device_holds_is_taken_from_any_carrier() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let ((_, b), (_, b_owner), (_, c)) = (gen_ed25519(), gen_ed25519(), gen_ed25519());
+        let (c_owner, c_owner_pub) = gen_ed25519();
+        let mut held = base_mesh(&phrase, b, b_owner, c);
+        held.push(sign_phrase(&phrase, Object::CredAdd { cred: device_cred(c_owner_pub, c) }));
+        let remove = sign_ed(&c_owner, Object::Remove { device: b });
+        assert_eq!(standing_after_notice(&phrase, b, &held, &[remove]), Standing::Removed);
+    }
+
+    /// A credential revoked after it signed b's removal: a `cred_rm` voids
+    /// every cut it signed. A carrier that hands over the credential and the
+    /// Remove and leaves the `cred_rm` out must not remove b, though nothing
+    /// in the notice says the credential is gone.
+    #[test]
+    fn a_revoked_credentials_remove_delivered_without_its_revocation_is_not_taken() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let ((_, b), (_, b_owner), (_, c)) = (gen_ed25519(), gen_ed25519(), gen_ed25519());
+        let (x, x_pub) = gen_ed25519();
+        let held = base_mesh(&phrase, b, b_owner, c);
+        let add_x = sign_phrase(&phrase, Object::CredAdd { cred: device_cred(x_pub, c) });
+        let remove = sign_ed(&x, Object::Remove { device: b });
+        let revoke_x = sign_phrase(&phrase, Object::CredRm { key: PublicKey::ed25519(x_pub), keep: Vec::new() });
+        // The refusing member's view: with the revocation, the Remove does not count.
+        let mut full = held.clone();
+        full.extend([add_x.clone(), remove.clone(), revoke_x.clone()]);
+        let dir = TempDir::new("notice-full");
+        let mut pc = PersistentAccessStore::open(&dir.0).unwrap();
+        pc.set_root(owner_fingerprint(&phrase.signing_key().public_key())).unwrap();
+        for o in &full {
+            pc.insert_signed(o).unwrap();
+        }
+        assert_eq!(standing_of(pc.store(), Some(&c), pc.local_state(), &b, 1_000), Standing::InMesh, "a revoked credential cuts nothing");
+        // Delivered alone, without the revocation: b stays.
+        assert_eq!(standing_after_notice(&phrase, b, &held, &[add_x.clone(), remove.clone()]), Standing::InMesh);
+        assert_eq!(standing_after_notice(&phrase, b, &held, &[remove.clone()]), Standing::InMesh);
+        // Revoked before it signed: the same, the credential is never b's to trust from a notice.
+        assert_eq!(standing_after_notice(&phrase, b, &held, &[add_x, revoke_x, remove]), Standing::InMesh);
+    }
+
+    /// A member made an owner key while b was away removes b with it: b has
+    /// not seen that credential, so the notice cannot remove b (a credential
+    /// it carries could have been revoked since, and nothing proves it was
+    /// not). b learns its removal when a credential it holds signs one, or
+    /// when that credential reaches it as part of its own mesh's state.
+    #[test]
+    fn a_cut_signed_by_a_credential_new_to_the_device_is_not_taken_from_a_notice() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let ((_, b), (_, b_owner), (_, c)) = (gen_ed25519(), gen_ed25519(), gen_ed25519());
+        let (c_owner, c_owner_pub) = gen_ed25519();
+        let held = base_mesh(&phrase, b, b_owner, c);
+        let add_c = sign_phrase(&phrase, Object::CredAdd { cred: device_cred(c_owner_pub, c) });
+        let remove = sign_ed(&c_owner, Object::Remove { device: b });
+        assert_eq!(standing_after_notice(&phrase, b, &held, &[add_c, remove]), Standing::InMesh);
     }
 
     /// A removed or frozen device keeps the name the owner gave it: the name

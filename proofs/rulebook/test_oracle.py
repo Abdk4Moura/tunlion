@@ -656,8 +656,16 @@ class ResetSaysWhatTheDeviceKnows(unittest.TestCase):
         told = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owner_add", {"d": "c"}),
                          ("remove", {"d": "b"}), ("reset_device", {"d": "b"}))
         self.assertFalse(m.expect(told)["reset_says"]["b"])
-        back = self.run_(*self.CUT, ("remove", {"d": "b"}), ("online", {"d": "b"}), ("reset_device", {"d": "b"}))
+        # Told when it returned: c's credential was one b held before it left,
+        # so b takes the cut it signed (NoticeTakenOnlyAgainstHeldCredentials).
+        back = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owner_add", {"d": "c"}),
+                         ("offline", {"d": "b"}), ("remove", {"d": "b"}), ("online", {"d": "b"}),
+                         ("reset_device", {"d": "b"}))
         self.assertFalse(m.expect(back)["reset_says"]["b"], "told when it returned")
+        # A cut signed by a credential made while b was away is not taken, so
+        # b's store, and its reset line, stay as they were.
+        away = self.run_(*self.CUT, ("remove", {"d": "b"}), ("online", {"d": "b"}), ("reset_device", {"d": "b"}))
+        self.assertTrue(m.expect(away)["reset_says"]["b"], "b never took a cut it could not check")
 
     def test_the_reset_line_is_made_from_the_device_own_view(self):
         """Every sequence of six steps over three devices ending in a reset:
@@ -682,3 +690,39 @@ class ResetSaysWhatTheDeviceKnows(unittest.TestCase):
                         nxt.append((t, path + ((name, args),)))
             frontier = nxt
         self.assertTrue(lines)
+
+
+class NoticeTakenOnlyAgainstHeldCredentials(unittest.TestCase):
+    """mesh-matrix fuzz: setup b, code_join c, offline b, owner_add c, remove
+    b, online b. c became an owner-key device while b was away and removed b
+    with that credential. The refusal c sends carries the Remove; b takes a
+    cut from a notice only when it holds the credential that signed it
+    (`access_store::cut_notice_takes`), since a carrier can leave out a later
+    removal of that credential, which voids the cut. So b, which never heard
+    of c's credential, is not told by the notice; a removal signed by a
+    credential it holds is."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    def test_a_removal_by_a_credential_made_while_away_is_not_taken(self):
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("offline", {"d": "b"}),
+                      ("owner_add", {"d": "c"}), ("remove", {"d": "b"}), ("online", {"d": "b"}))
+        self.assertFalse(m.knows_own_removal(s, "b"))
+        self.assertNotIn("b", m.expect(s)["empty_listing"])
+        # c refuses b's link all the same: b reaches c by no name.
+        self.assertFalse(m.expect(s)["dns"]["b>c"])
+
+    def test_a_removal_by_a_credential_the_device_holds_is_taken(self):
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owned_join", {"d": "a"}),
+                      ("offline", {"d": "a"}), ("remove", {"d": "a"}), ("online", {"d": "a"}))
+        self.assertTrue(m.knows_own_removal(s, "a"))
+        self.assertTrue(m.expect(s)["empty_listing"]["a"])
+
+    def test_a_credential_heard_before_leaving_counts(self):
+        s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owner_add", {"d": "c"}),
+                      ("offline", {"d": "b"}), ("remove", {"d": "b"}), ("online", {"d": "b"}))
+        self.assertTrue(m.knows_own_removal(s, "b"))
