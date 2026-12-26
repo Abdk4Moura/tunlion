@@ -22,8 +22,16 @@ struct Observed {
 /// while its descriptor was held) or it is another owner's: every own-or-
 /// foreign judgement in overlay health is this one function.
 pub(in crate::l3) fn ours(name: &str, live: Option<u32>, dev: &str, opened: Option<u32>) -> bool {
-    let _ = (live, opened);
     name == dev
+        && match opened {
+            // The device it opened, at the index it had then; a device gone
+            // and replaced by another of the same name has another index.
+            Some(index) => live == Some(index),
+            // A backend that cannot name its device by index (Windows
+            // Wintun, an Android VpnService descriptor): the name is all
+            // there is.
+            None => true,
+        }
 }
 
 /// The interface's kernel index now, where the platform has one.
@@ -117,7 +125,7 @@ fn interface_state(dev: &str) -> InterfaceTable {
             addrs.push((iface.name.clone(), addr.ip));
         }
     }
-    if live_index(dev).is_some() && !devs.iter().any(|d| d == dev) {
+    if live_index(dev).is_some() && !devs.contains(&dev.to_string()) {
         devs.push(dev.to_string());
     }
     let indexes = devs.iter().filter_map(|d| live_index(d).map(|i| (d.clone(), i))).collect();
