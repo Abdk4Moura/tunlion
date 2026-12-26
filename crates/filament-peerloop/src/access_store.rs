@@ -2676,13 +2676,14 @@ pub fn audit_peer_history_at(
     };
 
     // The reported head is judged before an incomplete view returns: it does
-    // not depend on the stored chain, and a peer reporting a shorter or
-    // different head must still alert when our chain has a gap above the held
-    // head.
+    // not depend on the stored chain, and a peer reporting a different head
+    // must still alert when our chain has a gap above the held head. A
+    // report SHORTER than the held head is the peer's head when it built its
+    // message, overtaken by its newer entries arriving another way: it is
+    // judged only by the entry it names (below), never as a truncation. The
+    // entries above it are signed and held here, and a peer that rolled back
+    // forks at its next entry, which is a rewrite.
     if let (Some(h), Some(r)) = (held, reported) {
-        if r.len < h.len {
-            return HistoryAudit::Tampered { seq: r.len, kind: "truncated" };
-        }
         if h.len > 0 && r.len == h.len && r.hash != h.hash {
             return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
         }
@@ -8345,11 +8346,36 @@ mod tests {
         let adv = b.audit_and_record_peer_history(&a_dev, Some(head3), 200).unwrap();
         assert_eq!(adv, HistoryAudit::Advanced(head3));
 
-        // 1. Peer reports truncated head (len=2 < held len=3).
+        // 1. Peer reports a shorter head (len=2 < held len=3) naming the
+        // entry held at seq 1: its view when it built the message, overtaken
+        // by entry 2 arriving another way. Not a truncation, and the held head
+        // stays. A peer that really rolled back to it forks at its next entry,
+        // and that is a rewrite.
         let head2 = Head { len: 2, hash: links[1].hash };
-        let trunc = b.audit_and_record_peer_history(&a_dev, Some(head2), 210).unwrap();
-        assert_eq!(trunc, HistoryAudit::Tampered { seq: 2, kind: "truncated" });
-        assert_eq!(b.local_state().tamper_alerts[&device_id(&a_dev)].kind, "truncated");
+        let older = b.audit_and_record_peer_history(&a_dev, Some(head2), 210).unwrap();
+        assert_eq!(older, HistoryAudit::Unchanged);
+        assert!(b.local_state().tamper_alerts.is_empty());
+        assert_eq!(b.local_state().held_heads[&device_id(&a_dev)].len, 3);
+        let rolled_back = sign_ed(
+            &a_kp,
+            Object::History {
+                seq: 2,
+                at: 998,
+                subject: b_dev,
+                verb: "shell".into(),
+                outcome: "allowed".into(),
+                prev: links[1].hash,
+            },
+        );
+        let dir_r = TempDir::new("hist-rollback");
+        let mut r = PersistentAccessStore::open(&dir_r.0).unwrap();
+        for (_, s) in b.store().iter() {
+            r.insert_signed(s).unwrap();
+        }
+        r.update_local_settings(|l| l.held_heads = b.local_state().held_heads.clone()).unwrap();
+        r.insert_signed(&rolled_back).unwrap();
+        let rollback = r.audit_and_record_peer_history(&a_dev, Some(head2), 215).unwrap();
+        assert_eq!(rollback, HistoryAudit::Tampered { seq: 2, kind: "rewritten" });
 
         // 2. Peer reports rewritten head at same length with different hash.
         let fake_head = Head { len: 3, hash: [0x55; 32] };
@@ -8577,6 +8603,53 @@ mod tests {
         );
     }
 
+    /// A reported head is the peer's head when it built its gossip message,
+    /// and that message can arrive after newer entries of the same history
+    /// reached us another way (through another member, over a faster path).
+    /// A report shorter than the head we hold, naming the entry we hold at
+    /// its length, is that older view, not a truncation: the entries above it
+    /// are signed and held here, and a peer that really rolled back forks at
+    /// its next entry, which is a rewrite. The relayed slow-link gate at
+    /// 64 kbit/s (run 22) raised "history tamper detected ... truncated" 571
+    /// times on m2 for m1's honest history: m1's own reports crossed the
+    /// starved link while its newer entries came through the owner's device.
+    #[test]
+    fn an_older_head_reported_after_newer_entries_arrived_is_not_a_truncation() {
+        let dir = TempDir::new("hist-older-report");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..4 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = ps.store().history(&dev);
+        let held = Head { len: 4, hash: all[3].hash };
+        for older in [Head { len: 2, hash: all[1].hash }, Head { len: 0, hash: CHAIN_ZERO }] {
+            assert_eq!(
+                audit_peer_history_at(ps.store(), &dev, Some(held), None, Some(older), 500, HISTORY_RETENTION_SECS),
+                HistoryAudit::Unchanged,
+                "an older head reported late is not a truncation: {older:?}"
+            );
+        }
+        // A shorter report naming another entry than the one held there is
+        // still a rewrite.
+        assert_eq!(
+            audit_peer_history_at(
+                ps.store(),
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 2, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 1, kind: "rewritten" }
+        );
+    }
+
     #[test]
     fn a_gap_above_the_held_head_still_checks_the_reported_head() {
         let dir = TempDir::new("hist-gap-reported");
@@ -8608,8 +8681,21 @@ mod tests {
                 500,
                 HISTORY_RETENTION_SECS,
             ),
-            HistoryAudit::Tampered { seq: 1, kind: "truncated" },
-            "a reported shorter head alerts even with a gap above the held head"
+            HistoryAudit::Unchanged,
+            "a reported shorter head naming the held entry is an older view, not a truncation"
+        );
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 1, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 0, kind: "rewritten" },
+            "a reported shorter head naming another entry alerts even with a gap above the held head"
         );
         assert_eq!(
             audit_peer_history_at(
