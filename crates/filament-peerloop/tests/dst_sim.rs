@@ -628,7 +628,7 @@ fn test_receive_completion_stays_off_the_loop() {
     let verified = verified.expect("bravo never verified the file");
     // The ack follows the receiver's check and store, never precedes it.
     assert!(verified <= acked, "acked at {acked} ms before bravo verified at {verified} ms");
-    let stored = std::fs::metadata("/tmp/sim-send-inbox-bravo/sim-send-1.bin").map(|m| m.len());
+    let stored = std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -701,7 +701,6 @@ fn test_identity_expose_record_stays_off_the_loop() {
 fn test_parked_stream_fsync_stays_off_the_loop() {
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
-    cfg.inbox_tag = "park".to_string();
     cfg.schedule = slow_disks(&["bravo"], 1_500);
     cfg.sends = vec![SimSend {
         at_ms: 10_000,
@@ -734,18 +733,16 @@ fn test_parked_stream_fsync_stays_off_the_loop() {
         sends.iter().any(|e| e.starts_with("send:acked:alpha:bravo")),
         "not acked: {sends:?}"
     );
-    let stored =
-        std::fs::metadata("/tmp/sim-send-inbox-park-bravo/sim-send-1.bin").map(|m| m.len());
+    let stored = std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
 /// A 64 MiB send from alpha to bravo at 10 s, bravo's disk slower than the
-/// loop budget, inboxes named `tag`.
-fn sender_gone_config(tag: &str, bytes: u64, skip_end: bool) -> SimConfig {
+/// loop budget.
+fn sender_gone_config(bytes: u64, skip_end: bool) -> SimConfig {
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
-    cfg.inbox_tag = tag.to_string();
     cfg.schedule = slow_disks(&["bravo"], 1_500);
     cfg.sends = vec![SimSend {
         at_ms: 10_000,
@@ -759,8 +756,8 @@ fn sender_gone_config(tag: &str, bytes: u64, skip_end: bool) -> SimConfig {
 }
 
 /// The length of bravo's partial of the send, if one is on disk.
-fn partial_len(tag: &str) -> Option<u64> {
-    std::fs::metadata(format!("/tmp/sim-send-inbox-{tag}-bravo/sim-send-1.bin.part"))
+fn partial_len(out: &filament_peerloop::sim::SimOutcome) -> Option<u64> {
+    std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin.part"))
         .map(|m| m.len())
         .ok()
 }
@@ -771,7 +768,7 @@ fn partial_len(tag: &str) -> Option<u64> {
 /// on `PeerLeft`). The partial must still be kept.
 #[test]
 fn test_peer_left_park_stays_off_the_loop() {
-    let mut cfg = sender_gone_config("peerleft", 64 << 20, false);
+    let mut cfg = sender_gone_config(64 << 20, false);
     cfg.restart_node = Some(("alpha".to_string(), 13_000, 25_000));
     let out = run_replayed(cfg);
     let parked = lines(&out, "bravo", "sender disconnected mid-transfer");
@@ -779,7 +776,7 @@ fn test_peer_left_park_stays_off_the_loop() {
     println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
     // Not vacuous: bravo parked the stream when the sender left.
     assert!(!parked.is_empty(), "bravo never parked the stream on peer-left");
-    let kept = partial_len("peerleft");
+    let kept = partial_len(&out);
     assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -791,7 +788,7 @@ fn test_peer_left_park_stays_off_the_loop() {
 /// `TransferStalled`). The partial must still be kept.
 #[test]
 fn test_stalled_stream_park_stays_off_the_loop() {
-    let mut cfg = sender_gone_config("stalled", 64 << 20, false);
+    let mut cfg = sender_gone_config(64 << 20, false);
     cfg.schedule.push(ScheduledFault {
         at_ms: 13_000,
         fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
@@ -810,7 +807,7 @@ fn test_stalled_stream_park_stays_off_the_loop() {
         !parked.is_empty() || !peer_left_parked.is_empty(),
         "bravo never parked the stalled stream"
     );
-    let kept = partial_len("stalled");
+    let kept = partial_len(&out);
     assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -823,7 +820,7 @@ fn test_stalled_stream_park_stays_off_the_loop() {
 /// stored whole.
 #[test]
 fn test_completion_sweep_finalize_stays_off_the_loop() {
-    let mut cfg = sender_gone_config("sweep", 1 << 20, true);
+    let mut cfg = sender_gone_config(1 << 20, true);
     cfg.schedule.push(ScheduledFault {
         at_ms: 0,
         fault: Fault::LosePeerLeft { node: "bravo".into(), active: true },
@@ -835,10 +832,9 @@ fn test_completion_sweep_finalize_stays_off_the_loop() {
     println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
     // Not vacuous: the sweep finalized the stream.
     assert!(!swept.is_empty(), "bravo never swept the stream");
-    let stored =
-        std::fs::metadata("/tmp/sim-send-inbox-sweep-bravo/sim-send-1.bin").map(|m| m.len());
+    let stored = std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
-    assert_eq!(partial_len("sweep"), None, "the partial was left behind");
+    assert_eq!(partial_len(&out), None, "the partial was left behind");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
@@ -909,7 +905,6 @@ fn test_relay_establishes_under_direct_churn() {
         });
     }
     cfg.schedule = schedule;
-    cfg.inbox_tag = "churn".to_string();
     cfg.cap_status_queries = vec![
         ("alpha".to_string(), 12_000),
         ("bravo".to_string(), 40_000),
@@ -989,7 +984,6 @@ fn test_relay_rescues_a_blackholed_direct_data_path() {
             active: true,
         },
     }];
-    cfg.inbox_tag = "data-blackhole".to_string();
     let outcome = SimWorld::run(cfg);
     let joined = outcome
         .events
@@ -1030,7 +1024,6 @@ fn test_relay_rescues_a_blackholed_direct_data_path() {
 fn test_transfer_completes_only_after_partition_heals() {
     let mut cfg = fleet_config(3, vec![]);
     cfg.duration_ms = 60_000;
-    cfg.inbox_tag = "partition-heal".to_string();
     cfg.schedule = vec![
         ScheduledFault {
             at_ms: 10_200,
@@ -1075,7 +1068,7 @@ fn test_transfer_completes_only_after_partition_heals() {
     );
     assert!(verified >= 13_200, "verified at {verified} during the partition (heals at 13200)");
     let stored =
-        std::fs::metadata("/tmp/sim-send-inbox-partition-heal-bravo/sim-send-1.bin").map(|m| m.len());
+        std::fs::metadata(out.world_dir.inbox("bravo").join("sim-send-1.bin")).map(|m| m.len());
     assert_eq!(stored.ok(), Some(4 << 20), "the file was not stored whole");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
@@ -1468,4 +1461,33 @@ async fn sim_direct_window_full_but_acknowledged_never_latches_dead() {
     }
     done.store(true, Ordering::Relaxed);
     let _ = talker.await;
+}
+
+/// One world, run three times at once (as test threads in one process, or
+/// test processes on one host, run it), replays alike: what a run keeps on
+/// the real disk is its own. The inboxes were a fixed path in /tmp, so a run
+/// found another's partial (and resumed from it) or its inbox removed under
+/// it, and logged differently: the dst_sim replay failures seen on a busy
+/// build host.
+#[test]
+fn a_world_run_beside_itself_replays_alike() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 30_000;
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 1 << 20,
+        abandon_at: Some(1 << 19),
+        ..Default::default()
+    }];
+    let alone = SimWorld::run(cfg.clone()).trace_hash;
+    let side_by_side: Vec<u64> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..3).map(|_| {
+            let c = cfg.clone();
+            s.spawn(move || SimWorld::run(c).trace_hash)
+        }).collect();
+        runs.into_iter().map(|h| h.join().expect("a world panicked")).collect()
+    });
+    assert_eq!(side_by_side, vec![alone; 3], "a world run beside itself logged differently");
 }
