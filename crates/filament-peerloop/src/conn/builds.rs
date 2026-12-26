@@ -745,6 +745,14 @@ impl Conn {
         if !self.may_build_link(&peer_id, crate::resilience::BuildIntent::Establish) {
             return Ok(None);
         }
+        // A known CLI device's session is QUIC, direct or over the relay
+        // inside the session; WebRTC is for browsers (design step 6).
+        if !self.webrtc_build_allowed(&peer_id, carried_secret.as_ref()) {
+            self.log.debug(&format!(
+                "tunlion: BUILD-REFUSED peer={peer_id} caller={caller}: a known CLI device's session is QUIC (direct or over the relay); no WebRTC build"
+            ));
+            return Ok(None);
+        }
         if self.builds.builds.contains_key(&peer_id) {
             let supersedes = self
                 .builds.builds
@@ -1737,6 +1745,17 @@ impl Conn {
 
     /// The current device store is the authority for a re-pair's binding. A
     /// hint, a stale envelope, or an arbitrary new string is not enough.
+    /// May a WebRTC build start toward `pid` (`resilience::webrtc_build_allowed`)?
+    /// A known device is one whose binding (carried, or the one a direct dial
+    /// toward it holds) is a pairing the store holds or the fleet binding.
+    pub(crate) fn webrtc_build_allowed(&self, pid: &str, binding: Option<&(String, String)>) -> bool {
+        let pending = self.direct_pending.get(pid).map(|p| &p.secret);
+        let known = binding.into_iter().chain(pending).any(|(name, secret)| {
+            super::direct::is_fleet_binding(name) || self.store_holds_binding(secret)
+        });
+        crate::resilience::webrtc_build_allowed(self.direct.webrtc_only.contains(pid), self.direct_ok, known)
+    }
+
     pub(super) fn store_holds_binding(&self, secret: &str) -> bool {
         !secret.is_empty() && self.store_devices().iter().any(|(_, held)| held == secret)
     }

@@ -1127,6 +1127,15 @@ impl RecvLoop<'_> {
         loop_budget.enter("direct-fallback");
         for (pid, info, (n, sec)) in conn.expired_direct() {
             conn.note_binding(&pid, (n.clone(), sec.clone()));
+            // A known CLI device is dialled again, never built over WebRTC
+            // (design step 6, `direct_fallback`).
+            if !conn.webrtc_build_allowed(&pid, Some(&(n.clone(), sec.clone()))) {
+                let redialled = conn.direct_fallback(&pid, info, (n, sec)).await.with_context(|| {
+                    format!("direct redial failed for peer {pid} on receive path")
+                });
+                peer_step(daemon, &pid, "direct redial", redialled, log.as_ref())?;
+                continue;
+            }
             let adopted = conn.maybe_adopt(&info, true).await.with_context(|| {
                 format!("direct fallback adoption failed for peer {pid} on receive path")
             });

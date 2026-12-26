@@ -2581,6 +2581,22 @@ impl Conn {
         }
     }
 
+    /// What an expired direct dial (`expired_direct`) falls back to: a WebRTC
+    /// build where one may start (`webrtc_build_allowed`), else the direct
+    /// dial again, its race carrying the relay legs: a known CLI device's
+    /// session is QUIC (design step 6). The dial's budget is its cadence.
+    pub async fn direct_fallback(&mut self, pid: &str, info: Value, binding: (String, String)) -> Result<()> {
+        if self.webrtc_build_allowed(pid, Some(&binding)) {
+            return self.establish_as(info, None).await;
+        }
+        self.log.debug(&format!(
+            "tunlion: DIRECT-REDIAL peer={pid}: a known CLI device's session is QUIC; dialling again, no WebRTC fallback"
+        ));
+        let intent = if is_fleet_binding(&binding.0) { DirectIntent::Fleet } else { DirectIntent::Normal };
+        self.start_direct_inner(pid, &binding.0, &binding.1, intent).await;
+        Ok(())
+    }
+
     pub fn expired_direct(&mut self) -> Vec<(String, Value, (String, String))> {
         self.hold_direct_refusals();
         let now = Instant::now();
@@ -2681,7 +2697,7 @@ impl Conn {
                     None => {
                         // DEBUG, resilience internal (direct→WebRTC fallback).
                         self.log.debug(&format!(
-                            "tunlion: DIRECT-FALLBACK for {}, no authenticated QUIC in budget, using WebRTC",
+                            "tunlion: DIRECT-FALLBACK for {}, no authenticated QUIC in budget (a known device is dialled again, any other peer gets WebRTC)",
                             p.secret.0
                         ))
                     }

@@ -47,6 +47,26 @@ pub fn may_build_link(peer_is_browser: bool, held: Option<LinkKind>, intent: Bui
     }
 }
 
+/// Whether a WebRTC build may start toward a peer (design step 6, owner
+/// decision 7): a known CLI device's session is QUIC, direct or over the
+/// relay inside the session, never a WebRTC link. WebRTC stays for a browser
+/// (`peer_is_browser`: its own `direct:false` hint), for an end that cannot
+/// dial direct (`this_end_dials_direct` false), and for a peer that is no
+/// known device yet (a code ceremony's partner, whose kind the PAKE has not
+/// told).
+pub fn webrtc_build_allowed(peer_is_browser: bool, this_end_dials_direct: bool, known_device: bool) -> bool {
+    peer_is_browser || !this_end_dials_direct || !known_device
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_browser_an_end_without_direct_or_an_unknown_peer_gets_webrtc() {
+    assert!(!webrtc_build_allowed(false, true, true), "a known CLI device");
+    assert!(webrtc_build_allowed(true, true, true), "a browser");
+    assert!(webrtc_build_allowed(false, false, true), "an end that cannot dial direct");
+    assert!(webrtc_build_allowed(false, true, false), "a peer no device is known as yet");
+}
+
 /// Which correction action the stall ladder should take this tick. Pure
 /// classification of `Conn::correct_stall`'s nested branches; the caller performs
 /// the matching side effect and maps it to the public `Rung`.

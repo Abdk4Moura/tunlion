@@ -160,3 +160,43 @@ fn the_second_link_mechanisms_are_gone() {
     }
     assert!(hits.is_empty(), "a deleted second-link mechanism is back: {hits:#?}");
 }
+
+/// Design step 6 (owner decision 7): a known CLI device's session is QUIC,
+/// direct or over the relay inside the session. A WebRTC build starts only
+/// from `prepare_build`, which asks `webrtc_build_allowed` (the one decision,
+/// `resilience::webrtc_build_allowed`, read by nothing else), and an expired
+/// direct dial falls back only through `direct_fallback`.
+#[test]
+fn no_webrtc_build_toward_a_known_cli_device() {
+    let builds = tunlion_source_scan::workspace_read(BUILDS);
+    let direct = tunlion_source_scan::workspace_read(DIRECT);
+    assert!(
+        body(&builds, "prepare_build").contains("self.webrtc_build_allowed("),
+        "prepare_build must ask `webrtc_build_allowed` before a WebRTC build"
+    );
+    assert!(
+        body(&direct, "direct_fallback").contains("self.webrtc_build_allowed("),
+        "direct_fallback must ask `webrtc_build_allowed` before falling back to WebRTC"
+    );
+    let mut hits = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel == RESILIENCE {
+            continue;
+        }
+        let allowed: &[&str] = if rel == BUILDS { &["webrtc_build_allowed"] } else { &[] };
+        hits.extend(outside(&rel, &text, "resilience::webrtc_build_allowed(", allowed));
+    }
+    assert!(hits.is_empty(), "the WebRTC build decision read outside its one caller: {hits:#?}");
+    // Each expired direct dial's caller hands it to `direct_fallback`.
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates"]) {
+        if rel.contains("/tests/") || rel.ends_with("tests.rs") {
+            continue;
+        }
+        let prod = tunlion_source_scan::production_keeping_lines(&text);
+        if let Some(at) = prod.find(".expired_direct()") {
+            let rest = &prod[at..];
+            let end = rest.find("\n        }\n").unwrap_or(rest.len());
+            assert!(rest[..end].contains("direct_fallback("), "{rel}: an expired direct dial falls back without direct_fallback");
+        }
+    }
+}

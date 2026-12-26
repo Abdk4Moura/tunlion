@@ -12069,3 +12069,56 @@ async fn a_probe_that_finds_only_a_relay_path_is_never_an_upgrade() {
     assert!(conn.links[pid].transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &session_t)));
     assert!(!session.is_dead(), "the session was closed");
 }
+
+/// Design step 6 (owner decision 7): a known CLI device's session is QUIC,
+/// direct or over the relay inside the session, never a WebRTC link. Its
+/// establishment armed a direct dial and built a WebRTC link beside it
+/// ("link opened (built) ... route=webrtc" in every slow-link gate run, the
+/// direct connection then adopted over it), and a direct dial that ran out
+/// of budget fell back to WebRTC. Now neither builds one: the establish
+/// builds nothing, and an expired direct dial is dialled again (its race
+/// carries the relay legs). A browser (`webrtc_only`, its own hint) and a
+/// peer met only through a code ceremony keep WebRTC.
+#[tokio::test]
+async fn a_cli_pairs_establishment_opens_no_webrtc_link() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    let pid = "sid-cli-peer";
+    let info = json!({ "id": pid, "name": "user@peer", "uid": "uid-cli-peer" });
+    conn.roster.insert(pid.into(), info.clone());
+    conn.note_binding(pid, ("peer".into(), "pair-secret".into()));
+    conn.start_direct(pid, "pair-secret").await;
+    conn.establish_as(info.clone(), None).await.expect("establish");
+    assert!(!conn.links.contains_key(pid), "a WebRTC link was built toward a known CLI device");
+    assert!(!conn.builds.builds.contains_key(pid), "a WebRTC build is in flight toward a known CLI device");
+    assert!(conn.direct_pending.contains_key(pid), "the direct dial (with its relay legs) is not armed");
+    // The direct dial runs out of budget: it is dialled again, never a WebRTC fallback.
+    conn.direct_pending.get_mut(pid).unwrap().deadline = Instant::now();
+    for (p, i, b) in conn.expired_direct() {
+        conn.direct_fallback(&p, i, b).await.expect("fallback");
+    }
+    assert!(!conn.links.contains_key(pid) && !conn.builds.builds.contains_key(pid), "the expired dial fell back to WebRTC");
+    assert!(conn.direct_pending.contains_key(pid), "the expired dial was not dialled again");
+
+    // A browser keeps WebRTC.
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    conn.roster.insert(pid.into(), info.clone());
+    conn.note_binding(pid, ("peer".into(), "pair-secret".into()));
+    conn.direct.webrtc_only.insert(pid.into());
+    test_inline::set(false);
+    conn.establish_as(info, None).await.expect("establish");
+    test_inline::set(true);
+    assert!(
+        conn.links.contains_key(pid) || conn.builds.builds.contains_key(pid) || conn.builds.build_deferred.contains_key(pid),
+        "a browser lost its WebRTC build"
+    );
+}

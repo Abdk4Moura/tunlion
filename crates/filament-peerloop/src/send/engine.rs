@@ -634,7 +634,7 @@ async fn drive_over(
         // code receiver.
         for (pid, info, (name, secret)) in conn.expired_direct() {
             conn.note_binding(&pid, (name.clone(), secret.clone()));
-            conn.establish_as(info, None).await.map_err(|error| {
+            conn.direct_fallback(&pid, info, (name.clone(), secret.clone())).await.map_err(|error| {
                 SendFailure::engine(format!(
                     "direct fallback establish failed for {pid}: {error}"
                 ))
