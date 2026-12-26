@@ -239,7 +239,8 @@ async fn run(
                 .to_string(),
         ));
     }
-    if store.local_device_cert_path().exists() {
+    let cert = store.local_device_cert_path();
+    if crate::sim_rt::run_blocking(move || cert.exists()).await.unwrap_or(true) {
         return Err(JoinFailure::Usage(
             "this device already holds a joined certificate; refusing to overwrite it".to_string(),
         ));

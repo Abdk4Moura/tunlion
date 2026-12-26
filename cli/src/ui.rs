@@ -909,6 +909,8 @@ pub fn exit_quietly_on_broken_pipe() {
         if is_broken_pipe_print(payload) {
             crate::exit_codes::terminate_process(CLOSED_PIPE_EXIT.load(Ordering::Relaxed));
         }
+        // What was queued before the panic is written before its report.
+        flush_stderr(Duration::from_millis(200));
         previous(info);
     }));
 }

@@ -108,7 +108,7 @@ pub fn version_refusal(e: &quinn::ConnectionError) -> bool {
 
 /// What a peer of another direct link protocol is told it was refused for.
 pub const VERSION_REFUSAL_LINE: &str = "the other device runs another version of the direct link protocol \
-     (this one runs filament-direct/2); update both devices";
+     (this one runs filament-direct/3); update both devices";
 
 /// Why a failed QUIC handshake was a refusal, as (gate marker, the sentence
 /// said to the person), or None when it was not one. The one decision

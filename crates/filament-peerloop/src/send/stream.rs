@@ -168,7 +168,7 @@ pub async fn stream_one(
                 } else {
                     None
                 };
-                t.send_frame(sid, pos, cur_buf).await?;
+                t.send_bulk_frame(sid, pos, cur_buf).await?;
                 let send_us = t_send_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
                 pos += cur_n as u64;
 
@@ -460,5 +460,25 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(t.started.load(Ordering::SeqCst), at_drop, "a range task outlived its send");
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Source guard: a transfer's bytes (a file sent, a warm-link file, a folder
+/// sync's records) ride the bulk lane (`Transport::send_bulk_frame`), below
+/// every session's bytes and the access gossip; a session's bytes ride
+/// `send_frame` (the interactive lane). Which lane a frame rides is then
+/// decided by `lane::lane_of` alone.
+#[cfg(test)]
+mod lane_class_guard {
+    #[test]
+    fn a_transfers_bytes_ride_the_bulk_lane() {
+        for (file, src) in [
+            ("send/stream.rs", tunlion_source_scan::production(&tunlion_source_scan::source!("stream.rs"))),
+            ("l2/warm_send.rs", tunlion_source_scan::production(&tunlion_source_scan::source!("../l2/warm_send.rs"))),
+            ("sync.rs", tunlion_source_scan::production(&tunlion_source_scan::source!("../sync.rs"))),
+        ] {
+            assert!(src.contains(".send_bulk_frame("), "{file} sends a transfer's bytes on the bulk lane");
+            assert!(!src.contains(".send_frame("), "{file} sends a transfer's bytes on the interactive lane");
+        }
     }
 }

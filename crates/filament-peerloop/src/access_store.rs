@@ -553,6 +553,44 @@ thread_local! {
     static BRIDGE_MEMO: std::cell::RefCell<Option<std::collections::HashMap<BridgeKey, BridgeOutput>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// The store every [`PersistentAccessStore::open_shared`] of its config
+    /// directory reads on this thread inside [`with_store_pinned`].
+    static PINNED: std::cell::RefCell<Option<(PathBuf, Arc<PersistentAccessStore>)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn pinned_store(config_dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    PINNED.with(|p| p.borrow().as_ref().filter(|(d, _)| d == config_dir).map(|(_, s)| s.clone()))
+}
+
+/// Run `f` with every [`PersistentAccessStore::open_shared`] of `config_dir`
+/// on this thread reading `store`: one snapshot, never the disk, never the
+/// store's lock. Synchronous and per thread, so it reaches nothing outside
+/// `f`. A run inside another keeps the outer one's store.
+pub fn with_store_pinned<R>(config_dir: &Path, store: Arc<PersistentAccessStore>, f: impl FnOnce() -> R) -> R {
+    if PINNED.with(|p| p.borrow().is_some()) {
+        return f();
+    }
+    struct Unpin;
+    impl Drop for Unpin {
+        fn drop(&mut self) {
+            PINNED.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    PINNED.with(|p| *p.borrow_mut() = Some((config_dir.to_path_buf(), store)));
+    let _unpin = Unpin;
+    f()
+}
+
+/// The access store a running daemon decides over for `config_dir` (its
+/// loop's facts: every write it made through its cache, and every change
+/// another process told it of), from any task, or `None` outside a daemon.
+/// Reading it never takes the store's lock, so it never waits behind a
+/// write (and that write's fsyncs) the way a read from the disk does.
+pub fn daemon_store(config_dir: &Path) -> Option<Arc<PersistentAccessStore>> {
+    crate::recv::store::loop_facts::decision_store(config_dir)
+}
+
 /// Run `f` as one listing: every [`bridge_store`] of the same store in it
 /// reads the first one's translation (one translation of the store, not one
 /// per answer). A run inside another keeps the outer one's. Per thread and
@@ -607,24 +645,32 @@ fn bridge_store_uncached(
     out
 }
 
-/// What a translation is a function of: the objects the store holds (their
-/// hashes, in order) and its root, this device, its local state and the
-/// time (and the departure window a test may set). The same inputs
-/// translate the same.
+/// What a translation is a function of: the objects the store holds that
+/// can change a decision (their hashes, in order; [`changes_decisions`]) and
+/// its root, this device, its local state and the time (and the departure
+/// window a test may set). The same inputs translate the same.
 type TranslationKey = (Hash, Option<DeviceKey>, Hash, u64, u64);
 
 ///
 /// Complete by construction: a translation reads the store only through its
 /// objects (each named by the hash of its object and signer; a signature is
 /// never read) and its root, and reads nothing else but these arguments and
-/// the departure window. `None` (never held) when the local state does not
+/// the departure window. An object that changes no decision (an audit
+/// record) translates to nothing and is read by no step of a translation, so
+/// it is not part of the key: every served command's record, as it goes
+/// round, would otherwise make every daemon it reaches translate the whole
+/// store again, several times (each gossip message's classification and
+/// listing, the devices scan, the cut list), a few ms each and more on a busy
+/// runner, while a shell's keystrokes wait for the CPU. `None` (never held) when the local state does not
 /// serialize: a key that could not tell two states apart is never made.
 fn translation_key(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, now: u64) -> Option<TranslationKey> {
     use sha2::Digest as _;
     let mut objects = sha2::Sha256::new();
     objects.update(store.root());
-    for (hash, _) in store.iter() {
-        objects.update(hash);
+    for (hash, s) in store.iter() {
+        if changes_decisions(s.object.kind()) {
+            objects.update(hash);
+        }
     }
     let local: Hash = sha2::Sha256::digest(serde_json::to_vec(local_state).ok()?).into();
     Some((objects.finalize().into(), local_device.copied(), local, now, crate::test_hooks::ephemeral_unheard_secs()))
@@ -3418,6 +3464,11 @@ fn own_head_for_scope(
         return None;
     }
     let dk = self_key?;
+    // A peer stores the head it hears and judges this device's chain against
+    // it: the head leaves only once every entry under it is durable, or a
+    // power loss would shorten the chain under a head a peer holds and read
+    // as a rewrite.
+    flush_batched_appends();
     history_head(store, dk)
 }
 
@@ -3480,6 +3531,11 @@ pub struct GossipStep {
 }
 
 fn chunk_objects(root: Hash, mut raws: Vec<Vec<u8>>, out: &mut Vec<GossipMsg>) {
+    // An object leaves this device only once it is on its disk: a batched
+    // audit record is made durable before it is gossiped.
+    if !raws.is_empty() {
+        flush_batched_appends();
+    }
     // Place safety objects first so rate-limited priority inspection only needs
     // to inspect index 0.
     raws.sort_by_key(|raw| {
@@ -4141,8 +4197,19 @@ fn sync_all_sim(f: &std::fs::File) -> std::io::Result<()> {
     }
     #[cfg(not(feature = "sim"))]
     {
+        crate::test_hooks::disk_stall();
+        #[cfg(test)]
+        FSYNCS.with(|n| n.set(n.get() + 1));
         f.sync_all()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// fsyncs of the access store made on this thread.
+    static FSYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Appends to an object log that were made durable before returning.
+    static LOG_FSYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `e` is a lock not acquired by its deadline: the store is busy, not
@@ -5118,6 +5185,18 @@ impl PersistentAccessStore {
         if let Some(held) = crate::recv::store::loop_facts::serve_store(config_dir) {
             return Ok(held);
         }
+        if let Some(held) = pinned_store(config_dir) {
+            return Ok(held);
+        }
+        // In the daemon, off its loop as on it: the store its decisions use
+        // (its loop's facts, holding every write it made and every change
+        // another process told it of), read without the store's lock. Only
+        // the facts' own refresh reads the disk.
+        if !crate::recv::store::loop_facts::refreshing() {
+            if let Some(held) = crate::recv::store::loop_facts::decision_store(config_dir) {
+                return Ok(held);
+            }
+        }
         type Entry = (SharedFingerprint, Arc<PersistentAccessStore>, u64);
         static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5729,7 +5808,11 @@ impl PersistentAccessStore {
             .insert(&raw, self.verifier.as_ref())
             .map_err(|r| anyhow!("history entry refused: {}", r.as_str()))?;
         if let Inserted::New(_) = ins {
-            self.loaded_log_offset += append_object_log(&self.objects_path, &[raw.as_slice()])?;
+            // This device's own audit record: durable in the next batch, so
+            // neither the exec it records nor the store's lock waits on the
+            // disk for it (docs/design-access.md, section 6).
+            self.loaded_log_offset +=
+                append_object_log_as(&self.objects_path, &[raw.as_slice()], Durability::Batched)?;
             if self.loaded_log_ino.is_none() {
                 self.loaded_log_ino = file_ino(&self.objects_path);
             }
@@ -5834,7 +5917,22 @@ impl PersistentAccessStore {
         }
         let frames: Vec<Vec<u8>> = inserted.iter().filter_map(|h| self.store.get(h).map(|s| s.encode())).collect();
         let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
-        self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
+        // Objects that change no decision (another device's audit records,
+        // as every served command's gossip brings) are durable in the next
+        // batch, like this device's own; anything that can change a decision
+        // is durable before the append returns. A gossip apply fsynced every
+        // peer's history record, one per exec per device, under the store's
+        // lock (docs/design-access.md, section 6).
+        let durability = if inserted
+            .iter()
+            .filter_map(|h| self.store.get(h))
+            .all(|s| !changes_decisions(s.object.kind()))
+        {
+            Durability::Batched
+        } else {
+            Durability::Now
+        };
+        self.loaded_log_offset += append_object_log_as(&self.objects_path, &frame_refs, durability)?;
         if self.loaded_log_ino.is_none() {
             self.loaded_log_ino = file_ino(&self.objects_path);
         }
@@ -6597,6 +6695,63 @@ fn file_ino(_path: &Path) -> Option<u64> {
 }
 
 fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
+    append_object_log_as(path, frames, Durability::Now)
+}
+
+/// When an append reaches the disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Durability {
+    /// Before the append returns: an object that can change a decision.
+    Now,
+    /// In the next batch ([`HISTORY_SYNC_BATCH`]): this device's own audit
+    /// records, which nothing waits on.
+    Batched,
+}
+
+/// How long a batched append may wait to be made durable. The records of a
+/// box that loses power within it are lost; a crash of the daemon alone
+/// loses nothing (the kernel holds the write). docs/design-access.md, section 6.
+pub const HISTORY_SYNC_BATCH: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Object logs written past their last fsync, made durable by the batch
+/// writer ([`flush_batched_appends`]).
+static UNSYNCED_LOGS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Wakes the batch writer.
+static BATCH_WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+fn note_batched_append(path: &Path) {
+    UNSYNCED_LOGS.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf());
+    let tx = BATCH_WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _ = std::thread::Builder::new().name("history-sync".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                // One fsync for every append of the batch.
+                std::thread::sleep(HISTORY_SYNC_BATCH);
+                while rx.try_recv().is_ok() {}
+                flush_batched_appends();
+            }
+        });
+        tx
+    });
+    let _ = tx.send(());
+}
+
+/// Make every batched append durable now: the batch writer's step, and what
+/// a sender of objects runs first, so an object leaves this device only once
+/// it is on its disk. Needs no store lock: an fsync of the log covers every
+/// write made to it before.
+pub fn flush_batched_appends() {
+    let paths = std::mem::take(&mut *UNSYNCED_LOGS.lock().unwrap_or_else(|e| e.into_inner()));
+    for path in paths {
+        if let Ok(f) = File::open(&path) {
+            let _ = sync_all_sim(&f);
+        }
+    }
+}
+
+fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -> Result<u64> {
     if frames.is_empty() {
         return Ok(0);
     }
@@ -6625,6 +6780,14 @@ fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
     let mut f = opts.open(path).with_context(|| format!("open {}", path.display()))?;
     f.write_all(&batch)?;
     f.flush()?;
+    // A new log is made durable at once (with its directory entry); after
+    // that, a batched append waits for the batch.
+    if durability == Durability::Batched && !was_new && !cfg!(feature = "sim") {
+        note_batched_append(path);
+        return Ok(batch.len() as u64);
+    }
+    #[cfg(test)]
+    LOG_FSYNCS.with(|n| n.set(n.get() + 1));
     sync_all_sim(&f)?;
     #[cfg(unix)]
     if was_new {
@@ -8416,6 +8579,114 @@ mod tests {
         let (step, _) = owner.apply_gossip(Some(&c_dev), Some(&b_dev), to_member, ask, now).unwrap();
         assert!(step.peer_covers.converged, "a later round agrees too");
         assert!(step.outgoing.is_empty(), "and leaves nothing to send: {:?}", step.outgoing);
+    }
+
+    /// A served command's history entry is appended without waiting for the
+    /// disk: no fsync on the thread that records it, the store's lock held
+    /// only for the write. It is durable at the next batch, and before it, or
+    /// the head that counts it, leaves the device. An object that can change
+    /// a decision is still durable before its insert returns.
+    #[test]
+    fn a_history_entry_waits_for_no_fsync_and_leaves_only_once_durable() {
+        let dir = TempDir::new("history-batched");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mut a = PersistentAccessStore::open(&dir.0).unwrap();
+        a.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        a.insert_signed(&genesis).unwrap();
+        a.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None })).unwrap();
+        let fsyncs = || FSYNCS.with(|n| n.get());
+        let before = fsyncs();
+        a.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec())
+            .unwrap()
+            .expect("an entry");
+        assert_eq!(fsyncs() - before, 0, "recording a served command waited for the disk");
+        let pending = || UNSYNCED_LOGS.lock().unwrap().contains(&a.objects_path);
+        assert!(pending(), "the entry waits for the batch");
+        // Its head leaves only once it is durable.
+        let msg = make_fingerprint_msg(a.store(), Some(&a_dev), GossipPeerScope::OwnerEnrolled, 100);
+        assert!(matches!(msg, GossipMsg::Fingerprint { history_head: Some(_), .. }), "{msg:?}");
+        assert!(!pending(), "the head left before the entry under it was durable");
+        // A decision is durable before its insert returns.
+        let before = fsyncs();
+        a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None })).unwrap();
+        assert!(fsyncs() - before >= 1, "an enrolment was accepted before it was durable");
+    }
+
+    /// A store that gained only an audit record translates as it did: the
+    /// held translation is used, not a new one made (the verify mode of tests
+    /// checks it against a fresh one of the new store).
+    #[test]
+    fn an_audit_record_does_not_make_the_store_translate_again() {
+        let dir = TempDir::new("translate-history");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let local = LocalState::default();
+        let first = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
+        let before = bridges_in_process();
+        ps.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec()).unwrap();
+        let again = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
+        assert_eq!(first, again);
+        assert_eq!(bridges_in_process() - before, 0, "an audit record made the store translate again");
+    }
+
+    /// A peer's history entries applied from gossip wait for no fsync of the
+    /// object log: like
+    /// this device's own, they change no decision and are durable in the next
+    /// batch. (Each served command's record was fsynced on every device it
+    /// reached, under the store's lock; on a CI runner the owner's thread sat
+    /// in submit_bio_wait inside a 311 ms IO stall during a warm exec.)
+    #[test]
+    fn a_peers_history_from_gossip_waits_for_no_fsync() {
+        let dir_a = TempDir::new("gossip-hist-a");
+        let dir_b = TempDir::new("gossip-hist-b");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let genesis = sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } });
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None });
+        let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None, name: None });
+        let open = |dir: &TempDir| {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &mesh, &enrol_a, &enrol_b] {
+                ps.insert_signed(o).unwrap();
+            }
+            ps
+        };
+        let mut a = open(&dir_a);
+        let mut b = open(&dir_b);
+        a.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec()).unwrap();
+        let entry: Vec<u8> = a.store().of_kind(Kind::History).map(|(_, s)| s.encode()).next().expect("the entry");
+        let before = LOG_FSYNCS.with(|n| n.get());
+        let (step, _, _) = b
+            .apply_gossip_verified(Some(&b_dev), &a_dev, GossipMsg::Objects { root, objects: vec![entry] }, 100)
+            .unwrap();
+        assert_eq!(step.inserted.len(), 1, "the entry was taken");
+        assert_eq!(LOG_FSYNCS.with(|n| n.get()) - before, 0, "a peer's history entry waited for the disk");
     }
 
     #[test]

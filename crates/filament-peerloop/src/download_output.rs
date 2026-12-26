@@ -155,21 +155,29 @@ impl OwnedDownload {
                 crate::driver::DriverOutcome::Returned(result)=>result?,
             }
             if cancel.is_cancelled(){return Err(OutputError::Cancelled);}
-            let root=std::fs::read_link(format!("/proc/self/fd/{}",self.directory.as_raw_fd()))?;
-            let source=std::ffi::CString::new(format!("/proc/self/fd/{}",self.file.as_raw_fd())).map_err(|_|OutputError::Failed)?;
-            for suffix in 0..1024u32{
-                let candidate=if suffix==0{self.name.clone()}else{format!("{}-{suffix}",self.name)};
-                let target=std::ffi::CString::new(candidate.clone()).map_err(|_|OutputError::InvalidName)?;
-                // Link the pinned OPEN inode, not a replaceable staging name.
-                let rc=unsafe{libc::linkat(libc::AT_FDCWD,source.as_ptr(),self.directory.as_raw_fd(),target.as_ptr(),libc::AT_SYMLINK_FOLLOW)};
-                if rc==0{
-                    let path=root.join(candidate);
-                    unsafe{libc::unlinkat(self.directory.as_raw_fd(),self.staging.as_ptr(),0);}
-                    self.directory.sync_all().map_err(|_|OutputError::DurabilityUnknown(path.clone()))?;
-                    return Ok(PublishedDownload{path,bytes:self.written,sha256:digest,durable:true});
-                }
-                let error=std::io::Error::last_os_error();if error.kind()==std::io::ErrorKind::AlreadyExists{continue;}return Err(error.into());
-            }Err(OutputError::Limit)
+            // The publish (link the open inode, unlink the staging name, fsync
+            // the directory) runs on a blocking thread, still in one no-await
+            // section; `self` holds both descriptors open until it returns.
+            let dir_fd=self.directory.as_raw_fd();let file_fd=self.file.as_raw_fd();
+            let name=self.name.clone();let staging=self.staging.clone();let written=self.written;
+            crate::sim_rt::run_blocking(move||->Result<PublishedDownload,OutputError>{
+                let root=std::fs::read_link(format!("/proc/self/fd/{dir_fd}"))?;
+                let source=std::ffi::CString::new(format!("/proc/self/fd/{file_fd}")).map_err(|_|OutputError::Failed)?;
+                for suffix in 0..1024u32{
+                    let candidate=if suffix==0{name.clone()}else{format!("{name}-{suffix}")};
+                    let target=std::ffi::CString::new(candidate.clone()).map_err(|_|OutputError::InvalidName)?;
+                    // Link the pinned OPEN inode, not a replaceable staging name.
+                    let rc=unsafe{libc::linkat(libc::AT_FDCWD,source.as_ptr(),dir_fd,target.as_ptr(),libc::AT_SYMLINK_FOLLOW)};
+                    if rc==0{
+                        let path=root.join(candidate);
+                        unsafe{libc::unlinkat(dir_fd,staging.as_ptr(),0);}
+                        // SAFETY: a descriptor `self` keeps open across this call.
+                        if unsafe{libc::fsync(dir_fd)}!=0{return Err(OutputError::DurabilityUnknown(path));}
+                        return Ok(PublishedDownload{path,bytes:written,sha256:digest,durable:true});
+                    }
+                    let error=std::io::Error::last_os_error();if error.kind()==std::io::ErrorKind::AlreadyExists{continue;}return Err(error.into());
+                }Err(OutputError::Limit)
+            }).await.map_err(|_|OutputError::Failed)?
         }
         #[cfg(all(target_os="windows",feature="mount-server"))]
         {

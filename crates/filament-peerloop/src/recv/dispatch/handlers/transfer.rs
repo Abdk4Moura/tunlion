@@ -94,6 +94,9 @@ impl RecvLoop<'_> {
         offset: Option<u64>,
         data: bytes::Bytes,
     ) -> Result<Step> {
+        if data.len() <= 4096 {
+            crate::test_hooks::latmark(&format!("exec loop-chunk sid={sid} len={}", data.len()));
+        }
         let RecvLoop {
             ref log,
             ref host,

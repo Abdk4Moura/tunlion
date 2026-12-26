@@ -289,7 +289,7 @@ third device relays) and is dialed like any other.
 
 ## 10. The handshake on a discovered address
 
-The listener is a QUIC endpoint (ALPN `filament-direct/2` only, any
+The listener is a QUIC endpoint (ALPN `filament-direct/3` only, any
 certificate; a dialer offering another fails the handshake)
 that authenticates each connection as in `direct.rs`: `km` = the 32-byte TLS
 exporter value with label `filament-direct-auth` and empty context; `tkey` =

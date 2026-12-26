@@ -262,9 +262,21 @@ impl RecvLoop<'_> {
         let mut prior_full: Option<String> = None;
         // Stdout cannot resume: a same-named partial in the
         // directory is not this stream's.
-        if !to_stdout && part_path.is_file() {
-            let prior = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-            match PartMeta::load(&meta_path) {
+        // The partial and its record are read on a blocking thread, never
+        // this runtime worker.
+        let resumable = if to_stdout {
+            None
+        } else {
+            let (part, meta) = (part_path.clone(), meta_path.clone());
+            crate::sim_rt::run_blocking(move || {
+                part.is_file().then(|| (std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0), PartMeta::load(&meta)))
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        if let Some((prior, loaded)) = resumable {
+            match loaded {
                 Some(m) if m.size == size && prior <= size => {
                     let head_ok = match (&m.head, &offer_head) {
                         (Some(a), Some(b)) => a == b,
@@ -1004,7 +1016,10 @@ impl RecvLoop<'_> {
             // the stale partial first (unlinking a symlink drops the link,
             // not its target); a symlink planted in the gap still trips
             // O_EXCL and is declined below, not followed.
-            let _ = std::fs::remove_file(&part_path);
+            {
+                let part = part_path.clone();
+                let _ = crate::sim_rt::run_io(move || std::fs::remove_file(part)).await;
+            }
             let created = match (PartMeta {
                 size,
                 head: offer_head,
@@ -1207,30 +1222,37 @@ impl RecvLoop<'_> {
             .filter(|((p, _), inc)| *p == pid && inc.id == id)
             .map(|(k, _)| k.clone())
             .collect();
-        let remove_part = |part: &Path| {
-            let _ = std::fs::remove_file(part);
-            let mut meta = part.as_os_str().to_owned();
-            meta.push(".meta");
-            let _ = std::fs::remove_file(PathBuf::from(meta));
-        };
+        // Partials removed on a blocking thread, never this runtime worker.
         // The stream may already be parked (the sender's leave can
         // land first and flush it out of the table), so the partial
         // is also found by the name it was offered under.
         let mut names: Vec<String> = Vec::new();
+        let mut parts: Vec<PathBuf> = Vec::new();
         for k in keys {
             if let Some(inc) = st.by_sid.remove(&k) {
                 if !to_stdout {
-                    remove_part(inc.part_path.as_path());
+                    parts.push(inc.part_path.clone());
                 }
                 names.push(inc.name.clone());
             }
+        }
+        if !parts.is_empty() {
+            let _ = crate::sim_rt::run_blocking(move || parts.iter().for_each(|p| remove_part_blocking(p))).await;
         }
         if names.is_empty() && !to_stdout {
             if let Some(raw) = v["name"].as_str() {
                 let name = filament_transfer::safe_incoming_name(raw);
                 let part = dir.join(format!("{name}.part"));
-                if part.is_file() {
-                    remove_part(part.as_path());
+                let removed = crate::sim_rt::run_blocking(move || {
+                    let found = part.is_file();
+                    if found {
+                        remove_part_blocking(part.as_path());
+                    }
+                    found
+                })
+                .await
+                .unwrap_or(false);
+                if removed {
                     names.push(name);
                 }
             }
@@ -1353,4 +1375,12 @@ impl RecvLoop<'_> {
         );
         Ok(Step::Proceed)
     }
+}
+
+/// Remove a partial and its record. Blocking: call it on a blocking thread.
+fn remove_part_blocking(part: &Path) {
+    let _ = std::fs::remove_file(part);
+    let mut meta = part.as_os_str().to_owned();
+    meta.push(".meta");
+    let _ = std::fs::remove_file(PathBuf::from(meta));
 }

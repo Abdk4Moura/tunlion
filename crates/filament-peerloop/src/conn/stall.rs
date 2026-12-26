@@ -478,8 +478,11 @@ impl Conn {
             self.resil.in_flight_since.remove(pid);
             idle_ms
         };
+        // Through the log sink (debug level), never a direct write to stderr
+        // from the loop: the host writes its log off the loop, and a write to
+        // a log file can wait on the filesystem's journal for tens of ms.
         #[cfg(debug_assertions)]
-        eprintln!(
+        self.log.debug(&format!(
             "[STALL] pid={pid} in_flight={in_flight} transport_up={transport_up} flowed={flowed} idle_ms={idle_ms} workers={} cluster={:?}",
             workers.len(),
             transport
@@ -487,7 +490,7 @@ impl Conn {
                 .into_iter()
                 .chain(workers.iter().map(|w| w.idle_ms()))
                 .collect::<Vec<_>>()
-        );
+        ));
         let obs = resilience::LiveObs {
             in_flight,
             transport_up,

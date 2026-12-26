@@ -156,8 +156,17 @@ pub async fn mount_cmd(
     // Track the mount point so a failed mount (e.g. the peer has no sshd) doesn't
     // leave an empty dir behind. Only dirs WE create are tracked; disarmed on any
     // success path.
-    let mut mp_guard = if !Path::new(&local_path).exists() {
-        std::fs::create_dir_all(&local_path)?;
+    let created = {
+        let local_path = local_path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            if Path::new(&local_path).exists() {
+                return Ok(false);
+            }
+            std::fs::create_dir_all(&local_path).map(|_| true)
+        })
+        .await??
+    };
+    let mut mp_guard = if created {
         crate::ui::say(&format!("created mount point: {local_path}"));
         Some(MountPointGuard { path: local_path.clone(), active: true })
     } else {
@@ -619,7 +628,11 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
             }
         }
         None => {
-            if Path::new(target).exists() {
+            let exists = {
+                let target = target.to_string();
+                tokio::task::spawn_blocking(move || Path::new(&target).exists()).await.unwrap_or(false)
+            };
+            if exists {
                 let status = crate::platform::tokio_command("fusermount")
                     .arg("-u")
                     .arg(target)

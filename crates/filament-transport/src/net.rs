@@ -730,6 +730,13 @@ pub trait Transport: Send + Sync {
     /// Applies backpressure.  `offset` is the byte position in the file (0 for
     /// non-file streams such as L2 pty/ssh transport).
     async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()>;
+    /// `send_frame` for a transfer's bytes (a file's): a direct link sends
+    /// them on its bulk lane, below every session's bytes and the access
+    /// gossip (`lane::DataClass::Bulk`), so a keystroke never waits behind
+    /// them. A transport with one data lane keeps the default.
+    async fn send_bulk_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
+        self.send_frame(sid, offset, payload).await
+    }
     /// Resolve once all queued bytes are flushed to the wire.
     async fn flush(&self) -> Result<()>;
     /// FINAL-teardown drain: block until the peer has acknowledged *all* written
@@ -1284,7 +1291,7 @@ impl Transport for DataChannelTransport {
         // never drains the buffer and never notifies, and an unbounded park
         // here is a sender that never learns its receiver is gone.
         let t_bp = if trace { Some(crate::clock::Instant::now()) } else { None };
-        // A data frame is bulk (`lane::frame_lane`): it waits here, outside
+        // A data frame is bulk on an association (`lane::bulk_has_room`): it waits here, outside
         // the write gate, until it fits in its share of the association's
         // send queue, so control never waits behind it.
         let room = |t: &Self| crate::lane::bulk_has_room(t.raw.buffered_amount(), framed.len());
@@ -3747,7 +3754,7 @@ async fn open_keyed(
                             // Deliberately NO backpressure park here: an IP packet
                             // that cannot go now is dropped by the queue bound, and
                             // parking would let the tunnel stall file transfer.
-                            // It is bulk too (`lane::frame_lane`): one that does
+                            // It is bulk too (`lane::bulk_has_room`): one that does
                             // not fit in the bulk share of the queue is dropped.
                             if !crate::lane::bulk_has_room(raw_d.buffered_amount(), framed.len()) {
                                 continue;

@@ -35,6 +35,9 @@
 #                thread's CPU time while the warm execs run
 #                (TUNLION_TEST_LOOP_BUDGET_MS); wall time alone is preemption
 #                on a busy machine, noted and not failed
+#   L10 slow disk 20 more warm execs with every fsync of both members' access
+#                stores stalled 300 ms (TUNLION_TEST_DISK_STALL_FILE): each
+#                one still <= 2 RTT + 50 ms
 #
 # Needs root (a network namespace, netem on its loopback, a tmpfs over
 # /etc/ssh in the gate's own mount namespace). Never touches the host's
@@ -89,7 +92,7 @@ enroll_delegate m1
 enroll_delegate m2
 up_member() {  # $1 name
   mkdir -p "$WORK/$1-drop"
-  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 TUNLION_TEST_LOOP_BUDGET_MS=25 "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
+  env TUNLION_CONFIG_DIR="$WORK/$1" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_TEST_LATMARK=1 TUNLION_TEST_LOOP_BUDGET_MS=25 TUNLION_TEST_DISK_STALL_FILE="$WORK/disk-stall-ms" "$BIN" --server "$SERVER" up --dir "$WORK/$1-drop" \
     >"$WORK/up-$1.log" 2>&1 &
   FIX_PIDS+=($!)
 }
@@ -128,6 +131,9 @@ import ctypes, os, struct, sys, select, time, json
 libc = ctypes.CDLL(None, use_errno=True)
 IN_MODIFY, IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_MOVED_TO = 0x2, 0x8, 0x10, 0x80
 secs = float(sys.argv[1]); dirs = sys.argv[2:]
+import signal
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 fd = libc.inotify_init1(os.O_NONBLOCK)
 wd = {}
 for d in dirs:
@@ -140,8 +146,8 @@ dirty = set()
 end = time.monotonic() + secs
 while True:
     left = end - time.monotonic()
-    if left <= 0: break
-    r, _, _ = select.select([fd], [], [], left)
+    if left <= 0 or stop: break
+    r, _, _ = select.select([fd], [], [], min(left, 0.2))
     if not r: continue
     try:
         data = os.read(fd, 65536)
@@ -167,6 +173,19 @@ while True:
         counts[key] = counts.get(key, 0) + 1
 print(json.dumps(counts))
 PY
+# Precondition: the disk is not still writing back what ran before the gate.
+# The job builds the daemon (gigabytes of debug artifacts) and copies its
+# binary just before this; the kernel writes those dirty pages back about
+# 30 s later (dirty_expire), which lands on the warm execs. Every fsync the
+# daemons make then waits for the journal behind that writeback, and a spike
+# was the disk, not the daemons: a 347 ms exec on a CI runner with the
+# system's IO "full" stall at 261 ms in its window and the daemons' threads
+# in jbd2_log_wait_commit and rq_qos_wait (l3-sampler.txt). The backlog is
+# written now, and how much there was is said.
+dirty_kb() { awk '/^(Dirty|Writeback):/ {s += $2} END {print s + 0}' /proc/meminfo; }
+echo "## disk backlog before the measurements: $(dirty_kb) kB dirty or under writeback"
+sync
+echo "## disk backlog after sync: $(dirty_kb) kB"
 # The reads are counted from before the last exec of the setup, so a change
 # it causes and the reads that follow it fall in the same count.
 python3 "$WORK/opens.py" "$((WINDOW_SECS + 3))" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
@@ -217,9 +236,84 @@ else
   bad "L2 reads: $reads in ${WINDOW_SECS}s at rest"
 fi
 
+# The gate network's UDP drops (its own namespace's /proc/net/snmp): a
+# datagram a daemon's socket had no room for is a QUIC packet lost, and a
+# lost packet is a retransmission one probe timeout later (about 2 RTT).
+udp_drops() {
+  awk '/^Udp:/ { if (!h) { for (i = 2; i <= NF; i++) n[i] = $i; h = 1 } else { for (i = 2; i <= NF; i++) if (n[i] ~ /InErrors|RcvbufErrors|SndbufErrors/) printf "%s=%s ", n[i], $i } }' /proc/net/snmp
+}
 # ----------------------------------------------------------------------- L3 --
+echo "## udp drops before L3: $(udp_drops)"
 rtt_int=$(python3 -c "print(round(float('$rtt')))")
 exec_budget=$((2 * rtt_int + 50))
+# While the warm execs run, a sampler records every 10 ms what a spike would
+# be waiting on outside the marks: the kernel's IO and CPU pressure stall
+# totals (PSI, microseconds), the CPUs' steal time, and every thread of the
+# daemons and of a running `tunlion` command blocked in the kernel (state D)
+# with the kernel function it waits in (wchan), its system call and the file
+# that call names. l3-sampler.txt; a spike's
+# window then says whether its processes were blocked on the disk, starved,
+# or neither.
+cat >"$WORK/l3-sampler.py" <<'PY'
+import os, sys, time
+out = open(sys.argv[1], "w", buffering=1)
+daemons = set(sys.argv[2:])
+def read(p):
+    try:
+        with open(p) as f: return f.read()
+    except OSError: return ""
+def psi(kind):
+    t = {}
+    for line in read(f"/proc/pressure/{kind}").splitlines():
+        parts = line.split()
+        t[parts[0]] = parts[-1].split("=")[1]
+    return f"{t.get('some', '-')}/{t.get('full', '-')}"
+def steal():
+    f = read("/proc/stat").split("\n", 1)[0].split()
+    return f[8] if len(f) > 8 else "-"
+last = None
+while True:
+    pids = set(daemons)
+    for d in os.listdir("/proc"):
+        if d.isdigit() and b"tunlion" in (read(f"/proc/{d}/comm").encode()):
+            pids.add(d)
+    blocked = []
+    for pid in pids:
+        try: tids = os.listdir(f"/proc/{pid}/task")
+        except OSError: continue
+        for tid in tids:
+            st = read(f"/proc/{pid}/task/{tid}/stat")
+            if not st: continue
+            state = st.rsplit(")", 1)[-1].split()[0]
+            if state == "D":
+                comm = read(f"/proc/{pid}/task/{tid}/comm").strip().replace(" ", "_")
+                # The call it is in, and the file it names (fsync, write: the
+                # first argument is the descriptor), so a stall names its file.
+                sc = read(f"/proc/{pid}/task/{tid}/syscall").split()
+                what = ""
+                if len(sc) > 1 and sc[0].isdigit():
+                    try:
+                        fd = int(sc[1], 16)
+                        what = f":sys{sc[0]}:{os.path.basename(os.readlink(f'/proc/{pid}/fd/{fd}'))}"
+                    except (OSError, ValueError):
+                        what = f":sys{sc[0]}"
+                blocked.append(f"{pid}/{tid}({comm}):{read(f'/proc/{pid}/task/{tid}/wchan').strip() or '?'}{what}")
+    dirty = sum(int(l.split()[1]) for l in read("/proc/meminfo").splitlines() if l.startswith(("Dirty:", "Writeback:")))
+    line = f"io={psi('io')} cpu={psi('cpu')} steal={steal()} dirty_kb={dirty} D=[{' '.join(sorted(blocked))}]"
+    if line != last or blocked:
+        out.write(f"{time.time_ns() // 1000} {line}\n")
+        last = line
+    # allowance: time (the sampler's 10 ms period; nothing to wait for)
+    time.sleep(0.01)
+PY
+echo "## sampler pids: owner=$O_PID m1=$M1_PID m2=$M2_PID"
+# Which state files the daemons read while the warm execs run, and how often
+# (inotify, as L2 counts them at rest): each read is a trip to the disk on
+# the path a warm exec waits for.
+python3 "$WORK/opens.py" 3600 "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens-l3.json" &
+opens_l3_pid=$!
+python3 "$WORK/l3-sampler.py" "$WORK/l3-sampler.txt" "$O_PID" "$M1_PID" "$M2_PID" &
+sampler_pid=$!
 times=()
 fails=0
 for ((i = 1; i <= CALLS; i++)); do
@@ -229,6 +323,32 @@ for ((i = 1; i <= CALLS; i++)); do
   times+=($(( (e - s) / 1000000 )))
   echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
 done
+kill "$sampler_pid" 2>/dev/null; wait "$sampler_pid" 2>/dev/null
+kill -TERM "$opens_l3_pid" 2>/dev/null; wait "$opens_l3_pid" 2>/dev/null
+echo "## state-file reads during the ${CALLS} warm execs: $(cat "$WORK/opens-l3.json" 2>/dev/null)"
+# Per call, from the sampler: the IO and CPU stall time (PSI some/full, ms)
+# and the steal ticks over the call's window, and the threads seen blocked.
+python3 - "$WORK" <<'PY' || true
+import os, re, sys
+w = sys.argv[1]
+rows = []
+for line in open(os.path.join(w, "l3-sampler.txt"), errors="replace"):
+    m = re.match(r"(\d+) io=(\d+)/(\d+) cpu=(\d+)/(\d+) steal=(\d+) dirty_kb=(\d+) D=\[(.*)\]", line.strip())
+    if m:
+        rows.append((int(m.group(1)), [int(m.group(k)) for k in range(2, 8)], m.group(8)))
+def at(us):
+    best = None
+    for t, v, _ in rows:
+        if t <= us: best = v
+    return best
+for line in open(os.path.join(w, "exec.windows")):
+    i, s, e = (int(x) for x in line.split())
+    a, b = at(s), at(e)
+    if not a or not b: continue
+    d = [(y - x) for x, y in zip(a, b)]
+    blocked = sorted({x for t, _, bl in rows if s <= t <= e for x in bl.split() if x})
+    print(f"## stalls {i} io_some={d[0] // 1000}ms io_full={d[1] // 1000}ms cpu_some={d[2] // 1000}ms steal={d[4]} dirty_kb={a[5]} blocked={' '.join(blocked)[:600]}")
+PY
 echo "## warm exec m1 -> m2 x${CALLS} (ms): ${times[*]}"
 # Where each call spent its time: the marks of the client (exec.N.err), the
 # member daemon (up-m1.log) and the acceptor (up-m2.log), in ms from the
@@ -306,10 +426,38 @@ else
   bad "L3 exec: ${over} of ${CALLS} warm execs over ${exec_budget} ms (2 RTT + 50), ${fails} failed: ${times[*]}"
 fi
 
+echo "## udp drops after L3: $(udp_drops)"
 # ----------------------------------------------------------------------- L4 --
+echo "## udp drops before L4: $(udp_drops)"
 echo_budget=$((rtt_int + 20))
-eout=$(timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
+eout=$(ECHO_PROBE_WINDOWS="$WORK/echo.windows" TUNLION_TEST_LATMARK=1 timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
 echo "## keystroke echo over a warm shell (ms): $eout"
+# Where each slow keystroke waited: both members' marks in its window.
+python3 - "$WORK" "$echo_budget" <<'PY' || true
+import os, sys
+w, budget = sys.argv[1], int(sys.argv[2])
+def marks(path):
+    out = []
+    try:
+        for line in open(path, errors="replace"):
+            if line.startswith("LATMARK "):
+                _, us, _, what = line.rstrip("\n").split(" ", 3)
+                out.append((int(us), what))
+    except OSError:
+        pass
+    return out
+m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+try:
+    rows = [tuple(int(x) for x in l.split()) for l in open(os.path.join(w, "echo.windows"))]
+except OSError:
+    rows = []
+for i, s, e in rows:
+    if (e - s) < budget * 1000:
+        continue
+    seen = [(us, "m1 " + what) for us, what in m1 if s <= us <= e] + [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
+    seen.sort()
+    print(f"## keystroke phases {i} total={(e - s) / 1000:.0f}ms: " + " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen)[:3000])
+PY
 if python3 -c "
 import json,sys
 d=json.loads(sys.argv[1]); ms=d.get('ms',[])
@@ -319,6 +467,7 @@ else
   bad "L4 echo: keystrokes over ${echo_budget} ms (RTT + 20) or not echoed: $eout"
 fi
 
+echo "## udp drops after L4: $(udp_drops)"
 # ----------------------------------------------------------------- L5, L6 --
 # L5: a warm shell running a command that prints nothing until it is typed to
 # opens (the open is the acceptor's ack, not the command's first output).
@@ -372,6 +521,63 @@ else
   bad "L6 size: a 0x0 terminal was not served 80x24: $zout"
 fi
 
+# ---------------------------------------------------------------------- L10 --
+echo "## udp drops before L10: $(udp_drops)"
+# A slow disk is not a slow exec. After the shells (L4-L6), so the stalled
+# writes it leaves behind (gossip of its execs' records, applied at 300 ms an
+# fsync) land on no latency gate; before L7, which freezes m1. Every fsync of both members' access stores
+# now first waits 300 ms (`TUNLION_TEST_DISK_STALL_FILE`): the writer stalls
+# holding the store's lock, as a disk whose journal is behind does (seen on
+# CI runners: 150-260 ms IO stalls, daemon threads in jbd2_log_wait_commit).
+# 20 more warm execs must each take what a warm exec takes, 2 RTT + 50 ms:
+# nothing an exec waits for may wait on the disk (the audit record of the
+# exec it serves included).
+echo 300 >"$WORK/disk-stall-ms"
+stall_times=()
+stall_fails=0
+for ((i = CALLS + 1; i <= 2 * CALLS; i++)); do
+  s=$(date +%s%N)
+  "${M1_ENV[@]}" TUNLION_TEST_LATMARK=1 "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/exec.$i.err" || stall_fails=$((stall_fails + 1))
+  e=$(date +%s%N)
+  stall_times+=($(( (e - s) / 1000000 )))
+  echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
+done
+rm -f "$WORK/disk-stall-ms"
+echo "## warm exec m1 -> m2 x${CALLS} with every store fsync stalled 300 ms (ms): ${stall_times[*]}"
+# Where each slow one waited: its marks, as for L3.
+python3 - "$WORK" "$((CALLS + 1))" <<'PY'
+import os, sys
+w, first = sys.argv[1], int(sys.argv[2])
+def marks(path):
+    out = []
+    try:
+        for line in open(path, errors="replace"):
+            if line.startswith("LATMARK "):
+                _, us, _, what = line.rstrip("\n").split(" ", 3)
+                if not any(k in what for k in ("loop-heartbeats", "loop-verdicts", "loop-routes")):
+                    out.append((int(us), what))
+    except OSError:
+        pass
+    return out
+m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+for line in open(os.path.join(w, "exec.windows")):
+    i, s, e = (int(x) for x in line.split())
+    if i < first or (e - s) < 200_000:
+        continue
+    seen = [(us, "cli " + what) for us, what in marks(os.path.join(w, f"exec.{i}.err"))]
+    seen += [(us, "m1 " + what) for us, what in m1 if s <= us <= e]
+    seen += [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
+    seen.sort()
+    print(f"## stalled-disk phases {i} total={(e - s) / 1000:.0f}ms: " + " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen))
+PY
+stall_over=$(for t in "${stall_times[@]}"; do [ "$t" -gt "$exec_budget" ] && echo "$t"; done | wc -l)
+if [ "$stall_fails" = 0 ] && [ "$stall_over" = 0 ]; then
+  ok "L10 slow disk: ${CALLS} warm execs with every store fsync stalled 300 ms each <= ${exec_budget} ms, max $(printf '%s\n' "${stall_times[@]}" | sort -n | tail -1) ms"
+else
+  bad "L10 slow disk: ${stall_over} of ${CALLS} warm execs over ${exec_budget} ms with every store fsync stalled 300 ms, ${stall_fails} failed: ${stall_times[*]}"
+fi
+
+echo "## udp drops after L10: $(udp_drops)"
 # ----------------------------------------------------------------------- L7 --
 # Removed means refused: the moment an access change made on a device by
 # another process returns (the owner freezing m1, on the owner's device), the

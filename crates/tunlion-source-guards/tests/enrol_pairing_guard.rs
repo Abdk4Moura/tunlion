@@ -24,7 +24,9 @@ fn appenders(src: &str) -> Vec<(String, String)> {
                 j += 1;
             }
             let body = lines[i..=j.min(lines.len() - 1)].join("\n");
-            if body.contains("append_object_log(") {
+            // Either form of the append: `append_object_log_as` names its
+            // durability, and appends all the same.
+            if body.contains("append_object_log(") || body.contains("append_object_log_as(") {
                 out.push((name, body));
             }
             i = j;
@@ -57,4 +59,6 @@ fn the_guard_sees_an_appender_without_the_hook() {
     let found = appenders(src);
     assert_eq!(found.len(), 1);
     assert!(!found[0].1.contains(HOOK));
+    let batched = "impl X {\n    fn sneaky(&mut self) {\n        append_object_log_as(&p, &[], d);\n    }\n}\n";
+    assert_eq!(appenders(batched).len(), 1, "an append that names its durability is an append");
 }

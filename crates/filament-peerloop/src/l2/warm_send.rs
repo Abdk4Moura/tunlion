@@ -598,7 +598,7 @@ mod imp {
                             let piece = data_piece(&t);
                             let mut at = off;
                             for chunk in bytes.chunks(piece) {
-                                if t.send_frame(sid, at, chunk).await.is_err() {
+                                if t.send_bulk_frame(sid, at, chunk).await.is_err() {
                                     return End::link_died("while sending");
                                 }
                                 at += chunk.len() as u64;

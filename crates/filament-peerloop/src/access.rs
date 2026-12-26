@@ -1068,14 +1068,27 @@ impl AgreementEngine {
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
             let _finish=Finish(cancel.clone());
-            if folder.path.canonicalize().map_err(|_|AccessError::Unavailable)? != folder.path {
-                return Err(AccessError::InvalidSpec);
-            }
-            let root_pin=Arc::new(std::fs::OpenOptions::new().read(true)
-                .custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)
-                .open(&folder.path).map_err(|_|AccessError::Unavailable)?);
-            let pinned_path=PathBuf::from(format!("/proc/self/fd/{}",root_pin.as_raw_fd()));
-            if !pinned_path.is_dir() { return Err(AccessError::Unavailable); }
+            // The folder resolved and pinned on a blocking thread, never this
+            // runtime worker: each step reads the disk.
+            let wanted=folder.path.clone();
+            let pinned=crate::sim_rt::run_io(move||{
+                if wanted.canonicalize()? != wanted {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                }
+                let pin=std::fs::OpenOptions::new().read(true)
+                    .custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)
+                    .open(&wanted)?;
+                let pinned_path=PathBuf::from(format!("/proc/self/fd/{}",pin.as_raw_fd()));
+                if !pinned_path.is_dir() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+                }
+                Ok((pin,pinned_path))
+            }).await;
+            let (root_pin,pinned_path)=match pinned {
+                Ok((pin,path))=>(Arc::new(pin),path),
+                Err(e) if e.kind()==std::io::ErrorKind::InvalidInput=>return Err(AccessError::InvalidSpec),
+                Err(_)=>return Err(AccessError::Unavailable),
+            };
             let (rx,generation)=mux.register_access_stream(sid).await.ok_or(AccessError::Capacity)?;
             let mut cleanup=StreamCleanup { mux:mux.clone(),sid,generation,armed:true };
             let weak=Arc::downgrade(&self.state); let agreement_id=id.to_string();

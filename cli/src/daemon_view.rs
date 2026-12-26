@@ -75,7 +75,16 @@ impl View {
         // or of a join-key membership it holds.
         type Key = ([u8; 32], tunlion_objects::Hash, Option<filament_peerloop::recv::store::StatePrint>);
         static LAST: std::sync::Mutex<Option<(Key, Option<u64>, View)>> = std::sync::Mutex::new(None);
-        let opened = PersistentAccessStore::open_shared(&dir).ok()?;
+        // In the daemon, its decisions' store, read without the store's lock:
+        // a read from the disk waited behind any write in progress (a gossip
+        // apply holds the lock through its fsyncs), and every warm exec's
+        // name lookup waited with it (link-latency L3 spikes of 140-180 ms
+        // in the list-warm answer). The answers are the daemon's, so they
+        // are drawn from what it decides on.
+        let opened = match filament_peerloop::access_store::daemon_store(&dir) {
+            Some(held) => held,
+            None => PersistentAccessStore::open_shared(&dir).ok()?,
+        };
         let key: Key = (me, opened.decision_print(), filament_peerloop::recv::store::DeviceStore::open(&dir).records_print());
         if let Some((seen, until, view)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if *seen == key && until.is_none_or(|u| now < u) {
@@ -87,7 +96,9 @@ impl View {
         // One listing: every answer below is read from one snapshot of the
         // stores and one translation of the access store for the engine,
         // not one translation per question (nine, before).
-        let (view, until) = crate::listing_snapshot::Listing::new().run(|| Self::computed(me, &opened, now));
+        let (view, until) = filament_peerloop::access_store::with_store_pinned(&dir, opened.clone(), || {
+            crate::listing_snapshot::Listing::new().run(|| Self::computed(me, &opened, now))
+        });
         filament_peerloop::test_latmark("exec view-computed");
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, until, view.clone()));
         Some(view)

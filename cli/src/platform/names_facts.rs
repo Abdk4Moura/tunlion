@@ -39,12 +39,18 @@ fn reg_has_our_rule(out: &str) -> bool {
 pub(crate) async fn resolver() -> Resolver {
     #[cfg(target_os = "linux")]
     {
-        let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
-        let stub_file = std::fs::read_to_string("/run/systemd/resolve/stub-resolv.conf").unwrap_or_default();
-        let stub = !stub_file.is_empty() && std::fs::read_to_string("/etc/resolv.conf").ok().as_deref() == Some(stub_file.as_str());
-        let nss = std::fs::read_to_string("/etc/nsswitch.conf")
-            .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
-            .unwrap_or(false);
+        // The resolver's files read on a blocking thread, never this worker.
+        let (resolved, stub, nss) = tokio::task::spawn_blocking(|| {
+            let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
+            let stub_file = std::fs::read_to_string("/run/systemd/resolve/stub-resolv.conf").unwrap_or_default();
+            let stub = !stub_file.is_empty() && std::fs::read_to_string("/etc/resolv.conf").ok().as_deref() == Some(stub_file.as_str());
+            let nss = std::fs::read_to_string("/etc/nsswitch.conf")
+                .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
+                .unwrap_or(false);
+            (resolved, stub, nss)
+        })
+        .await
+        .unwrap_or((false, false, false));
         let registered = filament_peerloop::l3::resolve1::has_dns(filament_peerloop::mesh::IFNAME, filament_peerloop::dns::RESPONDER_V6).await;
         Resolver { resolved, in_path: stub || nss, registered }
     }

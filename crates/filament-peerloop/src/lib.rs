@@ -135,6 +135,7 @@ pub mod shell_gate;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sim_rt;
+pub mod state_watch;
 pub mod sync;
 #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 pub(crate) mod test_hooks;

@@ -31,6 +31,36 @@ mod on {
     /// `TUNLION_TEST_LATMARK=1`: print `LATMARK <unix us> <pid> <what>` to
     /// stderr at a moment of a served command, so a gate can name the phase
     /// a slow call spent its time in, across the client and both daemons.
+    /// A slow disk, on demand: every fsync of the access store first waits
+    /// the milliseconds written in the file `TUNLION_TEST_DISK_STALL_FILE`
+    /// names, while that file exists (read at each fsync, so a gate turns
+    /// the stall on and off under running daemons). The writer stalls where
+    /// a real one does: holding the store's lock, mid-write.
+    pub fn disk_stall() {
+        let Some(path) = std::env::var_os("TUNLION_TEST_DISK_STALL_FILE") else { return };
+        let ms = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        if ms > 0 {
+            if std::env::var_os("TUNLION_TEST_STALL_BT").is_some() {
+                let bt = std::backtrace::Backtrace::force_capture().to_string();
+                let on = if bt.contains("runtime::blocking::pool") {
+                    "blocking"
+                } else if bt.contains("scheduler::multi_thread::worker") || bt.contains("scheduler::current_thread") {
+                    "WORKER"
+                } else {
+                    "other"
+                };
+                let frames: Vec<&str> = bt
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.contains(": filament_peerloop") || l.contains(": tunlion"))
+                    .filter(|l| !l.contains("test_hooks"))
+                    .take(14)
+                    .collect();
+                latmark(&format!("exec disk-stall on={on} {}", frames.join(" <- ")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
     pub fn latmark(what: &str) {
         if std::env::var_os("TUNLION_TEST_LATMARK").is_none() {
             return;
@@ -372,6 +402,8 @@ mod off {
     }
     #[inline]
     pub fn latmark(_what: &str) {}
+    #[inline]
+    pub fn disk_stall() {}
     #[inline]
     pub fn exec_open_hold() {}
     /// No hook in a release build: the env is NEVER read, so setting it there
