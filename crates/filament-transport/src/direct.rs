@@ -710,6 +710,15 @@ struct DataStreams {
     /// The PTY sessions this end opened on the link, oldest first, with the
     /// stream their input rides: a `pty-close` names its session, not a sid.
     sessions: VecDeque<(String, u32)>,
+    /// Streams whose first end went by the control stream (nothing had been
+    /// written on them), most recent last: every later end of one goes there
+    /// too, so the ends of one stream keep their order. An exec that wrote
+    /// no output sent its `exec-close` by the control stream, then the
+    /// end-of-pipe frame opened the sid's data stream and the `l2-close`
+    /// after it followed that stream: two QUIC streams, so the `l2-close`
+    /// could arrive first and the initiator reported "exec session ended
+    /// without a delivered exit status" for a command that exited 0.
+    ended_on_control: VecDeque<u32>,
 }
 
 /// The PTY sessions a link remembers for [`DataStreams::follows`].
@@ -783,7 +792,17 @@ impl DataStreams {
                 self.sessions.remove(i)?.1
             }
         };
-        self.open.iter().any(|(s, _, _)| *s == sid).then_some(sid)
+        if self.ended_on_control.contains(&sid) {
+            return None;
+        }
+        let open = self.open.iter().any(|(s, _, _)| *s == sid);
+        if !open {
+            if self.ended_on_control.len() >= SESSIONS_MAX {
+                self.ended_on_control.pop_front();
+            }
+            self.ended_on_control.push_back(sid);
+        }
+        open.then_some(sid)
     }
 
     /// `sid` sent its end (an empty data frame, or a close): its stream is
