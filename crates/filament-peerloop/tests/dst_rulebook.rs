@@ -157,6 +157,18 @@ struct WorldKey {
     relay: bool,
 }
 
+/// What device `l` is in the running stores: its history, except that a
+/// removal no running store holds (signed on a device now cut off or offline)
+/// leaves it what it was before.
+fn standing<'a>(state: &'a Value, l: &str) -> &'a str {
+    let d = &state["devices"][l];
+    let heard = state["removed_heard"].as_array().is_some_and(|r| r.iter().any(|v| v == l));
+    match d["hist"].as_str().unwrap() {
+        "revoked" if !heard => d["was"].as_str().unwrap_or("revoked"),
+        h => h,
+    }
+}
+
 fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
     let devs = state["devices"].as_object().unwrap();
     let mut k = WorldKey {
@@ -171,7 +183,11 @@ fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
         relay: false,
     };
     for (l, d) in devs {
-        let hist = d["hist"].as_str().unwrap();
+        // A removal no running store holds (signed on a device now cut off
+        // or offline) is no removal in this world: the device is what it was
+        // before it, in every store. Built from the history alone, the world
+        // put the removal in every store and cut links the rule book keeps.
+        let hist = standing(state, l);
         if hist == "fresh" {
             continue;
         }
@@ -192,7 +208,7 @@ fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
     let primaries: Vec<&String> = k
         .running
         .iter()
-        .filter(|l| devs[l.as_str()]["hist"] == "primary")
+        .filter(|l| standing(state, l) == "primary")
         .collect();
     k.primary = setup_dev
         .as_ref()
@@ -546,6 +562,30 @@ fn rulebook_journeys() {
             Ok(Some((step, bad))) => panic!("journey {name} diverged at step {step}: {}", serde_json::to_string(&bad).unwrap()),
             Err(step) => panic!("journey {name}: the rule book refuses step {step}"),
         }
+    }
+}
+
+/// A removal signed on a device that is cut off, which then goes offline,
+/// has reached no running store: the others still count the removed device
+/// and keep their link to it. The world was built from the removed device's
+/// history alone and put the removal in every store, so the simulator cut a
+/// link the rule book keeps (rulebook_fuzz, shrunk: l3 a>c and c>a).
+#[test]
+fn a_removal_no_running_device_has_heard_cuts_nothing() {
+    let seq: Vec<Action> = vec![
+        ("setup".into(), json!({"d": "a"})),
+        ("owned_join".into(), json!({"d": "b"})),
+        ("partition".into(), json!({"d": "b"})),
+        ("owned_join".into(), json!({"d": "c"})),
+        ("owner_add".into(), json!({"d": "b"})),
+        ("remove".into(), json!({"d": "a"})),
+        ("offline".into(), json!({"d": "b"})),
+    ];
+    let mut d = Driver::new(vec!["a".into(), "b".into(), "c".into()]);
+    match d.run(&seq) {
+        Ok(None) => {}
+        Ok(Some((step, bad))) => panic!("step {step}: {}", serde_json::to_string(&bad).unwrap()),
+        Err(step) => panic!("the rule book refuses step {step}"),
     }
 }
 

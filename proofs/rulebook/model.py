@@ -460,6 +460,14 @@ def counts(s: State, v, x) -> bool:
     return s.d(x).hist in MEMBER | {REVOKED} and knows_of(s, v, x) and not knows_of(s, v, ("out", x))
 
 
+def removals_heard(s: State) -> list:
+    """The removed devices whose removal some online device's store holds
+    (the removed device itself included, once told): what the running stores
+    say. A removal only a cut-off or offline device holds is in none. Pure."""
+    viewers = [v for v in s.labels if s.d(v).online]
+    return sorted(d for d in s.labels if s.d(d).hist == REVOKED and any(knows_of(s, v, ("out", d)) for v in viewers))
+
+
 def heard_alike(s: State) -> bool:
     """Every online device that counts itself a member holds the same facts:
     no signed change made across a partition is still unheard. Pure."""
