@@ -276,6 +276,11 @@ def r_remove(s, d):
 
 def r_grant(s, a, b):
     _need(a != b and is_member(s, a) and is_member(s, b), "both must be members")
+    # The grant is made on b, which must itself count a a member: a device
+    # whose store never heard of a (cut off while a joined) refuses it, "is
+    # neither a member of your mesh nor paired with this device" (fuzz user
+    # seed 1159: c, cut off before b joined, granting b).
+    _need(counts(s, b, a), "the device granting does not count the grantee a member")
     _need(primaries_online(s), "no owner-key device is online to sign it")
     _need((a, b) not in s.grants, "already granted")
     return replace(s, grants=s.grants | {(a, b)})
