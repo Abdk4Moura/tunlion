@@ -19,6 +19,12 @@ CODE = re.compile(r"\b([a-z]+-[a-z]+-\d{3,5})\b")
 PROMPT = re.compile(r"Add it\?|\[y/N\]", re.IGNORECASE)
 
 
+def find_code(text):
+    """The pairing code in the host's output so far (ANSI removed), or None."""
+    m = CODE.search(text)
+    return m.group(1) if m else None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
@@ -56,10 +62,10 @@ def main():
                 log.flush()
                 text += ANSI.sub("", data.decode("utf-8", "replace"))
                 if not code_written:
-                    m = CODE.search(text)
-                    if m:
+                    code = find_code(text)
+                    if code:
                         with open(args.code_file, "w") as out:
-                            out.write(m.group(1) + "\n")
+                            out.write(code + "\n")
                         code_written = True
                 if not answered and PROMPT.search(text):
                     os.write(master, b"y\n")
