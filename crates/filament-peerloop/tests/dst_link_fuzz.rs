@@ -1127,9 +1127,12 @@ fn link_lifecycle_fuzz() {
     println!("LINKFUZZ_COVERAGE {total_coverage:?}");
     assert_eq!(errors, 0, "schedule or harness error");
     assert!(passed + failed > 0, "no sequence ran; fuzzer is vacuous");
+    // The sim's devices are CLI devices: their sessions are QUIC, never a
+    // WebRTC link (owner decision 7, design step 6), so the floor asks for
+    // none; it asked for at least one, on the link model.
+    assert_eq!(total_coverage.webrtc_open, 0, "a CLI device opened a WebRTC link: {total_coverage:?}");
     assert!(
         total_coverage.direct_pair > 0
-            && total_coverage.webrtc_open > 0
             && total_coverage.proof_admitted > 0
             && total_coverage.placements > 0
             && total_coverage.exec_ok > 0,
