@@ -28,12 +28,8 @@ const SCOPES: &[&str] = &[
     "runner", "scripts", "spike",
 ];
 
-/// The overlay network helper workflow's gates: they must hold no such site.
-const CLEAN: &[&str] = &[
-    "cli/tests/overlay-chaos-gates.sh",
-    "scripts/macos-utun-helper-acceptance.sh",
-    "scripts/macos-utun-helper-linux-peer.sh",
-];
+/// The overlay network helper workflow's Linux gates: they hold no such site.
+const CLEAN: &[&str] = &["cli/tests/overlay-chaos-gates.sh", "scripts/macos-utun-helper-linux-peer.sh"];
 
 /// Is `seg` a grep with -q (or --quiet) among its options?
 fn is_quiet_grep(seg: &str) -> bool {

@@ -729,6 +729,13 @@
       ]
     },
     {
+      "path": "cli/tests/lib/output.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/overlay-chaos-gates.sh"
+      ]
+    },
+    {
       "path": "cli/tests/lib/wait_log.sh",
       "disposition": "support",
       "invoked_by": [

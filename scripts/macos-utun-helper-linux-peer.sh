@@ -264,7 +264,10 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   if grep -q 'GET /done' "$EV/http.log" 2>/dev/null; then finished=1; break; fi
   # The Mac's evidence upload is its last step: if it exists and /done never
   # came, the Mac ended without reaching us. Stop waiting.
-  if gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq '.artifacts[].name' 2>/dev/null | grep -qx "macos-utun-mac-$RUN"; then
+  # Read the whole listing first: a piped grep -q under pipefail can call a
+  # listed name missing (cli/tests/lib/output.sh).
+  names=$(gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq '.artifacts[].name' 2>/dev/null)
+  if grep -qx "macos-utun-mac-$RUN" <<<"$names"; then
     sleep 5; grep -q 'GET /done' "$EV/http.log" 2>/dev/null && finished=1; break
   fi
   sleep 10

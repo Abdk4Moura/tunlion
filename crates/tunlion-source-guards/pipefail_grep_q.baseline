@@ -22,7 +22,6 @@
 5 cli/tests/lockdown-gates.sh
 2 cli/tests/lockdown-remote-gates.sh
 4 cli/tests/membership-gates.sh
-3 cli/tests/overlay-chaos-gates.sh
 5 cli/tests/prompt-tty-gates.sh
 2 cli/tests/pty-revoke-gates.sh
 2 cli/tests/revocation-live-gates.sh
@@ -64,6 +63,5 @@
 1 scripts/demo/recordings/access-filter.sh
 4 scripts/dns-resolver-netns.sh
 13 scripts/macos-utun-helper-acceptance.sh
-1 scripts/macos-utun-helper-linux-peer.sh
 2 scripts/native-overlay-linux-peer.sh
 1 scripts/warm-pool/runner.sh
