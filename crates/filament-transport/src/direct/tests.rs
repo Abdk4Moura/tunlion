@@ -192,7 +192,7 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
         });
         // Let the flood fill the peer's receive window and park.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        // Restated 2026-12-23 for the control/data lanes (`frame_lane`): a
+        // Restated 2026-12-23 for the control/data lanes (`lane::lane_of`): a
         // control send is no longer behind the data lane, so it does not wait
         // for the wedged flood at all; it used to fail at its lock bound.
         let t0 = crate::clock::Instant::now();
@@ -238,6 +238,94 @@ async fn a_control_frame_is_not_queued_behind_data() {
     })
     .await
     .expect("the control frame never arrived");
+}
+
+/// A keystroke typed while the link carries a 2 MB file transfer and a burst
+/// of access gossip reaches the peer before both. Bytes within one stream
+/// are in order, so on one data stream the keystroke waited for every file
+/// byte written before it; and on a data stream below the control stream it
+/// waited for the whole gossip burst while the congestion window was full
+/// (the link-latency echo gate: keystrokes 130 to 390 ms over a 100 ms path
+/// right after twenty warm execs, the gossip of their history going round).
+/// Now each class has its stream, sent in the order control, interactive,
+/// background, bulk (`lane::lane_of`).
+#[tokio::test]
+async fn a_keystroke_overtakes_a_file_transfer_and_a_gossip_burst() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        const FILE: u32 = 0x8000_0003;
+        const SHELL: u32 = 0x8000_0005;
+        // 2 MB of a file, then 1.6 MB of gossip, then one keystroke, written
+        // before the first packet of the transfer can be acknowledged.
+        let chunk = vec![7u8; 64 * 1024];
+        for i in 0..32u64 {
+            ours.send_bulk_frame(FILE, i * chunk.len() as u64, &chunk).await.expect("file data");
+        }
+        let objs = "x".repeat(8 * 1024);
+        for n in 0..200 {
+            ours.send_control(&serde_json::json!({"type": "obj-gossip-objs", "n": n, "objs": objs})).await.expect("gossip");
+        }
+        ours.send_frame(SHELL, 0, b"k").await.expect("keystroke");
+        let (mut file_bytes, mut gossip) = (0usize, 0usize);
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(_, FILE, _, b) => file_bytes += b.len(),
+                crate::net::Ev::Control(_, v) if v["type"] == "obj-gossip-objs" => gossip += 1,
+                crate::net::Ev::Chunk(_, SHELL, _, _) => {
+                    assert!(file_bytes < 2 * 1024 * 1024, "the keystroke waited for the whole file ({file_bytes} bytes)");
+                    assert!(gossip < 200, "the keystroke waited for the whole gossip burst ({gossip} messages)");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the keystroke never arrived");
+}
+
+/// A stream's end follows its data on the lane the data went on: a file's
+/// end on the bulk lane after its 8 MB, a session's on the interactive lane.
+#[tokio::test]
+async fn each_streams_end_follows_its_data_on_its_lane() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_bulk_frame(0x8000_0003, i, &chunk).await.expect("file data");
+            ours.send_frame(0x8000_0005, i, b"session").await.expect("session data");
+        }
+        ours.send_control(&serde_json::json!({"type": "file-end", "sid": 0x8000_0003u32})).await.expect("file end");
+        ours.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0005u32})).await.expect("close");
+        let (mut file, mut session, mut ends) = (0, 0, 0);
+        while ends < 2 {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(_, 0x8000_0003, ..) => file += 1,
+                crate::net::Ev::Chunk(_, 0x8000_0005, ..) => session += 1,
+                crate::net::Ev::Control(_, v) if v["type"] == "file-end" => {
+                    assert_eq!(file, 8, "the file's end arrived before its data");
+                    ends += 1;
+                }
+                crate::net::Ev::Control(_, v) if v["type"] == "l2-close" => {
+                    assert_eq!(session, 8, "the session's close arrived before its data");
+                    ends += 1;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a stream's data or end never arrived");
 }
 
 /// The one-stream direct protocol, as a build before the data lane offers it.
@@ -407,23 +495,31 @@ async fn a_direct_link_offers_and_accepts_one_protocol() {
     assert_eq!(crate::lan::negotiated_alpn(&a.expect("lan acceptor")).as_deref(), Some(ALPN));
 }
 
-/// Source guard: which lane a frame rides rests on `lanes`, the one value
-/// `lane::has_data_lane` decides, and the direct configs name one ALPN. The
-/// one-stream mode chose on what the peer negotiated; a peer that never reads
-/// a second stream is now refused at the handshake instead.
+/// Source guard: which lane a frame rides is decided by `lane::lane_of`
+/// alone, on `lanes`, the one value `lane::has_data_lane` decides; no write
+/// names a lane of its own but the ordered control writer's wait, and the
+/// direct configs name one ALPN. A peer that reads fewer streams is refused
+/// at the handshake (`filament-direct/3`).
 #[test]
 fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
     let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
-    for line in body.lines().filter(|l| l.contains("frame_lane(") || l.contains("control_lane(")) {
-        if line.trim_start().starts_with("//") || line.contains("use crate::lane") {
+    let calls: Vec<&str> = body.lines().filter(|l| l.contains("lane_of(") && !l.trim_start().starts_with("//")).collect();
+    for line in &calls {
+        if line.contains("fn control_lane_of") || line.contains("fn data_lane_of") || line.contains("self.control_lane_of(") || line.contains("self.data_lane_of(") {
             continue;
         }
         assert!(line.contains("self.lanes"), "a lane is chosen on something other than `lanes`: {line}");
     }
+    for named in ["Lane::Interactive", "Lane::Background", "Lane::Bulk"] {
+        for line in body.lines().filter(|l| l.contains(named) && !l.trim_start().starts_with("//")) {
+            assert!(line.contains("=> &self.lane_streams["), "a write names a lane instead of asking `lane_of`: {line}");
+        }
+    }
+    assert!(!body.contains("Lane::Control, KIND"), "a control write names its lane instead of asking `lane_of`");
     assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
     assert!(body.contains("let lanes = has_data_lane(primary);"));
-    assert!(body.contains("if !lanes {\n                return;\n            }\n            let Ok(recv) = conn.accept_uni()"),
-        "the data lane is read only on a link that has one");
+    assert!(body.contains("if !lanes {\n                return;\n            }"), "the lanes are read only on a link that has them");
+    assert!(body.contains("got = conn.accept_uni(), if accepting"), "every stream the peer opens is read");
     let hs = tunlion_source_scan::production(&tunlion_source_scan::source!("handshake.rs"));
     assert!(hs.contains("server_config_with_alpn(&[ALPN])") && hs.contains("client_config_with_alpn(&[ALPN])"),
         "a direct listener and dialer name the one ALPN");
@@ -556,7 +652,7 @@ async fn a_slow_but_progressing_reader_keeps_the_link() {
         let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
         let total = FRAMES as usize * (5 + 4 + 8 + FRAME);
         let reader = tokio::spawn(async move {
-            // Data rides the link's data lane (`frame_lane`).
+            // Data rides the link's interactive lane (`lane::lane_of`).
             let mut recv = conn_a.accept_uni().await.expect("the data lane");
             let mut got: Vec<u8> = Vec::with_capacity(total);
             let mut burst = 0usize;
@@ -638,8 +734,8 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
         let data_bound = send_lock_budget(KIND_DATA);
         let control_bound = send_lock_budget(KIND_CONTROL);
         // Another writer holds each lane's lock for longer than either bound
-        // (data rides its own lane on a primary link, `frame_lane`).
-        let held_data = dt.bulk_lane().await.expect("data lane").lock().await;
+        // (data rides its own lane on a primary link, `lane::lane_of`).
+        let held_data = dt.lane_stream(crate::lane::Lane::Interactive).await.expect("data lane").lock().await;
         let held = dt.send.lock().await;
         let t0 = crate::clock::Instant::now();
         let r = ours.send_frame(0x8000_0001, 0, b"queued").await;

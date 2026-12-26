@@ -902,7 +902,7 @@ pub mod serving {
         let mut record = (payload.len() as u32).to_be_bytes().to_vec();
         record.extend_from_slice(payload);
         for chunk in record.chunks(t.max_payload().max(1)) {
-            t.send_frame(sid, 0, chunk).await?;
+            t.send_bulk_frame(sid, 0, chunk).await?;
         }
         Ok(())
     }

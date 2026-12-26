@@ -282,10 +282,11 @@ pub const DIRECT_ANSWERED_BUDGET: std::time::Duration = std::time::Duration::fro
 /// ALPN, distinguishes our QUIC app; both ends must agree. The one direct
 /// link protocol: a primary link carries a data lane beside its control
 /// stream (`crate::lane::has_data_lane`). Both ends offer and accept this
-/// ALPN alone, so a build of the one-stream protocol (`filament-direct/1`)
-/// fails the handshake (`version_refusal`) instead of linking and losing
-/// every frame sent on the lane it never reads.
-pub(crate) const ALPN: &[u8] = b"filament-direct/2";
+/// ALPN alone, so a build of an older protocol (`filament-direct/1`, one
+/// stream; `filament-direct/2`, one data lane that reads only the first
+/// stream the peer opens) fails the handshake (`version_refusal`) instead of
+/// linking and losing every frame sent on a lane it never reads.
+pub(crate) const ALPN: &[u8] = b"filament-direct/3";
 /// Local pairing carrier, served on the same LAN listener. A distinct ALPN
 /// keeps the frozen direct handshake byte-for-byte unchanged: a peer that
 /// offers only the direct ALPN can never be mistaken for a pairing link.
@@ -590,9 +591,13 @@ pub struct DirectTransport {
     /// The owning loop's last pass; the datagram reader answers heartbeats only while it is fresh.
     progress: crate::heartbeat::LoopProgress,
     send: Arc<Mutex<SendStream>>,
-    /// The data lane (`crate::lane::frame_lane`): its own stream, opened with
-    /// the first data frame, on a link with `lanes` only.
-    bulk: tokio::sync::OnceCell<Mutex<SendStream>>,
+    /// The interactive, background and bulk lanes (`crate::lane::lane_of`):
+    /// each its own stream at its own priority, opened with its first frame,
+    /// on a link with `lanes` only.
+    lane_streams: [tokio::sync::OnceCell<Mutex<SendStream>>; 3],
+    /// The lane each stream's data went on, so the message that ends the
+    /// stream follows its data there (`Frame::Control { wrote_on }`).
+    wrote_on: std::sync::Mutex<std::collections::HashMap<u32, Lane>>,
     /// The link carries a data lane, decided once by
     /// `crate::lane::has_data_lane` when the transport is made.
     lanes: bool,
@@ -711,10 +716,8 @@ fn quic_mark_data(_what: &str, _sid: u32, _len: usize) {}
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
 
-use crate::lane::{control_lane, frame_lane, has_data_lane, Lane};
+use crate::lane::{ends_a_stream, follows_its_stream, has_data_lane, lane_of, DataClass, Frame, Lane};
 
-/// The data lane's priority (quinn: higher is sent first; streams default to 0).
-const BULK_PRIORITY: i32 = -1;
 
 use crate::clock::now_ms;
 
@@ -749,22 +752,51 @@ impl DirectTransport {
     /// re-established like any other dead link, and a detached shell keeps its
     /// output for a reattach. A slow reader that keeps draining is NOT a stall:
     /// every write that moves bytes restarts the clock (`write_progressing`).
-    async fn write_framed(&self, kind: u8, payload: &[u8]) -> Result<()> {
-        self.write_framed_inner(frame_lane(kind == KIND_DATA, self.lanes), kind, payload, false).await
+    async fn write_framed(&self, class: DataClass, payload: &[u8]) -> Result<()> {
+        self.write_framed_inner(lane_of(Frame::Data(class), self.lanes), KIND_DATA, payload, false).await
     }
 
     /// A control write that waits for the shared send lock instead of failing
     /// with "busy, link kept": the lock holder is itself progress-bounded, so
     /// this waits for capacity and then writes, or reports the transport dead.
-    async fn write_control_waiting(&self, payload: &[u8]) -> Result<()> {
-        self.write_framed_inner(Lane::Control, KIND_CONTROL, payload, true).await
+    async fn write_control_waiting(&self, lane: Lane, payload: &[u8]) -> Result<()> {
+        self.write_framed_inner(lane, KIND_CONTROL, payload, true).await
+    }
+
+    /// The lane of a control message (`lane_of`): a message that ends a
+    /// stream, or must reach the peer before that end, follows the stream's
+    /// data on the lane it went on. The end forgets the stream.
+    fn control_lane_of(&self, msg: &Value) -> Lane {
+        let msg_type = msg["type"].as_str().unwrap_or("");
+        let wrote_on = if follows_its_stream(msg_type) {
+            let sid = msg["sid"].as_u64().and_then(|s| u32::try_from(s).ok());
+            let mut wrote = self.wrote_on.lock().unwrap_or_else(|e| e.into_inner());
+            match sid {
+                Some(sid) if ends_a_stream(msg_type) => wrote.remove(&sid),
+                Some(sid) => wrote.get(&sid).copied(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        lane_of(Frame::Control { msg_type, wrote_on }, self.lanes)
+    }
+
+    /// The lane of a data frame of `class` on stream `sid`, noted for the
+    /// message that ends the stream.
+    fn data_lane_of(&self, sid: u32, class: DataClass) -> Lane {
+        let lane = lane_of(Frame::Data(class), self.lanes);
+        if lane != Lane::Control {
+            self.wrote_on.lock().unwrap_or_else(|e| e.into_inner()).insert(sid, lane);
+        }
+        lane
     }
 
     async fn write_framed_inner(&self, lane: Lane, kind: u8, payload: &[u8], wait_lock: bool) -> Result<()> {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
-        let lane_name = if matches!(lane, Lane::Control) { "control" } else { "bulk" };
+        let lane_name = lane.name();
         if kind == KIND_CONTROL {
             quic_mark("quic-send-start", lane_name, payload);
         }
@@ -776,7 +808,7 @@ impl DirectTransport {
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let mut s = if wait_lock {
-            self.send.lock().await
+            self.lane_stream(lane).await?.lock().await
         } else {
             self.lock_send(lane, kind).await?
         };
@@ -814,10 +846,7 @@ impl DirectTransport {
     /// write is refused; the link and the writes ahead of it are kept.
     async fn lock_send(&self, lane: Lane, kind: u8) -> Result<tokio::sync::MutexGuard<'_, SendStream>> {
         let budget = send_lock_budget(kind);
-        let lane = match lane {
-            Lane::Control => &*self.send,
-            Lane::Bulk => self.bulk_lane().await?,
-        };
+        let lane = self.lane_stream(lane).await?;
         match tokio::time::timeout(budget, lane.lock()).await {
             Ok(guard) => Ok(guard),
             Err(_) => Err(anyhow!(
@@ -826,15 +855,21 @@ impl DirectTransport {
         }
     }
 
-    /// The link's data stream (`frame_lane`), opened on first use.
-    async fn bulk_lane(&self) -> Result<&Mutex<SendStream>> {
-        self.bulk
-            .get_or_try_init(|| async {
-                let s = self.conn.open_uni().await.map_err(|e| anyhow!("direct data lane: {e}"))?;
-                s.set_priority(BULK_PRIORITY).map_err(|e| anyhow!("direct data lane priority: {e}"))?;
-                Ok::<_, anyhow::Error>(Mutex::new(s))
-            })
-            .await
+    /// A lane's stream: the control stream, or the lane's own, opened on
+    /// first use at the lane's priority (`Lane::priority`).
+    async fn lane_stream(&self, lane: Lane) -> Result<&Mutex<SendStream>> {
+        let cell = match lane {
+            Lane::Control => return Ok(&*self.send),
+            Lane::Interactive => &self.lane_streams[0],
+            Lane::Background => &self.lane_streams[1],
+            Lane::Bulk => &self.lane_streams[2],
+        };
+        cell.get_or_try_init(|| async {
+            let s = self.conn.open_uni().await.map_err(|e| anyhow!("direct {} lane: {e}", lane.name()))?;
+            s.set_priority(lane.priority()).map_err(|e| anyhow!("direct {} lane priority: {e}", lane.name()))?;
+            Ok::<_, anyhow::Error>(Mutex::new(s))
+        })
+        .await
     }
 
     /// Write all of `buf`, bounding each individual stream write (not the
@@ -881,13 +916,13 @@ impl DirectTransport {
     /// The data frame's write: `[hdr][sid][offset][payload]` as four
     /// progress-bounded writes under one hold of the send lock (scatter-gather,
     /// no copy of the payload). Only `send_frame`'s production path calls this.
-    async fn write_data_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
+    async fn write_data_frame(&self, lane: Lane, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
         let budget = write_stall_budget(KIND_DATA);
         let trace = cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
         let t_total_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         let t_lock_start = if trace { Some(crate::clock::Instant::now()) } else { None };
         quic_mark_data("quic-send-start-data", sid, payload.len());
-        let mut s = self.lock_send(frame_lane(true, self.lanes), KIND_DATA).await?;
+        let mut s = self.lock_send(lane, KIND_DATA).await?;
         let lock_us = t_lock_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
@@ -922,20 +957,9 @@ impl DirectTransport {
     }
 }
 
-#[async_trait]
-impl Transport for DirectTransport {
-    async fn send_control(&self, msg: &Value) -> Result<()> {
-        let text = msg.to_string();
-        let lane = control_lane(msg["type"].as_str().unwrap_or(""), self.lanes);
-        self.write_framed_inner(lane, KIND_CONTROL, text.as_bytes(), false).await
-    }
-
-    async fn send_control_wait(&self, msg: &Value) -> Result<()> {
-        let text = msg.to_string();
-        self.write_control_waiting(text.as_bytes()).await
-    }
-
-    async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
+impl DirectTransport {
+    /// `send_frame` for a data frame of `class` (`lane::DataClass`).
+    async fn send_frame_as(&self, class: DataClass, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
         // P5 (GAP-6): the relay->direct UPGRADE lift. A transport born AFTER the
         // unblock moment is the prober's DIRECT standby, let it carry data so the
         // verify-before-upgrade can confirm + cut over. In FLAKY mode the lift is
@@ -956,7 +980,7 @@ impl Transport for DirectTransport {
                 framed.extend_from_slice(&sid.to_be_bytes());
                 framed.extend_from_slice(&offset.to_be_bytes());
                 framed.extend_from_slice(payload);
-                self.write_framed(KIND_DATA, &framed).await?;
+                self.write_framed(class, &framed).await?;
                 self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
@@ -979,7 +1003,7 @@ impl Transport for DirectTransport {
             framed.extend_from_slice(&sid.to_be_bytes());
             framed.extend_from_slice(&offset.to_be_bytes());
             framed.extend_from_slice(payload);
-            self.write_framed(KIND_DATA, &framed).await?;
+            self.write_framed(class, &framed).await?;
             self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
@@ -1053,7 +1077,8 @@ impl Transport for DirectTransport {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
         }
-        self.write_data_frame(sid, offset, payload).await?;
+        let lane = self.data_lane_of(sid, class);
+        self.write_data_frame(lane, sid, offset, payload).await?;
         self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         // Bug 2 PROOF hook: force structural death mid-transfer after N bytes.
         // One-shot: only the first transport dies; the re-dial (rung c) streams
@@ -1068,6 +1093,29 @@ impl Transport for DirectTransport {
             }
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Transport for DirectTransport {
+    async fn send_control(&self, msg: &Value) -> Result<()> {
+        let text = msg.to_string();
+        let lane = self.control_lane_of(msg);
+        self.write_framed_inner(lane, KIND_CONTROL, text.as_bytes(), false).await
+    }
+
+    async fn send_control_wait(&self, msg: &Value) -> Result<()> {
+        let text = msg.to_string();
+        let lane = self.control_lane_of(msg);
+        self.write_control_waiting(lane, text.as_bytes()).await
+    }
+
+    async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
+        self.send_frame_as(DataClass::Interactive, sid, offset, payload).await
+    }
+
+    async fn send_bulk_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
+        self.send_frame_as(DataClass::Bulk, sid, offset, payload).await
     }
 
     async fn flush(&self) -> Result<()> {
@@ -1099,19 +1147,16 @@ impl Transport for DirectTransport {
         // itself progress-bounded and closes the link when it stalls, so a lock
         // still held past `send_lock_budget` means writes ahead are still
         // moving: give up on this drain, but do not declare the link dead.
-        // The data lane drains first: its bytes were written before the
-        // control stream's end, and the peer reads both until each ends.
-        let bulk_stopped = match self.bulk.get() {
-            Some(lane) => {
+        // The lanes drain first: their bytes were written before the control
+        // stream's end, and the peer reads every stream until each ends.
+        for lane in self.lane_streams.iter().filter_map(|c| c.get()) {
+            let stopped = {
                 let mut s = tokio::time::timeout(send_lock_budget(KIND_DATA), lane.lock())
                     .await
-                    .map_err(|_| anyhow!("direct drain: the data lane is still busy"))?;
+                    .map_err(|_| anyhow!("direct drain: a lane is still busy"))?;
                 let _ = s.finish();
-                Some(s.stopped())
-            }
-            None => None,
-        };
-        if let Some(stopped) = bulk_stopped {
+                s.stopped()
+            };
             match tokio::time::timeout(std::time::Duration::from_secs(180), stopped).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => return Err(anyhow!("direct drain: peer dropped before full ack: {e}")),
@@ -1755,8 +1800,10 @@ pub fn make_transport_unread(
         lost_at_ms.clone(),
         0,
     );
-    // The peer's data lane (`frame_lane`), on a link with one (`lanes`). Its
-    // end says nothing of the link: the control stream's reader owns liveness.
+    // The peer's lanes (`lane::lane_of`), on a link with them (`lanes`):
+    // every stream the peer opens is read, each by a reader of its own, as it
+    // arrives. A lane's end says nothing of the link: the control stream's
+    // reader owns liveness.
     let bulk_reader = {
         let conn = conn.clone();
         let last_activity = last_activity.clone();
@@ -1766,22 +1813,34 @@ pub fn make_transport_unread(
             if !lanes {
                 return;
             }
-            let Ok(recv) = conn.accept_uni().await else { return };
-            reader_task(
-                peer_id,
-                source,
-                recv,
-                tx,
-                last_activity,
-                data_heard,
-                Arc::default(),
-                answerer,
-                Arc::default(),
-                false,
-                lost_at_ms,
-                data_lane_delay_ms(),
-            )
-            .await;
+            // Polled here, beside the accept, not spawned: the lanes' readers
+            // live and end with the link's reader like the control stream's.
+            use futures_util::StreamExt as _;
+            let mut readers = futures_util::stream::FuturesUnordered::new();
+            let mut accepting = true;
+            loop {
+                tokio::select! {
+                    got = conn.accept_uni(), if accepting => match got {
+                        Ok(recv) => readers.push(reader_task(
+                            peer_id.clone(),
+                            source,
+                            recv,
+                            tx.clone(),
+                            last_activity.clone(),
+                            data_heard.clone(),
+                            Arc::default(),
+                            answerer,
+                            Arc::default(),
+                            false,
+                            lost_at_ms.clone(),
+                            data_lane_delay_ms(),
+                        )),
+                        Err(_) => accepting = false,
+                    },
+                    Some(()) = readers.next(), if !readers.is_empty() => {}
+                    else => break,
+                }
+            }
         }
     };
     let reader = async move {
@@ -1795,7 +1854,8 @@ pub fn make_transport_unread(
         dg: Arc::default(),
         progress: crate::heartbeat::LoopProgress::default(),
         send: Arc::new(Mutex::new(send)),
-        bulk: tokio::sync::OnceCell::new(),
+        lane_streams: Default::default(),
+        wrote_on: Default::default(),
         lanes,
         source,
         attempt,
@@ -2932,10 +2992,12 @@ mod frozen_protocol_literals {
     fn direct_transport_domains_are_frozen() {
         use sha2::{Digest, Sha256};
         for (name, bytes, digest) in [
-            // `filament-direct/2`: the owner retired `filament-direct/1`
-            // (2026-12-24, no compatibility with the one-stream protocol).
+            // `filament-direct/3`: a stream per lane (control, interactive,
+            // background, bulk); builds of `filament-direct/2` (one data
+            // lane) are refused at the handshake, no compatibility
+            // (2026-12-26, owner decision; `/1` retired 2026-12-24).
             ("ALPN", super::ALPN,
-             "2e240d89c70dd3514f23600240195e30666a0caca17a59f3d8961c2799a7b50c"),
+             "2860a47fa77c46867524e66f47f5ba1dc85ec63da5df002b307d81d5cdc30774"),
             ("TRANSPORT_KEY_INFO", super::TRANSPORT_KEY_INFO,
              "8c62d12559ddea5e15363a835dcdea0213f91a0f7c6f3101004c9da5b3e31f31"),
             ("KEYING_MATERIAL_LABEL", super::KEYING_MATERIAL_LABEL,
