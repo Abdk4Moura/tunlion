@@ -109,8 +109,8 @@ fn only_the_route_decision_moves_a_session_between_paths() {
 #[test]
 fn a_relay_address_has_one_owner_and_datagrams_follow_view_for() {
     let text = tunlion_source_scan::workspace_read(RELAY);
-    // `bind_one` inserts into the channel table's own `by_peer`.
-    let mut hits = outside(RELAY, &text, "by_peer.insert(", &["drop", "bind_one"]);
+    // `Channels::bound` inserts into the channel table's own `by_peer`.
+    let mut hits = outside(RELAY, &text, "by_peer.insert(", &["drop", "bound"]);
     hits.extend(outside(RELAY, &text, "by_peer.entry(", &["claim"]));
     hits.extend(outside(RELAY, &text, "tx.try_send((", &["deliver"]));
     hits.extend(outside(RELAY, &text, "view_for(", &["view_for", "deliver"]));

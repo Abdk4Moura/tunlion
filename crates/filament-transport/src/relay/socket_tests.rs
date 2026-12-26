@@ -391,6 +391,115 @@ async fn two_links_between_one_pair_of_allocations_keep_their_own_datagrams() {
     srv.close().await.expect("close");
 }
 
+/// A UDP proxy in front of the TURN server that counts handshake rounds: a
+/// round is the client's requests sent before the server's next answer, so
+/// requests sent together (pipelined) are one round and a request sent only
+/// after an answer starts the next. Each client address gets its own
+/// upstream socket, so the server sees a moved client as a new 5-tuple.
+struct RoundProxy {
+    addr: SocketAddr,
+    rounds: Arc<std::sync::atomic::AtomicU64>,
+    answered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RoundProxy {
+    fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.rounds.store(0, Ordering::SeqCst);
+        self.answered.store(true, Ordering::SeqCst);
+    }
+    fn rounds(&self) -> u64 {
+        self.rounds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+async fn round_proxy(server: SocketAddr) -> RoundProxy {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("front"));
+    let addr = front.local_addr().expect("front addr");
+    let rounds = Arc::new(AtomicU64::new(0));
+    let answered = Arc::new(AtomicBool::new(true));
+    let (r, a) = (rounds.clone(), answered.clone());
+    tokio::spawn(async move {
+        let mut ups: std::collections::HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> = Default::default();
+        let mut buf = vec![0u8; 65_536];
+        while let Ok((n, from)) = front.recv_from(&mut buf).await {
+            let stun = buf[0] & 0xC0 == 0;
+            if stun && a.swap(false, Ordering::SeqCst) {
+                r.fetch_add(1, Ordering::SeqCst);
+            }
+            let up = match ups.get(&from) {
+                Some(u) => u.clone(),
+                None => {
+                    let u = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("upstream"));
+                    u.connect(server).await.expect("connect upstream");
+                    let (front, u2, a2) = (front.clone(), u.clone(), a.clone());
+                    tokio::spawn(async move {
+                        let mut b = vec![0u8; 65_536];
+                        while let Ok(n) = u2.recv(&mut b).await {
+                            if b[0] & 0xC0 == 0 {
+                                a2.store(true, Ordering::SeqCst);
+                            }
+                            let _ = front.send_to(&b[..n], from).await;
+                        }
+                    });
+                    ups.insert(from, u.clone());
+                    u
+                }
+            };
+            let _ = up.send(&buf[..n]).await;
+        }
+    });
+    RoundProxy { addr, rounds, answered }
+}
+
+/// When the local address an allocation was made from goes, the socket
+/// allocates anew and the peer hears from it only once the new allocation
+/// can carry data to it: the allocation, the peer's permission and its
+/// channel. Those were four rounds in a row (an Allocate refused 401 for
+/// want of the nonce the old session held, the Allocate again, then
+/// CreatePermission, then the channel bound only when the first datagram
+/// was held for it): about 1.6 s of dark data path on the relayed slow-link
+/// gate's 400 ms round trip (S2, run 19: the shell echoed after 3.1-4.4 s).
+/// Now the Allocate carries the old session's realm and nonce (one round),
+/// and the peer's channel and permission are installed in one pipelined
+/// round as soon as it answers: two rounds before the first data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_allocation_carries_data_again_after_two_rounds() {
+    let (srv, addr) = server().await;
+    let proxy = round_proxy(addr).await;
+    let a = bounded("allocate a", RelaySocket::allocate(proxy.addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let b = bounded("allocate b", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("b");
+    bounded("permit a", a.permit(vec![b.relayed().ip()])).await.expect("a's permission");
+    bounded("permit b", b.permit(vec![a.relayed().ip()])).await.expect("b's permission");
+    let (ea, eb) = (endpoint_on(a.clone()), endpoint_on(b.clone()));
+    let to = b.relayed();
+    let dial = async { ea.connect(to, "filament-direct").expect("connect").await.expect("dial") };
+    let accept = async { eb.accept().await.expect("incoming").await.expect("accept") };
+    let (a_conn, b_conn) = bounded("handshake", async { tokio::join!(dial, accept) }).await;
+    let mut s = bounded("open", a_conn.open_uni()).await.expect("open");
+    bounded("before", s.write_all(b"before")).await.expect("write before");
+    let mut r = bounded("accept stream", b_conn.accept_uni()).await.expect("accept stream");
+    let mut got = [0u8; 6];
+    bounded("read before", r.read_exact(&mut got)).await.expect("read before");
+
+    proxy.reset();
+    bounded("the move", a.move_now()).await.expect("a new allocation");
+    bounded("after", s.write_all(b"after!")).await.expect("write after");
+    bounded("read after", r.read_exact(&mut got)).await.expect("read after");
+    assert_eq!(&got, b"after!");
+    assert!(
+        proxy.rounds() <= 2,
+        "{} handshake rounds between losing the address and the first data from the new allocation",
+        proxy.rounds()
+    );
+    srv.close().await.expect("close");
+}
+
 /// A relay path for `socket` on the in-process server at `addr`, as the
 /// pool holds one.
 fn relay_path(addr: SocketAddr, socket: Arc<RelaySocket>, creds: super::turn_client::Credentials) -> super::path::RelayPath {

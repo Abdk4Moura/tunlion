@@ -237,6 +237,21 @@ impl Session {
     /// checked. `Ok(None)`: send the request again, built anew (a 401 taught
     /// us the realm and nonce, or a 438 a fresh nonce; at most twice per
     /// request, counted in `retries`). `Err`: refused or unreadable.
+    /// A session for a new allocation under the same credential that keeps
+    /// the realm and nonce this one learned: its first request is
+    /// authenticated, with no round spent on a 401 (a stale nonce still
+    /// draws a 438 and one more try).
+    pub fn carried(&self) -> Session {
+        Session {
+            creds: self.creds.clone(),
+            auth: self.auth.as_ref().map(|a| Auth {
+                realm: a.realm.clone(),
+                nonce: a.nonce.clone(),
+                integrity: a.integrity.clone(),
+            }),
+        }
+    }
+
     pub fn answer(
         &mut self,
         method: Method,
@@ -390,6 +405,11 @@ impl TurnClient {
     /// username an allocation was made with, so this is for a NEW allocation.
     pub fn set_credentials(&mut self, creds: Credentials) {
         self.session = Session::new(creds);
+    }
+
+    /// Use `session` (`Session::carried`) for the requests from here on.
+    pub fn set_session(&mut self, session: Session) {
+        self.session = session;
     }
 
     /// Give up the socket and the authenticated session (after an Allocate),

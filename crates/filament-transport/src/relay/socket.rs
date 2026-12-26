@@ -98,6 +98,14 @@ struct Channels {
 }
 
 impl Channels {
+    /// `peer`'s channel is bound to `number`: the one place the channel
+    /// table learns a binding.
+    fn bound(&mut self, peer: SocketAddr, number: u16) {
+        self.by_peer.insert(peer, number);
+        self.by_number.insert(number, peer);
+        self.next = self.next.max(number + 1);
+    }
+
     fn number_for(&mut self, peer: SocketAddr) -> Option<u16> {
         if let Some(n) = self.by_peer.get(&peer) {
             return Some(*n);
@@ -711,8 +719,7 @@ async fn bind_one(
     let held = {
         let mut ch = sock.channels.lock().expect("channels");
         if r.is_ok() {
-            ch.by_peer.insert(peer, number);
-            ch.by_number.insert(number, peer);
+            ch.bound(peer, number);
         }
         ch.held.remove(&peer).unwrap_or_default()
     };
@@ -735,13 +742,29 @@ fn failed(sock: &RelaySocket, e: &TurnError, what: impl FnOnce() -> String) {
 }
 
 /// Allocate on `server`, asking for DONT-FRAGMENT and allocating without it
-/// when the server refuses with 420.
+/// when the server refuses with 420. `carried`: the realm and nonce a
+/// previous session learned (`Session::carried`), so the Allocate is
+/// authenticated in its first round.
 async fn allocate_on(
     server: SocketAddr,
     creds: Credentials,
 ) -> Result<(UdpSocket, Session, Allocation), TurnError> {
+    allocate_with(server, creds, None, true).await
+}
+
+async fn allocate_with(
+    server: SocketAddr,
+    creds: Credentials,
+    carried: Option<Session>,
+    dont_fragment: bool,
+) -> Result<(UdpSocket, Session, Allocation), TurnError> {
     let mut client = TurnClient::connect(server, creds).await?;
-    let allocation = match client.allocate(true, None).await {
+    if let Some(session) = carried {
+        client.set_session(session);
+    }
+    // A server that refused DONT-FRAGMENT before (`dont_fragment` false: what
+    // the allocation being replaced got) is not asked again, saving a round.
+    let allocation = match client.allocate(dont_fragment, None).await {
         Err(TurnError::Refused { code: 420, .. }) => client.allocate(false, None).await?,
         other => other?,
     };
@@ -750,16 +773,25 @@ async fn allocate_on(
 }
 
 /// The socket moved (see the module docs): a new allocation from the address
-/// the host has now replaces the old one under the same views. Channels are
-/// bound again as datagrams go out, permissions are installed again here.
+/// the host has now replaces the old one under the same views, make before
+/// break. The Allocate carries the old session's realm and nonce (one round,
+/// not a 401 first), and as soon as it answers every peer's channel (which
+/// also installs its permission) and the remaining permissions are asked
+/// for together, in one round: the data path is dark for the allocation and
+/// one round, not four (slow-link run 19, relayed S2: the shell echoed after
+/// 3.1-4.4 s on a 400 ms round trip). What was sent meanwhile was held per
+/// peer and goes out once its channel is bound.
 async fn move_allocation(
     sock: &Arc<RelaySocket>,
+    session: &Session,
     permitted: &HashSet<IpAddr>,
 ) -> Result<Session, TurnError> {
     if sock.bridges.lock().expect("bridges").is_some() {
         return Err(TurnError::Io("a stream leg's allocation is not moved".into()));
     }
-    let (io, mut session, allocation) = allocate_on(sock.server, sock.creds.clone()).await?;
+    let dont_fragment = sock.allocation.lock().expect("allocation").dont_fragment;
+    let (io, mut session, allocation) =
+        allocate_with(sock.server, sock.creds.clone(), Some(session.carried()), dont_fragment).await?;
     let io = Arc::new(io);
     let (stop_tx, stop_rx) = oneshot::channel();
     let was = {
@@ -767,7 +799,17 @@ async fn move_allocation(
         std::mem::replace(&mut *a, allocation).relayed
     };
     *sock.io.lock().expect("relay io") = io.clone();
-    *sock.channels.lock().expect("channels") = Channels::default();
+    // The peers' channels keep their numbers, bound anew below; what is sent
+    // meanwhile is held for them.
+    let bound: Vec<(SocketAddr, u16)> = {
+        let mut ch = sock.channels.lock().expect("channels");
+        let bound: Vec<(SocketAddr, u16)> = ch.by_peer.drain().collect();
+        ch.by_number.clear();
+        for (peer, _) in &bound {
+            ch.held.entry(*peer).or_default();
+        }
+        bound
+    };
     // Replacing the sender ends the old socket's reader.
     *sock.reader_stop.lock().expect("reader stop") = stop_tx;
     tokio::spawn(reader(io, Arc::downgrade(sock), stop_rx));
@@ -775,11 +817,111 @@ async fn move_allocation(
         "tunlion: relay allocation moved: {was} -> {} (the local address it was sent from is gone)",
         allocation.relayed
     ));
-    if !permitted.is_empty() {
-        let ips: Vec<IpAddr> = permitted.iter().copied().collect();
-        transact(sock, &mut session, METHOD_CREATE_PERMISSION, permission_attrs(&ips)).await?;
+    let channel_ips: HashSet<IpAddr> = bound.iter().map(|(p, _)| p.ip()).collect();
+    let mut reqs: Vec<(webrtc::stun::message::Method, Vec<Box<dyn Setter + Send>>)> = bound
+        .iter()
+        .map(|(peer, number)| (METHOD_CHANNEL_BIND, channel_bind_attrs(*number, *peer)))
+        .collect();
+    let others: Vec<IpAddr> = permitted.iter().copied().filter(|ip| !channel_ips.contains(ip)).collect();
+    if !others.is_empty() {
+        reqs.push((METHOD_CREATE_PERMISSION, permission_attrs(&others)));
+    }
+    let results = transact_all(sock, &mut session, reqs).await;
+    for (i, (peer, number)) in bound.iter().enumerate() {
+        let held = {
+            let mut ch = sock.channels.lock().expect("channels");
+            if results[i].is_ok() {
+                ch.bound(*peer, *number);
+            }
+            ch.held.remove(peer).unwrap_or_default()
+        };
+        if results[i].is_ok() {
+            let mut out = Vec::new();
+            for p in held {
+                out.clear();
+                encode_channel_data(*number, &p, &mut out);
+                let _ = sock.io().send(&out).await;
+            }
+        }
+    }
+    if let Some(Err(e)) = results.into_iter().find(|r| r.is_err()) {
+        return Err(e);
     }
     Ok(session)
+}
+
+/// Requests sent together and answered in one round (several transactions
+/// in flight at once, RFC 8656), each resent on [`RTO`] until answered; one
+/// the server asks to send again (a 401 or 438 with a fresh nonce) goes in
+/// the next round. Results in the requests' order.
+async fn transact_all(
+    sock: &RelaySocket,
+    session: &mut Session,
+    reqs: Vec<(webrtc::stun::message::Method, Vec<Box<dyn Setter + Send>>)>,
+) -> Vec<Result<Message, TurnError>> {
+    let n = reqs.len();
+    let mut results: Vec<Option<Result<Message, TurnError>>> = (0..n).map(|_| None).collect();
+    let mut retries = vec![0u8; n];
+    loop {
+        let mut inflight = Vec::new();
+        let open: Vec<usize> = (0..n).filter(|i| results[*i].is_none()).collect();
+        for i in open {
+            match session.build(reqs[i].0, &reqs[i].1) {
+                Ok(msg) => {
+                    let (tx, rx) = oneshot::channel();
+                    sock.waiters.lock().expect("waiters").insert(msg.transaction_id.0, tx);
+                    inflight.push((i, msg.transaction_id.0, msg.raw, rx, None::<Message>));
+                }
+                Err(e) => results[i] = Some(Err(e)),
+            }
+        }
+        if inflight.is_empty() {
+            break;
+        }
+        for wait in RTO {
+            for (_, _, raw, _, answer) in inflight.iter() {
+                if answer.is_some() {
+                    continue;
+                }
+                if let Err(e) = sock.io().send(raw).await {
+                    let err = if crate::direct::path_socket::source_refused(&e) {
+                        TurnError::Moved(e.to_string())
+                    } else {
+                        TurnError::Io(e.to_string())
+                    };
+                    for (i, id, _, _, _) in &inflight {
+                        sock.waiters.lock().expect("waiters").remove(id);
+                        results[*i] = Some(Err(err.clone()));
+                    }
+                    return results.into_iter().map(|r| r.expect("set")).collect();
+                }
+            }
+            let deadline = tokio::time::Instant::now() + wait;
+            for (_, _, _, rx, answer) in inflight.iter_mut() {
+                if answer.is_none() {
+                    if let Ok(Ok(m)) = tokio::time::timeout_at(deadline, &mut *rx).await {
+                        *answer = Some(m);
+                    }
+                }
+            }
+            if inflight.iter().all(|(_, _, _, _, a)| a.is_some()) {
+                break;
+            }
+        }
+        for (i, id, _, _, answer) in inflight {
+            sock.waiters.lock().expect("waiters").remove(&id);
+            let method = reqs[i].0;
+            results[i] = match answer {
+                None => Some(Err(TurnError::Timeout { method: super::turn_client::method_name(method) })),
+                Some(res) => match session.answer(method, res, &mut retries[i]) {
+                    Ok(Some(ok)) => Some(Ok(ok)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                },
+            };
+        }
+    }
+    results.into_iter().map(|r| r.expect("every request answered or failed")).collect()
 }
 
 /// Refresh the allocation; any failure but our own move latches it lost.
@@ -845,7 +987,7 @@ async fn control(
                         let _ = done.send(refresh_once(&s, &mut session, lifetime).await);
                     }
                     Cmd::Move(done) => {
-                        let r = match move_allocation(&s, &permitted).await {
+                        let r = match move_allocation(&s, &session, &permitted).await {
                             Ok(moved) => {
                                 session = moved;
                                 Ok(())
