@@ -131,6 +131,9 @@ import ctypes, os, struct, sys, select, time, json
 libc = ctypes.CDLL(None, use_errno=True)
 IN_MODIFY, IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_MOVED_TO = 0x2, 0x8, 0x10, 0x80
 secs = float(sys.argv[1]); dirs = sys.argv[2:]
+import signal
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 fd = libc.inotify_init1(os.O_NONBLOCK)
 wd = {}
 for d in dirs:
@@ -143,8 +146,8 @@ dirty = set()
 end = time.monotonic() + secs
 while True:
     left = end - time.monotonic()
-    if left <= 0: break
-    r, _, _ = select.select([fd], [], [], left)
+    if left <= 0 or stop: break
+    r, _, _ = select.select([fd], [], [], min(left, 0.2))
     if not r: continue
     try:
         data = os.read(fd, 65536)
@@ -285,6 +288,11 @@ while True:
     time.sleep(0.01)
 PY
 echo "## sampler pids: owner=$O_PID m1=$M1_PID m2=$M2_PID"
+# Which state files the daemons read while the warm execs run, and how often
+# (inotify, as L2 counts them at rest): each read is a trip to the disk on
+# the path a warm exec waits for.
+python3 "$WORK/opens.py" 3600 "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens-l3.json" &
+opens_l3_pid=$!
 python3 "$WORK/l3-sampler.py" "$WORK/l3-sampler.txt" "$O_PID" "$M1_PID" "$M2_PID" &
 sampler_pid=$!
 times=()
@@ -297,6 +305,8 @@ for ((i = 1; i <= CALLS; i++)); do
   echo "$i $((s / 1000)) $((e / 1000))" >>"$WORK/exec.windows"
 done
 kill "$sampler_pid" 2>/dev/null; wait "$sampler_pid" 2>/dev/null
+kill -TERM "$opens_l3_pid" 2>/dev/null; wait "$opens_l3_pid" 2>/dev/null
+echo "## state-file reads during the ${CALLS} warm execs: $(cat "$WORK/opens-l3.json" 2>/dev/null)"
 # Per call, from the sampler: the IO and CPU stall time (PSI some/full, ms)
 # and the steal ticks over the call's window, and the threads seen blocked.
 python3 - "$WORK" <<'PY' || true
