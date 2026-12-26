@@ -250,8 +250,9 @@ pub(crate) fn spawn_host_controls(
                         engine.revise(&id, snapshot.revision, spec, snapshot.lifetime, crate::identity::now_secs())?
                     }
                     1 => {
-                        let Some(lifetime) = choose_lifetime(&stop)? else { continue; };
-                        engine.revise(&id, snapshot.revision, snapshot.spec, lifetime, crate::identity::now_secs())?
+                        let Some(limit) = choose_lifetime(&stop)? else { continue; };
+                        let now = crate::identity::now_secs();
+                        engine.revise(&id, snapshot.revision, snapshot.spec, limit.starting(now), now)?
                     }
                     _ => engine.end(&id, crate::identity::now_secs())?,
                 };
@@ -267,21 +268,35 @@ pub(crate) fn spawn_host_controls(
     });
 }
 
+/// A time limit as chosen: relative, so the time spent choosing (typing a
+/// duration) never counts against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeLimit { UntilEnded, For(u64) }
+
+impl TimeLimit {
+    /// The one place a chosen limit becomes a time: when it is confirmed.
+    pub(crate) fn starting(self, now: u64) -> Lifetime {
+        match self {
+            Self::UntilEnded => Lifetime::UntilEnded,
+            Self::For(secs) => Lifetime::ExpiresAt(now.saturating_add(secs)),
+        }
+    }
+}
+
 /// Presets first; typing a duration is the exception, not the only way.
-fn choose_lifetime(stop: &AtomicBool) -> Result<Option<Lifetime>> {
+fn choose_lifetime(stop: &AtomicBool) -> Result<Option<TimeLimit>> {
     let presets: [(&str, u64); 3] = [("30 minutes", 30 * 60), ("1 hour", 3600), ("2 hours", 2 * 3600)];
     let mut labels = vec!["Until I end it".to_string()];
     labels.extend(presets.iter().map(|(label, _)| (*label).to_string()));
     labels.push("Other\u{2026}".into());
     let Some(choice) = live_menu("TIME LIMIT", &labels, stop)? else { return Ok(None) };
-    let now = crate::identity::now_secs();
     Ok(match choice {
-        0 => Some(Lifetime::UntilEnded),
-        i if i <= presets.len() => Some(Lifetime::ExpiresAt(now.saturating_add(presets[i - 1].1))),
+        0 => Some(TimeLimit::UntilEnded),
+        i if i <= presets.len() => Some(TimeLimit::For(presets[i - 1].1)),
         _ => {
             let Some(raw) = ask_line("time limit, e.g. 45m or 3h: ", stop)? else { return Ok(None) };
             match crate::file_io::parse_mint_ttl(raw.trim()) {
-                Ok(ttl) if ttl > 0 => Some(Lifetime::ExpiresAt(now.saturating_add(ttl))),
+                Ok(ttl) if ttl > 0 => Some(TimeLimit::For(ttl)),
                 _ => { ui::say("  Not a time limit I understand. Nothing changed."); None }
             }
         }
@@ -609,6 +624,12 @@ pub(crate) fn flag_review(spec: &AccessSpec, lifetime: Lifetime, guest: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_limit_starts_when_it_is_confirmed() {
+        assert_eq!(TimeLimit::For(1).starting(1_000), Lifetime::ExpiresAt(1_001));
+        assert_eq!(TimeLimit::UntilEnded.starting(1_000), Lifetime::UntilEnded);
+    }
 
     #[test]
     fn a_root_terminal_only_for_root_at_a_terminal() {

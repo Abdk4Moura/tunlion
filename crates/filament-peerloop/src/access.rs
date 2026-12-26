@@ -166,14 +166,31 @@ pub struct EventPage {
 /// signature verification. Viewing is not acceptance.
 #[derive(Clone, Debug)]
 pub struct AuthenticatedReview(AgreementSnapshot);
+
+/// What a guest does with an authentic, host-signed revision.
+#[derive(Clone, Debug)]
+pub enum Revision {
+    /// Within its time limit: show it for review.
+    Review(AuthenticatedReview),
+    /// Its time limit had already passed when it arrived: the agreement ended
+    /// by that limit. The guest revokes its side and stays for the host's end,
+    /// so the receipt that confirms the expiry is still given. A short limit
+    /// set from a busy host reaches the guest after it has passed; refusing it
+    /// as an error left the session first, and the host's end found no peer.
+    Lapsed,
+}
 impl AuthenticatedReview {
     pub fn snapshot(&self) -> &AgreementSnapshot { &self.0 }
     pub fn acceptance_message(&self) -> Result<Vec<u8>, AccessError> { acceptance_bytes(&self.0) }
     /// Review a new full revision on the established agreement without claiming
     /// another invitation. The caller retains the most recent review/cursor and
     /// must discard it when the agreement is ended; no resurrection is implied.
+    ///
+    /// A revision that is authentic but already past its time limit when it
+    /// arrives is [`Revision::Lapsed`], not an error: see there. The signature is
+    /// checked first, so only the host can end the agreement this way.
     pub fn review_revision(&self, snapshot: AgreementSnapshot, host_signature: [u8;64], now: u64)
-        -> Result<Self, AccessError> {
+        -> Result<Revision, AccessError> {
         snapshot.spec.validate()?;
         if snapshot.id != self.0.id || snapshot.peer != self.0.peer || snapshot.host_peer != self.0.host_peer
             || snapshot.relationship != self.0.relationship || snapshot.name != self.0.name
@@ -182,10 +199,10 @@ impl AuthenticatedReview {
         }
         if snapshot.revision <= self.0.revision { return Err(AccessError::StaleRevision); }
         check_revision(&snapshot, snapshot.revision)?;
-        if snapshot.lifetime.expired(now) { return Err(AccessError::Expired); }
         filament_id::verify_possession_sig(&snapshot.host_peer, &review_bytes(&snapshot)?, &host_signature)
             .map_err(|_| AccessError::InvalidProof)?;
-        Ok(Self(snapshot))
+        if snapshot.lifetime.expired(now) { return Ok(Revision::Lapsed); }
+        Ok(Revision::Review(Self(snapshot)))
     }
     #[cfg(feature = "dispatch")]
     pub(crate) fn verify(binding: &crate::send::ceremony::TemporaryBinding, snapshot: AgreementSnapshot,
@@ -1376,6 +1393,23 @@ mod tests {
         assert!(plain.is_subset_of(&s), "dropping root is a narrowing");
         s.shell = false;
         assert_eq!(s.validate(), Err(AccessError::InvalidSpec));
+    }
+
+    #[test]
+    fn a_signed_revision_past_its_limit_ends_the_agreement_for_the_guest() {
+        // The host sets a 1 s limit at t=10; the revision reaches the guest at
+        // t=11, after the limit. That is the agreement ending, not a fault that
+        // makes the guest leave before it can answer the host's end.
+        let host = key(); let guest = key();
+        let e = AgreementEngine::new(host.public_key().as_ref().try_into().unwrap(), Vec::new());
+        let active = accept(&e, &offer(&e, peer(&guest)), &guest, 10);
+        let review = AuthenticatedReview(active.clone());
+        let revised = e.revise(&active.id, active.revision, active.spec.clone(), Lifetime::ExpiresAt(11), 10).unwrap();
+        let signature: [u8; 64] = host.sign(&review_bytes(&revised).unwrap()).as_ref().try_into().unwrap();
+        assert!(matches!(review.review_revision(revised.clone(), signature, 10), Ok(Revision::Review(_))), "in time: reviewed");
+        assert!(matches!(review.review_revision(revised.clone(), signature, 11), Ok(Revision::Lapsed)), "late: the agreement ended");
+        // Only the host can end it this way: an unsigned late revision is refused.
+        assert_eq!(review.review_revision(revised, [0; 64], 11).err(), Some(AccessError::InvalidProof));
     }
 
     fn spec() -> AccessSpec {

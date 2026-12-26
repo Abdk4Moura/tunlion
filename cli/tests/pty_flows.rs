@@ -1164,10 +1164,16 @@ fn temporary_shell_expiry_tears_down_the_pty_and_the_agreement() {
     host.settle(200, 3);
     host.send("5"); // Other…: a 1 s limit is not a preset.
     assert!(host.wait_for_from(at, "time limit, e.g. 45m or 3h:", 20), "{}", tail(&host.text()));
+    // Someone typing: the time spent at the prompt does not count against
+    // the limit, which starts when it is confirmed.
+    // allowance: time (the span spent typing is the subject; it must exceed the 1 s limit)
+    thread::sleep(Duration::from_millis(2_500));
+    let host_at = host.text().len();
     let at = recipient.text().len();
     host.send("1s\r");
     assert!(recipient.wait_for_from(at, "Shared terminal ended", 20), "expiry did not end the PTY:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
-    assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\n{}", tail(&host.text()));
+    assert!(host.wait_for("peer acknowledged", 25), "expiry did not close the agreement:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
+    assert!(!host.text()[host_at..].contains("Sharing controls failed"), "the typed limit was already over when confirmed:\n{}", tail(&host.text()));
     for label in ["temporary-shell-expiry-host", "temporary-shell-expiry-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
         for file in [filament_peerloop::recv::store::DEVICES_FILE, "access/owner-device.pkcs8", "identity/device-cert.json", filament_peerloop::recv::store::ARMED_FILE, "exec.groups"] {
