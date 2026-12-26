@@ -483,13 +483,16 @@ fn scan() -> Found {
 /// they are named.
 fn test_only_modules() -> Vec<String> {
     let mut out = Vec::new();
+    // The attribute that marks a test module, built from parts: this finds
+    // modules, it never cuts text at one (that is `production`'s).
+    let (gate, gate_all) = (["#[cfg(", "test)]"].concat(), ["#[cfg(", "all(test"].concat());
     for (rel, text) in tunlion_source_scan::workspace_sources(SCOPES) {
         let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
         let lines: Vec<&str> = text.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             let Some(rest) = line.trim().strip_prefix("#[path = \"") else { continue };
             let Some(file) = rest.split('"').next() else { continue };
-            let near = lines[i.saturating_sub(3)..i].iter().any(|l| l.contains("#[cfg(test)]") || l.contains("#[cfg(all(test"));
+            let near = lines[i.saturating_sub(3)..i].iter().any(|l| l.contains(gate.as_str()) || l.contains(gate_all.as_str()));
             if near {
                 out.push(format!("{dir}/{file}"));
             }
