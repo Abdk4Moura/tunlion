@@ -864,6 +864,19 @@ pub(crate) fn report(e: &anyhow::Error) -> i32 {
 mod tests {
     use super::*;
 
+    /// Source guard: the process's last report is written before its queued
+    /// stderr is flushed, never after (`up` queues stderr to a writer thread,
+    /// and a report queued behind the flush was lost: `up` with no identity
+    /// exited 9 with no message in about one run of three, rc-polish N and
+    /// daemon-stop C).
+    #[test]
+    fn the_exit_flush_follows_the_report() {
+        let main = tunlion_source_scan::production(&tunlion_source_scan::source!("main.rs"));
+        let report = main.find("exit_codes::report(&e)").expect("main reports its failure");
+        let flush = main.rfind("ui::flush_stderr(").expect("main flushes queued stderr");
+        assert!(flush > report, "main flushes queued stderr before its report is written");
+    }
+
     #[test]
     fn an_error_report_carries_the_cause_chain_and_never_a_backtrace() {
         let one = anyhow::anyhow!("root cause").context("what failed");

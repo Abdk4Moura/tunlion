@@ -2080,16 +2080,22 @@ fn main_inner() -> std::process::ExitCode {
     };
     // Queued stderr (the daemon's log writer) reaches its destination before
     // the process ends; bounded, so a stalled destination cannot hold the exit.
-    ui::flush_stderr(std::time::Duration::from_millis(500));
     // Every failure leaves through here: one report, in the form the caller
     // asked for, with a code from the documented taxonomy (exit_codes.rs).
-    match result {
+    let code = match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             let code = exit_codes::report(&e);
             std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
-    }
+    };
+    // Queued stderr (the daemon's log writer), the report included, reaches
+    // its destination before the process ends; bounded, so a stalled
+    // destination cannot hold the exit. Flushed after the report: a report
+    // queued behind the flush was lost (`up` with no identity exited 9 with
+    // no message, about one run in three).
+    ui::flush_stderr(std::time::Duration::from_millis(500));
+    code
 }
 
 
