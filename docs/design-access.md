@@ -420,6 +420,18 @@ Remove work-macbook-pro
   credited), and a rewrite that is reverted before the next exchange, or a
   fork branch deleted after the fact, cannot be told apart from a transient
   gap and leaves no alert. The owner decides.
+- **A reported head shorter than the held one is stale, not a truncation.**
+  A gossiped head is the sender's head when it built the message, and that
+  message can arrive after the device's newer entries reached us another way
+  (through another member, over a faster path). Such a report is judged only
+  by the entry it names: one that differs from the entry held at its length
+  is a rewrite. One that names the held entry raises nothing, and losing
+  that alarm loses no evidence. A device that really rolled back to that
+  head forks at its next entry, which the chain check reports as a rewrite.
+  The entries it tried to hide are signed and already held here. A false
+  truncation alarm, by contrast, trains the owner to ignore the real one:
+  the relayed 64 kbit/s slow-link gate (run 22) raised 571 of them for one
+  device's honest history. Coordinator decision 2026-12-26.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
