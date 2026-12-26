@@ -451,9 +451,10 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
     Err(last.context("serve-tun connect failed after retries"))
 }
 
-/// The endpoint lives exactly as long as `conn`, the connection it was bound
-/// for: a detached waiter holds it until that connection closes, then closes
-/// it, and every other connection on it with it.
+/// The endpoint lives exactly as long as the connections it is kept for
+/// (`conn` here, and any other kept on it since): a detached waiter holds it
+/// until `conn` closes, and the last such waiter closes it, and every other
+/// connection on it with it.
 ///
 /// Dropping the last handle does not end an endpoint: it stays until each of
 /// its connections has ended, and a connection left on it (a race leg the
@@ -464,12 +465,38 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
 /// When the connection ends it says so with the endpoint's port, `owner` and
 /// the time by which the socket must be freed ([`release_bound`]), so a gate
 /// can hold each ended link to its census line ("direct socket freed").
+/// How many connections an endpoint (by its local address) is kept for now
+/// (`keep_endpoint_alive`), after adding `delta`. The endpoint closes with
+/// the last of them.
+fn kept_on_endpoint(key: Option<std::net::SocketAddr>, delta: i64) -> i64 {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, i64>>> =
+        std::sync::OnceLock::new();
+    let Some(key) = key else { return 0 };
+    let mut kept = KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let n = kept.entry(key).or_insert(0);
+    *n += delta;
+    let left = *n;
+    if left <= 0 {
+        kept.remove(&key);
+    }
+    left
+}
+
 fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection, owner: &str) {
     let c = conn.clone();
     let owner = owner.to_string();
     let raced = std::time::Instant::now();
+    let key = ep.local_addr().ok();
+    kept_on_endpoint(key, 1);
     tokio::spawn(async move {
         c.closed().await;
+        // Another connection the endpoint is kept for still rides it (a
+        // restarted peer's new session dialed into the same endpoint): that
+        // one's waiter closes it. Closed here, it ended that session too
+        // (gates.sh 14b on CI).
+        if kept_on_endpoint(key, -1) > 0 {
+            return;
+        }
         let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
         let at = crate::live::census_us();
         // The deadline this close sets: the drains it starts, at the PTOs
