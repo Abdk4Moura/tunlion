@@ -1173,6 +1173,12 @@ pub(crate) async fn async_main() -> Result<()> {
             install_system,
             no_proxy_fallback,
         } => {
+            // The daemon's log is written by one writer thread (`queue_stderr`):
+            // its loop never waits on the log's destination. A log file waits
+            // on the filesystem's journal while fsyncs are committed (the
+            // link-latency gate saw a daemon's loop stall 40-82 ms on a line,
+            // and an admission 58 ms on its `login:` line, on a CI runner).
+            crate::ui::queue_stderr();
             // `--userspace` forces the netstack backend; L3::start reads this env, so
             // set it before the daemon brings L3 up (same process). Safe: single
             // threaded at this point (the daemon's tasks are not spawned yet).

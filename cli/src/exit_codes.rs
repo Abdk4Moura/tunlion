@@ -287,6 +287,7 @@ pub(crate) fn exit_with(code: i32) -> anyhow::Error {
 /// Terminate the process immediately from a signal/watchdog/broken-pipe callback
 /// that cannot return a `Result` to `main`.
 pub(crate) fn terminate_process(code: i32) -> ! {
+    crate::ui::flush_stderr(std::time::Duration::from_millis(500));
     std::process::exit(code)
 }
 
@@ -690,6 +691,7 @@ pub(crate) fn interrupted_exit(code: i32) -> ! {
     // An interrupted send is still a send outcome: the history records it.
     crate::send_report::persist_outcome(Some(&format!("interrupted ({}) before it finished", signal_name(code))));
     report_interrupted(code);
+    crate::ui::flush_stderr(std::time::Duration::from_millis(500));
     std::process::exit(code)
 }
 
@@ -720,6 +722,7 @@ fn arm_json_interrupt() {
         let _ = tokio::signal::ctrl_c().await;
         report_interrupted(INTERRUPTED);
         tokio::time::sleep(crate::shutdown::grace()).await;
+        crate::ui::flush_stderr(std::time::Duration::from_millis(500));
         std::process::exit(INTERRUPTED);
     });
     handle.spawn(async {
