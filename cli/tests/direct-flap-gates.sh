@@ -27,8 +27,10 @@
 #   F1  one       while the path flaps, A holds one session to boxb: one link
 #                 opened, none closed, no verdict Down (until B's restart)
 #   F2  no-webrtc no WebRTC link toward boxb is ever built (design step 6)
-#   F3  paused    every sample of A's links while the path flaps shows the
-#                 session to boxb (outside B's restart): paused, never gone
+#   F3  paused    while the path flaps (outside B's restart) nothing closes
+#                 the session to boxb and no verdict reads it Down: paused,
+#                 never gone (the presence listing leaves a paused session
+#                 out, as `devices` reads it offline)
 #   F4  settles   after the heal the session answers (verdict Up) within 15 s
 #                 and stays Up: a healthy path is not thrashed
 #   F5  holds     the session to boxb is direct for the last 20 s, with no
@@ -215,8 +217,9 @@ pids+=($PL)
 # Restart B (without the hook: a fresh process, a new sid) once A's side of
 # the path has dropped three times, while it still flaps.
 timeout 60 bash -c "tail -n +1 -F '$WORK/upA.log' 2>/dev/null | grep -m3 -F '[test] direct path down' >/dev/null"
-stop_daemon boxb
+# Taken before the stop: what B's stop ends on A belongs to the restart.
 T_RESTART=$(date +%s.%N)
+stop_daemon boxb
 start_daemon "$DB" boxb "$WORK/Bdrop" "$WORK/upB.log"
 wait "$PL"
 
@@ -268,14 +271,19 @@ else
 fi
 
 # --- F3: paused, never gone ---------------------------------------------------------
-# Outside B's restart (it stops and a new session is made, 15 s), every sample
-# while the path flaps shows the session.
-gone=$(awk -v s="$T_START" -v h="$T_HEAL" -v r="$T_RESTART" '$1 >= s + 15 && $1 < h && !($1 >= r - 1 && $1 < r + 15) && $2 !~ /d/' "$WORK/linksA.txt" | wc -l)
-samples=$(awk -v s="$T_START" -v h="$T_HEAL" -v r="$T_RESTART" '$1 >= s + 15 && $1 < h && !($1 >= r - 1 && $1 < r + 15)' "$WORK/linksA.txt" | wc -l)
-if [ "$samples" -ge 20 ] && [ "$gone" -eq 0 ]; then
-  ok "F3 paused: all $samples samples while the path flapped showed the session to boxb"
+# The listing (list-warm) is presence: a session whose path is down is not
+# answering now and is left out of it, as `devices` reads it offline. What
+# decision 1 holds is the session itself: outside B's restart, while the path
+# flaps, nothing closes it and no verdict reads it Down, and every listing
+# sample is read (no control-socket error).
+paused_ends=$(awk -v s="$T_START" -v h="$T_HEAL" -v r="$T_RESTART" '$1 >= s && $1 < h && !($1 >= r - 1 && $1 < r + 15) && /(link closed .*name="boxb"|link verdict .*-> Down .*name="boxb")/' "$A" | wc -l)
+errs=$(awk '$2 == "err"' "$WORK/linksA.txt" | wc -l)
+samples=$(awk -v s="$T_START" -v h="$T_HEAL" '$1 >= s && $1 < h' "$WORK/linksA.txt" | wc -l)
+if [ "$samples" -ge 20 ] && [ "$paused_ends" -eq 0 ] && [ "$errs" -eq 0 ]; then
+  ok "F3 paused: while the path flapped the session to boxb was never closed or read Down ($samples samples, no errors)"
 else
-  bad "F3 paused: $gone of $samples samples while the path flapped had no session to boxb"
+  awk -v s="$T_START" -v h="$T_HEAL" '$1 >= s && $1 < h && /(link closed|-> Down).*"boxb"/' "$A" | head -5
+  bad "F3 paused: session ends or Down verdicts while the path flapped $paused_ends, sample errors $errs, samples $samples"
 fi
 
 # --- F4: settles after the heal ------------------------------------------------------

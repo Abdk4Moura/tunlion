@@ -2905,3 +2905,51 @@ async fn every_close_of_a_stream_arrives_after_its_data() {
     .await
     .expect("the stream's data or closes never arrived");
 }
+
+/// A kept endpoint closes with the last connection it was kept for, never
+/// under another one. The peer's restarted daemon dialed back into the
+/// endpoint of the session its old self rode, and the race kept the endpoint
+/// for the new session too; when the old session ended, its waiter closed
+/// the endpoint and the new session with it, in the second the receiver's
+/// delivery ack was on the way (gates.sh 14b daemon-restart on CI: "the
+/// receiver disconnected and did not come back", the file whole and acked).
+/// A connection no one kept the endpoint for (a race leg) still closes with
+/// the last kept one (`a_kept_endpoint_closes_with_its_connection`).
+#[tokio::test]
+async fn a_kept_endpoint_never_closes_under_another_kept_connection() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let (ours, port) = bind_endpoint().expect("our endpoint");
+        let (theirs, _) = bind_endpoint().expect("their endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let dial = |ep: &Endpoint| ep.connect(addr, "filament-direct").expect("connect");
+        let (old_theirs, old_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("dial handshake") },
+            async { ours.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (new_theirs, new_ours) = tokio::join!(
+            async { dial(&theirs).await.expect("second dial handshake") },
+            async { ours.accept().await.expect("second accept").await.expect("second handshake") },
+        );
+        keep_endpoint_alive(ours.clone(), &old_ours, "old session");
+        keep_endpoint_alive(ours.clone(), &new_ours, "new session");
+        drop(ours);
+        old_theirs.close(0u32.into(), b"dropped");
+        let _ = old_ours.closed().await;
+        // The new session still carries both ways after the old one ended.
+        let (mut s, mut r) = new_theirs.open_bi().await.expect("open on the new session");
+        s.write_all(b"after").await.expect("write");
+        let (mut s2, mut r2) = tokio::time::timeout(std::time::Duration::from_secs(5), new_ours.accept_bi())
+            .await
+            .expect("the new session died with the old one's endpoint")
+            .expect("accept on the new session");
+        let mut got = [0u8; 5];
+        r2.read_exact(&mut got).await.expect("read");
+        assert_eq!(&got, b"after");
+        s2.write_all(b"back!").await.expect("write back");
+        r.read_exact(&mut got).await.expect("read back");
+        assert!(new_ours.close_reason().is_none(), "the new session was closed with the old one's endpoint");
+        new_theirs.close(0u32.into(), b"done");
+    })
+    .await
+    .expect("bounded");
+}
