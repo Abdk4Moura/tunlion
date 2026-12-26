@@ -624,6 +624,7 @@ pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Arc<Vec<u8>>> {
 /// file goes through here.
 pub(crate) fn write_state(path: &Path, text: &str) -> io::Result<()> {
     let written = secret_write::SecretFile::write_str(path, text);
+    crate::state_watch::changed(path);
     if written.is_ok() {
         loop_facts::note_written(path);
     }
@@ -633,12 +634,25 @@ pub(crate) fn write_state(path: &Path, text: &str) -> io::Result<()> {
 /// [`read_state_bytes`] from the disk (the reader's own cache by file
 /// identity), whatever task asks: what builds the loop's facts.
 pub(crate) fn read_state_disk(path: &Path) -> io::Result<Arc<Vec<u8>>> {
+    // In the daemon (change events on), a read held since no change event is
+    // served without asking the disk at all (crate::state_watch).
+    let generation = crate::state_watch::generation(path);
+    {
+        let guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bytes, at)) = guard.as_ref().and_then(|m| m.get(path)) {
+            if crate::state_watch::trusted(path, *at) && *at == generation {
+                return Ok(bytes.clone());
+            }
+        }
+    }
     let meta = std::fs::metadata(path)?;
     let print = state_print(&meta);
     {
-        let guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, bytes)) = guard.as_ref().and_then(|m| m.get(path)) {
+        let mut guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, bytes, at)) = guard.as_mut().and_then(|m| m.get_mut(path)) {
             if *seen == print {
+                *at = generation;
+                crate::state_watch::watch(path);
                 return Ok(bytes.clone());
             }
         }
@@ -646,14 +660,33 @@ pub(crate) fn read_state_disk(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     STATE_READS.with(|n| n.set(n.get() + 1));
     let bytes = Arc::new(std::fs::read(path)?);
     // Keyed by what was stat'ed BEFORE the read: a write between the two is
-    // a new inode, seen by the next call's stat and read then.
-    state_cache_insert(path, print, bytes.clone());
+    // a new inode, seen by the next call's stat and read then; and by the
+    // change generation taken before the stat, so a change event during the
+    // read leaves it untrusted.
+    state_cache_insert_at(path, print, bytes.clone(), generation);
+    crate::state_watch::watch(path);
     Ok(bytes)
+}
+
+/// The bytes of a state file for a reader outside this crate (the CLI's
+/// settings), on any task: the one reader's held bytes, re-read only after a
+/// change event in the daemon. Never the loop's facts: a change another
+/// process makes is seen as soon as the watcher sees it, not at the facts'
+/// next refresh.
+pub fn read_state_shared(path: &Path) -> io::Result<Arc<Vec<u8>>> {
+    read_state_disk(path)
+}
+
+/// This process changed `path` (by its own write): the next read asks the
+/// disk. Every writer of a state file outside [`write_state`] calls it
+/// before it returns.
+pub fn state_changed(path: &Path) {
+    crate::state_watch::changed(path);
 }
 
 /// A state file's identity as the one reader keys it.
 pub type StatePrint = (u64, u64, u64, Option<SystemTime>);
-static STATE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (StatePrint, Arc<Vec<u8>>)>>> =
+static STATE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (StatePrint, Arc<Vec<u8>>, u64)>>> =
     std::sync::Mutex::new(None);
 
 /// A state file's identity: device, inode, length, modification time.
@@ -671,12 +704,20 @@ fn state_print(meta: &std::fs::Metadata) -> StatePrint {
 }
 
 fn state_cache_insert(path: &Path, print: StatePrint, bytes: Arc<Vec<u8>>) {
+    // A write this process made: a change, so the generation moves on and
+    // the held bytes are trusted only from it.
+    crate::state_watch::changed(path);
+    let generation = crate::state_watch::generation(path);
+    state_cache_insert_at(path, print, bytes, generation);
+}
+
+fn state_cache_insert_at(path: &Path, print: StatePrint, bytes: Arc<Vec<u8>>, generation: u64) {
     let mut guard = STATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(Default::default);
     if map.len() >= 1024 && !map.contains_key(path) {
         map.clear();
     }
-    map.insert(path.to_path_buf(), (print, bytes));
+    map.insert(path.to_path_buf(), (print, bytes, generation));
 }
 
 /// Tell the one reader what this process just wrote to `path` (by an atomic

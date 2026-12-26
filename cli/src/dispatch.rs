@@ -1179,6 +1179,9 @@ pub(crate) async fn async_main() -> Result<()> {
             // link-latency gate saw a daemon's loop stall 40-82 ms on a line,
             // and an admission 58 ms on its `login:` line, on a CI runner).
             crate::ui::queue_stderr();
+            // The daemon holds its state files in memory and re-reads one
+            // only on a change event (filament_peerloop::state_watch).
+            filament_peerloop::state_watch::enable();
             // `--userspace` forces the netstack backend; L3::start reads this env, so
             // set it before the daemon brings L3 up (same process). Safe: single
             // threaded at this point (the daemon's tasks are not spawned yet).

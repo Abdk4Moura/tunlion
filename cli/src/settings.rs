@@ -453,8 +453,17 @@ fn global_get(store: &str) -> Option<String> {
     global_get_at(&config_dir(), store)
 }
 
+/// A settings file through the one reader of state files: in the daemon it
+/// is read once and served from memory until a change event (its own write,
+/// or another process's seen by the watcher), not read again on every ask
+/// (20 warm execs read `config` 611 times on one member).
+fn read_settings_file(path: &Path) -> Option<String> {
+    let bytes = filament_peerloop::recv::store::read_state_shared(path).ok()?;
+    String::from_utf8(bytes.as_ref().clone()).ok()
+}
+
 fn global_get_at(root: &Path, store: &str) -> Option<String> {
-    std::fs::read_to_string(root.join("config")).ok()?.lines().find_map(|l| {
+    read_settings_file(&root.join("config"))?.lines().find_map(|l| {
         let (k, v) = l.split_once(char::is_whitespace)?;
         (k == store && !v.trim().is_empty()).then(|| v.trim().to_string())
     })
@@ -480,7 +489,9 @@ fn global_put(store: &str, value: &str) -> Result<()> {
     // second does, and on Windows a rename onto an existing path fails outright
     // if anything still holds a handle to it (#349). Same write, one
     // implementation, and the hardened one.
-    crate::platform::SecretFile::write_str(&p, &(lines.join("\n") + "\n"))?;
+    let written = crate::platform::SecretFile::write_str(&p, &(lines.join("\n") + "\n"));
+    filament_peerloop::recv::store::state_changed(&p);
+    written?;
     Ok(())
 }
 
@@ -494,13 +505,15 @@ fn global_remove(store: &str) -> Result<bool> {
     let removed = kept.len() != raw.lines().count();
     if removed {
         crate::state_files::before_write(&p)?;
-        if kept.iter().all(|l| l.trim().is_empty()) {
+        let written = if kept.iter().all(|l| l.trim().is_empty()) {
             // An empty `config` reads as a truncation (state_files), so the
             // last key going removes the file instead of leaving it empty.
-            std::fs::remove_file(&p)?;
+            std::fs::remove_file(&p).map_err(anyhow::Error::from)
         } else {
-            crate::platform::SecretFile::write_str(&p, &(kept.join("\n") + "\n"))?;
-        }
+            crate::platform::SecretFile::write_str(&p, &(kept.join("\n") + "\n")).map_err(anyhow::Error::from)
+        };
+        filament_peerloop::recv::store::state_changed(&p);
+        written?;
     }
     Ok(removed)
 }
@@ -510,8 +523,7 @@ fn peer_load() -> serde_json::Map<String, Value> {
 }
 
 fn peer_load_at(root: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read_to_string(root.join("peerconf"))
-        .ok()
+    read_settings_file(&root.join("peerconf"))
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
@@ -519,7 +531,9 @@ fn peer_load_at(root: &Path) -> serde_json::Map<String, Value> {
 
 fn peer_save(m: &serde_json::Map<String, Value>) -> Result<()> {
     crate::state_files::before_write(&peer_path())?;
-    crate::platform::SecretFile::write_str(&peer_path(), &serde_json::to_string_pretty(&Value::Object(m.clone()))?)?;
+    let written = crate::platform::SecretFile::write_str(&peer_path(), &serde_json::to_string_pretty(&Value::Object(m.clone()))?);
+    filament_peerloop::recv::store::state_changed(&peer_path());
+    written?;
     Ok(())
 }
 
