@@ -457,7 +457,9 @@ Rules that go with them:
 - **`receive --json`** prints one result object, the `send` contract: `ok`
   (true exactly when the exit is 0), `verb: "receive"`, `dir`, `bytes` (what
   was stored), `files` (each with `file`, `bytes`, `sha256`, `received`,
-  `stored_name`, `refusal`: null or `{"reason","message"}`), and `error`
+  `stored_name`, `refusal`: null or `{"reason","message"}`, `carrier`: what
+  carried the stored file's last byte, `"webrtc"` or the direct route label
+  such as `"direct-quic"`, null for a refusal), and `error`
   `{code, exit, reason, message}` on failure. `--json` with `-o -` is refused
   (both write to stdout).
 - **A corrupt state file is an error, never an empty store.** When

@@ -65,6 +65,7 @@ impl RecvLoop<'_> {
                 return Ok(Step::NextPass);
             }
             let from = conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default();
+            let carrier = conn.link(&pid).map(|l| l.carrier());
             start_completion(
                 st,
                 &recv_lane,
@@ -72,6 +73,7 @@ impl RecvLoop<'_> {
                 sid,
                 inc,
                 from,
+                carrier,
                 CompletionCtx {
                     dir: &dir,
                     output: &output,

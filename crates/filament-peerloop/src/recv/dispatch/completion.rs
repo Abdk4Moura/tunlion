@@ -50,7 +50,8 @@ pub(super) async fn stdout_delivered(
         bail!("{}: {why}", inc.name);
     }
     inc.bar.done(written);
-    report.note_stored(&inc.name, written, inc.full.as_deref(), "-");
+    let carrier = conn.link(pid).map(|l| l.carrier());
+    report.note_stored(&inc.name, written, inc.full.as_deref(), "-", carrier.as_deref());
     // A retry of this transfer (its ack lost across a rebuilt link) is then
     // re-acked by the offer path instead of opening a fresh sink that would
     // write the whole file to stdout a second time.
@@ -116,6 +117,7 @@ pub(super) async fn sweep_completed_streams(
             CompletionInFlight { id: inc.id.clone(), reoffers: Vec::new() },
         );
         let sender = inc.sender.clone();
+        let carrier = conn.link(&pid).map(|l| l.carrier());
         let (host, log, report, delivery) =
             (cx.host.clone(), cx.log.clone(), cx.report.clone(), cx.delivery.clone());
         let (dir, daemon) = (cx.dir.to_path_buf(), cx.daemon);
@@ -128,6 +130,7 @@ pub(super) async fn sweep_completed_streams(
                 rename_to.as_deref(),
                 daemon,
                 "",
+                carrier.as_deref(),
                 &report,
                 &delivery,
             )
@@ -161,6 +164,7 @@ pub(super) fn start_completion(
     sid: u32,
     inc: IncomingFile,
     from: String,
+    carrier: Option<String>,
     cx: CompletionCtx<'_>,
 ) {
     let id = inc.id.clone();
@@ -183,6 +187,7 @@ pub(super) fn start_completion(
         dir: cx.dir.to_path_buf(),
         rename_to,
         from,
+        carrier,
         daemon: cx.daemon,
         prior_fails,
         host: cx.host.clone(),
@@ -203,6 +208,8 @@ pub(super) struct CompletionJob {
     pub(super) dir: PathBuf,
     pub(super) rename_to: Option<String>,
     pub(super) from: String,
+    /// What carried the stream's last byte (`Link::carrier`), read on the loop.
+    pub(super) carrier: Option<String>,
     pub(super) daemon: bool,
     /// Failed whole-file checks of this transfer so far (`verify_fails`).
     pub(super) prior_fails: u32,
@@ -217,7 +224,7 @@ pub(super) struct CompletionJob {
 /// the refusal, or the reset for a re-fetch). It decides exactly what the
 /// inline handler decided; the loop only sends the answer.
 pub(super) async fn run_completion(job: CompletionJob) -> Completion {
-    let CompletionJob { mut inc, dir, rename_to, from, daemon, prior_fails, host, log, report, delivery } = job;
+    let CompletionJob { mut inc, dir, rename_to, from, carrier, daemon, prior_fails, host, log, report, delivery } = job;
     let (f, h) = (inc.file.clone(), host.clone());
     let _ = crate::sim_rt::run_blocking(move || {
         let _ = h.sync_received_file(&f);
@@ -266,6 +273,7 @@ pub(super) async fn run_completion(job: CompletionJob) -> Completion {
         rename_to.as_deref(),
         daemon,
         &from,
+        carrier.as_deref(),
         &report,
         &delivery,
     )

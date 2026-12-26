@@ -152,6 +152,7 @@ pub async fn finalize_incoming(
     rename_to: Option<&str>,
     daemon: bool,
     from_name: &str,
+    carrier: Option<&str>,
     report: &RecvReport,
     delivery: &std::sync::Arc<Mutex<HashMap<String, crate::recv::ports::DeliveredFile>>>,
 ) -> Result<bool> {
@@ -238,7 +239,7 @@ pub async fn finalize_incoming(
         );
     }
     if !daemon && ok {
-        report.note_stored(&inc.name, recvd, inc.full.as_deref(), &stored_name);
+        report.note_stored(&inc.name, recvd, inc.full.as_deref(), &stored_name, carrier);
     }
     host.record_received_file(&ReceivedFileRecord {
         time: host.now_secs(),
