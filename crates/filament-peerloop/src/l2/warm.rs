@@ -60,8 +60,11 @@ pub struct LocalRefusal(pub String);
 /// (never ignored, which would re-open the collision hole) but as a
 /// [`LocalRefusal`], so no caller mistakes it for a dead link.
 async fn reserve_stream(mux: &Arc<Mux>) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>), LocalRefusal> {
+    let Some(slot) = mux.reserve_local(1).await else {
+        return Err(LocalRefusal("l2 open: the link is gone".into()));
+    };
     let sid = mux.alloc_sid();
-    match mux.register(sid).await {
+    match mux.register_local(sid, slot).await {
         Some(rx) => Ok((sid, rx)),
         None => Err(LocalRefusal(format!("l2 open: sid {sid:#x} already in use"))),
     }
@@ -197,8 +200,11 @@ pub enum MemberOpen {
 /// returned pipe. mount, sync and any later stream verb open through this;
 /// none of them dials a member itself.
 pub async fn open_member_stream(mux: &Arc<Mux>, mut open: serde_json::Value, wait: Duration) -> MemberOpen {
+    let Some(slot) = mux.reserve_local(1).await else {
+        return MemberOpen::Unavailable("the link is gone".into());
+    };
     let sid = mux.alloc_sid();
-    let Some(rx) = mux.register(sid).await else {
+    let Some(rx) = mux.register_local(sid, slot).await else {
         return MemberOpen::Unavailable(format!("sid {sid:#x} already in use"));
     };
     let outcome = mux.arm_open_ack(sid).await;
@@ -264,8 +270,11 @@ async fn open_pty_stream(
     account: Option<&str>,
     resume_from: Option<u64>,
 ) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>, oneshot::Receiver<OpenOutcome>), PtyOpenError> {
+    let Some(slot) = mux.reserve_local(1).await else {
+        return Err(PtyOpenError::Local("pty open: the link is gone".into()));
+    };
     let sid = mux.alloc_sid();
-    let Some(rx) = mux.register(sid).await else {
+    let Some(rx) = mux.register_local(sid, slot).await else {
         return Err(PtyOpenError::Local(format!("pty open: sid {sid:#x} already in use")));
     };
     // Armed before the send, so the acceptor's ack (or refusal) cannot race

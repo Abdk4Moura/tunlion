@@ -126,22 +126,21 @@ async fn run_warm_exec(
 ) {
     // Keeps the receive loop on its fast tick for as long as this exec runs.
     let _live = crate::l2::mux::WarmExecLive::enter();
-    // H-1: the same per-link cap the acceptor applies. An exec needs TWO local
-    // pipes (stdout and stderr), so require room for both; a warm path that
-    // cannot fit is not a path, and falling back beats evicting somebody else's
-    // stream.
-    if mux.live_streams().await + 2 > crate::l2::MAX_STREAMS_PER_LINK {
-        req.reject("no warm path: too many streams on that link")
-            .await;
+    // Our own two streams (stdout and stderr) wait, in order, for slots of
+    // this end's own budget on the link (`Mux::reserve_local`): they never
+    // count against the cap the peer's opens are held to.
+    let Some(mut slots) = mux.reserve_local(2).await else {
+        req.reject("no warm path: the link is gone").await;
         return;
-    }
+    };
+    let err_slot = slots.split(1).expect("two slots reserved");
     let sid = mux.alloc_sid();
-    let Some(mut out_pipe) = mux.register_stream(sid).await else {
+    let Some(mut out_pipe) = mux.register_local(sid, slots).await else {
         req.reject("no warm path: exec sid already in use").await;
         return;
     };
     let err_sid = mux.alloc_sid();
-    let Some(mut err_pipe) = mux.register_stream(err_sid).await else {
+    let Some(mut err_pipe) = mux.register_local(err_sid, err_slot).await else {
         mux.drop_stream(sid).await;
         req.reject("no warm path: exec stderr sid already in use")
             .await;

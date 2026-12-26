@@ -594,7 +594,7 @@ pub async fn open_pty(
     // as reclaimable. Refuse before pruning when even freeing our own slot
     // cannot make room, so a possible replacement does not lose the healthy
     // old attachment for nothing.
-    let live = mux.live_streams().await;
+    let live = mux.peer_streams().await;
     let mut own_live = 0usize;
     if let Some(sid_map) = bindings.get(&pid) {
         for (old_sid, key) in sid_map {

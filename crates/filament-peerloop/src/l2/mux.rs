@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::host::{HostServices, LiveCutCause};
@@ -128,6 +128,10 @@ type StreamTx = mpsc::Sender<PipeItem>;
 /// data-channel death / l2-close we must abort it explicitly (design §3.5).
 struct StreamHandle {
     tx: StreamTx,
+    /// Set when this end opened the stream: its slot of this end's own
+    /// budget ([`Mux::reserve_local`]), given back when the stream goes.
+    /// `None`: the peer opened it, and it counts against the peer's cap.
+    local: Option<OwnedSemaphorePermit>,
     read_pump: Option<AbortHandle>,
     /// Monotonic identity for THIS registration. A sid can be reused after its
     /// stream is torn down; a detached session's late cleanup must only free
@@ -147,6 +151,16 @@ struct StreamHandle {
 /// generous bound, interactive use needs only a handful, that still stops a
 /// flaky/hostile paired device from spawning unbounded threads/sockets.
 pub const MAX_STREAMS_PER_LINK: usize = 8;
+
+/// THE decision of what counts against the per-link cap: the streams the
+/// peer opened, what it can make this end hold (H-1). This end's own streams
+/// never do: they are bounded by its own budget (`Mux::reserve_local`), where
+/// a stream waits in order for a slot instead of being refused, so this
+/// end's own work can never refuse the peer's open (slow-link run 19: our
+/// probe execs held the link's eight, and the peer's bulk exec was refused).
+fn peer_held(streams: &HashMap<u32, StreamHandle>) -> usize {
+    streams.values().filter(|s| s.local.is_none()).count()
+}
 
 /// What the acceptor answered to an initiator's open (mount-open / pty-open).
 /// One channel per stream id, shared by every verb, so a new open kind inherits
@@ -172,6 +186,9 @@ pub struct Mux {
     /// the live-session cut. Owned by this instance and supplied by its caller.
     host: Arc<dyn HostServices>,
     streams: Mutex<HashMap<u32, StreamHandle>>,
+    /// This end's own budget of streams on the link, beside the peer's cap:
+    /// a stream this end opens waits here, in order, for a slot.
+    local_slots: Arc<Semaphore>,
     next_sid: AtomicU32,
     /// Identity source for [`StreamHandle::generation`]. Never reset.
     next_generation: std::sync::atomic::AtomicU64,
@@ -282,6 +299,7 @@ impl Mux {
             transport: t,
             host,
             streams: Mutex::new(HashMap::new()),
+            local_slots: Arc::new(Semaphore::new(MAX_STREAMS_PER_LINK)),
             next_sid: AtomicU32::new(0),
             next_generation: std::sync::atomic::AtomicU64::new(0),
             pty_high_water: AtomicU32::new(0),
@@ -379,8 +397,18 @@ impl Mux {
         owner: Option<String>,
         enforce_cap: bool,
     ) -> Option<(mpsc::Receiver<PipeItem>, u64)> {
+        self.register_with(sid, owner, enforce_cap, None).await
+    }
+
+    async fn register_with(
+        &self,
+        sid: u32,
+        owner: Option<String>,
+        enforce_cap: bool,
+        local: Option<OwnedSemaphorePermit>,
+    ) -> Option<(mpsc::Receiver<PipeItem>, u64)> {
         let mut streams = self.streams.lock().await;
-        if enforce_cap && streams.len() >= MAX_STREAMS_PER_LINK { return None; }
+        if enforce_cap && peer_held(&streams) >= MAX_STREAMS_PER_LINK { return None; }
         if streams.contains_key(&sid) {
             return None; // sid already live: refuse, do NOT overwrite/drop
         }
@@ -400,6 +428,7 @@ impl Mux {
             sid,
             StreamHandle {
                 tx,
+                local,
                 read_pump: None,
                 generation,
                 owner,
@@ -429,11 +458,28 @@ impl Mux {
         self.register(sid).await
     }
 
-    /// Number of currently live streams on this link (file + L2 + PTY share the
-    /// table). H-1: the acceptor checks this against `MAX_STREAMS_PER_LINK`
-    /// before accepting a new `l2-open`/`pty-open`.
+    /// Number of currently live streams on this link, both ends' (file + L2
+    /// + PTY share the table).
     pub async fn live_streams(&self) -> usize {
         self.streams.lock().await.len()
+    }
+
+    /// The streams the peer opened on this link: what H-1 bounds
+    /// ([`peer_held`]).
+    pub async fn peer_streams(&self) -> usize {
+        peer_held(&*self.streams.lock().await)
+    }
+
+    /// Wait, in order, for `n` slots of this end's own stream budget on the
+    /// link. `None` only if the budget is gone (never, while the mux lives).
+    pub async fn reserve_local(&self, n: u32) -> Option<OwnedSemaphorePermit> {
+        self.local_slots.clone().acquire_many_owned(n).await.ok()
+    }
+
+    /// Register a stream this end opened, holding one slot of its own
+    /// budget until the stream goes. `None` if the sid is already live.
+    pub async fn register_local(&self, sid: u32, slot: OwnedSemaphorePermit) -> Option<mpsc::Receiver<PipeItem>> {
+        self.register_with(sid, None, false, Some(slot)).await.map(|(rx, _)| rx)
     }
 
     /// The sids currently registered on this link. The warm-verify paths use it
@@ -473,9 +519,10 @@ impl Mux {
         }
     }
 
-    /// True if accepting one more stream would exceed `MAX_STREAMS_PER_LINK`.
+    /// True if accepting one more stream the peer opens would exceed
+    /// `MAX_STREAMS_PER_LINK` ([`peer_held`]).
     pub async fn at_stream_cap(&self) -> bool {
-        self.live_streams().await >= MAX_STREAMS_PER_LINK
+        self.peer_streams().await >= MAX_STREAMS_PER_LINK
     }
 
     /// Drop a stream and abort its read pump. Idempotent. Also drops any PTY
@@ -2605,6 +2652,58 @@ mod tests {
             Some(Some(Bytes::new())),
             "the ack for our own open is the empty liveness marker"
         );
+    }
+
+    /// The per-link cap bounds what the PEER can make this end hold (H-1);
+    /// this end's own streams are not that. Slow-link run 19, relayed: m2's
+    /// own probe execs to m1 held the link's eight streams and m1's bulk exec
+    /// was refused "too many streams". With this end's own eight streams
+    /// open, the peer's open is still accepted; this end's ninth waits for a
+    /// slot of its own budget, in order, and gets one when one is released.
+    #[tokio::test]
+    async fn our_own_streams_never_count_against_the_peers_cap() {
+        // This end answers: its own sids carry the role bit, the peer's do not.
+        let mux = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
+        let mut own = Vec::new();
+        for _ in 0..MAX_STREAMS_PER_LINK {
+            let slot = mux.reserve_local(1).await.expect("a slot of our own");
+            let sid = mux.alloc_sid();
+            own.push((sid, mux.register_local(sid, slot).await.expect("our stream")));
+        }
+        assert!(!mux.at_stream_cap().await, "our own streams filled the peer's cap");
+        let peer_sid = L2_SID_BASE | 0x0000_0777;
+        assert!(mux.register_stream(peer_sid).await.is_some(), "the peer's open was refused");
+        // Our own ninth waits, in order, for one of ours to be released.
+        let waiting = {
+            let mux = mux.clone();
+            tokio::spawn(async move { mux.reserve_local(1).await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "our own ninth stream was not held back by our budget");
+        mux.drop_stream(own[0].0).await;
+        assert!(waiting.await.expect("task"), "the released slot did not go to the waiting stream");
+    }
+
+    /// The cap is one decision (`peer_held`): no production code measures it
+    /// with the count of both ends' streams (`live_streams`, the table's
+    /// length), which let this end's own streams refuse the peer's opens.
+    #[test]
+    fn the_cap_counts_only_the_peers_streams() {
+        let mut hits = Vec::new();
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+            if rel.contains("/tests/") || rel.ends_with("tests.rs") {
+                continue;
+            }
+            let prod = tunlion_source_scan::production(&text);
+            for line in prod.lines() {
+                let cap = line.contains("MAX_STREAMS_PER_LINK") && !line.contains("const MAX_STREAMS_PER_LINK");
+                let both_ends = line.contains("live_streams()") || line.contains("streams.len()");
+                if (cap && both_ends) || (rel.ends_with("recv/servers/shell.rs") && line.contains("let live = mux.live_streams()")) {
+                    hits.push(format!("{rel}: {}", line.trim()));
+                }
+            }
+        }
+        assert!(hits.is_empty(), "the per-link cap measured with both ends' streams: {hits:#?}");
     }
 
     /// H-1: the per-link stream cap refuses opens beyond MAX_STREAMS_PER_LINK with
