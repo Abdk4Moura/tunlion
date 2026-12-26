@@ -1549,14 +1549,35 @@ fn a_world_run_beside_itself_replays_alike() {
     assert_eq!(side_by_side, vec![alone; 3], "a world run beside itself logged differently");
 }
 
+/// Set in the process `a_world_run_leaves_no_file_open` starts to measure in.
+#[cfg(target_os = "linux")]
+const CHILD_ENV: &str = "TUNLION_DST_FILES_CHILD";
+
 /// A world gives back what it took from the process: after a warm-up run,
 /// ten more runs of a world with live links leave the open file count
 /// where it was. Every run used to keep its runtime's I/O driver open (an
 /// epoll and an eventfd, through a control writer the process-wide registry
 /// still held), so dst_fuzz_bench ran out of files after about 500 worlds.
+///
+/// The count is the process's, so it is taken in a process that runs only
+/// this check: the test runs its own binary again, filtered to itself, and
+/// measures there ([`CHILD_ENV`]). Under the threaded harness the other
+/// tests' worlds open and close files beside it, and a count taken in the
+/// shared process moved with them (61 -> 116 in one prepush, 0 alone).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_world_run_leaves_no_file_open() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["a_world_run_leaves_no_file_open", "--exact", "--test-threads", "1", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run the check in a process of its own");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "the check failed in its own process:\n{said}");
+        assert!(said.contains("1 passed"), "the check did not run:\n{said}");
+        return;
+    }
     let open = || std::fs::read_dir("/proc/self/fd").expect("/proc/self/fd").count();
     let mut fleet = fleet_config(3, vec![]);
     fleet.duration_ms = 30_000;
