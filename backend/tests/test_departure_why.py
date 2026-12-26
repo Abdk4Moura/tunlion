@@ -50,5 +50,22 @@ class DepartureWhy(unittest.TestCase):
         self.assertNotIn("why", left[0], "a closed socket was called silent")
 
 
+    def test_a_session_superseded_by_its_own_reconnect_departs_as_replaced(self):
+        # A daemon whose address changed reconnects under a new sid with its
+        # session token; the server supersedes the old sid. Its departure is
+        # the device coming back, never a killed daemon's: "why": "replaced".
+        app, sio, reg = _make()
+        watcher = sio.test_client(app)
+        old = sio.test_client(app)
+        watcher.emit("sync", {"room": "rw", "name": "m1", "uid": "uw", "channels": [C1]}, callback=True)
+        ack = old.emit("sync", {"v": 1, "room": "ro", "name": "m2", "uid": "uo", "gen": "g1", "channels": [C1]}, callback=True)
+        watcher.get_received()
+        new = sio.test_client(app)
+        new.emit("sync", {"v": 1, "room": "ro", "name": "m2", "uid": "uo", "gen": "g2", "token": ack["token"], "channels": [C1]}, callback=True)
+        left = [ev["args"][0] for ev in watcher.get_received() if ev["name"] == "known-peer-left"]
+        self.assertTrue(left, "the watcher was not told the old sid left")
+        self.assertEqual(left[0].get("why"), "replaced", "a superseded session departed as a closed socket")
+
+
 if __name__ == "__main__":
     unittest.main()

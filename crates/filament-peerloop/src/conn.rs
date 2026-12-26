@@ -3977,7 +3977,9 @@ impl Conn {
         // leaves while its session still reads Up).
         if self.links.contains_key(pid) {
             self.builds.left_sids.insert(pid.to_string());
-            if v["why"].as_str() == Some("silent") {
+            // A socket that went silent, or a session its own device
+            // superseded by reconnecting: the device is coming back.
+            if matches!(v["why"].as_str(), Some("silent" | "replaced")) {
                 self.builds.left_silent.insert(pid.to_string());
             }
         }

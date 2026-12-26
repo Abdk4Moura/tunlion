@@ -996,9 +996,10 @@ def departure_why(reason):
     """What a peer is told about a departure: "silent" when the socket's
     pings timed out (the client went quiet: a network change or a cut, so
     the device may be reconnecting from a new address), nothing for a socket
-    that closed (a client that left, a killed process). A durable session
-    ends at once only on a closed departure; a silent one awaits the
-    device's new presence (owner decision 1)."""
+    that closed (a client that left, a killed process). A session the same
+    device superseded with its own token says "replaced" (`_claim_session`).
+    A durable session ends at once only on a closed departure; a silent or
+    replaced one awaits the device's new presence (owner decision 1)."""
     return "silent" if str(reason or "") == "ping timeout" else None
 
 
@@ -1232,7 +1233,9 @@ def register(socketio, registry, poll_watch=None):
             _tel("session-supersede", old=prev, new=sid, uid=uid, gen=str(effective_gen)[:8])
             socketio.emit("session-superseded", {"reason": "newer-generation"}, to=prev)
             _legacy_sessions.pop(prev, None)
-            _channel_goodbye(prev)
+            # The device came back under a new sid with its own token: its
+            # old sid's departure is a reconnect, never a killed daemon's.
+            _channel_goodbye(prev, "replaced")
             local_sids.discard(prev)
             _leave_room(prev)
         return True, owner_token, effective_gen

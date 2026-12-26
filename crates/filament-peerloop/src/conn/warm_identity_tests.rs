@@ -12156,7 +12156,7 @@ async fn a_silent_departure_awaits_the_devices_new_presence() {
     use filament_proto::link_liveness::Liveness;
     let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    for (sid, why) in [("sid-cut", Some("silent")), ("sid-killed", None)] {
+    for (sid, why) in [("sid-cut", Some("silent")), ("sid-replaced", Some("replaced")), ("sid-killed", None)] {
         let session = Rec::new(sid, &log);
         session.durable.store(true, Ordering::Relaxed);
         let mut l = linked_direct(sid, sid, &format!("uid-{sid}"), session.clone());
@@ -12171,6 +12171,10 @@ async fn a_silent_departure_awaits_the_devices_new_presence() {
     assert!(
         !session_end(true, Liveness::Unreachable, conn.session_successor("sid-cut")),
         "a silent departure with no new presence yet ended the session"
+    );
+    assert!(
+        !session_end(true, Liveness::Unreachable, conn.session_successor("sid-replaced")),
+        "a session superseded by its device's own reconnect ended before its new presence came"
     );
     assert_eq!(conn.session_successor("sid-killed"), Successor::None, "a closed departure is a killed daemon's");
     // Its new presence comes: one reconnect attempt, as for any departure.
