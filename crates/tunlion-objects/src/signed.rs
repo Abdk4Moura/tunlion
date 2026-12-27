@@ -167,36 +167,55 @@ impl Signed {
     /// Parse, refusing anything that is not exactly the canonical encoding of
     /// a version-1 object. Checks no signature.
     pub fn decode(raw: &[u8]) -> Result<Signed, Refusal> {
-        if raw.len() > MAX_OBJECT {
-            return Err(Refusal::Malformed);
-        }
-        let v = cbor::decode(raw)?;
-        if cbor::encode(&v) != raw {
-            return Err(Refusal::NonCanonical);
-        }
-        let Value::Map(m) = &v else { return Err(Refusal::Malformed) };
+        let (kind, m) = envelope_of(raw)?;
         let get = |k: &str| m.iter().find(|(e, _)| e == k).map(|(_, x)| x).ok_or(Refusal::Malformed);
-        let (ver, kind, body, signer, sig) = (get("v")?, get("kind")?, get("body")?, get("signer")?, get("sig")?);
-        if m.len() != 5 {
-            return Err(Refusal::Malformed);
-        }
-        if *ver != Value::Uint(VERSION) {
-            return Err(Refusal::Version);
-        }
-        let kind = match kind {
-            Value::Text(k) => Kind::parse(k).ok_or(Refusal::Malformed)?,
-            _ => return Err(Refusal::Malformed),
-        };
+        let (body, signer, sig) = (get("body")?, get("signer")?, get("sig")?);
         let Value::Bytes(sig) = sig else { return Err(Refusal::Malformed) };
         let signer = PublicKey::from_value(signer)?;
         let object = Object::from_body(kind, body)?;
         Ok(Signed { object, signer, sig: sig.clone() })
     }
 
+    /// The kind `raw` names in a well-formed envelope (the canonical
+    /// encoding of a version-1 object of a known kind), its body not read:
+    /// what a reader knows of an object whose body this build refuses.
+    pub fn kind_of(raw: &[u8]) -> Option<Kind> {
+        envelope_of(raw).ok().map(|(kind, _)| kind)
+    }
+
     /// The first step of the verify path: the signature over the signed bytes.
     pub fn verify_signature(&self, v: &dyn Verifier) -> Result<(), Refusal> {
         v.verify(&self.signer, &self.signing_bytes(), &self.sig).then_some(()).ok_or(Refusal::Signature)
     }
+}
+
+/// The envelope checks of [`Signed::decode`], in its order, up to the body:
+/// the kind and the five entries.
+fn envelope_of(raw: &[u8]) -> Result<(Kind, Vec<(String, Value)>), Refusal> {
+    if raw.len() > MAX_OBJECT {
+        return Err(Refusal::Malformed);
+    }
+    let v = cbor::decode(raw)?;
+    if cbor::encode(&v) != raw {
+        return Err(Refusal::NonCanonical);
+    }
+    let Value::Map(m) = v else { return Err(Refusal::Malformed) };
+    let get = |k: &str| m.iter().find(|(e, _)| e == k).map(|(_, x)| x).ok_or(Refusal::Malformed);
+    let (ver, kind) = (get("v")?, get("kind")?);
+    for k in ["body", "signer", "sig"] {
+        get(k)?;
+    }
+    if m.len() != 5 {
+        return Err(Refusal::Malformed);
+    }
+    if *ver != Value::Uint(VERSION) {
+        return Err(Refusal::Version);
+    }
+    let kind = match kind {
+        Value::Text(k) => Kind::parse(k).ok_or(Refusal::Malformed)?,
+        _ => return Err(Refusal::Malformed),
+    };
+    Ok((kind, m))
 }
 
 fn envelope(object: &Object, signer: &PublicKey) -> Vec<(String, Value)> {
