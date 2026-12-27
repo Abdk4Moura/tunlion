@@ -436,7 +436,10 @@ echo "## udp drops before L4: $(udp_drops)"
 # per round trip), plus 10 ms for the two ends' handling (the pty, the loops).
 background_wait_ms=10
 echo_budget=$((rtt_int + background_wait_ms + 10))
+python3 "$WORK/l3-sampler.py" "$WORK/l4-sampler.txt" "$O_PID" "$M1_PID" "$M2_PID" &
+l4_sampler_pid=$!
 eout=$(ECHO_PROBE_WINDOWS="$WORK/echo.windows" TUNLION_TEST_LATMARK=1 timeout 120 python3 "$HERE/lib/echo_probe.py" "$CALLS" "${M1_ENV[@]}" "$BIN" --server "$SERVER" shell m2 2>"$WORK/echo.err")
+kill "$l4_sampler_pid" 2>/dev/null; wait "$l4_sampler_pid" 2>/dev/null
 echo "## keystroke echo over a warm shell (ms): $eout"
 # Where each slow keystroke waited: both members' marks in its window.
 python3 - "$WORK" "$echo_budget" <<'PY' || true
@@ -453,6 +456,20 @@ def marks(path):
         pass
     return out
 m1, m2 = marks(os.path.join(w, "up-m1.log")), marks(os.path.join(w, "up-m2.log"))
+import re
+srows = []
+try:
+    for line in open(os.path.join(w, "l4-sampler.txt"), errors="replace"):
+        m = re.match(r"(\d+) io=(\d+)/(\d+) cpu=(\d+)/(\d+) steal=(\d+) dirty_kb=(\d+) D=\[(.*)\]", line.strip())
+        if m:
+            srows.append((int(m.group(1)), [int(m.group(k)) for k in range(2, 8)], m.group(8)))
+except OSError:
+    pass
+def at(us):
+    best = None
+    for t, v, _ in srows:
+        if t <= us: best = v
+    return best
 try:
     rows = [tuple(int(x) for x in l.split()) for l in open(os.path.join(w, "echo.windows"))]
 except OSError:
@@ -462,7 +479,15 @@ for i, s, e in rows:
         continue
     seen = [(us, "m1 " + what) for us, what in m1 if s <= us <= e] + [(us, "m2 " + what) for us, what in m2 if s <= us <= e]
     seen.sort()
-    print(f"## keystroke phases {i} total={(e - s) / 1000:.0f}ms: " + " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen)[:3000])
+    # The loop's own phase marks repeat every pass; the busy passes say more.
+    seen = [(us, who) for us, who in seen if not any(k in who for k in ("loop-verdicts", "loop-routes"))]
+    print(f"## keystroke phases {i} total={(e - s) / 1000:.0f}ms: " + " ".join(f"{who.replace('exec ', '')}@{(us - s) / 1000:.0f}" for us, who in seen)[:6000])
+    # What the machine did meanwhile (the sampler, as for the warm execs).
+    a, b = at(s), at(e)
+    if a and b:
+        d = [(y - x) for x, y in zip(a, b)]
+        blocked = sorted({x for t, _, bl in srows if s <= t <= e for x in bl.split() if x})
+        print(f"## keystroke stalls {i} io_some={d[0] // 1000}ms io_full={d[1] // 1000}ms cpu_some={d[2] // 1000}ms steal={d[4]} blocked={' '.join(blocked)[:600]}")
 PY
 if python3 -c "
 import json,sys

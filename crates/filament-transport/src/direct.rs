@@ -735,7 +735,7 @@ fn quic_mark(what: &str, lane: &str, payload: &[u8]) {
         return;
     }
     let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
-    eprintln!("LATMARK {us} {} exec {what} {kind} sid={} lane={lane} len={}", std::process::id(), v["sid"], payload.len());
+    crate::hooks::mark(&format!("LATMARK {us} {} exec {what} {kind} sid={} lane={lane} len={}", std::process::id(), v["sid"], payload.len()));
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -751,7 +751,7 @@ fn quic_mark_data(what: &str, sid: u32, len: usize) {
         return;
     }
     let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
-    eprintln!("LATMARK {us} {} exec {what} sid={sid} len={len}", std::process::id());
+    crate::hooks::mark(&format!("LATMARK {us} {} exec {what} sid={sid} len={len}", std::process::id()));
 }
 
 #[cfg(not(feature = "test-hooks"))]

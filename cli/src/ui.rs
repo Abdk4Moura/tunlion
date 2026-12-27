@@ -587,6 +587,13 @@ fn err_write(s: &str) {
     let _ = e.flush();
 }
 
+/// A latency mark line (`filament_transport::hooks::mark`): through the
+/// stderr queue when this process has one (`queue_stderr`), so the caller
+/// never waits on the destination; written in place otherwise.
+pub fn mark_line(line: &str) {
+    err_write(&format!("{line}\n"));
+}
+
 /// Write `s` to stderr as is (a terminal mode escape), in order with every
 /// other line this process prints.
 pub fn write_raw(s: &str) {
@@ -2147,3 +2154,40 @@ pub fn timing(moment: &str) {
     let _ = std::io::Write::write_all(&mut err, format!("\r\x1b[2K[tunlion t+{ms}ms] {moment}\r\n").as_bytes());
 }
 
+
+#[cfg(test)]
+mod mark_queue_tests {
+    use super::*;
+
+    /// A latency mark goes through the stderr queue in a process that has one
+    /// (the daemon): with the log's destination stalled (here, another thread
+    /// holding stderr, as a write waiting on the journal does), the marking
+    /// thread goes on. Written in place, the event loop and a link's reader
+    /// stopped for 50 to 110 ms behind the store's fsyncs (link-latency L4, a
+    /// keystroke 162 ms; L3, an exec 287 ms).
+    #[test]
+    fn a_latency_mark_never_waits_on_the_log_destination() {
+        crate::install_transport_hooks();
+        queue_stderr();
+        let stalled = std::io::stderr().lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            filament_transport::hooks::mark("LATMARK 0 0 exec a-test-mark");
+            let _ = tx.send(());
+        });
+        let went = rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        drop(stalled);
+        assert!(went, "a latency mark waited on the log's destination");
+    }
+
+    /// Every latency mark of the daemon crates is written through the hook,
+    /// never in place.
+    #[test]
+    fn no_latency_mark_is_written_in_place() {
+        let needle = ["eprint", "ln!(\"LAT", "MARK"].concat();
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["crates"]) {
+            let body = tunlion_source_scan::production(&text);
+            assert!(!body.contains(needle.as_str()), "{rel} writes a latency mark in place");
+        }
+    }
+}
