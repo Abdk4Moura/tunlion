@@ -62,6 +62,25 @@ pub const GOSSIP_BUCKETS_TYPE: &str = "obj-gossip-buckets";
 pub const GOSSIP_HASHES_TYPE: &str = "obj-gossip-hashes";
 pub const GOSSIP_WANT_TYPE: &str = "obj-gossip-want";
 pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
+/// Objects of which at least one changes a decision (`changes_decisions`):
+/// sent on the link's control lane, uncapped (`lane::DECIDING_GOSSIP_TYPE`).
+/// `GOSSIP_OBJS_TYPE` carries only objects that change none (audit records),
+/// on the paced background lane.
+pub const GOSSIP_DECIDING_TYPE: &str = filament_transport::lane::DECIDING_GOSSIP_TYPE;
+
+/// The one decision of how an objects message goes: any object in it that
+/// changes a decision (or that does not decode, so nothing is assumed of it)
+/// makes it `GOSSIP_DECIDING_TYPE`; otherwise it is `GOSSIP_OBJS_TYPE`.
+pub fn objects_msg_type(objects: &[Vec<u8>]) -> &'static str {
+    let deciding = objects
+        .iter()
+        .any(|raw| Signed::decode(raw).map_or(true, |s| changes_decisions(s.object.kind())));
+    if deciding {
+        GOSSIP_DECIDING_TYPE
+    } else {
+        GOSSIP_OBJS_TYPE
+    }
+}
 
 /// One debug line for a gossip message sent (`dir` "send") or received
 /// ("recv") on link `pid`, with the millisecond of the transport clock (since the
@@ -71,7 +90,7 @@ pub const GOSSIP_OBJS_TYPE: &str = "obj-gossip-objs";
 pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
     let kind = v["type"].as_str()?.strip_prefix("obj-gossip-")?;
     let n = match kind {
-        "objs" => v["objects"].as_array().map(|a| a.len()).unwrap_or(0),
+        "objs" | "deciding" => v["objects"].as_array().map(|a| a.len()).unwrap_or(0),
         "want" | "hashes" => v["hashes"].as_array().map(|a| a.len()).unwrap_or(0),
         _ => 0,
     };
@@ -3367,7 +3386,7 @@ impl GossipMsg {
                 "hashes": hashes.iter().map(hash_id).collect::<Vec<_>>(),
             }),
             GossipMsg::Objects { root, objects } => json!({
-                "type": GOSSIP_OBJS_TYPE,
+                "type": objects_msg_type(objects),
                 "root": hash_id(root),
                 "objects": objects.iter().map(|b| B64.encode(b)).collect::<Vec<_>>(),
             }),
@@ -3435,7 +3454,7 @@ impl GossipMsg {
                 let hashes = parse_hashes(v.get("hashes")?)?;
                 Some(GossipMsg::Want { root, hashes })
             }
-            GOSSIP_OBJS_TYPE => {
+            GOSSIP_OBJS_TYPE | GOSSIP_DECIDING_TYPE => {
                 let arr = v.get("objects")?.as_array()?;
                 if arr.len() > MAX_GOSSIP_OBJECTS_PER_MSG {
                     return None;
@@ -3542,8 +3561,15 @@ fn chunk_objects(root: Hash, mut raws: Vec<Vec<u8>>, out: &mut Vec<GossipMsg>) {
         let is_safety = Signed::decode(raw).is_ok_and(|s| is_safety_object(&s.object));
         !is_safety
     });
-    for chunk in raws.chunks(MAX_GOSSIP_OBJECTS_PER_MSG) {
-        out.push(GossipMsg::Objects { root, objects: chunk.to_vec() });
+    // Objects that change a decision go in messages of their own, ahead of
+    // the audit records (`objects_msg_type`): those ride the control lane
+    // uncapped, these the paced background lane.
+    let (deciding, audit): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+        raws.into_iter().partition(|raw| objects_msg_type(std::slice::from_ref(raw)) == GOSSIP_DECIDING_TYPE);
+    for part in [deciding, audit] {
+        for chunk in part.chunks(MAX_GOSSIP_OBJECTS_PER_MSG) {
+            out.push(GossipMsg::Objects { root, objects: chunk.to_vec() });
+        }
     }
 }
 
@@ -8620,9 +8646,12 @@ mod tests {
         assert!(fsyncs() - before >= 1, "an enrolment was accepted before it was durable");
     }
 
-    /// A store that gained only an audit record translates as it did: the
-    /// held translation is used, not a new one made (the verify mode of tests
-    /// checks it against a fresh one of the new store).
+    /// A store that gained only an audit record translates as it did: its
+    /// translation key is unchanged, so the held translation is used, not a
+    /// new one made (the verify mode of tests checks a held translation
+    /// against a fresh one of the new store). Compared by key, not by a count
+    /// of translations: the held translations are the process's, and tests on
+    /// other threads replace them.
     #[test]
     fn an_audit_record_does_not_make_the_store_translate_again() {
         let dir = TempDir::new("translate-history");
@@ -8643,11 +8672,69 @@ mod tests {
         }
         let local = LocalState::default();
         let first = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
-        let before = bridges_in_process();
+        let key = translation_key(ps.store(), Some(&a_dev), &local, 100);
+        let len = ps.store().len();
         ps.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec()).unwrap();
+        assert_eq!(ps.store().len(), len + 1, "premise: the record was taken");
         let again = classify_peer_scope(ps.store(), Some(&a_dev), &local, &b_dev, 100);
         assert_eq!(first, again);
-        assert_eq!(bridges_in_process() - before, 0, "an audit record made the store translate again");
+        assert_eq!(translation_key(ps.store(), Some(&a_dev), &local, 100), key, "an audit record made the store translate again");
+    }
+
+    /// An object that changes a decision (a removal, a freeze, a revocation)
+    /// goes in an objects message of its own that rides the link's control
+    /// lane, uncapped; audit records go on the paced background lane. On one
+    /// background message type, a removal queued behind a history burst at
+    /// the background cap (about 1.5 KB per round trip on a slow path) and
+    /// took effect on the peer seconds late.
+    #[test]
+    fn an_object_that_changes_a_decision_is_never_paced_behind_audit_records() {
+        use filament_transport::lane::{lane_of, Frame, Lane};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let remove = sign_phrase(&phrase, Object::Remove { device: b_dev }).encode();
+        let freeze = sign_phrase(&phrase, Object::Freeze { device: b_dev }).encode();
+        let history: Vec<Vec<u8>> = (0..40u64)
+            .map(|i| {
+                sign_ed(&a_kp, Object::History { seq: i, at: 100 + i, subject: b_dev, verb: "shell".into(), outcome: "allowed".into(), prev: [0; 32] }).encode()
+            })
+            .collect();
+        let _ = a_dev;
+        let lane = |msg: &GossipMsg| {
+            let v = msg.to_json();
+            lane_of(Frame::Control { msg_type: v["type"].as_str().unwrap(), wrote_on: None }, true)
+        };
+        let mut raws = history.clone();
+        raws.insert(17, remove.clone());
+        raws.push(freeze.clone());
+        let mut out = Vec::new();
+        chunk_objects([9; 32], raws, &mut out);
+        let GossipMsg::Objects { objects, .. } = &out[0] else { panic!("objects first") };
+        assert!(objects.contains(&remove) && objects.contains(&freeze), "the deciding objects go first, together");
+        assert_eq!(lane(&out[0]), Lane::Control, "a removal rode the paced background lane");
+        for m in &out[1..] {
+            let GossipMsg::Objects { objects, .. } = m else { panic!("objects") };
+            assert!(!objects.contains(&remove) && !objects.contains(&freeze), "a deciding object went with audit records");
+            assert_eq!(lane(m), Lane::Background, "audit records are paced");
+        }
+        // The message type is the one decision, and round-trips.
+        let v = out[0].to_json();
+        assert_eq!(v["type"], GOSSIP_DECIDING_TYPE);
+        assert!(GossipMsg::from_json(&v).is_some(), "a deciding message parses");
+        assert_eq!(objects_msg_type(&history), GOSSIP_OBJS_TYPE);
+        assert_eq!(objects_msg_type(&[b"not an object".to_vec()]), GOSSIP_DECIDING_TYPE, "what does not decode is not assumed harmless");
+    }
+
+    /// Source guard: an objects message's type is set in one place
+    /// (`objects_msg_type`); no other production line names the background
+    /// objects type when writing a message.
+    #[test]
+    fn the_objects_message_type_is_decided_once() {
+        let text = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        let writes: Vec<&str> = text.lines().filter(|l| l.contains("\"type\": GOSSIP_OBJS_TYPE") || l.contains("\"type\": GOSSIP_DECIDING_TYPE")).collect();
+        assert!(writes.is_empty(), "an objects message names its type outside objects_msg_type: {writes:?}");
+        assert!(text.contains("\"type\": objects_msg_type(objects),"));
     }
 
     /// A peer's history entries applied from gossip wait for no fsync of the

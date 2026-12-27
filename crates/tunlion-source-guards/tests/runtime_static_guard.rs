@@ -23,6 +23,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("crates/filament-peerloop/src/lockdown_remote.rs", "W", "a pending answer's sender, removed when answered, timed out or its link ends"),
     ("crates/filament-peerloop/src/daemon_ctl.rs", "WARM_PTY_BRIDGES", "a warm PTY bridge's end receiver, removed when the bridge records its end; it holds no task's waker once the tasks waiting on it are gone"),
     ("crates/filament-transport/src/live.rs", "CHANGED", "test and test-hooks builds only, one Notify, no entries"),
+    ("crates/filament-peerloop/src/handoff.rs", "GATE_DROPPED", "test builds only, one Notify, no entries"),
     ("crates/filament-peerloop/src/access_store.rs", "BATCH_WRITER", "a std channel to the history-sync thread, no entries; it holds no runtime's waker"),
 ];
 

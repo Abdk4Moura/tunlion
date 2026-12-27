@@ -76,6 +76,18 @@ pub enum Handoff {
 }
 
 /// A transport whose underlying path can be replaced at a frame boundary.
+/// Tests: woken each time a session's frame gate is dropped (its session
+/// ended), so a test awaits the end instead of polling for it.
+#[cfg(test)]
+pub(crate) static GATE_DROPPED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(test)]
+impl Drop for HandoffTransport {
+    fn drop(&mut self) {
+        GATE_DROPPED.notify_waiters();
+    }
+}
+
 pub struct HandoffTransport {
     current: RwLock<Arc<dyn Transport>>,
     /// Every `send_frame` holds this for reading while its frame is written; a
