@@ -684,6 +684,41 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
+      # Robolectric fetches its android-all runtime jars from Maven Central
+      # while the tests run, and one failed fetch failed all 46 tests
+      # (2026-12-27, IOException at MavenArtifactFetcher). The jars are fetched
+      # here instead, checked against their pinned sha1, cached by the
+      # Robolectric version, and the tests run offline against them. The list
+      # is the one Robolectric 4.14.1 asks for (SDK 34 for @Config(sdk = 34),
+      # SDK 35, the targetSdk, for the rest); a Robolectric bump fails this
+      # step by name until the list is updated.
+      - name: Restore Robolectric's android-all jars
+        id: robojars
+        uses: actions/cache@v4
+        with:
+          path: ~/.robolectric-jars
+          key: robolectric-android-all-4.14.1-i7-sdk34-sdk35
+      - name: Fetch Robolectric's android-all jars
+        shell: bash
+        run: |
+          set -euo pipefail
+          want=4.14.1
+          have=$(grep -oE 'org\.robolectric:robolectric:[0-9.]+' android/app/build.gradle.kts | cut -d: -f3)
+          [ "$have" = "$want" ] || { echo "::error::Robolectric is $have, the jar list below is for $want: update it"; exit 1; }
+          dir="$HOME/.robolectric-jars"
+          mkdir -p "$dir"
+          while read -r v sha; do
+            f="$dir/android-all-instrumented-$v.jar"
+            if [ ! -f "$f" ]; then
+              curl -fsSL -o "$f.part" "https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/$v/android-all-instrumented-$v.jar"
+              mv "$f.part" "$f"
+            fi
+            echo "$sha  $f" | sha1sum -c -
+          done <<'EOF'
+          14-robolectric-10818077-i7 dd5e1d356107e9d99ebf58beb5329debe2849140
+          15-robolectric-12650502-i7 4a72756411af462a4ca89b355b0834799dc8258e
+          EOF
+          echo "JAVA_TOOL_OPTIONS=-Drobolectric.offline=true -Drobolectric.dependency.dir=$dir" >> "$GITHUB_ENV"
       - name: Build debug APK
         working-directory: android
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :probe:assembleDebug :probe:assembleDebugAndroidTest
