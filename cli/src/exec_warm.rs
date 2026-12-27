@@ -217,7 +217,9 @@ mod imp {
             if let Some(end) = ends_at {
                 crate::render::exec_ends_soon(peer, end, crate::capability::now_secs());
             }
-            return WarmExec::Done(serve(sock, peer, opts, interrupted, ends_at).await);
+            let served = serve(sock, peer, opts, interrupted, ends_at).await;
+            filament_peerloop::test_latmark("exec cli-served");
+            return WarmExec::Done(served);
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();
         if let Some(why) = err.strip_prefix("no warm path") {
@@ -301,6 +303,7 @@ mod imp {
                         }
                     }
                     Some((FRAME_EXIT, payload)) => {
+                        filament_peerloop::test_latmark("exec cli-exit-recv");
                         if payload.len() != 4 {
                             break Err(anyhow::anyhow!(
                                 "the daemon sent a malformed warm exec exit status"
@@ -312,6 +315,7 @@ mod imp {
                         break Ok(code);
                     }
                     Some((FRAME_CLOSE, payload)) => {
+                        filament_peerloop::test_latmark("exec cli-close-recv");
                         match serde_json::from_slice::<Value>(&payload) {
                             Ok(v) => break close_result(peer, opts, &v, ends_at),
                             Err(e) => break Err(e.into()),

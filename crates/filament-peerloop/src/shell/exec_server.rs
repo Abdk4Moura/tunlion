@@ -165,7 +165,9 @@ pub(crate) fn prepare_exec(
     let env = build_env(process, explicit_env, &user, dropped, account).map_err(said)?;
     let spec = ExecSpawnSpec { program: plan.program, args: plan.args, cwd, env };
     crate::test_hooks::latmark("exec spawn");
-    process.spawn(spec).map_err(|e| quiet(&format!("spawn failed: {e}")))
+    let spawned = process.spawn(spec).map_err(|e| quiet(&format!("spawn failed: {e}")));
+    crate::test_hooks::latmark("exec spawned");
+    spawned
 }
 
 fn default_exec_cwd(user: &ExecUserContext) -> PathBuf {
