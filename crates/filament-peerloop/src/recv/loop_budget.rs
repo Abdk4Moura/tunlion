@@ -440,6 +440,21 @@ impl IterationBudget {
             self.slowest_phase,
             self.slowest_event,
         );
+        // Gates' latency traces (`TUNLION_TEST_LATMARK`): every pass busy 20 ms
+        // or more, judged or not, with its CPU time and its slowest phase, so
+        // a slow keystroke's window shows a busy pass, a thread that was not
+        // run, or a process paused from outside.
+        if self.busy >= Duration::from_millis(20) || self.paused {
+            crate::test_hooks::latmark(&format!(
+                "exec loop-pass busy_ms={} cpu_ms={} paused={} slowest={}/{} {}ms",
+                self.busy.as_millis(),
+                self.cpu.map_or(-1, |c| c.as_millis() as i64),
+                self.paused,
+                self.slowest_phase,
+                self.slowest_event,
+                self.slowest.as_millis()
+            ));
+        }
         let judged = !std::mem::take(&mut self.paused);
         let verdict = (judged && self.busy >= self.budget).then(|| Exceeded {
             busy: self.busy,
