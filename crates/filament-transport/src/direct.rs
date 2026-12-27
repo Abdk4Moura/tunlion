@@ -1334,12 +1334,24 @@ impl Transport for DirectTransport {
     }
 
     fn path_life(&self) -> Option<crate::net::PathLife> {
+        // The loss is read from the connection itself, the same fact
+        // `is_alive` reads, not only from the reader task's stamp: the loop
+        // saw a closed connection, ended the link and asked how it ended
+        // before the reader had run (direct-flap F1 on f89821ccd: the second
+        // early death closed 2 ms ahead of the reader's "idle-timed out", was
+        // read as a chosen end, and struck nothing).
+        if let Some(reason) = self.conn.close_reason() {
+            if close_is_path_loss(&reason) {
+                let _ = self.lost_at_ms.compare_exchange(
+                    0,
+                    now_ms().max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
         let lost_at = self.lost_at_ms.load(std::sync::atomic::Ordering::Relaxed);
-        let end = if lost_at == 0 { now_ms() } else { lost_at };
-        Some(crate::net::PathLife {
-            lived_ms: end.saturating_sub(self.born_ms),
-            lost: lost_at != 0,
-        })
+        Some(path_life_at(self.born_ms, lost_at, now_ms()))
     }
 
     fn relayed(&self) -> bool {
@@ -1395,6 +1407,36 @@ impl Transport for DirectTransport {
 /// The connection ended because one side CLOSED it on purpose: we did
 /// (`LocallyClosed`, e.g. a one-shot finishing) or the peer did
 /// (`ApplicationClosed`). Not a failure, so it is never printed as one.
+/// Did the network lose the path, as against a close either end chose? The
+/// rule the reader applies to its read errors, for `path_life`: an idle
+/// timeout, a reset, a
+/// transport error or any other connection loss is; our own close and the
+/// peer's application close are not, except the test path drop, which both
+/// ends read as the loss it stands for. Pure.
+fn close_is_path_loss(e: &quinn::ConnectionError) -> bool {
+    match e {
+        quinn::ConnectionError::LocallyClosed => false,
+        quinn::ConnectionError::ApplicationClosed(c) => is_test_path_drop_code(c.error_code),
+        _ => true,
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn is_test_path_drop_code(code: quinn::VarInt) -> bool {
+    code == quinn::VarInt::from_u32(TEST_PATH_DROP_CODE)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn is_test_path_drop_code(_code: quinn::VarInt) -> bool {
+    false
+}
+
+/// A path's life from its birth, its loss stamp (0: not lost) and now. Pure.
+fn path_life_at(born_ms: u64, lost_at_ms: u64, now_ms: u64) -> crate::net::PathLife {
+    let end = if lost_at_ms == 0 { now_ms } else { lost_at_ms };
+    crate::net::PathLife { lived_ms: end.saturating_sub(born_ms), lost: lost_at_ms != 0 }
+}
+
 fn is_clean_close(e: &quinn::ReadExactError) -> bool {
     matches!(
         e,

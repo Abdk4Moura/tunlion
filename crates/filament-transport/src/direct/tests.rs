@@ -1466,3 +1466,33 @@ fn release_bound_is_the_grace_plus_three_ptos() {
     assert_eq!(DROP_CLOSE_GRACE, ms(2000));
     assert_eq!(INITIAL_RTT, ms(333));
 }
+
+/// The loop can read a closed connection and end its link before the reader
+/// task has stamped the loss (direct-flap F1 on f89821ccd: the verdict closed
+/// the link 2 ms ahead of the reader's "idle-timed out"). How the path ended
+/// is then read from the connection's own close reason: a lost path is a
+/// loss whichever of the two looked first; a close either end chose is not.
+#[test]
+fn a_lost_path_reads_as_lost_before_the_reader_has_run() {
+    use quinn::ConnectionError as E;
+    assert!(close_is_path_loss(&E::TimedOut), "an idle timeout is a lost path");
+    assert!(close_is_path_loss(&E::Reset), "a reset is a lost path");
+    assert!(!close_is_path_loss(&E::LocallyClosed), "our own close is chosen");
+    let app = quinn::ApplicationClose { error_code: quinn::VarInt::from_u32(0), reason: Default::default() };
+    assert!(!close_is_path_loss(&E::ApplicationClosed(app)), "the peer's close is chosen");
+    let life = path_life_at(1_000, 0, 5_002);
+    assert_eq!((life.lived_ms, life.lost), (4_002, false), "not stamped, not lost");
+    let life = path_life_at(1_000, 5_000, 9_000);
+    assert_eq!((life.lived_ms, life.lost), (4_000, true), "stamped at the loss: lived to it");
+}
+
+/// `path_life` asks the connection, as `is_alive` does, before it reads the
+/// reader's stamp: the reader alone was the race.
+#[test]
+fn path_life_reads_the_connections_close_reason() {
+    let src = include_str!("../direct.rs");
+    let at = src.find("fn path_life(&self)").expect("path_life");
+    let body = &src[at..at + src[at..].find("\n    }\n").expect("its end")];
+    assert!(body.contains("self.conn.close_reason()"), "{body}");
+    assert!(body.contains("close_is_path_loss("), "{body}");
+}
