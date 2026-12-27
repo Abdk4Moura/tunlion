@@ -52,6 +52,10 @@ pub struct ResilienceState {
     /// moved first): kept by source until this end's own adoption drains that
     /// path, which then starts with the peer's word already given.
     pub peer_done_early: SimHashMap<net::SourceId, String>,
+    /// The lanes a peer's `path-done` has arrived on so far, by the path it
+    /// names: it is sent once per lane (`lane::barrier_lanes`) and counts
+    /// only when every copy is in.
+    pub peer_done_lanes: SimHashMap<net::SourceId, SimHashSet<String>>,
     /// The device key a link had PROVEN on the path an in-place adoption just
     /// replaced, by pid, with the generation that adoption gave the link. The
     /// new path proves identity again from nothing, and an open arriving in
@@ -267,6 +271,13 @@ pub struct DrainingPath {
     /// The peer said it is done with this path (`path-done`): it sends nothing
     /// more on it and no session of its rides it.
     pub peer_done: Arc<std::sync::atomic::AtomicBool>,
+    /// The peer has read this end's `path-done` (`path-done-ack`), so it has
+    /// read everything this end sent on the path before it: only then may
+    /// this end close it. Closed on the peer's word alone, the path dropped
+    /// this end's own frames still queued on it (relay-quic-gates U1: the
+    /// relay closed two seconds after the move with a file's last bytes
+    /// still on it, "TRUNCATED").
+    pub done_acked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -1473,7 +1484,12 @@ const RELEASE_BOUND: Duration = Duration::from_secs(30);
 /// gate on the far end, the path closed two seconds later, and the exec died
 /// (Capability CI, warm_exec_rides_the_daemon_link_over_the_control_channel,
 /// run 51944262866: "WARM-HANDOFF ...: 0 session(s)" on the acceptor).
-async fn release_retiring_when_quiet(pid: &str, retiring: RetiringLink, peer_done: Arc<std::sync::atomic::AtomicBool>) {
+async fn release_retiring_when_quiet(
+    pid: &str,
+    retiring: RetiringLink,
+    peer_done: Arc<std::sync::atomic::AtomicBool>,
+    done_acked: Arc<std::sync::atomic::AtomicBool>,
+) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
         while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t).await {
@@ -1484,7 +1500,12 @@ async fn release_retiring_when_quiet(pid: &str, retiring: RetiringLink, peer_don
             let done = crate::handoff::message(crate::handoff::PATH_DONE);
             let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&done)).await;
         }
-        while Instant::now() < until && !t.is_dead() && !peer_done.load(std::sync::atomic::Ordering::Relaxed) {
+        // The peer is done with the path, and has read all of ours.
+        let both = || {
+            peer_done.load(std::sync::atomic::Ordering::Relaxed)
+                && done_acked.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        while Instant::now() < until && !t.is_dead() && !both() {
             // allowance: time (a poll of the peer's word; RELEASE_BOUND is the stated bound)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1505,7 +1526,15 @@ pub(super) fn drain_path(&mut self, pid: &str, source: net::SourceId, transport:
         transport: transport.map(Arc::downgrade),
         peer: peer.map(Arc::downgrade),
         peer_done: Arc::new(std::sync::atomic::AtomicBool::new(early)),
+        done_acked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
+}
+
+/// The peer read this end's `path-done` for the path `source` of link `pid`.
+pub(crate) fn note_path_done_acked(&mut self, pid: &str, source: net::SourceId) {
+    if let Some(d) = self.resil.draining.get(&source).filter(|d| d.pid == pid) {
+        d.done_acked.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The key link `pid` proved on the path its current generation replaced,
@@ -1521,6 +1550,47 @@ pub fn reproving_key(&self, pid: &str, generation: u32) -> Option<[u8; 32]> {
 /// The peer's `path-done` for the path `source` of link `pid`: recorded on
 /// that path's drain, or kept until this end replaces it.
 pub(crate) fn note_peer_path_done(&mut self, pid: &str, source: net::SourceId) {
+    self.note_peer_path_done_on(pid, source, "control", 1);
+}
+
+/// One copy of the peer's `path-done` for path `source`, read on `lane`, of
+/// `of`: the peer is done with the path once every copy has arrived, each
+/// behind all the data it sent on that lane.
+pub(crate) fn note_peer_path_done_on(&mut self, pid: &str, source: net::SourceId, lane: &str, of: usize) {
+    if of > 1 {
+        if self.resil.peer_done_lanes.len() >= 256 && !self.resil.peer_done_lanes.contains_key(&source) {
+            return;
+        }
+        let seen = self.resil.peer_done_lanes.entry(source).or_default();
+        if seen.len() < 8 {
+            seen.insert(lane.to_string());
+        }
+        if seen.len() < of {
+            return;
+        }
+        self.resil.peer_done_lanes.remove(&source);
+    }
+    // Every copy is in, so everything the peer sent on the path has been
+    // read: say so on that path, so the peer may close it
+    // (`DrainingPath::done_acked`).
+    let on_path = self
+        .resil
+        .draining
+        .get(&source)
+        .filter(|d| d.pid == pid)
+        .and_then(|d| d.transport.as_ref().and_then(Weak::upgrade))
+        .or_else(|| {
+            self.links
+                .get(pid)
+                .filter(|l| l.source == source)
+                .and_then(|l| l.transport.clone())
+        });
+    if let Some(t) = on_path {
+        tokio::spawn(async move {
+            let ack = crate::handoff::message(crate::handoff::PATH_DONE_ACK);
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&ack)).await;
+        });
+    }
     match self.resil.draining.get(&source) {
         Some(d) if d.pid == pid => d.peer_done.store(true, std::sync::atomic::Ordering::Relaxed),
         Some(_) => {}
@@ -1577,7 +1647,7 @@ pub(super) fn retire_replaced_path(
     next: Arc<dyn Transport>,
 ) {
     let drain = self.drain_path(pid, retiring.source, retiring.transport.as_ref(), retiring.peer.as_ref());
-    let (released, peer_done) = (drain.released.clone(), drain.peer_done.clone());
+    let (released, peer_done, done_acked) = (drain.released.clone(), drain.peer_done.clone(), drain.done_acked.clone());
     let (who, log) = (pid.to_string(), self.log.clone());
     tokio::spawn(async move {
         let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
@@ -1587,7 +1657,7 @@ pub(super) fn retire_replaced_path(
         // kept a link that ended meanwhile, with its socket, for up to
         // RELEASE_BOUND.
         drop(next);
-        Self::release_retiring_when_quiet(&who, retiring, peer_done).await;
+        Self::release_retiring_when_quiet(&who, retiring, peer_done, done_acked).await;
         released.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
@@ -1919,13 +1989,13 @@ pub(super) fn retire_replaced_path(
         // once nothing crosses it, so neither end cuts a send in flight.
         let (who, log) = (pid.to_string(), self.log.clone());
         let drain = self.drain_path(pid, retiring.source, retiring.transport.as_ref(), retiring.peer.as_ref());
-        let (released, peer_done) = (drain.released.clone(), drain.peer_done.clone());
+        let (released, peer_done, done_acked) = (drain.released.clone(), drain.peer_done.clone(), drain.done_acked.clone());
         tokio::spawn(async move {
             if let Some(next) = direct_t {
                 let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
                 crate::l2::warm_send::hand_off_sessions(&who, &next, backstop, log.as_ref()).await;
             }
-            Self::release_retiring_when_quiet(&who, retiring, peer_done).await;
+            Self::release_retiring_when_quiet(&who, retiring, peer_done, done_acked).await;
             released.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         if crate::route_kind::RouteKind::is_relay(&route) && crate::route_kind::RouteKind::is_relay(&old_route) {

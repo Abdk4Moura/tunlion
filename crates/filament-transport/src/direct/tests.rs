@@ -423,6 +423,55 @@ async fn each_streams_end_follows_its_data_on_its_lane() {
     .expect("a stream's data or end never arrived");
 }
 
+/// `path-done` says this end sent everything it will on a replaced path, so
+/// the peer may close that path on it. It must not reach the peer before any
+/// data this end wrote on the path, on any lane: the lanes are separate
+/// streams read by separate tasks, and on the control stream alone it
+/// overtook a file's last megabytes. The relay was closed under them and the
+/// file ended truncated (relay-quic-gates U1, run 52099897750: "huge.bin:
+/// TRUNCATED (1.8 GiB/1.9 GiB)", "resuming at 1.8 GiB of 1.9 GiB", send rc=6;
+/// R4's allocation rotation the same).
+#[tokio::test]
+async fn a_path_done_reaches_the_peer_after_every_lanes_data() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_bulk_frame(0x8000_0003, i, &chunk).await.expect("file data");
+            ours.send_frame(0x8000_0005, i, b"session").await.expect("session data");
+        }
+        ours.send_control(&serde_json::json!({"type": "path-done", "v": 1})).await.expect("path-done");
+        let (mut file, mut session) = (0, 0);
+        let mut lanes_done = std::collections::HashSet::new();
+        let mut expected = None;
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(_, 0x8000_0003, ..) => file += 1,
+                crate::net::Ev::Chunk(_, 0x8000_0005, ..) => session += 1,
+                crate::net::Ev::Control(_, v) if v["type"] == "path-done" => {
+                    let of = v["of"].as_u64().unwrap_or(1);
+                    expected = Some(of);
+                    lanes_done.insert(v["lane"].as_str().unwrap_or("control").to_string());
+                    if lanes_done.len() as u64 >= of {
+                        assert_eq!(file, 8, "the path's done arrived before its file data");
+                        assert_eq!(session, 8, "the path's done arrived before its session data");
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(expected.is_some_and(|n| n > 1), "a path-done on a link with lanes follows each data lane");
+    })
+    .await
+    .expect("the path's data or its done never arrived");
+}
+
 /// The one-stream direct protocol, as a build before the data lane offers it.
 const ONE_STREAM_ALPN: &[u8] = b"filament-direct/1";
 

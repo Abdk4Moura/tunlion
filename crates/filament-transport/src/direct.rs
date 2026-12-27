@@ -1215,6 +1215,17 @@ impl DirectTransport {
 #[async_trait]
 impl Transport for DirectTransport {
     async fn send_control(&self, msg: &Value) -> Result<()> {
+        // A link-wide barrier follows the data of every lane (`barrier_lanes`).
+        let barrier = crate::lane::barrier_lanes(msg["type"].as_str().unwrap_or(""), self.lanes);
+        if !barrier.is_empty() {
+            for lane in barrier {
+                let mut copy = msg.clone();
+                copy["lane"] = Value::from(lane.name());
+                copy["of"] = Value::from(barrier.len());
+                self.write_framed_inner(*lane, KIND_CONTROL, copy.to_string().as_bytes(), false).await?;
+            }
+            return Ok(());
+        }
         let text = msg.to_string();
         let lane = self.control_lane_of(msg);
         self.write_framed_inner(lane, KIND_CONTROL, text.as_bytes(), false).await
