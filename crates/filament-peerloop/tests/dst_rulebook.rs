@@ -589,6 +589,32 @@ fn a_removal_no_running_device_has_heard_cuts_nothing() {
     }
 }
 
+/// A join key is admitted only by a device that holds its record. Fuzz seed
+/// 1587 (user lane): the key was made on b, the owner-key device the person
+/// acts on, while b was partitioned, so no other device received it and only
+/// b answered on the key's channel; a could not reach b and its join failed.
+/// The rule book expected it to pass through c, an owner device a can reach
+/// that never held the key. The rule book must refuse the step.
+#[test]
+fn a_key_made_on_a_cut_off_owner_is_admitted_by_no_other_owner() {
+    let seq: Vec<Action> = vec![
+        ("setup".into(), json!({"d": "b"})),
+        ("owned_join".into(), json!({"d": "c"})),
+        ("code_join".into(), json!({"d": "a"})),
+        ("reset_device".into(), json!({"d": "a"})),
+        ("partition".into(), json!({"d": "b"})),
+        ("owner_add".into(), json!({"d": "c"})),
+        ("owned_join".into(), json!({"d": "a"})),
+    ];
+    let mut d = Driver::new(vec!["a".into(), "b".into(), "c".into()]);
+    match d.run(&seq) {
+        Err(6) => {}
+        Err(step) => panic!("the rule book refused step {step}, not the owned join (step 6)"),
+        Ok(None) => panic!("the rule book admitted a's owned join through an owner device that never held the key"),
+        Ok(Some((step, bad))) => panic!("step {step}: {}", serde_json::to_string(&bad).unwrap()),
+    }
+}
+
 /// KNOWN BUG, red until the daemon is fixed: a removed device must hold no
 /// overlay routes, but its own daemon keeps the ones it admitted (over relay
 /// links) after the owner removes it. Found by `rulebook_fuzz` (seed 1) and

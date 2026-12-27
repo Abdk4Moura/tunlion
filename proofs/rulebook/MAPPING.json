@@ -397,6 +397,16 @@
       "second_sources": [],
       "guard_gap": "the guard checks every model rule has a driver; a fixed journey exists for 8 of 15 owner rules only (group_join, restart, partition, heal have none, they run in the random sequences): F54"
     },
+    "key_listeners": {
+      "says": "Which devices answer on a join key's channel, so who can admit a key join: ONE answer. Only a device enrolled with owner proof, not cut, that holds the key's record listens on it; a device the record never reached (across a partition) cannot admit the key, whatever owner standing it has.",
+      "model": [
+        "key_holders"
+      ],
+      "code": [
+        "crates/filament-peerloop/src/authkey_access.rs::active_authkey_channels"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/key_listeners_guard.rs"
+    },
     "owner_ceremony": {
       "says": "Every owner-signed action (freeze, unfreeze, rename, remove, grant, revoke, never, owner enrol, join keys, credential add) goes through one ceremony: begin (mode from terminal and flags), ask (one consent, per-item choices), finish (sign behind the owner key / queue / challenge), result.",
       "model": null,

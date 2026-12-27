@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use filament_transport::TransportContext;
 use filament_transport::clock::Instant;
 use filament_transport::net::{Ev, connect_signaling_owned};
@@ -49,6 +49,60 @@ fn join_uid() -> String {
         std::process::id(),
         nanos
     )
+}
+
+/// The devices seen on the key's channel: only devices that hold the key's
+/// record listen there. `reached` is whether a link to one ever came up.
+#[derive(Default)]
+struct KeyHolders(std::collections::BTreeMap<String, (String, bool)>);
+
+impl KeyHolders {
+    fn seen(&mut self, pid: &str, peer: &serde_json::Value) {
+        let name = peer["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("a device").to_string();
+        self.0.entry(pid.to_string()).or_insert((name, false));
+    }
+    fn reached(&mut self, pid: &str) {
+        if let Some(h) = self.0.get_mut(pid) {
+            h.1 = true;
+        }
+    }
+    /// The names of the holders seen whose link never came up, when every
+    /// holder seen is one; empty otherwise.
+    fn all_unreachable(&self) -> Vec<String> {
+        if self.0.is_empty() || self.0.values().any(|(_, r)| *r) {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self.0.values().map(|(n, _)| n.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
+/// THE ONE DECISION on why a key join gave up, from what the join saw: a
+/// refusal a holder sent, holders that stayed busy, holders seen on the key's
+/// channel whose link never came up (the key's device is there but cannot be
+/// reached from here), or no holder at all. Every give-up says one of these.
+/// Pure.
+fn gave_up_reason(refusal: Option<&str>, busy: bool, unreachable: &[String], timeout_secs: u64) -> String {
+    if let Some(r) = refusal {
+        return r.to_string();
+    }
+    if busy {
+        return format!("the members that can admit this key stayed busy for {timeout_secs}s; try again shortly");
+    }
+    match unreachable {
+        [] => format!(
+            "no member answered for this key within {timeout_secs}s: it may have been revoked, or no member that can admit is online"
+        ),
+        [one] => format!(
+            "the device that holds this key, {one}, can't be reached from here; ask its owner to bring it online or make a new key on a device you can reach"
+        ),
+        many => format!(
+            "the devices that hold this key ({}) can't be reached from here; ask their owner to bring one online or make a new key on a device you can reach",
+            many.join(", ")
+        ),
+    }
 }
 
 pub async fn join_with_authkey(
@@ -102,6 +156,7 @@ pub async fn join_with_authkey(
     // only that link's ack, for that mesh, is applied.
     let mut answered: Option<(String, Hash)> = None;
     let mut refusal: Option<String> = None;
+    let mut holders = KeyHolders::default();
     // Members that answered "busy": ask each again after a growing wait.
     let mut busy_retry: std::collections::HashMap<String, (Instant, u32)> =
         std::collections::HashMap::new();
@@ -114,18 +169,9 @@ pub async fn join_with_authkey(
         conn.pump_builds();
         let elapsed = started.elapsed();
         if elapsed >= timeout {
-            if let Some(r) = refusal {
-                bail!("{r}");
-            }
-            if !busy_tries.is_empty() {
-                bail!(
-                    "the members that can admit this key stayed busy for {}s; try again shortly",
-                    timeout.as_secs()
-                );
-            }
             bail!(
-                "no member answered for this key within {}s: it may have been revoked, or no member that can admit is online",
-                timeout.as_secs()
+                "{}",
+                gave_up_reason(refusal.as_deref(), !busy_tries.is_empty(), &holders.all_unreachable(), timeout.as_secs())
             );
         }
         let now = Instant::now();
@@ -168,6 +214,9 @@ pub async fn join_with_authkey(
                             && !host.is_self_uid(&conn.my_uid, peer["uid"].as_str())
                         {
                             let pid = peer["id"].as_str().unwrap_or_default().to_string();
+                            if !pid.is_empty() {
+                                holders.seen(&pid, peer);
+                            }
                             if !pid.is_empty()
                                 && !conn.links.contains_key(&pid)
                                 && !conn.direct_pending.contains_key(&pid)
@@ -188,14 +237,21 @@ pub async fn join_with_authkey(
                     && v["channel"].as_str() == Some(ak_chan.as_str())
                 {
                     let pid = v["id"].as_str().unwrap_or_default().to_string();
+                    if !pid.is_empty() {
+                        holders.seen(&pid, &v);
+                    }
                     if !pid.is_empty()
                         && !conn.links.contains_key(&pid)
                         && !conn.direct_pending.contains_key(&pid)
                     {
                         conn.roster.insert(pid.clone(), v.clone());
-                        tokio::time::timeout(ESTABLISH_BUDGET, conn.establish_as(v, Some(false)))
-                            .await
-                            .context("key join establish timed out")??;
+                        // A link that does not come up is said once, at the
+                        // give-up (`gave_up_reason`), naming the holder.
+                        match tokio::time::timeout(ESTABLISH_BUDGET, conn.establish_as(v, Some(false))).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => log.debug(&format!("key join: no link to {pid}: {e}")),
+                            Err(_) => log.debug(&format!("key join: the link to {pid} did not come up")),
+                        }
                     }
                 }
             }
@@ -218,6 +274,7 @@ pub async fn join_with_authkey(
                 let _ = tx.send(Ev::sourced_channel_ready(pid, transport));
             }
             Ev::ChannelReady(pid, transport) => {
+                holders.reached(&pid);
                 conn.mark_ready(&pid, &transport, true);
                 if hello_sent_pids.insert(pid.clone()) {
                     let hello = make_hello_msg(token, &self_key)?;
@@ -333,5 +390,46 @@ pub async fn join_with_authkey(
             Ev::Interrupted => bail!("key join cancelled"),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod gave_up_tests {
+    use super::*;
+
+    /// Fuzz seed 1587: the key was made on a device the joiner could see on
+    /// the key's channel but never reach (it was partitioned). The joiner was
+    /// told nothing it could act on: link noise ending in `drop_link`, then a
+    /// generic "no member answered". The give-up names the device and says
+    /// what to do.
+    #[test]
+    fn a_key_whose_holder_is_seen_but_unreachable_names_it_and_the_remedy() {
+        let mut h = KeyHolders::default();
+        h.seen("sid-b", &serde_json::json!({"id": "sid-b", "name": "dev-b"}));
+        let said = gave_up_reason(None, false, &h.all_unreachable(), 90);
+        assert_eq!(
+            said,
+            "the device that holds this key, dev-b, can't be reached from here; ask its owner to bring it online or make a new key on a device you can reach"
+        );
+        // One holder reached: not this answer (it was reached; it did not admit).
+        h.seen("sid-c", &serde_json::json!({"id": "sid-c", "name": "dev-c"}));
+        h.reached("sid-c");
+        assert!(h.all_unreachable().is_empty());
+        assert!(gave_up_reason(None, false, &h.all_unreachable(), 90).starts_with("no member answered"));
+        // A refusal a holder sent, and busy holders, keep their own words.
+        assert_eq!(gave_up_reason(Some("this key has expired"), false, &["dev-b".into()], 90), "this key has expired");
+        assert!(gave_up_reason(None, true, &["dev-b".into()], 90).contains("stayed busy"));
+        // Nobody seen at all.
+        assert!(gave_up_reason(None, false, &[], 90).starts_with("no member answered"));
+    }
+
+    /// Every give-up of the join loop is the one decision: no other bail
+    /// says why the join ended for want of an answer.
+    #[test]
+    fn the_join_gives_up_only_through_the_one_decision() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("join_authkey.rs"));
+        assert_eq!(src.matches("gave_up_reason(refusal.as_deref()").count(), 1, "the timeout says gave_up_reason");
+        assert!(!src.contains("context(\"key join establish timed out\")"), "an establish that does not finish is no early exit");
+        assert_eq!(src.matches("no member answered for this key").count(), 1, "said only in gave_up_reason");
     }
 }

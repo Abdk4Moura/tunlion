@@ -165,13 +165,34 @@ def r_setup(s, d):
     return replace(t, knows=t.knows | {(d, cred_fact(d))})
 
 
+def key_holders(s: State, by):
+    """The devices that hold a join key made on `by` and answer on its
+    channel: `by`, and every online device enrolled with owner proof that the
+    key's record reaches from it (not cut apart from it). A device across a
+    partition never receives the record, so it cannot admit the key. Pure."""
+    return [x for x in s.labels
+            if x == by or (s.d(x).online and s.d(x).hist in OWNER_DEVICE and not separated(s, x, by))]
+
+
 def _joinable(s, d, how):
+    """A join is admitted by the device the person acts on (`signer`, where the
+    driver runs `add` or makes the key) or, for a key, by a device that holds
+    the key's record. Fuzz seed 1587: the key was made on a partitioned owner
+    device, so only it held the record and answered on the key's channel; the
+    rule book counted another owner device the joiner could reach, which
+    never received the key, and expected the join to pass."""
     _need(s.set_up, "no mesh yet")
     _need(s.d(d).hist == FRESH, f"{d} is not fresh")
     _need(s.d(d).online, f"{d} is offline")
     p = [x for x in primaries_online(s) if not separated(s, x, d)]
     _need(p, "no owner-key device is online and reachable to admit it")
-    _need(same_build(s, signer(s), d), f"{d} runs another build than the owner-key device that admits it: its join is refused (cross_join)")
+    by = signer(s)
+    if how in ("group", "ownedkey"):
+        _need([x for x in key_holders(s, by) if not separated(s, x, d)],
+              "no device that holds the key is reachable to admit it (the key was made across a partition)")
+    else:
+        _need(not separated(s, by, d), "the owner-key device the person is at cannot reach it to admit it")
+    _need(same_build(s, by, d), f"{d} runs another build than the owner-key device that admits it: its join is refused (cross_join)")
     return p
 
 
