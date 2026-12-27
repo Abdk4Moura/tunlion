@@ -424,7 +424,7 @@ pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<qui
             // A candidate finished auth: keep it, let the rest of the in-flight
             // handshakes fall away (their tasks end and drop their connections).
             Some(conn) = rx.recv() => {
-                keep_endpoint_alive(ep, &conn, "serve-tun");
+                keep_endpoint_alive(ep, &conn, "serve-tun", None);
                 return Ok(conn);
             }
             incoming = ep.accept() => {
@@ -463,7 +463,7 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
         };
         match attempt.await {
             Ok(conn) => {
-                keep_endpoint_alive(ep, &conn, "serve-tun");
+                keep_endpoint_alive(ep, &conn, "serve-tun", None);
                 return Ok(conn);
             }
             Err(e) => {
@@ -488,12 +488,27 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
 /// When the connection ends it says so with the endpoint's port, `owner` and
 /// the time by which the socket must be freed ([`release_bound`]), so a gate
 /// can hold each ended link to its census line ("direct socket freed").
-fn keep_endpoint_alive(ep: Endpoint, conn: &quinn::Connection, owner: &str) {
+///
+/// `lost_at_ms` is the link's record of how its path ended
+/// ([`record_path_end`]): the watcher writes it from the reason the connection
+/// ended with BEFORE it closes the endpoint. Closing the endpoint closes the
+/// connection again and quinn then reports LocallyClosed to every later
+/// reader: the far end of a dropped path read its own teardown as the end it
+/// chose, and the death struck nothing (direct-flap, the second miss).
+fn keep_endpoint_alive(
+    ep: Endpoint,
+    conn: &quinn::Connection,
+    owner: &str,
+    lost_at_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
+) {
     let c = conn.clone();
     let owner = owner.to_string();
     let raced = std::time::Instant::now();
     tokio::spawn(async move {
-        c.closed().await;
+        let reason = c.closed().await;
+        if let Some(lost_at) = &lost_at_ms {
+            record_path_end(lost_at, &reason);
+        }
         let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
         let at = crate::live::census_us();
         // The deadline this close sets: the drains it starts, at the PTOs
@@ -1357,14 +1372,7 @@ impl Transport for DirectTransport {
         // early death closed 2 ms ahead of the reader's "idle-timed out", was
         // read as a chosen end, and struck nothing).
         if let Some(reason) = self.conn.close_reason() {
-            if close_is_path_loss(&reason) {
-                let _ = self.lost_at_ms.compare_exchange(
-                    0,
-                    now_ms().max(1),
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
+            record_path_end(&self.lost_at_ms, &reason);
         }
         let lost_at = self.lost_at_ms.load(std::sync::atomic::Ordering::Relaxed);
         Some(path_life_at(self.born_ms, lost_at, now_ms()))
@@ -1445,6 +1453,21 @@ fn is_test_path_drop_code(code: quinn::VarInt) -> bool {
 #[cfg(not(feature = "test-hooks"))]
 fn is_test_path_drop_code(_code: quinn::VarInt) -> bool {
     false
+}
+
+/// The one record of how a link's path ended: the first reason any reader
+/// of the connection saw (the endpoint's watcher, the stream reader,
+/// `path_life`), stamped once when it was a loss. Later readers may see
+/// LocallyClosed, written by our own teardown; the stamp keeps the first.
+fn record_path_end(lost_at_ms: &std::sync::atomic::AtomicU64, reason: &quinn::ConnectionError) {
+    if close_is_path_loss(reason) {
+        let _ = lost_at_ms.compare_exchange(
+            0,
+            now_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 /// A path's life from its birth, its loss stamp (0: not lost) and now. Pure.
@@ -1836,11 +1859,29 @@ pub fn make_transport_unread(
     primary: bool,
     attempt: Option<AttemptId>,
 ) -> UnreadTransport {
+    let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    make_transport_unread_with(peer_id, conn, send, recv, tx, answerer, ep, primary, attempt, lost_at_ms)
+}
+
+/// [`make_transport_unread`] with the link's path-end record supplied: the
+/// one its endpoint's watcher writes ([`keep_endpoint_alive`]).
+#[allow(clippy::too_many_arguments)]
+fn make_transport_unread_with(
+    peer_id: String,
+    conn: quinn::Connection,
+    send: SendStream,
+    recv: RecvStream,
+    tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
+    answerer: bool,
+    ep: Option<quinn::Endpoint>,
+    primary: bool,
+    attempt: Option<AttemptId>,
+    lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
+) -> UnreadTransport {
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
     let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rx_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let born_ms = now_ms();
     let source = SourceId::next();
     let lanes = has_data_lane(primary);
@@ -2813,13 +2854,16 @@ pub async fn race_connect_legs(
     // The endpoint lives as long as the link's connection (one for the
     // waiter, one for the DirectTransport).
     let ep_for_transport = endpoint.clone();
-    keep_endpoint_alive(endpoint, &conn, &peer_id);
+    // One record of how the path ended, shared by the endpoint's watcher, the
+    // reader and `path_life`: whichever sees the end first writes it.
+    let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    keep_endpoint_alive(endpoint, &conn, &peer_id, Some(lost_at_ms.clone()));
     let conn_id = conn.stable_id();
     #[cfg(debug_assertions)]
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));
     // Unread: the caller announces it (DirectReady) and only then does the
     // reader start, so no frame from the peer can be queued ahead of it.
-    let unread = make_transport_unread(
+    let unread = make_transport_unread_with(
         peer_id,
         conn,
         send,
@@ -2829,6 +2873,7 @@ pub async fn race_connect_legs(
         Some(ep_for_transport),
         true,
         Some(attempt),
+        lost_at_ms,
     );
     if path.relayed() {
         unread.mark_relayed();
