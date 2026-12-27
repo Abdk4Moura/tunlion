@@ -3,26 +3,32 @@
 class Tunlion < Formula
   desc "P2P file transfer between terminals and browsers - no upload, no account"
   homepage "https://tunlion.autumated.com"
-  version "0.9.4"
+  version "0.9.8"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.4/tunlion-aarch64-apple-darwin.tar.gz"
-      sha256 "d312974843fb23f6d7308af10b2cfa6e240267d53aad41089a7406b09450733b"
+      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.8/tunlion-aarch64-apple-darwin.tar.gz"
+      sha256 "35c5b17843ef29389d42bd37ec503490000c6461a2a414725704684024c5d269"
     else
-      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.4/tunlion-x86_64-apple-darwin.tar.gz"
-      sha256 "2b260f6ea3f9a8cf6e7821873335d442a0a2d48233d85b02a8e77a651f1952ef"
+      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.8/tunlion-x86_64-apple-darwin.tar.gz"
+      sha256 "a80d420d990952b8179c757e4b922a61b2b851d07717c538cd769a89cda81c38"
     end
   end
 
   on_linux do
-    url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.4/tunlion-x86_64-unknown-linux-musl.tar.gz"
-    sha256 "e53c14f8816250c792256ea1d4e9803a6ad9e4b3c58eb1ddd29a413ea1679669"
+    url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.8/tunlion-x86_64-unknown-linux-musl.tar.gz"
+    sha256 "f72a5b84ad3c92b272ae0fa04131fd07f5988cea70a139cec4c045e8cc3a9622"
   end
 
   def install
     bin.install "tunlion"
+    # The security key helper, invoked from beside the CLI only (macOS, Linux).
+    bin.install "tunlion-fido"
+    on_macos do
+      # The Touch ID owner key's helper, invoked from beside the CLI only.
+      bin.install "tunlion-touchid"
+    end
     # `tl` is a convenience alias; it resolves to the canonical binary, so
     # `tl update` and `tl --version` behave exactly like `tunlion ...`.
     bin.install_symlink "tunlion" => "tl"

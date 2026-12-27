@@ -123,6 +123,115 @@ release build failed and nothing was published under it.
 - Invitations through one shared core policy are prepared in #662 and are not
   part of 0.9.4. The existing CLI invitation policy is unchanged.
 
+## [0.9.8] - 2026-12-27
+
+### Update every device together
+- This release changes the direct-link protocol. A device on 0.9.8 and a
+  device on an earlier build do not hold a direct link with each other;
+  update the CLI, the desktop app and the Android app on all of your
+  devices, then restart their daemons.
+
+### Your devices link to each other directly
+- Every member of a mesh now derives the same fleet secret from the mesh
+  itself, so your devices meet each other and hold direct QUIC links
+  between their daemons instead of staying on WebRTC. Only enrolled
+  members take the secret, and holding it admits nothing without the
+  device key's proof.
+- `reach` names what carries a link: a direct QUIC link or a WebRTC link,
+  not only its network route.
+
+### Sessions and paths
+- A link is one session with paths under it: a direct path and a warm
+  relay path ride the same connection, and a path that goes quiet,
+  changes address or has its relay allocation rotated is changed under
+  the session instead of ending it.
+- A session is never ended by idleness. A CLI session that goes silent is
+  paused and shows as unreachable until it answers again.
+- When a better path replaces an old one, the old path closes only after
+  every session stream on it (exec, forward, shell, mount, sync, a warm
+  send) has finished and both ends have read each other's last data. A
+  large transfer that switched from the relay to a direct path could
+  previously arrive cut short.
+- A direct path that keeps failing early is struck and cooled down, and the
+  link uses WebRTC meanwhile instead of redialling in a loop.
+
+### Slow and lossy paths
+- On a lossy WebRTC path, retransmission timers back off to at most 3
+  seconds, round-trip estimates no longer count retransmitted data, and the
+  send buffer accounting cannot lose a low-water signal. A link at high
+  packet loss now slows down instead of going silent for tens of seconds.
+- A writer waiting for room on a busy WebRTC channel no longer stalls when
+  the room appears without a signal, which could hang an exec reply.
+- A served exec ending no longer writes to disk on the link's own thread,
+  so a slow disk does not delay the last output of other sessions.
+
+### Joining and access
+- A join with a key that no reachable device holds gives up within its
+  stated time and says so, and names the device that holds the key when it
+  was seen but could not be reached.
+- Pairing over a forced WebRTC fallback on macOS keeps the messages that
+  arrive before the pairing is confirmed, instead of dropping them.
+- After the members agree on the access state, gossip sends only what
+  changed.
+- Traffic is counted under the sending device's key, so a device's own
+  traffic is never mistaken for an outsider's when its link is renamed.
+
+## [0.9.7] - 2026-12-25
+
+### Links on slow and busy paths
+- Data on a direct link rides its own stream beneath control traffic, so a
+  large transfer or a big `exec` output no longer delays other commands,
+  acknowledgements or keepalives on the same link. On a WebRTC link, bulk
+  data takes at most half of the send queue, so control and keepalive
+  traffic always find room.
+- A slow path that keeps answering stays up. A link is judged by how long
+  ago the other device last answered, however late the answer, and a link
+  whose connection is still open is no longer torn down and rebuilt over
+  the same path.
+- `exec` waits for answers in proportion to the link's measured round trip,
+  so it works over very slow links. An `exec` whose output did not all
+  arrive now fails and says how much was missing, instead of reporting the
+  remote exit status as success.
+- `exec` to a device in your mesh says why the daemon declined the request,
+  instead of claiming it holds no link.
+
+### Reconnecting and cleanup
+- After a network partition heals, a device probes for a direct path beside
+  a link that has not connected yet and switches to it at once, instead of
+  waiting out the connect timeout.
+- When a direct connection wins, the WebRTC attempt it beat is closed on
+  both ends, and a replaced path is retired without holding up the new
+  link. Ended links release their sockets right away, which lowers idle
+  CPU and open file use on a busy mesh.
+- A daemon whose signaling connection is replaced continues the same
+  session, so other devices stop seeing and dialling its old session.
+- A device that left is no longer redialled, and a link that never proved
+  its peer is ended instead of being held until shutdown.
+
+### Devices and pairing
+- `tunlion add` that fails because the other device refused the link says
+  why (for example a version mismatch), instead of saying the other device
+  disconnected.
+- A removed device that comes back is refused the same way on every path,
+  and is named under the device name it claimed.
+- Security fix in link identity handling.
+
+### macOS
+- The network helper's socket is held by launchd, so the daemon connects
+  even while the helper is being restarted, and notices at once when a
+  helper session ends.
+- If the helper was not ready when the daemon started, the kernel overlay
+  opens as soon as the helper comes up, with its addresses, routes and
+  names, instead of staying off until the daemon restarts.
+- Device name registration is judged from what the system reports, so a
+  DNS outage no longer marks working names as failed.
+- Background services are unloaded before they are loaded again, so an
+  update or restart no longer trips over a copy that was still loaded.
+
+### Status
+- An overlay that started but has no working endpoint is no longer
+  reported as ready.
+
 ## [0.9.6] - 2026-12-21
 
 ### Desktop app
