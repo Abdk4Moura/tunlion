@@ -111,6 +111,12 @@ impl PumpLinks {
         map.remove(pid);
     }
 
+    /// Whether a live pump reads link `pid`'s datagrams from transport `t`.
+    fn pumping(&self, pid: &str, t: &Arc<dyn Transport>) -> bool {
+        let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(pid).is_some_and(|(_, l)| Arc::ptr_eq(&l.transport, t))
+    }
+
     fn report(&self) -> serde_json::Map<String, serde_json::Value> {
         let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut links = serde_json::Map::new();
@@ -1663,6 +1669,15 @@ impl L3 {
     /// routes and admitted-key binding for continuity until a replacement
     /// announces. The pump's transport handle is released; a retired link's
     /// socket goes with it once the route table stops naming it.
+    /// Whether a live datagram pump reads link `pid` on transport `t` now.
+    /// A pump ends when its link's verdict goes Down; the link can come back
+    /// on the same transport (a partition that heals), and then it has none.
+    pub fn pumping(&self, pid: &str, t: &Arc<dyn Transport>) -> bool {
+        // A transport that carries no datagrams gets no pump (`attach_peer`):
+        // there is nothing missing to attach.
+        !t.supports_datagrams() || self.pump_links.pumping(pid, t)
+    }
+
     pub async fn end_link_pump(&self, pid: &str) {
         self.pump_links.forget(pid);
         if let Some(r) = self.readers.lock().await.remove(pid) {
@@ -1762,6 +1777,9 @@ impl MeshTunnel for L3 {
     }
     async fn end_link_pump(&self, pid: &str) {
         L3::end_link_pump(self, pid).await
+    }
+    fn pumping(&self, pid: &str, t: &Arc<dyn Transport>) -> bool {
+        L3::pumping(self, pid, t)
     }
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         L3::accept_seq(self, pubkey, seq).await
@@ -3258,6 +3276,41 @@ mod tests {
     /// a fresh transport under the same routes), a Down one stops, even though
     /// its transport still reports alive (a zombie: connected, no datagrams).
     /// A link no verdict has been said of yet is not judged.
+    /// Fuzz seed 1133 (root lane): partition a, heal. a's link to c went
+    /// Down during the partition and its pump ended; after the heal the SAME
+    /// transport answered again. The rebind asked only "is this a new
+    /// transport?", so nothing attached a pump again: a live link, a route,
+    /// and no overlay between a and c. The link answering on a transport with
+    /// no pump is due a pump, whichever transport it is.
+    #[tokio::test]
+    async fn a_link_back_up_on_the_same_transport_is_due_its_pump_again() {
+        use super::Transport;
+        use crate::link_manager::l3_pump_due;
+        let l3 = test_l3();
+        let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
+        let v6: IpAddr = "fdf1:1af7:c30d::cc".parse().unwrap();
+        l3.note_link_verdicts(vec![("pidC".to_string(), Liveness::Up { rtt_ms: 3 })]);
+        l3.attach_peer("pidC", "dev-c", v6, None, None, t.clone()).await;
+        assert!(l3.pumping("pidC", &t));
+        assert!(!l3_pump_due(true, true, l3.pumping("pidC", &t)), "a pumping link is left alone");
+        // The partition: Down, and the pump ends on its next look.
+        l3.note_link_verdicts(vec![("pidC".to_string(), Liveness::Down)]);
+        // The pump looks every 5 s.
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if !l3.pumping("pidC", &t) {
+                break;
+            }
+        }
+        assert!(!l3.pumping("pidC", &t), "a Down link's pump ended");
+        // The heal: the same transport answers again, still bound to it.
+        l3.note_link_verdicts(vec![("pidC".to_string(), Liveness::Up { rtt_ms: 3 })]);
+        assert!(l3_pump_due(true, true, l3.pumping("pidC", &t)), "the same transport, answering, with no pump");
+        l3.attach_peer("pidC", "dev-c", v6, None, None, t.clone()).await;
+        assert!(l3.pumping("pidC", &t));
+        assert!(!l3_pump_due(false, true, false), "a link that does not answer is not attached");
+    }
+
     #[tokio::test]
     async fn the_datagram_pump_ends_on_a_down_verdict_and_not_on_a_suspect_one() {
         let l3 = test_l3();

@@ -108,6 +108,10 @@ impl MeshTunnel for SimMesh {
         self.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
     }
     async fn end_link_pump(&self, _pid: &str) {}
+    // The simulator's mesh keeps no pump of its own.
+    fn pumping(&self, _pid: &str, _t: &Arc<dyn Transport>) -> bool {
+        true
+    }
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         let mut g = self.last_seq.lock().unwrap_or_else(|e| e.into_inner());
         match g.get(pubkey) {

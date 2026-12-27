@@ -1227,8 +1227,9 @@ impl RecvLoop<'_> {
                         (link.transport_id, link.transport.clone(), link.verified_name.clone(), verdict)
                     };
                     let (transport_id, transport, verified_name, verdict) = bound;
+                    let pumping = transport.as_ref().is_some_and(|t| m.pumping(&pid, t));
                     match verdict {
-                        v if v.answering() && l3_bound.get(&pid) != Some(&transport_id) =>
+                        v if crate::link_manager::l3_pump_due(v.answering(), l3_bound.get(&pid) == Some(&transport_id), pumping) =>
                         {
                             let (Some(ann), Some(t)) =
                                 (l3_seen.get(&pid).cloned(), transport)
@@ -1581,6 +1582,7 @@ mod l3_status_tests {
         assert_eq!(status.state, "starting", "starting is not a previous ready");
     }
 }
+
 
 #[cfg(test)]
 mod link_sync_tests {

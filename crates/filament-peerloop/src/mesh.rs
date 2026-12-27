@@ -396,6 +396,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     /// Stop this link's datagram pump and drop its registry entry, keeping its
     /// routes and admitted-key binding until a replacement announces.
     async fn end_link_pump(&self, pid: &str);
+    /// Whether a live datagram pump reads link `pid` on transport `t` now
+    /// (`recv::dispatch` re-attaches an answering link that has none).
+    fn pumping(&self, pid: &str, t: &Arc<dyn Transport>) -> bool;
     /// Accept `seq` from `pubkey` if it is strictly fresh.
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Whether `seq` from `pubkey` would be accepted, without recording it.

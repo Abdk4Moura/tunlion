@@ -29,6 +29,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn reconcile_routes(&self) {}
     async fn remove_by_pid(&self, _pid: &str) {}
     async fn end_link_pump(&self, _pid: &str) {}
+    fn pumping(&self, _pid: &str, _t: &Arc<dyn Transport>) -> bool {
+        true
+    }
     async fn accept_seq(&self, _pubkey: &[u8; 32], _seq: u64) -> bool {
         false
     }
