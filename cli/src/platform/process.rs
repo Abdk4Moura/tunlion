@@ -213,7 +213,7 @@ pub fn daemon_runtime_dir() -> PathBuf {
     );
     match base {
         RuntimeBase::Own(base) => base.join(config_digest(&cfg)),
-        RuntimeBase::Shared(base) if shared_dir_is_ours(&base) => base.join(config_digest(&cfg)),
+        RuntimeBase::Shared(base) if shared_dir_is_ours_blocking(&base) => base.join(config_digest(&cfg)),
         RuntimeBase::Shared(_) => cfg,
     }
 }
@@ -262,7 +262,7 @@ pub(crate) fn config_digest(cfg: &Path) -> String {
 
 /// A per-account directory in a shared temp dir is this account's: absent
 /// (it will be made owner-only), or a real directory it owns, not a link.
-fn shared_dir_is_ours(dir: &Path) -> bool {
+fn shared_dir_is_ours_blocking(dir: &Path) -> bool {
     match std::fs::symlink_metadata(dir) {
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         Ok(m) => {
