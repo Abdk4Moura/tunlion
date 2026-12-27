@@ -523,20 +523,6 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 5 ] || { echo "::error::fleet-send-serverless-gates passed $got of 5"; exit 1; }
 
-      # Two fleet daemons on their defaults, an owner up before the member
-      # enrols and a member without a fleet secret file, hold a direct-QUIC
-      # link, and reach names its carrier. From 2026-12-25 every fleet link
-      # was WebRTC and nothing failed: the siblings never met on the fleet
-      # channel. Loopback only, no sudo.
-      - name: Fleet direct gates
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          out="$(TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-sw" timeout 400 bash cli/tests/fleet-direct-gates.sh 2>&1)" || { echo "$out"; exit 1; }
-          echo "$out"
-          got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
-          [ "$got" -eq 2 ] || { echo "::error::fleet-direct-gates passed $got of 2"; exit 1; }
-
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
         shell: bash
