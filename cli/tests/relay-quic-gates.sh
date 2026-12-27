@@ -82,7 +82,19 @@ DA="$WORK/devA"; DB="$WORK/devB"
 FIX_PIDS=()
 # shellcheck source=cli/tests/lib/fixture.sh
 source "$HERE/lib/fixture.sh"
-trap fixture_cleanup EXIT
+# The gate moves 2 GB files (huge.bin, its partial receives in the drop
+# dirs). fixture_cleanup keeps a failed run's work dir for the post-mortem;
+# here that keeps only the logs: every other file goes, on any exit, once the
+# daemons are stopped. A failed run used to leave about 2 GB per cell.
+relay_cleanup() {
+  local rc=$?
+  (exit "$rc"); fixture_cleanup
+  if [ -n "${WORK:-}" ] && [ -d "$WORK" ] && [[ "$WORK" == "${TMPDIR:-/tmp}"/wt-relay-quic-gates.?????? ]]; then
+    find "$WORK" -type f ! -name '*.log' ! -name '*.err' ! -name '*.out' -delete 2>/dev/null
+  fi
+  return "$rc"
+}
+trap relay_cleanup EXIT
 hashof() { sha256sum "$1" | cut -d' ' -f1; }
 
 [ -x "$BIN" ] || { echo "build first: cargo build --release -p tunlion"; exit 2; }
