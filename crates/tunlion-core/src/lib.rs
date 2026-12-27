@@ -2929,7 +2929,7 @@ mod tests {
         use filament_peerloop::recv::report::RefusalClass;
 
         let report = RecvReport::new();
-        report.note_stored("a.txt", 5, Some("ab"), "a (1).txt");
+        report.note_stored("a.txt", 5, Some("ab"), "a (1).txt", None);
         report.note_refused(
             "p.bin",
             3_000_000,

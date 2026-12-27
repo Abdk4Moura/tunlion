@@ -131,6 +131,7 @@ mod tests {
                 message: format!("refused for {token}"),
                 class,
             }),
+            carrier: None,
         }
     }
 
@@ -141,6 +142,7 @@ mod tests {
             sha256: Some("ab".into()),
             stored_name: Some("a.txt".into()),
             refusal: None,
+            carrier: Some("webrtc".into()),
         }
     }
 
@@ -210,11 +212,12 @@ mod tests {
         );
 
         let ok_report = RecvReport::new();
-        ok_report.note_stored("a.txt", 5, Some("ab"), "a.txt");
+        ok_report.note_stored("a.txt", 5, Some("ab"), "a.txt", Some("webrtc"));
         let ok = result_object(&ok_report, "/tmp/in", &Ok(()));
         assert_eq!(ok["ok"], serde_json::json!(true));
         assert!(ok.get("error").is_none());
         assert_eq!(ok["files"][0]["stored_name"], serde_json::json!("a.txt"));
+        assert_eq!(ok["files"][0]["carrier"], serde_json::json!("webrtc"));
         assert_eq!(ok["files"][0]["sha256"], serde_json::json!("ab"));
         assert_eq!(ok["bytes"], serde_json::json!(5));
     }
@@ -249,6 +252,7 @@ mod tests {
                     f.bytes,
                     f.sha256.as_deref(),
                     f.stored_name.as_deref().unwrap_or_default(),
+                    f.carrier.as_deref(),
                 ),
             }
         }

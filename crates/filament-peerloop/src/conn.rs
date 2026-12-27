@@ -540,6 +540,17 @@ pub struct KeyRefusal {
     pub claimed: Option<String>,
 }
 
+impl Link {
+    /// What carries this link: its direct route label once it adopted direct
+    /// ("direct-quic", "holepunched", "relay via ..."), else "webrtc". The
+    /// carrier, not the path kind: a WebRTC link over a same-host ICE pair
+    /// reads "webrtc" here and "direct over lo" on the `route:` line. The
+    /// word in every link line (`link_facts`) and in `receive --json`.
+    pub fn carrier(&self) -> String {
+        crate::daemon_ctl::route_label(self.direct, &self.direct_route, Some(net::ROUTE_WEBRTC.to_string()))
+    }
+}
+
 pub struct Link {
     /// WebRTC peer connection. `None` for a rung-1 direct link (no ICE/DTLS
     /// negotiation, it rides authenticated QUIC), so every WebRTC-only call
@@ -3520,7 +3531,7 @@ impl Conn {
             link.name,
             link.verified_name,
             key.as_deref().unwrap_or("none"),
-            crate::daemon_ctl::route_label(link.direct, &link.direct_route, Some(net::ROUTE_WEBRTC.to_string())),
+            link.carrier(),
             link.generation,
             link.established_at.map_or(0, |t| t.elapsed().as_secs()),
         )

@@ -25,6 +25,17 @@ use serde_json::Value;
 
 const CODE_WORD: &str = "gigantic-element-tango";
 const BUILD_PROFILE: &str = env!("TUNLION_BUILD_PROFILE");
+/// How long `direct_blocked_falls_back_to_webrtc_promptly` may take from
+/// starting the receive to its result object, with direct blocked. Derived
+/// before the blocked runs, from the same test with the block off (build-1,
+/// release, on 886694266's deferred-offer fix): 3.64 s, 1.60 s, 1.21 s and
+/// 4.69 s, every one stored over direct-quic. With the block on, WebRTC
+/// carries the transfer from the start and the blocked race costs it nothing,
+/// so the bound is the slowest no-block time plus about a second of WebRTC
+/// setup (CI links came up in ~1 s): 6 s. A transfer that waited for the
+/// direct race before going over WebRTC takes at least the fastest no-block
+/// time plus `DIRECT_BUDGET` (1.2 s + 5 s), so the bound stays under it.
+const FALLBACK_COMPLETION_BOUND: Duration = Duration::from_secs(6);
 
 /// Result of waiting for a captured child. Timeout is deliberately distinct
 /// from an ordinary non-zero exit: a stalled transfer is a different finding
@@ -132,12 +143,12 @@ fn run_captured(command: Command, deadline: Duration) -> CapturedChild {
     }
 }
 
-fn first_marker_at(events: &[CapturedChunk], marker: &[u8]) -> Option<Instant> {
+fn first_marker_in(events: &[CapturedChunk], stream: ChildStream, marker: &[u8]) -> Option<Instant> {
     let mut ordered = events.to_vec();
     ordered.sort_by_key(|event| event.at);
     let mut captured = Vec::new();
     for event in ordered {
-        if event.stream != ChildStream::Stderr {
+        if event.stream != stream {
             continue;
         }
         captured.extend_from_slice(&event.bytes);
@@ -148,12 +159,6 @@ fn first_marker_at(events: &[CapturedChunk], marker: &[u8]) -> Option<Instant> {
         }
     }
     None
-}
-
-fn marker_delta(events: &[CapturedChunk]) -> Option<Duration> {
-    let blocked_at = first_marker_at(events, b"DIRECT-BLOCKED")?;
-    let fallback_at = first_marker_at(events, b"DIRECT-FALLBACK")?;
-    fallback_at.checked_duration_since(blocked_at)
 }
 
 impl LiveChild {
@@ -1724,22 +1729,24 @@ fn pair_claimer_never_asserts_a_room_other_than_the_creators() {
 /// (`TUNLION_DIRECT_TEST_BLOCK`, wired at direct.rs `race_connect_labeled`) was
 /// therefore exercised by nothing.
 ///
-/// Three assertions, and the second and third are the ones that make it mean
-/// something:
+/// The assertions, each needed for a pass to mean something:
 ///
 ///   1. the transfer completes byte-exact
 ///   2. the block ACTUALLY ENGAGED. Without this, a pass is unclassified: on a
 ///      platform where direct never starts, nothing is blocked, nothing falls
 ///      back, and the test would go green having tested nothing. Absence of a
 ///      failure is not evidence that recovery happened.
-///   3. it completed FAST ENOUGH to have been the designed fallback.
+///   3. no direct connection was made, and the receiver's `receive --json`
+///      says WebRTC carried the stored file (`carrier`). The `route:` line
+///      cannot say this: it names the path kind, and a WebRTC link over a
+///      same-host ICE pair reads "direct over lo" there.
+///   4. it completed within `FALLBACK_COMPLETION_BOUND` of starting the
+///      receive: the WebRTC link serves while the blocked race runs (make
+///      before break), so blocking direct must not delay the transfer.
 ///
-/// (3) is the one that separates this from the existing smoke test. The
-/// designed path is `DIRECT_BUDGET` (5s) then an immediate WebRTC re-establish,
-/// so ~7-10s end to end. The ACCIDENTAL path that carried macOS for weeks was
-/// roster reconciliation on the sync digest, which fires on a ~30s interval. A
-/// test asserting only completion passes on BOTH and cannot tell a designed
-/// fallback from a slow repair. The bound below is deliberately between them.
+/// Before (4) the gate timed DIRECT-BLOCKED to DIRECT-FALLBACK, but with make
+/// before break that marker never prints (the serving WebRTC link makes the
+/// expiry a PROMOTE-STAY), so on every CI OS the timing was skipped.
 #[test]
 fn direct_blocked_falls_back_to_webrtc_promptly() {
     let h = Harness::new();
@@ -1798,8 +1805,10 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
         .env("TUNLION_CONFIG_DIR", &h.b_dir)
         .arg("receive").arg(&full_code)
         .arg("--yes")
+        .arg("--json")
         .arg("--dir").arg(&recv_dir)
         .arg("--server").arg(&server);
+    let recv_started = Instant::now();
     let recv_out = spawn_captured(recv)
         .expect("recv spawn")
         .wait_until(Duration::from_secs(60));
@@ -1814,6 +1823,11 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
     let send_all = format!("{}{}", send_out.stdout, send_out.stderr);
     let both = format!("{send_all}\n{recv_all}");
     eprintln!("send:\n{send_all}");
+
+    // When the receive's result object arrived, from its start (assertion 4).
+    let elapsed = first_marker_in(&recv_out.events, ChildStream::Stdout, b"\"verb\":\"receive\"")
+        .map(|done_at| done_at.saturating_duration_since(recv_started));
+    eprintln!("receive result after {elapsed:?} from its start");
 
     // 1. byte-exact
     let received_file = recv_dir.join("fallback_payload.bin");
@@ -1838,51 +1852,54 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
         "direct connected despite the block; this did not test the fallback"
     );
 
-    // 4. prompt enough to be the DESIGNED fallback, not a slow repair. Capture
-    // timestamps are taken as pipe chunks arrive. Buffering can only delay an
-    // arrival, so this delta is an upper bound on the true marker delta.
-    // Observed deltas were 6.006s, 6.015s, and 6.032s across the three CI OSes.
-    // The 10s bound leaves CI headroom while staying 3x below the ~30s roster
-    // reconciliation path this test must exclude. If it fires, investigate;
-    // do not raise the bound.
-    // Measure each daemon independently. Taking the first marker across both
-    // processes could pair a sender's block with the receiver's fallback.
-    // Use the slowest complete transition so one daemon cannot hide behind the
-    // other; some platforms may only expose one side's markers.
+    // 3b. the route it forces, read positively from the receiver's result.
+    // (3) is an absence, and the receiver's `route:` line cannot settle it:
+    // that line names the path kind, not the carrier, so a WebRTC link whose
+    // ICE pair is two host candidates on this machine reads "direct over lo",
+    // the same words a direct QUIC link over loopback prints. `receive --json`
+    // records, per stored file, the carrier of the link its last byte came on
+    // (`Link::carrier`), at every verbosity.
+    let result: Value = recv_out
+        .stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok().filter(|v| v["verb"] == "receive"))
+        .unwrap_or_else(|| panic!("receive --json printed no result object:\n{}", recv_out.stdout));
+    let carrier = &result["files"][0]["carrier"];
+    assert_eq!(
+        carrier.as_str(),
+        Some("webrtc"),
+        "the receiver stored the file off carrier {carrier}, not webrtc: the \
+         blocked direct path carried the transfer, or the carrier is unread. \
+         result: {result}"
+    );
+
+    // 4. prompt: the stored file's result object arrived within
+    // FALLBACK_COMPLETION_BOUND of starting the receive, with direct blocked.
+    // The WebRTC link is up before the direct race starts and carries the
+    // transfer while the blocked race waits out its budget (make before
+    // break), so a blocked direct path must cost the transfer nothing: the
+    // bound is the no-block completion time plus room for WebRTC setup on a
+    // slow runner, and below the no-block time plus DIRECT_BUDGET (5 s),
+    // which is what a transfer that waited for the direct race would take.
+    // Capture timestamps are taken as pipe chunks arrive, so this is an upper
+    // bound on the true time. If it fires, investigate; do not raise it.
     if BUILD_PROFILE != "release" {
         panic!(
             "UNCLASSIFIED: fallback completed functionally, but latency coverage requires build profile release; current profile is {}",
             BUILD_PROFILE,
         );
     }
-    if both.contains("DIRECT-FALLBACK") {
-        let elapsed = [
-            marker_delta(&send_out.events),
-            marker_delta(&recv_out.events),
-        ]
-        .into_iter()
-        .flatten()
-        .max()
-        .expect("DIRECT-FALLBACK marker was present without a complete marker transition");
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "fallback marker delta was {elapsed:?}; investigate instead of raising \
-             this bound: the designed path is ~6s, while roster reconciliation is ~30s"
-        );
-        eprintln!(
-            "PASS via designed DIRECT-FALLBACK in {elapsed:?} (build profile {BUILD_PROFILE})"
-        );
-    } else {
-        // A link can return before the direct budget expires. In that case
-        // expired_direct discards its pending entry because self.links exists,
-        // so no DIRECT-FALLBACK marker is emitted. The byte-exact assertions
-        // above prove this alternate recovery route completed successfully.
-        // This is consistent with main.rs:7535, but remains unproven because
-        // establish/adopt does not currently emit a marker. CI has observed
-        // the designed marker route; Linux has observed this re-establishment
-        // route, so both are legitimate outcomes of this gate.
-        eprintln!("PASS via link re-establishment before DIRECT-FALLBACK expiry");
-    }
+    let elapsed = elapsed.expect("the receive result object has no capture timestamp");
+    assert!(
+        elapsed < FALLBACK_COMPLETION_BOUND,
+        "with direct blocked the receive took {elapsed:?} to store the file, over \
+         the {FALLBACK_COMPLETION_BOUND:?} bound; investigate instead of raising it"
+    );
+    eprintln!(
+        "PASS: stored over {} in {elapsed:?} from the start of the receive (bound {FALLBACK_COMPLETION_BOUND:?}, build profile {BUILD_PROFILE})",
+        carrier.as_str().unwrap_or("?")
+    );
 }
 
 #[test]

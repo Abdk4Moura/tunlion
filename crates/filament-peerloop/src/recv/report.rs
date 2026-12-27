@@ -62,6 +62,10 @@ pub struct RecvFile {
     pub stored_name: Option<String>,
     /// Why it was not stored, when it was refused or declined.
     pub refusal: Option<Refusal>,
+    /// What carried the file's last byte: the link's route word when the file
+    /// was stored ([`crate::conn::Link::carrier`]: "webrtc", "direct-quic",
+    /// ...). None for a refusal, or when the link was already gone.
+    pub carrier: Option<String>,
 }
 
 /// The outcome a set of refusals decides.
@@ -140,14 +144,22 @@ impl RecvReport {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A file was stored as `stored_name`.
-    pub fn note_stored(&self, file: &str, bytes: u64, sha256: Option<&str>, stored_name: &str) {
+    /// A file was stored as `stored_name`, its last byte carried by `carrier`.
+    pub fn note_stored(
+        &self,
+        file: &str,
+        bytes: u64,
+        sha256: Option<&str>,
+        stored_name: &str,
+        carrier: Option<&str>,
+    ) {
         self.state().files.push(RecvFile {
             file: file.to_string(),
             bytes,
             sha256: sha256.map(str::to_string),
             stored_name: Some(stored_name.to_string()),
             refusal: None,
+            carrier: carrier.map(str::to_string),
         });
     }
 
@@ -172,6 +184,7 @@ impl RecvReport {
                 message: message.to_string(),
                 class,
             }),
+            carrier: None,
         });
         state.last_refusal = Some(Instant::now());
     }
@@ -270,6 +283,7 @@ pub fn result_object(files: &[RecvFile], dir: &str, error: Option<&ReportError>)
             "received": f.stored_name.is_some(),
             "stored_name": f.stored_name,
             "refusal": refusal_json(f),
+            "carrier": f.carrier,
         })).collect::<Vec<_>>(),
     });
     if let Some(e) = error {
@@ -314,6 +328,7 @@ mod tests {
                 message: format!("refused for {token}"),
                 class,
             }),
+            carrier: None,
         }
     }
 
@@ -324,6 +339,7 @@ mod tests {
             sha256: Some("ab".into()),
             stored_name: Some("a.txt".into()),
             refusal: None,
+            carrier: Some("webrtc".into()),
         }
     }
 
@@ -388,7 +404,7 @@ mod tests {
         let first = RecvReport::new();
         let second = RecvReport::new();
 
-        first.note_stored("a.txt", 5, Some("ab"), "a.txt");
+        first.note_stored("a.txt", 5, Some("ab"), "a.txt", None);
         first.note_refused(
             "p.bin",
             3_000_000,
@@ -476,7 +492,7 @@ mod tests {
     fn a_clone_is_the_same_instances_state() {
         let report = RecvReport::new();
         let engine_handle = report.clone();
-        engine_handle.note_stored("a.txt", 5, None, "a.txt");
+        engine_handle.note_stored("a.txt", 5, None, "a.txt", None);
         assert_eq!(report.files().len(), 1);
         let other = RecvReport::new();
         assert!(other.files().is_empty());
