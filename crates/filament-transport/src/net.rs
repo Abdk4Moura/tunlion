@@ -61,6 +61,9 @@ pub const MAX_DC_PAYLOAD: usize = crate::lane::BULK_FRAME - 12 - kex::SEAL_OVERH
 /// Where a parked bulk writer is woken: a channel's unacknowledged bytes
 /// falling under this leave room for a whole frame (`lane::bulk_has_room`).
 const BULK_LOW_WATER: usize = crate::lane::BULK_QUEUE_SHARE - crate::lane::BULK_FRAME;
+/// How often a writer parked for bulk room re-reads the buffered amount
+/// when no low-water event comes (`wait_for_bulk_room`).
+const BULK_ROOM_RECHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub const WATCHDOG_SECS: u64 = 15;
 /// How long `DataChannelTransport::flush` waits with bytes still buffered and
 /// NOT ONE of them acknowledged before it declares the peer gone. Progress, not
@@ -1187,6 +1190,35 @@ impl DataChannelTransport {
         self.drained.notify_waiters();
     }
 
+    /// Wait until a bulk write of `len` bytes fits in the bulk share
+    /// (`lane::bulk_has_room`), or the channel dies. THE ONE place a writer
+    /// waits for room, and it waits on the LEVEL: it re-reads the buffered
+    /// amount whenever the low-water event fires (on an acknowledgement) and
+    /// on its own `BULK_ROOM_RECHECK` timer. The event is an edge and is not
+    /// enough alone: it can be missed (webrtc-sctp judged it from a stale
+    /// amount when a write landed during a release) or never come (the
+    /// amount fell under the threshold and stayed there). Parked on the edge,
+    /// a frame stayed parked on a healthy, drained channel while the peer's
+    /// keepalives kept extending the deadline: on the Mac, eleven
+    /// `exec -- echo ok` outputs held for ten minutes.
+    async fn wait_for_bulk_room(&self, len: usize) -> Result<()> {
+        loop {
+            if self.is_dead() {
+                return Err(anyhow!("channel closed"));
+            }
+            // Registered before the check, so an event between the check and
+            // the wait is never lost; the timer covers an event never sent.
+            let drained = self.drained.notified();
+            if crate::lane::bulk_has_room(self.raw.buffered_amount(), len) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = drained => {}
+                _ = tokio::time::sleep(BULK_ROOM_RECHECK) => {}
+            }
+        }
+    }
+
     /// Wait for `ready` (a write, or the backpressure condition), but never past
     /// [`DC_WRITE_STALL`] without the association acknowledging a byte, and
     /// never past the channel's death. Polls once a second so progress (a drop
@@ -1281,39 +1313,19 @@ impl Transport for DataChannelTransport {
         framed.extend_from_slice(&offset.to_be_bytes());
         framed.extend_from_slice(payload);
         let frame_us = t_frame.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-        // Event-driven backpressure (C8a): park on the buffered-amount-low
-        // notification instead of sleep-polling. Re-check after registering
-        // to close the notify race. The read loop notifies on death, so a
-        // sender parked on a dying channel wakes up and errors out.
-        //
-        // Both waits below are bounded by `bounded` (DC_WRITE_STALL with no
-        // acknowledged byte): a peer that died without closing the association
-        // never drains the buffer and never notifies, and an unbounded park
-        // here is a sender that never learns its receiver is gone.
+        // Backpressure (C8a): a data frame is bulk on an association
+        // (`lane::bulk_has_room`), so it waits here, outside the write gate,
+        // until it fits in its share of the association's send queue, and
+        // control never waits behind it. The wait is `wait_for_bulk_room`,
+        // bounded by `bounded` (DC_WRITE_STALL with no acknowledged byte): a
+        // peer that died without closing the association never drains the
+        // buffer, and an unbounded park is a sender that never learns its
+        // receiver is gone.
         let t_bp = if trace { Some(crate::clock::Instant::now()) } else { None };
-        // A data frame is bulk on an association (`lane::bulk_has_room`): it waits here, outside
-        // the write gate, until it fits in its share of the association's
-        // send queue, so control never waits behind it.
-        let room = |t: &Self| crate::lane::bulk_has_room(t.raw.buffered_amount(), framed.len());
-        let waited = !room(self);
+        let waited = !crate::lane::bulk_has_room(self.raw.buffered_amount(), framed.len());
         let _ = &waited; // read only by the trace line below
         if waited {
-            self.bounded("backpressure", async {
-                loop {
-                    if self.is_dead() {
-                        return Err::<(), anyhow::Error>(anyhow!("channel closed"));
-                    }
-                    if room(self) {
-                        return Ok(());
-                    }
-                    let notified = self.drained.notified();
-                    if room(self) {
-                        return Ok(());
-                    }
-                    notified.await;
-                }
-            })
-            .await?;
+            self.bounded("backpressure", self.wait_for_bulk_room(framed.len())).await?;
         }
         let bp_us = t_bp.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_write = if trace { Some(crate::clock::Instant::now()) } else { None };
