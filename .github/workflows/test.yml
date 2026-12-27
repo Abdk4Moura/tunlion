@@ -151,8 +151,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_1
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -253,6 +254,15 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   # `cargo test` in cli/ runs the CLI package's tests only: a path dependency
   # is BUILT, never tested. Every crate under crates/ therefore had unit tests
@@ -335,8 +345,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_2
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -432,6 +443,15 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_2.outcome == 'success' && steps.target_cache_2.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_2.outputs.cache-primary-key }}
 
 
   # The other crates; same steps, its own runner and its own impact output.
@@ -510,8 +530,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_3
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -607,6 +628,15 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_3.outcome == 'success' && steps.target_cache_3.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_3.outputs.cache-primary-key }}
 
   # `l3` is NOT a default peerloop feature, so the crate loop compiles and
   # tests the library WITHOUT the overlay plane. Run the L3 suite explicitly:
@@ -687,8 +717,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_4
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -752,6 +783,15 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_4.outcome == 'success' && steps.target_cache_4.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_4.outputs.cache-primary-key }}
 
   # The required check. `always()`, not `!cancelled()`: a skipped required
   # check counts as passed, so this job must run and fail when a shard was
@@ -859,8 +899,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_5
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -895,6 +936,15 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_5.outcome == 'success' && steps.target_cache_5.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_5.outputs.cache-primary-key }}
 
   # `cargo test` in cli/ builds path dependencies but does not run their
   # tests. The Linux shards have the explicit local-crates loop; without this
@@ -966,8 +1016,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_6
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -1049,6 +1100,15 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_6.outcome == 'success' && steps.target_cache_6.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_6.outputs.cache-primary-key }}
 
   # The required check for Windows; same rule as `cargo test (linux)`.
   test-windows:

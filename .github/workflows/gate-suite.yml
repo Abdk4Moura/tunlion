@@ -337,8 +337,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        id: target_cache_1
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -389,6 +390,15 @@ jobs:
           path: gate-bins/
           if-no-files-found: error
           retention-days: 3
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   gate-suite:
     needs: [changes, build]

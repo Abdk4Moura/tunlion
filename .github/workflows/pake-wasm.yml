@@ -56,7 +56,8 @@ jobs:
           locked=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/version = |"/,""); print}' pake/Cargo.lock)
           test "$locked" = "$WASM_BINDGEN_VERSION" || { echo "pake/Cargo.lock has wasm-bindgen $locked, this job pins $WASM_BINDGEN_VERSION"; exit 1; }
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/bin/wasm-bindgen
@@ -89,3 +90,12 @@ jobs:
             echo "frontend/src/pake/ is out of date with its source (pake/, crates/filament-pair, crates/filament-proto). Download the pake-wasm artifact from this run and commit it."
             exit 1
           fi
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry
+            pake/target
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}

@@ -94,7 +94,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add x86_64-unknown-linux-musl
           bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" musl-tools
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/registry/index/
@@ -119,6 +120,18 @@ jobs:
           name: tunlion-pkg-e2e
           path: out/tunlion
           retention-days: 3
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/x86_64-unknown-linux-musl/pr-build/.fingerprint/
+            target/x86_64-unknown-linux-musl/pr-build/deps/
+            target/x86_64-unknown-linux-musl/pr-build/build/
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   e2e:
     if: ${{ !github.event.pull_request.draft }}
