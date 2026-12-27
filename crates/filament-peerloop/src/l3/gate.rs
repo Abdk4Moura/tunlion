@@ -38,6 +38,28 @@ pub struct HostAccess {
     pub now_utc: u64,
 }
 
+/// Who a datagram came from, for the inbound counters: the peer's device key
+/// when its link has proved one, else the link itself until it does. Never a
+/// name: a name changes when a hello verifies a link after its birth (an
+/// upgraded link went by the fleet placeholder, then by its session id, while
+/// its counters said "another device"). The counters of a link move to its
+/// key when the key becomes known (`Gate::peer_up`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RxKey {
+    Device([u8; 32]),
+    Link(String),
+}
+
+impl RxKey {
+    /// The one rule: by `pid`'s device key when the gate holds one.
+    fn of(peers: &HashMap<String, Peer>, pid: &str) -> RxKey {
+        match peers.get(pid).and_then(|p| p.device_key) {
+            Some(k) => RxKey::Device(k),
+            None => RxKey::Link(pid.to_string()),
+        }
+    }
+}
+
 struct Peer {
     /// The sanitized petname, for the drop report.
     name: String,
@@ -78,7 +100,9 @@ struct State {
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
     /// Per link: datagrams that arrived, and how many were written to the TUN.
     /// What arrived and was not written is in `drops`; nothing is silent.
-    rx: HashMap<String, (u64, u64)>,
+    /// Datagrams received from and delivered for each peer, by WHO sent them
+    /// (`RxKey`): its device key once known, never a name.
+    rx: HashMap<RxKey, (u64, u64)>,
     /// Packets read from the TUN that no route carries.
     no_route: u64,
     /// The `access_gate::relayed_generation` that `own.relayed` was read at.
@@ -320,6 +344,14 @@ impl Gate {
     ) {
         let mut st = self.lock();
         st.peers.insert(pid.to_string(), Peer { name: crate::mesh::sanitize_host(name), addrs, device_key });
+        // The link's key is known now: what it counted before moves to it.
+        if let Some(k) = device_key {
+            if let Some((got, wrote)) = st.rx.remove(&RxKey::Link(pid.to_string())) {
+                let e = st.rx.entry(RxKey::Device(k)).or_default();
+                e.0 += got;
+                e.1 += wrote;
+            }
+        }
         Self::invalidate(&mut st);
     }
 
@@ -364,12 +396,16 @@ impl Gate {
 
     /// A datagram arrived on `pid`'s link.
     pub fn received(&self, pid: &str) {
-        self.lock().rx.entry(pid.to_string()).or_default().0 += 1;
+        let mut st = self.lock();
+        let k = RxKey::of(&st.peers, pid);
+        st.rx.entry(k).or_default().0 += 1;
     }
 
     /// A datagram from `pid` was written to the TUN.
     pub fn delivered(&self, pid: &str) {
-        self.lock().rx.entry(pid.to_string()).or_default().1 += 1;
+        let mut st = self.lock();
+        let k = RxKey::of(&st.peers, pid);
+        st.rx.entry(k).or_default().1 += 1;
     }
 
     /// A packet read from the TUN had no route.
@@ -490,10 +526,18 @@ impl Gate {
             }
             drops.insert(name, m.into());
         }
+        // Keyed by the sender's device key (hex), `link:<pid>` until its link
+        // proves one; the name is for display only and decides nothing.
         let mut rx = serde_json::Map::new();
-        for (pid, (got, wrote)) in &st.rx {
-            let name = st.peers.get(pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.clone());
-            rx.insert(name, serde_json::json!({ "received": got, "delivered": wrote }));
+        for (who, (got, wrote)) in &st.rx {
+            let (key, name) = match who {
+                RxKey::Device(k) => (
+                    hex::encode(k),
+                    st.peers.values().find(|p| p.device_key == Some(*k)).map(|p| p.name.clone()),
+                ),
+                RxKey::Link(pid) => (format!("link:{pid}"), st.peers.get(pid).map(|p| p.name.clone())),
+            };
+            rx.insert(key, serde_json::json!({ "received": got, "delivered": wrote, "name": name }));
         }
         serde_json::json!({ "drops": drops, "flows": st.ct.len(), "rx": rx, "no_route": st.no_route })
     }
@@ -953,6 +997,67 @@ mod tests {
     /// when it is written to the TUN, and one that is not written is a drop
     /// with a reason: what a device received and never delivered is visible in
     /// `status --json`, never silent.
+    /// The owner's own Linux peer, met by an upgrade adopted with the fleet
+    /// binding (macOS helper acceptance, run 52107586693): the adoption named
+    /// the link with the binding, so its overlay entry was the placeholder and
+    /// the Mac counted the owner's traffic as `rx["fleet--unverified"]`, which
+    /// the gate read as another device's. Named the one way
+    /// (`conn::peer_name_of_binding`), a fleet-bound link has no name of its
+    /// own until its hello verifies: its entry, and its counters, go by its key.
+    #[test]
+    fn a_fleet_bound_links_traffic_is_counted_under_its_key_never_the_placeholder() {
+        use crate::shell_gate::link_fixture::link;
+        let (_, me) = gen_kp();
+        let (_, owner_peer) = gen_kp();
+        let mut l = link(std::sync::Arc::new(crate::host::NoHost), None, None);
+        l.verified_name = None;
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "rv".to_string()));
+        // What the adoption does with the binding it was dialled by.
+        crate::identity::name_paired_link(&mut l, crate::limits::FLEET_LINK_NAME, "rv", None);
+        assert_eq!(l.verified_name, None, "the fleet binding names no device");
+        let name = crate::mesh::l3_peer_name(l.verified_name.as_deref(), &owner_peer);
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4)], vec![]), &[a(ME4)]);
+        g.peer_up("owner-peer", &name, vec![a(PEER4)], Some(owner_peer));
+        g.received("owner-peer");
+        let rx = g.report()["rx"].clone();
+        assert!(rx.get(crate::mesh::sanitize_host(crate::limits::FLEET_LINK_NAME).as_str()).is_none(), "{rx}");
+        assert_eq!(rx[hex::encode(owner_peer).as_str()]["received"], 1, "{rx}");
+    }
+
+    /// A link verified after its birth (macOS helper acceptance, run
+    /// 52115280731): its traffic arrived before its hello named it, and the
+    /// counters were keyed by whatever name it had when counted (first the
+    /// fleet placeholder, then its key name), so the owner's own device was
+    /// counted as "others". Counted by who sent it: the link's counters move
+    /// to its device key when the key becomes known, and a later name changes
+    /// only what is shown.
+    #[test]
+    fn a_link_verified_after_birth_is_counted_under_its_device_key() {
+        let (_, me) = gen_kp();
+        let (_, owner_peer) = gen_kp();
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4)], vec![]), &[a(ME4)]);
+        // Born unproven: no key, a session id for a name.
+        g.peer_up("sid-up", "sid-up", vec![a(PEER4)], None);
+        g.received("sid-up");
+        g.delivered("sid-up");
+        // The hello verifies it: its key and its name arrive.
+        g.peer_up("sid-up", "3294f0c7932881189207", vec![a(PEER4)], Some(owner_peer));
+        g.received("sid-up");
+        g.delivered("sid-up");
+        g.rename("sid-up", "ci-linux-owner");
+        g.received("sid-up");
+        let rx = g.report()["rx"].clone();
+        let k = hex::encode(owner_peer);
+        assert_eq!(rx.as_object().unwrap().len(), 1, "one sender, one entry: {rx}");
+        assert_eq!(rx[k.as_str()]["received"], 3, "{rx}");
+        assert_eq!(rx[k.as_str()]["delivered"], 2, "{rx}");
+        assert_eq!(rx[k.as_str()]["name"], "ci-linux-owner", "{rx}");
+    }
+
     #[test]
     fn what_arrives_is_counted_and_what_is_not_written_has_a_reason() {
         let (_, mem) = gen_kp();
@@ -969,8 +1074,10 @@ mod tests {
         assert!(!g.inbound("mem", &syn(22)));
         g.unrouted();
         let r = g.report();
-        assert_eq!(r["rx"]["member"]["received"], 2);
-        assert_eq!(r["rx"]["member"]["delivered"], 1);
+        let k = hex::encode(mem);
+        assert_eq!(r["rx"][k.as_str()]["received"], 2);
+        assert_eq!(r["rx"][k.as_str()]["delivered"], 1);
+        assert_eq!(r["rx"][k.as_str()]["name"], "member", "the name is shown, and keys nothing");
         assert_eq!(r["drops"]["member"]["port"], 1, "the one not delivered says why");
         assert_eq!(r["no_route"], 1);
     }

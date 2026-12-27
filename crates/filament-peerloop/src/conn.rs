@@ -87,7 +87,7 @@ use crate::host::{peer_entry, HostServices, Level, LogSink, Tone};
 use crate::identity::resolve_peer_identity;
 use crate::limits::{MAX_ATTEMPTS, REJOIN_WINDOW};
 #[cfg(test)]
-use crate::limits::{FLEET_LINK_NAME, STALL_MAX_REPAIRS};
+use crate::limits::STALL_MAX_REPAIRS;
 use crate::link_manager::{LinkObs, Placement, Work, place};
 use crate::present::{NoScreen, Presentation};
 use crate::test_hooks;
@@ -750,19 +750,10 @@ impl Link {
     /// `shown()` stays as it is because last-seen and overlay naming key on
     /// it, and an unproven hypothesis must not touch a device record.
     pub fn label(&self) -> &str {
-        // The fleet binding's name ("fleet: unverified") is a placeholder
-        // for the rendezvous secret, never a device's name: a direct fleet
-        // link announced itself with it ("✓ fleet: unverified") and was
-        // never named after its hello. The roster name stands until a
-        // verified name replaces it.
         self.verified_name
             .as_deref()
-            .or(self
-                .expected_secret
-                .as_ref()
-                .map(|(n, _)| n.as_str())
-                .filter(|n| !direct::is_fleet_binding(n)))
-            .or(self.lan_binding.as_ref().map(|b| b.name.as_str()))
+            .or(self.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n)))
+            .or(self.lan_binding.as_ref().and_then(|b| peer_name_of_binding(&b.name)))
             .unwrap_or(&self.name)
     }
 
@@ -911,7 +902,7 @@ impl LinkPetname for Link {
     }
 
     fn dialed_petname(&self) -> Option<&str> {
-        self.expected_secret.as_ref().map(|(n, _)| n.as_str())
+        self.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n))
     }
 }
 
@@ -1008,6 +999,21 @@ pub fn label_is_raw_id(label: &str, id: &str, uid: Option<&str>) -> bool {
 /// The route line for a direct link: its internal "direct-quic" label in the
 /// words every other route uses ("direct over lo", "direct over eth0"), read
 /// from the address the link is pinned to. Other labels pass through.
+/// THE ONE WAY a binding's name names a link's peer (`Link::label`, the
+/// dialed petname, the names a drop or a wait matches, the verified name a
+/// pair binding gives, the name an adopted link is born with). A pairing's
+/// binding, or a LAN device reservation, is named after the device it pairs
+/// with. The fleet binding is not: its name ("fleet: unverified",
+/// the fleet link name constant in `limits`) is a placeholder for the rendezvous secret the
+/// whole fleet shares, and names no device. Read as a name, it labelled a
+/// sibling "✓ fleet: unverified", and it became the overlay name of the
+/// owner's own Linux peer on a Mac (an upgrade adopted with the fleet
+/// binding), so the L3 gate counted the owner's traffic under
+/// `fleet--unverified`, as another device's. Pure.
+pub fn peer_name_of_binding(name: &str) -> Option<&str> {
+    (!direct::is_fleet_binding(name)).then_some(name)
+}
+
 pub fn shown_direct_route(label: &str, t: &Arc<dyn Transport>) -> String {
     match (label, t.remote_addr()) {
         ("direct-quic", Some(remote)) => filament_transport::net::direct_route_label(remote),
@@ -1664,11 +1670,11 @@ impl Conn {
         if let Some(n) = link.verified_name.as_ref() {
             names.push(n.clone());
         }
-        if let Some((n, _)) = link.expected_secret.as_ref() {
-            names.push(n.clone());
+        if let Some(n) = link.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n)) {
+            names.push(n.to_string());
         }
-        if let Some(b) = link.lan_binding.as_ref() {
-            names.push(b.name.clone());
+        if let Some(n) = link.lan_binding.as_ref().and_then(|b| peer_name_of_binding(&b.name)) {
+            names.push(n.to_string());
         }
         if !link.name.is_empty() {
             names.push(link.name.clone());
@@ -1693,8 +1699,8 @@ impl Conn {
 fn link_mentions_peer(l: &Link, peer: &str) -> bool {
     let name_match = |n: &str| crate::device_name::name_matches(n, peer);
     l.verified_name.as_deref().is_some_and(name_match)
-        || l.expected_secret.as_ref().is_some_and(|(n, _)| name_match(n))
-        || l.lan_binding.as_ref().is_some_and(|b| name_match(&b.name))
+        || l.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n)).is_some_and(name_match)
+        || l.lan_binding.as_ref().and_then(|b| peer_name_of_binding(&b.name)).is_some_and(name_match)
         || name_match(&l.name)
         || l.info["name"].as_str().is_some_and(name_match)
         || crate::access_gate::peer_device_key(l)
@@ -5263,6 +5269,59 @@ pub fn record_refusal(map: &mut SimHashMap<String, HeldRefusal>, name: String, h
             }
             None => break,
         }
+    }
+}
+
+
+/// The fleet placeholder is never read as a device's name: every production
+/// read of a binding's name in this crate goes through
+/// `peer_name_of_binding`, and the placeholder constant appears only where a
+/// fleet binding is made or recognised.
+#[cfg(test)]
+mod fleet_placeholder_guard {
+    #[test]
+    fn the_fleet_placeholder_is_never_read_as_a_name() {
+        // Where the placeholder may be named: its definition, the dial side
+        // that makes and recognises the fleet binding, the LAN key list, and
+        // `peer_name_of_binding` (through `direct::is_fleet_binding`).
+        const MAKES: &[&str] = &["src/limits.rs", "src/conn/direct.rs", "src/lan_glue.rs"];
+        // A binding read for what it is (the binding), not as a name: the
+        // fleet-hello decision's debug line prints it.
+        const RAW_BINDING: &[(&str, &str)] = &[("src/recv/dispatch/handlers/channel_ready.rs", "fleet-hello decision pid=")];
+        let mut bad = Vec::new();
+        for (rel, src) in tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"]) {
+            let rel = rel.trim_start_matches("crates/filament-peerloop/").to_string();
+            if rel.ends_with("tests.rs") || rel.contains("/tests/") {
+                continue;
+            }
+            let prod = tunlion_source_scan::production(&src);
+            if prod.contains(concat!("FLEET_", "LINK_NAME")) && !MAKES.contains(&rel.as_str()) {
+                bad.push(format!("{rel}: names the fleet placeholder"));
+            }
+            // A binding's name: `expected_secret`'s `(name, _)` or `.0`, a LAN
+            // reservation's `.name`. Read within the expression, it must pass
+            // through `peer_name_of_binding`.
+            for field in [concat!("expected_", "secret"), concat!("lan_", "binding")] {
+                for (at, _) in prod.match_indices(field) {
+                    let tail: String = prod[at..].chars().take(110).collect();
+                    let expr = tail.split([';', '{']).next().unwrap_or("");
+                    let reads_name = expr.contains("(n, _)") || expr.contains(".0") || expr.contains("b.name") || expr.contains("|(name, _)|");
+                    let line_start = prod[..at].rfind('\n').map_or(0, |n| n + 1);
+                    let in_comment = prod[line_start..at].trim_start().starts_with("//");
+                    // Telling a binding fleet or not (`is_fleet_binding`) reads
+                    // it as a binding, not as a name.
+                    if !reads_name || in_comment || expr.contains("peer_name_of_binding") || expr.contains("is_fleet_binding") {
+                        continue;
+                    }
+                    let before = &prod[at.saturating_sub(1500)..at];
+                    if RAW_BINDING.iter().any(|(f, why)| *f == rel && before.contains(why)) {
+                        continue;
+                    }
+                    bad.push(format!("{rel}: a binding name read raw: {}", expr.trim()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "read through conn::peer_name_of_binding:\n{}", bad.join("\n"));
     }
 }
 

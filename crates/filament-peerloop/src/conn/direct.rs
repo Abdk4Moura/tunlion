@@ -2462,7 +2462,10 @@ impl Conn {
                         n.eq_ignore_ascii_case(name) && held == secret
                     })
             });
-        let fleet = pend.fleet || stale_device_binding;
+        // A binding named by the fleet placeholder is the fleet secret,
+        // whichever dial armed it (an upgrade probe or an answered offer
+        // carried it without the fleet flag): its adoption is a fleet one.
+        let fleet = pend.fleet || stale_device_binding || is_fleet_binding(&pend.secret.0);
         // A code-path promotion is authenticated by the one-time ceremony
         // secret, which the transfer DISCARDS. On WebRTC that peer is an
         // untrusted link that must be asked for consent; the direct link that
@@ -2479,6 +2482,13 @@ impl Conn {
             .cloned()
             .unwrap_or_else(|| json!({ "id": pid, "name": name }));
         let uid = info["uid"].as_str().map(|s| s.to_string());
+        // The name the link is born with: the binding's, when it names the
+        // peer (`peer_name_of_binding`); a fleet link names nothing until
+        // its hello verifies, so it goes by its session id (a raw id is never
+        // announced as a name), never by the placeholder.
+        let born_name = crate::conn::peer_name_of_binding(&name)
+            .map(str::to_string)
+            .unwrap_or_else(|| pid.to_string());
         // A LAN link never mints `expected_secret`: that field also keys worker
         // transports and the pair-proof hypothesis, which a LAN route does not
         // use. Its device reservation is kept separately in `lan_binding`.
@@ -2688,7 +2698,7 @@ impl Conn {
                 Link {
                     peer: None,
                     info,
-                    name,
+                    name: born_name,
                     uid,
                     transport: Some(t.clone()),
                     workers: vec![],
@@ -2709,7 +2719,7 @@ impl Conn {
                     } else if lan_pair_name.is_some() {
                         lan_pair_name.clone()
                     } else {
-                        expected_secret.as_ref().map(|(n, _)| n.clone())
+                        expected_secret.as_ref().and_then(|(n, _)| crate::conn::peer_name_of_binding(n)).map(str::to_string)
                     },
                     expected_secret,
                     lan_binding,

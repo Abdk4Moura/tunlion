@@ -170,11 +170,18 @@ log "local self-connect to [$MY_V6]:8082 rc=$?"
 # reaches it with no `expose` (services on the tunlion interface are the
 # owner's devices' to reach); a device that is not the owner's must not.
 outsider() { curl -fsS --max-time 40 -g "http://[$PEER_V6]:8766/outsider/$MY_V6/$1" > "$EV/outsider-$2.json" 2>&1; json "d[\"rc\"]" < "$EV/outsider-$2.json"; }
-# What this Mac delivered from devices other than the owner's Linux one.
-others_rx() { T status --json 2>/dev/null | python3 -c '
+# What this Mac delivered from devices that are not the owner's own. The
+# counters are keyed by the sender's device key (a link not yet proven is
+# `link:<pid>`, and counts as not the owner's); the owner's own devices are
+# the rows `devices --json` lists as enrolled by the owner. Never by name: a
+# link verified after its birth changes its name, never its key.
+others_rx() { T devices --json > "$EV/devices-own.json" 2>/dev/null; T status --json 2>/dev/null | python3 -c '
 import json,sys
 rx = ((json.load(sys.stdin).get("l3") or {}).get("access") or {}).get("rx") or {}
-print(sum(int(v.get("delivered", 0)) for k, v in rx.items() if k != sys.argv[1]))' "$PEER_NAME"; }
+d = json.load(open(sys.argv[1]))
+rows = ((d.get("data") or {}).get("devices") or d.get("devices") or []) if isinstance(d, dict) else d
+own = {r.get("key") for r in rows if isinstance(r, dict) and ((r.get("membership") or {}).get("by") == "owner")}
+print(sum(int(v.get("delivered", 0)) for k, v in rx.items() if k not in own))' "$EV/devices-own.json"; }
 rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-owner-unexposed PASS "the owner's device reaches the unexposed :8082 listener (curl rc 0)" || rec inbound-owner-unexposed FAIL "curl rc '$rc'"
 o0=$(others_rx)
 orc=$(outsider 8082 denied)

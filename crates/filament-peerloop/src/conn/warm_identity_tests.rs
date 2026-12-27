@@ -6671,7 +6671,7 @@ async fn fleet_direct_adoption_over_webrtc_does_not_gain_pair_trust() {
 
     let t: Arc<dyn Transport> = Rec::new("direct", &log);
     let attempt = t.attempt_id().unwrap();
-    let mut pending = direct_pending_with(attempt, (FLEET_LINK_NAME, "fleet-rv"));
+    let mut pending = direct_pending_with(attempt, (crate::limits::FLEET_LINK_NAME, "fleet-rv"));
     pending.fleet = true;
     pending.auth = DirectAuth::fleet(1);
     conn.direct_pending.insert(pid.into(), pending);
@@ -13174,7 +13174,7 @@ async fn an_ended_link_to_a_departed_sid_is_retired_without_a_redial() {
     let (mut conn, _s, _rx) = test_conn().await;
     let t: Arc<dyn Transport> = FakeQuic::dead();
     let mut link = direct_link("sid-left", "x", "user@x", t);
-    link.expected_secret = Some((FLEET_LINK_NAME.to_string(), "rv".to_string()));
+    link.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "rv".to_string()));
     conn.direct_ok = true;
     conn.links.insert("sid-left".into(), link);
     conn.on_known_peer_left(&json!({ "id": "sid-left", "channel": CH }));
