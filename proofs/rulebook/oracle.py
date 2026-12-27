@@ -107,7 +107,10 @@ def run_sequence(backend, labels, actions, previous=()):
             except Exception as e:  # a command the model says must work did not
                 return {"step": i, "action": (name, args), "divergences": [
                     {"what": f"{name} {args} failed", "decision": "rules", "model": "ok",
-                     "real": f"{type(e).__name__}: {str(e)[:300]}"}]}
+                     # The whole error: the product's last words are at its
+                     # end, and a head cut at 300 characters stopped at
+                     # `drop_link(...) ord` (fuzz seed 1587).
+                     "real": f"{type(e).__name__}: {e}"}]}
             s = t
             bad = compare(s, backend.observe(s))
             if bad:
