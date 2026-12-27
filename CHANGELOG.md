@@ -123,6 +123,59 @@ release build failed and nothing was published under it.
 - Invitations through one shared core policy are prepared in #662 and are not
   part of 0.9.4. The existing CLI invitation policy is unchanged.
 
+## [0.9.8] - 2026-12-27
+
+### Update every device together
+- This release changes the direct-link protocol. A device on 0.9.8 and a
+  device on an earlier build do not hold a direct link with each other;
+  update the CLI, the desktop app and the Android app on all of your
+  devices, then restart their daemons.
+
+### Your devices link to each other directly
+- Every member of a mesh now derives the same fleet secret from the mesh
+  itself, so your devices meet each other and hold direct QUIC links
+  between their daemons instead of staying on WebRTC. Only enrolled
+  members take the secret, and holding it admits nothing without the
+  device key's proof.
+- `reach` names what carries a link: a direct QUIC link or a WebRTC link,
+  not only its network route.
+
+### Sessions and paths
+- A link is one session with paths under it: a direct path and a warm
+  relay path ride the same connection, and a path that goes quiet,
+  changes address or has its relay allocation rotated is changed under
+  the session instead of ending it.
+- A session is never ended by idleness. A CLI session that goes silent is
+  paused and shows as unreachable until it answers again.
+- When a better path replaces an old one, the old path closes only after
+  every session stream on it (exec, forward, shell, mount, sync, a warm
+  send) has finished and both ends have read each other's last data. A
+  large transfer that switched from the relay to a direct path could
+  previously arrive cut short.
+- A direct path that keeps failing early is struck and cooled down, and the
+  link uses WebRTC meanwhile instead of redialling in a loop.
+
+### Slow and lossy paths
+- On a lossy WebRTC path, retransmission timers back off to at most 3
+  seconds, round-trip estimates no longer count retransmitted data, and the
+  send buffer accounting cannot lose a low-water signal. A link at high
+  packet loss now slows down instead of going silent for tens of seconds.
+- A writer waiting for room on a busy WebRTC channel no longer stalls when
+  the room appears without a signal, which could hang an exec reply.
+- A served exec ending no longer writes to disk on the link's own thread,
+  so a slow disk does not delay the last output of other sessions.
+
+### Joining and access
+- A join with a key that no reachable device holds gives up within its
+  stated time and says so, and names the device that holds the key when it
+  was seen but could not be reached.
+- Pairing over a forced WebRTC fallback on macOS keeps the messages that
+  arrive before the pairing is confirmed, instead of dropping them.
+- After the members agree on the access state, gossip sends only what
+  changed.
+- Traffic is counted under the sending device's key, so a device's own
+  traffic is never mistaken for an outsider's when its link is renamed.
+
 ## [0.9.7] - 2026-12-25
 
 ### Links on slow and busy paths
