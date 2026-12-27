@@ -750,9 +750,18 @@ impl Link {
     /// `shown()` stays as it is because last-seen and overlay naming key on
     /// it, and an unproven hypothesis must not touch a device record.
     pub fn label(&self) -> &str {
+        // The fleet binding's name ("fleet: unverified") is a placeholder
+        // for the rendezvous secret, never a device's name: a direct fleet
+        // link announced itself with it ("✓ fleet: unverified") and was
+        // never named after its hello. The roster name stands until a
+        // verified name replaces it.
         self.verified_name
             .as_deref()
-            .or(self.expected_secret.as_ref().map(|(n, _)| n.as_str()))
+            .or(self
+                .expected_secret
+                .as_ref()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| !direct::is_fleet_binding(n)))
             .or(self.lan_binding.as_ref().map(|b| b.name.as_str()))
             .unwrap_or(&self.name)
     }
