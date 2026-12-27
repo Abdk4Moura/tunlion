@@ -13861,3 +13861,21 @@ async fn an_open_keyless_link_is_proving_for_access_sync() {
     assert!(crate::access_gate::peer_device_key(&conn.links[pid]).is_some(), "keyed");
     assert!(crate::conn::access_sync_proving_until(&conn, pid, now).is_none(), "proven: asked at once");
 }
+
+/// A direct fleet link is named by the peer, never by the fleet binding's
+/// placeholder: before its hello verifies it reads as its roster name, after
+/// as its verified name. Announced with the placeholder, a sibling on direct
+/// QUIC said "✓ fleet: unverified" and never said its own name.
+#[test]
+fn a_direct_fleet_link_is_labelled_by_the_peer_not_the_fleet_placeholder() {
+    let mut l = direct_link("sid-sib", "alpha", "alpha", FakeQuic::flowing());
+    l.name = "alpha".to_string();
+    l.verified_name = None;
+    l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "rv-secret".to_string()));
+    assert_eq!(l.label(), "alpha", "before the hello: the roster name");
+    l.verified_name = Some("alpha-verified".to_string());
+    assert_eq!(l.label(), "alpha-verified", "after the hello: the verified name");
+    let mut paired = direct_link("sid-pair", "laptop", "someone@laptop", FakeQuic::flowing());
+    paired.verified_name = None;
+    assert_eq!(paired.label(), "laptop", "a pairing's binding name is still the petname");
+}
