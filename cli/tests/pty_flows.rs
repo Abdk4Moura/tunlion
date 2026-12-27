@@ -1059,7 +1059,7 @@ fn temporary_shell_pty_io_resize_and_end_teardown_are_scoped_and_never_use_stand
     let code = offer_temporary_shell(&mut host, &exe, &backend.url);
     recipient.send(&format!("\"{exe}\" --server {} join {code}\r", backend.url));
     assert!(recipient.wait_for("being offered access", 90), "HOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
-    assert!(recipient.text().contains("Open a shell on"), "shell scope was not offered:\n{}", tail(&recipient.text()));
+    assert!(recipient.wait_for("Open a shell on", 30), "shell scope was not offered:\n{}", tail(&recipient.text()));
     assert!(!recipient.text().contains(" is now at "), "a service listener appeared for a shell-only scope");
     recipient.send("\r");
     assert!(recipient.wait_for("SHELL · shared terminal", 60), "recipient shell menu missing:\nHOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
