@@ -7302,6 +7302,108 @@ mod tests {
         assert!(e.to_string().contains("corrupt access object log"), "{e}");
     }
 
+
+    /// An owner-signed object whose body this build does not read (the 0.9.7
+    /// join key, its groups stored as names, where 0.9.8 stores group ids).
+    /// Signed over its own encoding, as the old build wrote it.
+    fn legacy_owner_object(phrase: &RecoveryPhrase, kind: &str, body: tunlion_objects::cbor::Value) -> Vec<u8> {
+        use tunlion_objects::cbor::{encode, Value as C};
+        let sk = phrase.signing_key();
+        let mut env = vec![
+            ("v".to_string(), C::Uint(tunlion_objects::VERSION)),
+            ("kind".to_string(), C::Text(kind.into())),
+            ("body".to_string(), body),
+            ("signer".to_string(), sk.public_key().value()),
+        ];
+        let mut signing = tunlion_objects::OBJECT_DOMAIN.to_vec();
+        signing.extend(encode(&C::Map(env.clone())));
+        env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
+        encode(&C::Map(env))
+    }
+
+    fn append_frame(dir: &Path, raw: &[u8]) {
+        let mut f = OpenOptions::new().append(true).open(dir.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+        f.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+        f.write_all(raw).unwrap();
+    }
+
+    /// 0.9.8 on build-1 (2026-12-27): the mesh's log held the CI join key
+    /// written by 0.9.7, `groups: ["ci"]` as text, and the redemptions of it.
+    /// 0.9.8 reads a group as a 16-byte id, refused that one object as
+    /// malformed and with it the whole store, so every reader saw no mesh: no
+    /// names, no fleet, `exec dovm` "no known device". An object this build
+    /// cannot read, of a kind that only grants, is left out (it grants
+    /// nothing here), with what rests on it; the store opens and the log is
+    /// untouched. One that takes authority away, unread, is still corruption,
+    /// so a format change never fails open.
+    #[test]
+    fn an_unreadable_join_key_from_an_older_build_leaves_the_mesh_readable() {
+        use tunlion_objects::cbor::Value as C;
+        let dir = TempDir::new("unreadable-authkey");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, dev) = gen_ed25519();
+        let (ci_kp, ci_dev) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            for o in [
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: dev, until: None, name: None },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            ps.mark_setup_complete_and_activate(&dev).unwrap();
+        }
+        let now = now_utc_secs();
+        let label = mesh_names_in(&dir.0, now);
+        assert_eq!(label.len(), 1, "the mesh label, before the old object");
+
+        // The 0.9.7 join key: this build's AuthKey body with its groups as names.
+        let key_id: KeyId = [7u8; 8];
+        let seed = authkey_seed(&key_id, &[9u8; 16]);
+        let ak_kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let ak_pub: [u8; 32] = ak_kp.public_key().as_ref().try_into().unwrap();
+        let C::Map(mut body) =
+            Object::AuthKey { key_id, public: ak_pub, groups: Vec::new(), uses: None, expires: now + 86_400, ephemeral: true }.body()
+        else {
+            panic!("an object body is a map")
+        };
+        for (k, v) in body.iter_mut() {
+            if k == "groups" {
+                *v = C::Array(vec![C::Text("ci".into())]);
+            }
+        }
+        let old_key = legacy_owner_object(&phrase, "authkey", C::Map(body));
+        assert_eq!(Signed::decode(&old_key).err(), Some(Refusal::Malformed), "this build does not read the old join key");
+        append_frame(&dir.0, &old_key);
+        // A CI box's redemption of it, valid when it was written.
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &ci_dev, 42, 1000)).as_ref().try_into().unwrap();
+        append_frame(&dir.0, &sign_ed(&ci_kp, Object::Redeem { key_id, device: ci_dev, nonce: 42, at: 1000, proof }).encode());
+        let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+
+        let ps = PersistentAccessStore::open(&dir.0).expect("the store opens past an object it cannot read");
+        assert!(ps.is_self_member(&dev), "this device is still in its mesh");
+        assert_eq!(ps.store().of_kind(Kind::AuthKey).count(), 0, "the unread join key grants nothing here");
+        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "nor does a redemption resting on it");
+        drop(ps);
+        assert_eq!(mesh_names_in(&dir.0, now), label, "the mesh names are read as before");
+        assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
+
+        // Denied arm: the 0.9.7 never (`device`, where 0.9.8 has `who`/`on`)
+        // takes authority away, so unread it is corruption, as any refusal.
+        let old_never = legacy_owner_object(
+            &phrase,
+            "never",
+            C::Map(vec![("device".into(), C::Bytes(ci_dev.to_vec())), ("verb".into(), C::Text("shell".into()))]),
+        );
+        assert_eq!(Signed::decode(&old_never).err(), Some(Refusal::Malformed));
+        append_frame(&dir.0, &old_never);
+        let e = PersistentAccessStore::open(&dir.0).err().expect("an unread restriction does not load");
+        assert!(e.to_string().contains("corrupt access object log"), "{e}");
+    }
+
     /// A stored restriction stands even when its signer was added by a
     /// touch-only passkey: owner key D, added by passkey P with a touch
     /// alone, froze device Y; after the upgrade Y is still frozen.
