@@ -35,6 +35,7 @@ DA="$WORK/alpha"
 export TUNLION_SHUTDOWN_GRACE_MS=1500
 
 source "$HERE/lib/fixture.sh"
+source "$HERE/lib/wait_log.sh"
 trap fixture_cleanup EXIT
 KNOWN_RED_ALLOW=()
 
@@ -70,18 +71,21 @@ start_backend
 init_owner "$DA"
 env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/alpha-drop" >"$WORK/up-alpha.log" 2>&1 &
 FIX_PIDS+=($!)
-sleep 3
+wait_log "$WORK/up-alpha.log" 1 "tunlion up" 30 || fixture_die "setup: the owner daemon never came up: $(tail -3 "$WORK/up-alpha.log" | tr '\n' ' ')"
 enroll_delegate bravo
 rm -f "$WORK/bravo/fleet.rv"
 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/bravo-drop" >"$WORK/up-bravo.log" 2>&1 &
 FIX_PIDS+=($!)
 
 say "F1: owner and member, both on defaults, hold a direct-QUIC link"
+# Each daemon logs its DIRECT-CONNECT when a direct link is up, and the
+# owner its verdict when that link to bravo is Up; then the owner's link to
+# bravo, as list-warm reports it, must be that link, not WebRTC.
 got=1
-for _ in $(seq 1 60); do
-  if direct_to "$DA" bravo && grep -q "DIRECT-CONNECT ok" "$WORK/up-alpha.log" && grep -q "DIRECT-CONNECT ok" "$WORK/up-bravo.log"; then got=0; break; fi
-  sleep 1
-done
+if wait_log "$WORK/up-alpha.log" 1 '-> Up .*name="bravo".*route=direct-quic' 60 \
+   && wait_log "$WORK/up-alpha.log" 1 "DIRECT-CONNECT ok" 5 \
+   && wait_log "$WORK/up-bravo.log" 1 "DIRECT-CONNECT ok" 30 \
+   && direct_to "$DA" bravo; then got=0; fi
 if [ "$got" = 0 ]; then
   ok "F1: the owner's link to bravo is direct-quic, direct true, DIRECT-CONNECT on both ends"
 else
@@ -92,6 +96,8 @@ else
 fi
 
 say "F2: reach names the link's carrier"
+wait_log "$WORK/up-alpha.log" 1 "fleet device 'bravo' joined the mesh" 30 \
+  || echo "(the owner never logged bravo joining; reach runs anyway)"
 out=$(env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" reach bravo --json 2>/dev/null | tail -1)
 if "$PYV" -I -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("ok") is True and d["data"].get("carrier") == "quic" else 1)' "$out" 2>/dev/null; then
   ok "F2: reach bravo --json reports carrier quic"
