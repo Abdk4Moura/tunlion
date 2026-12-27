@@ -7561,8 +7561,17 @@ mod tests {
     /// the owner's existing devices: say it in the release notes.
     #[test]
     fn the_last_releases_store_opens() {
-        const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/released-store");
-        let read = |f: &str| fs::read(Path::new(DIR).join(f)).unwrap();
+        // Embedded, not opened by a computed path, so the build knows exactly
+        // which files the test reads.
+        let read = |f: &str| -> Vec<u8> {
+            match f {
+                "keys.json" => include_bytes!("../tests/fixtures/released-store/keys.json").to_vec(),
+                "local.json" => include_bytes!("../tests/fixtures/released-store/local.json").to_vec(),
+                "objects.log" => include_bytes!("../tests/fixtures/released-store/objects.log").to_vec(),
+                "never.tail" => include_bytes!("../tests/fixtures/released-store/never.tail").to_vec(),
+                other => panic!("no fixture file {other}"),
+            }
+        };
         let keys: serde_json::Value = serde_json::from_slice(&read("keys.json")).unwrap();
         assert_eq!(keys["release"], RELEASED, "the fixture is the release the test says");
         let key = |n: &str| -> DeviceKey { hex::decode(keys[n].as_str().unwrap()).unwrap().try_into().unwrap() };

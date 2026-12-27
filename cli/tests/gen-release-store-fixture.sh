@@ -61,8 +61,8 @@ tok=$(phrase | env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" join-key c
 env TUNLION_CONFIG_DIR="$WORK/charlie" "$BIN" set name charlie >/dev/null 2>&1
 env HOME="$WORK/home-charlie" TUNLION_CONFIG_DIR="$WORK/charlie" TUNLION_JOIN_KEY="$tok" "$BIN" --server "$SERVER" up --dir "$WORK/charlie-drop" >"$WORK/up-charlie.log" 2>&1 &
 FIX_PIDS+=($!)
-for _ in $(seq 1 60); do grep -aq redeem "$DA/access/objects.log" 2>/dev/null && break; sleep 1; done
-grep -aq redeem "$DA/access/objects.log" || fixture_die "the owner never held charlie's redemption: $(tail -3 "$WORK/up-charlie.log")"
+wait_log "$DA/access/objects.log" 1 "redeem" 60 \
+  || fixture_die "the owner never held charlie's redemption: $(tail -3 "$WORK/up-charlie.log")"
 
 # Owner changes queue (exit 17) and are confirmed with the phrase.
 access_owner_cmd env TUNLION_CONFIG_DIR="$DA" "$BIN" devices rename bravo bravo-two --yes \
