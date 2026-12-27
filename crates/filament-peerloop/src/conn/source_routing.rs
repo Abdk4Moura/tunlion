@@ -473,6 +473,12 @@ impl Conn {
                 if self.closing_ack(&pid, inner.as_ref()) {
                     return None;
                 }
+                // The peer is done with the path this arrived on: it authorizes
+                // nothing and only lets that path close (`note_peer_path_done`).
+                if matches!(inner.as_ref(), Ev::Control(_, v) if v["type"].as_str() == Some(crate::handoff::PATH_DONE)) {
+                    self.note_peer_path_done(&pid, source);
+                    return None;
+                }
                 if self.source_current(&pid, source, inner.as_ref()) {
                     if self.sources.replaying_sources.contains_key(&source) {
                         // The replay tokens were queued behind already-read newer

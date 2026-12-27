@@ -721,7 +721,7 @@ pub async fn handle_warm_open(
         conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
     // Reuse the SAME per-peer mux the event loop routes inbound L2 frames to.
-    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
+    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log).await;
     let tx = tx.clone();
     let log = conn.log.clone();
     // SELF-HEALING warm-reuse: VERIFY the held link still delivers BEFORE committing
@@ -794,7 +794,7 @@ pub async fn handle_warm_stream(
         return;
     };
     log_warm_pick(conn, &peer, &pid);
-    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
+    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log).await;
     let tx = tx.clone();
     let log = conn.log.clone();
     tokio::spawn(async move {
@@ -896,7 +896,7 @@ pub async fn handle_warm_pty(
         crate::conn::hold_or_answer_miss(conn, req, "warm-pty", "no warm link to that peer").await;
         return;
     };
-    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log);
+    let mux = crate::l2::mux_for_link(l2_muxes, &pid, &t, conn.host.clone(), &conn.log).await;
     let warm_ptys = warm_ptys.clone();
     let tx = tx.clone();
     let log = conn.log.clone();

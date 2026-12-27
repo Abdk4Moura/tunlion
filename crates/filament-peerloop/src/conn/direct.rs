@@ -2525,6 +2525,13 @@ impl Conn {
         // follow-up.
         let _existing_generation = self.links.get(pid).map(|l| l.generation).unwrap_or(0);
         let mut retiring = None;
+        // The key this link had proven, kept for the re-proof on the new path
+        // (`ResilienceState::reproving`).
+        let proven_before = self
+            .links
+            .get(pid)
+            .filter(|l| l.identity_binding == BindingStrength::Proven)
+            .and_then(|l| l.identity_device_pub);
         if let Some(existing) = self.links.get_mut(pid) {
             // A new primary attempt owns a new worker epoch. Old workers were
             // authorized only by the replaced primary, so they must neither
@@ -2751,6 +2758,9 @@ impl Conn {
         // Replay anything the standby buffered before adoption. The tags remain,
         // so a second replacement still rejects them at the handler gate.
         if let Some(old) = retiring {
+            if let Some(key) = proven_before {
+                self.resil.reproving.insert(pid.to_string(), (key, generation));
+            }
             self.retire_replaced_path(pid, old, t.clone());
         }
         self.answer_upgrade_handoff(pid, true);

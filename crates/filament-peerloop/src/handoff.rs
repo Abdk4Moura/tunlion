@@ -56,6 +56,11 @@ pub const PATH_PROMOTED: &str = "path-promoted";
 pub const PATH_DECLINED: &str = "path-declined";
 /// The sender stopped waiting for an answer; the receiver must not move.
 pub const PATH_STAY: &str = "path-stay";
+/// This end is done with a replaced path: no session of its rides it and it
+/// sends nothing more on it. Sent on that path, after everything else it
+/// carried. The path closes once both ends have said so
+/// (`Conn::release_retiring_when_quiet`).
+pub const PATH_DONE: &str = "path-done";
 
 pub fn message(kind: &str) -> Value {
     serde_json::json!({ "type": kind, "v": 1 })

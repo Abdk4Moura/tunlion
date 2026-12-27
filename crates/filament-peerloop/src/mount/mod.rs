@@ -93,10 +93,7 @@ pub async fn handle_mount_open(
         return None;
     };
     let caps = mount_proto::mount_caps_for_root(&root_path);
-    let mux = muxes
-        .entry(pid.to_owned())
-        .or_insert_with(|| l2::Mux::new(t.clone(), conn.host.clone()))
-        .clone();
+    let mux = l2::mux_for_link(muxes, pid, &t, conn.host.clone(), &conn.log).await;
     if mux.at_stream_cap().await {
         let _ = t.send_control(&json!({ "type": "l2-close", "sid": sid, "err": "too many streams" })).await;
         return None;

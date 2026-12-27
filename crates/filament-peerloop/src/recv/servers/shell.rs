@@ -524,10 +524,7 @@ pub async fn open_pty(
     let resume = plan.resume;
     let cols = plan.cols;
     let rows = plan.rows;
-    let mux = muxes
-        .entry(pid.clone())
-        .or_insert_with(|| l2::Mux::new(t.clone(), conn.host.clone()))
-        .clone();
+    let mux = l2::mux_for_link(muxes, &pid, &t, conn.host.clone(), &conn.log).await;
     let live_session = backend.get_live(&session_id).await;
     let action = pty_open_action(live_session.is_some(), resume);
     if action == PtyAction::CloseNoSession {

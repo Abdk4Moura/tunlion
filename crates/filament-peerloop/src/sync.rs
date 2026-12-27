@@ -514,10 +514,7 @@ pub async fn admit_sync_open(
 
     // Get-or-create in the CALLER's map: sync shares the one SID namespace and
     // close/ack path with mount, forward, pty and exec.
-    let mux = muxes
-        .entry(pid.to_owned())
-        .or_insert_with(|| Mux::new(t.clone(), conn.host.clone()))
-        .clone();
+    let mux = crate::l2::mux_for_link(muxes, pid, &t, conn.host.clone(), &conn.log).await;
     if mux.at_stream_cap().await {
         return SyncAdmission::Refused(SyncRefusal::new(sid, "too many streams".into(), t));
     }

@@ -2243,6 +2243,8 @@ impl Conn {
                 superseded: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
                 draining: SimHashMap::default(),
+                peer_done_early: SimHashMap::default(),
+                reproving: SimHashMap::default(),
                 deferred_handoff: SimHashSet::default(),
                 warm_standby: net::warm_standby_override().unwrap_or(warm_standby_default),
                 warm_cutover: SimHashSet::default(),

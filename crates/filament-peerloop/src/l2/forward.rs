@@ -238,10 +238,7 @@ pub async fn admit_forward_open(
         // Decided by the proven key, never by a name.
         (cfg.target_allowed)(conn.authenticated_device_key(pid).as_ref(), target_host, port)
     };
-    let mux = muxes
-        .entry(pid.to_owned())
-        .or_insert_with(|| Mux::new(t.clone(), host))
-        .clone();
+    let mux = crate::l2::mux_for_link(muxes, pid, &t, host, &conn.log).await;
     match mux.accept_control(v, allow_nonloopback).await {
         OpenVerdict::Accept {
             sid,

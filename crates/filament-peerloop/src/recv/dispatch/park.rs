@@ -166,8 +166,10 @@ pub async fn park_on_deny(
     let (binding_proven, device_pub, generation) = match conn.link(pid) {
         Some(l) => (
             l.is_proven(),
+            // While a path adopted in place proves again, the hold binds to the
+            // key the replaced path had proven (`Conn::reproving_key`).
             // claimed_key: only an UNPROVEN, known identity parks; the hold is bound to the claim until it is proved.
-            l.claimed_key(),
+            l.claimed_key().or_else(|| conn.reproving_key(pid, l.generation)),
             l.generation,
         ),
         None => (false, None, 0),

@@ -93,7 +93,7 @@ fn an_answer_wait_grows_with_the_links_round_trip() {
 /// transport is replaced by one on `t`; the old one is shut down when its
 /// transport is dead (its streams went with it). The new mux numbers its
 /// streams on from the old one: the peer retires every sid it saw.
-pub fn mux_for_link(
+pub async fn mux_for_link(
     muxes: &mut MuxMap,
     pid: &str,
     t: &Arc<dyn filament_transport::net::Transport>,
@@ -109,10 +109,15 @@ pub fn mux_for_link(
     if let Some(old) = muxes.get(pid) {
         // The peer fences every sid it already saw on this peer id.
         fresh.continue_sids_from(old);
+        // A replaced path that is still open drains: its live sessions stay
+        // on it, reached through the new mux; only new opens move.
+        if old.transport().is_alive() && !old.transport().is_dead() {
+            fresh.inherit(old).await;
+        }
     }
     if let Some(old) = muxes.insert(pid.to_string(), fresh.clone()) {
         log.say(&format!("l2: the mux for {pid} rode a replaced link; opens now ride the live one"));
-        if !old.transport().is_alive() {
+        if !old.transport().is_alive() || old.transport().is_dead() {
             tokio::spawn(async move { old.shutdown_all().await });
         }
     }
@@ -128,7 +133,7 @@ pub fn same_transport(
 }
 
 pub use mux::{
-    ExecCtl, L2_SID_BASE, MAX_STREAMS_PER_LINK, Mux, OpenOutcome, OpenVerdict, PipeItem,
+    ExecCtl, L2_SID_BASE, MAX_STREAMS_PER_LINK, Mux, OpenOutcome, OpenVerdict, PipeItem, streams_ride,
     StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, note_inbound_sid, our_half_sid_opens,
     serve_stream, wire_sid,
 };

@@ -493,10 +493,22 @@ fn spawn_daemon_inner(
     name: &str,
     config_dir: &Path,
 ) -> (Child, Arc<Mutex<Vec<String>>>) {
+    spawn_daemon_with(bin, server, name, config_dir, &[])
+}
+
+/// `spawn_daemon_inner` with extra environment for this one daemon.
+fn spawn_daemon_with(
+    bin: &Path,
+    server: &str,
+    name: &str,
+    config_dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> (Child, Arc<Mutex<Vec<String>>>) {
     std::fs::create_dir_all(config_dir).expect("create config dir");
     let stderr_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log_clone = stderr_log.clone();
     let mut child = Command::new(bin)
+        .envs(extra_env.iter().map(|(k, v)| (*k, *v)))
         .env("TUNLION_CONFIG_DIR", config_dir)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_LOG", "trace")
@@ -1357,6 +1369,72 @@ fn warm_cell_env() -> Vec<(&'static str, String)> {
         ("TUNLION_DIRECT_LOOPBACK_ONLY", std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into())),
         ("TUNLION_L3_USERSPACE", "1".to_string()),
     ]
+}
+
+/// A warm exec placed on the WebRTC link just before the direct upgrade
+/// completes runs to its end. Both daemons hold their authenticated direct
+/// link `TUNLION_TEST_DIRECT_DELAY_MS` before announcing it, so the link comes
+/// up on WebRTC first; B announces 1.5 s before A. The exec is placed in that
+/// window: A is still on WebRTC, while B has moved onto the direct path with
+/// nothing of its own riding WebRTC, so B must still admit the open arriving
+/// on the path it replaced.
+/// A replaced path is closed only once no live session stream of either end
+/// rides it and the peer has said it is done with it.
+///
+/// Capability CI run 51944262866 (and 52077371489 on 394d0e03e): the exec was
+/// placed on WebRTC gen 1, the link was upgraded to direct-quic gen 3 in the
+/// same second, and the exec died "link to 'test-b' died during exec".
+#[cfg(unix)]
+#[test]
+fn a_warm_exec_placed_just_before_the_upgrade_completes_runs_to_its_end() {
+    let mut h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let owned = warm_cell_env();
+    let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    live_pair(&bin, &server, &env, &h.a_dir, &h.b_dir, &format!("upgrade-exec-p{:x}", std::process::id()));
+    h.stop_daemons();
+    access_allow(&bin, &server, &h.b_dir, &h.a_dir, &["shell"]);
+    let (daemon_a, log_a) = spawn_daemon_with(&bin, &server, "test-a", &h.a_dir, &[("TUNLION_TEST_DIRECT_DELAY_MS", "4000")]);
+    h.daemon_a = Some(daemon_a);
+    h.daemon_a_log = log_a;
+    let (daemon_b, log_b) = spawn_daemon_with(&bin, &server, "test-b", &h.b_dir, &[("TUNLION_TEST_DIRECT_DELAY_MS", "2500")]);
+    h.daemon_b = Some(daemon_b);
+    h.daemon_b_log = log_b;
+    assert!(
+        wait_peer_linked(&h.daemon_a_log, "test-b", Duration::from_secs(90)),
+        "A's daemon held no link to 'test-b' within 90s"
+    );
+    let b_moved = wait_for_matching_line(
+        &h.daemon_b_log,
+        |l| l.contains("link verdict new -> ") && l.contains("route=direct-quic"),
+        Duration::from_secs(30),
+    );
+    let a_moved = h.daemon_a_log.lock().unwrap().iter().any(|l| l.contains("link verdict new -> ") && l.contains("route=direct-quic"));
+    assert!(b_moved && !a_moved, "premise: B moved onto the direct path and A not yet (b={b_moved} a={a_moved})");
+
+    let mut exec = Command::new(&bin);
+    exec.envs(env.iter().map(|(k, v)| (*k, *v)))
+        .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        .args(["--server", &server, "exec", "test-b", "--", "/bin/sh", "-c", "sleep 4; echo ran-across-the-upgrade"])
+        .stdin(Stdio::null());
+    let running = spawn_captured(exec).expect("spawn exec");
+    let placed = wait_for_matching_line(
+        &h.daemon_a_log,
+        |l| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("route=webrtc"),
+        Duration::from_secs(30),
+    );
+    assert!(placed, "premise: the exec was placed on the WebRTC path");
+    let out = running.wait_until(Duration::from_secs(90));
+    let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
+    let b_log = h.daemon_b_log.lock().unwrap().join("\n");
+    assert!(
+        matches!(out.outcome, ChildOutcome::ExitedSuccess(_)) && out.stdout.contains("ran-across-the-upgrade"),
+        "the exec placed before the upgrade completed did not run to its end ({:?}):\nstdout:\n{}\nstderr:\n{}\nA daemon log:\n{daemon_log}\nB daemon log:\n{b_log}",
+        out.outcome,
+        out.stdout,
+        out.stderr
+    );
 }
 
 /// `tunlion exec` rides the local daemon's held link: the request crosses the
