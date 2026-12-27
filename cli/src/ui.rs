@@ -2184,7 +2184,7 @@ mod mark_queue_tests {
     /// never in place.
     #[test]
     fn no_latency_mark_is_written_in_place() {
-        let needle = ["eprintln!(\"LAT", "MARK"].concat();
+        let needle = ["eprint", "ln!(\"LAT", "MARK"].concat();
         for (rel, text) in tunlion_source_scan::workspace_sources(&["crates"]) {
             let body = tunlion_source_scan::production(&text);
             assert!(!body.contains(needle.as_str()), "{rel} writes a latency mark in place");
