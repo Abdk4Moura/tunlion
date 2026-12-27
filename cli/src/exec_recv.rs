@@ -43,6 +43,8 @@ static SERVED_GROUPS: std::sync::Mutex<std::collections::BTreeMap<u32, String>> 
 
 #[cfg(feature = "exec-server")]
 fn persist_served_groups(groups: &std::collections::BTreeMap<u32, String>) {
+    #[cfg(test)]
+    PERSISTED_ON.with(|t| t.set(true));
     let path = served_groups_path();
     if groups.is_empty() {
         let _ = std::fs::remove_file(&path);
@@ -90,9 +92,33 @@ impl Drop for ServedGroup {
     fn drop(&mut self) {
         if let Ok(mut g) = SERVED_GROUPS.lock() {
             g.remove(&self.0);
-            persist_served_groups(&g);
+        }
+        // A session ends here on a runtime worker (its serve task), right
+        // after it wrote its last frames. The rewrite is file IO that waits
+        // on the filesystem's journal while the store's fsyncs commit: it
+        // held the worker 300 ms and more, and the link's connection driver,
+        // woken onto that worker by those frames, sent nothing meanwhile (a
+        // warm exec's close reached the caller 350 to 460 ms late on a CI
+        // runner). So it runs on a blocking thread, with the record as it is
+        // then: a later change rewrites it again, in lock order.
+        let rewrite = || {
+            if let Ok(g) = SERVED_GROUPS.lock() {
+                persist_served_groups(&g);
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(rewrite);
+            }
+            Err(_) => rewrite(),
         }
     }
+}
+
+/// Tests: whether this thread rewrote the served-group record.
+#[cfg(all(test, feature = "exec-server"))]
+thread_local! {
+    static PERSISTED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Should a recorded line be killed now? Only a group from THIS boot, and
@@ -394,6 +420,21 @@ impl ExecChild for CliExecChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that ends on the runtime leaves the record's rewrite to a
+    /// blocking thread: the thread that dropped it did no file IO.
+    #[cfg(feature = "exec-server")]
+    #[test]
+    fn a_served_group_ends_without_file_io_on_the_runtime() {
+        let _cfg = crate::tests::scratch_config_dir("served-groups-drop");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let g = ServedGroup(4_000_001, filament_peerloop::served_procs::record_root(u32::MAX));
+            PERSISTED_ON.with(|t| t.set(false));
+            drop(g);
+            assert!(!PERSISTED_ON.with(|t| t.get()), "the session's end rewrote the record on the runtime");
+        });
+    }
 
     /// The startup sweep kills only a group it can still vouch for: this boot,
     /// and a leader pid that was not handed to someone else since.
