@@ -8818,6 +8818,11 @@ mod tests {
     /// only for the write. It is durable at the next batch, and before it, or
     /// the head that counts it, leaves the device. An object that can change
     /// a decision is still durable before its insert returns.
+    /// Not in a simulation build: there every fsync is a no-op
+    /// (`sync_all_sim`) and a batched append is durable at once (no
+    /// history-sync thread; `append_object_log_as`), so neither the batch nor
+    /// a fsync exists to observe.
+    #[cfg(not(feature = "sim"))]
     #[test]
     fn a_history_entry_waits_for_no_fsync_and_leaves_only_once_durable() {
         let dir = TempDir::new("history-batched");
@@ -8949,6 +8954,11 @@ mod tests {
     /// batch. (Each served command's record was fsynced on every device it
     /// reached, under the store's lock; on a CI runner the owner's thread sat
     /// in submit_bio_wait inside a 311 ms IO stall during a warm exec.)
+    /// Not in a simulation build: there every fsync is a no-op
+    /// (`sync_all_sim`) and a batched append is durable at once (no
+    /// history-sync thread; `append_object_log_as`), so neither the batch nor
+    /// a fsync exists to observe.
+    #[cfg(not(feature = "sim"))]
     #[test]
     fn a_peers_history_from_gossip_waits_for_no_fsync() {
         let dir_a = TempDir::new("gossip-hist-a");
