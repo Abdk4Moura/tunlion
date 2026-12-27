@@ -91,6 +91,25 @@ jobs:
           python-version: "3.12"
       - name: Backend deps
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      # The gate tests the resolver integration, so it needs systemd-resolved
+      # in the name-service path. Runners of one image differ here (2026-12-27:
+      # one had neither `resolve` on the hosts line nor the stub resolv.conf),
+      # so the job makes the precondition instead of hoping for it. A runner
+      # where it cannot be made fails here, not in the gate.
+      - name: Put systemd-resolved in the name-service path
+        run: |
+          sudo systemctl start systemd-resolved
+          if ! grep -Eq '^hosts:.*[[:space:]]resolve([[:space:]]|$)' /etc/nsswitch.conf; then
+            sudo sed -i -E 's/^hosts:[[:space:]]*/hosts: resolve [!UNAVAIL=return] /' /etc/nsswitch.conf
+          fi
+          sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+          grep '^hosts:' /etc/nsswitch.conf
+          ls -l /etc/resolv.conf
+          systemctl is-active --quiet systemd-resolved || { echo "::error::systemd-resolved is not running"; exit 1; }
+          if ! grep -Eq '^hosts:.*[[:space:]]resolve([[:space:]]|$)' /etc/nsswitch.conf \
+             && ! cmp -s /etc/resolv.conf /run/systemd/resolve/stub-resolv.conf; then
+            echo "::error::systemd-resolved is still not in the name-service path"; exit 1
+          fi
       - name: Overlay chaos (SIGKILL + live remote child + second address owner)
         run: sudo env "PATH=$PATH" "TUNLION_TEST_VENV=$(command -v python3)" bash cli/tests/overlay-chaos-gates.sh "$PWD/target/debug/tunlion" "$PWD/backend" "$PWD/overlay-chaos-evidence"
       - name: Linux chaos evidence (always)
