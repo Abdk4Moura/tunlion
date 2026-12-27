@@ -52,6 +52,27 @@ pub fn critical(msg: &str) {
     }
 }
 
+/// A test-hooks latency mark line (`LATMARK <us> <pid> <what>`). Default:
+/// stderr, written by the caller. A process that queues its stderr to one
+/// writer thread (the daemon) installs that queue, so a mark never holds its
+/// caller (the event loop, a link's reader) on the log's destination: a log
+/// file waits on the filesystem's journal while the store's fsyncs commit,
+/// and a mark written in place stopped the loop for 50 ms and more
+/// (link-latency L4, a keystroke 162 ms; L3, an exec 287 ms).
+static MARK: OnceLock<LogFn> = OnceLock::new();
+pub fn set_mark(f: LogFn) {
+    let _ = MARK.set(f);
+}
+pub fn mark(line: &str) {
+    match MARK.get() {
+        Some(f) => f(line),
+        None => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        }
+    }
+}
+
 /// Classify a remote IP (private, CGNAT, public, ...). Default: "?".
 pub type IpClassFn = fn(std::net::IpAddr) -> String;
 static IP_CLASS: OnceLock<IpClassFn> = OnceLock::new();

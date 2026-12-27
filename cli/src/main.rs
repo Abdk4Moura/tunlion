@@ -1953,6 +1953,7 @@ fn install_transport_hooks() {
     hooks::set_debug(|m| ui::debug(m));
     hooks::set_say(|m| ui::say(m));
     hooks::set_critical(|m| ui::critical(m));
+    hooks::set_mark(|m| ui::mark_line(m));
     hooks::set_ip_class(|ip| doctor::ip_class(ip));
     hooks::set_iface_for_ip(|ip| doctor::iface_for_ip(ip));
     hooks::set_resolve_iface_name(|addr| {

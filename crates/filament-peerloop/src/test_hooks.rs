@@ -66,7 +66,7 @@ mod on {
             return;
         }
         let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
-        eprintln!("LATMARK {us} {} {what}", std::process::id());
+        filament_transport::hooks::mark(&format!("LATMARK {us} {} {what}", std::process::id()));
     }
     /// How often the loop's store facts are rebuilt with nothing due: the
     /// gate stretches it so a change another process made is seen only if
@@ -242,7 +242,7 @@ mod on {
         let mut last = LAST.lock().unwrap();
         let gap_ms = (*last).map(|at| now.duration_since(at).as_millis()).unwrap_or(0);
         *last = Some(now);
-        eprintln!("LOOP-BEAT gap_ms={gap_ms}");
+        filament_transport::hooks::mark(&format!("LOOP-BEAT gap_ms={gap_ms}"));
     }
 
     /// Real-loop latency gate: hold every WebRTC establish for this many
@@ -389,7 +389,7 @@ mod on {
         static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
         let mut g = SEEN.lock().unwrap();
         if g.get_or_insert_with(Default::default).insert(key.clone()) {
-            eprintln!("STORE-READ-ON-LOOP {key}");
+            filament_transport::hooks::mark(&format!("STORE-READ-ON-LOOP {key}"));
         }
     }
 }
