@@ -1528,7 +1528,7 @@ async fn a_kept_endpoint_closes_with_its_connection() {
             async { dial(&theirs).await.expect("second dial handshake") },
             async { ours.accept().await.expect("second accept").await.expect("second handshake") },
         );
-        keep_endpoint_alive(ours, &link_ours, "test");
+        keep_endpoint_alive(ours, &link_ours, "test", None);
         drop(link_ours);
         link_theirs.close(0u32.into(), b"dropped");
         let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
@@ -1562,4 +1562,142 @@ fn release_bound_is_the_grace_plus_three_ptos() {
     // The constants the rule is built from.
     assert_eq!(DROP_CLOSE_GRACE, ms(2000));
     assert_eq!(INITIAL_RTT, ms(333));
+}
+
+/// The loop can read a closed connection and end its link before the reader
+/// task has stamped the loss (direct-flap F1 on f89821ccd: the verdict closed
+/// the link 2 ms ahead of the reader's "idle-timed out"). How the path ended
+/// is then read from the connection's own close reason: a lost path is a
+/// loss whichever of the two looked first; a close either end chose is not.
+#[test]
+fn a_lost_path_reads_as_lost_before_the_reader_has_run() {
+    use quinn::ConnectionError as E;
+    assert!(close_is_path_loss(&E::TimedOut), "an idle timeout is a lost path");
+    assert!(close_is_path_loss(&E::Reset), "a reset is a lost path");
+    assert!(!close_is_path_loss(&E::LocallyClosed), "our own close is chosen");
+    let app = quinn::ApplicationClose { error_code: quinn::VarInt::from_u32(0), reason: Default::default() };
+    assert!(!close_is_path_loss(&E::ApplicationClosed(app)), "the peer's close is chosen");
+    let life = path_life_at(1_000, 0, 5_002);
+    assert_eq!((life.lived_ms, life.lost), (4_002, false), "not stamped, not lost");
+    let life = path_life_at(1_000, 5_000, 9_000);
+    assert_eq!((life.lived_ms, life.lost), (4_000, true), "stamped at the loss: lived to it");
+}
+
+/// `path_life` asks the connection, as `is_alive` does, before it reads the
+/// reader's stamp: the reader alone was the race.
+#[test]
+fn path_life_reads_the_connections_close_reason() {
+    let src = include_str!("../direct.rs");
+    let at = src.find("fn path_life(&self)").expect("path_life");
+    let body = &src[at..at + src[at..].find("\n    }\n").expect("its end")];
+    assert!(body.contains("self.conn.close_reason()"), "{body}");
+    assert!(body.contains("record_path_end("), "{body}");
+}
+
+/// The far end of a dropped path, before its reader has recorded the loss:
+/// the peer drops the path (the test path drop), the connection here reads
+/// closed, and how the path ended must already say lost. Here the reader is
+/// never started, which is the order direct-flap F1 on f89821ccd met by 2 ms
+/// (the verdict ended the link before the reader stamped the loss) held for
+/// as long as the test looks. Before the fix `path_life` read only the
+/// reader's stamp and said "not lost", so the death struck nothing.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn the_far_end_of_a_dropped_path_reads_lost_before_its_reader_runs() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport_unread("peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, true, None);
+        let t = ours.transport().clone();
+        drop((send_d, recv_d));
+        conn_d.close(TEST_PATH_DROP_CODE.into(), b"test path drop");
+        assert!(within(|| !t.is_alive(), 5_000).await, "the far end never saw the close");
+        let life = t.path_life().expect("a direct link tracks its path");
+        assert!(life.lost, "a path the peer dropped read as a chosen end before the reader ran");
+        assert!(life.lived_ms < 5_000, "lived to the loss, not to now");
+        let again = t.path_life().unwrap();
+        assert!(again.lost, "the loss is recorded once read");
+        drop(ours);
+    })
+    .await
+    .expect("the test did not finish within 20s (a stall must FAIL here)");
+}
+
+/// `connected_pair`, with each end's endpoint: a test that runs the link's
+/// endpoint watcher (`keep_endpoint_alive`) needs the endpoint it closes.
+async fn connected_pair_eps() -> (
+    (quinn::Endpoint, quinn::Connection, SendStream, RecvStream),
+    (quinn::Endpoint, quinn::Connection, SendStream, RecvStream),
+) {
+    let exchange = async {
+        let (dial_ep, _) = bind_endpoint().expect("dialer endpoint");
+        let (acc_ep, acc_port) = bind_endpoint().expect("acceptor endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], acc_port));
+        let dialing = dial_ep.connect(addr, "filament-direct").expect("connect");
+        let tkey = transport_key("t2-secret");
+        let (conn, incoming) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (dial_auth, acc_auth) = tokio::join!(
+            authenticate(&conn, &tkey, true),
+            authenticate(&incoming, &tkey, false),
+        );
+        let (send_d, recv_d) = dial_auth.expect("dialer auth");
+        let (send_a, recv_a) = acc_auth.expect("acceptor auth");
+        ((dial_ep, conn, send_d, recv_d), (acc_ep, incoming, send_a, recv_a))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("connected_pair_eps: the handshake did not complete within 20s")
+}
+
+/// The far end of a dropped path reads it as lost whichever of its readers
+/// looks first. Both orders on one pair each:
+/// - the link's end is read before the endpoint watcher has run (the verdict
+///   ended the link 2 ms before the reader recorded the loss: direct-flap F1
+///   on f89821ccd);
+/// - the endpoint watcher ran first and closed the endpoint, which quinn
+///   reports to every later reader as LocallyClosed, a close this end chose
+///   (the second miss: "lived=4057ms lost=false class=Neutral", no strike).
+/// Before the fix the first order read "not lost"; the second still did with
+/// only the close-reason read, until the watcher recorded the end before
+/// closing the endpoint.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_dropped_path_reads_lost_in_either_order() {
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        for watcher_first in [false, true] {
+            let ((_dial_ep, conn_d, send_d, recv_d), (acc_ep, conn_a, send_a, recv_a)) = connected_pair_eps().await;
+            let lost_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            if watcher_first {
+                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()));
+            }
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let ours = make_transport_unread_with(
+                "peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, true, None, lost_at.clone(),
+            );
+            let t = ours.transport().clone();
+            drop((send_d, recv_d));
+            conn_d.close(TEST_PATH_DROP_CODE.into(), b"test path drop");
+            if watcher_first {
+                // The watcher has closed the endpoint: this connection now
+                // reports our own close to anyone who reads it.
+                assert!(
+                    within(|| matches!(conn_a.close_reason(), Some(quinn::ConnectionError::LocallyClosed)), 5_000).await,
+                    "the watcher never closed the endpoint"
+                );
+            } else {
+                assert!(within(|| !t.is_alive(), 5_000).await, "the far end never saw the close");
+            }
+            let life = t.path_life().expect("a direct link tracks its path");
+            assert!(life.lost, "watcher_first={watcher_first}: a dropped path read as a chosen end");
+            if !watcher_first {
+                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()));
+            }
+            drop(ours);
+        }
+    })
+    .await
+    .expect("the test did not finish within 40s (a stall must FAIL here)");
 }
