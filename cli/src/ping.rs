@@ -454,6 +454,7 @@ pub(crate) fn warm_line(v: &Value) -> String {
         line.push_str(&format!("   {}", ui::paint(Tone::Ok, &verified_mark(name, &crate::device_names::given_names_here()))));
     }
     line.push_str(&format!("   {}", ui::paint(Tone::Brand, "⚡ warm")));
+    line.push_str(&format!(" {}", ui::paint(Tone::Dim, &format!("over {}", Carrier::of(v).words()))));
     line
 }
 
@@ -470,7 +471,39 @@ fn print_warm_verdict(peer: &DeviceAddr, v: &Value) {
     if is_relay(route) {
         crate::render::ping_relay_warn();
     }
-    crate::render::dim_indented(&warm_verdict_line(&peer.shown(), is_relay(route)));
+    crate::render::dim_indented(&warm_verdict_line(&peer.shown(), is_relay(route), Carrier::of(v)));
+}
+
+/// What carries the daemon's link: a direct QUIC connection, or a WebRTC
+/// peer connection. The route says only whether the path is relayed: a WebRTC
+/// link over a host-to-host ICE pair reads "direct over eth0" too, and `reach`
+/// said "warm direct link" for it, so a WebRTC link was taken for a direct-QUIC
+/// one (dovm to the Mac and to build-1 on 0.9.7). Read from the link's own
+/// `direct` flag (`daemon_ctl::handle_list_warm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Carrier {
+    Quic,
+    WebRtc,
+}
+
+impl Carrier {
+    pub(crate) fn of(v: &Value) -> Carrier {
+        if v["direct"].as_bool() == Some(true) { Carrier::Quic } else { Carrier::WebRtc }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Carrier::Quic => "quic",
+            Carrier::WebRtc => "webrtc",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Carrier::Quic => "direct QUIC",
+            Carrier::WebRtc => "WebRTC",
+        }
+    }
 }
 
 /// What a warm link buys, without promising what this device may not do. A
@@ -478,11 +511,11 @@ fn print_warm_verdict(peer: &DeviceAddr, v: &Value) {
 /// are ALLOWED is the peer's grant, which this side does not hold: `reach`
 /// used to say "ssh/pty to beta will be instant" to a device beta then
 /// refused. So the shell verbs are named with their condition.
-fn warm_verdict_line(shown: &str, relayed: bool) -> String {
-    let how = if relayed {
-        "over the relay"
-    } else {
-        "warm direct link"
+fn warm_verdict_line(shown: &str, relayed: bool, carrier: Carrier) -> String {
+    let how = match (relayed, carrier) {
+        (true, _) => "over the relay",
+        (false, Carrier::Quic) => "warm direct link (QUIC)",
+        (false, Carrier::WebRtc) => "warm WebRTC link, peer to peer (not direct QUIC)",
     };
     format!(
         "─ {how}: transfers to {shown} start at once; so do shell, exec and ssh where {shown} has granted this device shell"
@@ -598,6 +631,7 @@ pub(crate) fn reach_json_warm(mut v: Value) -> Value {
     v["verb"] = json!("reach");
     v["warm"] = json!(true);
     v["data"] = env["data"].clone();
+    v["data"]["carrier"] = json!(Carrier::of(&v).label());
     v
 }
 
@@ -795,9 +829,26 @@ mod tests {
     }
 
     /// The warm verdict names the device as shown, never its key.
+    /// A WebRTC link over a host-to-host pair has a non-relayed route ("direct
+    /// over eth0"); `reach` called it a "warm direct link", and the owner read
+    /// a WebRTC link as direct QUIC. The carrier is the link's own flag.
+    #[test]
+    fn reach_names_the_links_carrier_not_only_its_route() {
+        let webrtc = json!({"route": "direct over eth0", "direct": false});
+        let quic = json!({"route": "direct-quic", "direct": true});
+        assert_eq!(super::Carrier::of(&webrtc), super::Carrier::WebRtc);
+        assert_eq!(super::Carrier::of(&quic), super::Carrier::Quic);
+        let line = super::warm_verdict_line("mac", false, super::Carrier::of(&webrtc));
+        assert!(line.contains("WebRTC") && !line.contains("warm direct link"), "{line}");
+        let line = super::warm_verdict_line("mac", false, super::Carrier::of(&quic));
+        assert!(line.contains("warm direct link (QUIC)"), "{line}");
+        assert_eq!(super::reach_json_warm(webrtc)["data"]["carrier"], "webrtc");
+        assert_eq!(super::reach_json_warm(quic)["data"]["carrier"], "quic");
+    }
+
     #[test]
     fn the_warm_verdict_names_the_device() {
-        let line = super::warm_verdict_line("build-1", false);
+        let line = super::warm_verdict_line("build-1", false, super::Carrier::Quic);
         assert!(line.contains("transfers to build-1 start at once"), "{line}");
         assert!(line.contains("where build-1 has granted"), "{line}");
     }
@@ -863,7 +914,7 @@ mod tests {
     #[test]
     fn warm_verdict_never_promises_a_shell_it_was_not_granted() {
         for relayed in [false, true] {
-            let line = warm_verdict_line("beta", relayed);
+            let line = warm_verdict_line("beta", relayed, Carrier::Quic);
             assert!(!line.contains("will be instant"), "{line}");
             assert!(line.contains("where beta has granted this device shell"), "{line}");
         }
