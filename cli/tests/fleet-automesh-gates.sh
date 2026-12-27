@@ -302,48 +302,88 @@ fs_cli 90 as_node erin send "$WORK/u5c.txt" --to bravo; rc=$(fs_rc)
 sleep 2
 if [ "$paired" = 0 ] && [ "$rc" != 0 ] && nowhere u5c.txt; then ok "gateU5c: after the pairing's end erin->bravo is refused (rc=$rc) and lands nowhere"
 else bad "gateU5c: erin->bravo after the pairing's end rc=$rc (paired rc $paired), landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
-# An impostor on the fleet channel: mallory is another owner's device that
-# holds the fleet's rendezvous secret. Its hello does not chain to this owner,
-# so a sibling it meets there refuses it and drops the link (a paired link
-# from another owner is left alone instead: direct-flap and lan-discovery).
-# The hello's certificate is valid for ITS owner, an owner key this mesh's
-# store does not hold, so the refusal is the precise one
-# (recv::fleet::ANOTHER_OWNER_REFUSAL, never re-greeted): it names the key
-# the hello proved on the link, and that key must be mallory's own device key.
+# An impostor on the fleet channel: mallory was a member and was removed. The
+# members derive the fleet secret from their mesh's genesis, and while mallory
+# was a member its daemon wrote that same secret to its fleet.rv; a removed
+# device keeps its file (a non-member derives nothing and leaves it as it
+# was). So mallory holds the exact channel the members meet on: knowing it
+# admits nothing. When it comes back, every sibling that meets it there must
+# evaluate its hello, refuse it as removed, and drop the link.
+u6_siblings="alpha bravo charlie echo"
+u6_log() { if [ "$1" = alpha ]; then echo "$WORK/up.log"; else echo "$WORK/up-$1.log"; fi; }
 mkdir -p "$WORK/mallory" "$WORK/home-mallory" "$WORK/mallory-drop"
-as_node mallory setup --posture files --primary-device --name mallory --phrase-out "$WORK/mallory.rec" --yes >"$WORK/mallory-init.log" 2>&1
-cp "$WORK/bravo/fleet.rv" "$WORK/mallory/fleet.rv" 2>/dev/null
+as_node mallory set name mallory >/dev/null 2>&1
+access_make_device "$DA" "$WORK/mallory" >"$WORK/mallory-member.log" 2>&1 \
+  || bad "gateU6-setup: mallory did not become the owner's device: $(tail -3 "$WORK/mallory-member.log" | tr '\n' ' ')"
 mkey=$(access_key "$WORK/mallory" 2>/dev/null | head -c 16)
 up_node mallory
-u6_refused="fleet-hello from [A-Za-z0-9_-]+ refused: another owner's device \(device $mkey\)"
-if [ -n "$mkey" ] && { wait_log "$WORK/up-bravo.log" "$u6_refused" 40 \
-   || wait_log "$WORK/up-charlie.log" "$u6_refused" 5; }; then
-  who=bravo; grep -qE "$u6_refused" "$WORK/up-bravo.log" || who=charlie
-  mpid=$(grep -oE "$u6_refused" "$WORK/up-$who.log" | head -1 | awk '{print $3}')
-  if grep -qE "fleet pid=$mpid .* step=dropped reason=another-owner .*dev=$mkey" "$WORK/up-$who.log" \
-     && grep -qE "drop_link\($mpid\) ordered by .*control_fleet" "$WORK/up-$who.log" \
-     && ! grep -q "fleet device 'mallory'" "$WORK/up-bravo.log" "$WORK/up-charlie.log" \
-     && ! grep -qE "fleet pid=$mpid .* step=(verified|admitted)" "$WORK/up-bravo.log" "$WORK/up-charlie.log" \
-     && ! grep -q "fleet: device $mkey is enrolled now" "$WORK/up-bravo.log" "$WORK/up-charlie.log"; then
-    ok "gateU6: an impostor's hello on the fleet channel is refused as another owner's device ($mkey) and its link dropped ($who)"
-  else bad "gateU6: the impostor's link to $who was not refused and dropped, or a sibling admitted it"; grep -E "$mpid" "$WORK/up-$who.log" | grep -E "fleet|drop_link" | tail -5; fi
-else bad "gateU6: no sibling evaluated the impostor's hello (mallory's device key: '${mkey:-unread}')"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
-# Refusal is not silence: a daemon that refuses a fleet hello on a link has
-# sent its own hello on that link (same pid, same generation) first, so the
-# other side judges it too. Checked on every daemon that met the impostor.
-refused_unGreeted() { # LOG: the refusals made before this daemon's own hello
+wait_log "$WORK/up-bravo.log" "fleet device 'mallory' joined the mesh" 60 || echo "  (mallory never joined bravo's mesh as a member)"
+u6_rv=$(cat "$WORK/bravo/fleet.rv" 2>/dev/null)
+u6_member_rv=$(cat "$WORK/mallory/fleet.rv" 2>/dev/null)
+# The owner removes mallory; each sibling applies it (and cuts the link it held).
+access_owner_cmd env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" remove mallory --yes \
+  && access_confirm "$DA" >>"$WORK/mallory-member.log" 2>&1 \
+  || bad "gateU6-setup: the owner's removal of mallory failed"
+for n in $u6_siblings; do
+  wait_log "$(u6_log "$n")" "closed the link to 'mallory': frozen or removed in access store" 60 \
+    || echo "  ($n never cut its link to mallory after the removal)"
+done
+kill "$PID_mallory" 2>/dev/null; wait "$PID_mallory" 2>/dev/null
+declare -A u6_from
+for n in $u6_siblings; do u6_from[$n]=$(( $(wc -l < "$(u6_log "$n")") + 1 )); done
+mv "$WORK/up-mallory.log" "$WORK/up-mallory-member.log"
+up_node mallory
+# A sibling refuses mallory by the key it proves on the link: at its identity
+# proof or at its fleet hello, whichever is evaluated first, as cut in the
+# store (the one refusal step, reason device-revoked), and drops the link.
+u6_refused="fleet pid=[^ ]+ .* step=refused reason=device-revoked .*dev=$mkey"
+u6_missing=""; u6_bad=""
+for n in $u6_siblings; do
+  lg=$(u6_log "$n"); tl="$WORK/u6-$n.log"
+  hit=""
+  for _ in $(seq 1 80); do
+    tail -n +"${u6_from[$n]}" "$lg" > "$tl"
+    grep -qE "$u6_refused" "$tl" && { hit=1; break; }
+    sleep 0.5
+  done
+  [ -n "$mkey" ] && [ -n "$hit" ] || { u6_missing="$u6_missing $n"; continue; }
+  mpid=$(grep -oE "$u6_refused" "$tl" | head -1 | sed -E 's/^fleet pid=([^ ]+) .*/\1/')
+  grep -qE "(link closed \(refused: the link was told it is revoked\): pid=$mpid |refused fleet-hello from $mpid: frozen or removed in access store)" "$tl" \
+    && ! grep -qE "fleet pid=$mpid .* step=(verified|admitted)" "$tl" \
+    && ! grep -q "fleet device 'mallory' joined" "$tl" \
+    || u6_bad="$u6_bad $n"
+done
+u6_kept=$(cat "$WORK/mallory/fleet.rv" 2>/dev/null)
+if [ -n "$u6_rv" ] && [ "$u6_member_rv" = "$u6_rv" ] && [ "$u6_kept" = "$u6_rv" ] && [ -z "$u6_missing" ] && [ -z "$u6_bad" ]; then
+  ok "gateU6: a removed member holding the members' own fleet secret is refused as removed ($mkey) and dropped by every sibling ($u6_siblings)"
+else
+  bad "gateU6: removed member with the real fleet secret (member secret is the mesh's: $([ "$u6_member_rv" = "$u6_rv" ] && echo yes || echo no); kept after removal: $([ "$u6_kept" = "$u6_rv" ] && echo yes || echo no); no refusal from:${u6_missing:- none}; refused without the drop, or admitted, by:${u6_bad:- none}; mallory's key: '${mkey:-unread}')"
+  tail -5 "$WORK/up-mallory.log"
+fi
+# Refusal is not silence: every refusal is said to the refused side. A
+# daemon that refuses a fleet hello on a link has sent its own hello on that
+# link (same pid, same generation) first, so the other side judges it too; a
+# refusal of a cut device (at its identity proof, before any hello, or at its
+# hello) tells the link it is revoked.
+# Checked on every daemon that met the impostor.
+refused_unsaid() { # LOG: the refusals that were not said
   awk '/fleet pid=.* step=sent-hello / && !/reason=send-failed/ {
          match($0, /pid=[^ ]+/); p=substr($0, RSTART+4, RLENGTH-4)
          match($0, /gen=[^ ]+/); g=substr($0, RSTART+4, RLENGTH-4); sent[p " " g]=1 }
-       /fleet pid=.* step=dropped / {
+       /link closed \(refused: the link was told it is revoked\): pid=/ {
+         match($0, /pid=[^ ]+/); told[substr($0, RSTART+4, RLENGTH-4)]=1 }
+       /fleet pid=.* step=(dropped|refused) / {
          match($0, /pid=[^ ]+/); p=substr($0, RSTART+4, RLENGTH-4)
          match($0, /gen=[^ ]+/); g=substr($0, RSTART+4, RLENGTH-4)
-         if (!((p " " g) in sent)) print }' "$1"
+         n++; rp[n]=p; rg[n]=g; line[n]=$0 }
+       END { for (i = 1; i <= n; i++) {
+               if (rp[i] in told) continue
+               if (rg[i] == "none" || !((rp[i] " " rg[i]) in sent)) print line[i] } }' "$1"
 }
-u6b_refusals=$(grep -hcE "fleet pid=.* step=dropped " "$WORK/up-mallory.log" "$WORK/up-bravo.log" "$WORK/up-charlie.log" | awk '{s+=$1} END{print s+0}')
-u6b_bad=$(for n in mallory bravo charlie; do refused_unGreeted "$WORK/up-$n.log" | sed "s/^/$n: /"; done)
-if [ "$u6b_refusals" -gt 0 ] && [ -z "$u6b_bad" ]; then ok "gateU6b: every refusal of a fleet hello came after the refuser's own hello on that link ($u6b_refusals refusals)"
-else bad "gateU6b: a fleet hello was refused before the refuser greeted ($u6b_refusals refusals)"; printf '%s\n' "$u6b_bad" | head -5; fi
+u6b_refusals=$(grep -hcE "fleet pid=.* step=(dropped|refused) " "$WORK/up-mallory.log" "$WORK/up.log" "$WORK/up-bravo.log" "$WORK/up-charlie.log" "$WORK/up-echo.log" | awk '{s+=$1} END{print s+0}')
+u6b_bad=$(for n in mallory alpha bravo charlie echo; do refused_unsaid "$(u6_log "$n")" | sed "s/^/$n: /"; done)
+if [ "$u6b_refusals" -gt 0 ] && [ -z "$u6b_bad" ]; then ok "gateU6b: every refusal was said to the refused side: after the refuser's own hello on that link, or by telling the link it is revoked ($u6b_refusals refusals)"
+else bad "gateU6b: a refusal was not said to the refused side ($u6b_refusals refusals)"; printf '%s\n' "$u6b_bad" | head -5; fi
 kill "$PID_mallory" 2>/dev/null
 
 # A sibling link adopted onto direct starts its identity over and loses its
