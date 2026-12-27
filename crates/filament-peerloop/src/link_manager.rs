@@ -1490,3 +1490,33 @@ mod path_rank_tests {
         );
     }
 }
+
+
+/// THE decision to attach a verified link's datagram pump: the link answers,
+/// and its transport has no live pump (a new transport, or the same one whose
+/// pump ended). A pump ends when its link goes Down (`l3::link_lost`); a link
+/// can come back Up on the SAME transport (a partition that heals), and then
+/// the transport had not changed, so the old "new transport only" test never
+/// attached it again: the route stayed, nothing read or carried its datagrams,
+/// and the two devices held a live link with no overlay between them (fuzz
+/// seed 1133, root lane: partition a, heal). Pure.
+pub fn l3_pump_due(answering: bool, bound_to_this_transport: bool, pumping: bool) -> bool {
+    answering && !(bound_to_this_transport && pumping)
+}
+
+#[cfg(test)]
+mod l3_pump_guard {
+    /// The datagram pump is attached by one decision (`l3_pump_due`), and the
+    /// rebind asks the mesh whether the link's transport is pumped, not only
+    /// whether the transport is new.
+    #[test]
+    fn the_rebind_attaches_a_pump_by_the_one_decision() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("recv/dispatch/phases/upkeep.rs"));
+        assert_eq!(src.matches("l3_pump_due(").count(), 1, "the rebind asks l3_pump_due");
+        assert!(src.contains(".pumping(&pid,"), "it asks the mesh whether the transport is pumped");
+        assert!(
+            !src.contains(concat!("v.answering() && l3_bound.get(&pid) ", "!= Some(&transport_id)")),
+            "a new transport alone does not decide it"
+        );
+    }
+}
