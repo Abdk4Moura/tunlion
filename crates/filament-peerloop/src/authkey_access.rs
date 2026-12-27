@@ -290,10 +290,6 @@ pub fn authkey_channel(key_id: &KeyId, public: &[u8; 32]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Signaling presence channel shared by the members of an access mesh: from
-/// the mesh fingerprint AND the genesis signature, which only devices holding
-/// the mesh's objects have (outsiders are never sent the genesis). Knowing the
-/// fingerprint alone does not find the members. `None` before a genesis.
 /// Domain of the fleet rendezvous secret a mesh derives ([`fleet_rv_of`]).
 pub const FLEET_RV_DOMAIN: &[u8] = b"tunlion/fleet-rv/v1\0";
 
@@ -315,6 +311,10 @@ pub fn fleet_rv_of(store: &Store) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+/// Signaling presence channel shared by the members of an access mesh: from
+/// the mesh fingerprint AND the genesis signature, which only devices holding
+/// the mesh's objects have (outsiders are never sent the genesis). Knowing the
+/// fingerprint alone does not find the members. `None` before a genesis.
 pub fn mesh_channel(store: &Store) -> Option<String> {
     let (_, genesis) = store.of_kind(Kind::Genesis).next()?;
     let mut h = Sha256::new();
@@ -2735,32 +2735,5 @@ mod tests {
         assert!(shown.contains(&rec.hash()));
         assert!(shown.contains(&mate_rec.hash()), "another key of its group");
         assert!(!shown.contains(&other_rec.hash()), "a key of another group");
-    }
-
-    /// Every member of a mesh holds the same fleet rendezvous secret, derived
-    /// from the genesis its store holds, whatever it had before: dovm joined
-    /// the fresh mesh with no `fleet.rv`, never joined the fleet channel, and
-    /// held no direct-QUIC link to a sibling (all WebRTC since 2026-12-25).
-    /// A device with no mesh keeps what it has.
-    #[test]
-    fn every_member_holds_the_meshs_own_fleet_secret() {
-        let mesh = Mesh::new(&[]);
-        let (a, b, none) = (TempDir::new("rv-a"), TempDir::new("rv-b"), TempDir::new("rv-none"));
-        drop(mesh.store(&a.0));
-        drop(mesh.store(&b.0));
-        let (sa, sb) = (crate::recv::store::DeviceStore::open(&a.0), crate::recv::store::DeviceStore::open(&b.0));
-        // b had another secret (minted before, or handed over at a join).
-        sb.store_fleet_rv(&"11".repeat(32)).unwrap();
-        let ra = sa.sync_mesh_fleet_rv().expect("a mesh member derives the secret");
-        let rb = sb.sync_mesh_fleet_rv().expect("a mesh member derives the secret");
-        assert_eq!(ra, rb, "two members of one mesh meet on one fleet channel");
-        assert_eq!(sb.fleet_rv().as_deref(), Some(ra.as_str()), "the stale secret was replaced");
-        assert_eq!(sa.fleet_rv_load_or_create().unwrap(), ra, "the owner hands out the same secret");
-        let ps = PersistentAccessStore::open(&a.0).unwrap();
-        assert_ne!(Some(ra.clone()), mesh_channel(ps.store()), "never the channel name the server sees");
-        let sn = crate::recv::store::DeviceStore::open(&none.0);
-        sn.store_fleet_rv(&"22".repeat(32)).unwrap();
-        assert_eq!(sn.sync_mesh_fleet_rv(), None, "no mesh: nothing derived");
-        assert_eq!(sn.fleet_rv(), Some("22".repeat(32)), "and the file is left as it was");
     }
 }

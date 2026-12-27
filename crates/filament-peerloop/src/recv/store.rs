@@ -2060,12 +2060,20 @@ impl DeviceStore {
     /// holds the mesh's genesis, written to `fleet.rv` when the file is missing
     /// or holds another value (a random one minted before, or one handed over
     /// at a join). Every member then holds the same secret, whatever path it
-    /// joined by. None without a mesh.
+    /// joined by. None without a mesh, and None unless this device is itself
+    /// an enrolled member (owner proof, not cut): a key-joined device, a
+    /// removed or frozen one, or a box that holds the owner's mesh without
+    /// being enrolled also holds the genesis, but derives nothing here and
+    /// keeps its file as it was. Knowing the channel admits no one either
+    /// way: a link met on it owes a fleet-hello, verified against the store.
     pub fn sync_mesh_fleet_rv(&self) -> Option<String> {
         if !crate::access_store::PersistentAccessStore::has_files(&self.root) {
             return None;
         }
         let ps = crate::access_store::PersistentAccessStore::open_shared(&self.root).ok()?;
+        if !self.this_device_is_member_of(&ps, now_secs()) {
+            return None;
+        }
         let rv = crate::authkey_access::fleet_rv_of(ps.store())?;
         if self.fleet_rv().as_deref() != Some(rv.as_str()) {
             let _ = self.store_fleet_rv(&rv);
