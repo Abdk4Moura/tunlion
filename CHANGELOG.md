@@ -123,6 +123,20 @@ release build failed and nothing was published under it.
 - Invitations through one shared core policy are prepared in #662 and are not
   part of 0.9.4. The existing CLI invitation policy is unchanged.
 
+## [0.9.9] - 2026-12-27
+
+### Do not install 0.9.8
+- 0.9.8 could not open the access store an older build wrote. A device
+  that updated to 0.9.8 refused its whole store, dropped off the mesh and
+  knew none of its devices by name. 0.9.9 opens the store an older build
+  wrote. If you installed 0.9.8, install 0.9.9 over it.
+- A join key made before 0.9.8 is in a shape this build no longer reads,
+  so it and the joins made with it are left out when the store opens. A
+  device that joined with a key made before 0.9.8 must rejoin with a new
+  key.
+- A store that cannot be opened is now read once per change, not by every
+  reader, so a broken store no longer stalls the daemon for seconds.
+
 ## [0.9.8] - 2026-12-27
 
 ### Update every device together
