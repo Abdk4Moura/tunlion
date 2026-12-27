@@ -1587,7 +1587,7 @@ fn a_lost_path_reads_as_lost_before_the_reader_has_run() {
 /// reader's stamp: the reader alone was the race.
 #[test]
 fn path_life_reads_the_connections_close_reason() {
-    let src = include_str!("../direct.rs");
+    let src = tunlion_source_scan::source!("../direct.rs");
     let at = src.find("fn path_life(&self)").expect("path_life");
     let body = &src[at..at + src[at..].find("\n    }\n").expect("its end")];
     assert!(body.contains("self.conn.close_reason()"), "{body}");
