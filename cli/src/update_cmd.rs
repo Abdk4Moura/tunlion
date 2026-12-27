@@ -192,7 +192,8 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| anyhow!("zip entry {i}: {e}"))?;
-            if entry.name().ends_with(inner) {
+            let name = entry.name().map_err(|e| anyhow!("zip entry {i} name: {e}"))?;
+            if name.ends_with(inner) {
                 let mut v = Vec::new();
                 entry.read_to_end(&mut v)?;
                 found = Some(v);
