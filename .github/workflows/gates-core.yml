@@ -301,6 +301,10 @@ jobs:
       # the shard's current result. One fixed name read the first attempt's
       # log on a re-run: upload-artifact will not replace a name, so the
       # re-run's passing shard kept the failed one's log as the verdict.
+      # The shard step never fails (this job judges its log), so "Re-run
+      # failed jobs" does not re-run the unit job and its result is carried
+      # over: a unit flake is cleared only by "Re-run all jobs" or by
+      # re-running the unit job itself.
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -421,6 +425,22 @@ jobs:
           export GATES_ONLY="$(bash tests/gates-shards.sh ids unit)"
           echo "shard unit: gates $GATES_ONLY"
           bash tests/gates.sh --with-relay 2>&1 | tee "$RUNNER_TEMP/gates-unit.log" || true
+
+      # The test sets that exist only under `--features test-hooks`. No other
+      # run turns the feature on for them, and a `#[cfg(feature =
+      # "test-hooks")]` test that is never compiled in looks exactly like one
+      # that passes: on 2026-12-27 the direct-flap pair-level red (both orders
+      # of a dropped path) and all ten phone_ask_pty cases ran nowhere. The
+      # transport's lib tests run whole, not filtered, so a new hooked test is
+      # run the day it lands. capability_harness (Capability CI) and
+      # peer_link_release (fd-limits) already run with the feature.
+      - name: Test sets that need test-hooks
+        if: always()
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          cargo test --profile ci-test --locked -p tunlion-transport --features test-hooks --lib
+          cargo test --profile ci-test --locked -p tunlion --features test-hooks --test phone_ask_pty
 
       - name: Keep the shard log for the ratchet
         if: always()
