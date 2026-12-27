@@ -294,11 +294,18 @@ jobs:
           if [ -n "$bad" ]; then echo "::error::not every gate job passed:$bad"; exit 1; fi
           echo "unit + pairing and direct-flap passed"
 
+      # The unit shard's log is named by the run attempt that ran it
+      # (gates-log-unit-<attempt>). A re-run attempt either runs the shard
+      # again, giving a log of its own, or carries the earlier attempt's
+      # result over; either way the newest log at or below this attempt is
+      # the shard's current result. One fixed name read the first attempt's
+      # log on a re-run: upload-artifact will not replace a name, so the
+      # re-run's passing shard kept the failed one's log as the verdict.
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: gates-log-unit
-          path: ${{ runner.temp }}/unit-log
+          pattern: gates-log-unit-*
+          path: ${{ runner.temp }}/unit-logs
 
       # One log, in suite order, as if the suite had run in one process. A
       # shard with no log is not skipped quietly: its gates get no PASS line,
@@ -308,9 +315,21 @@ jobs:
         shell: bash
         run: |
           : > /tmp/gates.log
+          unit=""
+          for a in $(seq "$GITHUB_RUN_ATTEMPT" -1 1); do
+            if [ -f "$RUNNER_TEMP/unit-logs/gates-log-unit-$a/gates-unit.log" ]; then
+              unit="$RUNNER_TEMP/unit-logs/gates-log-unit-$a/gates-unit.log"
+              echo "unit shard: the log of attempt $a (this is attempt $GITHUB_RUN_ATTEMPT)"
+              break
+            fi
+          done
+          if [ -z "$unit" ]; then
+            echo "::error::no unit shard log for attempt $GITHUB_RUN_ATTEMPT or any earlier one"
+            exit 1
+          fi
           for s in $(bash cli/tests/gates-shards.sh names); do
             f="$RUNNER_TEMP/gates-$s.log"
-            [ "$s" = unit ] && f="$RUNNER_TEMP/unit-log/gates-unit.log"
+            [ "$s" = unit ] && f="$unit"
             if [ -f "$f" ]; then cat "$f" >> /tmp/gates.log; else echo "::error::shard $s produced no log"; fi
           done
           wc -l /tmp/gates.log
@@ -407,7 +426,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gates-log-unit
+          name: gates-log-unit-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gates-unit.log
           if-no-files-found: warn
 
