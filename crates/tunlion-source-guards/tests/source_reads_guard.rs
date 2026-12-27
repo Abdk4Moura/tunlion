@@ -25,6 +25,11 @@ const NOT_A_SOURCE_SCAN: &[(&str, &str)] = &[
 const NOT_A_SOURCE_READ: &[(&str, &str, &str)] = &[
     ("cli/src/tests.rs", "join(\"Cargo.toml\")", "reads a Cargo manifest, not Rust source"),
     ("cli/src/cli_def.rs", "README.md", "reads the README, not Rust source"),
+    (
+        "crates/filament-peerloop/src/access_store.rs",
+        "Path::new(DIR).join(f)",
+        "reads the released-store fixture (an access log and its local state), not Rust source",
+    ),
 ];
 
 fn workspace_sources() -> Vec<(String, String)> {

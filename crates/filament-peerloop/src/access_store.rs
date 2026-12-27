@@ -5288,7 +5288,12 @@ impl PersistentAccessStore {
                 return Ok(held);
             }
         }
-        type Entry = (SharedFingerprint, Arc<PersistentAccessStore>, u64);
+        // What the files said at a fingerprint: the store, or its refusal. A
+        // refusal is held as an answer too, so a store that does not open is
+        // read once per state of its files, not once per reader (each read
+        // verifies the whole log: on build-1, 0.7 s, for every hello, every
+        // dial plan entry and every pass of the loop).
+        type Entry = (SharedFingerprint, std::result::Result<Arc<PersistentAccessStore>, String>, u64);
         static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = std::sync::Mutex::new(None);
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now_tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5296,12 +5301,12 @@ impl PersistentAccessStore {
         let mut cached: Option<Arc<PersistentAccessStore>> = None;
         {
             let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((seen, ps, used)) = guard.as_mut().and_then(|m| m.get_mut(config_dir)) {
+            if let Some((seen, held, used)) = guard.as_mut().and_then(|m| m.get_mut(config_dir)) {
                 if *seen == print {
                     *used = now_tick;
-                    return Ok(ps.clone());
+                    return held.clone().map_err(|e| anyhow!(e));
                 }
-                cached = Some(ps.clone());
+                cached = held.as_ref().ok().cloned();
             }
         }
         // Read after the fingerprint: a write between the two is read here and
@@ -5309,9 +5314,15 @@ impl PersistentAccessStore {
         // process already verified is brought forward (only what was appended
         // is verified); only a first read, or a refresh the files refuse,
         // opens and verifies the whole log.
-        let ps = match cached.and_then(|old| old.refreshed().ok()) {
-            Some(fresh) => Arc::new(fresh),
-            None => Arc::new(Self::open(config_dir)?),
+        let read = match cached.and_then(|old| old.refreshed().ok()) {
+            Some(fresh) => Ok(Arc::new(fresh)),
+            // A lock not taken by its deadline says nothing of the files: it
+            // is never held as their answer.
+            None => match Self::open(config_dir) {
+                Ok(ps) => Ok(Arc::new(ps)),
+                Err(e) if is_busy(&e) => return Err(e),
+                Err(e) => Err(format!("{e:#}")),
+            },
         };
         let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(Default::default);
@@ -5322,8 +5333,8 @@ impl PersistentAccessStore {
                 map.remove(&oldest);
             }
         }
-        map.insert(config_dir.to_path_buf(), (print, ps.clone(), now_tick));
-        Ok(ps)
+        map.insert(config_dir.to_path_buf(), (print, read.clone(), now_tick));
+        read.map_err(|e| anyhow!(e))
     }
 
     pub fn open_with_verifier(
@@ -6313,6 +6324,78 @@ fn takes_authority_away(obj: &Object) -> bool {
     }
 }
 
+/// Whether loading this device's own log may leave out a stored object the
+/// store refused with `why`, `kind` being what its envelope names (`None`:
+/// not even the envelope reads), without calling the log corrupt. The ONE
+/// answer for every load (open, reload, refresh, compaction).
+///
+/// Yes only where the object grants and this build cannot read it: its body
+/// is in a format this build does not have (`Malformed`: a 0.9.7 join key
+/// names its groups by text, 0.9.8 by id), or it rests on such an object (a
+/// redemption of that join key: `UnknownAuthKey`, since the log held the key
+/// when the redemption was taken). Leaving out an object that only grants
+/// takes authority away, never adds it, so the store opens on what it reads
+/// instead of not at all (every reader then saw no mesh). Anything else,
+/// and any unread object of a kind that can take authority away, stays
+/// corruption.
+fn left_out_on_load(kind: Option<Kind>, why: Refusal) -> bool {
+    let Some(kind) = kind else { return false };
+    match why {
+        Refusal::Malformed | Refusal::UnknownAuthKey => only_grants(kind),
+        Refusal::NonCanonical
+        | Refusal::Version
+        | Refusal::Signature
+        | Refusal::UnknownSigner
+        | Refusal::SignerNotAllowed
+        | Refusal::RedeemProof
+        | Refusal::BatchCredential => false,
+    }
+}
+
+/// Whether an object of `kind`, whatever its body, can only add authority
+/// or say something of no consequence to a decision: one the store may be
+/// without and decide no more permissively. Every kind is listed, so a new
+/// kind is decided here when it is added.
+fn only_grants(kind: Kind) -> bool {
+    match kind {
+        Kind::Grant
+        | Kind::Exception
+        | Kind::AuthKey
+        | Kind::OwnedKey
+        | Kind::Redeem
+        | Kind::Pair
+        | Kind::Publish
+        | Kind::Link
+        | Kind::Request
+        | Kind::Answer
+        | Kind::History
+        | Kind::OwnerAsk => true,
+        // Membership and names select who a never or a cut reaches (a tag, a
+        // group's name, a device's name), the mesh itself, credentials and
+        // every restriction: without one, a decision could come out wider.
+        Kind::Genesis
+        | Kind::Mesh
+        | Kind::MeshName
+        | Kind::CredAdd
+        | Kind::CredRm
+        | Kind::Enrol
+        | Kind::Rename
+        | Kind::Remove
+        | Kind::Freeze
+        | Kind::Unfreeze
+        | Kind::GroupMake
+        | Kind::GroupRename
+        | Kind::Tag
+        | Kind::Untag
+        | Kind::SvcTag
+        | Kind::Revoke
+        | Kind::Never
+        | Kind::KeyRevoke
+        | Kind::Left
+        | Kind::Batch => false,
+    }
+}
+
 /// Load a store's own log into `store`. A refusal is corruption (the
 /// caller bails), except where the policy changed under the log: an object
 /// whose signature is the signer's but that the verifier's policy no longer
@@ -6350,15 +6433,37 @@ fn load_own_log<B: AsRef<[u8]>>(
         return Ok(0);
     }
     note_verified(raws.len());
-    let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
-    let refused = store.insert_many(&refs, verifier);
-    let Some(first) = refused.first().copied() else { return Ok(0) };
+    let all: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
+    let refused = store.insert_many(&all, verifier);
+    // Objects this build cannot read, and what rests on them, are left out
+    // (`left_out_on_load`); the rest of the load judges what remains.
+    let (unread, refused): (Vec<(usize, Refusal)>, Vec<(usize, Refusal)>) =
+        refused.into_iter().partition(|(i, why)| left_out_on_load(Signed::kind_of(all[*i]), *why));
+    let unread: BTreeSet<usize> = unread.into_iter().map(|(i, _)| i).collect();
+    if !unread.is_empty() {
+        static UNREAD_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !UNREAD_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "warning: {} object(s) in the access log are in a format this build does not read (or rest on one) and \
+                 only grant; they are ignored and kept in the log",
+                unread.len()
+            );
+        }
+    }
+    let Some(first) = refused.first().copied() else { return Ok(unread.len()) };
     let Some(integrity) = verifier.integrity_only() else { return Err(first) };
+    // The integrity check below runs over what remains; indexes stay `all`'s.
+    let kept_idx: Vec<usize> = (0..all.len()).filter(|i| !unread.contains(i)).collect();
+    let refs: Vec<&[u8]> = kept_idx.iter().map(|i| all[*i]).collect();
+    let refused: Vec<(usize, Refusal)> = refused
+        .into_iter()
+        .map(|(i, why)| (kept_idx.binary_search(&i).expect("a refused object not left out is kept"), why))
+        .collect();
     // Every object must still load when only signatures are checked: then
     // each refusal above is the policy's (or rests on an object that is).
     let mut check = Store::new(*store.root());
-    if let Some(bad) = check.insert_many(&refs, integrity.as_ref()).first().copied() {
-        return Err(bad);
+    if let Some((i, why)) = check.insert_many(&refs, integrity.as_ref()).first().copied() {
+        return Err((kept_idx[i], why));
     }
     // A stored restriction stands on its signature alone, and so do the
     // credential declarations its signer rests on (the key that froze a
@@ -6398,7 +6503,7 @@ fn load_own_log<B: AsRef<[u8]>>(
              PIN or fingerprint) and grant something; they are ignored and kept in the log"
         );
     }
-    Ok(ignored)
+    Ok(ignored + unread.len())
 }
 
 fn read_object_log_from(
@@ -7076,6 +7181,31 @@ mod tests {
     /// (same inode, the log only longer) and a rewrite of the local state both
     /// move it, with no wait and no hashing. Twenty appends, each read
     /// straight after, none stale.
+
+    /// A store that does not open is refused once per state of its files,
+    /// never read and verified again by each reader until they change. 0.9.8
+    /// on build-1 (2026-12-27) could not open its store and read and verified
+    /// the whole log (4245 objects) for every reader: 11 times for one
+    /// `tunlion devices` (7.6 s against 0.5 s), a lan dial plan job held the
+    /// store lane 37 s, and the loop went 8.6 s between passes.
+    #[test]
+    fn a_refused_store_is_refused_once_until_its_files_change() {
+        let dir = TempDir::new("shared-refused");
+        PersistentAccessStore::open(dir.0.as_path()).unwrap().set_root([1u8; 32]).unwrap();
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        fs::write(&log, [0u8, 0, 0, 0]).unwrap();
+
+        let before = opens_in_process();
+        let first = PersistentAccessStore::open_shared(dir.0.as_path()).err().expect("a zero-length frame is corrupt");
+        let second = PersistentAccessStore::open_shared(dir.0.as_path()).err().expect("still corrupt");
+        assert_eq!(first.to_string(), second.to_string(), "the same refusal");
+        assert_eq!(opens_in_process() - before, 1, "one read for both refusals");
+
+        fs::write(&log, b"").unwrap();
+        assert!(PersistentAccessStore::open_shared(dir.0.as_path()).is_ok(), "the files changed: read again");
+        assert_eq!(opens_in_process() - before, 2);
+    }
+
     #[test]
     fn a_write_by_another_handle_is_seen_by_the_next_shared_read() {
         let dir = TempDir::new("shared-fresh");
@@ -7300,6 +7430,178 @@ mod tests {
         fs::write(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG), &broken).unwrap();
         let e = PersistentAccessStore::open(dir.0.as_path()).err().expect("a broken signature does not load");
         assert!(e.to_string().contains("corrupt access object log"), "{e}");
+    }
+
+
+    /// An owner-signed object whose body this build does not read (the 0.9.7
+    /// join key, its groups stored as names, where 0.9.8 stores group ids).
+    /// Signed over its own encoding, as the old build wrote it.
+    fn legacy_owner_object(phrase: &RecoveryPhrase, kind: &str, body: tunlion_objects::cbor::Value) -> Vec<u8> {
+        use tunlion_objects::cbor::{encode, Value as C};
+        let sk = phrase.signing_key();
+        let mut env = vec![
+            ("v".to_string(), C::Uint(tunlion_objects::VERSION)),
+            ("kind".to_string(), C::Text(kind.into())),
+            ("body".to_string(), body),
+            ("signer".to_string(), sk.public_key().value()),
+        ];
+        let mut signing = tunlion_objects::OBJECT_DOMAIN.to_vec();
+        signing.extend(encode(&C::Map(env.clone())));
+        env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
+        encode(&C::Map(env))
+    }
+
+    fn append_frame(dir: &Path, raw: &[u8]) {
+        let mut f = OpenOptions::new().append(true).open(dir.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+        f.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+        f.write_all(raw).unwrap();
+    }
+
+    /// 0.9.8 on build-1 (2026-12-27): the mesh's log held the CI join key
+    /// written by 0.9.7, `groups: ["ci"]` as text, and the redemptions of it.
+    /// 0.9.8 reads a group as a 16-byte id, refused that one object as
+    /// malformed and with it the whole store, so every reader saw no mesh: no
+    /// names, no fleet, `exec dovm` "no known device". An object this build
+    /// cannot read, of a kind that only grants, is left out (it grants
+    /// nothing here), with what rests on it; the store opens and the log is
+    /// untouched. One that takes authority away, unread, is still corruption,
+    /// so a format change never fails open.
+    #[test]
+    fn an_unreadable_join_key_from_an_older_build_leaves_the_mesh_readable() {
+        use tunlion_objects::cbor::Value as C;
+        let dir = TempDir::new("unreadable-authkey");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, dev) = gen_ed25519();
+        let (ci_kp, ci_dev) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            for o in [
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: dev, until: None, name: None },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            ps.mark_setup_complete_and_activate(&dev).unwrap();
+        }
+        let now = now_utc_secs();
+        let label = mesh_names_in(&dir.0, now);
+        assert_eq!(label.len(), 1, "the mesh label, before the old object");
+
+        // The 0.9.7 join key: this build's AuthKey body with its groups as names.
+        let key_id: KeyId = [7u8; 8];
+        let seed = authkey_seed(&key_id, &[9u8; 16]);
+        let ak_kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let ak_pub: [u8; 32] = ak_kp.public_key().as_ref().try_into().unwrap();
+        let C::Map(mut body) =
+            Object::AuthKey { key_id, public: ak_pub, groups: Vec::new(), uses: None, expires: now + 86_400, ephemeral: true }.body()
+        else {
+            panic!("an object body is a map")
+        };
+        for (k, v) in body.iter_mut() {
+            if k == "groups" {
+                *v = C::Array(vec![C::Text("ci".into())]);
+            }
+        }
+        let old_key = legacy_owner_object(&phrase, "authkey", C::Map(body));
+        assert_eq!(Signed::decode(&old_key).err(), Some(Refusal::Malformed), "this build does not read the old join key");
+        append_frame(&dir.0, &old_key);
+        // A CI box's redemption of it, valid when it was written.
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &ci_dev, 42, 1000)).as_ref().try_into().unwrap();
+        append_frame(&dir.0, &sign_ed(&ci_kp, Object::Redeem { key_id, device: ci_dev, nonce: 42, at: 1000, proof }).encode());
+        let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+
+        let ps = PersistentAccessStore::open(&dir.0).expect("the store opens past an object it cannot read");
+        assert!(ps.is_self_member(&dev), "this device is still in its mesh");
+        assert_eq!(ps.store().of_kind(Kind::AuthKey).count(), 0, "the unread join key grants nothing here");
+        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "nor does a redemption resting on it");
+        drop(ps);
+        assert_eq!(mesh_names_in(&dir.0, now), label, "the mesh names are read as before");
+        assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
+
+        // Denied arm: the 0.9.7 never (`device`, where 0.9.8 has `who`/`on`)
+        // takes authority away, so unread it is corruption, as any refusal.
+        let old_never = legacy_owner_object(
+            &phrase,
+            "never",
+            C::Map(vec![("device".into(), C::Bytes(ci_dev.to_vec())), ("verb".into(), C::Text("shell".into()))]),
+        );
+        assert_eq!(Signed::decode(&old_never).err(), Some(Refusal::Malformed));
+        append_frame(&dir.0, &old_never);
+        let e = PersistentAccessStore::open(&dir.0).err().expect("an unread restriction does not load");
+        assert!(e.to_string().contains("corrupt access object log"), "{e}");
+    }
+
+
+    /// The release whose store `tests/fixtures/released-store` holds. Bump it
+    /// with the fixture.
+    const RELEASED: &str = "0.9.7";
+
+    /// The access store as the LAST RELEASED binary leaves it opens on this
+    /// build, with its members and names. Nothing else opens a store an older
+    /// binary wrote, so a wire-shape change that leaves the previous
+    /// release's store unreadable passed every gate: 0.9.8 refused 0.9.7's
+    /// join key (its group as text) and with it the whole store, and every
+    /// device saw no mesh.
+    ///
+    /// The fixture is the real binary's output, not shaped bytes: a scratch
+    /// mesh made by `cli/tests/gen-release-store-fixture.sh` (throwaway keys)
+    /// with an owner (alpha), an enrolled member (bravo, renamed `bravo-two`
+    /// by the owner), a join key with the group `ci`, and a device that
+    /// joined with it (charlie). `never.tail` is the frame the owner's
+    /// `never bravo-two shell` appended after that. At each release:
+    ///
+    ///   cli/tests/gen-release-store-fixture.sh <the released tunlion> \
+    ///     crates/filament-peerloop/tests/fixtures/released-store
+    ///
+    /// then set [`RELEASED`] and the expectations below to what that store
+    /// should mean on the new build. A changed expectation is a decision about
+    /// the owner's existing devices: say it in the release notes.
+    #[test]
+    fn the_last_releases_store_opens() {
+        const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/released-store");
+        let read = |f: &str| fs::read(Path::new(DIR).join(f)).unwrap();
+        let keys: serde_json::Value = serde_json::from_slice(&read("keys.json")).unwrap();
+        assert_eq!(keys["release"], RELEASED, "the fixture is the release the test says");
+        let key = |n: &str| -> DeviceKey { hex::decode(keys[n].as_str().unwrap()).unwrap().try_into().unwrap() };
+        let (alpha, bravo, charlie) = (key("alpha"), key("bravo"), key("charlie"));
+        let store_with = |name: &str, log: &[u8]| {
+            let dir = TempDir::new(name);
+            let access = dir.0.join(ACCESS_DIR);
+            fs::create_dir_all(&access).unwrap();
+            fs::write(access.join(OBJECTS_LOG), log).unwrap();
+            fs::write(access.join(LOCAL_FILE), read("local.json")).unwrap();
+            fs::write(access.join(ACTIVE_MARKER), b"v1\n").unwrap();
+            dir
+        };
+        let now = now_utc_secs();
+
+        let dir = store_with("released", &read("objects.log"));
+        let ps = PersistentAccessStore::open(&dir.0).expect("the last release's store opens on this build");
+        let (standing, _) = standings_until(ps.store(), Some(&alpha), ps.local_state(), &[alpha, bravo], now);
+        assert_eq!(standing, [Standing::InMesh, Standing::InMesh], "the owner and its member are in the mesh");
+        let names = owner_given_names(ps.store(), Some(&alpha), ps.local_state(), now);
+        assert_eq!(names.get(&bravo).map(String::as_str), Some("bravo-two"), "the owner's rename stands");
+        assert!(ps.store().of_kind(Kind::Genesis).next().is_some() && ps.store().of_kind(Kind::Mesh).next().is_some());
+        // The rule's known loss (`left_out_on_load`): 0.9.7's join key names
+        // its group as text, which this build does not read, so the key and
+        // charlie's redemption of it are left out. Charlie is no member here.
+        assert_eq!(ps.store().of_kind(Kind::AuthKey).count(), 0, "the 0.9.7 join key is left out");
+        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "and the redemption resting on it");
+        assert!(!ps.is_self_member(&charlie));
+        drop(ps);
+        assert_eq!(mesh_names_in(&dir.0, now).len(), 1, "the mesh label");
+
+        // The known boundary: 0.9.7's never (`device`, where this build has
+        // `who`/`on`) takes authority away, so unread it fails the load, never
+        // opens without it.
+        let mut with_never = read("objects.log");
+        with_never.extend(read("never.tail"));
+        let dir = store_with("released-never", &with_never);
+        let e = PersistentAccessStore::open(&dir.0).err().expect("an unread never does not load");
+        assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{e}");
     }
 
     /// A stored restriction stands even when its signer was added by a
