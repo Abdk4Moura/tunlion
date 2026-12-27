@@ -1296,7 +1296,8 @@ async fn a_parked_frame_goes_when_room_returns_without_the_low_water_event() {
 #[test]
 fn every_bulk_room_wait_is_level_checked() {
     let src = tunlion_source_scan::source!("../net.rs");
-    let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+    let prod = tunlion_source_scan::production(&src);
+    let prod = prod.as_str();
     let waits: Vec<_> = prod.match_indices(".drained.notified()").map(|(i, _)| i).collect();
     let in_fn = |name: &str, at: usize| {
         let start = prod[..at].rfind("fn ").map(|f| &prod[f..]).unwrap_or("");
