@@ -7534,6 +7534,76 @@ mod tests {
         assert!(e.to_string().contains("corrupt access object log"), "{e}");
     }
 
+
+    /// The release whose store `tests/fixtures/released-store` holds. Bump it
+    /// with the fixture.
+    const RELEASED: &str = "0.9.7";
+
+    /// The access store as the LAST RELEASED binary leaves it opens on this
+    /// build, with its members and names. Nothing else opens a store an older
+    /// binary wrote, so a wire-shape change that leaves the previous
+    /// release's store unreadable passed every gate: 0.9.8 refused 0.9.7's
+    /// join key (its group as text) and with it the whole store, and every
+    /// device saw no mesh.
+    ///
+    /// The fixture is the real binary's output, not shaped bytes: a scratch
+    /// mesh made by `cli/tests/gen-release-store-fixture.sh` (throwaway keys)
+    /// with an owner (alpha), an enrolled member (bravo, renamed `bravo-two`
+    /// by the owner), a join key with the group `ci`, and a device that
+    /// joined with it (charlie). `never.tail` is the frame the owner's
+    /// `never bravo-two shell` appended after that. At each release:
+    ///
+    ///   cli/tests/gen-release-store-fixture.sh <the released tunlion> \
+    ///     crates/filament-peerloop/tests/fixtures/released-store
+    ///
+    /// then set [`RELEASED`] and the expectations below to what that store
+    /// should mean on the new build. A changed expectation is a decision about
+    /// the owner's existing devices: say it in the release notes.
+    #[test]
+    fn the_last_releases_store_opens() {
+        const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/released-store");
+        let read = |f: &str| fs::read(Path::new(DIR).join(f)).unwrap();
+        let keys: serde_json::Value = serde_json::from_slice(&read("keys.json")).unwrap();
+        assert_eq!(keys["release"], RELEASED, "the fixture is the release the test says");
+        let key = |n: &str| -> DeviceKey { hex::decode(keys[n].as_str().unwrap()).unwrap().try_into().unwrap() };
+        let (alpha, bravo, charlie) = (key("alpha"), key("bravo"), key("charlie"));
+        let store_with = |name: &str, log: &[u8]| {
+            let dir = TempDir::new(name);
+            let access = dir.0.join(ACCESS_DIR);
+            fs::create_dir_all(&access).unwrap();
+            fs::write(access.join(OBJECTS_LOG), log).unwrap();
+            fs::write(access.join(LOCAL_FILE), read("local.json")).unwrap();
+            fs::write(access.join(ACTIVE_MARKER), b"v1\n").unwrap();
+            dir
+        };
+        let now = now_utc_secs();
+
+        let dir = store_with("released", &read("objects.log"));
+        let ps = PersistentAccessStore::open(&dir.0).expect("the last release's store opens on this build");
+        let (standing, _) = standings_until(ps.store(), Some(&alpha), ps.local_state(), &[alpha, bravo], now);
+        assert_eq!(standing, [Standing::InMesh, Standing::InMesh], "the owner and its member are in the mesh");
+        let names = owner_given_names(ps.store(), Some(&alpha), ps.local_state(), now);
+        assert_eq!(names.get(&bravo).map(String::as_str), Some("bravo-two"), "the owner's rename stands");
+        assert!(ps.store().of_kind(Kind::Genesis).next().is_some() && ps.store().of_kind(Kind::Mesh).next().is_some());
+        // The rule's known loss (`left_out_on_load`): 0.9.7's join key names
+        // its group as text, which this build does not read, so the key and
+        // charlie's redemption of it are left out. Charlie is no member here.
+        assert_eq!(ps.store().of_kind(Kind::AuthKey).count(), 0, "the 0.9.7 join key is left out");
+        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "and the redemption resting on it");
+        assert!(!ps.is_self_member(&charlie));
+        drop(ps);
+        assert_eq!(mesh_names_in(&dir.0, now).len(), 1, "the mesh label");
+
+        // The known boundary: 0.9.7's never (`device`, where this build has
+        // `who`/`on`) takes authority away, so unread it fails the load, never
+        // opens without it.
+        let mut with_never = read("objects.log");
+        with_never.extend(read("never.tail"));
+        let dir = store_with("released-never", &with_never);
+        let e = PersistentAccessStore::open(&dir.0).err().expect("an unread never does not load");
+        assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{e}");
+    }
+
     /// A stored restriction stands even when its signer was added by a
     /// touch-only passkey: owner key D, added by passkey P with a touch
     /// alone, froze device Y; after the upgrade Y is still frozen.
