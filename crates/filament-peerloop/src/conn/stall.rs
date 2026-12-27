@@ -2285,6 +2285,10 @@ impl Conn {
         let to_daemon = l.peer_daemon;
         let p = self.resil.flap_params;
         let mut end = classify_direct_end(life.lived_ms, life.lost, to_daemon, &p);
+        self.log.debug(&format!(
+            "tunlion: direct-flap end peer={pid} lived={}ms lost={} to_daemon={to_daemon} class={end:?} departed={departed}",
+            life.lived_ms, life.lost
+        ));
         if departed && end == DirectEnd::EarlyLoss {
             self.log.debug(&format!(
                 "tunlion: direct-flap peer={pid}: the peer left signaling first, not a strike"

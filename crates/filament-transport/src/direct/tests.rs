@@ -1496,3 +1496,32 @@ fn path_life_reads_the_connections_close_reason() {
     assert!(body.contains("self.conn.close_reason()"), "{body}");
     assert!(body.contains("close_is_path_loss("), "{body}");
 }
+
+/// The far end of a dropped path, before its reader has recorded the loss:
+/// the peer drops the path (the test path drop), the connection here reads
+/// closed, and how the path ended must already say lost. Here the reader is
+/// never started, which is the order direct-flap F1 on f89821ccd met by 2 ms
+/// (the verdict ended the link before the reader stamped the loss) held for
+/// as long as the test looks. Before the fix `path_life` read only the
+/// reader's stamp and said "not lost", so the death struck nothing.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn the_far_end_of_a_dropped_path_reads_lost_before_its_reader_runs() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport_unread("peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, true, None);
+        let t = ours.transport().clone();
+        drop((send_d, recv_d));
+        conn_d.close(TEST_PATH_DROP_CODE.into(), b"test path drop");
+        assert!(within(|| !t.is_alive(), 5_000).await, "the far end never saw the close");
+        let life = t.path_life().expect("a direct link tracks its path");
+        assert!(life.lost, "a path the peer dropped read as a chosen end before the reader ran");
+        assert!(life.lived_ms < 5_000, "lived to the loss, not to now");
+        let again = t.path_life().unwrap();
+        assert!(again.lost, "the loss is recorded once read");
+        drop(ours);
+    })
+    .await
+    .expect("the test did not finish within 20s (a stall must FAIL here)");
+}

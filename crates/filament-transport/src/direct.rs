@@ -183,6 +183,22 @@ fn direct_flaky_upgrade() -> bool {
     std::env::var("TUNLION_TEST_DIRECT_FLAKY").map(|v| v == "1").unwrap_or(false)
 }
 
+/// Test hook (`TUNLION_TEST_DIRECT_LOSS_STAMP_DELAY_MS`): the reader waits
+/// this long before it records a lost path, so the loop's verdict, which
+/// reads the connection's close directly, ends the link first. That is the
+/// order direct-flap F1 met by 2 ms on f89821ccd; here it is the order every
+/// time.
+async fn test_hold_loss_stamp() {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("TUNLION_TEST_DIRECT_LOSS_STAMP_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
 /// #892 DIRECT-FLAP PROOF hook (test-only): `TUNLION_TEST_DIRECT_DIE_AFTER_MS=N`
 /// drops every PRIMARY direct path N ms after it is born, the way a carrier
 /// NAT that only honours the punch drops it: the far end sees the same loss.
@@ -1536,6 +1552,7 @@ fn reader_task(
                 // exec, which a first-time-user test read as a crash.
                 #[cfg(feature = "test-hooks")]
                 if is_test_path_drop(&e) {
+                    test_hold_loss_stamp().await;
                     note_lost();
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
@@ -1546,11 +1563,12 @@ fn reader_task(
                 if is_clean_close(&e) {
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
-                        "l2: link closed cleanly peer={peer_id} primary={primary} frames={frames} ({e})"
+                        "l2: link closed cleanly peer={peer_id} primary={primary} frames={frames} ({e}: {e:?})"
                     ));
                     break;
                 }
                 if is_idle_timeout(&e) {
+                    test_hold_loss_stamp().await;
                     note_lost();
                     dead.store(true, std::sync::atomic::Ordering::Relaxed);
                     crate::hooks::debug(&format!(
@@ -1559,6 +1577,7 @@ fn reader_task(
                     break;
                 }
                 crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} answerer={answerer} read hdr error: {e:?}", peer_id));
+                test_hold_loss_stamp().await;
                 note_lost();
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(hdr)", frames, true);
@@ -1598,6 +1617,7 @@ fn reader_task(
                     break;
                 }
                 crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} read body error kind={} err={e:?}", peer_id, kind));
+                test_hold_loss_stamp().await;
                 note_lost();
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(body)", frames, true);
