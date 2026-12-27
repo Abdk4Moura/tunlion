@@ -953,6 +953,36 @@ mod tests {
     /// when it is written to the TUN, and one that is not written is a drop
     /// with a reason: what a device received and never delivered is visible in
     /// `status --json`, never silent.
+    /// The owner's own Linux peer, met by an upgrade adopted with the fleet
+    /// binding (macOS helper acceptance, run 52107586693): the adoption named
+    /// the link with the binding, so its overlay entry was the placeholder and
+    /// the Mac counted the owner's traffic as `rx["fleet--unverified"]`, which
+    /// the gate read as another device's. Named the one way
+    /// (`conn::peer_name_of_binding`), a fleet-bound link has no name of its
+    /// own until its hello verifies: its entry, and its counters, go by its key.
+    #[test]
+    fn a_fleet_bound_links_traffic_is_counted_under_its_key_never_the_placeholder() {
+        use crate::shell_gate::link_fixture::link;
+        let (_, me) = gen_kp();
+        let (_, owner_peer) = gen_kp();
+        let mut l = link(std::sync::Arc::new(crate::host::NoHost), None, None);
+        l.verified_name = None;
+        l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "rv".to_string()));
+        // What the adoption does with the binding it was dialled by.
+        crate::identity::name_paired_link(&mut l, crate::limits::FLEET_LINK_NAME, "rv", None);
+        assert_eq!(l.verified_name, None, "the fleet binding names no device");
+        let name = crate::mesh::l3_peer_name(l.verified_name.as_deref(), &owner_peer);
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4)], vec![]), &[a(ME4)]);
+        g.peer_up("owner-peer", &name, vec![a(PEER4)], Some(owner_peer));
+        g.received("owner-peer");
+        let rx = g.report()["rx"].clone();
+        let key_name = crate::device_ref::DeviceRef::for_key(&owner_peer, None).key_name;
+        assert!(rx.get(crate::mesh::sanitize_host(crate::limits::FLEET_LINK_NAME).as_str()).is_none(), "{rx}");
+        assert_eq!(rx[key_name.as_str()]["received"], 1, "{rx}");
+    }
+
     #[test]
     fn what_arrives_is_counted_and_what_is_not_written_has_a_reason() {
         let (_, mem) = gen_kp();

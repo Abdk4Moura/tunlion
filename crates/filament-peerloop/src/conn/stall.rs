@@ -1990,10 +1990,11 @@ pub(super) fn retire_replaced_path(
             .roster
             .get(pid)
             .cloned()
-            .unwrap_or_else(|| json!({ "id": pid, "name": known.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| "peer".into()) }));
+            .unwrap_or_else(|| json!({ "id": pid, "name": known.as_ref().and_then(|(n, _)| crate::conn::peer_name_of_binding(n)).unwrap_or("peer") }));
         let name = known
             .as_ref()
-            .map(|(n, _)| n.clone())
+            .and_then(|(n, _)| crate::conn::peer_name_of_binding(n))
+            .map(str::to_string)
             .or_else(|| info["name"].as_str().map(String::from))
             .unwrap_or_else(|| "peer".into());
         let uid = info["uid"].as_str().map(|s| s.to_string());
@@ -2012,7 +2013,10 @@ pub(super) fn retire_replaced_path(
                 worker_sources: SimHashSet::default(),
                 attempts: 0,
                 trusted: upgrade_principal(&carried).0,
-                verified_name: known.as_ref().map(|(n, _)| n.clone()),
+                // The binding names the peer only when it is a pairing's
+                // (`peer_name_of_binding`); an upgrade on the fleet binding
+                // is named by its verified hello, as any fleet link.
+                verified_name: known.as_ref().and_then(|(n, _)| crate::conn::peer_name_of_binding(n)).map(str::to_string),
                 expected_secret: known,
                 lan_binding: None,
                 presence: Presence::Ready,

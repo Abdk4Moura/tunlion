@@ -153,6 +153,11 @@ pub fn record_device_key(
 /// holds none, is dropped with everything derived from it, so resolution
 /// reads the record. A matching key keeps its binding.
 pub fn name_paired_link(link: &mut Link, name: &str, secret: &str, view: Option<&crate::conn::StoreView>) {
+    // The fleet binding names no device: it proves fleet membership only, and
+    // the verified hello names the link (`conn::peer_name_of_binding`).
+    let Some(name) = crate::conn::peer_name_of_binding(name) else {
+        return;
+    };
     link.verified_name = Some(name.to_string());
     let Some(carried) = link.identity_device_pub else {
         return;
