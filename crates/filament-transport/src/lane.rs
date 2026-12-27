@@ -152,6 +152,20 @@ fn ordered_with_a_stream_end(msg_type: &str) -> bool {
     matches!(msg_type, "exec-signal")
 }
 
+/// The lanes a link-wide barrier rides, one copy on each: a message that
+/// says this end sent everything it will on the path (`path-done`) must
+/// follow the data of every lane, not overtake it on the control stream.
+/// Each copy names its lane and how many there are (`lane`, `of`), and the
+/// receiver acts once it has read them all. A link without lanes sends one,
+/// on its one stream. Pure.
+pub fn barrier_lanes(msg_type: &str, lanes: bool) -> &'static [Lane] {
+    if lanes && msg_type == "path-done" {
+        &[Lane::Interactive, Lane::Background, Lane::Bulk]
+    } else {
+        &[]
+    }
+}
+
 /// How long a keystroke may wait behind background bytes already sent.
 ///
 /// Priority orders only the bytes still queued: background bytes already on
@@ -273,6 +287,18 @@ fn a_close_follows_its_streams_data() {
 /// handled the close with no signal queued and ended the tree with SIGHUP: the
 /// remote INT trap never ran (exec-gates gateO, Gate Suite core-a, about one
 /// run in three).
+#[cfg(test)]
+#[test]
+fn a_path_done_follows_every_data_lane_and_one_stream_needs_one() {
+    let on = barrier_lanes("path-done", true);
+    for lane in [Lane::Interactive, Lane::Background, Lane::Bulk] {
+        assert!(on.contains(&lane), "path-done does not follow the {} lane", lane.name());
+    }
+    assert!(!on.contains(&Lane::Control), "the control stream may overtake data");
+    assert!(barrier_lanes("path-done", false).is_empty(), "one stream: the ordinary send");
+    assert!(barrier_lanes("path-promote", true).is_empty());
+}
+
 #[cfg(test)]
 #[test]
 fn a_forwarded_signal_rides_the_lane_of_the_close_that_follows_it() {

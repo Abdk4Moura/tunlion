@@ -13259,8 +13259,53 @@ async fn a_replaced_path_nothing_rides_is_released_at_once() {
     conn.retire_replaced_path("sid-q", link, FakeQuic::live());
     run_for(1).await;
     conn.note_peer_path_done("sid-q", source);
+    conn.note_path_done_acked("sid-q", source);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 1, "a path neither end rides was held past its close grace");
+}
+
+/// The peer's `path-done` comes once per lane of its path, each behind that
+/// lane's data: the path counts as done only when every copy is in. On the
+/// first copy alone the relay was released while a file's last megabytes
+/// were still on its bulk lane (relay-quic-gates U1, run 52099897750).
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_path_done_counts_only_when_every_lanes_copy_is_in() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    let link = retiring_link(old.clone());
+    let source = link.source;
+    conn.retire_replaced_path("sid-l", link, FakeQuic::live());
+    conn.note_peer_path_done_on("sid-l", source, "interactive", 3);
+    conn.note_peer_path_done_on("sid-l", source, "interactive", 3);
+    conn.note_peer_path_done_on("sid-l", source, "background", 3);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released before the bulk lane's copy came");
+    conn.note_peer_path_done_on("sid-l", source, "bulk", 3);
+    conn.note_path_done_acked("sid-l", source);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once every lane's copy came");
+}
+
+/// The peer's own `path-done` is not enough: this end closes the path only
+/// once the peer has also read this end's `path-done`, that is everything
+/// this end sent on the path before it. On the peer's word alone the relay
+/// was closed with this end's last file frames still queued on it
+/// (relay-quic-gates U1: "TRUNCATED (1.9 GiB/1.9 GiB)", send rc=6).
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_is_held_until_the_peer_has_read_our_done() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    let link = retiring_link(old.clone());
+    let source = link.source;
+    conn.retire_replaced_path("sid-k", link, FakeQuic::live());
+    conn.note_peer_path_done("sid-k", source);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 0, "closed before the peer read this end's done");
+    conn.note_path_done_acked("sid-k", source);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "held once the peer read this end's done");
 }
 
 /// Without the peer's word the replaced path is held, since the peer may
@@ -13286,8 +13331,10 @@ async fn a_path_done_that_came_first_is_kept_for_the_drain() {
     let (mut conn, _s, _rx) = test_conn().await;
     let old = FakeQuic::flowing();
     let link = retiring_link(old.clone());
-    conn.note_peer_path_done("sid-e", link.source);
+    let source = link.source;
+    conn.note_peer_path_done("sid-e", source);
     conn.retire_replaced_path("sid-e", link, FakeQuic::live());
+    conn.note_path_done_acked("sid-e", source);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 1, "the peer's early word was lost");
 }
@@ -13304,6 +13351,7 @@ async fn a_replaced_path_a_session_still_rides_is_kept() {
     let source = link.source;
     conn.retire_replaced_path("sid-r", link, FakeQuic::live());
     conn.note_peer_path_done("sid-r", source);
+    conn.note_path_done_acked("sid-r", source);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a session that still rides it");
     drop(session);
@@ -13327,6 +13375,7 @@ async fn a_replaced_path_a_live_mux_stream_rides_is_kept() {
     let source = link.source;
     conn.retire_replaced_path("sid-m", link, FakeQuic::live());
     conn.note_peer_path_done("sid-m", source);
+    conn.note_path_done_acked("sid-m", source);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a live forward/pty/exec stream");
     mux.drop_stream(sid).await;

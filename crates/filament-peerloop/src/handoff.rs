@@ -61,6 +61,9 @@ pub const PATH_STAY: &str = "path-stay";
 /// carried. The path closes once both ends have said so
 /// (`Conn::release_retiring_when_quiet`).
 pub const PATH_DONE: &str = "path-done";
+/// The answer to a `path-done`, on the same path once every copy of it was
+/// read: everything the peer sent there before it has been read.
+pub const PATH_DONE_ACK: &str = "path-done-ack";
 
 pub fn message(kind: &str) -> Value {
     serde_json::json!({ "type": kind, "v": 1 })
