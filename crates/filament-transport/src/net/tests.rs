@@ -1255,3 +1255,63 @@ fn an_oversized_control_message_is_refused_before_it_is_sealed() {
     let err = control_fits(max + 1).unwrap_err().to_string();
     assert!(err.contains("larger than") && err.contains("split it"), "{err}");
 }
+
+/// A parked bulk writer waits on the LEVEL (room in the bulk share), not on
+/// the low-water EDGE alone: the edge can be missed (webrtc-sctp judged it
+/// from a stale amount when a write landed during a release) or never come
+/// (the amount fell below the threshold and stayed there). Here the edge is
+/// never delivered at all: the channel acknowledges both frames within
+/// milliseconds, and the second, parked behind the first, must still go.
+/// Parked on the edge it waited until the no-acknowledgement deadline
+/// declared a healthy channel dead (live on the Mac: eleven `exec -- echo ok`
+/// outputs held for ten minutes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_frame_goes_when_room_returns_without_the_low_water_event() {
+    let (o_raw, a_raw, ticker) = raw_channel_pair().await;
+    // The far end reads everything.
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 256 * 1024];
+        while let Ok((n, _)) = a_raw.read_data_channel(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    // `dc_transport` wires no low-water event: every edge is missed.
+    let (t, _, _) = dc_transport(o_raw, sealed_pair().0);
+    let chunk = vec![7u8; 40 * 1024];
+    t.send_frame(0x8000_0001, 0, &chunk).await.expect("the first frame fits the share");
+    let second = tokio::time::timeout(Duration::from_secs(3), t.send_frame(0x8000_0001, 1, &chunk)).await;
+    reader.abort();
+    ticker.abort();
+    assert!(
+        matches!(second, Ok(Ok(()))),
+        "a frame parked for room stayed parked after the channel drained: {second:?}"
+    );
+}
+
+/// Every wait for bulk room is `wait_for_bulk_room`, which re-reads the level
+/// on a timer as well as on the low-water event: no other code awaits the
+/// drained notification for room (`bounded` awaits it only for death).
+#[test]
+fn every_bulk_room_wait_is_level_checked() {
+    let src = tunlion_source_scan::source!("../net.rs");
+    let prod = tunlion_source_scan::production(&src);
+    let prod = prod.as_str();
+    let waits: Vec<_> = prod.match_indices(".drained.notified()").map(|(i, _)| i).collect();
+    let in_fn = |name: &str, at: usize| {
+        let start = prod[..at].rfind("fn ").map(|f| &prod[f..]).unwrap_or("");
+        start.starts_with(&format!("fn {name}"))
+    };
+    for at in &waits {
+        assert!(
+            in_fn("wait_for_bulk_room", *at) || in_fn("bounded", *at),
+            "a drained-notification wait outside wait_for_bulk_room/bounded: {}",
+            &prod[(*at).saturating_sub(200)..*at + 30]
+        );
+    }
+    let room = &prod[prod.find("async fn wait_for_bulk_room(").expect("wait_for_bulk_room")..];
+    let room = &room[..room.find("\n    }\n").unwrap()];
+    assert!(room.contains("tokio::time::sleep(BULK_ROOM_RECHECK)"), "the room wait re-reads the level on its own timer");
+    assert_eq!(prod.matches("bulk_has_room(").count() - prod.matches("fn bulk_has_room(").count(), 3, "send_frame's check, the room wait, the L3 writer's drop");
+}
