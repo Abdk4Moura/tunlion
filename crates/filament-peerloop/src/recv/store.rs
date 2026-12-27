@@ -2044,12 +2044,33 @@ impl DeviceStore {
     /// The owner's copy, minted on first use. Only a device holding the owner
     /// key calls this; every other device receives it at enrollment.
     pub fn fleet_rv_load_or_create(&self) -> anyhow::Result<String> {
+        if let Some(s) = self.sync_mesh_fleet_rv() {
+            return Ok(s);
+        }
         if let Some(s) = self.fleet_rv() {
             return Ok(s);
         }
         let s = crate::secret::fresh_secret();
         self.store_fleet_rv(&s)?;
         Ok(s)
+    }
+
+    /// The mesh's own fleet rendezvous secret
+    /// ([`crate::authkey_access::fleet_rv_of`]) when this device's access store
+    /// holds the mesh's genesis, written to `fleet.rv` when the file is missing
+    /// or holds another value (a random one minted before, or one handed over
+    /// at a join). Every member then holds the same secret, whatever path it
+    /// joined by. None without a mesh.
+    pub fn sync_mesh_fleet_rv(&self) -> Option<String> {
+        if !crate::access_store::PersistentAccessStore::has_files(&self.root) {
+            return None;
+        }
+        let ps = crate::access_store::PersistentAccessStore::open_shared(&self.root).ok()?;
+        let rv = crate::authkey_access::fleet_rv_of(ps.store())?;
+        if self.fleet_rv().as_deref() != Some(rv.as_str()) {
+            let _ = self.store_fleet_rv(&rv);
+        }
+        Some(rv)
     }
 
     /// Persist a fleet rendezvous secret received at enrollment.
