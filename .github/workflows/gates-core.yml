@@ -454,7 +454,11 @@ jobs:
         if: always()
         env:
           RUST_BACKTRACE: "1"
+        # The sim suites hold the loop on purpose (sim-stall-hold) to test the
+        # budget detector, so they run without the job's loop-budget record,
+        # which is there for the gates' daemons.
         run: |
+          unset TUNLION_TEST_LOOP_BUDGET_RECORD TUNLION_TEST_LOOP_BUDGET_PANIC
           cargo test --profile ci-test --locked -p tunlion-peerloop --features sim,l3 --lib
           cargo test --profile ci-test --locked -p tunlion-peerloop --features sim --test dst_sim
           cargo test --profile ci-test --locked -p tunlion-peerloop --features sim,l3 --test dst_l3
