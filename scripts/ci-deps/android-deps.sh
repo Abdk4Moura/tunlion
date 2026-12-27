@@ -20,7 +20,7 @@ GH="$(mktemp -d "${TMPDIR:-/tmp}/android-deps-gradle.XXXXXX")"
 trap 'rm -rf "$GH"' EXIT
 
 cd "$ROOT"
-decl=$(find android \( -name '*.gradle.kts' -o -name gradle.properties \) -not -path '*/build/*' | LC_ALL=C sort | xargs cat | sha256sum | cut -d' ' -f1)
+decl=$(find android \( -name '*.gradle.kts' -o -name gradle.properties \) -not -path '*/build/*' | LC_ALL=C sort | xargs cat | grep -vE '^[[:space:]]*version(Code|Name)[[:space:]]*=' | sha256sum | cut -d' ' -f1)
 
 cat > "$GH/resolve.init.gradle.kts" <<'EOF'
 allprojects {

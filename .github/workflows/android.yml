@@ -741,13 +741,15 @@ jobs:
         env:
           CI_DEPS: https://github.com/${{ github.repository }}/releases/download/ci-deps-android-1
           # sha256 of the files that declare the Android build's dependencies,
-          # as scripts/ci-deps/android-deps.sh computes it.
-          DECL_SHA256: f92bb93070089fa28fc8273581a3b4e493250b25178c947f342013af331fb349
+          # as scripts/ci-deps/android-deps.sh computes it. The app's
+          # versionCode and versionName lines are left out: a release bump
+          # changes no dependency.
+          DECL_SHA256: 437749bedee5585b94f7f23a8407799a095f1c9da1fc0856c83ddd4f6c90c5a8
           MODULES_SHA256: 9c77304348bba7edd18850f68fc31ca35eeeb91086d1dfd24d67b43401116908
           ROBOLECTRIC: 4.14.1
         run: |
           set -euo pipefail
-          decl=$(find android \( -name '*.gradle.kts' -o -name gradle.properties \) -not -path '*/build/*' | LC_ALL=C sort | xargs cat | sha256sum | cut -d' ' -f1)
+          decl=$(find android \( -name '*.gradle.kts' -o -name gradle.properties \) -not -path '*/build/*' | LC_ALL=C sort | xargs cat | grep -vE '^[[:space:]]*version(Code|Name)[[:space:]]*=' | sha256sum | cut -d' ' -f1)
           [ "$decl" = "$DECL_SHA256" ] || { echo "::error::the Android build's dependency files changed ($decl, the published set is for $DECL_SHA256): run scripts/ci-deps/android-deps.sh, publish its files as a new ci-deps release and update the pins here"; exit 1; }
           have=$(grep -oE 'org\.robolectric:robolectric:[0-9.]+' android/app/build.gradle.kts | cut -d: -f3)
           [ "$have" = "$ROBOLECTRIC" ] || { echo "::error::Robolectric is $have, the published jars are for $ROBOLECTRIC: update the set and the pins"; exit 1; }
