@@ -1032,3 +1032,14 @@ fn an_access_sync_reply_waits_for_a_proving_link() {
     assert!(before.contains("crate::conn::access_sync_proving_until(conn, pid, now)"), "{before}");
     assert!(text.contains("w.note_proofs("), "the proving links are never resolved");
 }
+
+/// The daemon derives the mesh's fleet secret before it builds its first
+/// subscription from it: a daemon that subscribed without the fleet channel
+/// never met a sibling there and never dialled one direct.
+#[test]
+fn the_fleet_secret_is_synced_before_the_first_subscription() {
+    let text = super::source::production();
+    let sync = text.find(".sync_mesh_fleet_rv()").expect("the daemon syncs the mesh's fleet secret");
+    let sub = text.find("sess.channels = crate::session::subscription_order(").expect("the first subscription");
+    assert!(sync < sub, "the fleet secret is synced after the subscription is built");
+}

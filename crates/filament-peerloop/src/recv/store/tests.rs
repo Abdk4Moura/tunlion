@@ -1249,6 +1249,74 @@ mod sibling_mesh_standing {
         Joined { root, store, owner, sib, phrase }
     }
 
+    /// The device at `root` in `j`'s mesh, under its own key `me`, enrolled
+    /// or not: the same signed objects (the same genesis) on another device.
+    fn same_mesh(j: &Joined, tag: &str, me: [u8; 32], enrolled: bool) -> DeviceStore {
+        let root = unique(tag);
+        let store = DeviceStore::open(&root);
+        let cert = DeviceCert::certify_with(&j.owner, me, now_secs(), 3600).unwrap();
+        store.write_local_device_cert_record(&json!({"label": "me", "cert": cert.to_json()})).unwrap();
+        let pk = j.phrase.signing_key().public_key();
+        let mut ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
+        ps.set_root(owner_fingerprint(&pk)).unwrap();
+        let src = crate::access_store::PersistentAccessStore::open_shared(&j.root).unwrap();
+        // The genesis first: every other object is checked against its signer.
+        let mut objs: Vec<_> = src.store().iter().map(|(_, s)| s.clone()).collect();
+        objs.sort_by_key(|s| !matches!(s.object, Object::Genesis { .. }));
+        for s in &objs {
+            ps.insert_signed(s).unwrap();
+        }
+        if !enrolled {
+            assert!(src.store().iter().all(|(_, s)| !matches!(&s.object, Object::Enrol { device, .. } if *device == me)));
+        }
+        // Only a store that enrols this device activates; one that does not
+        // still holds the mesh (and its genesis) on disk.
+        if enrolled {
+            ps.mark_setup_complete_and_activate(&me).unwrap();
+        }
+        store
+    }
+
+    /// The fleet secret is the mesh's own: every enrolled member derives the
+    /// same one from the genesis and replaces whatever file it held, so all
+    /// meet on one fleet channel. Only an enrolled member: a device holding
+    /// the genesis without being enrolled (a key joiner, a box that took the
+    /// owner's mesh) or one the owner removed derives nothing and keeps its
+    /// file. Admission never rests on it (the fleet-hello is verified against
+    /// the store, `verified_hello`).
+    #[test]
+    fn every_enrolled_member_holds_the_meshs_own_fleet_secret() {
+        let j = joined("fleet-rv");
+        let sib = same_mesh(&j, "fleet-rv-sib", j.sib, true);
+        sib.store_fleet_rv(&"11".repeat(32)).unwrap();
+        let mine = j.store.sync_mesh_fleet_rv().expect("an enrolled member derives the secret");
+        let theirs = sib.sync_mesh_fleet_rv().expect("an enrolled member derives the secret");
+        assert_eq!(mine, theirs, "two members of one mesh meet on one fleet channel");
+        assert_eq!(sib.fleet_rv().as_deref(), Some(mine.as_str()), "the stale secret was replaced");
+        assert_eq!(j.store.fleet_rv_load_or_create().unwrap(), mine, "the owner hands out the same secret");
+        let ps = crate::access_store::PersistentAccessStore::open_shared(&j.root).unwrap();
+        assert_ne!(Some(mine.clone()), crate::authkey_access::mesh_channel(ps.store()), "never the channel name the server sees");
+        drop(ps);
+
+        let outsider = same_mesh(&j, "fleet-rv-out", [9u8; 32], false);
+        outsider.store_fleet_rv(&"22".repeat(32)).unwrap();
+        assert_eq!(outsider.sync_mesh_fleet_rv(), None, "holding the genesis without enrolment derives nothing");
+        assert_eq!(outsider.fleet_rv(), Some("22".repeat(32)), "and its file is left as it was");
+
+        let mut sps = crate::access_store::PersistentAccessStore::open(sib.root()).unwrap();
+        sps.insert_signed(&sign(&j.phrase, Object::Remove { device: j.sib })).unwrap();
+        drop(sps);
+        assert_eq!(sib.sync_mesh_fleet_rv(), None, "a removed member derives nothing");
+
+        let none = DeviceStore::open(unique("fleet-rv-none"));
+        none.store_fleet_rv(&"33".repeat(32)).unwrap();
+        assert_eq!(none.sync_mesh_fleet_rv(), None, "no mesh: nothing derived");
+        assert_eq!(none.fleet_rv(), Some("33".repeat(32)));
+        for r in [&j.root, sib.root(), outsider.root(), none.root()] {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
     fn remove_sibling(j: &Joined) {
         let mut ps = crate::access_store::PersistentAccessStore::open(&j.root).unwrap();
         ps.insert_signed(&sign(&j.phrase, Object::Remove { device: j.sib })).unwrap();
