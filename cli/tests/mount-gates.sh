@@ -26,7 +26,7 @@ source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8098
 SERVER="http://127.0.0.1:$PORT"
-PYV="${TUNLION_TEST_VENV:-/root/filament-bench/venv/bin/python}"
+PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d /tmp/wt-mount-gates.XXXXXX)"
 
 PASS=0; FAIL=0; FAILED=""
@@ -49,7 +49,7 @@ trap cleanup EXIT
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
 [ -e /dev/fuse ] || { echo "no /dev/fuse on this host"; exit 2; }
 command -v fusermount3 >/dev/null || command -v fusermount >/dev/null || { echo "no fusermount"; exit 2; }
-[ -x "$PYV" ] || { echo "no python venv at $PYV (set TUNLION_TEST_VENV)"; exit 2; }
+command -v "$PYV" >/dev/null || { echo "no python at $PYV (set TUNLION_TEST_VENV)"; exit 2; }
 
 # --- own fixture backend on 8098 (kill only our own listeners on 8098) ---
 for pid in $(ss -tlnp 2>/dev/null | grep ":$PORT " | grep -oP 'pid=\K[0-9]+' | sort -u); do kill "$pid" 2>/dev/null; done
