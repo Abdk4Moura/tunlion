@@ -190,8 +190,9 @@ jobs:
       # PR, and those entries were what pushed the repo past its 10 GB cache
       # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (deps + fingerprints)
+        id: target_cache_1
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/release/.fingerprint/
@@ -799,6 +800,16 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/release/.fingerprint/
+            target/release/deps/
+            target/release/build/
+            target/release/libtunlion_cli*
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   # Security gate: confirm capability_harness is ABSENT in release builds.
   # The test-hooks feature enables signaling-bypass paths; a release binary

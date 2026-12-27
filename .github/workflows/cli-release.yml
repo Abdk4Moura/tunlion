@@ -214,7 +214,8 @@ jobs:
             cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
           fi
           command -v cargo-ndk
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/registry
@@ -240,6 +241,15 @@ jobs:
           name: android-release-core-${{ matrix.target }}
           path: out/libtunlion_core.so
           if-no-files-found: error
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   android-bindings:
     name: android kotlin bindings
@@ -251,7 +261,8 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_2
         with:
           path: |
             ~/.cargo/registry
@@ -273,6 +284,15 @@ jobs:
           name: android-release-kotlin
           path: crates/tunlion-core/kotlin
           if-no-files-found: error
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_2.outcome == 'success' && steps.target_cache_2.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_2.outputs.cache-primary-key }}
 
   android-release:
     name: android release APK

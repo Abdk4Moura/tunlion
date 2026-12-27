@@ -20,7 +20,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/registry
@@ -39,3 +40,12 @@ jobs:
         with:
           name: dns-resolver-evidence
           path: dns-evidence
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}

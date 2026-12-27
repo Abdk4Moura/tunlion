@@ -77,7 +77,8 @@ jobs:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/registry
@@ -88,6 +89,15 @@ jobs:
       - run: cargo build --locked --profile fuzz -p tunlion --bin tunlion
       - uses: actions/upload-artifact@v4
         with: {name: tunlion-bin, path: target/fuzz/tunlion, retention-days: 3}
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   # The previous build: what the owner's fleet runs before the upgrade, the one
   # commit proofs/rulebook/PREVIOUS_BUILD records (why it is not main: see there).
@@ -108,7 +118,8 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - run: git checkout --detach "${{ steps.ref.outputs.ref }}"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_2
         with:
           path: |
             ~/.cargo/registry
@@ -118,6 +129,15 @@ jobs:
       - run: cargo build --locked --profile fuzz -p tunlion --bin tunlion
       - uses: actions/upload-artifact@v4
         with: {name: tunlion-prev-bin, path: target/fuzz/tunlion, retention-days: 3}
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_2.outcome == 'success' && steps.target_cache_2.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_2.outputs.cache-primary-key }}
 
   # Three lanes: the two ways the product runs a kernel TUN (root; an unprivileged
   # user holding an ambient CAP_NET_ADMIN, as the system unit gives it), and the
@@ -172,7 +192,8 @@ jobs:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_3
         with:
           path: |
             ~/.cargo/registry
@@ -191,6 +212,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: sim-fuzz, path: mesh-out}
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_3.outcome == 'success' && steps.target_cache_3.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_3.outputs.cache-primary-key }}
 
   dst-link-fuzz:
     runs-on: ubuntu-latest
@@ -199,7 +229,8 @@ jobs:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_4
         with:
           path: |
             ~/.cargo/registry
@@ -218,6 +249,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: dst-link-fuzz, path: mesh-out}
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_4.outcome == 'success' && steps.target_cache_4.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_4.outputs.cache-primary-key }}
 
   gate:
     needs: [journeys, fuzz, sim-fuzz, dst-link-fuzz]

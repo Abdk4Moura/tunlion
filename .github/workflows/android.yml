@@ -267,7 +267,8 @@ jobs:
             cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
           fi
           command -v cargo-ndk
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/registry
@@ -333,6 +334,15 @@ jobs:
           name: tunlion-${{ matrix.target }}
           path: out/tunlion
           if-no-files-found: error
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   # The library the app calls, built ONCE per ABI for every consumer: the Core
   # FFI acceptance APK (x86_64) and the native app (both ABIs). Both halves need
@@ -367,7 +377,8 @@ jobs:
             cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
           fi
           command -v cargo-ndk
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_2
         with:
           path: |
             ~/.cargo/registry
@@ -409,6 +420,15 @@ jobs:
           name: tunlion-core-${{ matrix.target }}
           path: out/libtunlion_core.so
           if-no-files-found: error
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_2.outcome == 'success' && steps.target_cache_2.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_2.outputs.cache-primary-key }}
 
   # The Kotlin bindings, generated from the same metadata the .so carries so the
   # two cannot drift. This machine is too small to run the bindgen tree; CI is
@@ -424,7 +444,8 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_3
         with:
           path: |
             ~/.cargo/registry
@@ -455,6 +476,15 @@ jobs:
           name: tunlion-core-kotlin
           path: crates/tunlion-core/kotlin
           if-no-files-found: error
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_3.outcome == 'success' && steps.target_cache_3.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_3.outputs.cache-primary-key }}
 
   # The desktop (Linux) tunlion every emulator run pairs with or sends from. It
   # is never installed on Android. Built once and started at t=0, so the
@@ -470,7 +500,8 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_4
         with:
           path: |
             ~/.cargo/registry
@@ -489,6 +520,15 @@ jobs:
           name: tunlion-host-linux
           path: host-out/tunlion
           if-no-files-found: error
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_4.outcome == 'success' && steps.target_cache_4.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.target_cache_4.outputs.cache-primary-key }}
 
   core-emulator:
     name: android Core FFI acceptance

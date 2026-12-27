@@ -75,7 +75,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_1
         with:
           path: |
             ~/.cargo/registry/index/
@@ -120,6 +121,16 @@ jobs:
           path: overlay-chaos-evidence
           if-no-files-found: warn
           retention-days: 14
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_1.outcome == 'success' && steps.target_cache_1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
   linux-peer:
     needs: changes
@@ -129,7 +140,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_2
         with:
           path: |
             ~/.cargo/registry/index/
@@ -160,6 +172,16 @@ jobs:
           path: ${{ runner.temp }}/peer/evidence/
           if-no-files-found: warn
           retention-days: 14
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_2.outcome == 'success' && steps.target_cache_2.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: ${{ steps.target_cache_2.outputs.cache-primary-key }}
 
   macos:
     needs: changes
@@ -169,7 +191,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: target_cache_3
         with:
           path: |
             ~/.cargo/registry/index/
@@ -212,3 +235,13 @@ jobs:
           path: ${{ runner.temp }}/mac/evidence/
           if-no-files-found: warn
           retention-days: 14
+      - name: Save the build cache (main and work/fresh-mesh only)
+        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_3.outcome == 'success' && steps.target_cache_3.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: ${{ steps.target_cache_3.outputs.cache-primary-key }}
