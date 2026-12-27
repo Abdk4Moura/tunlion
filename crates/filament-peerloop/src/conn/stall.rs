@@ -48,6 +48,17 @@ pub struct ResilienceState {
     /// moved is still this link's (`source_current`), and so is the binding
     /// it arrived on. The flag is set when the path is released.
     pub draining: SimHashMap<net::SourceId, DrainingPath>,
+    /// A peer's `path-done` for a path this end has not replaced yet (it
+    /// moved first): kept by source until this end's own adoption drains that
+    /// path, which then starts with the peer's word already given.
+    pub peer_done_early: SimHashMap<net::SourceId, String>,
+    /// The device key a link had PROVEN on the path an in-place adoption just
+    /// replaced, by pid, with the generation that adoption gave the link. The
+    /// new path proves identity again from nothing, and an open arriving in
+    /// that window (one the peer placed on the old path, which still drains)
+    /// is held for the proof bound to this key (`park_on_deny`) instead of
+    /// refused "does not know yours". It grants nothing: only the proof does.
+    pub reproving: SimHashMap<String, ([u8; 32], u32)>,
     /// Peers whose warm-send session asked to move onto a direct path this end
     /// was still adopting; answered once the adoption lands or the attempt ends.
     pub deferred_handoff: SimHashSet<String>,
@@ -253,6 +264,9 @@ pub struct DrainingPath {
     pub released: Arc<std::sync::atomic::AtomicBool>,
     pub transport: Option<Weak<dyn Transport>>,
     pub peer: Option<Weak<net::Peer>>,
+    /// The peer said it is done with this path (`path-done`): it sends nothing
+    /// more on it and no session of its rides it.
+    pub peer_done: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The relay link as it was before the direct adoption, kept so the switch
@@ -1445,36 +1459,93 @@ const UPGRADE_HANDOFF_SLACK: Duration = Duration::from_secs(5);
 /// A held relay is released at this bound, whatever still rides it.
 const RELEASE_BOUND: Duration = Duration::from_secs(30);
 
-/// Release a held relay once nothing rides it, or at `RELEASE_BOUND`:
-/// releasing it while a send still rode it cut that send, which then resumed
-/// on the new path at the acked offset (`retiring_path_ridden`).
-async fn release_retiring_when_quiet(pid: &str, retiring: RetiringLink) {
+/// The one decision that closes a replaced path, the same on both ends: it is
+/// closed once no live session stream of this end rides it
+/// (`retiring_path_ridden`) AND the peer has said it is done with it
+/// (`path-done`); otherwise when its transport dies, or at `RELEASE_BOUND`.
+/// This end says `path-done` on the path itself once nothing of its own rides
+/// it, so the word follows everything it sent there.
+///
+/// Each end used to decide alone, on its own sessions. An end with nothing
+/// riding released the path at once while the peer was still sending on it:
+/// a warm exec placed on the WebRTC path just before the direct upgrade
+/// landed lost its `exec-open` (and then its `path-promote`) at the source
+/// gate on the far end, the path closed two seconds later, and the exec died
+/// (Capability CI, warm_exec_rides_the_daemon_link_over_the_control_channel,
+/// run 51944262866: "WARM-HANDOFF ...: 0 session(s)" on the acceptor).
+async fn release_retiring_when_quiet(pid: &str, retiring: RetiringLink, peer_done: Arc<std::sync::atomic::AtomicBool>) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
-        while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t) {
-            // allowance: time (quiet is time since the last byte crossed the relay)
+        while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t).await {
+            // allowance: time (a poll of session state; RELEASE_BOUND is the stated bound)
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !t.is_dead() {
+            let done = crate::handoff::message(crate::handoff::PATH_DONE);
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&done)).await;
+        }
+        while Instant::now() < until && !t.is_dead() && !peer_done.load(std::sync::atomic::Ordering::Relaxed) {
+            // allowance: time (a poll of the peer's word; RELEASE_BOUND is the stated bound)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     Self::release_retiring(retiring);
 }
 
-/// Does a session still ride the replaced path `t` of link `pid`? One of
-/// ours that stayed on it (its gate still serves on `t`), or the peer's: its
-/// stream data arrived on `t` within the time a send's move may hold its
-/// frames (the moving end's barrier pauses them until our answer, for up to
-/// the verify window plus `UPGRADE_HANDOFF_SLACK`, and its ask may wait
-/// behind its own frames; a second more for the round trip). A 500 ms window
-/// read that pause as "nothing rides it" and released the relay under the
-/// paused send (relay-quic-gates R4). Heartbeats and keepalives are no
-/// session: read as traffic in general they kept the path from ever being
-/// idle, and every replaced path was held to RELEASE_BOUND.
-fn retiring_path_ridden(pid: &str, t: &Arc<dyn Transport>) -> bool {
-    let window = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK + Duration::from_secs(1);
-    crate::l2::warm_send::rides(pid, t)
-        || t.data_received_at_ms().is_some_and(|at| {
-            filament_transport::clock::now_ms().saturating_sub(at) < window.as_millis() as u64
-        })
+/// The drain entry for a replaced path, made once: the same entry whichever
+/// switch replaced it, with the peer's `path-done` if it already came.
+pub(super) fn drain_path(&mut self, pid: &str, source: net::SourceId, transport: Option<&Arc<dyn Transport>>, peer: Option<&Arc<net::Peer>>) -> &DrainingPath {
+    self.resil
+        .draining
+        .retain(|_, d| !d.released.load(std::sync::atomic::Ordering::Relaxed));
+    let early = self.resil.peer_done_early.remove(&source).is_some_and(|p| p == pid);
+    self.resil.draining.entry(source).or_insert_with(|| DrainingPath {
+        pid: pid.to_string(),
+        released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        transport: transport.map(Arc::downgrade),
+        peer: peer.map(Arc::downgrade),
+        peer_done: Arc::new(std::sync::atomic::AtomicBool::new(early)),
+    })
+}
+
+/// The key link `pid` proved on the path its current generation replaced,
+/// while it proves its identity again (`ResilienceState::reproving`).
+pub fn reproving_key(&self, pid: &str, generation: u32) -> Option<[u8; 32]> {
+    self.resil
+        .reproving
+        .get(pid)
+        .filter(|(_, g)| *g == generation)
+        .map(|(k, _)| *k)
+}
+
+/// The peer's `path-done` for the path `source` of link `pid`: recorded on
+/// that path's drain, or kept until this end replaces it.
+pub(crate) fn note_peer_path_done(&mut self, pid: &str, source: net::SourceId) {
+    match self.resil.draining.get(&source) {
+        Some(d) if d.pid == pid => d.peer_done.store(true, std::sync::atomic::Ordering::Relaxed),
+        Some(_) => {}
+        None => {
+            if self.resil.peer_done_early.len() >= 256 {
+                let links = &self.links;
+                self.resil.peer_done_early.retain(|_, p| links.contains_key(p));
+            }
+            if self.resil.peer_done_early.len() < 256 {
+                self.resil.peer_done_early.insert(source, pid.to_string());
+            }
+        }
+    }
+}
+
+/// Does a live session stream of THIS end still ride the replaced path `t`
+/// of link `pid`? A gated one that stayed on it (a warm send or exec whose
+/// gate still serves on `t`), or any stream on a mux over `t` (exec, forward,
+/// pty, mount, sync, or an open still waiting for its answer). The peer's
+/// sessions are the peer's to count: its `path-done` says none is left.
+/// Heartbeats and keepalives are no session: read as traffic in general they
+/// kept the path from ever being idle, and every replaced path was held to
+/// RELEASE_BOUND.
+async fn retiring_path_ridden(pid: &str, t: &Arc<dyn Transport>) -> bool {
+    crate::l2::warm_send::rides(pid, t) || crate::l2::streams_ride(t).await
 }
 
 /// Release a held relay transport+peer after the switch was acknowledged:
@@ -1505,19 +1576,8 @@ pub(super) fn retire_replaced_path(
     retiring: RetiringLink,
     next: Arc<dyn Transport>,
 ) {
-    self.resil
-        .draining
-        .retain(|_, d| !d.released.load(std::sync::atomic::Ordering::Relaxed));
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    self.resil.draining.insert(
-        retiring.source,
-        DrainingPath {
-            pid: pid.to_string(),
-            released: released.clone(),
-            transport: retiring.transport.as_ref().map(Arc::downgrade),
-            peer: retiring.peer.as_ref().map(Arc::downgrade),
-        },
-    );
+    let drain = self.drain_path(pid, retiring.source, retiring.transport.as_ref(), retiring.peer.as_ref());
+    let (released, peer_done) = (drain.released.clone(), drain.peer_done.clone());
     let (who, log) = (pid.to_string(), self.log.clone());
     tokio::spawn(async move {
         let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
@@ -1527,7 +1587,7 @@ pub(super) fn retire_replaced_path(
         // kept a link that ended meanwhile, with its socket, for up to
         // RELEASE_BOUND.
         drop(next);
-        Self::release_retiring_when_quiet(&who, retiring).await;
+        Self::release_retiring_when_quiet(&who, retiring, peer_done).await;
         released.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
@@ -1660,18 +1720,7 @@ pub(super) fn retire_replaced_path(
         // peer sent on it before it moved is still this link's: it drains
         // until released (`draining_for`).
         if let Some(r) = &retiring {
-            self.resil
-                .draining
-                .retain(|_, d| !d.released.load(std::sync::atomic::Ordering::Relaxed));
-            self.resil.draining.insert(
-                r.source,
-                DrainingPath {
-                    pid: pid.to_string(),
-                    released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    transport: r.transport.as_ref().map(Arc::downgrade),
-                    peer: r.peer.as_ref().map(Arc::downgrade),
-                },
-            );
+            self.drain_path(pid, r.source, r.transport.as_ref(), r.peer.as_ref());
         }
         if let Some(up) = self.resil.upgrade_probe.get_mut(pid) {
             up.standby = None;
@@ -1869,24 +1918,14 @@ pub(super) fn retire_replaced_path(
         // once it reads the direct link), and the relay is released only
         // once nothing crosses it, so neither end cuts a send in flight.
         let (who, log) = (pid.to_string(), self.log.clone());
-        let released = self
-            .resil
-            .draining
-            .entry(retiring.source)
-            .or_insert_with(|| DrainingPath {
-                pid: pid.to_string(),
-                released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                transport: retiring.transport.as_ref().map(Arc::downgrade),
-                peer: retiring.peer.as_ref().map(Arc::downgrade),
-            })
-            .released
-            .clone();
+        let drain = self.drain_path(pid, retiring.source, retiring.transport.as_ref(), retiring.peer.as_ref());
+        let (released, peer_done) = (drain.released.clone(), drain.peer_done.clone());
         tokio::spawn(async move {
             if let Some(next) = direct_t {
                 let backstop = Duration::from_millis(net::upgrade_verify_ms()) + Self::UPGRADE_HANDOFF_SLACK;
                 crate::l2::warm_send::hand_off_sessions(&who, &next, backstop, log.as_ref()).await;
             }
-            Self::release_retiring_when_quiet(&who, retiring).await;
+            Self::release_retiring_when_quiet(&who, retiring, peer_done).await;
             released.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         if crate::route_kind::RouteKind::is_relay(&route) && crate::route_kind::RouteKind::is_relay(&old_route) {

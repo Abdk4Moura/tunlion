@@ -500,6 +500,13 @@ async fn recv_run(
         recv_deadlines: HashMap::new(),
         parking: Vec::new(),
     });
+    // The fleet meeting point is the mesh's own (fleet_rv_of), written before
+    // the subscription below is built from it: a daemon whose `fleet.rv` was
+    // missing, or minted after it started, never joined the fleet channel and
+    // held no direct-QUIC link to a sibling.
+    if cfg!(feature = "fleet") {
+        let _ = crate::recv::store::DeviceStore::open(host.config_dir()).sync_mesh_fleet_rv();
+    }
     let devices = host.secret_holders(); // channel -> identity lookup for proofs
                                            // C30: the convergent session repairs whatever the one-shot emits below
                                            // lose, room membership, channel subscriptions, the lease. The emits

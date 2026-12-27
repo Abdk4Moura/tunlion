@@ -937,10 +937,7 @@ pub async fn handle_exec_open(
     };
     // The shared mux is created only AFTER admission, so a refused exec no
     // longer leaves an empty per-peer entry behind.
-    let mux = l2_muxes
-        .entry(pid.to_owned())
-        .or_insert_with(|| l2::Mux::new(t.clone(), conn.host.clone()))
-        .clone();
+    let mux = l2::mux_for_link(l2_muxes, pid, &t, conn.host.clone(), &conn.log).await;
     // H-1 (DoS): refuse over the per-link stream cap BEFORE spawning, same as
     // pty-open -- a hostile paired device must not flood exec opens.
     crate::test_hooks::latmark("exec open-mux");

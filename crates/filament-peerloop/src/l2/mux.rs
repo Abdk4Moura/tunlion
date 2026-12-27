@@ -256,6 +256,45 @@ pub struct Mux {
     /// / `shutdown_all`. Late in-flight frames arriving for a closed sid are
     /// dropped quietly instead of logging `frame for unknown sid`.
     closed_sids: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// The muxes this one replaced on its link (`inherit`), kept while they
+    /// still carry a live stream. A replaced path is drained, not cut: its
+    /// sessions keep their mux and their path, and every frame or control
+    /// naming one of their sids is handed to the mux that holds it, whichever
+    /// path it arrived on. New opens are this mux's, on the live path.
+    replaced: std::sync::Mutex<Vec<Arc<Mux>>>,
+}
+
+/// Every mux alive in this process, so the retirement of a replaced path can
+/// ask whether a live session stream still rides it (`streams_ride`).
+#[cfg(not(feature = "sim"))]
+fn registry() -> &'static std::sync::Mutex<Vec<std::sync::Weak<Mux>>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<Mux>>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+#[cfg(feature = "sim")]
+fn registry() -> &'static std::sync::Mutex<Vec<std::sync::Weak<Mux>>> {
+    thread_local! {
+        static R: &'static std::sync::Mutex<Vec<std::sync::Weak<Mux>>> = Box::leak(Box::default());
+    }
+    R.with(|r| *r)
+}
+
+/// Does a live session stream (exec, forward, pty, mount, sync: anything
+/// registered on a mux, or an open still waiting for its answer) ride the
+/// transport `t`? A replaced path is closed only once none does.
+pub async fn streams_ride(t: &Arc<dyn Transport>) -> bool {
+    let muxes: Vec<Arc<Mux>> = {
+        let mut r = registry().lock().unwrap_or_else(|p| p.into_inner());
+        r.retain(|w| w.strong_count() > 0);
+        r.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    for m in muxes {
+        if crate::l2::same_transport(&m.transport, t) && m.carries_sessions().await {
+            return true;
+        }
+    }
+    false
 }
 
 impl Mux {
@@ -278,7 +317,7 @@ impl Mux {
     /// A mux with a host chosen by the caller, for an embedder that carries one
     /// per session. Equivalent to [`Self::new`].
     pub fn with_host(t: Arc<dyn Transport>, host: Arc<dyn HostServices>) -> Arc<Self> {
-        Arc::new(Mux {
+        let mux = Arc::new(Mux {
             transport: t,
             host,
             streams: Mutex::new(HashMap::new()),
@@ -295,7 +334,75 @@ impl Mux {
             revoked: std::sync::Mutex::new(None),
             acked_nonces: std::sync::Mutex::new(Vec::new()),
             closed_sids: std::sync::Mutex::new(std::collections::HashSet::new()),
-        })
+            replaced: std::sync::Mutex::new(Vec::new()),
+        });
+        {
+            let mut r = registry().lock().unwrap_or_else(|p| p.into_inner());
+            r.retain(|w| w.strong_count() > 0);
+            r.push(Arc::downgrade(&mux));
+        }
+        mux
+    }
+
+    /// Take over from `old`, the mux of a path this link replaced: its live
+    /// sessions stay on it (and on its path) and are reached through this one
+    /// (`replaced`). One that carries nothing is not kept.
+    pub async fn inherit(&self, old: &Arc<Mux>) {
+        let mut kept: Vec<Arc<Mux>> = std::mem::take(&mut *old.replaced.lock().unwrap_or_else(|p| p.into_inner()));
+        kept.push(old.clone());
+        let mut live = Vec::new();
+        for m in kept {
+            if m.carries_sessions().await {
+                live.push(m);
+            }
+        }
+        self.replaced.lock().unwrap_or_else(|p| p.into_inner()).extend(live);
+    }
+
+    /// Is anything of a session still registered here: a stream, an open
+    /// waiting for its answer, an exec's control channel?
+    async fn carries_sessions(&self) -> bool {
+        !self.streams.lock().await.is_empty()
+            || !self.open_ack_tx.lock().await.is_empty()
+            || !self.exec_init.lock().await.is_empty()
+            || !self.exec_ctl.lock().await.is_empty()
+    }
+
+    /// Does this mux hold anything for `sid`?
+    async fn holds(&self, sid: u32) -> bool {
+        self.streams.lock().await.contains_key(&sid)
+            || self.open_ack_tx.lock().await.contains_key(&sid)
+            || self.exec_init.lock().await.contains_key(&sid)
+            || self.exec_ctl.lock().await.contains_key(&sid)
+            || self.exec_credit.lock().await.contains_key(&sid)
+            || self.resizers.lock().await.contains_key(&sid)
+    }
+
+    /// The replaced mux that holds `sid`, when this one does not: a session
+    /// that was live when its path was replaced. None: `sid` is this mux's.
+    async fn holder(&self, sid: u32) -> Option<Arc<Mux>> {
+        let replaced: Vec<Arc<Mux>> = self.replaced.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if replaced.is_empty() || self.holds(sid).await {
+            return None;
+        }
+        let mut found = None;
+        let mut ended = Vec::new();
+        for m in replaced {
+            if found.is_none() && m.holds(sid).await {
+                found = Some(m);
+            } else if !m.carries_sessions().await {
+                ended.push(Arc::as_ptr(&m) as usize);
+            }
+        }
+        // A replaced mux whose sessions all ended is let go here, so it stops
+        // costing every later frame a look and stops holding its path.
+        if !ended.is_empty() {
+            self.replaced
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|m| !ended.contains(&(Arc::as_ptr(m) as usize)));
+        }
+        found
     }
 
     pub fn transport(&self) -> Arc<dyn Transport> {
@@ -468,6 +575,9 @@ impl Mux {
     /// `mount-open-ack`, `sync-open-ack`): hand the ack to the open's waiter,
     /// if one is armed. The one place an ack is delivered.
     pub async fn on_stream_open_ack(&self, sid: u32, ack: Value) {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.on_stream_open_ack(sid, ack)).await;
+        }
         if let Some(tx) = self.take_open_ack(sid).await {
             let _ = tx.send(OpenOutcome::Opened(ack));
         }
@@ -592,6 +702,9 @@ impl Mux {
 
     /// Deliver a `pty-resize` to the PTY task for `sid`, if it is still live.
     pub async fn resize_pty(&self, sid: u32, cols: u16, rows: u16) {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.resize_pty(sid, cols, rows)).await;
+        }
         if let Some(tx) = self.resizers.lock().await.get(&sid) {
             let _ = tx.send((cols, rows));
         }
@@ -622,6 +735,9 @@ impl Mux {
     /// Steady consumers never trip it (they drain continuously); only a
     /// genuinely stalled consumer with a full buffer does.
     pub async fn on_frame(&self, sid: u32, payload: Bytes) {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.on_frame(sid, payload)).await;
+        }
         let tx = match self.streams.lock().await.get(&sid) {
             Some(s) => s.tx.clone(),
             None => {
@@ -681,6 +797,9 @@ impl Mux {
     /// opened, so an ack naming a sid we did not open (the peer's own sid, or
     /// one we accepted) is ignored: nothing is written and no stream changes.
     pub async fn on_open_ack(&self, sid: u32) {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.on_open_ack(sid)).await;
+        }
         if !self.opened_here(sid) || self.accepted.lock().await.contains_key(&sid) {
             hooks::debug(&format!("l2: open-ack for sid {sid:#x} this end did not open, ignored"));
             return;
@@ -722,6 +841,9 @@ impl Mux {
     /// no `err` = the peer is done, also a drop (its data direction already
     /// EOF'd via the empty frame). Either way: abort pumps, close the socket.
     pub async fn on_close(&self, sid: u32, close: Option<crate::refusal::Refused>) {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.on_close(sid, close)).await;
+        }
         let err = close.as_ref().map(|c| c.reason.as_str());
         // Deliver any pending open waiter its answer: an l2-close is the peer
         // saying NO (authorization, ceiling, stream cap, acceptor off), and the
@@ -780,6 +902,9 @@ impl Mux {
     /// initiator is still there, which is what a pump waiting on a slow
     /// reader needs to know. Returns whether a served exec holds `sid`.
     pub async fn on_exec_credit(&self, sid: u32, v: &Value) -> bool {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.on_exec_credit(sid, v)).await;
+        }
         let out = v.get("out").and_then(Value::as_u64);
         let err = v.get("err").and_then(Value::as_u64);
         let map = self.exec_credit.lock().await;
@@ -802,6 +927,9 @@ impl Mux {
     /// whether a live session holds `sid`, so a heartbeat is answered only for
     /// a command that is still running here.
     pub async fn exec_control(&self, sid: u32, msg: ExecCtl) -> bool {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.exec_control(sid, msg)).await;
+        }
         match self.exec_ctl.lock().await.get(&sid) {
             Some(tx) if !tx.is_closed() => {
                 let _ = tx.try_send(msg);
@@ -824,6 +952,9 @@ impl Mux {
     /// the warm exec waiting on it. Returns whether a waiter was listening; a
     /// frame for no live warm exec is dropped, never guessed at.
     pub async fn on_exec_initiator_frame(&self, sid: u32, v: Value) -> bool {
+        if let Some(m) = self.holder(sid).await {
+            return Box::pin(m.on_exec_initiator_frame(sid, v)).await;
+        }
         match self.exec_init.lock().await.get(&sid) {
             Some(tx) if !tx.is_closed() => {
                 let _ = tx.try_send(v);
@@ -851,6 +982,10 @@ impl Mux {
         let senders: Vec<_> = self.exec_init.lock().await.values().cloned().collect();
         for tx in senders {
             let _ = tx.try_send(v.clone());
+        }
+        let replaced: Vec<Arc<Mux>> = self.replaced.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for m in replaced {
+            Box::pin(m.on_link_revoked(v.clone())).await;
         }
         first
     }
@@ -887,6 +1022,10 @@ impl Mux {
     /// Data-channel died (or a send errored): tear down EVERY live stream so no
     /// pump hangs forever waiting on a peer that will never speak again.
     pub async fn shutdown_all(&self) {
+        let replaced: Vec<Arc<Mux>> = std::mem::take(&mut *self.replaced.lock().unwrap_or_else(|p| p.into_inner()));
+        for m in replaced {
+            Box::pin(m.shutdown_all()).await;
+        }
         self.resizers.lock().await.clear(); // H-1: no resizer outlives the mux
         self.open_ack_tx.lock().await.clear();
         self.exec_ctl.lock().await.clear();
@@ -1961,16 +2100,46 @@ mod tests {
     /// replacement numbers its sids on, because the peer fences any sid it
     /// already saw on that peer id.
     #[tokio::test]
+    async fn a_replaced_paths_live_stream_is_reached_through_the_new_mux_and_holds_its_path() {
+        use crate::host::NoHost;
+        let log: Arc<dyn crate::host::LogSink> = Arc::new(crate::host::NoLog);
+        let first: Arc<dyn Transport> = MockTransport::new();
+        let second: Arc<dyn Transport> = MockTransport::new();
+        let mut muxes = crate::l2::MuxMap::new();
+        let a = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log).await;
+        let old_sid = a.alloc_sid();
+        let mut old_rx = a.register_stream(old_sid).await.expect("registered");
+        assert!(crate::l2::streams_ride(&first).await, "a live stream rides its path");
+        // The link's path is replaced: new opens ride the new path's mux.
+        let b = crate::l2::mux_for_link(&mut muxes, "p", &second, Arc::new(NoHost), &log).await;
+        assert!(crate::l2::same_transport(&b.transport(), &second));
+        let new_sid = b.alloc_sid();
+        assert_ne!(new_sid, old_sid, "sids continue across the replacement");
+        let _new_rx = b.register_stream(new_sid).await.expect("registered");
+        // The receive loop routes by peer id to the current mux; the old
+        // session's frame still reaches it.
+        b.on_frame(old_sid, Bytes::from_static(b"old")).await;
+        assert_eq!(old_rx.recv().await, Some(Some(Bytes::from_static(b"old"))), "the old session lost its frame");
+        assert!(crate::l2::streams_ride(&first).await, "the old path is ridden while its stream lives");
+        assert!(!b.holds(old_sid).await, "the old session moved into the new mux");
+        // Its close, too, and with it the old path carries nothing.
+        b.on_close(old_sid, None).await;
+        assert_eq!(old_rx.recv().await, None, "the old session was not closed");
+        assert!(!crate::l2::streams_ride(&first).await, "an ended stream still rides the old path");
+        assert!(crate::l2::streams_ride(&second).await);
+    }
+
+    #[tokio::test]
     async fn a_replaced_link_gets_a_mux_on_the_live_transport() {
         let log: Arc<dyn crate::host::LogSink> = Arc::new(crate::host::NoLog);
         let mut muxes = crate::l2::MuxMap::new();
         let first: Arc<dyn Transport> = MockTransport::new();
-        let a = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log);
-        let b = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log);
+        let a = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log).await;
+        let b = crate::l2::mux_for_link(&mut muxes, "p", &first, Arc::new(NoHost), &log).await;
         assert!(Arc::ptr_eq(&a, &b), "the same link keeps its mux");
         let used = a.alloc_sid();
         let second: Arc<dyn Transport> = MockTransport::new();
-        let c = crate::l2::mux_for_link(&mut muxes, "p", &second, Arc::new(NoHost), &log);
+        let c = crate::l2::mux_for_link(&mut muxes, "p", &second, Arc::new(NoHost), &log).await;
         assert!(!Arc::ptr_eq(&a, &c), "a replaced link gets a new mux");
         assert!(crate::l2::same_transport(&c.transport(), &second), "on the live transport");
         assert!(Arc::ptr_eq(muxes.get("p").unwrap(), &c), "the map routes to it");

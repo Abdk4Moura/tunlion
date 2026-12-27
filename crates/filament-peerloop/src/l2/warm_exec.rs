@@ -92,7 +92,7 @@ pub async fn handle_warm_exec(
         "warm-exec: '{peer}' placed on {}",
         conn.links.get(&pid).map_or_else(|| format!("pid={pid}"), |l| conn.link_facts(&pid, l))
     ));
-    let mux = crate::l2::mux_for_link(muxes, &pid, &t, conn.host.clone(), &conn.log);
+    let mux = crate::l2::mux_for_link(muxes, &pid, &t, conn.host.clone(), &conn.log).await;
     // Through a frame gate, as a warm send rides: a path that replaces this one
     // while the exec runs keeps it draining and moves the session at a frame
     // boundary (`warm_send::hand_off_sessions`) instead of closing it under the

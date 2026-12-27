@@ -13013,6 +13013,78 @@ async fn a_warm_exec_on_a_path_replaced_in_place_keeps_it_draining_and_moves() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A one-sided adoption: this end moved onto the direct path with nothing of
+/// its own riding the WebRTC path, while the peer, which has not moved yet,
+/// is still placing work on it. Its `exec-open` arriving on the old path is
+/// admitted, and its `path-promote` is answered `path-promoted`, until the
+/// peer says it is done with that path.
+///
+/// Capability CI run 51944262866: the acceptor logged "WARM-HANDOFF ...: 0
+/// session(s) on the link", released the WebRTC path at once, and dropped the
+/// initiator's `exec-open` (and later its `path-promote`) at the source gate;
+/// the path closed two seconds later and the exec died "before the peer
+/// answered".
+#[tokio::test]
+async fn after_a_one_sided_adoption_the_peers_open_on_the_old_path_is_admitted() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-one-sided";
+    let old: Arc<dyn Transport> = Rec::new("webrtc", &log);
+    let mut proven = relay_link(pid, "peer", "peer", old.clone());
+    proven.identity_device_pub = Some([0x4b; 32]);
+    proven.identity_binding = BindingStrength::Proven;
+    conn.links.insert(pid.into(), proven);
+    let quic: Arc<dyn Transport> = Rec::new("quic", &log);
+    let attempt = quic.attempt_id().unwrap();
+    let mut pending = direct_pending_with(attempt, ("peer", "fleet-rv"));
+    pending.fleet = true;
+    pending.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.into(), pending);
+    assert!(matches!(
+        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
+        DirectAdoption::Adopted { .. }
+    ));
+    // The new path proves identity again from nothing; an open the peer
+    // placed on the old path in that window is held for the proof of the key
+    // the old path had proven, not refused "does not know yours".
+    let generation = conn.links[pid].generation;
+    assert_eq!(conn.links[pid].claimed_key(), None, "premise: the adoption starts identity over");
+    assert_eq!(conn.reproving_key(pid, generation), Some([0x4b; 32]), "the proven key was not kept for the re-proof");
+    assert_eq!(conn.reproving_key(pid, generation + 1), None, "a later generation must not inherit it");
+    let old_source = old.source_id().unwrap();
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        rec_log(&log).iter().any(|l| l == "webrtc:path-done"),
+        "nothing of ours rides the old path: this end says so at once: {:?}",
+        rec_log(&log)
+    );
+    let open = json!({ "type": "exec-open", "sid": 0x8000_0007u32, "err_sid": 0x8000_0008u32, "argv": ["true"] });
+    let staged = conn.stage_event(Ev::Sourced {
+        pid: pid.to_string(),
+        source: old_source,
+        inner: Box::new(Ev::Control(pid.to_string(), open)),
+    });
+    assert!(
+        staged.is_some(),
+        "the peer's exec-open on the path it has not finished with was dropped at the source gate"
+    );
+    conn.on_upgrade_path_promote(pid).await;
+    assert!(
+        rec_log(&log).iter().any(|l| l == "quic:path-promoted"),
+        "the peer's move was declined: {:?}",
+        rec_log(&log)
+    );
+    // The peer's word is what lets the drain end (the release itself is timed
+    // in the sim tests: a_replaced_path_nothing_rides_is_released_at_once).
+    conn.note_peer_path_done(pid, old_source);
+    assert!(
+        conn.resil.draining.get(&old_source).is_some_and(|d| d.peer_done.load(Ordering::Relaxed)),
+        "the peer's path-done was not recorded on the drain"
+    );
+}
+
 /// A peer's path-promote that arrives while this end is still adopting the
 /// direct path is answered when the adoption lands, not declined early.
 #[tokio::test]
@@ -13170,35 +13242,96 @@ async fn run_for(secs: u64) {
     }
 }
 
-/// A replaced path that no session rides and that carries none of the
-/// peer's stream data is released at once, whatever else crosses it. Its
-/// heartbeats and keepalives kept its idle time near zero, so a quiet test on
-/// traffic in general never read it idle and it was always held to
-/// RELEASE_BOUND (30 s), with its peer connection and sockets.
+/// The I3 socket budget, restated for the drain rule: a replaced path that
+/// nothing rides on either end is released at once, that is as soon as the
+/// peer's `path-done` (its side of the same decision) is in, not held to
+/// RELEASE_BOUND. Its heartbeats and keepalives are no session: read as
+/// traffic in general they kept its idle time near zero, so a quiet test on
+/// traffic never read it idle and every replaced path was held for 30 s,
+/// with its peer connection and sockets. This end says it is done at once.
 #[cfg(feature = "sim")]
 #[tokio::test(start_paused = true)]
 async fn a_replaced_path_nothing_rides_is_released_at_once() {
     let (mut conn, _s, _rx) = test_conn().await;
     let old = FakeQuic::flowing();
-    conn.retire_replaced_path("sid-q", retiring_link(old.clone()), FakeQuic::live());
+    let link = retiring_link(old.clone());
+    let source = link.source;
+    conn.retire_replaced_path("sid-q", link, FakeQuic::live());
+    run_for(1).await;
+    conn.note_peer_path_done("sid-q", source);
     run_for(5).await;
-    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "a path nothing rides was held past its close grace");
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "a path neither end rides was held past its close grace");
+}
+
+/// Without the peer's word the replaced path is held, since the peer may
+/// still be sending on it (an open it placed before it saw the new path),
+/// but only to the stated bound, never for good.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_the_peer_has_not_finished_is_held_to_the_bound() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    conn.retire_replaced_path("sid-b", retiring_link(old.clone()), FakeQuic::live());
+    run_for(10).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 0, "closed while the peer may still be sending on it");
+    run_for(25).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "held past RELEASE_BOUND");
+}
+
+/// The peer's `path-done` that came before this end replaced the path (the
+/// peer moved first) is not lost: the drain starts with it.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_path_done_that_came_first_is_kept_for_the_drain() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    let link = retiring_link(old.clone());
+    conn.note_peer_path_done("sid-e", link.source);
+    conn.retire_replaced_path("sid-e", link, FakeQuic::live());
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "the peer's early word was lost");
 }
 
 /// A session that stayed on the replaced path keeps it: the path is
-/// released only once that session no longer rides it.
+/// released only once that session no longer rides it (and the peer is done).
 #[cfg(feature = "sim")]
 #[tokio::test(start_paused = true)]
 async fn a_replaced_path_a_session_still_rides_is_kept() {
     let (mut conn, _s, _rx) = test_conn().await;
     let old = FakeQuic::flowing();
     let session = crate::l2::warm_send::gate_for("sid-r", old.clone());
-    conn.retire_replaced_path("sid-r", retiring_link(old.clone()), FakeQuic::live());
+    let link = retiring_link(old.clone());
+    let source = link.source;
+    conn.retire_replaced_path("sid-r", link, FakeQuic::live());
+    conn.note_peer_path_done("sid-r", source);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a session that still rides it");
     drop(session);
     run_for(5).await;
     assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once the session ended");
+}
+
+/// A live stream on the mux of the replaced path (a forward, a pty, an exec:
+/// anything registered there) keeps the path until it ends, though nothing
+/// gated rides it.
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_path_a_live_mux_stream_rides_is_kept() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let old = FakeQuic::flowing();
+    let old_dyn: Arc<dyn Transport> = old.clone();
+    let mux = crate::l2::Mux::new(old_dyn, Arc::new(crate::host::NoHost));
+    let sid = mux.alloc_sid();
+    let _rx = mux.register_stream(sid).await.expect("registered");
+    let link = retiring_link(old.clone());
+    let source = link.source;
+    conn.retire_replaced_path("sid-m", link, FakeQuic::live());
+    conn.note_peer_path_done("sid-m", source);
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 0, "released under a live forward/pty/exec stream");
+    mux.drop_stream(sid).await;
+    run_for(5).await;
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1, "not released once the stream ended");
 }
 
 /// A relay-committed peer's sid leaves while its redial is on the way: the
@@ -13727,4 +13860,22 @@ async fn an_open_keyless_link_is_proving_for_access_sync() {
     assert!(conn.link_liveness(pid).answering(), "Up");
     assert!(crate::access_gate::peer_device_key(&conn.links[pid]).is_some(), "keyed");
     assert!(crate::conn::access_sync_proving_until(&conn, pid, now).is_none(), "proven: asked at once");
+}
+
+/// A direct fleet link is named by the peer, never by the fleet binding's
+/// placeholder: before its hello verifies it reads as its roster name, after
+/// as its verified name. Announced with the placeholder, a sibling on direct
+/// QUIC said "✓ fleet: unverified" and never said its own name.
+#[test]
+fn a_direct_fleet_link_is_labelled_by_the_peer_not_the_fleet_placeholder() {
+    let mut l = direct_link("sid-sib", "alpha", "alpha", FakeQuic::flowing());
+    l.name = "alpha".to_string();
+    l.verified_name = None;
+    l.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "rv-secret".to_string()));
+    assert_eq!(l.label(), "alpha", "before the hello: the roster name");
+    l.verified_name = Some("alpha-verified".to_string());
+    assert_eq!(l.label(), "alpha-verified", "after the hello: the verified name");
+    let mut paired = direct_link("sid-pair", "laptop", "someone@laptop", FakeQuic::flowing());
+    paired.verified_name = None;
+    assert_eq!(paired.label(), "laptop", "a pairing's binding name is still the petname");
 }

@@ -230,6 +230,7 @@ mod arrival_binding_tests {
                 released: Arc::new(AtomicBool::new(false)),
                 transport: Some(Arc::downgrade(&a_transport)),
                 peer: None,
+                peer_done: Arc::new(AtomicBool::new(false)),
             },
         );
         let staged = conn.stage_event(Ev::Sourced {

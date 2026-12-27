@@ -290,6 +290,27 @@ pub fn authkey_channel(key_id: &KeyId, public: &[u8; 32]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Domain of the fleet rendezvous secret a mesh derives ([`fleet_rv_of`]).
+pub const FLEET_RV_DOMAIN: &[u8] = b"tunlion/fleet-rv/v1\0";
+
+/// The fleet rendezvous secret of the mesh `store` holds: one value every
+/// member computes from the genesis it holds, so every member's daemon meets
+/// the others on the same fleet channel and dials them direct (QUIC keyed by
+/// it). It was a random file minted at the owner's first enrolment and handed
+/// over at some joins only: a device that joined the fresh mesh without it
+/// (dovm since 2026-12-25) never joined the fleet channel, met its siblings
+/// only on the mesh channel, where a link is WebRTC, and held no direct-QUIC
+/// link to any of them. Domain-separated from [`mesh_channel`], which the
+/// signaling server sees. Pure.
+pub fn fleet_rv_of(store: &Store) -> Option<String> {
+    let (_, genesis) = store.of_kind(Kind::Genesis).next()?;
+    let mut h = Sha256::new();
+    h.update(FLEET_RV_DOMAIN);
+    h.update(store.root());
+    h.update(&genesis.sig);
+    Some(hex::encode(h.finalize()))
+}
+
 /// Signaling presence channel shared by the members of an access mesh: from
 /// the mesh fingerprint AND the genesis signature, which only devices holding
 /// the mesh's objects have (outsiders are never sent the genesis). Knowing the
