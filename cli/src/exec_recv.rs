@@ -23,16 +23,17 @@ use std::path::PathBuf;
 #[cfg(feature = "exec-server")]
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Where the daemon records the process groups it is serving for `exec`,
-/// beside its pidfile. A daemon killed with SIGKILL (or one that crashed) runs
+/// Where the daemon records the process groups it is serving for `exec`, in
+/// its runtime directory (`platform::daemon_runtime_dir`): runtime state, not
+/// config. A daemon killed with SIGKILL (or one that crashed) runs
 /// none of its own cleanup, so whatever a served command forked would live on
 /// under init; the next daemon reads this at startup and ends what is left.
 /// One line per group: `<pgid> <boot token> <leader start token or ->`.
 pub(crate) const SERVED_GROUPS_FILE: &str = "exec.groups";
 
 #[cfg(feature = "exec-server")]
-fn served_groups_path() -> PathBuf {
-    crate::settings::config_dir().join(SERVED_GROUPS_FILE)
+pub(crate) fn served_groups_path() -> PathBuf {
+    crate::platform::daemon_runtime_dir().join(SERVED_GROUPS_FILE)
 }
 
 /// The live record, keyed by group id. Rewritten whole (atomically) on every
@@ -173,8 +174,7 @@ pub(crate) fn kill_leftover_groups() -> usize {
 }
 
 /// Reduced builds compile no exec backend, so there is never a record of a
-/// group this process served. A file left by an older build is still swept by
-/// `reset` through [`SERVED_GROUPS_FILE`], not by this daemon.
+/// group this process served.
 #[cfg(not(feature = "exec-server"))]
 pub(crate) fn kill_leftover_groups() -> usize {
     0
@@ -420,6 +420,41 @@ impl ExecChild for CliExecChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The served-group record is runtime state: in the daemon's runtime
+    /// directory, never in the config directory, so a served command that
+    /// waits for its record before it runs never waits on the config
+    /// filesystem's journal (a 162 ms spawn on a CI runner, during a full IO
+    /// stall).
+    #[cfg(feature = "exec-server")]
+    #[test]
+    fn a_served_command_starts_without_waiting_on_the_config_filesystem() {
+        let cfg = crate::tests::scratch_config_dir("served-groups-runtime");
+        let record = served_groups_path();
+        let config = crate::settings::config_dir();
+        assert!(!record.starts_with(&config), "the record {} is in the config dir {}", record.display(), config.display());
+        assert!(record.starts_with(crate::platform::daemon_runtime_dir()));
+        drop(cfg);
+    }
+
+    /// Where the runtime directory goes, from its inputs.
+    #[test]
+    fn the_runtime_directory_is_the_accounts_runtime_filesystem() {
+        use crate::platform::{runtime_base, RuntimeBase};
+        let tmp = std::path::Path::new("/tmp");
+        let os = |s: &str| std::ffi::OsString::from(s);
+        assert_eq!(runtime_base(Some(&os("/run/tunlion")), None, Some(1000), tmp), RuntimeBase::Own("/run/tunlion".into()));
+        if cfg!(target_os = "linux") {
+            assert_eq!(runtime_base(None, Some(&os("/run/user/1000")), Some(1000), tmp), RuntimeBase::Own("/run/user/1000/tunlion".into()));
+            assert_eq!(runtime_base(None, None, Some(0), tmp), RuntimeBase::Own("/run/tunlion".into()));
+            assert_eq!(runtime_base(None, None, Some(1000), tmp), RuntimeBase::Shared("/tmp/tunlion-1000".into()));
+            assert_eq!(runtime_base(None, Some(&os("relative")), Some(1000), tmp), RuntimeBase::Shared("/tmp/tunlion-1000".into()), "a relative XDG_RUNTIME_DIR is ignored");
+        }
+        assert_ne!(crate::platform::config_digest("/a".as_ref()), crate::platform::config_digest("/b".as_ref()));
+        // The gates derive it the same way (exec-gates `served_record`:
+        // `printf %s DIR | sha256sum | cut -c1-16`).
+        assert_eq!(crate::platform::config_digest("/tmp/x".as_ref()), "2e56aa36f538b33b");
+    }
 
     /// A session that ends on the runtime leaves the record's rewrite to a
     /// blocking thread: the thread that dropped it did no file IO.
