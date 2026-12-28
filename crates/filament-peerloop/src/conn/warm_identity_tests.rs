@@ -1,7 +1,6 @@
 use super::builds::MAX_BUILD_EVENT_BYTES;
 use super::*;
 use crate::handoff;
-use filament_transport::direct;
 use std::sync::atomic::AtomicUsize;
 
 /// A direct-QUIC-shaped transport whose liveness, activity and close are
@@ -178,11 +177,9 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         name: petname.to_string(),
         uid: None,
         transport: Some(t),
-        workers: vec![],
         generation: 7,
         source,
         attempt,
-        worker_sources: SimHashSet::default(),
         attempts: 0,
         trusted: true,
         expected_secret: Some((petname.to_string(), "s3cret".to_string())),
@@ -1198,7 +1195,7 @@ async fn an_existing_link_adopted_over_lan_keeps_no_stale_identity() {
         conn.seed_lan(pid, "boxb", "s1", false, t.attempt_id().unwrap());
         assert!(matches!(
             conn.adopt_direct(pid, t, filament_transport::lan::ROUTE_LAN),
-            DirectAdoption::Adopted { tkey: None, .. }
+            DirectAdoption::Adopted { .. }
         ));
         let link = &conn.links[pid];
         assert!(!link.trusted, "{what}: stale trust survived");
@@ -1213,7 +1210,7 @@ async fn an_existing_link_adopted_over_lan_keeps_no_stale_identity() {
             matches!(&link.principal_kind, PrincipalKind::Delegated { caps } if caps.is_empty()),
             "{what}: stale principal survived"
         );
-        assert!(link.expected_secret.is_none(), "{what}: a worker key survived");
+        assert!(link.expected_secret.is_none(), "{what}: a pair-proof hypothesis survived");
     }
 
     // A live binding: the pair, re-resolved, with no inherited key.
@@ -1229,7 +1226,7 @@ async fn an_existing_link_adopted_over_lan_keeps_no_stale_identity() {
     conn.seed_lan(pid, "boxb", "s1", false, t.attempt_id().unwrap());
     assert!(matches!(
         conn.adopt_direct(pid, t, filament_transport::lan::ROUTE_LAN),
-        DirectAdoption::Adopted { tkey: None, .. }
+        DirectAdoption::Adopted { .. }
     ));
     let link = &conn.links[pid];
     assert!(link.trusted);
@@ -1256,8 +1253,7 @@ async fn a_lan_link_is_the_pair_only_while_its_binding_is_live() {
         let attempt = t.attempt_id().unwrap();
         conn.seed_lan(pid, "boxb", "s1", false, attempt);
         match conn.adopt_direct(pid, t, filament_transport::lan::ROUTE_LAN) {
-            DirectAdoption::Adopted { tkey, .. } => {
-                assert!(tkey.is_none(), "a LAN adoption minted a worker key");
+            DirectAdoption::Adopted { .. } => {
                 Some(conn.links.remove(pid).unwrap())
             }
             DirectAdoption::Rejected => {
@@ -1285,7 +1281,7 @@ async fn a_lan_link_is_the_pair_only_while_its_binding_is_live() {
         "the LAN pair must be named by the canonical stored petname"
     );
     assert!(matches!(pair.principal_kind, PrincipalKind::OwnerDevice));
-    assert!(pair.expected_secret.is_none(), "a LAN link minted a worker key");
+    assert!(pair.expected_secret.is_none(), "a LAN link minted a pair-proof hypothesis");
 
     // An invited (delegated) record is resolved at adoption like any pair
     // link: with no live certificate it is pinned to the empty ceiling,
@@ -2093,17 +2089,13 @@ async fn ensure_responder_does_not_overwrite_a_known_roster_uid() {
 async fn drop_link_closes_the_direct_connection() {
     let (mut conn, _far, _rx) = test_conn().await;
     let t = FakeQuic::live();
-    let w = FakeQuic::live();
-    let mut l = direct_link("sid-1", "x", "user@x", t.clone());
-    l.workers = vec![w.clone()];
-    conn.links.insert("sid-1".into(), l);
+    conn.links.insert("sid-1".into(), direct_link("sid-1", "x", "user@x", t.clone()));
     conn.drop_link("sid-1", DropReason::VerdictDown);
     assert!(!conn.links.contains_key("sid-1"));
     // Not at once: a last frame written before the drop must get out first.
     assert_eq!(t.closes.load(Ordering::Relaxed), 0, "closed before the grace");
     tokio::time::sleep(DROP_CLOSE_GRACE + Duration::from_millis(300)).await;
     assert_eq!(t.closes.load(Ordering::Relaxed), 1, "primary QUIC left open: split-brain");
-    assert_eq!(w.closes.load(Ordering::Relaxed), 1, "worker QUIC left open");
 }
 
 /// The engine's stop closes every WebRTC peer connection it holds, not only
@@ -2152,16 +2144,12 @@ async fn exit_closes_a_connecting_peer_connection() {
 async fn exit_closes_every_direct_connection_at_once() {
     let (mut conn, _far, _rx) = test_conn().await;
     let a = FakeQuic::live();
-    let aw = FakeQuic::live();
     let b = FakeQuic::live();
-    let mut la = direct_link("sid-a", "a", "user@a", a.clone());
-    la.workers = vec![aw.clone()];
-    conn.links.insert("sid-a".into(), la);
+    conn.links.insert("sid-a".into(), direct_link("sid-a", "a", "user@a", a.clone()));
     conn.links.insert("sid-b".into(), direct_link("sid-b", "b", "user@b", b.clone()));
-    assert_eq!(conn.close_links_for_exit(), 3);
+    assert_eq!(conn.close_links_for_exit(), 2);
     // At once, not after a grace: the process is about to exit.
     assert_eq!(a.closes.load(Ordering::Relaxed), 1, "primary left open at exit");
-    assert_eq!(aw.closes.load(Ordering::Relaxed), 1, "worker left open at exit");
     assert_eq!(b.closes.load(Ordering::Relaxed), 1, "second link left open at exit");
 }
 
@@ -5958,8 +5946,8 @@ async fn revocation_cleans_only_matching_promotion_probe_and_sources() {
 
 /// A newer same-pid device attempt whose binding the current store holds
 /// survives the old link's forget and adopts without the revoked secret.
-/// The old primary is replaced whole (Arc, attempt, source, workers), never
-/// a hybrid epoch that keeps the old transport or worker authority.
+/// The old primary is replaced whole (Arc, attempt, source), never a hybrid
+/// epoch that keeps the old transport.
 #[tokio::test]
 async fn a_newer_current_store_device_attempt_survives_old_link_forget() {
     let host = Arc::new(TestHost {
@@ -5972,13 +5960,9 @@ async fn a_newer_current_store_device_attempt_survives_old_link_forget() {
     let old: Arc<dyn Transport> = Rec::new("old", &log);
     let old_attempt = old.attempt_id().unwrap();
     let old_source = old.source_id().unwrap();
-    let old_worker: Arc<dyn Transport> = Rec::new("old-worker", &log);
-    let old_worker_source = old_worker.source_id().unwrap();
     let mut link = direct_link(pid, "dev", "dev", old.clone());
     link.generation = 7;
     link.expected_secret = Some(("dev".into(), "old-secret".into()));
-    link.workers = vec![old_worker.clone()];
-    link.worker_sources.insert(old_worker_source);
     conn.links.insert(pid.into(), link);
     conn.active = Some(pid.into());
     let successor: Arc<dyn Transport> = Rec::new("successor", &log);
@@ -6009,7 +5993,6 @@ async fn a_newer_current_store_device_attempt_survives_old_link_forget() {
     assert_eq!(conn.links[pid].attempt, Some(successor_attempt));
     assert_eq!(conn.links[pid].source, successor_source);
     assert_ne!(conn.links[pid].source, old_source);
-    assert!(!conn.links[pid].worker_sources.contains(&old_worker_source));
     assert!(conn.is_active(pid), "active was lost while replacing the primary");
     assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(
@@ -6018,18 +6001,6 @@ async fn a_newer_current_store_device_attempt_survives_old_link_forget() {
     );
     assert!(!conn.direct_pending.contains_key(pid));
     assert!(conn.direct_pending.contains_key(unrelated_pid));
-    assert!(
-        conn.stage_event(Ev::Sourced {
-            pid: pid.into(),
-            source: old_worker_source,
-            inner: Box::new(Ev::Control(
-                pid.into(),
-                json!({ "type": "old-worker-control" }),
-            )),
-        })
-        .is_none(),
-        "a dropped primary's worker source still forwarded Control"
-    );
     assert_eq!(
         conn.links[pid].expected_secret,
         Some(("dev".to_string(), "new-secret".to_string())),
@@ -6609,53 +6580,6 @@ async fn an_orphan_hold_is_purged_by_the_reaper() {
     assert!(conn.direct.held_signals.contains_key(live), "a pending's hold was purged");
 }
 
-/// Cold adoption keys workers from the immutable AUTHORIZATION, exactly
-/// like upgrade adoption. A fleet rendezvous secret or an ephemeral
-/// ceremony secret must never become a worker key; a device binding does.
-#[tokio::test]
-async fn cold_adoption_keys_only_device_bindings() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-    let fleet_pid = "sid-cold-fleet";
-    let fleet: Arc<dyn Transport> = Rec::new("fleet-cold", &log);
-    let fleet_attempt = fleet.attempt_id().unwrap();
-    let mut fleet_pending = direct_pending_with(fleet_attempt, ("fleet", "fleet-rv"));
-    fleet_pending.fleet = true;
-    fleet_pending.auth = DirectAuth::fleet(1);
-    conn.direct_pending.insert(fleet_pid.into(), fleet_pending);
-    assert!(matches!(
-        conn.adopt_direct(fleet_pid, fleet, "direct-quic"),
-        DirectAdoption::Adopted { tkey: None, .. }
-    ));
-
-    let ephemeral_pid = "sid-cold-ephemeral";
-    let ephemeral: Arc<dyn Transport> = Rec::new("ephemeral-cold", &log);
-    let ephemeral_attempt = ephemeral.attempt_id().unwrap();
-    let mut ephemeral_pending =
-        direct_pending_with(ephemeral_attempt, ("ceremony", "one-time-code"));
-    ephemeral_pending.ephemeral = true;
-    ephemeral_pending.auth = DirectAuth::ephemeral(2);
-    conn.direct_pending.insert(ephemeral_pid.into(), ephemeral_pending);
-    assert!(matches!(
-        conn.adopt_direct(ephemeral_pid, ephemeral, "direct-quic"),
-        DirectAdoption::Adopted { tkey: None, .. }
-    ));
-
-    let device_pid = "sid-cold-device";
-    let device: Arc<dyn Transport> = Rec::new("device-cold", &log);
-    let device_attempt = device.attempt_id().unwrap();
-    conn.direct_pending.insert(
-        device_pid.into(),
-        direct_pending_with(device_attempt, ("dev", "device-secret")),
-    );
-    assert!(matches!(
-        conn.adopt_direct(device_pid, device, "direct-quic"),
-        DirectAdoption::Adopted { tkey: Some(key), .. }
-            if key == direct::transport_key("device-secret")
-    ));
-}
-
 /// A fleet one-shot's direct connection usually replaces the unverified
 /// WebRTC link already held for the same signaling id. Adoption must not
 /// turn that into a pair-trusted link: `trusted` is what makes
@@ -6846,17 +6770,15 @@ async fn upgrade_adoption_resolves_identity_from_the_record_at_adopt() {
     );
 }
 
-/// Upgrade adoption returns the worker key from stored DEVICE authorization,
-/// and a non-device/no-key adoption remains safe. Fresh workers are accepted
-/// only under the new primary source.
+/// Upgrade adoption adopts the exact attempt under a DEVICE authorization,
+/// and a non-device adoption remains safe.
 #[tokio::test]
-async fn upgrade_adoption_returns_stored_key_and_no_key_is_safe() {
+async fn upgrade_adoption_adopts_its_attempt_under_any_authorization() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "sid-upgrade-key";
     let t: Arc<dyn Transport> = Rec::new("upgrade", &log);
     let attempt = t.attempt_id().unwrap();
-    let expected_key = direct::transport_key("secret");
     let adopted = conn.adopt_direct_transport(
         pid,
         t,
@@ -6869,23 +6791,8 @@ async fn upgrade_adoption_returns_stored_key_and_no_key_is_safe() {
     );
     assert!(matches!(
         adopted,
-        DirectAdoption::Adopted { attempt: seen, tkey: Some(key) }
-            if seen == attempt && key == expected_key
+        DirectAdoption::Adopted { attempt: seen } if seen == attempt
     ));
-    let source = conn.links[pid].source;
-    let fresh_worker: Arc<dyn Transport> = Rec::new("upgrade-worker", &log);
-    let fresh_source = fresh_worker.source_id().unwrap();
-    assert!(conn.accept_workers_ready(pid, vec![fresh_worker], source));
-    assert!(conn.links[pid].worker_sources.contains(&fresh_source));
-    assert!(matches!(
-        conn.stage_event(Ev::Sourced {
-            pid: pid.into(),
-            source: fresh_source,
-            inner: Box::new(Ev::Control(pid.into(), json!({ "type": "fresh" }))),
-        }),
-        Some((Ev::Control(..), Some(source))) if source == fresh_source
-    ));
-
     let no_key_pid = "sid-upgrade-no-key";
     let no_key: Arc<dyn Transport> = Rec::new("no-key", &log);
     let no_key_attempt = no_key.attempt_id().unwrap();
@@ -6900,7 +6807,7 @@ async fn upgrade_adoption_returns_stored_key_and_no_key_is_safe() {
             Some(DirectAuth::ephemeral(2)),
             None,
         ),
-        DirectAdoption::Adopted { tkey: None, .. }
+        DirectAdoption::Adopted { .. }
     ));
     assert!(conn.links.contains_key(no_key_pid));
 }
@@ -7105,12 +7012,12 @@ async fn handed_promotion_duplicate_leaves_no_orphan() {
 }
 
 /// A dead primary can be replaced atomically: the new epoch installs the
-/// incoming Arc, revokes old workers/sources, and accepts fresh K>1 workers.
+/// incoming Arc, attempt and source.
 #[tokio::test]
-async fn changed_primary_revokes_old_workers_and_accepts_fresh_workers() {
+async fn a_changed_primary_is_replaced_whole() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-workers-replace";
+    let pid = "sid-primary-replace";
     let old_primary: Arc<dyn Transport> = Rec::new("old-primary", &log);
     let old_source = old_primary.source_id().unwrap();
     let old_attempt = net::AttemptId::next();
@@ -7118,10 +7025,6 @@ async fn changed_primary_revokes_old_workers_and_accepts_fresh_workers() {
     link.source = old_source;
     link.attempt = Some(old_attempt);
     link.generation = 7;
-    let old_worker: Arc<dyn Transport> = Rec::new("old-worker", &log);
-    let old_worker_source = old_worker.source_id().unwrap();
-    link.workers = vec![old_worker.clone()];
-    link.worker_sources.insert(old_worker_source);
     conn.links.insert(pid.into(), link);
     old_primary.force_close();
     let new_primary: Arc<dyn Transport> = Rec::new("new-primary", &log);
@@ -7139,37 +7042,16 @@ async fn changed_primary_revokes_old_workers_and_accepts_fresh_workers() {
     assert_eq!(conn.links[pid].attempt, Some(new_attempt));
     assert_eq!(conn.links[pid].source, new_source);
     assert!(!new_primary.is_dead());
-    assert!(old_worker.is_dead());
-    assert!(conn.links[pid].worker_sources.is_empty());
-    assert!(conn
-        .stage_event(Ev::Sourced {
-            pid: pid.into(),
-            source: old_worker_source,
-            inner: Box::new(Ev::Control(pid.into(), json!({ "type": "old" }))),
-        })
-        .is_none());
-    let fresh_worker: Arc<dyn Transport> = Rec::new("fresh-worker", &log);
-    let fresh_source = fresh_worker.source_id().unwrap();
-    assert!(conn.accept_workers_ready(pid, vec![fresh_worker], new_source));
-    assert!(conn.links[pid].worker_sources.contains(&fresh_source));
-    assert!(matches!(
-        conn.stage_event(Ev::Sourced {
-            pid: pid.into(),
-            source: fresh_source,
-            inner: Box::new(Ev::Control(pid.into(), json!({ "type": "fresh" }))),
-        }),
-        Some((Ev::Control(..), Some(source))) if source == fresh_source
-    ));
 }
 
 /// A live different-attempt primary is rejected before mutation; the old
-/// primary, workers, source authority, and epoch stay exact and the incoming
+/// primary, source authority, and epoch stay exact and the incoming
 /// transport is discarded.
 #[tokio::test]
 async fn live_different_attempt_primary_is_rejected_without_hybrid() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-workers-live-reject";
+    let pid = "sid-primary-live-reject";
     let old_primary: Arc<dyn Transport> = Rec::new("old-primary", &log);
     let old_source = old_primary.source_id().unwrap();
     let old_attempt = net::AttemptId::next();
@@ -7177,10 +7059,6 @@ async fn live_different_attempt_primary_is_rejected_without_hybrid() {
     link.source = old_source;
     link.attempt = Some(old_attempt);
     link.generation = 7;
-    let old_worker: Arc<dyn Transport> = Rec::new("old-worker", &log);
-    let old_worker_source = old_worker.source_id().unwrap();
-    link.workers = vec![old_worker.clone()];
-    link.worker_sources.insert(old_worker_source);
     conn.links.insert(pid.into(), link);
     let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
     let incoming_attempt = incoming.attempt_id().unwrap();
@@ -7198,15 +7076,13 @@ async fn live_different_attempt_primary_is_rejected_without_hybrid() {
     assert_eq!(link.source, old_source);
     assert_eq!(link.generation, 7);
     assert!(!old_primary.is_dead());
-    assert!(!old_worker.is_dead());
-    assert!(link.worker_sources.contains(&old_worker_source));
     assert!(conn.direct_pending.contains_key(pid));
     await_path_close(&mut conn, pid, incoming.as_ref()).await;
 }
 
 /// A LAN reservation carries the exact checked attempt and authenticated
-/// device binding. It adopts once, consumes only that reservation, mints no
-/// worker key, is the pair (trusted, named, `OwnerDevice`) while its binding
+/// device binding. It adopts once, consumes only that reservation, is the
+/// pair (trusted, named, `OwnerDevice`) while its binding
 /// is live, and a duplicate Arc is harmless.
 #[tokio::test]
 async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
@@ -7245,7 +7121,7 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
 
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
-        DirectAdoption::Adopted { attempt: seen, tkey: None } if seen == attempt
+        DirectAdoption::Adopted { attempt: seen } if seen == attempt
     ));
     let link = &conn.links[pid];
     assert_eq!(link.direct_route, filament_transport::lan::ROUTE_LAN);
@@ -7321,7 +7197,7 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
     conn.seed_lan(fleet_pid, "fleet", "fleet-rv", true, fleet_lan_attempt);
     assert!(matches!(
         conn.adopt_direct(fleet_pid, fleet_lan, filament_transport::lan::ROUTE_LAN),
-        DirectAdoption::Adopted { tkey: None, .. }
+        DirectAdoption::Adopted { .. }
     ));
     assert!(!conn.links[fleet_pid].trusted, "a fleet LAN reservation was trusted");
     assert!(conn.links[fleet_pid].verified_name.is_none());
@@ -7339,7 +7215,6 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
     );
     let auth = DirectAuth::lan_device(1, "dev", "secret");
     assert!(auth.device_binding.is_some());
-    assert!(auth.transport_key().is_none());
 }
 
 /// A live LAN link is deduped by its authenticated reservation. Its exact
@@ -7780,25 +7655,21 @@ async fn source_envelope_validation_is_strict() {
 }
 
 #[tokio::test]
-async fn chunk_attribution_fences_pairing_and_worker_dispatch() {
+async fn chunk_attribution_fences_pairing_dispatch() {
     let (mut conn, _far, mut rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "pairing-peer";
     let primary = Rec::new("primary", &log);
     let source = primary.source_id().unwrap();
-    let worker = Rec::new("worker", &log);
-    let worker_source = worker.source_id().unwrap();
     let retired = net::SourceId::next();
     let mut link = relay_link(pid, "peer", "peer", primary);
     link.source = source;
-    link.worker_sources.insert(worker_source);
     conn.links.insert(pid.into(), link);
     let chunk = |s, envelope: &str, inner: &str| Ev::Sourced {
         pid: envelope.into(), source: s,
         inner: Box::new(Ev::Chunk(inner.into(), 42, Some(0), bytes::Bytes::from_static(b"pair"))),
     };
     assert!(matches!(conn.stage_event(chunk(source, pid, pid)), Some((Ev::Chunk(..), Some(s))) if s == source));
-    assert!(matches!(conn.stage_event(chunk(worker_source, pid, pid)), Some((Ev::Chunk(..), Some(s))) if s == worker_source));
     assert!(conn.stage_event(chunk(retired, pid, pid)).is_none());
     assert!(conn.stage_event(chunk(source, pid, "other")).is_none());
     assert!(conn.stage_event(Ev::Chunk(pid.into(), 42, Some(0), bytes::Bytes::new())).is_none());
@@ -7828,8 +7699,6 @@ async fn chunk_attribution_fences_pairing_and_worker_dispatch() {
     conn.flush_pending_source(standby_source);
     conn.links.get_mut(pid).unwrap().source = source;
     assert!(conn.stage_event(rx.try_recv().unwrap()).is_none());
-    conn.links.get_mut(pid).unwrap().worker_sources.clear();
-    assert!(conn.stage_event(chunk(worker_source, pid, pid)).is_none());
 }
 
 #[tokio::test]
@@ -8047,29 +7916,6 @@ async fn a_standby_source_buffers_until_adoption_then_replays() {
     conn.flush_pending_source(source);
     let ev = rx.try_recv().unwrap();
     assert!(matches!(conn.stage_event(ev), Some((Ev::Control(..), Some(s))) if s == source));
-}
-
-/// A workers-ready from an older primary must not authorize its workers on
-/// the new link; the current primary's ready is accepted.
-#[tokio::test]
-async fn stale_workers_ready_is_refused_and_current_is_accepted() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-workers-source";
-    let primary = Rec::new("primary", &log);
-    let primary_source = primary.source_id().unwrap();
-    let mut link = relay_link(pid, "peer", "peer", primary);
-    link.source = primary_source;
-    conn.links.insert(pid.to_string(), link);
-    let old_worker = Rec::new("old-worker", &log);
-    let old_source = old_worker.source_id().unwrap();
-    let new_worker = Rec::new("new-worker", &log);
-    let new_source = new_worker.source_id().unwrap();
-    assert!(!conn.accept_workers_ready(pid, vec![old_worker], net::SourceId::UNASSIGNED));
-    assert!(conn.links[pid].workers.is_empty());
-    assert!(conn.accept_workers_ready(pid, vec![new_worker], primary_source));
-    assert!(conn.links[pid].worker_sources.contains(&new_source));
-    assert!(!conn.links[pid].worker_sources.contains(&old_source));
 }
 
 /// Exact duplicate readiness for an adopted attempt is harmless; the live
@@ -9523,7 +9369,7 @@ async fn a_revoked_link_closes_on_the_peers_ack_and_not_before() {
     assert_eq!(conn.sources.closing.len(), 1, "a stale nonce or another pid completed the cut");
     assert!(!closed_within(&t, Duration::from_millis(100)).await, "closed on a stale ack");
     // The peer may answer on another path of the same session (its primary
-    // after a promotion, a worker): the nonce binds it, not the source.
+    // after a promotion): the nonce binds it, not the source.
     assert!(
         conn.stage_event(revoked_ack("sid-r", net::SourceId::next(), &nonce)).is_none(),
         "the ack authorizes nothing and is never dispatched"

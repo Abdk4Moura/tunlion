@@ -275,7 +275,6 @@ pub(super) fn close_dropped_link(old: Link) {
     let (closing, ended): (Vec<Arc<dyn Transport>>, Vec<Arc<dyn Transport>>) = old
         .transport
         .into_iter()
-        .chain(old.workers)
         .partition(|t| close_still_owed(t.as_ref()));
     // A transport that ended has no frame left to deliver: closed and
     // released now, its socket with it.
@@ -567,10 +566,6 @@ pub struct Link {
     pub source: net::SourceId,
     /// Direct readiness attempt that owns this link, if direct.
     pub attempt: Option<net::AttemptId>,
-    /// Immutable identities of the current parallel worker transports. Kept
-    /// separate from `source` so a worker can never authorize primary teardown
-    /// and a stale worker source is removed with its worker.
-    pub worker_sources: SimHashSet<net::SourceId>,
     pub attempts: u32,
     /// C12: proof-verified known device (per link, not global)
     pub trusted: bool,
@@ -597,10 +592,6 @@ pub struct Link {
     /// Route label for a direct link (no WebRTC `route()` to query): `direct-quic`
     /// for rung-1, `holepunched` for rung-2. Ignored for WebRTC links.
     pub direct_route: String,
-    /// Parallel QUIC transports for multi-stream file transfer
-    /// (`TUNLION_DIRECT_STREAMS` > 1). Empty when striping is disabled
-    /// or when the link uses a non-QUIC transport.
-    pub workers: Vec<Arc<dyn Transport>>,
     /// When this link was established. Reported when an establish is refused
     /// over it (warm-hold no longer needs a pair-proof grace: it never asks to
     /// replace a live link at all).
@@ -1328,11 +1319,6 @@ pub struct Conn {
     /// configured peers so `tunlion reach`/`ssh` is instant. Tracked per-peer
     /// with LRU eviction and exponential backoff on failures.
     pub warm_hold: WarmHold,
-    /// Oneshot senders for per-endpoint worker port negotiation, keyed by pid.
-    /// The dialer-side `spawn_direct_workers` stores a sender here; the
-    /// `worker-ports` control message handler delivers the acceptor's port list
-    /// through it. Removed by the receiver on delivery (one-shot).
-    pub worker_port_tx: HashMap<String, oneshot::Sender<Vec<u16>>>,
     pub builds: BuildPipeline,
     /// The injected terminal sink. Every line `Conn` renders goes through this
     /// instead of `crate::ui`, so the host can be a test capture or a daemon
@@ -2278,7 +2264,6 @@ impl Conn {
             local_port: None,
             local_listener: None,
             warm_hold: WarmHold::default(),
-            worker_port_tx: HashMap::new(),
             builds: BuildPipeline::new(),
             log,
             host,
@@ -2562,8 +2547,7 @@ impl Conn {
         };
         let carrying = match source {
             Some(s) if s == link.source => link.transport.clone(),
-            Some(s) => link.workers.iter().find(|w| w.source_id() == Some(s)).cloned(),
-            None => None,
+            _ => None,
         };
         let mut out: Vec<Arc<dyn Transport>> = carrying.into_iter().collect();
         if let Some(primary) = link.transport.clone() {
@@ -3107,14 +3091,13 @@ impl Conn {
             .map(|l| {
                 // #246: a link mid-establish (peer present, ICE still working
                 // toward Connected) is making progress even before any
-                // transport/worker exists. Counting it as live is what lets a
+                // transport exists. Counting it as live is what lets a
                 // Normal re-dial yield to the in-flight establish instead of
                 // arming a fresh direct attempt whose 5s fallback timer then
                 // tears that establish down at the moment it is about to win.
                 let peer_live = l.peer.as_ref().map(|p| p.is_live()).unwrap_or(false);
                 let primary_ok = l.transport.as_ref().map(|t| !t.is_dead()).unwrap_or(false);
-                let workers_ok = l.workers.iter().any(|w| !w.is_dead());
-                link_has_live_for(peer_live, primary_ok, workers_ok)
+                link_has_live_for(peer_live, primary_ok)
             })
             .unwrap_or(false)
     }
@@ -3493,8 +3476,7 @@ impl Conn {
             None
         };
         let peer = old.peer.take();
-        let closing: Vec<Arc<dyn Transport>> =
-            old.transport.take().into_iter().chain(std::mem::take(&mut old.workers)).collect();
+        let closing: Vec<Arc<dyn Transport>> = old.transport.take().into_iter().collect();
         #[cfg(feature = "sim")]
         {
             let reason = frame["path_refusal"]
@@ -3667,9 +3649,6 @@ impl Conn {
             if let Some(t) = l.transport.as_ref() {
                 crate::recv::forget_control_writer(t);
             }
-            for w in &l.workers {
-                crate::recv::forget_control_writer(w);
-            }
         }
         if let Some(l) = old.as_ref() {
             // Every link leaves through here, so this is the one place a
@@ -3713,7 +3692,7 @@ impl Conn {
     pub fn close_links_for_exit(&self) -> usize {
         let mut n = 0;
         for l in self.links.values() {
-            for t in l.transport.iter().chain(l.workers.iter()) {
+            for t in l.transport.iter() {
                 t.force_close();
                 n += 1;
             }

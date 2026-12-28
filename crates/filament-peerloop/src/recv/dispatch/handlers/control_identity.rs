@@ -191,35 +191,6 @@ impl RecvLoop<'_> {
         Ok(Step::Proceed)
     }
 
-    /// `Some("worker-ports")`.
-    pub(in crate::recv::dispatch) fn on_worker_ports(
-        &mut self,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        let pid = v["for"].as_str().unwrap_or_default();
-        log.trace(&format!(
-            "[T:CLI] worker-ports handler: looking up key={pid}"
-        ));
-        if let Some(tx) = conn.worker_port_tx.remove(pid) {
-            log.trace(&format!("[T:CLI] worker-ports handler: FOUND key={pid}"));
-            let ports: Vec<u16> = v["ports"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|p| p.as_u64().map(|x| x as u16))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = tx.send(ports);
-        }
-    }
-
     /// `Some("wg-key")`: an offer, handled by the responder (the end whose
     /// overlay address is higher). Installs the key of the connection the
     /// offer names, only if that is this end's current connection and the

@@ -31,7 +31,7 @@
 //! storage-failure vocabulary, the in-order `StdoutSink`, the `IncomingFile`
 //! state, the whole-file verify and the confinement-safe `.part` open. It also
 //! carries `recv::transfer_truth`, the host-free truth/decision half lifted
-//! from `cli/src/transfer_truth.rs`: the sequential-accept rule, the resume
+//! from `cli/src/transfer_truth.rs`: the resume
 //! line, the partials a receive recorded and the ones actually kept, and the
 //! sender-gone sentence. It also carries `recv::report`: the per-invocation
 //! `RecvReport` (files, last refusal, outcome, `--json` object) that replaced

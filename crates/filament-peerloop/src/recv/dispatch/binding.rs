@@ -44,15 +44,12 @@ pub(super) async fn arrival_binding(
     let link = conn.link(pid)?;
     let (transport, peer) = match source {
         Some(source) if source == link.source => (link.transport.clone()?, link.peer.clone()),
-        Some(source) => match link.workers.iter().find(|w| w.source_id() == Some(source)) {
-            Some(worker) => (worker.clone(), None),
-            None => {
-                let path = conn.resil.draining.get(&source).filter(|d| d.pid == pid)?;
-                let transport = path.transport.as_ref()?.upgrade()?;
-                let peer = path.peer.as_ref().and_then(|peer| peer.upgrade());
-                (transport, peer)
-            }
-        },
+        Some(source) => {
+            let path = conn.resil.draining.get(&source).filter(|d| d.pid == pid)?;
+            let transport = path.transport.as_ref()?.upgrade()?;
+            let peer = path.peer.as_ref().and_then(|peer| peer.upgrade());
+            (transport, peer)
+        }
         None => (link.transport.clone()?, link.peer.clone()),
     };
     let fingerprints = match peer {

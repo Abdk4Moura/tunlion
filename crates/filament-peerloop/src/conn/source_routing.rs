@@ -574,10 +574,11 @@ impl Conn {
         true
     }
 
-    /// A source is current when it is the link's primary source, or (for
-    /// Control and Chunk only) one of its current worker sources. PcState/ChannelReady
-    /// and a departure barrier (`Ev::PeerLeft`) are primary-only so a worker
-    /// can never trigger primary teardown/readiness or a departure.
+    /// A source is current when it is the link's source, or (for Control and
+    /// Chunk only) a replaced path of the link that is still draining.
+    /// PcState/ChannelReady and a departure barrier (`Ev::PeerLeft`) are the
+    /// link's source's only, so a draining path can never trigger teardown,
+    /// readiness or a departure.
     pub(super) fn source_current(&self, pid: &str, source: net::SourceId, inner: &Ev) -> bool {
         let Some(link) = self.links.get(pid) else {
             return false;
@@ -586,7 +587,7 @@ impl Conn {
             return true;
         }
         matches!(inner, Ev::Control(..) | Ev::Chunk(..))
-            && (link.worker_sources.contains(&source) || self.draining_for(pid, source))
+            && self.draining_for(pid, source)
     }
 
     /// Buffer a pre-adoption event for a registered source. Per-source and total

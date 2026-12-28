@@ -738,7 +738,7 @@ mod standing_expiry_tests {
         end_standing_on_adoption(&mut verified, &mut standing, "p");
         assert!(!verified.contains("p") && verified.contains("q"));
         let src = tunlion_source_scan::source!("dispatch/handlers/links.rs");
-        let adopted = src.find("crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,").expect("the adoption");
+        let adopted = src.find("if !matches!(verdict, crate::conn::DirectAdoption::Adopted { .. }) {").expect("the adoption");
         let after = &src[adopted..adopted + 600];
         assert!(
             after.contains("end_standing_on_adoption(fleet_verified, fleet_standing, &pid)"),

@@ -234,10 +234,9 @@ impl RecvLoop<'_> {
         }
         let named_before = conn.link(&pid).and_then(|l| l.verified_name.clone());
         let verdict = conn.adopt_direct(&pid, t.clone(), route);
-        let tkey = match verdict {
-            crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,
-            _ => return Ok(Step::NextPass),
-        };
+        if !matches!(verdict, crate::conn::DirectAdoption::Adopted { .. }) {
+            return Ok(Step::NextPass);
+        }
         // The adoption started the link's identity over: its fleet standing
         // ends too, and only a fresh hello on this transport earns it back.
         crate::recv::fleet::end_standing_on_adoption(fleet_verified, fleet_standing, &pid);
@@ -253,9 +252,6 @@ impl RecvLoop<'_> {
                     log.say(&format!("identity verified: '{n}' (auto-accepting)"));
                 }
             }
-        }
-        if let Some(k) = tkey.filter(|_| route != filament_transport::lan::ROUTE_LAN) {
-            conn.spawn_direct_workers(&pid, &t, k);
         }
         // A link on a brokered meeting place: adoption just copied the
         // dial name into verified_name and marked it trusted. Re-bind it
@@ -359,27 +355,6 @@ impl RecvLoop<'_> {
             let _ = tx.send(Ev::sourced_channel_ready(pid, t));
         }
         Ok(Step::Proceed)
-    }
-
-    /// `Ev::DirectWorkersReady(pid, workers, primary_source)`.
-    pub(in crate::recv::dispatch) fn on_direct_workers_ready(
-        &mut self,
-        pid: String,
-        workers: Vec<Arc<dyn Transport>>,
-        primary_source: net::SourceId,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        if conn.accept_workers_ready(&pid, workers, primary_source) {
-            let count = conn.link(&pid).map(|l| l.workers.len()).unwrap_or(0);
-            log.debug(&format!("worker transports ready: {pid} {count} workers"));
-        } else {
-            log.debug(&format!("stale worker transports refused: {pid}"));
-        }
     }
 
     /// `Ev::DirectUpgradeReady(pid, t, route)`.

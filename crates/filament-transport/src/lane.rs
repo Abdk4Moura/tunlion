@@ -27,7 +27,7 @@
 /// The stream or class a frame rides, highest priority first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lane {
-    /// Control frames, and every frame of a one-shot worker stream.
+    /// Control frames.
     Control,
     /// A session's bytes, and the end of a session that wrote on it.
     Interactive,
@@ -79,27 +79,17 @@ pub enum Frame<'a> {
     Data(DataClass),
 }
 
-/// Does a link carry lanes beside its control stream? Every primary link
-/// does: the direct protocol (`filament-direct/3`) has no one-stream mode,
-/// and a build of an older protocol is refused at the handshake
-/// (`direct::version_refusal`), never linked. A worker carries data only, on
-/// a stream of its own. Pure.
-pub fn has_data_lane(primary: bool) -> bool {
-    primary
-}
-
-/// The one decision of which lane a frame rides. On a link without lanes,
-/// everything is control. A message that ends a stream (its close, an exec's
+/// The one decision of which lane a frame rides. Every direct link carries
+/// lanes beside its control stream: the direct protocol (`filament-direct/3`)
+/// has no one-stream mode, and a build of an older protocol is refused at the
+/// handshake (`direct::version_refusal`), never linked. A message that ends a stream (its close, an exec's
 /// exit, a file's end) follows that stream's data on the lane the data went
 /// on, because the peer drops a closed stream's pipe and data arriving after
 /// its close is lost; so does a message the peer must handle before that end
 /// (`ordered_with_a_stream_end`); with no data written it rides the
 /// interactive lane, where a session's end goes. Access gossip is background.
 /// Every other control message is control. Pure.
-pub fn lane_of(frame: Frame<'_>, lanes: bool) -> Lane {
-    if !lanes {
-        return Lane::Control;
-    }
+pub fn lane_of(frame: Frame<'_>) -> Lane {
     match frame {
         Frame::Data(DataClass::Interactive) => Lane::Interactive,
         Frame::Data(DataClass::Bulk) => Lane::Bulk,
@@ -156,10 +146,9 @@ fn ordered_with_a_stream_end(msg_type: &str) -> bool {
 /// says this end sent everything it will on the path (`path-done`) must
 /// follow the data of every lane, not overtake it on the control stream.
 /// Each copy names its lane and how many there are (`lane`, `of`), and the
-/// receiver acts once it has read them all. A link without lanes sends one,
-/// on its one stream. Pure.
-pub fn barrier_lanes(msg_type: &str, lanes: bool) -> &'static [Lane] {
-    if lanes && msg_type == "path-done" {
+/// receiver acts once it has read them all. Pure.
+pub fn barrier_lanes(msg_type: &str) -> &'static [Lane] {
+    if msg_type == "path-done" {
         &[Lane::Interactive, Lane::Background, Lane::Bulk]
     } else {
         &[]
@@ -252,18 +241,15 @@ fn ctl(msg_type: &str) -> Frame<'_> {
 #[cfg(test)]
 #[test]
 fn each_class_rides_its_own_lane_in_priority_order() {
-    assert_eq!(lane_of(Frame::Data(DataClass::Interactive), true), Lane::Interactive);
-    assert_eq!(lane_of(Frame::Data(DataClass::Bulk), true), Lane::Bulk);
-    assert_eq!(lane_of(ctl("exec-open"), true), Lane::Control);
-    assert_eq!(lane_of(ctl("obj-gossip-objs"), true), Lane::Background);
-    assert_eq!(lane_of(ctl("obj-gossip-fp"), true), Lane::Background);
-    assert_eq!(lane_of(ctl(DECIDING_GOSSIP_TYPE), true), Lane::Control, "an object that changes a decision is never paced");
+    assert_eq!(lane_of(Frame::Data(DataClass::Interactive)), Lane::Interactive);
+    assert_eq!(lane_of(Frame::Data(DataClass::Bulk)), Lane::Bulk);
+    assert_eq!(lane_of(ctl("exec-open")), Lane::Control);
+    assert_eq!(lane_of(ctl("obj-gossip-objs")), Lane::Background);
+    assert_eq!(lane_of(ctl("obj-gossip-fp")), Lane::Background);
+    assert_eq!(lane_of(ctl(DECIDING_GOSSIP_TYPE)), Lane::Control, "an object that changes a decision is never paced");
     let order = [Lane::Control, Lane::Interactive, Lane::Background, Lane::Bulk];
     for w in order.windows(2) {
         assert!(w[0].priority() > w[1].priority(), "{:?} must be sent before {:?}", w[0], w[1]);
-    }
-    for f in [Frame::Data(DataClass::Interactive), Frame::Data(DataClass::Bulk), ctl("obj-gossip-objs"), ctl("l2-close")] {
-        assert_eq!(lane_of(f, false), Lane::Control, "a link without lanes has one stream");
     }
     assert!(bulk_has_room(0, BULK_QUEUE_SHARE));
     assert!(!bulk_has_room(1, BULK_QUEUE_SHARE));
@@ -276,9 +262,9 @@ fn each_class_rides_its_own_lane_in_priority_order() {
 #[test]
 fn a_close_follows_its_streams_data() {
     for t in ["l2-close", "exec-close", "pty-close", "file-end"] {
-        assert_eq!(lane_of(Frame::Control { msg_type: t, wrote_on: Some(Lane::Bulk) }, true), Lane::Bulk, "{t}");
-        assert_eq!(lane_of(Frame::Control { msg_type: t, wrote_on: Some(Lane::Interactive) }, true), Lane::Interactive, "{t}");
-        assert_eq!(lane_of(ctl(t), true), Lane::Interactive, "{t}");
+        assert_eq!(lane_of(Frame::Control { msg_type: t, wrote_on: Some(Lane::Bulk) }), Lane::Bulk, "{t}");
+        assert_eq!(lane_of(Frame::Control { msg_type: t, wrote_on: Some(Lane::Interactive) }), Lane::Interactive, "{t}");
+        assert_eq!(lane_of(ctl(t)), Lane::Interactive, "{t}");
     }
 }
 
@@ -290,13 +276,12 @@ fn a_close_follows_its_streams_data() {
 #[cfg(test)]
 #[test]
 fn a_path_done_follows_every_data_lane_and_one_stream_needs_one() {
-    let on = barrier_lanes("path-done", true);
+    let on = barrier_lanes("path-done");
     for lane in [Lane::Interactive, Lane::Background, Lane::Bulk] {
         assert!(on.contains(&lane), "path-done does not follow the {} lane", lane.name());
     }
     assert!(!on.contains(&Lane::Control), "the control stream may overtake data");
-    assert!(barrier_lanes("path-done", false).is_empty(), "one stream: the ordinary send");
-    assert!(barrier_lanes("path-promote", true).is_empty());
+    assert!(barrier_lanes("path-promote").is_empty());
 }
 
 #[cfg(test)]
@@ -304,13 +289,12 @@ fn a_path_done_follows_every_data_lane_and_one_stream_needs_one() {
 fn a_forwarded_signal_rides_the_lane_of_the_close_that_follows_it() {
     for wrote_on in [None, Some(Lane::Interactive), Some(Lane::Bulk)] {
         assert_eq!(
-            lane_of(Frame::Control { msg_type: "exec-signal", wrote_on }, true),
-            lane_of(Frame::Control { msg_type: "l2-close", wrote_on }, true),
+            lane_of(Frame::Control { msg_type: "exec-signal", wrote_on }),
+            lane_of(Frame::Control { msg_type: "l2-close", wrote_on }),
             "a signal and its session's close must not ride two independently read streams"
         );
     }
-    assert_eq!(lane_of(ctl("exec-signal"), false), Lane::Control, "one stream: one lane");
-    assert_eq!(lane_of(ctl("exec-alive"), true), Lane::Control, "a heartbeat is not ordered with an end");
+    assert_eq!(lane_of(ctl("exec-alive")), Lane::Control, "a heartbeat is not ordered with an end");
 }
 
 /// The cap is the link's rate times `BACKGROUND_WAIT`, within its floor and
@@ -343,9 +327,3 @@ fn background_bytes_in_one_round_trip_are_bounded_by_the_links_rate() {
     assert!(wait <= BACKGROUND_WAIT, "a keystroke behind the cap waits {wait:?}");
 }
 
-#[cfg(test)]
-#[test]
-fn every_primary_link_has_a_data_lane_and_a_worker_none() {
-    assert!(has_data_lane(true));
-    assert!(!has_data_lane(false), "a worker has one stream");
-}

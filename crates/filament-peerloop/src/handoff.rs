@@ -268,11 +268,6 @@ impl Transport for HandoffTransport {
     fn force_close(&self) {
         self.current().force_close()
     }
-    async fn open_stream(
-        &self,
-    ) -> Option<(quinn::SendStream, quinn::RecvStream, quinn::Connection)> {
-        self.current().open_stream().await
-    }
     fn send_datagram(&self, packet: &[u8]) -> Result<()> {
         self.current().send_datagram(packet)
     }

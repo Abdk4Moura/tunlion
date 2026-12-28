@@ -21,7 +21,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::FutureExt;
-use quinn::{Connection, RecvStream, SendStream};
 use filament_pair::channel::{self as kex, Kind, Sealer};
 use filament_signal::Client;
 use serde_json::{json, Value};
@@ -222,30 +221,15 @@ pub fn establish_grace_ms() -> u64 {
         .max(stall_ms())
 }
 
-/// Multi-streaming concurrency for the direct-QUIC transport: how many parallel
-/// worker connections to dial (or accept) for a single file transfer.  The
-/// sender stripes each file into K equal-size ranges and fans them out over K
-/// authenticated QUIC connections, each writing to its own file region on disk
-/// at the receiver.  Defaults to `min(max(1, available_parallelism - 1), 4)` —
-/// i.e. one less than the CPU count, at least 1, capped at 4 (diminishing
-/// returns beyond 4 for a single flow over the same bottleneck).  Overridable
-/// via `TUNLION_DIRECT_STREAMS`; setting it to 1 gives today's single-stream
-/// behaviour.
-/// Default K=1 (single-stream) — K>1 is disabled by default until the
-/// cross-machine primary-death bug is fixed. Set TUNLION_DIRECT_STREAMS=n
-/// to override. Once fixed, this reverts to 0 (auto-calc = min(cpus-1,4)).
-pub const DIRECT_STREAMS_DEFAULT: usize = 1; // K=1 single-stream (safe default, no striping risk)
-
-/// Read the configured number of direct-QUIC worker streams
-/// (`TUNLION_DIRECT_STREAMS`). Defaults to 1 (single-stream safe default).
-/// Set `TUNLION_DIRECT_STREAMS=n` to enable K>1 mesh streaming.
-pub fn direct_streams() -> usize {
-    std::env::var("TUNLION_DIRECT_STREAMS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DIRECT_STREAMS_DEFAULT)
-}
+// A file streams over one direct connection. Striping it over K parallel
+// QUIC connections to the same peer (`TUNLION_DIRECT_STREAMS`, removed
+// 2026-12) bought nothing: every worker crossed the same bottleneck as the
+// primary, and on two same-region VMs over a 2 Gbps link K=4 moved 235.7 MB/s
+// against K=1's 233.3 MB/s (about 1%) once the UDP socket buffers were sized.
+// It had been off by default since v0.4.1 and carried its own defects: a
+// file's end rode the primary while its last range rode a worker, so nothing
+// ordered the end after that range, and a primary-death bug that was never
+// confirmed fixed. See docs/design-adaptive-transport-portfolio.md.
 
 /// P2 (GAP-2): how long a long-lived acceptor's signaling link may go SILENT
 /// (no inbound socket.io event AND no successful `sync` ack) before the outer
@@ -542,11 +526,6 @@ pub enum Ev {
     /// data. Distinct event so the normal `adopt_direct` path is never reached for
     /// a probe.
     DirectUpgradeReady(String, Arc<dyn Transport>, &'static str),
-    /// Async completion: K-1 worker transports connected and ready for
-    /// multi-stream striping. Carries (peer sid, workers, originating primary
-    /// source) so a stale ready from a replaced primary cannot authorize old
-    /// worker sources on the new link.
-    DirectWorkersReady(String, Vec<Arc<dyn Transport>>, SourceId),
     /// Loop-owned token to drain one buffered event after source adoption.
     ReplaySource(SourceId),
     /// Loop-owned, source-bound room departure deferred behind replay.
@@ -570,7 +549,7 @@ pub enum Ev {
     /// `Chunk(peer_id, stream_sid, abs_offset, payload)`.
     /// `abs_offset` is `None` for transports without offset info (DataChannel).
     /// `Some(pos)` for direct-QUIC which embeds the absolute byte offset in
-    /// every data frame, enabling out-of-order multi-stream writes.
+    /// every data frame, so each chunk is written at its own offset.
     Chunk(String, u32, Option<u64>, Bytes),
     PcState(String, String),
     /// A local outgoing stream finished (sent by the streaming task so the
@@ -666,7 +645,6 @@ impl Ev {
             Ev::ChannelReady(..) => "ChannelReady",
             Ev::DirectReady(..) => "DirectReady",
             Ev::DirectUpgradeReady(..) => "DirectUpgradeReady",
-            Ev::DirectWorkersReady(..) => "DirectWorkersReady",
             Ev::ReplaySource(..) => "ReplaySource",
             Ev::ReplayDeparture(..) => "ReplayDeparture",
             Ev::Control(..) => "Control",
@@ -895,13 +873,6 @@ pub trait Transport: Send + Sync {
     /// so the peer can clean up its link. Called before drop_link purges the
     /// corpse, preventing the keepalive from leaking a zombie connection.
     fn force_close(&self) {}
-    /// If the transport rides an existing QUIC connection, open a new
-    /// bidirectional stream on it (mesh reuse) and return the streams plus
-    /// a clone of the underlying connection handle. Returns None when the
-    /// transport doesn't support stream-opening or the connection is dead.
-    async fn open_stream(&self) -> Option<(SendStream, RecvStream, quinn::Connection)> {
-        None
-    }
     /// Send one IP packet as an unreliable datagram (non-blocking). Default errors
     /// for transports without datagram support.
     fn send_datagram(&self, _packet: &[u8]) -> Result<()> {

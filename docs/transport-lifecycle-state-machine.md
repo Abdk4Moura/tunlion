@@ -39,7 +39,7 @@ Modeling the lifecycle explicitly makes each of these an **unrepresentable** or
   mirrored by croc and rsync. *Contract: a whole-file-verified transfer's ack is
   always delivered before any close.*
 - **guard** — the re-dial guard is **liveness-aware**: a link entry with no live
-  transport (`transport.is_none() && workers.is_empty()`) never blocks a fresh
+  transport (`transport.is_none()`) never blocks a fresh
   dial — it is purged and re-dialed. *Contract: a link in `conn.links` always has
   a live transport, or a dial in flight — never a persistent corpse.*
 
@@ -133,13 +133,13 @@ that made the model agree with the live system.
 
 | Model | Code |
 |---|---|
-| `T` (transport slot) | `main.rs` `Link.{transport, workers}`; `direct.rs DirectTransport` |
+| `T` (transport slot) | `conn.rs` `Link.transport`; `direct.rs DirectTransport` |
 | the re-dial `guard` | `main.rs:3421` `start_direct_inner` (existence vs liveness) |
 | `X` (sender transfer) | `main.rs` `OutFile.{accepted_once, sent, acked, done}`; the P4 no-ack window |
 | `R` (receiver) | `main.rs` up-loop `verify_incoming → delivery_ack_msg` |
 | `ack` teardown | receiver `conn.closed()` waits; sender `conn.close` + `Endpoint::wait_idle` (RFC 9000 §10.2) |
 | `role` | `net::polite_role` (CONTRACT.md "newer initiates") |
-| aggregate liveness | `detect_stall` `min(idle)` over primary + workers (multi-stream) — `T=LIVE` abstracts "alive if ANY connection moved a byte" |
+| liveness | `detect_stall` idle of the link's one transport. (It once aggregated a primary and K worker connections; that striping was removed.) |
 
 ## Honest boundary (a transition the model assumes the code must guarantee)
 
@@ -147,7 +147,7 @@ The `premature_close`/`transport_dies` transitions assume that closing/dropping 
 link **actually tears the connection down** (`T → DEAD`, observed by the peer as
 `ConnectionLost`). The code must make that true. A known way it is *not* true: a
 detached keepalive task that clones the `quinn::Connection` (`direct.rs`
-`keep_endpoint_alive`, and the per-worker `pending()` endpoint keeps) **outlives**
+`keep_endpoint_alive`) **outlives**
 the `DirectTransport`, so `drop_link` drops the transport but the connection keeps
 pinging and never closes — a **zombie** (alive at the transport, no data), the
 verify-before-accept / silence-watchdog "zombie link" class, *not* the modeled

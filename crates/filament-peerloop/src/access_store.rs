@@ -9225,7 +9225,7 @@ mod tests {
         let _ = a_dev;
         let lane = |msg: &GossipMsg| {
             let v = msg.to_json();
-            lane_of(Frame::Control { msg_type: v["type"].as_str().unwrap(), wrote_on: None }, true)
+            lane_of(Frame::Control { msg_type: v["type"].as_str().unwrap(), wrote_on: None })
         };
         let mut raws = history.clone();
         raws.insert(17, remove.clone());

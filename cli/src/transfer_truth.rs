@@ -10,6 +10,6 @@
 #![allow(unused_imports)]
 
 pub(crate) use filament_peerloop::recv::transfer_truth::{
-    KeptPartial, SessionPart, accept_is_sequential, kept_partials, note_part, resume_line,
+    KeptPartial, SessionPart, kept_partials, note_part, resume_line,
     sender_gone_message,
 };

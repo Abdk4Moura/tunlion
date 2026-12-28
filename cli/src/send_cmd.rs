@@ -81,12 +81,12 @@ pub(crate) use wording::{establish_timeout_hint, missing_input, no_peer_hint, re
 #[cfg(test)]
 pub(crate) use wording::offline_message;
 
-/// Offer the remember secret on EVERY live transport for the ceremony peer
-/// (primary plus parallel workers). A make-before-break promotion can have the
-/// receiver reading the new path while `conn.transport()` still names the old
-/// one; a single-transport send was lost exactly there, the sender stored its
-/// half, and neither side remembered the other. Repeats are safe because the
-/// receiver stores a repeated secret idempotently.
+/// Offer the remember secret on the ceremony peer's own link transport, not
+/// `conn.transport()`: a make-before-break promotion can have the receiver
+/// reading the new path while `conn.transport()` still names the old one; a
+/// send there was lost, the sender stored its half, and neither side
+/// remembered the other. Repeats are safe because the receiver stores a
+/// repeated secret idempotently.
 ///
 /// Only to the code's confirmed session on a link the ceremony covers
 /// (`Conn::holds_code_authority`): a rebuilt link is offered nothing.
@@ -94,24 +94,12 @@ async fn offer_pair_keep(conn: &Conn, pid: &str, secret: &str) -> bool {
     if !conn.holds_code_authority(pid).await {
         return false;
     }
-    let Some(link) = conn.link(pid) else {
+    let Some(t) = conn.link(pid).and_then(|l| l.transport.clone()) else {
         return false;
     };
-    let mut transports: Vec<Arc<dyn Transport>> = Vec::new();
-    if let Some(t) = &link.transport {
-        transports.push(t.clone());
-    }
-    transports.extend(link.workers.iter().cloned());
-    let mut handed = false;
-    for t in transports {
-        if t.send_control(&json!({ "type": "pair-keep", "secret": secret }))
-            .await
-            .is_ok()
-        {
-            handed = true;
-        }
-    }
-    handed
+    t.send_control(&json!({ "type": "pair-keep", "secret": secret }))
+        .await
+        .is_ok()
 }
 
 /// A sending `--remember` the receiver accepted, with the certificate it
@@ -2523,12 +2511,8 @@ pub(crate) async fn send_cmd(
             // ChannelReady, the transfer logic rides the trait unchanged.
             Ev::DirectReady(pid, t, route) => {
                 let verdict = conn.adopt_direct(&pid, t.clone(), route);
-                let tkey = match verdict {
-                    crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,
-                    _ => continue,
-                };
-                if let Some(k) = tkey.filter(|_| route != filament_transport::lan::ROUTE_LAN) {
-                    conn.spawn_direct_workers(&pid, &t, k);
+                if !matches!(verdict, crate::conn::DirectAdoption::Adopted { .. }) {
+                    continue;
                 }
                 let _ = tx.send(Ev::sourced_channel_ready(pid, t));
             }
@@ -2551,12 +2535,6 @@ pub(crate) async fn send_cmd(
                 }
                 filament_transport::lan::LanEvent::PairingNearby { .. } => {}
             },
-            Ev::DirectWorkersReady(pid, workers, primary_source) => {
-                if conn.accept_workers_ready(&pid, workers, primary_source) {
-                    let count = conn.link(&pid).map(|l| l.workers.len()).unwrap_or(0);
-                    crate::ui::debug(&format!("worker transports ready: {pid} {count} workers"));
-                }
-            }
             // P5 (GAP-6): a relay->direct upgrade probe's direct standby connected
             // ALONGSIDE the live relay link. Do NOT adopt it (that would clobber the
             // serving relay link); stash it as a warm standby and enter VERIFY. The
@@ -3061,24 +3039,6 @@ pub(crate) async fn send_cmd(
                             "refusing to send to '{fleet_target_name}': its certificate did not verify ({e})",
                                 fleet_target_name = fleet_target_name.shown()
                         ),
-                    }
-                }
-                Some("worker-ports") => {
-                    let pid = v["for"].as_str().unwrap_or_default();
-                    ui::trace(&format!(
-                        "[T:SERVE] worker-ports handler: looking up key={pid}"
-                    ));
-                    if let Some(tx) = conn.worker_port_tx.remove(pid) {
-                        ui::trace(&format!("[T:SERVE] worker-ports handler: FOUND key={pid}"));
-                        let ports: Vec<u16> = v["ports"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|p| p.as_u64().map(|x| x as u16))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let _ = tx.send(ports);
                     }
                 }
                 // #30 GAP 1: a one-shot sender must ANSWER the receiver's
@@ -3610,18 +3570,6 @@ pub(crate) async fn send_cmd(
                         }
                     }
                     let Some(t) = conn.transport() else { continue };
-                    // Build transport list: primary + any parallel QUIC workers.
-                    let workers = conn
-                        .link(&pid)
-                        .map(|l| l.workers.clone())
-                        .unwrap_or_default();
-                    let mut transports = vec![t];
-                    // A receiver writing to a stream (`receive -o -`, a pipe)
-                    // asks for one in-order stream; splitting the file across
-                    // parallel links would make it hold the later ranges.
-                    if !crate::transfer_truth::accept_is_sequential(&v) {
-                        transports.extend(workers);
-                    }
                     let offset = v["offset"].as_u64().unwrap_or(0);
                     let id = v["id"].as_str().unwrap_or_default().to_string();
                     {
@@ -3637,7 +3585,7 @@ pub(crate) async fn send_cmd(
                     // path to tiny chunks. On QUIC max_payload() is far larger, so
                     // far fewer chunks pass through the receiver's single event-loop
                     // consumer (record_range + seek + write) per byte.
-                    let chunk = transports[0].max_payload();
+                    let chunk = t.max_payload();
                     let tx2 = tx.clone();
                     // #28 test hook: the active peer's sid, so the streamer can
                     // synthesize a peer-left for it mid-flight (see stream_one).
@@ -3650,7 +3598,7 @@ pub(crate) async fn send_cmd(
                         let replaced = stop.clone();
                         match filament_peerloop::send::stream::stream_one(
                             out,
-                            transports,
+                            t,
                             id.clone(),
                             offset,
                             chunk,

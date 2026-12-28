@@ -1044,9 +1044,6 @@ async fn drive_over(
                 }
                 let _ = tx.send(Ev::sourced_channel_ready(pid, t));
             }
-            Ev::DirectWorkersReady(pid, workers, primary_source) => {
-                conn.accept_workers_ready(&pid, workers, primary_source);
-            }
             Ev::DirectUpgradeReady(pid, t, route) => {
                 conn.stash_upgrade_standby(&pid, t, route);
             }
@@ -1232,14 +1229,6 @@ async fn drive_over(
                     let Some(t) = conn.transport_of(&pid) else {
                         continue;
                     };
-                    let workers = conn
-                        .link(&pid)
-                        .map(|l| l.workers.clone())
-                        .unwrap_or_default();
-                    let mut transports = vec![t];
-                    if !crate::recv::transfer_truth::accept_is_sequential(&v) {
-                        transports.extend(workers);
-                    }
                     let offset = v["offset"].as_u64().unwrap_or(0);
                     let id = v["id"].as_str().unwrap_or_default().to_string();
                     {
@@ -1249,7 +1238,7 @@ async fn drive_over(
                         }
                     }
                     let out = outgoing.clone();
-                    let chunk = transports[0].max_payload();
+                    let chunk = t.max_payload();
                     let tx2 = tx.clone();
                     let active_sid = conn.active.clone();
                     let source_failed = source_failed.clone();
@@ -1260,7 +1249,7 @@ async fn drive_over(
                         let replaced = stop.clone();
                         match crate::send::stream::stream_one(
                             out,
-                            transports,
+                            t,
                             id.clone(),
                             offset,
                             chunk,

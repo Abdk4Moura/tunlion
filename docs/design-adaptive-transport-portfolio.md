@@ -25,6 +25,24 @@ Conclusions that force a general solution:
   (one policer) parallel streams/connections add nothing (iperf `-P` proved it);
   across genuinely independent paths (two NICs, LAN+WAN) it sums.
 
+**Striping over one bottleneck was removed (2026-12).** tunlion used to split
+one file over K parallel direct-QUIC connections to the same peer
+(`TUNLION_DIRECT_STREAMS`, each worker with its own endpoint and UDP socket).
+Every worker crossed the same path as the primary, so it was the shared
+bottleneck case above. Measured on two same-region DO VMs over a 2 Gbps link
+(about 1 ms RTT), once the UDP socket buffers were sized to 8 MB, K=1 moved
+233.3 MB/s and K=4 moved 235.7 MB/s: about 1%. The socket buffers, not the
+worker count, were the lever (K=1 went from 126 to 205 MB/s on them alone).
+K>1 had been off by default since v0.4.1 and carried its own defects: a file's
+`file-end` went out on the primary while its last range rode a worker
+connection, so nothing ordered the end after that range and the receiver could
+complete the file short; and a primary-death bug in worker setup was never
+confirmed fixed. The knob, the worker connections, the `worker-ports` exchange
+and the multi-transport stream were removed; a file now streams over its link's
+one transport and its end follows its data on the lane the data rode.
+Striping returns only as phase 4 below, across paths measured to be
+independent.
+
 So "maximize any link" cannot be a hardcoded rule. It must be **measured and
 converged to**, with a bound on how far from optimal we ever are.
 
@@ -61,7 +79,9 @@ The control loop, per active transfer:
    sustained goodput drop). The optimum moves; the selector tracks it.
 
 This subsumes the existing decisions: the direct-vs-WebRTC race (a 2-arm special
-case), relay fallback, local-vs-mesh, and K>1 striping all become one mechanism.
+case), relay fallback and local-vs-mesh all become one mechanism, and so would
+striping across independent paths (K>1 striping over one path was removed, see
+section 1).
 
 ## 3. The mathematical guarantee
 
@@ -127,8 +147,8 @@ UDP policer we hit.
 - **Establishment**: extend the current direct-vs-WebRTC race (the post-PAKE
   promotion, now make-before-break: the serving link carries the transfer
   while direct races beside it, then hands over at a frame boundary; see
-  CONTRACT.md "Post-PAKE promotion") into an N-arm race. The `worker-ports` /
-  candidate-exchange plumbing already exists.
+  CONTRACT.md "Post-PAKE promotion") into an N-arm race. The candidate-exchange
+  plumbing already exists (the `worker-ports` exchange went with K>1 striping).
 - **Framing / bridge**: unchanged - `serve_stream` / `socket_to_dc` /
   `dc_to_socket` are already `S: AsyncRead+AsyncWrite` generic, so any arm
   (TcpStream, QUIC stream, DataChannel) plugs in.
@@ -150,7 +170,9 @@ UDP policer we hit.
 3. **Generalize the selector to N arms** (add local, webrtc, relay) + the
    feasibility race. EXP3/UCB with a bounded exploration budget.
 4. **Independence-aware striping** across measured-independent paths (multi-NIC /
-   LAN+WAN); reuse the striping reassembly, add the independence probe.
+   LAN+WAN); reuse the positional reassembly, add the independence probe. A
+   stripe set must end each file on every path that carried a range of it
+   (the defect that removed K>1 striping over one path).
 5. **Continuous adaptation** (re-probe schedule, drift detection).
 
 Ship 1-2 first (they already cover the concrete problem we hit); 3-5 are the full

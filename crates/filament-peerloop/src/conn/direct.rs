@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 /// What `Conn::start_upgrade_probe` did. `fire_upgrade_probe` sets the
 /// prober's schedule from it.
@@ -80,10 +80,6 @@ pub struct DirectRaceState {
     /// same sid is pending; replayed into the fallback responder's build. Insert
     /// only through `hold_for_direct`.
     pub held_signals: SimHashMap<String, HeldSignals>,
-    /// Shared direct-QUIC endpoint, cloned from the originating Endpoint so that
-    /// worker connections for multi-stream transfers can be dialled (sender side)
-    /// or accepted (receiver side) without racing the winner's keepalive closure.
-    pub direct_endpoint: Option<direct::BoundEndpoint>,
     /// Direct attempts whose candidates are still being gathered off the
     /// loop, keyed by pid (`start_direct_inner`, `apply_direct_gathered`).
     pub direct_gathering: HashMap<String, DirectGathering>,
@@ -103,7 +99,6 @@ impl Default for DirectRaceState {
             cooldown_hinted: SimHashSet::default(),
             buffered_offers: SimHashMap::default(),
             held_signals: SimHashMap::default(),
-            direct_endpoint: None,
             direct_gathering: HashMap::new(),
             direct_gathered: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -189,8 +184,8 @@ pub enum DirectAuthDomain {
     Ephemeral,
     Fleet,
     /// A LAN-origin primary whose ownership was established by the local
-    /// discovery handshake. It keeps the exact device reservation for revocation
-    /// but never mints a worker transport key.
+    /// discovery handshake. It keeps the exact device reservation for
+    /// revocation.
     Lan,
 }
 
@@ -236,17 +231,6 @@ impl DirectAuth {
     /// LAN reservation authenticated by the shared fleet rendezvous secret.
     pub(crate) fn lan_fleet(generation: u32) -> Self {
         DirectAuth { generation, domain: DirectAuthDomain::Fleet, device_binding: None }
-    }
-
-    /// Worker transport key derived only from the stored DEVICE binding. Fleet,
-    /// ephemeral, and LAN authority never mint one here.
-    pub(super) fn transport_key(&self) -> Option<[u8; 32]> {
-        if self.domain != DirectAuthDomain::Device {
-            return None;
-        }
-        self.device_binding
-            .as_ref()
-            .map(|(_, secret)| direct::transport_key(secret))
     }
 }
 
@@ -767,12 +751,11 @@ pub(super) enum DirectReadyCheck {
 }
 
 /// Result of a direct readiness adoption. Callers MUST skip all follow-up on
-/// Duplicate/Rejected (no worker spawn, identity bind, or readiness re-drive).
+/// Duplicate/Rejected (no identity bind or readiness re-drive).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DirectAdoption {
     Adopted {
         attempt: net::AttemptId,
-        tkey: Option<[u8; 32]>,
     },
     Duplicate,
     Rejected,
@@ -1648,7 +1631,7 @@ impl Conn {
         }
         // A probe expects a relay link to be present (it's the one we'd upgrade
         // AWAY from); only the cold path bails when a link already exists.
-        // #246: a link without a transport and without workers is NOT
+        // #246: a link without a transport is NOT
         // necessarily dead. A WebRTC link that just finished `establish` has
         // exactly that shape: peer present, ICE gathering, presence
         // Connecting. Judging it dead here is what destroyed the in-flight
@@ -1663,7 +1646,6 @@ impl Conn {
                 link_dead_for(
                     peer_live,
                     l.transport.as_ref().map(|t| t.is_dead()).unwrap_or(true),
-                    l.workers.iter().all(|w| w.is_dead()),
                 )
             })
             .unwrap_or(false);
@@ -1750,14 +1732,7 @@ impl Conn {
             (None, 0u16)
         } else {
             match direct::bind_endpoint_with_context(&self.transport_context) {
-                Ok(v) => {
-                    // Clone for multi-stream worker connections before the
-                    // original is consumed by the race in on_transport_offer.
-                    if net::direct_streams() > 1 {
-                        self.direct.direct_endpoint = Some(v.0.clone());
-                    }
-                    (Some(v.0), v.1)
-                }
+                Ok(v) => (Some(v.0), v.1),
                 Err(e) => {
                     // Keep the existing WebRTC link: direct_pending is not
                     // registered yet, so the fallback reaper has nothing to
@@ -2242,8 +2217,7 @@ impl Conn {
     /// `l2::warm_send`) under `pid`, as a pre-authenticated direct link to the
     /// known device `name`. The daemon's link is identity-proven (it only
     /// offers one it holds a verified binding for) and direct; this process
-    /// never dialed it, so there is no pending attempt to match and no worker
-    /// to stripe over. The caller emits the ready event, as for any link.
+    /// never dialed it, so there is no pending attempt to match. The caller emits the ready event, as for any link.
     /// Refuses (false) a transport with no source identity, or a `pid` that is
     /// already filed: a warm link never replaces anything.
     ///
@@ -2275,11 +2249,9 @@ impl Conn {
                 name: name.to_string(),
                 uid: None,
                 transport: Some(t),
-                workers: vec![],
                 generation,
                 source,
                 attempt: None,
-                worker_sources: SimHashSet::default(),
                 attempts: 0,
                 trusted: true,
                 verified_name: Some(name.to_string()),
@@ -2388,7 +2360,7 @@ impl Conn {
         // A live DIRECT primary with a different attempt is not replaceable
         // through this path. Installing only the new epoch while keeping the old
         // transport was a hybrid that dropped the incoming Arc. Reject before
-        // promoting, taking pending state, or touching workers. Same-attempt
+        // promoting or taking pending state. Same-attempt
         // live exact duplicates already returned Duplicate above. The one
         // exception is a newer current-store binding whose old link binding was
         // forgotten/revoked: that re-pair supersedes the live primary below.
@@ -2439,11 +2411,6 @@ impl Conn {
         let Some(pend) = self.take_pending_for_adoption(pid, attempt) else {
             return self.refuse_direct_adoption(pid, t);
         };
-        // Only a DEVICE binding may key workers, exactly as the upgrade path
-        // does. Deriving this from `pending.secret` handed a fleet rendezvous
-        // secret (or an ephemeral ceremony secret) a worker key it must never
-        // have.
-        let tkey = pend.auth.transport_key();
         // Keep the exact device reservation for revocation/dedup. A fleet LAN
         // reservation carries no device binding; its shared RV must never be
         // stored here as one.
@@ -2489,9 +2456,8 @@ impl Conn {
         let born_name = crate::conn::peer_name_of_binding(&name)
             .map(str::to_string)
             .unwrap_or_else(|| pid.to_string());
-        // A LAN link never mints `expected_secret`: that field also keys worker
-        // transports and the pair-proof hypothesis, which a LAN route does not
-        // use. Its device reservation is kept separately in `lan_binding`.
+        // A LAN link never mints `expected_secret`: that field also keys the
+        // pair-proof hypothesis, which a LAN route does not use. Its device reservation is kept separately in `lan_binding`.
         let expected_secret = if lan || secret.is_empty() {
             None
         } else {
@@ -2527,12 +2493,9 @@ impl Conn {
         self.next_gen += 1;
         let generation = self.next_gen;
         // If a Link already exists for this pid (e.g. from a stall-watchdog
-        // repair re-dial), UPDATE its transport + workers in place instead of
+        // repair re-dial), UPDATE its transport in place instead of
         // full-insert replacing the old Link (which would drop the primary
-        // transport Arc → quinn ApplicationClosed → primary death at K>1).
-        // Workers belong to the old primary attempt and are revoked on this
-        // ownership change; fresh workers arrive through the normal Adopted
-        // follow-up.
+        // transport Arc → quinn ApplicationClosed).
         let _existing_generation = self.links.get(pid).map(|l| l.generation).unwrap_or(0);
         let mut retiring = None;
         // The key this link had proven, kept for the re-proof on the new path
@@ -2543,16 +2506,6 @@ impl Conn {
             .filter(|l| l.identity_binding == BindingStrength::Proven)
             .and_then(|l| l.identity_device_pub);
         if let Some(existing) = self.links.get_mut(pid) {
-            // A new primary attempt owns a new worker epoch. Old workers were
-            // authorized only by the replaced primary, so they must neither
-            // remain source-authorized nor stripe after this ownership change.
-            // The standard Adopted follow-up installs fresh workers on the new
-            // primary, preserving K>1 without inheriting stale authority.
-            let old_workers = std::mem::take(&mut existing.workers);
-            existing.worker_sources.clear();
-            for worker in old_workers {
-                worker.force_close();
-            }
             // The transport this adoption displaces is retired, not dropped:
             // a warm send already riding it moves onto the direct path at a
             // frame boundary while the peer still reads the old path.
@@ -2614,7 +2567,7 @@ impl Conn {
                 }
             }
             if lan {
-                // Never inherit a worker key from another direct path.
+                // Never inherit a pair-proof hypothesis from another direct path.
                 existing.expected_secret = None;
             }
             {
@@ -2691,8 +2644,6 @@ impl Conn {
             // replacement must not inherit a stale LAN one, and a LAN
             // replacement keeps, or clears for fleet, its exact device binding.)
         } else {
-            // Mesh reuse: spawn accept loop before t moves into Link.
-            direct::spawn_mesh_accept(pid.to_string(), &t, self.tx.clone());
             self.links.insert(
                 pid.to_string(),
                 Link {
@@ -2701,11 +2652,9 @@ impl Conn {
                     name: born_name,
                     uid,
                     transport: Some(t.clone()),
-                    workers: vec![],
                     generation,
                     source,
                     attempt: Some(attempt),
-                    worker_sources: SimHashSet::default(),
                     attempts: 0,
                     // A direct link is normally born identity-bound: its PAIR-secret
                     // MAC already proved who it is. A FLEET link is not. Its MAC was
@@ -2779,134 +2728,7 @@ impl Conn {
         // A relayed QUIC link is a way-station: it moves to direct when a
         // direct path appears (step 3b).
         self.arm_relayed_upgrade(pid);
-        DirectAdoption::Adopted { attempt, tkey }
-    }
-
-    /// Install worker transports only when the ready event belongs to the
-    /// link's CURRENT primary source. A stale event closes its workers and
-    /// leaves the primary untouched.
-    pub fn accept_workers_ready(
-        &mut self,
-        pid: &str,
-        workers: Vec<Arc<dyn Transport>>,
-        primary_source: net::SourceId,
-    ) -> bool {
-        let Some(link) = self.links.get_mut(pid) else {
-            for worker in &workers {
-                worker.force_close();
-            }
-            return false;
-        };
-        if link.source != primary_source {
-            for worker in &workers {
-                worker.force_close();
-            }
-            return false;
-        }
-        link.worker_sources = workers.iter().filter_map(|w| w.source_id()).collect();
-        link.workers = workers;
-        true
-    }
-
-    /// Spawn K-1 parallel QUIC worker transports in a background task after
-    /// the primary direct connection wins.  The non-answerer side dials; the
-    /// answerer side accepts.  Each worker gets its OWN quinn::Endpoint (own
-    /// UDP socket, own driver task) so packet I/O parallelises across cores.
-    /// Workers arrive asynchronously via `Ev::DirectWorkersReady` and are
-    /// populated on the Link.  File send (`stream_one`) gracefully degrades
-    /// to fewer streams if workers are not yet ready.
-    pub fn spawn_direct_workers(
-        &mut self,
-        pid: &str,
-        primary: &Arc<dyn Transport>,
-        tkey: [u8; 32],
-    ) {
-        let k = net::direct_streams();
-        if k <= 1 {
-            return;
-        }
-        let primary_source = primary.source_id().unwrap_or(net::SourceId::UNASSIGNED);
-        let peer_uid = self.roster.get(pid).and_then(|i| i["uid"].as_str());
-        let peer_present = self.roster.contains_key(pid);
-        let answerer = match peer_uid {
-            Some(peer_uid) => match net::polite_role(&self.my_uid, peer_uid, &self.my_id, pid) {
-                Ok(value) => value,
-                Err(error) => {
-                    eprintln!("direct worker role election failed for {pid}: {error}");
-                    return;
-                }
-            },
-            None => {
-                let source = if peer_present {
-                    "presence"
-                } else {
-                    "absent-roster"
-                };
-                match net::polite_role_legacy(
-                    &self.my_uid,
-                    None,
-                    &self.my_id,
-                    pid,
-                    source,
-                    peer_present,
-                ) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        eprintln!("worker role election failed for peer {pid}: {error}");
-                        return;
-                    }
-                }
-            }
-        };
-        let count = k - 1;
-        let pid = pid.to_string();
-        let tx = self.tx.clone();
-        let primary = primary.clone();
-
-        if answerer {
-            // ACCEPTOR: create independent QUIC endpoints (one per worker),
-            // send their ports to the dialer, then accept incoming connections.
-            let mut endpoints = Vec::with_capacity(count);
-            let mut ports = Vec::with_capacity(count);
-            for _ in 0..count {
-                if let Ok((ep, port)) = direct::bind_endpoint() {
-                    endpoints.push(ep);
-                    ports.push(port);
-                }
-            }
-            if endpoints.is_empty() {
-                return;
-            }
-            let offer = json!({ "type": "worker-ports", "v": 1, "ports": ports, "for": &pid });
-            let p = primary.clone();
-            tokio::spawn(async move {
-                let _ = p.send_control(&offer).await;
-            });
-            tokio::spawn(async move {
-                let workers =
-                    direct::accept_workers(endpoints, tkey, pid.clone(), tx.clone(), count).await;
-                direct::announce_workers(workers, &tx, pid, primary_source);
-            });
-        } else {
-            // DIALER: wait for the acceptor's worker ports, then connect to each.
-            let peer_ip = match primary.remote_addr().map(|a| a.ip()) {
-                Some(ip) => ip,
-                None => return,
-            };
-            let (port_tx, port_rx) = tokio::sync::oneshot::channel();
-            self.worker_port_tx.insert(pid.clone(), port_tx);
-            tokio::spawn(async move {
-                let ports =
-                    match tokio::time::timeout(std::time::Duration::from_secs(5), port_rx).await {
-                        Ok(Ok(p)) => p,
-                        _ => return,
-                    };
-                let workers =
-                    direct::dial_workers(ports, peer_ip, tkey, pid.clone(), tx.clone(), count)
-                        .await;
-                direct::announce_workers(workers, &tx, pid, primary_source);
-            });
-        }
+        DirectAdoption::Adopted { attempt }
     }
 
     /// Per-tick: a direct attempt whose budget expired without an authenticated

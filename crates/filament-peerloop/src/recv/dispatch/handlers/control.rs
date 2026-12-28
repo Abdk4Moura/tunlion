@@ -141,10 +141,6 @@ impl RecvLoop<'_> {
             // Verify, upgrade binding to Proven so capability gates pass.
             // Needed by the dispatch-only Core profile, not just mesh.
             Some("identity-expose") => self.on_identity_expose(pid, v).await?,
-            Some("worker-ports") => {
-                self.on_worker_ports(v);
-                Step::Proceed
-            }
             // The WireGuard key exchange (wg_exchange): the initiator's offer
             // and the responder's answer. It rides the control channel
             // because an out-of-band QUIC stream races with tunlion's own
@@ -594,7 +590,6 @@ mod tests {
             ("fleet-rendezvous", "link-revoked"),
             ("wg-key", "link-revoked"),
             ("wg-key-ack", "link-revoked"),
-            ("worker-ports", "link-revoked"),
             ("depart", "link-revoked"),
         ] {
             let f = cut_control_refusal_frame(&json!({"type": ty, "sid": 7}));

@@ -939,7 +939,7 @@ pub fn spawn_accept(
                         let remote = canonical(conn.remote_address());
                         let pid = fresh_pid();
                         let attempt = AttemptId::next();
-                        let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), true, Some(ep2), true, Some(attempt));
+                        let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), true, Some(ep2), Some(attempt));
                         let _ = tx.send(Ev::Lan(LanEvent::Linked { pid, name: k.name, secret: k.secret, fleet: k.fleet, attempt, transport, remote, dialer: false }));
                     }
                     Ok(Ok(None)) => {}
@@ -1097,7 +1097,7 @@ pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: Unbound
     let pid = fresh_pid();
     let remote = canonical(conn.remote_address());
     let attempt = AttemptId::next();
-    let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), false, Some(ep), true, Some(attempt));
+    let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), false, Some(ep), Some(attempt));
     let _ = tx.send(Ev::Lan(LanEvent::Linked { pid, name: key.name, secret: key.secret, fleet: key.fleet, attempt, transport, remote, dialer: true }));
     Some(addr)
 }
