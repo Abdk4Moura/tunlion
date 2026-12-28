@@ -111,6 +111,12 @@ impl PumpLinks {
         map.remove(pid);
     }
 
+    /// Whether the pump that `insert` gave `token` is link `pid`'s current one.
+    fn current(&self, pid: &str, token: u64) -> bool {
+        let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(pid).is_some_and(|(t, _)| *t == token)
+    }
+
     /// Whether a live pump reads link `pid`'s datagrams from transport `t`.
     fn pumping(&self, pid: &str, t: &Arc<dyn Transport>) -> bool {
         let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -522,6 +528,9 @@ pub struct L3 {
     /// carry both families; the pump just forwards each to the TUN, which demuxes by
     /// dest), aborted when the link is replaced/removed so it is never leaked (fix #2).
     readers: Mutex<HashMap<String, AbortHandle>>,
+    /// Pumps still reading a transport their link moved off, by pid
+    /// ([`pump_keeps_reading`]); each ends by itself, and with its link.
+    drains: Mutex<HashMap<String, Vec<AbortHandle>>>,
     /// pid -> every overlay IP that link installed (v6 always; v4 in dual-stack), so a
     /// link drop or re-key (keyed by pid in main.rs) can retract exactly those routes.
     by_pid: Mutex<HashMap<String, Vec<IpAddr>>>,
@@ -795,6 +804,7 @@ impl L3 {
             health: health.clone(),
             routes: routes.clone(),
             readers: Mutex::new(HashMap::new()),
+            drains: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
             verdicts: Default::default(),
             too_big: Default::default(),
@@ -1231,9 +1241,10 @@ impl L3 {
     /// its overlay addresses are recorded under `pid` so a link drop can retract
     /// them, and `petname` is registered for MagicDNS. `peer_ip` is the v6 ULA
     /// (always); `peer_ip_v4` is the peer's v4 address in dual-stack mode (both
-    /// derive from the same verified key). Aborts any prior pump for this pid,
-    /// so a repair/supersede never leaks the old reader or its connection (fix
-    /// #2). Skips links that can't carry datagrams. Which link the host route
+    /// derive from the same verified key). A prior pump for this pid on the
+    /// same transport is aborted; one on a transport the link moved off keeps
+    /// reading it while it lives ([`pump_keeps_reading`]), and neither leaks
+    /// the old reader or its connection (fix #2). Skips links that can't carry datagrams. Which link the host route
     /// rides is [`L3::route_host`]'s, decided by `link_manager::route_link`.
     pub async fn attach_peer(
         &self,
@@ -1292,6 +1303,9 @@ impl L3 {
         let pump_pid = pid.to_string();
         let pump_verdicts = self.verdicts.clone();
         let tun_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // One pump reads a transport: the same transport attached again
+        // replaces its pump, a different one leaves the old pump draining.
+        let same_transport = self.pump_links.pumping(pid, &t);
         let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone());
         let pumps = self.pump_links.clone();
         let handle = tokio::spawn(async move {
@@ -1320,9 +1334,17 @@ impl L3 {
                         Err(_) => break, // link closed
                     },
                     // Wake periodically so a zombie link (alive at QUIC but dead
-                    // for datagrams) is noticed even if read_datagram never errors.
+                    // for datagrams) is noticed even if read_datagram never errors,
+                    // and a replaced transport nobody holds is let go.
                     _ = tick.tick() => {
-                        if link_lost(&pump_verdicts, &pump_pid) { break; }
+                        let current = pumps.current(&pump_pid, pump_token);
+                        // Held by something besides this pump (the drain of a
+                        // replaced path, a route, the transport's own tasks).
+                        // The registry's clone counts only while current.
+                        let held_elsewhere = Arc::strong_count(&t_reader) > 1;
+                        if !pump_keeps_reading(current, link_lost(&pump_verdicts, &pump_pid), t_reader.is_dead(), held_elsewhere) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1338,8 +1360,19 @@ impl L3 {
             // transport (aborting this finished pump). Retracting here would open a
             // routability gap that can reset a live session across a link repair.
         });
-        if let Some(old) = self.readers.lock().await.insert(pid.to_string(), handle.abort_handle()) {
-            old.abort(); // stop the superseded pump now
+        let old = self.readers.lock().await.insert(pid.to_string(), handle.abort_handle());
+        let mut drains = self.drains.lock().await;
+        let draining = drains.entry(pid.to_string()).or_default();
+        draining.retain(|h| !h.is_finished());
+        match old {
+            // The same transport: the new pump reads it.
+            Some(old) if same_transport => old.abort(),
+            // A transport the link moved off: read until it closes.
+            Some(old) => draining.push(old),
+            None => {}
+        }
+        if draining.is_empty() {
+            drains.remove(pid);
         }
     }
 
@@ -1683,6 +1716,9 @@ impl L3 {
         if let Some(r) = self.readers.lock().await.remove(pid) {
             r.abort();
         }
+        for r in self.drains.lock().await.remove(pid).unwrap_or_default() {
+            r.abort();
+        }
     }
 
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
@@ -1699,6 +1735,9 @@ impl L3 {
         }
         self.pump_links.forget(pid);
         if let Some(r) = self.readers.lock().await.remove(pid) {
+            r.abort();
+        }
+        for r in self.drains.lock().await.remove(pid).unwrap_or_default() {
             r.abort();
         }
         self.gate.peer_gone(pid);
@@ -2087,6 +2126,27 @@ fn prefix_contains(net: IpAddr, len: u8, addr: IpAddr) -> bool {
 /// is a zombie the verdict calls Down. A link no verdict was said of is not
 /// judged, and Suspect keeps its routes for the peer's repair
 /// ([`Liveness::usable_for_continuity`]).
+/// THE decision whether a datagram pump keeps reading, at each look (a read
+/// error, the transport closing, ends any pump at once). Pure.
+///
+/// The link's current pump reads until the link goes Down (`link_lost`). A
+/// pump whose link moved to another transport keeps reading the one it has
+/// while that transport is open and held by something besides the pump: the
+/// far end moves its route at its own verdict, not ours, and the replaced
+/// path stays open while it drains (`Conn::retire_replaced_path`, closed at
+/// the peer's `path-done` or RELEASE_BOUND). Aborted at the new transport's
+/// attach, everything the far end still sent on the old path was lost: a
+/// dropped ping at every upgrade from WebRTC or relay to direct QUIC. Held by
+/// nothing else, the transport is let go, so the pump never keeps a
+/// connection alive (fix #2, ab224a86e).
+pub(crate) fn pump_keeps_reading(current: bool, link_lost: bool, transport_dead: bool, held_elsewhere: bool) -> bool {
+    if current {
+        !link_lost
+    } else {
+        !transport_dead && held_elsewhere
+    }
+}
+
 fn link_lost(verdicts: &std::sync::Mutex<HashMap<String, Liveness>>, pid: &str) -> bool {
     verdicts
         .lock()
@@ -2870,6 +2930,7 @@ mod tests {
             health,
             routes: std::sync::Arc::new(tokio::sync::Mutex::new(RouteTable::default())),
             readers: tokio::sync::Mutex::new(HashMap::new()),
+            drains: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
             verdicts: Default::default(),
             too_big: Default::default(),
@@ -3076,6 +3137,157 @@ mod tests {
         l3.remove_by_pid("pidA").await;
         assert!(l3.routes.lock().await.is_empty(), "all routes gone");
         assert!(l3.readers.lock().await.is_empty(), "pump aborted");
+    }
+
+    /// A datagram transport fed by a channel: what the far end sends on it is
+    /// read by whichever pump reads it; dropping the sender closes it.
+    struct ChanDgram {
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>>,
+    }
+    impl ChanDgram {
+        fn pair() -> (Arc<dyn Transport>, tokio::sync::mpsc::UnboundedSender<bytes::Bytes>) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (Arc::new(ChanDgram { rx: tokio::sync::Mutex::new(rx) }), tx)
+        }
+    }
+    #[async_trait::async_trait]
+    impl super::Transport for ChanDgram {
+        async fn send_control(&self, _m: &serde_json::Value) -> super::Result<()> {
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _p: &[u8]) -> super::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> super::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1200
+        }
+        fn supports_datagrams(&self) -> bool {
+            true
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn send_datagram(&self, _p: &[u8]) -> super::Result<()> {
+            Ok(())
+        }
+        async fn recv_datagram(&self) -> super::Result<bytes::Bytes> {
+            self.rx.lock().await.recv().await.ok_or_else(|| anyhow::anyhow!("link closed"))
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Datagrams read from link `pid`'s peer (device `key`), by the gate.
+    fn received_from(l3: &super::L3, key: &[u8; 32]) -> u64 {
+        l3.gate.report()["rx"][hex::encode(key)]["received"].as_u64().unwrap_or(0)
+    }
+
+    async fn until_received(l3: &super::L3, key: &[u8; 32], n: u64) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while received_from(l3, key) < n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A link that moves to a new transport (WebRTC or relay to direct QUIC,
+    /// on nearly every link) keeps reading the transport it left while that
+    /// transport lives. The far end moves its route to the new transport at its
+    /// own verdict, not at ours, and the replaced path stays open while it
+    /// drains (`Conn::retire_replaced_path`). The pump for the new transport
+    /// used to abort the old one at attach, so what the far end still sent on
+    /// the old path in that window was never read: a lost ping, a TCP stall.
+    #[tokio::test]
+    async fn datagrams_on_the_replaced_transport_reach_the_tun_while_it_lives() {
+        let l3 = test_l3();
+        let key = [7u8; 32];
+        let v6: IpAddr = "fdf1:1af7:c30d::93".parse().unwrap();
+        let (old, old_tx) = ChanDgram::pair();
+        let (new, new_tx) = ChanDgram::pair();
+        l3.attach_peer("pidU", "upgraded", v6, None, Some(key), old.clone()).await;
+        old_tx.send(bytes::Bytes::from_static(b"\x60one")).unwrap();
+        assert!(until_received(&l3, &key, 1).await, "fixture: the first pump never read");
+        // The link moves to the new transport; the far end has not moved yet.
+        l3.attach_peer("pidU", "upgraded", v6, None, Some(key), new.clone()).await;
+        assert!(l3.pumping("pidU", &new), "premise: the new transport is pumped");
+        old_tx.send(bytes::Bytes::from_static(b"\x60two")).unwrap();
+        assert!(
+            until_received(&l3, &key, 2).await,
+            "a datagram the far end sent on the replaced, still open transport was never read"
+        );
+        new_tx.send(bytes::Bytes::from_static(b"\x60three")).unwrap();
+        assert!(until_received(&l3, &key, 3).await, "the new transport is not read");
+        // The replaced transport closes: its pump ends and lets it go.
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        drop(old_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the replaced transport's pump outlived its transport");
+    }
+
+    /// A replaced transport nobody else holds is let go at the pump's next
+    /// look, open or not: the draining pump is never what keeps a connection
+    /// alive (fix #2, ab224a86e). Re-attaching the same transport keeps one
+    /// pump on it.
+    #[tokio::test]
+    async fn a_replaced_transport_nobody_holds_is_let_go_by_its_pump() {
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::94".parse().unwrap();
+        let (old, old_tx) = ChanDgram::pair();
+        let (new, _new_tx) = ChanDgram::pair();
+        l3.attach_peer("pidL", "left", v6, None, None, old.clone()).await;
+        l3.attach_peer("pidL", "left", v6, None, None, old.clone()).await;
+        assert!(l3.drains.lock().await.get("pidL").is_none_or(|d| d.is_empty()), "the same transport got a second pump");
+        l3.attach_peer("pidL", "left", v6, None, None, new.clone()).await;
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        // Still open (its sender lives), and only the pump holds it.
+        let mut gone = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if weak.upgrade().is_none() {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "the draining pump kept a transport nobody else holds");
+        drop(old_tx);
+        // Forgetting the link ends every pump on it.
+        let (third, _t) = ChanDgram::pair();
+        l3.attach_peer("pidL", "left", v6, None, None, third).await;
+        l3.end_link_pump("pidL").await;
+        assert!(l3.readers.lock().await.get("pidL").is_none());
+        assert!(l3.drains.lock().await.get("pidL").is_none(), "end_link_pump left a draining pump");
+    }
+
+    /// Guard: when a pump stops reading is one decision
+    /// (`pump_keeps_reading`), asked by the pump; attaching a new transport
+    /// aborts only a pump on the same transport.
+    #[test]
+    fn a_pump_ends_by_one_decision_and_a_replaced_transport_drains() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("mod.rs"));
+        assert_eq!(src.matches("pump_keeps_reading(").count(), 2, "defined once and asked once");
+        assert!(src.contains("Some(old) if same_transport => old.abort()"), "attach aborts a different transport's pump");
+        assert!(!src.contains("old.abort(); // stop the superseded pump now"));
+        assert!(super::pump_keeps_reading(true, false, false, false));
+        assert!(!super::pump_keeps_reading(true, true, false, true), "a Down link's pump reads on");
+        assert!(super::pump_keeps_reading(false, true, false, true), "a draining pump ends at the new transport's verdict");
+        assert!(!super::pump_keeps_reading(false, false, true, true), "a dead replaced transport is read on");
+        assert!(!super::pump_keeps_reading(false, false, false, false), "a replaced transport nobody holds is kept alive");
     }
 
     /// A pump's link entry lives exactly as long as the link: when the pump
