@@ -20,8 +20,7 @@
 //!     `.part` open (`safe_create_part` / `safe_resume_part`, behind the
 //!     `mount-server` feature that owns the beneath-root open primitive);
 //!   * the transfer truth (`transfer_truth`, moved out of
-//!     `cli/src/transfer_truth.rs`): the sequential-accept decision, the
-//!     resume line, the partials a receive recorded (`SessionPart`,
+//!     `cli/src/transfer_truth.rs`): the resume line, the partials a receive recorded (`SessionPart`,
 //!     `note_part`), the ones actually on disk (`KeptPartial`,
 //!     `kept_partials`; an empty partial is deleted, not reported), and the
 //!     sender-gone sentence;
@@ -225,9 +224,9 @@ pub use crate::mesh::MeshTunnel;
 pub use mesh_stub::MeshTunnel;
 
 // Re-exported at the receive module root so the CLI shim (and library callers)
-// can name `recv::accept_is_sequential` without reaching through the child.
+// can name `recv::kept_partials` without reaching through the child.
 pub use transfer_truth::{
-    accept_is_sequential, kept_partials, note_part, resume_line, sender_gone_message, KeptPartial,
+    kept_partials, note_part, resume_line, sender_gone_message, KeptPartial,
     SessionPart,
 };
 // The per-invocation receive report (files, last refusal, outcome, JSON
@@ -852,8 +851,9 @@ pub struct IncomingFile {
     /// Atomic counter so background writer tasks can publish received bytes
     /// without locking. The event loop polls this for progress updates.
     pub received: Arc<AtomicU64>,
-    /// Disjoint sorted byte intervals [start, end) received so far, for
-    /// out-of-order reassembly from multi-stream transports. Shared via
+    /// Disjoint sorted byte intervals [start, end) received so far: the
+    /// writer tasks land chunks out of order, and a resume or re-request
+    /// leaves gaps. Shared via
     /// Mutex so concurrent spawn_blocking writer tasks can update safely.
     pub ranges: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
     /// Raw file handle shared across concurrent spawn_blocking writer tasks.

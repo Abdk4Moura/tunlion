@@ -80,10 +80,6 @@ impl RecvLoop<'_> {
                 Step::Proceed
             }
             Ev::DirectReady(pid, t, route) => self.on_direct_ready(pid, t, route).await?,
-            Ev::DirectWorkersReady(pid, workers, primary_source) => {
-                self.on_direct_workers_ready(pid, workers, primary_source);
-                Step::Proceed
-            }
             // P5 (GAP-6): relay->direct upgrade standby connected (receiver side).
             // Stash + VERIFY rather than adopt, see the send-loop twin.
             Ev::DirectUpgradeReady(pid, t, route) => {

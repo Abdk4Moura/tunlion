@@ -335,7 +335,6 @@ fn signal_pid(ev: &Ev) -> Option<&str> {
         Ev::ChannelReady(pid, ..)
         | Ev::DirectReady(pid, ..)
         | Ev::DirectUpgradeReady(pid, ..)
-        | Ev::DirectWorkersReady(pid, ..)
         | Ev::ReplayDeparture(pid, ..)
         | Ev::Control(pid, _)
         | Ev::Sourced { pid, .. }

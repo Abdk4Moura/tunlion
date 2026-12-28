@@ -824,9 +824,7 @@ impl RecvLoop<'_> {
                         ..inc
                     },
                 );
-                let mut accept = protocol::accept_msg(&id, written);
-                accept["sequential"] = json!(true);
-                t.send_control(&accept).await?;
+                t.send_control(&protocol::accept_msg(&id, written)).await?;
                 return Ok(Step::NextPass);
             }
         }
@@ -881,14 +879,8 @@ impl RecvLoop<'_> {
                         accepted_on: conn.link(&pid).map(|l| l.source),
                     },
                 );
-                // Ask for ONE in-order stream: split across parallel
-                // links, the second half would have to be held in
-                // memory until the first had been written. An older
-                // sender ignores this and the sink holds a bounded
-                // amount instead. Stdout cannot resume, so offset 0.
-                let mut accept = protocol::accept_msg(&id, 0);
-                accept["sequential"] = json!(true);
-                t.send_control(&accept).await?;
+                // Stdout cannot resume, so offset 0.
+                t.send_control(&protocol::accept_msg(&id, 0)).await?;
                 return Ok(Step::NextPass);
             }
         }

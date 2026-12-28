@@ -86,48 +86,33 @@ fn link_dead_and_live_predicates_encode_246_without_suppressing_disconnected_rec
     use crate::net::is_live_state;
     use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
     // The livelock shape: a WebRTC link right after `establish`. NO
-    // transport, NO workers, but its ICE agent is alive and gathering. The
-    // old code read "no transport AND all (zero) workers dead" as DEAD and
-    // the next 5s direct retry dropped the in-flight establish. It must be
-    // alive.
-    //         (peer_live, no_transport, no_workers)
-    let establishing = (true, true, true);
-    assert!(!link_dead_for(
-        establishing.0,
-        establishing.1,
-        establishing.2
-    ));
-    assert!(link_has_live_for(establishing.0, false, false));
+    // transport, but its ICE agent is alive and gathering. The old code read
+    // "no transport" as DEAD and the next 5s direct retry dropped the
+    // in-flight establish. It must be alive.
+    //         (peer_live, no_transport)
+    let establishing = (true, true);
+    assert!(!link_dead_for(establishing.0, establishing.1));
+    assert!(link_has_live_for(establishing.0, false));
     // Disconnected is deliberately not peer-live. A polite peer does not
     // restart ICE, so treating it as live would suppress its sole recovery:
     // a re-dial. This intentionally lets a re-dial displace an impolite
     // peer's restart too, restoring the bounded pre-#246 behavior.
     assert!(!is_live_state(RTCPeerConnectionState::Disconnected));
-    let disconnected = (false, true, true);
-    assert!(link_dead_for(
-        disconnected.0,
-        disconnected.1,
-        disconnected.2
-    ));
-    assert!(!link_has_live_for(disconnected.0, false, false));
+    let disconnected = (false, true);
+    assert!(link_dead_for(disconnected.0, disconnected.1));
+    assert!(!link_has_live_for(disconnected.0, false));
     // A link whose peer reached a terminal state with nothing serving IS
     // dead: droppable before a fresh attempt (nothing is lost).
-    assert!(link_dead_for(false, true, true));
-    assert!(!link_has_live_for(false, false, false));
+    assert!(link_dead_for(false, true));
+    assert!(!link_has_live_for(false, false));
     // A serving direct link (transport alive) is live regardless of peer.
-    assert!(!link_dead_for(false, false, true));
-    assert!(link_has_live_for(false, true, false));
-    // Any live worker keeps the link alive.
-    assert!(!link_dead_for(false, true, false));
-    assert!(link_has_live_for(false, false, true));
+    assert!(!link_dead_for(false, false));
+    assert!(link_has_live_for(false, true));
     // Peer live always wins both predicates: even with everything else
     // dead the peer's connection is still working or recovering.
-    for (td, wd) in [(true, true), (true, false), (false, true), (false, false)] {
-        assert!(
-            !link_dead_for(true, td, wd),
-            "peer live must never read dead ({td},{wd})"
-        );
-        assert!(link_has_live_for(true, !td, !wd));
+    for td in [true, false] {
+        assert!(!link_dead_for(true, td), "peer live must never read dead ({td})");
+        assert!(link_has_live_for(true, !td));
     }
 }
 

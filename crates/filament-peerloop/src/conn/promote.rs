@@ -509,12 +509,8 @@ impl Conn {
         }
         st.handed = true;
         let verdict = self.adopt_direct(pid, t.clone(), route);
-        let tkey = match verdict {
-            DirectAdoption::Adopted { tkey, .. } => tkey,
-            _ => return,
-        };
-        if let Some(k) = tkey {
-            self.spawn_direct_workers(pid, &t, k);
+        if !matches!(verdict, DirectAdoption::Adopted { .. }) {
+            return;
         }
         self.log.debug(&format!(
             "tunlion: PROMOTED peer={pid} route={route}: the transfer moved to the direct link at a frame boundary"

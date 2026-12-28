@@ -56,14 +56,14 @@ Exhaustive over a bounded model == definitive for that bound: the checker finds
 EVERY corpse / lost-ack / stuck state, not just one we tripped over.
 
 Faithfulness -- state <-> code:
-  T (transport slot)   main.rs Link.{transport,workers}; direct.rs DirectTransport
+  T (transport slot)   conn.rs Link.transport; direct.rs DirectTransport
   the re-dial guard    main.rs:3421 start_direct_inner (contains_key vs liveness)
   X (sender transfer)  main.rs outgoing OutFile.{accepted_once,sent,acked,done}; P4 window
   R (receiver)         main.rs up-loop verify_incoming -> delivery_ack_msg
   ack teardown         event-36 fix: receiver waits (conn.closed()), sender closes
                        (conn.close + Endpoint::wait_idle); RFC 9000 s10.2
   role                 net::polite_role (CONTRACT.md "newer initiates")
-  aggregate liveness   detect_stall min(idle) over primary+workers (multi-stream)
+  liveness             detect_stall idle of the link's one transport
 """
 from collections import deque, namedtuple
 from itertools import product
@@ -73,8 +73,8 @@ Cfg = namedtuple('Cfg', 'role guard teardown')  # each True == the FIX is applie
 # ---- transport slot: the data-plane connection for this link ----------------
 # NONE    no transport (never dialed, or fully torn down and reset for reuse)
 # DIALING a fresh authenticated dial is in flight (main.rs direct_pending)
-# LIVE    an authenticated transport is carrying data (aggregate over the
-#         primary + K worker connections -- "alive if ANY moved a byte")
+# LIVE    an authenticated transport is carrying data (the link's one
+#         connection; the K-worker striping it once aggregated was removed)
 # DEAD    a transport existed and died (ApplicationClosed / ConnectionLost) and
 #         has NOT yet been purged+re-dialed  <-- the corpse precursor
 # CLOSING graceful teardown in progress (finish + close + wait_idle)

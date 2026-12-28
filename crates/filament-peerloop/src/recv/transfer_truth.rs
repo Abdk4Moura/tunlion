@@ -10,7 +10,7 @@
 //! This is the host-free half of the receive path's truth, moved out of
 //! `cli/src/transfer_truth.rs`. It has no opinion about how a peer was found,
 //! authenticated or named, where the inbox lives, or how anything is rendered:
-//! callers pass the accept frame, the directory, the partials this receive
+//! callers pass the directory, the partials this receive
 //! recorded, and whether the transfer came from a one-shot code, and get a
 //! value or a sentence back. Nothing here reads settings or the environment,
 //! writes to stderr, or calls back into the CLI.
@@ -19,14 +19,7 @@
 //! sites keep resolving to this single implementation.
 
 use crate::present::human;
-use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-/// A file-accept that asks for one in-order stream (`receive -o -`): the
-/// sender then streams on its primary link only, never split across workers.
-pub fn accept_is_sequential(accept: &Value) -> bool {
-    accept["sequential"].as_bool() == Some(true)
-}
 
 /// The sender's line when the receiver accepted from a kept partial.
 pub fn resume_line(name: &str, offset: u64, size: u64) -> String {
@@ -139,16 +132,6 @@ pub fn sender_gone_message(why: &str, kept: &[KeptPartial], dir: &Path, by_code:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_sequential_accept_is_recognised_and_an_old_one_is_not() {
-        assert!(accept_is_sequential(
-            &serde_json::json!({"type":"file-accept","sequential":true})
-        ));
-        assert!(!accept_is_sequential(
-            &serde_json::json!({"type":"file-accept","offset":0})
-        ));
-    }
 
     #[test]
     fn the_resume_line_names_the_offset_and_the_size() {

@@ -1435,7 +1435,6 @@ impl Conn {
                     && l.attempts > 0
                     && l.peer.as_ref().is_some_and(|p| !p.is_connected())
                     && l.transport.as_ref().is_none_or(|t| t.is_dead())
-                    && l.workers.iter().all(|w| w.is_dead())
                     && self.active.as_deref() != Some(pid.as_str())
             })
             .max_by_key(|(_, l)| l.attempts)
@@ -1535,11 +1534,9 @@ impl Conn {
                 name: built.name,
                 uid: built.uid,
                 transport: None,
-                workers: vec![],
                 generation: built.generation,
                 source: built.source,
                 attempt: None,
-                worker_sources: SimHashSet::default(),
                 attempts: 0,
                 trusted: false,
                 expected_secret: binding,

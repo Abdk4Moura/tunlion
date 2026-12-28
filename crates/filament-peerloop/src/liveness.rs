@@ -20,26 +20,24 @@ use crate::host::{HostServices, LiveCut};
 
 /// #246: a link is dead only when nothing is serving AND its WebRTC peer is
 /// not still making progress. `peer_live` is `Peer::is_live` (anything but
-/// Failed/Closed); `transport_dead` and `workers_all_dead` describe the direct
-/// transports. A WebRTC link that just finished `establish` is
-/// (peer_live=true, transport dead, workers empty) and therefore alive: it has
-/// no transport or workers YET, but its ICE agent is working. Named as a
+/// Failed/Closed); `transport_dead` describes the direct transport. A WebRTC
+/// link that just finished `establish` is (peer_live=true, no transport) and
+/// therefore alive: it has no transport YET, but its ICE agent is working. Named as a
 /// function so the decision is one expression, unit-testable, and stable
 /// across call sites.
-pub fn link_dead_for(peer_live: bool, transport_dead: bool, workers_all_dead: bool) -> bool {
-    !peer_live && transport_dead && workers_all_dead
+pub fn link_dead_for(peer_live: bool, transport_dead: bool) -> bool {
+    !peer_live && transport_dead
 }
 
-/// #246: a link counts as live when any transport serves, any worker serves,
-/// or the WebRTC peer is still making progress. The peer clause is what lets a
+/// #246: a link counts as live when its transport serves or the WebRTC peer is still making progress. The peer clause is what lets a
 /// Normal re-dial yield to an establish that is still underway instead of
 /// arming a fresh direct attempt (whose fallback timer would then tear the
 /// establish down).
-pub fn link_has_live_for(peer_live: bool, primary_ok: bool, workers_ok: bool) -> bool {
-    peer_live || primary_ok || workers_ok
+pub fn link_has_live_for(peer_live: bool, primary_ok: bool) -> bool {
+    peer_live || primary_ok
 }
 
-/// Whether a link CARRIES anything: a transport or worker serves, or the
+/// Whether a link CARRIES anything: its transport serves, or the
 /// WebRTC peer reached Connected. Narrower than [`link_has_live_for`] on
 /// purpose: an attempt still gathering or checking ICE is progress for a
 /// re-dial decision, but it is no evidence the far end still exists. The
@@ -48,8 +46,8 @@ pub fn link_has_live_for(peer_live: bool, primary_ok: bool, workers_ok: bool) ->
 /// toward it used to count as live, so a departed visitor whose retry ladder
 /// was mid-attempt at every digest was never forgotten, and warm-hold dialled
 /// it from that stale entry without bound.
-pub fn link_carries_for(peer_connected: bool, primary_ok: bool, workers_ok: bool) -> bool {
-    peer_connected || primary_ok || workers_ok
+pub fn link_carries_for(peer_connected: bool, primary_ok: bool) -> bool {
+    peer_connected || primary_ok
 }
 
 /// Whether an establish may proceed on STUN alone when the config API is slow.
