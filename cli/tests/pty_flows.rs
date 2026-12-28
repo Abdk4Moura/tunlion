@@ -3,19 +3,24 @@
 //! Everything else we test drives tunlion as a program: arguments in, exit
 //! code and bytes out. That cannot see the class of bug the owner keeps hitting
 //! on Windows, because those bugs are about what the *terminal* is left looking
-//! like after tunlion has finished with it. #197 is the current example: after
-//! Ctrl-C out of the picker, PowerShell draws its prompt twice.
+//! like after tunlion has finished with it. #197 was the example that started
+//! this layer: a report that after Ctrl-C out of the picker, PowerShell drew its
+//! prompt twice.
 //!
 //! So these tests open a pty, start a real shell inside it, run tunlion from
 //! that shell the way a person does, and then read what the terminal shows.
 //! portable-pty gives the same interface on ConPTY, so the identical test runs
 //! on Windows in CI, which is the only reason this layer is worth building.
 //!
-//! IGNORED BY DEFAULT. The Ctrl-C cell is expected to FAIL on Windows right now
-//! - that is the open bug - and a red board while we are still diagnosing tells
-//! nobody anything new. Run them deliberately:
+//! The two picker cells run in the default suite on every OS. They used to be
+//! ignored while #197 was open, but the Windows evidence does not show a double
+//! prompt. Five Windows runs failed a picker cell (2026-12-08, 12-09, 12-13,
+//! 12-18, 12-28), and every one counted 0 prompts, never 2: ConPTY had sent
+//! the prompt "PMARKQ7> " without its trailing blank, and the old needle
+//! required the blank (see PROMPT). With the needle fixed, five dispatches of
+//! the pty flows job on Windows passed both cells, 1 prompt each.
 //!
-//!   cargo test --test pty_flows -- --ignored --nocapture
+//!   cargo test --test pty_flows out_of_the_picker -- --nocapture
 //!
 //! Read the two cells together. They differ in one thing only: Esc leaves the
 //! picker through the same teardown as Ctrl-C but sends no console signal. So
@@ -389,14 +394,12 @@ fn host_open_change(host: &mut Term) {
 }
 
 #[test]
-#[ignore = "#197 discriminator; expected to fail on Windows today. Run with --ignored"]
 fn ctrl_c_out_of_the_picker_draws_one_prompt() {
     let n = prompts_after_leaving_picker("\u{3}", "ctrl-c");
     assert_eq!(n, 1, "Ctrl-C out of the picker drew {n} prompts, expected 1 (#197)");
 }
 
 #[test]
-#[ignore = "#197 discriminator control. Run with --ignored"]
 fn esc_out_of_the_picker_draws_one_prompt() {
     let n = prompts_after_leaving_picker("\u{1b}", "esc");
     assert_eq!(n, 1, "Esc out of the picker drew {n} prompts, expected 1");
@@ -404,8 +407,7 @@ fn esc_out_of_the_picker_draws_one_prompt() {
 
 // ---------------------------------------------------------------------------
 // Eval item 1: a fresh device holding a pairing code, driven the way a person
-// drives it. NOT ignored (unlike the #197 cells above): these are regressions,
-// and they run wherever a bash pty exists. They stop at the first line that
+// drives it. These are regressions, and they run wherever a bash pty exists. They stop at the first line that
 // proves which ceremony was chosen, before any network, then Ctrl-C out.
 // ---------------------------------------------------------------------------
 
