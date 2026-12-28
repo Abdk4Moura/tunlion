@@ -3,22 +3,22 @@
 class Tunlion < Formula
   desc "P2P file transfer between terminals and browsers - no upload, no account"
   homepage "https://tunlion.autumated.com"
-  version "0.9.8"
+  version "0.9.9"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.8/tunlion-aarch64-apple-darwin.tar.gz"
-      sha256 "35c5b17843ef29389d42bd37ec503490000c6461a2a414725704684024c5d269"
+      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.9/tunlion-aarch64-apple-darwin.tar.gz"
+      sha256 "9a32aca5648f443f5d0fdcadf02126329c670ba6ebea6c28c8f1a71af11876f4"
     else
-      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.8/tunlion-x86_64-apple-darwin.tar.gz"
-      sha256 "a80d420d990952b8179c757e4b922a61b2b851d07717c538cd769a89cda81c38"
+      url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.9/tunlion-x86_64-apple-darwin.tar.gz"
+      sha256 "f14b4333b53e009305853db17439a0b71ef7d50e7a9f67e13ba8d9804d352b13"
     end
   end
 
   on_linux do
-    url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.8/tunlion-x86_64-unknown-linux-musl.tar.gz"
-    sha256 "f72a5b84ad3c92b272ae0fa04131fd07f5988cea70a139cec4c045e8cc3a9622"
+    url "https://github.com/Abdk4Moura/tunlion/releases/download/cli-v0.9.9/tunlion-x86_64-unknown-linux-musl.tar.gz"
+    sha256 "d642201f0c7e5a24b67418a4c05c77fec7b5c38982e1927082e73370731c991d"
   end
 
   def install
