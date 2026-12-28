@@ -423,6 +423,48 @@ async fn each_streams_end_follows_its_data_on_its_lane() {
     .expect("a stream's data or end never arrived");
 }
 
+/// The healed standby of the relay upgrade gate (`TUNLION_TEST_DIRECT_UNBLOCK_MS`)
+/// sends a file the way every link does: its end follows its data on the
+/// bulk lane. The hook used to write the standby's frames itself, the lane
+/// went unrecorded, and the end rode the interactive lane ahead of the
+/// file's last megabytes (relay upgrade gate U1 (c), Capability CI run
+/// 52166447196). The peer reads its data lanes slowly here, as a loaded
+/// receiver does, so an end on any other lane arrives first.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_healed_standbys_file_end_follows_its_data() {
+    super::TEST_UNBLOCK_AFTER_MS.with(|c| c.set(Some(0)));
+    super::TEST_DATA_LANE_DELAY_MS.with(|c| c.set(Some(20)));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_bulk_frame(0x8000_0003, i, &chunk).await.expect("file data");
+        }
+        ours.send_control(&serde_json::json!({"type": "file-end", "sid": 0x8000_0003u32})).await.expect("file end");
+        let mut file = 0;
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(_, 0x8000_0003, ..) => file += 1,
+                crate::net::Ev::Control(_, v) if v["type"] == "file-end" => {
+                    assert_eq!(file, 8, "the file's end arrived before its data");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the file's data or end never arrived");
+    super::TEST_UNBLOCK_AFTER_MS.with(|c| c.set(None));
+    super::TEST_DATA_LANE_DELAY_MS.with(|c| c.set(None));
+}
+
 /// `path-done` says this end sent everything it will on a replaced path, so
 /// the peer may close that path on it. It must not reach the peer before any
 /// data this end wrote on the path, on any lane: the lanes are separate
@@ -662,6 +704,10 @@ fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
         }
     }
     assert!(!body.contains("Lane::Control, KIND"), "a control write names its lane instead of asking `lane_of`");
+    // A data frame goes out through the one write that records its lane for
+    // the end that follows it; a hook decides only whether it goes out.
+    assert_eq!(body.matches("KIND_DATA, payload").count(), 0, "a data frame is written without recording its lane");
+    assert_eq!(body.matches("self.write_data_frame(").count(), 1, "one data write, after `data_lane_of`");
     assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
     assert!(body.contains("let lanes = has_data_lane(primary);"));
     assert!(body.contains("if !lanes {\n                return;\n            }"), "the lanes are read only on a link that has them");
@@ -741,7 +787,7 @@ async fn a_streams_close_arrives_after_its_data() {
 /// the shared send lock with no timeout, so a peer that stops reading
 /// parked it forever (and every write queued behind the lock with it). It
 /// must now give up within the stall budget, mark the link dead and close
-/// it, exactly like `write_framed`.
+/// it, exactly like `write_framed_inner`.
 #[tokio::test]
 async fn a_peer_that_stops_reading_cannot_park_send_frame() {
     TEST_STALL_MS.with(|c| c.set(1000));
