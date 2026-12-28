@@ -1,6 +1,6 @@
 use super::{command, process_exe_path};
 pub use filament_peerloop::l2::mux::TreeSignal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ------------------------------------------------- remote process trees --
 
@@ -185,6 +185,101 @@ pub fn contain_with_daemon(child: &tokio::process::Child) {
     }
 }
 
+/// The daemon's runtime directory: what is true only while it runs (the
+/// process groups it is serving), never config. It sits on the account's
+/// runtime filesystem (tmpfs on Linux), so a write there never waits on the
+/// config filesystem's journal (a served command waits for its record before
+/// it runs), and a reboot clears it with the processes it names. One per
+/// config directory (a short digest of its path), so two daemons of one
+/// account never share it.
+///
+/// Where: systemd's `$RUNTIME_DIRECTORY` for the system service, else
+/// `$XDG_RUNTIME_DIR/tunlion`, else `/run/tunlion` as root (Linux); else the
+/// per-user temp dir (`$TMPDIR` on macOS, `%TEMP%` on Windows), as
+/// `tunlion-<uid>` where the temp dir is shared (Linux). A shared-temp
+/// directory another account holds is never used: the config directory is.
+pub fn daemon_runtime_dir() -> PathBuf {
+    let cfg = crate::settings::config_dir();
+    #[cfg(unix)]
+    // SAFETY: geteuid(2) only reads the process's credentials.
+    let uid = Some(unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let uid = None;
+    let base = runtime_base(
+        std::env::var_os("RUNTIME_DIRECTORY").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        uid,
+        &std::env::temp_dir(),
+    );
+    match base {
+        RuntimeBase::Own(base) => base.join(config_digest(&cfg)),
+        RuntimeBase::Shared(base) if shared_dir_is_ours_blocking(&base) => base.join(config_digest(&cfg)),
+        RuntimeBase::Shared(_) => cfg,
+    }
+}
+
+/// Where the runtime directories of this account's daemons go.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeBase {
+    /// A directory only this account can create entries in.
+    Own(PathBuf),
+    /// A per-account directory inside a directory every account shares,
+    /// used only once it is checked to be this account's.
+    Shared(PathBuf),
+}
+
+/// Pure: [`daemon_runtime_dir`]'s choice of base from its inputs.
+pub(crate) fn runtime_base(
+    runtime_directory: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    uid: Option<u32>,
+    temp: &Path,
+) -> RuntimeBase {
+    let absolute = |v: Option<&std::ffi::OsStr>| v.map(Path::new).filter(|p| p.is_absolute()).map(Path::to_path_buf);
+    if let Some(dir) = absolute(runtime_directory) {
+        return RuntimeBase::Own(dir);
+    }
+    if cfg!(target_os = "linux") {
+        if let Some(dir) = absolute(xdg_runtime_dir) {
+            return RuntimeBase::Own(dir.join("tunlion"));
+        }
+        if uid == Some(0) {
+            return RuntimeBase::Own(PathBuf::from("/run/tunlion"));
+        }
+        return RuntimeBase::Shared(temp.join(format!("tunlion-{}", uid.unwrap_or(0))));
+    }
+    // macOS and Windows: the temp dir is the account's own.
+    RuntimeBase::Own(temp.join("tunlion"))
+}
+
+/// A short digest of a config directory's path: one runtime directory per
+/// daemon. Pure.
+pub(crate) fn config_digest(cfg: &Path) -> String {
+    use sha2::Digest as _;
+    let d = sha2::Sha256::digest(cfg.to_string_lossy().as_bytes());
+    hex::encode(&d[..8])
+}
+
+/// A per-account directory in a shared temp dir is this account's: absent
+/// (it will be made owner-only), or a real directory it owns, not a link.
+fn shared_dir_is_ours_blocking(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid(2) only reads the process's credentials.
+                m.is_dir() && m.uid() == unsafe { libc::geteuid() }
+            }
+            #[cfg(not(unix))]
+            {
+                m.is_dir()
+            }
+        }
+    }
+}
+
 /// Spawn `cmd` so that `record` runs with the child's pid BEFORE the child can
 /// run a single instruction of the program, and return what it produced.
 ///
@@ -198,8 +293,8 @@ pub fn contain_with_daemon(child: &tokio::process::Child) {
 /// Unix: the child, last thing before exec (after the process group and the
 /// parent-death signal are set up, so register this after
 /// [`die_with_daemon`]), writes its pid to a pipe and blocks on a second one.
-/// A helper thread reads the pid, runs `record` (which writes and fsyncs the
-/// record), and only then releases the child. std's `spawn` blocks until the
+/// A helper thread reads the pid, runs `record` (which writes the record, in
+/// the daemon's runtime directory), and only then releases the child. std's `spawn` blocks until the
 /// child has exec'd, which is why the release cannot come from the spawning
 /// thread; the fork itself stays on the calling thread, which is the thread
 /// the parent-death signal follows. A child that is not released (the record

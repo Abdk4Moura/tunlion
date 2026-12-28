@@ -289,11 +289,14 @@ async fn run_warm_exec(
                 Out::Data(kind, bytes) => write_frame(&mut w, kind, bytes.as_ref()).await,
                 Out::Close(v) => {
                     let payload = v.to_string();
-                    write_frame(&mut w, FRAME_CLOSE, payload.as_bytes()).await
+                    let r = write_frame(&mut w, FRAME_CLOSE, payload.as_bytes()).await;
+                    crate::test_hooks::latmark("exec ctl-close-sent");
+                    r
                 }
                 Out::Exit(code) => {
                     let _ = write_frame(&mut w, FRAME_EXIT, &code.to_be_bytes()).await;
                     let _ = w.flush().await;
+                    crate::test_hooks::latmark("exec ctl-exit-sent");
                     return;
                 }
             };

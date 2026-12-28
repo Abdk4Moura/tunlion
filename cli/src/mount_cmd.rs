@@ -52,6 +52,14 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     if let Some(what) = not_a_config_dir(&cfg, crate::platform::Paths::home_dir_known().as_deref()) {
         bail!("refusing to reset: the config dir is {what} ({}). Check TUNLION_CONFIG_DIR.", cfg.display());
     }
+    // What a daemon killed earlier was still serving: its record is in the
+    // runtime directory, not the config dir the reset empties. No daemon runs
+    // (checked above), so every group it names is a leftover: ended, and the
+    // record cleared.
+    let leftovers = crate::exec_recv::kill_leftover_groups();
+    if leftovers > 0 {
+        ui::say(&format!("  ended {leftovers} remote command(s) a previous daemon left running"));
+    }
     // A device holding an owner credential of its own leaves it listed in the
     // mesh when it resets: asked before the state is gone, said after.
     let leaves_credential = filament_peerloop::owner_authority::owner_authority(&cfg)

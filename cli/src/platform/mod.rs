@@ -44,10 +44,11 @@ pub use locks::{
 };
 pub use process::{
     Escalate, FORCED_STOP_NOTE, StopAsk, TreeSignal, ask_daemon_to_stop, boot_token,
-    contain_with_daemon, die_with_daemon, escalate, own_process_group, owner_only_mode,
+    contain_with_daemon, daemon_runtime_dir, die_with_daemon, escalate, own_process_group, owner_only_mode,
     process_exists, process_group_alive, process_is_detached, process_start_token, process_stopped,
     signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone, stop_self,
 };
+pub(crate) use process::{config_digest, runtime_base, RuntimeBase};
 #[cfg(windows)]
 pub(crate) use process::listen_for_stop_request;
 #[cfg(any(windows, test))]
