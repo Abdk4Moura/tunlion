@@ -443,7 +443,16 @@ mod tests {
         use crate::platform::{runtime_base, RuntimeBase};
         let tmp = std::path::Path::new("/tmp");
         let os = |s: &str| std::ffi::OsString::from(s);
-        assert_eq!(runtime_base(Some(&os("/run/tunlion")), None, Some(1000), tmp), RuntimeBase::Own("/run/tunlion".into()));
+        // systemd's RUNTIME_DIRECTORY, when it names an absolute path (one
+        // made absolute on this platform: `/run/tunlion` names no drive, so
+        // Windows does not take it for absolute and ignores it).
+        let given = std::env::temp_dir().join("given-runtime");
+        assert_eq!(runtime_base(Some(given.as_os_str()), None, Some(1000), tmp), RuntimeBase::Own(given.clone()));
+        if cfg!(windows) {
+            assert_eq!(runtime_base(Some(&os("/run/tunlion")), None, Some(1000), tmp), RuntimeBase::Own(tmp.join("tunlion")), "a path with no drive is not absolute on Windows");
+        } else {
+            assert_eq!(runtime_base(Some(&os("/run/tunlion")), None, Some(1000), tmp), RuntimeBase::Own("/run/tunlion".into()));
+        }
         if cfg!(target_os = "linux") {
             assert_eq!(runtime_base(None, Some(&os("/run/user/1000")), Some(1000), tmp), RuntimeBase::Own("/run/user/1000/tunlion".into()));
             assert_eq!(runtime_base(None, None, Some(0), tmp), RuntimeBase::Own("/run/tunlion".into()));
