@@ -41,10 +41,26 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Deliberately not a shell metacharacter and not a word tunlion prints. The
-/// whole test is a count of this string, so anything that could appear for
-/// another reason would silently change the answer.
-const MARK: &str = "PMARKQ7";
+/// The prompt every shell here is given, and the only string any cell waits
+/// for or counts. Deliberately not a shell metacharacter and not a word
+/// tunlion prints, so nothing else can appear and change the count. It ends in a visible glyph on purpose. ConPTY does not pass
+/// the shell's writes through: it renders the console screen buffer and sends
+/// the cells that changed, and a blank cell at the end of a row is sent as an
+/// erase or a cursor move, not as a space. With a prompt of "PMARKQ7> " the
+/// space reached the pty on some frames and not on others, so a needle that
+/// included it counted 0 prompts on a screen that showed exactly one. That was
+/// every Windows red in the picker cells (Ctrl-C on 2026-12-08, 12-09, 12-28;
+/// Esc on 12-08, 12-13, 12-18): the tail always read "PMARKQ7>" with no space.
+const PROMPT: &str = "PMARKQ7>";
+
+// The guard: a prompt that ends in whitespace is a prompt ConPTY may not send.
+const _: () = assert!(!PROMPT.as_bytes()[PROMPT.len() - 1].is_ascii_whitespace());
+
+/// How many prompts a stretch of terminal output drew. Every count of prompts
+/// goes through here, so what counts as "a prompt on screen" is decided once.
+fn prompts_in(output: &str) -> usize {
+    output.matches(PROMPT).count()
+}
 
 struct Term {
     writer: Box<dyn Write + Send>,
@@ -69,14 +85,14 @@ impl Term {
             // -NoExit keeps the session interactive after -Command runs, which
             // is what makes the prompt observable at all.
             c.arg("-Command");
-            c.arg(format!("function prompt {{ '{MARK}> ' }}"));
+            c.arg(format!("function prompt {{ '{PROMPT}' }}"));
             c
         } else {
             let mut c = CommandBuilder::new("bash");
             c.arg("--norc");
             c.arg("--noprofile");
             c.arg("-i");
-            c.env("PS1", format!("{MARK}> "));
+            c.env("PS1", PROMPT);
             c
         };
         // Never touch a real store.
@@ -182,7 +198,7 @@ fn prompts_after_leaving_picker(leave_key: &str, label: &str) -> usize {
     std::fs::create_dir_all(&dir).expect("cfg dir");
     let mut t = Term::shell(&dir);
 
-    assert!(t.wait_for(&format!("{MARK}> "), 20), "shell never prompted:\n{}", t.text());
+    assert!(t.wait_for(PROMPT, 20), "shell never prompted:\n{}", t.text());
 
     let exe = env!("CARGO_BIN_EXE_tunlion");
     // The call operator is required on PowerShell. A line that STARTS with a
@@ -210,18 +226,37 @@ fn prompts_after_leaving_picker(leave_key: &str, label: &str) -> usize {
     // the keypress with nothing on screen yet: tunlion had not finished
     // exiting, so every platform reported 0 prompts and the two cells could not
     // be told apart. A quiet terminal is not the same as a finished one.
-    let returned = t.wait_for_from(before, &format!("{MARK}> "), 25);
+    let returned = t.wait_for_from(before, PROMPT, 25);
     // Only now let a possible SECOND prompt land.
     t.settle(1500, 15);
 
     let full = t.text();
     let after = &full[before.min(full.len())..];
-    let count = after.matches(&format!("{MARK}> ")).count();
+    let count = prompts_in(after);
     if !returned {
         eprintln!("--- {label}: shell never returned within 25s; screen tail:\n{}\n---", tail(after));
     }
     eprintln!("--- {label}: {count} prompt(s) after leaving the picker ---\n{}\n---", tail(after));
+    // The escape-stripped tail cannot show how a prompt was rendered, which is
+    // exactly what a miscount turns on, so show the last raw bytes as well.
+    let mut raw_start = after.len().saturating_sub(400);
+    while !after.is_char_boundary(raw_start) { raw_start += 1; }
+    eprintln!("--- {label}: last raw bytes: {:?}", &after[raw_start..]);
     count
+}
+
+/// What ConPTY sends when a shell prints "PMARKQ7> " after a program exits:
+/// the row's glyphs, then an erase for the rest of the row, with no space.
+/// Built from the escape-stripped tails of the failing Windows runs, which
+/// read "PMARKQ7>" followed directly by the next control sequence.
+const CONPTY_ONE_PROMPT: &str = "\u{1b}[?25lError: cancelled\u{1b}[K\r\nPMARKQ7>\u{1b}[K\u{1b}[?25h";
+
+#[test]
+fn a_prompt_rendered_without_its_trailing_blank_still_counts_once() {
+    assert_eq!(prompts_in(CONPTY_ONE_PROMPT), 1, "one prompt on screen must count as one");
+    assert_eq!(prompts_in("PMARKQ7> \r\n"), 1, "a prompt sent with its space is still one");
+    assert_eq!(prompts_in(&format!("{CONPTY_ONE_PROMPT}\r\n{PROMPT}")), 2, "two prompts must count as two (#197)");
+    assert_eq!(prompts_in("Error: cancelled\u{1b}[K\r\n"), 0, "no prompt must count as none");
 }
 
 /// Bounded, escape-stripped view. A raw pty dump is mostly control bytes and
@@ -381,7 +416,7 @@ fn fresh_term(label: &str) -> (Term, String) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("cfg dir");
     let t = Term::shell(&dir);
-    assert!(t.wait_for(&format!("{MARK}> "), 20), "shell never prompted:\n{}", t.text());
+    assert!(t.wait_for(PROMPT, 20), "shell never prompted:\n{}", t.text());
     (t, env!("CARGO_BIN_EXE_tunlion").to_string())
 }
 
@@ -483,7 +518,7 @@ fn temporary_access_cancel_and_failed_connect_do_not_remember_device() {
         let at = t.text().len();
         // Finish (cannot connect: the server is unreachable) or back out.
         t.send(if activate { ROW_FINISH } else { "\x1b" });
-        assert!(t.wait_for_from(at, &format!("{MARK}> "), 20), "{}", tail(&t.text()));
+        assert!(t.wait_for_from(at, PROMPT, 20), "{}", tail(&t.text()));
         let screen = t.text();
         if activate {
             // The one host review, printed once the composer is finished.
@@ -685,7 +720,7 @@ fn temporary_service_pairing_uses_real_transport_and_end_closes_the_socket() {
         Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe) => {},
         outcome => panic!("revocation did not close the active service socket: {outcome:?}"),
     }
-    assert!(host.wait_for_from(at, &format!("{MARK}> "), 30), "host did not exit:\n{}", tail(&host.text()));
+    assert!(host.wait_for_from(at, PROMPT, 30), "host did not exit:\n{}", tail(&host.text()));
     assert!(host.text()[at..].contains("peer acknowledged"), "host exited without an End receipt:\n{}", tail(&host.text()));
     for label in ["temporary-live-host", "temporary-live-recipient"] {
         let dir = std::env::temp_dir().join(format!("tunlion-pty-{label}-{}", std::process::id()));
@@ -892,7 +927,7 @@ fn declining_a_temporary_service_offer_never_activates_a_listener_or_contact() {
     assert!(recipient.wait_for("being offered access", 90), "HOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
     let at = recipient.text().len();
     recipient.send("\x1b[B\r");
-    assert!(recipient.wait_for_from(at, &format!("{MARK}> "), 30), "{}", tail(&recipient.text()));
+    assert!(recipient.wait_for_from(at, PROMPT, 30), "{}", tail(&recipient.text()));
     assert!(host.wait_for("Temporary access declined", 30), "HOST:\n{}\nRECIPIENT:\n{}", tail(&host.text()), tail(&recipient.text()));
     assert!(!recipient.text().contains(" is now at "));
     assert!(!recipient.text().contains("\u{2713} Connected \u{b7}"));
@@ -934,7 +969,7 @@ fn ending_while_a_revised_scope_is_being_reviewed_cancels_the_review_and_closes_
     assert!(host.wait_for_from(end_at, "peer acknowledged", 15), "{}", tail(&host.text()));
     assert!(!recipient.text()[recipient_at..].contains(&format!("port {} is now at ", addition.address.port())), "unaccepted resource activated");
     assert!(std::net::TcpStream::connect(address).is_err(), "End left the old listener open");
-    assert!(recipient.wait_for_from(recipient_at, &format!("{MARK}> "), 15), "recipient review thread survived End:\n{}", tail(&recipient.text()));
+    assert!(recipient.wait_for_from(recipient_at, PROMPT, 15), "recipient review thread survived End:\n{}", tail(&recipient.text()));
     let after_end = recipient.text().len();
     recipient.send("\r"); // Late Enter belongs to the shell, never the cancelled review.
     recipient.settle(200, 2);
@@ -1281,7 +1316,7 @@ fn receive_by_code_in_a_terminal_exits_right_after_done() {
     };
 
     let mut t = Term::shell(&rdir);
-    assert!(t.wait_for(&format!("{MARK}> "), 20), "shell never prompted:\n{}", t.text());
+    assert!(t.wait_for(PROMPT, 20), "shell never prompted:\n{}", t.text());
     let at = t.text().len();
     t.send(&format!(
         "\"{exe}\" --server {} receive {code} -y --dir \"{}\"; echo RC=$?\r",
@@ -1321,7 +1356,7 @@ fn ctrl_c_ends_a_waiting_receive_in_a_terminal_with_130() {
     let drop = root.join("drop");
     std::fs::create_dir_all(&drop).unwrap();
     let mut t = Term::shell(&root);
-    assert!(t.wait_for(&format!("{MARK}> "), 20), "shell never prompted:\n{}", t.text());
+    assert!(t.wait_for(PROMPT, 20), "shell never prompted:\n{}", t.text());
     let at = t.text().len();
     t.send(&format!("\"{exe}\" --server {} receive --dir \"{}\"; echo RC=$?\r", b.url, drop.display()));
     start_listening(&mut t, at);
@@ -1344,7 +1379,7 @@ fn sigterm_ends_a_waiting_receive_in_a_terminal_with_143() {
     let drop = root.join("drop");
     std::fs::create_dir_all(&drop).unwrap();
     let mut t = Term::shell(&root);
-    assert!(t.wait_for(&format!("{MARK}> "), 20), "shell never prompted:\n{}", t.text());
+    assert!(t.wait_for(PROMPT, 20), "shell never prompted:\n{}", t.text());
     let at = t.text().len();
     t.send(&format!("\"{exe}\" --server {} receive --dir \"{}\"; echo RC=$?\r", b.url, drop.display()));
     start_listening(&mut t, at);
@@ -1453,7 +1488,7 @@ fn the_set_menu_flips_a_toggle_and_a_pipe_still_reads_rows() {
     t.settle(300, 3);
     let at = t.text().len();
     t.send("\u{1b}");
-    assert!(t.wait_for_from(at, &format!("{MARK}> "), 10), "Esc did not leave the menu; screen:\n{}", tail(&t.text()));
+    assert!(t.wait_for_from(at, PROMPT, 10), "Esc did not leave the menu; screen:\n{}", tail(&t.text()));
     let at = t.text().len();
     t.send(&format!("\"{exe}\" set | cat\r"));
     assert!(t.wait_for_from(at, "warm-max", 20), "a pipe did not get the readout; screen:\n{}", tail(&t.text()));
