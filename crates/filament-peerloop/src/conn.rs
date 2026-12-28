@@ -651,13 +651,12 @@ pub struct Link {
 }
 
 /// A daemon link a proven replacement superseded: the link is the one whose
-/// transport is `transport_id`, the replacement the one on `by` whose
-/// transport is `by_transport_id` (`recv::dispatch::supersede`).
+/// transport is `transport_id`, the replacement the link on `by`, whatever
+/// transport it carries (`recv::dispatch::supersession_holds`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supersession {
     pub transport_id: u64,
     pub by: String,
-    pub by_transport_id: u64,
 }
 
 impl Link {

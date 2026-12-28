@@ -13679,6 +13679,75 @@ async fn a_new_link_on_a_superseded_pid_is_not_superseded() {
     assert!(conn.links.contains_key("old-2"));
 }
 
+/// A supersession outlives the replacement's move to a new transport. After
+/// a daemon restart (SIGKILL) the peer holds the earlier daemon's link, kept
+/// for the exec riding it and still answering until its heartbeat runs out;
+/// the restarted daemon's link proves the device and then moves, on the same
+/// pid, to a better transport (WebRTC to hole-punched QUIC). The mark named the
+/// replacement's transport, so that move ended it: the earlier daemon's link
+/// was the device's link again and, older and answering, took the overlay
+/// route while the new transport proved (macOS network helper
+/// chaos-ping-by-name on 315cd20f9, "L3 route to mac-utun moved from link
+/// 2Yqg.. to Lly43h..", and the ping was lost).
+#[cfg(all(feature = "mesh", feature = "dispatch"))]
+#[tokio::test]
+async fn a_supersession_outlives_the_replacements_move_to_a_new_transport() {
+    use crate::recv::dispatch::{retire_quiet_superseded, retire_superseded_daemon_links};
+    use crate::recv::l3_route::{plan, RouteState};
+    let (mut conn, _far, _rx) = test_conn().await;
+    let key = key_of("studio");
+    let link = |pid: &str, age_s: u64| {
+        let mut l = direct_link(pid, "studio", "someone@studio", FakeQuic::flowing());
+        l.peer_daemon = true;
+        l.identity_device_pub = Some(key);
+        l.announced_device_pub = Some(key);
+        l.established_at = Some(Instant::now() - Duration::from_secs(age_s));
+        l
+    };
+    conn.links.insert("old-4".into(), link("old-4", 60));
+    conn.links.insert("new-4".into(), link("new-4", 0));
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let bound: std::collections::HashMap<String, [u8; 32]> =
+        [("old-4".to_string(), key), ("new-4".to_string(), key)].into_iter().collect();
+    let ridden: std::collections::HashSet<String> = ["old-4".to_string()].into_iter().collect();
+    assert!(retire_superseded_daemon_links(&mut conn, "new-4", &key, &ridden).retired.is_empty(), "premise: kept for its session");
+    let mut st = RouteState::default();
+    for m in plan(&conn, &bound, &mut st) {
+        st.installed(&m);
+    }
+    assert_eq!(st.routed(&key), Some("new-4"), "premise: the route rides the replacement");
+    // The replacement moves to a better transport on its pid, in place.
+    assert!(conn.links.get_mut("new-4").expect("linked").carry_transport(FakeQuic::flowing()), "premise: a new transport");
+    assert!(retire_quiet_superseded(&mut conn, &ridden).is_empty(), "premise: the session still rides the old link");
+    assert!(conn.is_superseded("old-4"), "the replacement's new transport ended the supersession");
+    assert_ne!(
+        l3_route_link(&conn, &key, &|p| bound.get(p).copied()).as_deref(),
+        Some("old-4"),
+        "the earlier daemon's link was the device's link again"
+    );
+    st.binding_changed();
+    for m in plan(&conn, &bound, &mut st) {
+        st.installed(&m);
+    }
+    assert_ne!(st.routed(&key), Some("old-4"), "the overlay route moved back to the earlier daemon's link");
+    // The replacement leaving still ends it.
+    conn.links.remove("new-4");
+    assert!(retire_quiet_superseded(&mut conn, &ridden).is_empty());
+    assert!(!conn.is_superseded("old-4"), "a link whose replacement left stayed superseded");
+}
+
+/// Guard: whether a supersession holds is ONE decision
+/// (`supersession_holds`), and it names the replacement by its pid, never by
+/// the transport it carried at the proof.
+#[test]
+fn a_supersession_holds_by_one_decision_on_the_replacements_pid() {
+    let src = tunlion_source_scan::production(&tunlion_source_scan::source!("../recv/dispatch/fleet_link.rs"));
+    assert_eq!(src.matches("supersession_holds(").count(), 2, "defined once and asked once");
+    assert!(src.contains("supersession_holds(conn.is_superseded(&old), conn.links.contains_key(&by))"));
+    assert!(!src.contains("by_transport_id"), "the replacement is named by a transport again");
+}
+
 /// A superseded link is kept for its session only while it answers. Once its
 /// verdict leaves Up (the peer's daemon was stopped past the idle timeout and
 /// its link stopped answering, while the transport still reads open), it is
