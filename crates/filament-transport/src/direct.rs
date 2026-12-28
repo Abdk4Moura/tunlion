@@ -125,6 +125,10 @@ fn die_after_bytes() -> Option<u64> {
 /// path where data is still in flight when the stream's close is sent (the
 /// exec-stream gate's W3). 0 without `--features test-hooks`.
 fn data_lane_delay_ms() -> u64 {
+    #[cfg(all(test, feature = "test-hooks"))]
+    if let Some(ms) = TEST_DATA_LANE_DELAY_MS.with(|c| c.get()) {
+        return ms;
+    }
     #[cfg(feature = "test-hooks")]
     if let Some(ms) = std::env::var("TUNLION_TEST_DATA_LANE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         return ms;
@@ -164,6 +168,10 @@ fn freeze_persist() -> bool {
 /// Compiled in ONLY under `--features test-hooks`, stripped from release.
 #[cfg(feature = "test-hooks")]
 fn direct_unblock_after_ms() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(after) = TEST_UNBLOCK_AFTER_MS.with(|c| c.get()) {
+        return Some(after);
+    }
     std::env::var("TUNLION_TEST_DIRECT_UNBLOCK_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -608,6 +616,10 @@ thread_local! {
     /// Tests: the link's congestion window and round trip, as a slow path
     /// would report them (`path_rate`).
     static TEST_PATH: std::cell::Cell<Option<(u64, std::time::Duration)>> = const { std::cell::Cell::new(None) };
+    /// Tests: `TUNLION_TEST_DIRECT_UNBLOCK_MS` and
+    /// `TUNLION_TEST_DATA_LANE_DELAY_MS` for this thread only.
+    static TEST_UNBLOCK_AFTER_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_DATA_LANE_DELAY_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 pub struct DirectTransport {
@@ -776,31 +788,6 @@ impl DirectTransport {
         })
     }
 
-    /// Frame: [1B kind][4B BE len][payload].
-    /// Every write on this link is BOUNDED BY PROGRESS, and a write that makes
-    /// no progress within the bound closes the connection.
-    ///
-    /// All writes share one send stream behind `self.send`. A peer that stays
-    /// connected but stops reading (its app is wedged, its terminal paused, its
-    /// console in selection mode) fills QUIC flow control, and `write_all` then
-    /// parks forever WHILE HOLDING THE LOCK: the connection never idles out,
-    /// because quinn keeps answering keepalives underneath. Every later write,
-    /// including the daemon event loop's own control sends (liveness pongs,
-    /// hellos, announcements), then waits on that lock forever, and the whole
-    /// daemon stops: no control socket, no signaling, no new pairings. That is
-    /// how a detached shell whose client stopped draining froze a production
-    /// daemon.
-    ///
-    /// So each individual stream write that makes no progress within the
-    /// budget marks the link dead and CLOSES the QUIC connection, which wakes
-    /// the parked holder with an error and releases the lock. The link is
-    /// re-established like any other dead link, and a detached shell keeps its
-    /// output for a reattach. A slow reader that keeps draining is NOT a stall:
-    /// every write that moves bytes restarts the clock (`write_progressing`).
-    async fn write_framed(&self, class: DataClass, payload: &[u8]) -> Result<()> {
-        self.write_framed_inner(lane_of(Frame::Data(class), self.lanes), KIND_DATA, payload, false).await
-    }
-
     /// A control write that waits for the shared send lock instead of failing
     /// with "busy, link kept": the lock holder is itself progress-bounded, so
     /// this waits for capacity and then writes, or reports the transport dead.
@@ -837,6 +824,27 @@ impl DirectTransport {
         lane
     }
 
+    /// Frame: [1B kind][4B BE len][payload].
+    /// Every write on this link is BOUNDED BY PROGRESS, and a write that makes
+    /// no progress within the bound closes the connection.
+    ///
+    /// All writes share one send stream behind `self.send`. A peer that stays
+    /// connected but stops reading (its app is wedged, its terminal paused, its
+    /// console in selection mode) fills QUIC flow control, and `write_all` then
+    /// parks forever WHILE HOLDING THE LOCK: the connection never idles out,
+    /// because quinn keeps answering keepalives underneath. Every later write,
+    /// including the daemon event loop's own control sends (liveness pongs,
+    /// hellos, announcements), then waits on that lock forever, and the whole
+    /// daemon stops: no control socket, no signaling, no new pairings. That is
+    /// how a detached shell whose client stopped draining froze a production
+    /// daemon.
+    ///
+    /// So each individual stream write that makes no progress within the
+    /// budget marks the link dead and CLOSES the QUIC connection, which wakes
+    /// the parked holder with an error and releases the lock. The link is
+    /// re-established like any other dead link, and a detached shell keeps its
+    /// output for a reattach. A slow reader that keeps draining is NOT a stall:
+    /// every write that moves bytes restarts the clock (`write_progressing`).
     async fn write_framed_inner(&self, lane: Lane, kind: u8, payload: &[u8], wait_lock: bool) -> Result<()> {
         if self.dead.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(anyhow!("direct connection closed"));
@@ -1088,18 +1096,20 @@ impl DirectTransport {
             Some(after) => self.born_ms >= after && !self.relayed.load(std::sync::atomic::Ordering::Relaxed),
             None => false,
         };
+        // The hooks decide whether this frame is black-holed, never how a frame
+        // is written: a frame that goes out goes out below, through the one
+        // write that records the lane it rode (`data_lane_of`). The healed
+        // standby's frames used to be written here on their own, the lane went
+        // unrecorded, and the file's `file-end` then rode the interactive lane
+        // ahead of its last megabytes on the bulk lane: the receiver completed
+        // the file short, dropped the tail as chunks for an unknown stream, and
+        // every re-request lost its own tail the same way until the re-fetch
+        // budget ran out (relay upgrade gate U1 (c), Capability CI run
+        // 52166447196: "file missing or corrupt across the upgrade").
         #[cfg(feature = "test-hooks")]
-        if unblocked && !self.frozen.load(std::sync::atomic::Ordering::Relaxed) {
-            // Healthy upgrade standby: stream normally (no freeze ever).
-            if !direct_flaky_upgrade() {
-                let mut framed = Vec::with_capacity(4 + 8 + payload.len());
-                framed.extend_from_slice(&sid.to_be_bytes());
-                framed.extend_from_slice(&offset.to_be_bytes());
-                framed.extend_from_slice(payload);
-                self.write_framed(class, &framed).await?;
-                self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                return Ok(());
-            }
+        let healthy_standby = unblocked && !self.frozen.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "test-hooks")]
+        if healthy_standby && direct_flaky_upgrade() {
             // Flaky standby: carry a few KB (so it connects and looks alive for a
             // beat), then re-freeze so the verify window can never confirm.
             let prior = self
@@ -1115,13 +1125,6 @@ impl DirectTransport {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
             }
-            let mut framed = Vec::with_capacity(4 + 8 + payload.len());
-            framed.extend_from_slice(&sid.to_be_bytes());
-            framed.extend_from_slice(&offset.to_be_bytes());
-            framed.extend_from_slice(payload);
-            self.write_framed(class, &framed).await?;
-            self.last_activity.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
         }
         // P0 PROOF hook: black-hole the data path after N bytes on the FIRST
         // transport. We DON'T write and DON'T stamp last_activity, so this
@@ -1133,7 +1136,7 @@ impl DirectTransport {
         // The freeze models the DIRECT path failing: a link relayed through
         // TURN does not ride it.
         #[cfg(feature = "test-hooks")]
-        if let Some(limit) = freeze_after_bytes().filter(|_| !self.relayed.load(std::sync::atomic::Ordering::Relaxed)) {
+        if let Some(limit) = freeze_after_bytes().filter(|_| !healthy_standby && !self.relayed.load(std::sync::atomic::Ordering::Relaxed)) {
             // Engage the freeze the first time THIS transport crosses the byte
             // threshold AND no transport has frozen yet (one episode per process).
             if !self.frozen.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1183,7 +1186,7 @@ impl DirectTransport {
         // Previously this was behind a test-hook guard (dead code in prod), causing
         // an extra 1 MiB alloc+memcpy per chunk. Now we write directly.
         //
-        // Bounded like every other write on this link (`write_framed`): the
+        // Bounded like every other write on this link (`write_framed_inner`): the
         // lock wait has its own bound (`send_lock_budget`), and each of the
         // four writes must make progress within the data stall budget. A stall
         // closes the connection instead of parking forever while holding the
