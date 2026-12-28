@@ -546,17 +546,7 @@ fn spawn_daemon_with(
     let label1 = name.to_string();
     let label2 = name.to_string();
     if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                if let Ok(l) = line {
-                    eprintln!("[{label1} stderr] {l}");
-                    if let Ok(mut log) = log_clone.lock() {
-                        log.push(l);
-                    }
-                    log_arrived();
-                }
-            }
-        });
+        drain_daemon_stderr(stderr, label1, log_clone);
     }
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
@@ -566,6 +556,23 @@ fn spawn_daemon_with(
         });
     }
     (child, stderr_log)
+}
+
+/// Store a daemon's stderr lines in `log`, in order, on a thread of their own,
+/// echoing each one. It runs behind the daemon: read a line the daemon wrote
+/// through [`daemon_logged`] or a `wait_for_*`, never off a snapshot.
+fn drain_daemon_stderr(stderr: impl Read + Send + 'static, label: String, log: Arc<Mutex<Vec<String>>>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            if let Ok(l) = line {
+                eprintln!("[{label} stderr] {l}");
+                if let Ok(mut log) = log.lock() {
+                    log.push(l);
+                }
+                log_arrived();
+            }
+        }
+    });
 }
 
 /// Wakes every `wait_for_line` when any daemon log gains a line.
@@ -618,6 +625,24 @@ fn wait_for_matching_line(log: &Arc<Mutex<Vec<String>>>, found: impl Fn(&str) ->
         }
         gate = LOG_ARRIVED.1.wait_timeout(gate, left).unwrap().0;
     }
+}
+
+/// How long the drain thread may run behind a daemon's stderr. See
+/// [`daemon_logged`].
+const DRAIN_CATCH_UP: Duration = Duration::from_secs(30);
+
+/// Did the daemon log a line satisfying `found`, written before something the
+/// test already saw finish (a client's exec, forward or send)? The daemon's
+/// stderr reaches `log` through the drain thread in `spawn_daemon_with`, which
+/// echoes each line before it stores it and runs behind the daemon's writes:
+/// on the Windows runner it was some seventy lines behind when `tunlion exec`
+/// returned (Capability CI run 52295902784), and a snapshot of `log` taken then
+/// missed the exec's placement, which the daemon had written before the exec
+/// even ran ("warm-exec: ... placed on ... route=direct-quic gen=3", echoed a
+/// line later). The pipe delivers the daemon's lines in order, so the drain
+/// thread reaches the line; this waits for it to, never reading a snapshot.
+fn daemon_logged(log: &Arc<Mutex<Vec<String>>>, found: impl Fn(&str) -> bool) -> bool {
+    wait_for_matching_line(log, found, DRAIN_CATCH_UP)
 }
 
 /// Block until a daemon holds a link to `peer`, up to `timeout`. A device the
@@ -1321,6 +1346,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     let rev_send = run_send_to(&bin, &server, &env, &h.a_dir, "test-b", &revoked_payload);
     let rev_out = format!("{}\n{}", rev_send.stdout, rev_send.stderr);
     let file_landed = h.b_dir.join("drops").join("revoked-blocked-payload.bin").exists();
+    let named = daemon_logged(&h.daemon_b_log, |l| l.contains("device revoked"));
     let daemon_log = h.daemon_b_log.lock().unwrap().join("\n");
     assert!(
         !file_landed,
@@ -1329,7 +1355,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
          send:\n{rev_out}\ndaemon log:\n{daemon_log}"
     );
     assert!(
-        daemon_log.contains("device revoked"),
+        named,
         "FAIL-CLOSED-SILENT: the revoked device was refused (no file landed) but \
          the daemon did not NAME revocation. Message defect (#206 class), not a \
          fail-open hole.\nsend:\n{rev_out}\ndaemon log:\n{daemon_log}"
@@ -1461,6 +1487,12 @@ fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
         .arg("--version")
         .stdin(Stdio::null());
     let out = run_captured(exec, Duration::from_secs(90));
+    // A member is placed by its key name; the line names the link's device.
+    // The link's name is "fleet: unverified" until its fleet hello is indexed,
+    // which can come after the exec was placed; its verified name does not.
+    let placed = daemon_logged(&h.daemon_a_log, |l| {
+        l.contains("warm-exec: '") && l.contains(" placed on ") && (l.contains("name=\"test-b\"") || l.contains("verified=Some(\"test-b\")"))
+    });
     let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
     assert!(
         matches!(out.outcome, ChildOutcome::ExitedSuccess(_)),
@@ -1470,12 +1502,6 @@ fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
         out.stderr
     );
     assert!(out.stdout.contains("tunlion"), "the remote command's stdout did not come back: {:?}", out.stdout);
-    // A member is placed by its key name; the line names the link's device.
-    // The link's name is "fleet: unverified" until its fleet hello is indexed,
-    // which can come after the exec was placed; its verified name does not.
-    let placed = daemon_log.lines().any(|l| {
-        l.contains("warm-exec: '") && l.contains(" placed on ") && (l.contains("name=\"test-b\"") || l.contains("verified=Some(\"test-b\")"))
-    });
     assert!(
         placed,
         "the exec did not cross A's control channel onto its held link (a cold path also works, so the output alone proves nothing):\nA daemon log:\n{daemon_log}"
@@ -1573,6 +1599,9 @@ fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
     let echoed = c.read_exact(&mut echo).is_ok();
     drop(c);
     let out = live.wait_until(Duration::from_millis(0));
+    let placed = daemon_logged(&h.daemon_a_log, |l| {
+        l.contains("warm-open: '") && l.contains(&format!(" port {rport} placed on ")) && l.contains("name=\"test-b\"")
+    });
     let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
     assert_eq!(
         String::from_utf8_lossy(&got),
@@ -1581,9 +1610,6 @@ fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
         out.stderr
     );
     assert!(echoed && echo == b"ping through the pipe\n", "bytes did not come back through the forward: {:?}", String::from_utf8_lossy(&echo));
-    let placed = daemon_log
-        .lines()
-        .any(|l| l.contains("warm-open: '") && l.contains(&format!(" port {rport} placed on ")) && l.contains("name=\"test-b\""));
     assert!(
         placed,
         "the forward did not cross A's control channel onto its held link:\nforward stderr:\n{}\nA daemon log:\n{daemon_log}",
@@ -3645,4 +3671,56 @@ fn join_does_not_change_the_access_store() {
         );
     }
 
+}
+
+/// A daemon line is read through the drain thread, never off a snapshot.
+#[cfg(test)]
+mod drained_log_tests {
+    use super::*;
+
+    fn child_that_logs(line: &str) -> Child {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &format!("echo {line} 1>&2")]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("echo '{line}' >&2")]);
+            c
+        };
+        command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("spawn")
+    }
+
+    /// The child writes its line and exits before the test reads the log, as
+    /// the daemon wrote the exec's placement before `tunlion exec` returned.
+    /// While the drain thread cannot store it yet (here: the log is held), a
+    /// snapshot misses the line, which is how run 52295902784 read "the exec
+    /// did not cross A's control channel" for an exec that did. The
+    /// drain-aware read finds it.
+    #[test]
+    fn a_line_written_before_the_client_returned_is_found_although_the_drain_is_behind() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = log.lock().unwrap();
+        let mut child = child_that_logs("warm-exec: placed on test-b");
+        drain_daemon_stderr(child.stderr.take().unwrap(), "drain-test".into(), log.clone());
+        assert!(child.wait().expect("child").success());
+        let snapshot = held.join("\n");
+        drop(held);
+        assert!(!snapshot.contains("placed on"), "the drain stored a line through a held log");
+        assert!(
+            daemon_logged(&log, |l| l.contains("warm-exec: placed on test-b")),
+            "a line the daemon wrote before the client returned was not found"
+        );
+    }
+
+    /// Source guard: no test in this file decides a daemon line off a
+    /// snapshot of its log.
+    #[test]
+    fn no_test_reads_a_daemon_line_off_a_snapshot() {
+        let src = include_str!("capability_harness.rs");
+        let body = &src[..src.find("mod drained_log_tests").expect("this module")];
+        for snapshot_read in ["daemon_log.lines()", "daemon_log.contains(", "b_log.contains(", "daemon_log\n        .lines()"] {
+            assert!(!body.contains(snapshot_read), "a daemon line is read off a snapshot (`{snapshot_read}`): use daemon_logged");
+        }
+    }
 }
