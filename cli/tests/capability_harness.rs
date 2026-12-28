@@ -645,6 +645,25 @@ fn daemon_logged(log: &Arc<Mutex<Vec<String>>>, found: impl Fn(&str) -> bool) ->
     wait_for_matching_line(log, found, DRAIN_CATCH_UP)
 }
 
+/// Had the daemon NOT logged a line satisfying `absent` by the time it logged
+/// the one satisfying `point`? An absence cannot be waited for, and a snapshot
+/// of `log` taken while the drain thread runs behind reads a line the daemon
+/// already wrote as absent. So the absence is read only up to an ordering
+/// point: once `point` has drained ([`daemon_logged`]), every line the daemon
+/// wrote before it is in `log`, in order. `None`: `point` never came.
+fn daemon_not_logged_before(
+    log: &Arc<Mutex<Vec<String>>>,
+    absent: impl Fn(&str) -> bool,
+    point: impl Fn(&str) -> bool,
+) -> Option<bool> {
+    if !daemon_logged(log, &point) {
+        return None;
+    }
+    let lines = log.lock().unwrap();
+    let at = lines.iter().position(|l| point(l))?;
+    Some(!lines[..at].iter().any(|l| absent(l)))
+}
+
 /// Block until a daemon holds a link to `peer`, up to `timeout`. A device the
 /// owner's mesh enrols is reached as a member (one key, one relationship: a
 /// pairing bound to an enrolled key is retired), so the link shows as the
@@ -1436,8 +1455,7 @@ fn a_warm_exec_placed_just_before_the_upgrade_completes_runs_to_its_end() {
         |l| l.contains("link verdict new -> ") && l.contains("route=direct-quic"),
         Duration::from_secs(30),
     );
-    let a_moved = h.daemon_a_log.lock().unwrap().iter().any(|l| l.contains("link verdict new -> ") && l.contains("route=direct-quic"));
-    assert!(b_moved && !a_moved, "premise: B moved onto the direct path and A not yet (b={b_moved} a={a_moved})");
+    assert!(b_moved, "premise: B moved onto the direct path");
 
     let mut exec = Command::new(&bin);
     exec.envs(env.iter().map(|(k, v)| (*k, *v)))
@@ -1445,12 +1463,16 @@ fn a_warm_exec_placed_just_before_the_upgrade_completes_runs_to_its_end() {
         .args(["--server", &server, "exec", "test-b", "--", "/bin/sh", "-c", "sleep 4; echo ran-across-the-upgrade"])
         .stdin(Stdio::null());
     let running = spawn_captured(exec).expect("spawn exec");
-    let placed = wait_for_matching_line(
-        &h.daemon_a_log,
-        |l| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("route=webrtc"),
-        Duration::from_secs(30),
+    // A had not moved when it placed the exec: no direct-quic verdict among
+    // the lines A wrote before the placement (read once the placement drained).
+    let a_moved = |l: &str| l.contains("link verdict new -> ") && l.contains("route=direct-quic");
+    let placed_on_webrtc = |l: &str| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("route=webrtc");
+    let premise = daemon_not_logged_before(&h.daemon_a_log, a_moved, placed_on_webrtc);
+    assert_eq!(
+        premise,
+        Some(true),
+        "premise: the exec was placed on the WebRTC path (None: no such placement) before A moved onto the direct path (false: A had moved)"
     );
-    assert!(placed, "premise: the exec was placed on the WebRTC path");
     let out = running.wait_until(Duration::from_secs(90));
     let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
     let b_log = h.daemon_b_log.lock().unwrap().join("\n");
@@ -3713,14 +3735,52 @@ mod drained_log_tests {
         );
     }
 
+    /// An absence read off a snapshot passes falsely: the daemon wrote "moved"
+    /// before the placement, the drain has stored neither (here: the log is
+    /// held), and the snapshot reads "not moved". Read up to the drained
+    /// placement, the same log says A had moved.
+    #[test]
+    fn an_absence_is_read_only_up_to_a_drained_ordering_point() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = log.lock().unwrap();
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo verdict new route=direct-quic 1>&2 && echo placed route=webrtc 1>&2"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo 'verdict new route=direct-quic' >&2; echo 'placed route=webrtc' >&2"]);
+            c
+        };
+        let mut child = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("spawn");
+        drain_daemon_stderr(child.stderr.take().unwrap(), "absence-test".into(), log.clone());
+        assert!(child.wait().expect("child").success());
+        let moved = |l: &str| l.contains("route=direct-quic");
+        let snapshot_says_absent = !held.iter().any(|l| moved(l));
+        drop(held);
+        assert!(snapshot_says_absent, "the drain stored a line through a held log");
+        assert_eq!(
+            daemon_not_logged_before(&log, moved, |l| l.contains("placed route=webrtc")),
+            Some(false),
+            "a line written before the ordering point was read as absent"
+        );
+    }
+
     /// Source guard: no test in this file decides a daemon line off a
-    /// snapshot of its log.
+    /// snapshot of its log, present or absent.
     #[test]
     fn no_test_reads_a_daemon_line_off_a_snapshot() {
         let src = include_str!("capability_harness.rs");
         let body = &src[..src.find("mod drained_log_tests").expect("this module")];
-        for snapshot_read in ["daemon_log.lines()", "daemon_log.contains(", "b_log.contains(", "daemon_log\n        .lines()"] {
-            assert!(!body.contains(snapshot_read), "a daemon line is read off a snapshot (`{snapshot_read}`): use daemon_logged");
+        for snapshot_read in [
+            "daemon_log.lines()",
+            "daemon_log.contains(",
+            "b_log.contains(",
+            "daemon_log\n        .lines()",
+            "daemon_a_log.lock().unwrap().iter()",
+            "daemon_b_log.lock().unwrap().iter()",
+        ] {
+            assert!(!body.contains(snapshot_read), "a daemon line is read off a snapshot (`{snapshot_read}`): use daemon_logged, or daemon_not_logged_before for an absence");
         }
     }
 }
