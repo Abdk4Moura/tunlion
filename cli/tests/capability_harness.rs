@@ -3770,7 +3770,7 @@ mod drained_log_tests {
     /// snapshot of its log, present or absent.
     #[test]
     fn no_test_reads_a_daemon_line_off_a_snapshot() {
-        let src = include_str!("capability_harness.rs");
+        let src = tunlion_source_scan::source!("capability_harness.rs");
         let body = &src[..src.find("mod drained_log_tests").expect("this module")];
         for snapshot_read in [
             "daemon_log.lines()",
