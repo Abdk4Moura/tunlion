@@ -1736,8 +1736,26 @@ mod tests {
     /// one listing (a daemon's gossip messages, admissions and listings),
     /// translate it once; a new object, a moved local state or another
     /// second translates it again and answers from what changed.
+    /// What a test running beside this one does: another thread translates
+    /// stores of its own, more of them than the process holds.
+    fn others_translate_their_stores() {
+        std::thread::spawn(|| {
+            let other = Mesh::new();
+            let local = LocalState { last_heard: now(), ..LocalState::default() };
+            for second in 0..16 {
+                let _ = decide_in(&other.store, &local, &other.me, &other.peer, &use_ask(Verb::Shell), now() + second);
+            }
+        })
+        .join()
+        .expect("the other thread translated");
+    }
+
     #[test]
     fn an_unchanged_store_is_translated_once_across_questions() {
+        access_store::with_own_translations(an_unchanged_store_is_translated_once);
+    }
+
+    fn an_unchanged_store_is_translated_once() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
         let local = LocalState { last_heard: now(), ..LocalState::default() };
@@ -1745,6 +1763,10 @@ mod tests {
         let ask = |m: &Mesh, local: &LocalState, at: u64| decide_in(&m.store, local, &m.me, &m.peer, &use_ask(Verb::Shell), at);
         let before = access_store::bridges_in_process();
         assert!(ask(&m, &local, at).allowed);
+        // The tests of this binary run in parallel, one thread each, and
+        // translate stores of their own: what they translate must not take
+        // this store's translation away (the flake "left: 2, right: 1").
+        others_translate_their_stores();
         assert!(ask(&m, &local, at).allowed);
         let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), &local, &m.peer, at);
         assert_eq!(scope, access_store::GossipPeerScope::OwnerEnrolled);

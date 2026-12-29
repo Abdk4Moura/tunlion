@@ -143,7 +143,9 @@ thread_local! {
     static BRIDGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// [`bridge_store`] runs on this thread so far.
+/// [`bridge_store`] runs on this thread so far. A test that counts them
+/// asks over translations of its own ([`with_own_translations`]): the
+/// process holds a few, which tests on other threads replace.
 pub fn bridges_in_process() -> u64 {
     BRIDGES.with(|n| n.get())
 }
@@ -740,7 +742,44 @@ pub(crate) fn without_held_translations<R>(f: impl FnOnce() -> R) -> R {
 /// changed translates again.
 const TRANSLATIONS_HELD: usize = 4;
 
-static TRANSLATIONS: std::sync::Mutex<Vec<(TranslationKey, BridgeOutput)>> = std::sync::Mutex::new(Vec::new());
+type HeldTranslations = std::sync::Mutex<Vec<(TranslationKey, BridgeOutput)>>;
+
+static TRANSLATIONS: HeldTranslations = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the translations this thread holds instead of the process's,
+    /// while it asks for them ([`with_own_translations`]).
+    static OWN_TRANSLATIONS: std::cell::RefCell<Option<Arc<HeldTranslations>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: run `f` over translations held for it alone, the same rule as the
+/// process's ([`TRANSLATIONS_HELD`]) but out of reach of every other thread.
+/// What a test counts ([`bridges_in_process`]) is then its own questions'
+/// doing: a test on another thread cannot replace what this one holds.
+#[cfg(test)]
+pub(crate) fn with_own_translations<R>(f: impl FnOnce() -> R) -> R {
+    let outer = OWN_TRANSLATIONS.with(|c| c.replace(Some(Arc::new(std::sync::Mutex::new(Vec::new())))));
+    struct Restore(Option<Option<Arc<HeldTranslations>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take().flatten();
+            OWN_TRANSLATIONS.with(|c| *c.borrow_mut() = outer);
+        }
+    }
+    let _restore = Restore(Some(outer));
+    f()
+}
+
+/// The translations this question reads and adds to: the process's, or in a
+/// test the ones it holds alone ([`with_own_translations`]).
+fn held_translations<R>(f: impl FnOnce(&HeldTranslations) -> R) -> R {
+    #[cfg(test)]
+    if let Some(own) = OWN_TRANSLATIONS.with(|c| c.borrow().clone()) {
+        return f(&own);
+    }
+    f(&TRANSLATIONS)
+}
 
 /// The store translated for the engine at `now`, with no ports, interfaces
 /// or overlays (each caller sets its own).
@@ -752,10 +791,10 @@ fn translated(store: &Store, local_device: Option<&DeviceKey>, local_state: &Loc
     let Some(key) = translation_key(store, local_device, local_state, now) else {
         return translate(store, local_device, local_state, now);
     };
-    let hit = {
-        let held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = held_translations(|held| {
+        let held = held.lock().unwrap_or_else(|e| e.into_inner());
         held.iter().find(|(k, _)| *k == key).map(|(_, out)| out.clone())
-    };
+    });
     if let Some(out) = hit {
         if verify_held_translations() {
             let fresh = translate_uncounted(store, local_device, local_state, now);
@@ -764,10 +803,12 @@ fn translated(store: &Store, local_device: Option<&DeviceKey>, local_state: &Loc
         return out;
     }
     let out = translate(store, local_device, local_state, now);
-    let mut held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(k, _)| *k != key);
-    held.insert(0, (key, out.clone()));
-    held.truncate(TRANSLATIONS_HELD);
+    held_translations(|held| {
+        let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(k, _)| *k != key);
+        held.insert(0, (key, out.clone()));
+        held.truncate(TRANSLATIONS_HELD);
+    });
     out
 }
 

@@ -288,7 +288,7 @@ mod tests {
         let host = rig.host();
         let (conn, _far) = conn_with(host.clone(), link(host, Some(rig.peer), None)).await;
         let before = crate::access_store::bridges_in_process();
-        let gate = shell_gate(&conn, PID);
+        let gate = crate::access_store::with_own_translations(|| shell_gate(&conn, PID));
         let translated = crate::access_store::bridges_in_process() - before;
         assert!(gate.allowed(), "a held grant allows");
         assert_eq!(translated, 1, "the admission translated the store {translated} times");
