@@ -3,7 +3,7 @@
 // line with the rule it comes from.
 import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList } from "@tunlion";
 import { Access } from "model.slint";
-import { Hairline, ChangeBox } from "parts.slint";
+import { Hairline, ChangeBox, WaitingLine } from "parts.slint";
 
 component GroupChip inherits Rectangle {
     in property <string> name;
@@ -90,6 +90,14 @@ export component DeviceAccess inherits VerticalLayout {
     if Access.change-at == "device": VerticalLayout {
         padding-top: Space.s8;
         ChangeBox { }
+    }
+    // Its moves waiting for owner proof: not in force yet.
+    if Access.dev-waits.length > 0: VerticalLayout {
+        accessible-role: list;
+        accessible-label: "Group changes for " + Access.dev-name + " waiting for owner proof";
+        for w in Access.dev-waits: WaitingLine {
+            change: w;
+        }
     }
     SectionLabel {
         text: "On this device, others can";

@@ -75,8 +75,9 @@ fn until(what: &str, f: impl Fn() -> bool) {
     }
 }
 
+/// The changes the window ran (`pending list` is a read, not a change).
 fn changes(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| ["grant ", "never ", "revoke ", "pending ", "group "].iter().any(|p| l.starts_with(p))).map(str::to_string).collect()
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| ["grant ", "never ", "revoke ", "pending confirm ", "pending discard ", "group "].iter().any(|p| l.starts_with(p))).map(str::to_string).collect()
 }
 
 fn btn(ui: &pop::AppWindow, label: &str) -> ElementHandle {
@@ -232,7 +233,9 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     let laptops = g.get_rules().row_data(3).unwrap();
+    // End now asks first; its answer runs the revoke.
     btn(&ui, &format!("End now: {}", laptops.spoken)).invoke_accessible_default_action();
+    btn(&ui, &g.get_ask_spoken()).invoke_accessible_default_action();
     until("the refusal", || g.get_said_kind() == 2);
     assert!(g.get_said().contains("needs owner proof (tunlion pending confirm)"));
 

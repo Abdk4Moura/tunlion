@@ -462,6 +462,187 @@ pub fn pending_args(confirm: bool, name: &str) -> Vec<String> {
     vec!["pending".into(), if confirm { "confirm" } else { "discard" }.into(), name.into(), "--json".into()]
 }
 
+/// A change that takes access away, asked about before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taking {
+    Revoke,
+    EndNow,
+}
+
+impl Taking {
+    /// The question, with the rule in words: "Revoke everyone may open a
+    /// shell on servers?", "End laptops may open folders on dovm now?".
+    pub fn question(self, r: &Rule) -> String {
+        match self {
+            Taking::Revoke => format!("Revoke {}?", sentence(r)),
+            Taking::EndNow => format!("End {} now?", sentence(r)),
+        }
+    }
+
+    /// The asked action's button.
+    pub fn action(self) -> &'static str {
+        match self {
+            Taking::Revoke => "Revoke",
+            Taking::EndNow => "End now",
+        }
+    }
+
+    /// What is said once it is done.
+    pub fn done(self, r: &Rule) -> String {
+        match self {
+            Taking::Revoke => format!("Revoked: {}.", sentence(r)),
+            Taking::EndNow => format!("Ended now: {}.", sentence(r)),
+        }
+    }
+}
+
+/// What a waiting group change does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitKind {
+    Create,
+    Add,
+    Remove,
+    Rename,
+}
+
+/// A group change queued for owner proof (`pending list --json`): on a device
+/// without primary-device proof, a create, add, remove or rename waits there
+/// until it is confirmed or discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// What `pending confirm` and `pending discard` take, in the order they
+    /// are confirmed: a create's group first, then its first device.
+    pub names: Vec<String>,
+    pub kind: WaitKind,
+    /// The group's id (32 hex), as the queued item names it.
+    pub group_id: String,
+    /// The group as shown: a create's own name, else its name here, else
+    /// its short id.
+    pub group: String,
+    /// The device moved (a create's first device); "" for a rename.
+    pub device: String,
+    /// A rename's new name.
+    pub to: String,
+}
+
+impl Waiting {
+    /// The row's key: its first item's name.
+    pub fn key(&self) -> &str {
+        self.names.first().map_or("", String::as_str)
+    }
+
+    /// The change in words: "Create lab with build-1", "pixel joins laptops",
+    /// "build-1 leaves servers", "servers becomes hosts".
+    pub fn words(&self) -> String {
+        match self.kind {
+            WaitKind::Create if self.device.is_empty() => format!("Create {}", self.group),
+            WaitKind::Create => format!("Create {} with {}", self.group, self.device),
+            WaitKind::Add => format!("{} joins {}", self.device, self.group),
+            WaitKind::Remove => format!("{} leaves {}", self.device, self.group),
+            WaitKind::Rename => format!("{} becomes {}", self.group, self.to),
+        }
+    }
+}
+
+fn hex32(s: &str) -> bool {
+    s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// One queued item as a group change, from the CLI's exact form of it (the
+/// item's `summary`): its kind, the group's id, and the device's first key
+/// digits (tag, untag) or the name (make, rename). None for any other item.
+fn group_item(summary: &str) -> Option<(&'static str, String, String)> {
+    let w: Vec<&str> = summary.split(' ').collect();
+    let (kind, id, arg) = match w.as_slice() {
+        ["make", "group", id, "named", name] => ("make", id, name),
+        ["rename", "group", id, "to", name] => ("rename", id, name),
+        ["tag", dev, "in", "group", id] => ("tag", id, dev),
+        ["untag", dev, "from", "group", id] => ("untag", id, dev),
+        _ => return None,
+    };
+    hex32(id).then(|| (kind, id.to_ascii_lowercase(), crate::safe_text(arg)))
+}
+
+/// A device named in a queued item: its name in `groups --json`'s devices
+/// (by the key digits the item gives), else the name in the CLI's own
+/// sentence ("Put pixel in group ..."), else its key digits.
+fn device_named(digits: &str, sentence: &str, devices: &[(String, String)]) -> String {
+    let d = digits.to_ascii_lowercase();
+    if let Some((name, _)) = devices.iter().find(|(_, key)| d.len() >= 8 && key.to_ascii_lowercase().starts_with(&d)) {
+        return name.clone();
+    }
+    let said = ["Put ", "Take "].iter().find_map(|p| sentence.strip_prefix(p)).and_then(|s| [" in group ", " out of group "].iter().find_map(|m| s.find(m).map(|i| s[..i].to_string())));
+    said.map(|s| crate::safe_text(&s)).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("a device (key {d})"))
+}
+
+/// `groups --json`'s devices: (name, key).
+pub fn devices(v: &Value) -> Vec<(String, String)> {
+    v["devices"].as_array().into_iter().flatten().filter_map(|row| Some((crate::safe_text(row["name"].as_str()?), row["key"].as_str()?.to_string()))).collect()
+}
+
+/// The group changes waiting in `pending list --json`, each once: a create
+/// is its group with the first devices queued into it. Items that are not
+/// group changes are left out.
+pub fn waiting(pending: &Value, groups: &[Group], devices: &[(String, String)]) -> Vec<Waiting> {
+    if pending["ok"].as_bool() != Some(true) {
+        return vec![];
+    }
+    let items: Vec<(String, (&'static str, String, String), String)> = pending["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let name = i["name"].as_str().filter(|n| n.len() >= 6 && n.chars().all(|c| c.is_ascii_hexdigit()))?;
+            Some((name.to_string(), group_item(i["summary"].as_str()?)?, i["sentence"].as_str().unwrap_or_default().to_string()))
+        })
+        .collect();
+    let shown_as = |id: &str| groups.iter().find(|g| g.id == id).map(|g| g.name.clone()).unwrap_or_else(|| id[..8].to_string());
+    let mut out: Vec<Waiting> = items
+        .iter()
+        .filter(|(_, (kind, ..), _)| *kind == "make")
+        .map(|(name, (_, id, group), _)| Waiting { names: vec![name.clone()], kind: WaitKind::Create, group_id: id.clone(), group: group.clone(), device: String::new(), to: String::new() })
+        .collect();
+    for (name, (kind, id, arg), said) in items.iter().filter(|(_, (kind, ..), _)| *kind != "make") {
+        let w = |kind, device: String, to: String| Waiting { names: vec![name.clone()], kind, group_id: id.clone(), group: shown_as(id), device, to };
+        match *kind {
+            "tag" => match out.iter_mut().find(|c| c.kind == WaitKind::Create && &c.group_id == id) {
+                Some(c) => {
+                    let d = device_named(arg, said, devices);
+                    c.device = if c.device.is_empty() { d } else { format!("{}, {d}", c.device) };
+                    c.names.push(name.clone());
+                }
+                None => out.push(w(WaitKind::Add, device_named(arg, said, devices), String::new())),
+            },
+            "untag" => out.push(w(WaitKind::Remove, device_named(arg, said, devices), String::new())),
+            _ => out.push(w(WaitKind::Rename, String::new(), arg.clone())),
+        }
+    }
+    out
+}
+
+/// The create waiting under `name`, if any: Create a group with that name
+/// shows it instead of queuing a second one.
+pub fn waiting_create<'a>(all: &'a [Waiting], name: &str) -> Option<&'a Waiting> {
+    let n = name.trim();
+    all.iter().find(|w| w.kind == WaitKind::Create && !n.is_empty() && w.group == n)
+}
+
+/// The changes waiting for the group with this id (its view shows them).
+pub fn waiting_for_group<'a>(all: &'a [Waiting], id: &str) -> Vec<&'a Waiting> {
+    all.iter().filter(|w| w.kind != WaitKind::Create && !id.is_empty() && w.group_id == id).collect()
+}
+
+/// The moves waiting for `device` (its page shows them).
+pub fn waiting_for_device<'a>(all: &'a [Waiting], device: &str) -> Vec<&'a Waiting> {
+    all.iter().filter(|w| matches!(w.kind, WaitKind::Add | WaitKind::Remove) && w.device == device).collect()
+}
+
+/// `pending confirm|discard NAME` for each of a waiting change's items, in
+/// its order.
+pub fn waiting_args(w: &Waiting, confirm: bool) -> Vec<Vec<String>> {
+    w.names.iter().map(|n| pending_args(confirm, n)).collect()
+}
+
 /// `group NAME add|remove DEVICE [--preview] --json`. Groups are made on
 /// first use, so Create a group is an add.
 /// How the group verb names a group: its id when it has one, else its name.
@@ -1124,5 +1305,50 @@ mod tests {
         assert_eq!(rename_effect(&p, "servers", "hosts"), "servers becomes hosts. dovm loses open a shell on build-1.");
         assert_eq!(rename_effect(&Preview::default(), "servers", "hosts"), "servers becomes hosts. No device gains or loses access; rules that name it follow the new name.");
         assert_eq!(rename_args("0123", "hosts", true), ["group", "0123", "rename", "hosts", "--preview", "--json"]);
+    }
+
+    #[test]
+    fn waiting_group_changes_are_read_from_pending_once_each() {
+        let g = groups(&serde_json::from_str(GROUPS).unwrap()).unwrap();
+        let devs = devices(&serde_json::from_str(GROUPS).unwrap());
+        let p: Value = serde_json::from_str(include_str!("../access-contract/pending-groups.json")).unwrap();
+        let w = waiting(&p, &g, &devs);
+        let words: Vec<String> = w.iter().map(Waiting::words).collect();
+        assert_eq!(words, ["Create media with pixel", "pixel joins laptops", "build-1 leaves servers", "servers becomes hosts"], "the grant is not a group change");
+        assert_eq!(w[0].names, ["1a".repeat(32), "2b".repeat(32)], "a create confirms its group, then its first device");
+        assert_eq!(waiting_args(&w[0], true), [pending_args(true, &"1a".repeat(32)), pending_args(true, &"2b".repeat(32))]);
+        assert_eq!(waiting_args(&w[1], false), [pending_args(false, &"3c".repeat(32))]);
+        assert_eq!(waiting_create(&w, "media").map(Waiting::key), Some("1a".repeat(32).as_str()));
+        assert!(waiting_create(&w, "laptops").is_none() && waiting_create(&w, "").is_none());
+        let servers = g.iter().find(|x| x.name == "servers").unwrap();
+        assert_eq!(waiting_for_group(&w, &servers.id).iter().map(|x| x.words()).collect::<Vec<_>>(), ["build-1 leaves servers", "servers becomes hosts"]);
+        assert_eq!(waiting_for_device(&w, "pixel").iter().map(|x| x.words()).collect::<Vec<_>>(), ["pixel joins laptops"], "a create shows on the Groups page");
+        assert!(waiting(&serde_json::json!({"ok": false}), &g, &devs).is_empty());
+    }
+
+    /// The shape the CLI printed on build-1 (0.9.9) for `group lab add
+    /// scratch-b` run twice on a device without primary-device proof.
+    #[test]
+    fn the_cli_queue_for_a_create_twice_reads_as_two_creates() {
+        let p = serde_json::json!({"count":4,"needs_review":false,"ok":true,"items":[
+            {"kind":"groupmake","name":"722361de970ecd86b9eb94261ef1f4834ac1e7b54a068595e48714b9b17f5b10","note":"queued just now","queued_by_name":"scratch-b","sentence":"Make the group lab","summary":"make group 18ca1e418d64b8b13e84711fbee84805 named lab"},
+            {"kind":"tag","name":"4963efa2bd83e5fd4bf51b76e5427ca490af6dd75884f2cc7c9efef9efc2f5a8","note":"queued just now","queued_by_name":"scratch-b","sentence":"Put scratch-b in group 18ca1e41","summary":"tag c9218d28 in group 18ca1e418d64b8b13e84711fbee84805"},
+            {"kind":"groupmake","name":"36d864aa13d8d276ef6a689d2ccf9f8562da1ac5279c0002985172a2cce453f2","note":"queued just now","queued_by_name":"scratch-b","sentence":"Make the group lab","summary":"make group ae3fd6cda1c380130c8d491dcc47840d named lab"},
+            {"kind":"tag","name":"9d8835e298557942c08d5094c06a45974bd959b696dd822a5188fd5e706a271e","note":"queued just now","queued_by_name":"scratch-b","sentence":"Put scratch-b in group ae3fd6cd","summary":"tag c9218d28 in group ae3fd6cda1c380130c8d491dcc47840d"}]});
+        // No device list: the name comes from the CLI's sentence.
+        let w = waiting(&p, &[], &[]);
+        assert_eq!(w.iter().map(Waiting::words).collect::<Vec<_>>(), ["Create lab with scratch-b", "Create lab with scratch-b"]);
+        assert_eq!(w[1].names.len(), 2);
+        let devs = [("scratch-b".to_string(), "c9218d287b262289c172206178d449e76887202884bb067cd11ec723e9c4285d".to_string())];
+        assert_eq!(waiting(&p, &[], &devs)[0].device, "scratch-b");
+    }
+
+    #[test]
+    fn revoke_and_end_now_ask_with_the_rule_in_words() {
+        let r = all();
+        assert_eq!(Taking::Revoke.question(&r[0]), "Revoke everyone may open a shell on servers?");
+        assert_eq!(Taking::EndNow.question(&r[3]), "End laptops may open folders on dovm now?");
+        assert_eq!((Taking::Revoke.action(), Taking::EndNow.action()), ("Revoke", "End now"));
+        assert_eq!(Taking::EndNow.done(&r[3]), "Ended now: laptops may open folders on dovm.");
     }
 }

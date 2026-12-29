@@ -1,9 +1,12 @@
 // Groups (brief 7.4): members, the rules that name the group, Add and
 // Remove; @default and @all read-only, with how they are computed. And
-// Create a group: a name and its first device.
+// Create a group: a name and its first device. Group changes waiting for
+// owner proof show where they apply, each with Discard and Confirm: a create
+// above the groups (in the form when its name is typed again), the others in
+// their group's view.
 import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList, TextField, Choice } from "@tunlion";
 import { Access } from "model.slint";
-import { RuleLine, SaidLine, Hairline, ChangeBox } from "parts.slint";
+import { RuleLine, SaidLine, Hairline, ChangeBox, WaitingLine } from "parts.slint";
 
 // The groups, as a row of tabs.
 component Tabs inherits HorizontalLayout {
@@ -160,6 +163,23 @@ export component GroupsPage inherits VerticalLayout {
         color: Theme.sub;
         wrap: word-wrap;
     }
+    // Groups made here and waiting for owner proof: not groups yet.
+    if Access.live && Access.new-waits.length > 0: VerticalLayout {
+        padding-top: Space.s8;
+        spacing: Space.s4;
+        SectionLabel {
+            text: "Waiting for owner proof · " + Access.new-waits.length;
+            spoken: "New groups waiting for owner proof, " + Access.new-waits.length;
+        }
+        Hairline { }
+        VerticalLayout {
+            accessible-role: list;
+            accessible-label: "New groups waiting for owner proof";
+            for w in Access.new-waits: WaitingLine {
+                change: w;
+            }
+        }
+    }
     // Create a group: its name and a first device, then the effect.
     if Access.creating: Rectangle {
         border-radius: Radius.card;
@@ -208,6 +228,30 @@ export component GroupsPage inherits VerticalLayout {
                 spoken: "First device";
                 chosen(i) => {
                     Access.new-device(i);
+                }
+            }
+            // That name is waiting already: the waiting create, not a second.
+            for w in Access.form-waits: Rectangle {
+                border-radius: Radius.card;
+                border-width: 1px;
+                border-color: Theme.acc;
+                background: Theme.bg;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: Access.new-name + " is waiting for owner proof";
+                VerticalLayout {
+                    padding-left: Space.s12;
+                    padding-right: Space.s12;
+                    padding-top: Space.s8;
+                    Text {
+                        text: Access.new-name + " is waiting for owner proof. Confirm it, or discard it to make it again.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    WaitingLine {
+                        change: w;
+                    }
                 }
             }
             if Access.change-at == "create": ChangeBox { }
@@ -304,6 +348,14 @@ export component GroupsPage inherits VerticalLayout {
             color: Theme.sub;
             wrap: word-wrap;
             accessible-role: AccessibleRole.text;
+        }
+        // This group's changes waiting for owner proof: not in force yet.
+        if Access.group-waits.length > 0: VerticalLayout {
+            accessible-role: list;
+            accessible-label: "Changes to " + Access.group-name + " waiting for owner proof";
+            for w in Access.group-waits: WaitingLine {
+                change: w;
+            }
         }
     }
     if Access.live: HorizontalLayout {

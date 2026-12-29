@@ -7,11 +7,11 @@
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
 import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
-import { Access, RuleRow, OtherRow, MemberRow } from "access/model.slint";
+import { Access, RuleRow, OtherRow, MemberRow, WaitRow } from "access/model.slint";
 import { RulesPage } from "access/rules.slint";
 import { GroupsPage } from "access/groups.slint";
 import { DeviceAccess } from "access/device.slint";
-export { Access, RuleRow, OtherRow, MemberRow }
+export { Access, RuleRow, OtherRow, MemberRow, WaitRow }
 
 export struct DeviceItem {
     // What selecting it selects: its name, "this", or a group's `group:...`.

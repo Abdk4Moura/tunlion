@@ -53,6 +53,13 @@ export struct OtherRow {
     rule: string,
 }
 
+// A group change waiting for owner proof: its key (what Confirm and
+// Discard name) and its words ("Create lab with build-1").
+export struct WaitRow {
+    key: string,
+    words: string,
+}
+
 export struct MemberRow {
     name: string,
     removable: bool,
@@ -129,8 +136,17 @@ export global Access {
     callback revoke(string);
     callback extend(string);
     callback end-now(string);
+    // Confirm and Discard a queued rule or a waiting group change, by key.
     callback confirm(string);
     callback discard(string);
+    // Revoke and End now ask first: the rule asked about (by key, "" none),
+    // the question, and the asked action's words. Cancel is the default.
+    in property <string> ask-key;
+    in property <string> ask-question;
+    in property <string> ask-action;
+    in property <string> ask-spoken;
+    callback ask-confirmed();
+    callback ask-cancel();
 
     // The Groups page: named groups, then @default and @all.
     in property <[Choice]> group-tabs;
@@ -144,6 +160,12 @@ export global Access {
     in property <[Choice]> add-choices;
     in-out property <bool> adding;
     callback pick-group(int);
+    // Group changes waiting for owner proof: creates (above the groups, or
+    // in Create a group when its name is the one typed), and those of the
+    // group on show.
+    in property <[WaitRow]> new-waits;
+    in property <[WaitRow]> form-waits;
+    in property <[WaitRow]> group-waits;
     callback add-member(int);
     callback remove-member(string);
 
@@ -184,6 +206,8 @@ export global Access {
     in property <[Choice]> join-choices;
     in-out property <bool> joining;
     in property <[OtherRow]> others;
+    // Moves of this device waiting for owner proof.
+    in property <[WaitRow]> dev-waits;
     callback join(int);
     callback leave(string);
     // Show a rule on the Rules page, expanded.

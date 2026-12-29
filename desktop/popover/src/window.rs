@@ -994,8 +994,8 @@ struct Read {
     /// such command.
     grants: Option<Option<Value>>,
     view: Option<(String, Option<Value>)>,
-    /// `rules --json` and `groups --json`, when asked.
-    access: Option<(Option<Value>, Option<Value>)>,
+    /// `rules --json`, `groups --json` and `pending list --json`, when asked.
+    access: Option<access_ui::Reads>,
 }
 
 struct Want {
@@ -1108,8 +1108,8 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some(g) = r.grants {
         s.grants = g.as_ref().and_then(common::grants::parse);
     }
-    if let Some((rules, groups)) = r.access {
-        access_ui::apply(&mut s, rules, groups);
+    if let Some(reads) = r.access {
+        access_ui::apply(&mut s, reads);
     }
     // A read that moved a card holds presses briefly, so a click aimed at
     // the row that was there never answers the one that replaced it.
@@ -3078,7 +3078,9 @@ pub const STATES: &[(&str, bool)] = &[
     ("R/rules", true),
     ("R/open", true),
     ("R/compose", true),
+    ("R/asked", true),
     ("R/groups", true),
+    ("R/waiting", true),
     ("R/default", true),
     ("R/device", true),
 ];
@@ -3394,8 +3396,12 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "this", false);
             ui.set_lock_confirm(key == "thisconfirm");
         }
-        "rules" | "open" | "compose" => sel(&c, "rules", false),
+        "rules" | "open" | "compose" | "asked" => sel(&c, "rules", false),
         "groups" => sel(&c, "groups", false),
+        "waiting" => {
+            sel(&c, "groups", false);
+            c.st.borrow_mut().access.group = "servers".into();
+        }
         "default" => {
             sel(&c, "groups", false);
             c.st.borrow_mut().access.group = "@default".into();
@@ -3404,8 +3410,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         _ => {}
     }
     if preview {
-        let (rules, groups) = access_ui::contract();
-        access_ui::apply(&mut c.st.borrow_mut(), Some(rules), Some(groups));
+        access_ui::apply(&mut c.st.borrow_mut(), access_ui::contract(key));
         access_ui::fixture_state(ui, &mut c.st.borrow_mut(), key);
     }
     match key {
