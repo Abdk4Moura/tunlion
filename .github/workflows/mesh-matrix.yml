@@ -230,5 +230,5 @@ jobs:
           python3 scripts/mesh_gate_report.py reports --min-sim-seqs "$SIM_SEQS" --min-real-seqs "$((SHARDS * SEQS_PER_SHARD * 2))" | tee gate.txt
           rc=${PIPESTATUS[0]}
           { echo '```'; cat gate.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if echo "$RESULTS" | grep -qv '^\["success"\(,"success"\)*\]$'; then echo "a job did not succeed"; rc=1; fi
+          if ! python3 -c 'import json, os, sys; r = json.loads(os.environ["RESULTS"]); sys.exit(0 if r and all(x == "success" for x in r) else 1)'; then echo "a job did not succeed"; rc=1; fi
           exit $rc
