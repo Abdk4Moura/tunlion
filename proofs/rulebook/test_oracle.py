@@ -177,22 +177,15 @@ class JoinSettle(unittest.TestCase):
         self.assertEqual(oracle.compare(s, {"join_listing_after": 0.4}), [])
 
 
-class FleetHistories(unittest.TestCase):
-    """The starting states of the real fleet: a build mix and a legacy join."""
-
-    def fleet(self, previous):
-        s = m.initial(["a", "b", "c"], previous)
-        return s
-
-    def test_the_legacy_invitation_needs_the_previous_build_at_both_ends(self):
-        s = m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"})
-        self.assertIn(("legacy_join", {"d": "b"}), m.enabled(s))
-        self.assertNotIn(("legacy_join", {"d": "c"}), m.enabled(s), "c runs the build under test: it has no such flow")
-        head_owner = m.apply(self.fleet(["b"]), "setup", {"d": "a"})
-        self.assertNotIn(("legacy_join", {"d": "b"}), m.enabled(head_owner), "the owner's build makes the file")
+class Histories(unittest.TestCase):
+    """Starting states the fresh-mesh journeys do not make: a delegated record."""
 
     def delegated(self):
-        return m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
+        # The record a legacy invitation file left: no rule of the build under
+        # test makes it, so the state starts from it.
+        from dataclasses import replace
+        s = m.apply(m.initial(["a", "b", "c"]), "setup", {"d": "a"})
+        return m.spread(s.with_dev("b", replace(s.d("b"), hist=m.DELEGATED, name=m.host_name("b"), inviter="a")))
 
     def test_a_delegated_device_is_no_member_and_keeps_only_its_own_grant(self):
         want = m.expect(self.delegated())
@@ -219,7 +212,7 @@ class FleetHistories(unittest.TestCase):
         # mesh-matrix fuzz (root, 1) seq 4 step 5: setup b, code_join c, remove c,
         # exec a>c. `a` never joined: it holds no record of c, so its exec says
         # "not-member", not "revoked".
-        s = m.apply(m.apply(self.fleet(["a", "b", "c"]), "setup", {"d": "b"}), "code_join", {"d": "c"})
+        s = m.apply(m.apply(m.initial(["a", "b", "c"]), "setup", {"d": "b"}), "code_join", {"d": "c"})
         s = m.apply(s, "remove", {"d": "c"})
         self.assertEqual(m.expect(s)["exec"]["a>c"], "not-member")
         self.assertEqual(m.expect(s)["exec"]["b>c"], "revoked", "the owner that cut it knows it is removed")
@@ -252,34 +245,6 @@ class FleetHistories(unittest.TestCase):
     def test_the_oracle_flags_an_owner_action_the_core_does_not_offer(self):
         bad = oracle.compare(self.delegated(), {"owner_actions": {"b": ["remove", "rename"]}})
         self.assertEqual([b["what"] for b in bad], ["owner_actions b"])
-
-    def test_an_upgrade_changes_the_build_and_nothing_else(self):
-        # Owner decision 2026-12-24: two builds hold no link; each refuses the
-        # other with a version reason. Once both run one build again, what
-        # every consumer observes is what it was before either upgraded.
-        s = m.apply(m.apply(self.fleet(["a", "b"]), "setup", {"d": "a"}), "legacy_join", {"d": "b"})
-        t = m.apply(s, "upgrade", {"d": "b"})
-        self.assertEqual(t.d("b").version, m.HEAD)
-        mixed = m.expect(t)
-        self.assertEqual((mixed["exec"]["a>b"], mixed["exec"]["b>a"]), ("version", "version"), "a link between builds is refused")
-        self.assertEqual((mixed["send"]["a>b"], mixed["send"]["b>a"]), ("version", "version"))
-        self.assertEqual(mixed["members"], ["a"], "a delegated device is still no member after the upgrade")
-        u = m.apply(t, "upgrade", {"d": "a"})
-        self.assertEqual(m.expect(u), m.expect(s), "on one build, what every consumer must observe does not depend on which")
-        with self.assertRaises(m.Refused):
-            m.apply(t, "upgrade", {"d": "b"})
-
-    def test_no_journey_of_the_default_mesh_offers_the_fleet_actions(self):
-        names = {n for n, _ in m.enabled(m.initial(["a", "b", "c"]))}
-        self.assertFalse(names & {"legacy_join", "upgrade"})
-
-    def test_the_fleet_journeys_are_valid_in_the_model(self):
-        from . import journeys
-
-        for name, (labels, previous, actions) in journeys.FLEET_JOURNEYS.items():
-            s = m.initial(labels, previous)
-            for step in actions:
-                s = m.apply(s, *step)
 
 
 class OneMembership(unittest.TestCase):
@@ -377,15 +342,14 @@ class LoginAccounts(unittest.TestCase):
 
 class EveryActionIsDrivable(unittest.TestCase):
     """The real drivers take the arguments the journeys give them. A fixed
-    journey that the real mesh cannot even start (`do_legacy_join(label)` for
+    journey that the real mesh cannot even start (a `do_<action>(label)` for
     an action `{"d": "b"}`) is a harness defect, found only in CI otherwise."""
 
     def test_each_journey_step_binds_to_its_real_driver(self):
         import inspect
         from proofs.rulebook import journeys, real
         steps = []
-        for name, spec in {**journeys.JOURNEYS, **journeys.FLEET_JOURNEYS}.items():
-            actions = spec[-1] if isinstance(spec, tuple) else spec
+        for name, (labels, actions) in journeys.JOURNEYS.items():
             steps += [(name, a) for a in actions]
         bad = []
         for name, (act, args) in steps:
@@ -610,31 +574,6 @@ class RemovedGroupMemberUnderPartition(unittest.TestCase):
         self.assertFalse(want["l3"]["c>b"])
         self.assertNotIn("b", want["names"]["c"])
         self.assertTrue(want["listing"]["c>b"], "still listed: it has not heard")
-
-
-class ScopedKnownRed(unittest.TestCase):
-    """A `known-red-at` entry holds for its journey, lane and step only, and
-    only while the recorded previous build is the one it names."""
-
-    def test_a_scoped_known_red_matches_only_its_case_and_expires_with_the_build(self):
-        import os
-        import tempfile
-        from . import previous
-        sha = "cae57b8f4bdfad73b983ee8877a926ec136ac8ca"
-        body = f"commit {sha}\nknown-red-at fleet_mixed userspace 16 cae57b8f the old build's race\n"
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-            f.write(body)
-        try:
-            self.assertTrue(previous.known_red_for("fleet_mixed", "userspace", {"step": 16}, path=f.name))
-            self.assertIsNone(previous.known_red_for("fleet_mixed", "userspace", {"step": 15}, path=f.name))
-            self.assertIsNone(previous.known_red_for("fleet_mixed", "root", {"step": 16}, path=f.name))
-            self.assertIsNone(previous.known_red_for("fleet_upgrade", "userspace", {"step": 16}, path=f.name))
-            with open(f.name, "w") as g:
-                g.write(body.replace(sha, "1" * 40))
-            self.assertIsNone(previous.known_red_for("fleet_mixed", "userspace", {"step": 16}, path=f.name),
-                              "the entry outlived the previous build it names")
-        finally:
-            os.unlink(f.name)
 
 
 class ResetSaysWhatTheDeviceKnows(unittest.TestCase):

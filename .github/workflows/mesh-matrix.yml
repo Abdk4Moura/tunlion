@@ -5,9 +5,6 @@ name: mesh-matrix
 #   - 200 random rule-book sequences on a real mesh (shards x sequences below);
 #   - the simulator at 10,000 sequences (tests/dst_rulebook.rs);
 #   - the in-process link fuzzer at its fixed default budget (tests/dst_link_fuzz.rs);
-#   - the fleet-shaped journeys: a fleet built on the PREVIOUS build (legacy invitation
-#     file, reset and re-join, a device left on the old build), upgraded in place, then
-#     every pair probed, with the membership and no-stale-view invariants checked;
 # and the gate job prints exactly what ran: counts and "N of M transitions" per consumer.
 #
 # A real mesh here: 3 daemons, each in its own network namespace on one runner
@@ -30,9 +27,6 @@ on:
       sim_seqs:
         description: Simulator sequences
         default: "10000"
-      previous_ref:
-        description: "The previous build for the fleet journeys (a tag or commit; default: the last release)"
-        default: ""
       seed:
         description: "Fuzz seed for every shard (default: shard * 1000 + the clock, as on a push). Set it to replay a failing shard's seed"
         default: ""
@@ -41,7 +35,6 @@ on:
         default: ""
   workflow_call:
     inputs:
-      previous_ref: {type: string, default: ""}
       shards: {type: string, default: "5"}
       seqs_per_shard: {type: string, default: "20"}
       sim_seqs: {type: string, default: "10000"}
@@ -99,51 +92,11 @@ jobs:
             target
           key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
 
-  # The previous build: what the owner's fleet runs before the upgrade, the one
-  # commit proofs/rulebook/PREVIOUS_BUILD records (why it is not main: see there).
-  # previous_ref overrides it for a manual run.
-  build-previous:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with: {fetch-depth: 0, persist-credentials: false}
-      - id: ref
-        env:
-          WANT: ${{ inputs.previous_ref }}
-        run: |
-          ref="${WANT:-$(python3 -c 'import sys; sys.path.insert(0, "proofs/rulebook"); import previous; print(previous.commit())')}"
-          git cat-file -e "$ref^{commit}" || { echo "previous build $ref is not in this repository"; exit 1; }
-          echo "previous build: $ref ($(git rev-parse --short "$ref^{commit}"))"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - run: git checkout --detach "${{ steps.ref.outputs.ref }}"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache/restore@v4
-        id: target_cache_2
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: mesh-matrix-prev-${{ steps.ref.outputs.ref }}
-      - run: cargo build --locked --profile fuzz -p tunlion --bin tunlion
-      - uses: actions/upload-artifact@v4
-        with: {name: tunlion-prev-bin, path: target/fuzz/tunlion, retention-days: 3}
-      - name: Save the build cache (main and work/fresh-mesh only)
-        if: ${{ success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/fresh-mesh') && steps.target_cache_2.outcome == 'success' && steps.target_cache_2.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.target_cache_2.outputs.cache-primary-key }}
-
   # Three lanes: the two ways the product runs a kernel TUN (root; an unprivileged
   # user holding an ambient CAP_NET_ADMIN, as the system unit gives it), and the
   # zero-privilege userspace overlay.
   journeys:
-    needs: [build, build-previous]
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -159,7 +112,6 @@ jobs:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: ./.github/actions/mesh-env
-        with: {previous: "true"}
       - name: Journeys on a real mesh (${{ matrix.lane }})
         run: scripts/mesh-matrix-run.sh journeys ${{ matrix.service }} 1 ${{ matrix.lane }}
       - uses: actions/upload-artifact@v4

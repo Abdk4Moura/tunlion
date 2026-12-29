@@ -3,7 +3,6 @@
 # other with no pairing between them. Standalone, hermetic, fixture port 8125.
 #
 #   TUNLION_BIN=/path/to/tunlion ./fleet-automesh-gates.sh
-#   CHARLIE_BIN=/path/to/previous/tunlion ...   mixed: charlie runs the previous build
 #
 # Topology, every node with its OWN HOME, config dir and receive dir (a shared
 # inbox cannot say WHICH node accepted a file, and once produced a false
@@ -46,29 +45,10 @@
 #   U   not a member: dave gets nothing new (no fleet secret, no siblings, the
 #       siblings unknown to it), and a code pairing is not authority beyond
 #       what the pairing grants
-#
-# Mixed mode (CHARLIE_BIN set): charlie runs the previous build, the one the
-# fleet runs now (proofs/rulebook/PREVIOUS_BUILD, one source: the gate refuses
-# a CHARLIE_BIN built from any other commit). Its OWN policy decisions are the
-# previous build's, so R3 (charlie's own reach) is made only against the new
-# binary; everything bravo decides is asserted in full, and charlie's daemon
-# must still be alive and unconfused at the end.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
-CBIN="${CHARLIE_BIN:-$BIN}"
-MIXED=0; [ "$CBIN" != "$BIN" ] && MIXED=1
-if [ "$MIXED" = 1 ]; then
-  # The previous build is the one PREVIOUS_BUILD records, checked the way the
-  # rule book checks --previous-tunlion (proofs/rulebook/previous.py).
-  why=$(python3 -I -c '
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("previous", sys.argv[1])
-m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-print(m.check_binary(sys.argv[2]) or "")' "$(dirname "$CLI_DIR")/proofs/rulebook/previous.py" "$CBIN" 2>&1)
-  if [ -n "$why" ]; then echo "REFUSED: CHARLIE_BIN is not the recorded previous build: $why"; exit 2; fi
-fi
 PORT=${PORT:-8125}
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-python3}"
@@ -85,13 +65,12 @@ export HOME="$WORK/home-alpha"
 
 as_node() { # as_node NAME -- run tunlion as that node, with its own HOME and config
   local n="$1"; shift
-  local b="$BIN"; [ "$n" = charlie ] && b="$CBIN"
-  env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" "$b" --server "$SERVER" "$@"
+  env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" "$BIN" --server "$SERVER" "$@"
 }
 up_node() {
-  local n="$1" b="$BIN"; [ "$n" = charlie ] && b="$CBIN"
+  local n="$1"
   env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" TUNLION_L2=1 TUNLION_LOG=debug \
-    "$b" --server "$SERVER" up --dir "$WORK/$n-drop" >"$WORK/up-$n.log" 2>&1 &
+    "$BIN" --server "$SERVER" up --dir "$WORK/$n-drop" >"$WORK/up-$n.log" 2>&1 &
   FIX_PIDS+=($!)
   eval "PID_$n=$!"
 }
@@ -107,8 +86,8 @@ nowhere() { # the file landed in no node's receive dir at all
   [ ! -f "$WORK/Adrop/$1" ]
 }
 
-echo "bin=$BIN ($(sha256sum "$BIN" | cut -c1-16)) charlie=$CBIN ($(sha256sum "$CBIN" | cut -c1-16)) mixed=$MIXED"
-"$BIN" --version; "$CBIN" --version
+echo "bin=$BIN ($(sha256sum "$BIN" | cut -c1-16))"
+"$BIN" --version
 
 start_backend
 init_owner "$DA"
@@ -118,8 +97,7 @@ enroll_delegate bravo
 # echo: a second sibling, never frozen. Setup only (no gate of its own, so the
 # gate count is unchanged); it is V's positive control on a live sibling link.
 enroll_delegate echo
-# charlie joins with ITS binary (the previous build in mixed mode).
-CEREMONY_JOIN_BIN="$CBIN" enroll_delegate charlie
+enroll_delegate charlie
 
 say "E: enrolment"
 assert_enrolled "$DA" "$WORK/bravo" bravo
@@ -198,11 +176,9 @@ else bad "gateR1: bravo reach charlie rc=$rc: $(fs_out | tail -5)"; link_life br
 fs_cli 45 as_node bravo reach charlie; rc=$(fs_rc)
 if [ "$rc" = 0 ] && ! grep -q "not in this release" <<<"$(fs_out)"; then ok "gateR2: human reach works and no longer says 'not in this release'"
 else bad "gateR2: bravo reach charlie (human) rc=$rc: $(fs_out | tail -4)"; fi
-if [ "$MIXED" = 0 ]; then
-  fs_cli 45 as_node charlie reach bravo --json; rc=$(fs_rc)
-  if [ "$rc" = 0 ] && grep -qE '"ok": ?true' <<<"$(fs_out)"; then ok "gateR3: charlie reaches bravo (rc=0, ok:true)"
-  else bad "gateR3: charlie reach bravo rc=$rc: $(fs_out | tail -5)"; link_life charlie bravo; link_life bravo charlie; fi
-fi
+fs_cli 45 as_node charlie reach bravo --json; rc=$(fs_rc)
+if [ "$rc" = 0 ] && grep -qE '"ok": ?true' <<<"$(fs_out)"; then ok "gateR3: charlie reaches bravo (rc=0, ok:true)"
+else bad "gateR3: charlie reach bravo rc=$rc: $(fs_out | tail -5)"; link_life charlie bravo; link_life bravo charlie; fi
 
 say "T: transfer is the receiving engine's decision (checked BEFORE any grant names bravo)"
 # Design section 17: transfer is a files grant the RECEIVER's engine reads
@@ -478,7 +454,7 @@ if ! grep -qiE "panicked|RUST_BACKTRACE" "$WORK"/up*.log; then ok "gateH-panic: 
 else bad "gateH-panic: $(grep -iE 'panicked' "$WORK"/up*.log | head -3)"; fi
 
 echo
-echo "fleet-automesh-gates: $PASS passed, $FAIL failed (mixed=$MIXED)"
+echo "fleet-automesh-gates: $PASS passed, $FAIL failed"
 # Failure-only, bounded evidence about the fixture backend. A gate that fails
 # with "Can't reach the tunlion server" says nothing about the product unless
 # we can show whether the BACKEND was alive: its process lifetime, whether it
