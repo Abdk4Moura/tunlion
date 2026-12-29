@@ -1258,6 +1258,9 @@ impl Ctx {
 
     fn select(&self, sel: &str) {
         let Some(ui) = self.ui.upgrade() else { return };
+        if self.st.borrow().sel != sel {
+            access_ui::left_page(self);
+        }
         {
             let mut s = self.st.borrow_mut();
             s.sel = sel.to_string();

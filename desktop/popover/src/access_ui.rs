@@ -95,6 +95,41 @@ impl AccessState {
         tabs.iter().find(|g| g.name == self.group).or(tabs.first()).copied()
     }
 
+    /// Close the composer, cancelled or saved: its sentence ends with it, so
+    /// it opens again on a new one. A sentence kept without its effect
+    /// would show whole with a Save that cannot be pressed.
+    fn close_composer(&mut self) {
+        self.composing = false;
+        self.never = false;
+        self.who = None;
+        self.verb = 0;
+        self.on = None;
+        self.until = 0;
+        self.patterning = false;
+        self.pattern.clear();
+        self.effect = (0, String::new());
+        self.effect_for = None;
+        self.matches.clear();
+        self.query.clear();
+        self.problem.clear();
+        self.gains.clear();
+        self.loses.clear();
+        self.refusal.clear();
+        // A preview still out is for the old sentence.
+        self.asked += 1;
+    }
+
+    /// Leave the page: a change waiting for Save, an open group list, a
+    /// rename and Create a group belong to the page they were started on.
+    /// Nothing waiting was signed, so nothing is lost but the preview.
+    fn leave_page(&mut self) {
+        self.change = None;
+        self.change_for = None;
+        self.change_effect = (0, String::new());
+        self.rename_problem.clear();
+        self.asked += 1;
+    }
+
     pub fn draft(&self, now: u64) -> Option<ax::Draft> {
         let who = self.who.clone().filter(|w| w.kind != "pattern" || !w.name.trim().is_empty())?;
         let d = ax::Draft { never: self.never, who, verb: ax::VERBS.get(self.verb)?.to_string(), on: self.on.clone()?, until: ax::UNTILS.get(self.until).and_then(|u| u.at(now)) };
@@ -496,12 +531,11 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         g.on_compose(move |open| {
             {
                 let mut s = c.st.borrow_mut();
-                s.access.composing = open;
                 s.access.said = (0, String::new());
-                if !open {
-                    s.access.asked += 1;
-                    s.access.effect = (0, String::new());
-                    s.access.effect_for = None;
+                if open {
+                    s.access.composing = true;
+                } else {
+                    s.access.close_composer();
                 }
             }
             if let Some(ui) = c.ui.upgrade() {
@@ -578,10 +612,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                     c.st.borrow_mut().access.refusal = why.clone();
                 }
                 if said(c, &r, format!("Saved: {words}.")) {
-                    let mut s = c.st.borrow_mut();
-                    s.access.composing = false;
-                    s.access.effect = (0, String::new());
-                    s.access.effect_for = None;
+                    c.st.borrow_mut().access.close_composer();
                 }
             });
         });
@@ -768,6 +799,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 let mut s = c.st.borrow_mut();
                 s.access.change = None;
                 s.access.change_for = None;
+                s.access.rename_problem.clear();
                 s.access.asked += 1;
             }
             redraw(&c);
@@ -838,6 +870,20 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 ui.global::<Access>().set_focus_rule(key);
             }
         });
+    }
+}
+
+/// The window leaves the Rules, Groups or a device's page: what was started
+/// there ends (`AccessState::leave_page`), so another page never shows a
+/// Save for it.
+pub(super) fn left_page(c: &Ctx) {
+    c.st.borrow_mut().access.leave_page();
+    set_creating(c, false);
+    if let Some(ui) = c.ui.upgrade() {
+        let g = ui.global::<Access>();
+        g.set_adding(false);
+        g.set_joining(false);
+        g.set_renaming(false);
     }
 }
 
