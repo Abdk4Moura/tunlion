@@ -168,6 +168,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+# test-util: the paused clock, for a test that reads when a timed event came.
+tokio = { version = "1.52.3", features = ["full", "test-util"] }
 tempfile = "3"
 tunlion-source-scan = { path = "../tunlion-source-scan" }
 proc-macro2 = { version = "1", features = ["span-locations"] }

@@ -2111,21 +2111,6 @@ fn prefix_contains(net: IpAddr, len: u8, addr: IpAddr) -> bool {
     }
 }
 
-/// Overlay routing table: exact host routes, plus advertised subnet prefixes.
-///
-/// SPLIT DELIBERATELY. Host routes keep their own `HashMap` and their exact-match
-/// fast path completely unchanged, because that path works and carries every
-/// transfer today. Prefixes are consulted ONLY on a host miss, so adding subnet
-/// routing cannot alter how an existing peer-to-peer packet is routed.
-///
-/// Precedence is host-before-prefix, then longest prefix. A host route is just a
-/// /32 or /128, so "most specific wins" is the single rule; keeping hosts separate
-/// is a performance and blast-radius choice, not a semantic one.
-/// Has the registry given the link up (Down)? The one question the datagram
-/// pump asks to end itself: a connected transport that delivers no datagrams
-/// is a zombie the verdict calls Down. A link no verdict was said of is not
-/// judged, and Suspect keeps its routes for the peer's repair
-/// ([`Liveness::usable_for_continuity`]).
 /// THE decision whether a datagram pump keeps reading, at each look (a read
 /// error, the transport closing, ends any pump at once). Pure.
 ///
@@ -2147,6 +2132,11 @@ pub(crate) fn pump_keeps_reading(current: bool, link_lost: bool, transport_dead:
     }
 }
 
+/// Has the registry given the link up (Down)? The one question the datagram
+/// pump asks to end itself: a connected transport that delivers no datagrams
+/// is a zombie the verdict calls Down. A link no verdict was said of is not
+/// judged, and Suspect keeps its routes for the peer's repair
+/// ([`Liveness::usable_for_continuity`]).
 fn link_lost(verdicts: &std::sync::Mutex<HashMap<String, Liveness>>, pid: &str) -> bool {
     verdicts
         .lock()
@@ -2155,6 +2145,16 @@ fn link_lost(verdicts: &std::sync::Mutex<HashMap<String, Liveness>>, pid: &str) 
         .is_some_and(|v| !v.usable_for_continuity())
 }
 
+/// Overlay routing table: exact host routes, plus advertised subnet prefixes.
+///
+/// SPLIT DELIBERATELY. Host routes keep their own `HashMap` and their exact-match
+/// fast path completely unchanged, because that path works and carries every
+/// transfer today. Prefixes are consulted ONLY on a host miss, so adding subnet
+/// routing cannot alter how an existing peer-to-peer packet is routed.
+///
+/// Precedence is host-before-prefix, then longest prefix. A host route is just a
+/// /32 or /128, so "most specific wins" is the single rule; keeping hosts separate
+/// is a performance and blast-radius choice, not a semantic one.
 #[derive(Default)]
 struct RouteTable {
     /// overlay address -> (transport, the pid that installed it).
@@ -3143,11 +3143,32 @@ mod tests {
     /// read by whichever pump reads it; dropping the sender closes it.
     struct ChanDgram {
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>>,
+        /// Told when the last holder lets the transport go.
+        let_go: Option<tokio::sync::oneshot::Sender<()>>,
     }
     impl ChanDgram {
         fn pair() -> (Arc<dyn Transport>, tokio::sync::mpsc::UnboundedSender<bytes::Bytes>) {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            (Arc::new(ChanDgram { rx: tokio::sync::Mutex::new(rx) }), tx)
+            (Arc::new(ChanDgram { rx: tokio::sync::Mutex::new(rx), let_go: None }), tx)
+        }
+
+        /// [`ChanDgram::pair`], and a receiver that resolves the moment the
+        /// transport's last holder drops it.
+        fn watched() -> (
+            Arc<dyn Transport>,
+            tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (let_go, gone) = tokio::sync::oneshot::channel();
+            (Arc::new(ChanDgram { rx: tokio::sync::Mutex::new(rx), let_go: Some(let_go) }), tx, gone)
+        }
+    }
+    impl Drop for ChanDgram {
+        fn drop(&mut self) {
+            if let Some(let_go) = self.let_go.take() {
+                let _ = let_go.send(());
+            }
         }
     }
     #[async_trait::async_trait]
@@ -3240,31 +3261,33 @@ mod tests {
     }
 
     /// A replaced transport nobody else holds is let go at the pump's next
-    /// look, open or not: the draining pump is never what keeps a connection
-    /// alive (fix #2, ab224a86e). Re-attaching the same transport keeps one
-    /// pump on it.
-    #[tokio::test]
+    /// look, open or not, within 5 s of its replacement: the draining pump is
+    /// never what keeps a connection alive (fix #2, ab224a86e). Re-attaching
+    /// the same transport keeps one pump on it. On the paused clock: the test
+    /// awaits the release itself, and reads when it came.
+    #[tokio::test(start_paused = true)]
     async fn a_replaced_transport_nobody_holds_is_let_go_by_its_pump() {
+        const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
         let l3 = test_l3();
         let v6: IpAddr = "fdf1:1af7:c30d::94".parse().unwrap();
-        let (old, old_tx) = ChanDgram::pair();
+        let (old, old_tx, let_go) = ChanDgram::watched();
         let (new, _new_tx) = ChanDgram::pair();
         l3.attach_peer("pidL", "left", v6, None, None, old.clone()).await;
         l3.attach_peer("pidL", "left", v6, None, None, old.clone()).await;
         assert!(l3.drains.lock().await.get("pidL").is_none_or(|d| d.is_empty()), "the same transport got a second pump");
         l3.attach_peer("pidL", "left", v6, None, None, new.clone()).await;
-        let weak = Arc::downgrade(&old);
+        let replaced = tokio::time::Instant::now();
         drop(old);
-        // Still open (its sender lives), and only the pump holds it.
-        let mut gone = false;
-        for _ in 0..60 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if weak.upgrade().is_none() {
-                gone = true;
-                break;
-            }
-        }
-        assert!(gone, "the draining pump kept a transport nobody else holds");
+        // Still open (its sender lives), and only the pump holds it. A pump
+        // that kept it would look again and again: the wait ends at twice the
+        // bound, on the paused clock, as a failure rather than a hang.
+        let released = tokio::time::timeout(RELEASE_BOUND * 2, let_go).await;
+        assert!(
+            matches!(released, Ok(Ok(()))),
+            "the draining pump kept a transport nobody else holds"
+        );
+        let after = replaced.elapsed();
+        assert!(after <= RELEASE_BOUND, "the replaced transport was let go {after:?} after its replacement");
         drop(old_tx);
         // Forgetting the link ends every pump on it.
         let (third, _t) = ChanDgram::pair();
