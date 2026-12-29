@@ -117,10 +117,12 @@ pub(crate) fn grant_text(g: &Grant) -> String {
     ))
 }
 
-/// `--on builder,root@device`: the accounts before the last `@`, the target
-/// after it. No `@` names no accounts (the device's default account). Pure.
+/// `--on builder,root@device`: the accounts before the first `@`, the target
+/// after it. No `@` names no accounts (the device's default account), and
+/// neither does a leading one: `@all` and `@default` are targets, and
+/// `root@@all` is root on every device. An account name has no `@`. Pure.
 fn split_on(on: Option<&str>) -> (Option<&str>, Option<&str>) {
-    match on.and_then(|o| o.rsplit_once('@')) {
+    match on.and_then(|o| o.split_once('@')).filter(|(accounts, _)| !accounts.is_empty()) {
         Some((accounts, target)) => (Some(accounts), Some(target)),
         None => (None, on),
     }
@@ -704,6 +706,20 @@ pub(crate) async fn never_cmd(
 
 #[cfg(test)]
 mod tests {
+    /// The computed sets keep their `@`: `--on @all` and `--on @default`
+    /// name no accounts, and accounts go before the first `@`.
+    #[test]
+    fn on_splits_accounts_at_the_first_at_and_keeps_the_computed_sets() {
+        use super::split_on;
+        assert_eq!(split_on(None), (None, None));
+        assert_eq!(split_on(Some("dovm")), (None, Some("dovm")));
+        assert_eq!(split_on(Some("@all")), (None, Some("@all")));
+        assert_eq!(split_on(Some("@default")), (None, Some("@default")));
+        assert_eq!(split_on(Some("builder,root@dovm")), (Some("builder,root"), Some("dovm")));
+        assert_eq!(split_on(Some("root@@all")), (Some("root"), Some("@all")));
+        assert_eq!(split_on(Some("*@@default")), (Some("*"), Some("@default")));
+    }
+
     /// A bad verb or end is a usage error (exit 2) on any device, before any
     /// state: a fresh config directory with no identity and no access store
     /// still says "unknown verb", never "run setup first".
