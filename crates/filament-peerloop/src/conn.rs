@@ -1856,6 +1856,21 @@ pub fn access_sync_proving_until(conn: &crate::conn::Conn, pid: &str, now: Insta
     )
 }
 
+/// Can a link carry a membership change now, as `access-sync` decides it:
+/// THE one answer for both which keyed links the sync tells and which told
+/// links its reply waits on. A link with a transport whose peer is not known
+/// gone carries it: Up, Suspect (a few beats unanswered) and Proving (a
+/// redial being proven). Down and Dialing (no transport: a member whose
+/// daemon stopped is redialled) do not; their members learn the change from
+/// gossip when they reconnect, and only they are named so. The sync once
+/// told only Up links while its reply waited on Suspect and Proving ones, so
+/// a member silent for one beat was told nothing and named among the devices
+/// that "will get the change when they reconnect" while its link stood.
+/// Pure.
+pub fn access_sync_carries(liveness: filament_proto::link_liveness::Liveness) -> bool {
+    liveness.usable_for_continuity() && !matches!(liveness, filament_proto::link_liveness::Liveness::Dialing)
+}
+
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
     let devices = conn.store_devices();
     warm_link_for_in(conn, peer, &devices, &|secret: &str| conn.store_secret_revoked(secret))

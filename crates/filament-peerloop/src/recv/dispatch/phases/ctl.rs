@@ -150,7 +150,7 @@ impl RecvLoop<'_> {
                     let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
-                        if !conn.link_liveness(pid).answering() {
+                        if !crate::conn::access_sync_carries(conn.link_liveness(pid)) {
                             continue;
                         }
                         let dk = crate::access_gate::peer_device_key(l);

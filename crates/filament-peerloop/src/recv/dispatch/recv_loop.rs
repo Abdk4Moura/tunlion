@@ -192,15 +192,14 @@ impl AccessSyncWaiter {
         }
     }
 
-    /// A link that cannot carry the change now ends its wait: Down or gone (no
-    /// link is Down), or Dialing (no transport: a member whose daemon stopped
-    /// is redialled, never answered). That member learns the change when it
-    /// reconnects (gossip), and is reported so. Proving, Up and Suspect links
-    /// hold a transport and are still waited on. No timer: the verdict decides.
+    /// A link that cannot carry the change now ends its wait
+    /// ([`crate::conn::access_sync_carries`], the same answer that chose the
+    /// links told): Down or gone (no link is Down), or Dialing. That member
+    /// learns the change when it reconnects (gossip), and is reported so. No
+    /// timer: the verdict decides.
     pub(super) fn note_verdicts(&mut self, verdict: impl Fn(&str) -> filament_proto::link_liveness::Liveness) {
         use filament_proto::link_liveness::Liveness;
-        let ended = |v: Liveness| !v.usable_for_continuity() || matches!(v, Liveness::Dialing);
-        let gone: Vec<String> = self.pending.keys().filter(|p| ended(verdict(p))).cloned().collect();
+        let gone: Vec<String> = self.pending.keys().filter(|p| !crate::conn::access_sync_carries(verdict(p))).cloned().collect();
         for pid in gone {
             if let Some(key) = self.pending.remove(&pid) {
                 self.lost.push(key);
@@ -222,6 +221,48 @@ impl AccessSyncWaiter {
 mod access_sync_proving_tests {
     use super::*;
     use filament_proto::link_liveness::Liveness;
+
+    /// Every keyed link an access-sync is asked with is accounted for: told
+    /// and waited on, waited on for its proof, or ended (its member is told
+    /// on reconnect, and only then named so). A long-held link that went
+    /// Suspect (a few beats unanswered) or back to Proving still holds its
+    /// transport, and the waiter waits on such links, but the sync did not
+    /// tell them: the owner's `remove` named dovm among the devices that
+    /// "will get the change when they reconnect", and dovm held it seconds
+    /// later over the same link.
+    #[tokio::test]
+    async fn every_keyed_link_is_told_proving_or_ended() {
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending: Default::default(),
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+            proving: Default::default(),
+            covered_early: Default::default(),
+        };
+        let states = [Liveness::Dialing, Liveness::Proving, Liveness::Up { rtt_ms: 3 }, Liveness::Suspect, Liveness::Down];
+        for (i, v) in states.into_iter().enumerate() {
+            let told = crate::conn::access_sync_carries(v);
+            let expected = matches!(v, Liveness::Up { .. } | Liveness::Suspect | Liveness::Proving);
+            assert_eq!(told, expected, "{v:?}: a link holding its transport is told; one without is not");
+            if told {
+                w.pending.insert(format!("p{i}"), [i as u8; 32]);
+            }
+        }
+        // The waiter, asked about the same verdicts, waits on every link told.
+        w.note_verdicts(|p| states[p[1..].parse::<usize>().unwrap()]);
+        assert!(w.lost.is_empty(), "a told link's wait ended on the verdict that told it: {:?}", w.lost);
+        assert_eq!(w.pending.len(), 3);
+        // Past the proof window a Suspect or Proving link is no longer
+        // waited for as proving: only telling it accounts for it.
+        let at = Instant::now();
+        let now = at + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(60);
+        for v in [Liveness::Suspect, Liveness::Proving] {
+            assert!(crate::conn::proving_until(true, v, true, true, Some(at), now).is_none(), "{v:?}");
+        }
+    }
 
     /// The CI case (2ca529010): the owner's link to bravo was open, Dialing,
     /// keyless, 106 ms before its proof. access-sync waits for it, and for a

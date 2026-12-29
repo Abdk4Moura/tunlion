@@ -1033,6 +1033,24 @@ fn an_access_sync_reply_waits_for_a_proving_link() {
     assert!(text.contains("w.note_proofs("), "the proving links are never resolved");
 }
 
+/// The links an access-sync tells and the told links its reply waits on are
+/// decided by one function: a sync that told only Up links while waiting on
+/// Suspect ones named a linked member as one that gets the change "when it
+/// reconnects".
+#[test]
+fn an_access_sync_tells_the_links_its_reply_waits_on() {
+    let text = super::source::production();
+    let at = text.find("} else if matches!(&req.kind, ReqKind::AccessSync) {").expect("the access-sync request");
+    let end = text[at..].find("priority_lane.write(\"access sync\"").expect("its job");
+    let branch = &text[at..at + end];
+    assert!(branch.contains("crate::conn::access_sync_carries(conn.link_liveness(pid))"), "{branch}");
+    assert!(!branch.contains(".answering()") && !branch.contains("usable_for_continuity"), "a second answer for which links are told: {branch}");
+    let verdicts = text.find("fn note_verdicts(").expect("the waiter's verdicts");
+    let body = &text[verdicts..verdicts + 900];
+    assert!(body.contains("!crate::conn::access_sync_carries(verdict(p))"), "{body}");
+    assert!(!body.contains("usable_for_continuity") && !body.contains("Liveness::Dialing"), "a second answer for which waits end: {body}");
+}
+
 /// The daemon derives the mesh's fleet secret before it builds its first
 /// subscription from it: a daemon that subscribed without the fleet channel
 /// never met a sibling there and never dialled one direct.
