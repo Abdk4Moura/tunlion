@@ -148,8 +148,8 @@ export component GroupsPage inherits VerticalLayout {
             Button {
                 text: "Create a group";
                 clicked => {
-                    Access.creating = true;
                     Access.adding = false;
+                    Access.create(true);
                 }
             }
         }
@@ -216,8 +216,7 @@ export component GroupsPage inherits VerticalLayout {
                 Button {
                     text: "Cancel";
                     clicked => {
-                        Access.creating = false;
-                        Access.cancel-change();
+                        Access.create(false);
                     }
                 }
             }

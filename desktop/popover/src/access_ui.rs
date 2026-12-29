@@ -753,10 +753,9 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                         }
                     }
                     if m.at == "create" {
-                        s.access.creating = false;
                         s.access.group = m.group.clone();
-                        s.access.new_name.clear();
-                        s.access.new_device = None;
+                        drop(s);
+                        set_creating(c, false);
                     }
                 }
             });
@@ -770,10 +769,14 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 s.access.change = None;
                 s.access.change_for = None;
                 s.access.asked += 1;
-                if !c.ui.upgrade().is_some_and(|u| u.global::<Access>().get_creating()) {
-                    s.access.creating = false;
-                }
             }
+            redraw(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_create(move |open| {
+            set_creating(&c, open);
             redraw(&c);
         });
     }
@@ -835,6 +838,28 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 ui.global::<Access>().set_focus_rule(key);
             }
         });
+    }
+}
+
+/// Open or close Create a group. The window's state alone says whether the
+/// form is open (`render` draws it from there, on every key and every poll),
+/// and the form starts and ends empty: no name, no first device, no create
+/// waiting for Save.
+fn set_creating(c: &Ctx, open: bool) {
+    {
+        let mut s = c.st.borrow_mut();
+        let a = &mut s.access;
+        a.creating = open;
+        a.new_name.clear();
+        a.new_device = None;
+        if a.change.as_ref().is_some_and(|m| m.at == "create") {
+            a.change = None;
+            a.change_for = None;
+            a.asked += 1;
+        }
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        ui.global::<Access>().set_new_name(SharedString::new());
     }
 }
 

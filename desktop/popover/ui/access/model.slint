@@ -148,8 +148,10 @@ export global Access {
     callback remove-member(string);
 
     // Create a group (groups are made on first use: a name and a first
-    // device).
-    in-out property <bool> creating;
+    // device). The window's state says whether the form is open, so a
+    // redraw (a key typed, a poll) keeps it: `create` opens or closes it.
+    in property <bool> creating;
+    callback create(bool);
     in-out property <string> new-name;
     in property <string> new-problem;
     in property <[Choice]> new-choices;
