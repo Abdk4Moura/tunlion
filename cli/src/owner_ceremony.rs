@@ -159,10 +159,47 @@ pub(crate) fn prompt_with_choice(prompt: &str, default_yes: bool) -> String {
     format!("{prompt} [{}]: ", if default_yes { "Y/n" } else { "y/N" })
 }
 
+/// How `pending confirm` gets its owner proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmWay {
+    /// A person at the terminal confirms the screen, then the owner key
+    /// held here signs.
+    Attended,
+    /// No terminal (the desktop window's `--json`), no `--yes`, no proof
+    /// named: the owner unlock `freeze` and `remove` use, the phone, then
+    /// this device's Touch ID key. Rank 2 only: never the key in a file,
+    /// never the phrase.
+    Unlock,
+    /// `--yes`: the proof the flags name (the phrase on stdin, an
+    /// assertion); nothing held here is offered.
+    Named,
+}
+
+/// The way for this run. `can_prompt`: a terminal and no `--json`. Pure.
+/// The unlock is taken exactly where `freeze` and `remove` take it
+/// ([`owner_sign::mode_unlock`]).
+pub(crate) fn confirm_way(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<ConfirmWay> {
+    if owner_sign::mode_unlock(can_prompt, yes, auth).ok() == Some(Mode::Unlock) {
+        return Ok(ConfirmWay::Unlock);
+    }
+    if can_prompt && !yes {
+        return Ok(ConfirmWay::Attended);
+    }
+    if yes {
+        return Ok(ConfirmWay::Named);
+    }
+    Err(err(
+        ExitKind::Usage,
+        "confirming pending changes in non-interactive mode requires --yes, or --json alone for the owner unlock (phone, then Touch ID)",
+    ))
+}
+
 /// `pending confirm`: the queued changes are one batch the person confirms
 /// once, then the owner key signs it (behind the OS gate, no second question)
 /// and it is recorded and the queue emptied. With `--yes` and no person the
-/// queue is signed as it stands, with no key held here offered.
+/// queue is signed as it stands, with no key held here offered. With
+/// `--json` alone (the desktop window) the owner unlock signs it, rank 2
+/// only ([`ConfirmWay::Unlock`]).
 pub(crate) async fn confirm_queue(
     config_dir: &std::path::Path,
     plan: &crate::owner_proof::BatchPlan,
@@ -174,10 +211,8 @@ pub(crate) async fn confirm_queue(
 ) -> Result<Signed> {
     use crate::owner_proof as op;
     let mut ps = op::open_initialized_store(config_dir, verifier.clone())?;
-    if !yes && !interactive {
-        return Err(err(ExitKind::Usage, "confirming pending changes in non-interactive mode requires --yes"));
-    }
-    let attended = !yes && interactive;
+    let way = confirm_way(interactive, yes, auth)?;
+    let attended = way == ConfirmWay::Attended;
     let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended };
     if attended {
         ui::say(&format!("Pending changes ({}):", plan.items.len()));
@@ -205,15 +240,29 @@ pub(crate) async fn confirm_queue(
         c.ask(&Screen { entries, question: question.into(), default_yes })?;
     }
     let creds = op::collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), filament_peerloop::access_store::now_utc_secs());
-    let touchid = op::pending_confirm_allows_touchid(&plan.items, &creds, interactive, yes);
-    let (signed, counter) = sign_blocking(
-        config_dir,
-        &ps,
-        plan.batch_object.clone(),
-        auth,
-        Proof { confirmed: attended, owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
-        verifier,
-    )?;
+    let (signed, counter) = match way {
+        // Rank 2 only: the phone, then this device's Touch ID key, each
+        // offered only when a rank-2 key may sign this batch.
+        ConfirmWay::Unlock => op::sign_with_owner_auth_unattended(
+            config_dir,
+            &ps,
+            Some(&self_dev),
+            plan.batch_object.clone(),
+            op::batch_allows_touchid(&plan.items, &creds),
+            verifier,
+        )?,
+        ConfirmWay::Named | ConfirmWay::Attended => {
+            let touchid = op::pending_confirm_allows_touchid(&plan.items, &creds, interactive, yes);
+            sign_blocking(
+                config_dir,
+                &ps,
+                plan.batch_object.clone(),
+                auth,
+                Proof { confirmed: attended, owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
+                verifier,
+            )?
+        }
+    };
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     op::persist_counter_update(config_dir, counter)?;
     // What was signed leaves the queue; what this plan left queued stays.
@@ -349,6 +398,67 @@ mod tests {
         let outside = format!("{}{}", &src[..door], &src[end..]);
         for n in ["sign_blocking(", "sign_with_owner_auth", "insert_signed(", "persist_counter_update("] {
             assert!(!outside.contains(n), "the code join must sign through pair_host::seal_enrol_grant, not call {n}");
+        }
+    }
+
+    /// `pending confirm`'s way, over every input: a person at a terminal
+    /// confirms; `--json` with no `--yes` and no proof named takes the owner
+    /// unlock, exactly where `freeze` and `remove` do (`mode_unlock`);
+    /// `--yes` signs with the proof named; anything else is refused.
+    #[test]
+    fn pending_confirm_unlocks_where_freeze_does() {
+        for bits in 0u8..64 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            let (can_prompt, yes) = (b(0), b(1));
+            let auth = OwnerAuthArgs {
+                phrase_file: b(2).then(|| "-".to_string()),
+                assertion_file: b(3).then(|| std::path::PathBuf::from("a.json")),
+                owner_device: b(4),
+                challenge: b(5),
+                ..OwnerAuthArgs::default()
+            };
+            let at = format!("can_prompt={can_prompt} yes={yes} phrase={} assertion={} primary={} challenge={}", b(2), b(3), b(4), b(5));
+            let named = b(2) || b(3) || b(4);
+            let unlock_like_freeze = owner_sign::mode_unlock(can_prompt, yes, &auth).ok() == Some(Mode::Unlock);
+            let want = if can_prompt && !yes {
+                Some(ConfirmWay::Attended)
+            } else if !yes && !named && !b(5) {
+                Some(ConfirmWay::Unlock)
+            } else if yes {
+                Some(ConfirmWay::Named)
+            } else {
+                None
+            };
+            let got = confirm_way(can_prompt, yes, &auth).ok();
+            assert_eq!(got, want, "{at}");
+            assert_eq!(got == Some(ConfirmWay::Unlock), unlock_like_freeze, "not freeze's rule: {at}");
+        }
+    }
+
+    /// The unlock signs only with rank 2: the arm of `confirm_queue` that
+    /// takes it calls the no-terminal signer, which offers the phone and this
+    /// device's Touch ID key, and nothing there reaches the owner key in a
+    /// file or the phrase. A rank-1 key unlocked into a rank-2 confirmation
+    /// would be the escalation the rank rule forbids.
+    #[test]
+    fn the_unlock_never_reaches_the_file_key_or_the_phrase() {
+        let src = tunlion_source_scan::source!("owner_ceremony.rs");
+        let body = &src[src.find("pub(crate) async fn confirm_queue(").unwrap()..src.find("/// How a blocking signer is allowed").unwrap()];
+        let arm = &body[body.find("ConfirmWay::Unlock =>").expect("the unlock arm")..];
+        let arm = &arm[..arm.find("ConfirmWay::Named").expect("the arm after it")];
+        assert!(arm.contains("sign_with_owner_auth_unattended("), "{arm}");
+        for n in ["sign_blocking(", "owner_key", "allows_rank1", "phrase"] {
+            assert!(!arm.contains(n), "the unlock arm names {n}: {arm}");
+        }
+        let op = tunlion_source_scan::source!("owner_proof.rs");
+        for f in ["pub(crate) fn sign_with_owner_auth_unattended(", "fn phone_first_unattended("] {
+            let from = op.find(f).unwrap();
+            let end = from + op[from..].find("\n}\n").unwrap();
+            let signer = &op[from..end];
+            for n in ["owner_device", "interactive_offer", "load_owner_device_key", "RecoveryPhrase", "phrase_file", "Ed25519KeyPair"] {
+                assert!(!signer.contains(n), "{f} reaches {n}");
+            }
+            assert!(signer.contains("offered_touchid_key("), "{f} offers no Touch ID key");
         }
     }
 

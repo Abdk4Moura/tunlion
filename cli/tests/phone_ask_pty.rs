@@ -24,6 +24,9 @@
 //!   T8  a served session never asks the phone
 //!   T9  NO_COLOR and a 60-column terminal: the same words, no colour codes
 //!   T10 SIGTERM at a terminal withdraws the ask first, then exit 143
+//!   T11 `pending confirm NAME --json` with no `--yes` (the desktop window's
+//!       Confirm): the owner unlock asks the phone, and its accept signs the
+//!       queued change and empties the queue
 #![cfg(feature = "test-hooks")]
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -448,4 +451,30 @@ fn t10_sigterm_at_the_terminal_withdraws_the_ask() {
     assert_eq!(t.exit(10), Some(143), "{}", t.text());
     t.show("T10 SIGTERM at the terminal", &o);
     assert!(o.calls().contains(&"withdraw".to_string()), "{:?}", o.calls());
+}
+
+#[test]
+fn t11_pending_confirm_json_takes_the_owner_unlock() {
+    let o = owner("t11");
+    let quiet = o.script(serde_json::json!([]));
+    let out = o.command(&["grant", "@all", "folders", "--on", "all", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(17), "queued: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(o.calls().is_empty(), "queueing asked the phone: {:?}", o.calls());
+    let list = |o: &Owner| -> serde_json::Value {
+        let out = o.command(&["pending", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
+        serde_json::from_slice(&out.stdout).expect("pending --json")
+    };
+    let name = list(&o)["items"][0]["name"].as_str().expect("the queued change's name").to_string();
+
+    let s = o.script(serde_json::json!([[{"at_poll": 3, "kind": "seen"}, {"at_poll": 6, "kind": "accepted"}]]));
+    let out = o.command(&["pending", "confirm", &name, "--json"], &s).stdin(Stdio::null()).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("----- T11 pending confirm --json, exit {:?} -----\n{stdout}-----", out.status.code());
+    assert_eq!(out.status.code(), Some(0), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+    let (event, result) = event_then_result(&stdout);
+    assert_eq!(format!("{:02}", event["number"].as_u64().unwrap()), o.number(), "{stdout}");
+    assert_eq!(result["ok"].as_bool(), Some(true), "{stdout}");
+    assert_eq!(result["items_confirmed"].as_u64(), Some(1), "{stdout}");
+    assert_eq!(o.calls().last().map(String::as_str), Some("published"), "{:?}", o.calls());
+    assert_eq!(list(&o)["count"].as_u64(), Some(0), "the confirmed change is still queued");
 }

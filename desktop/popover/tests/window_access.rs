@@ -1,7 +1,9 @@
 //! Rules and groups in the window (the access brief, 7) against a fake
 //! `tunlion` that answers `rules`, `groups` and `--preview` from
 //! desktop/common/access-contract, and each change the way the CLI can: signed,
-//! queued for owner proof (exit 17), refused (exit 4). The window must show
+//! queued for owner proof (exit 17), refused (exit 4). `pending confirm`
+//! answers with the CLI's own documents (pending-confirm.json, and
+//! pending-confirm-refused.json when no owner key here counts). The window must show
 //! the effect before Save, save exactly the sentence whose effect it showed,
 //! never call a queued change done, and say a refusal in full.
 //!
@@ -36,9 +38,9 @@ case "$1" in
   status) cat "$d/status.json" ;;
   grant|never|revoke|pending|group)
     case "$(cat "$d/mode")" in
-      signed) echo '{"ok":true,"action":"x","summary":"s","hash":"h","signed_by":"this device"}' ;;
+      signed) case "$1 $2" in "pending confirm") cat "$c/pending-confirm.json" ;; *) echo '{"ok":true,"action":"x","summary":"s","hash":"h","signed_by":"this device"}' ;; esac ;;
       queued) cat "$c/queued.json"; exit 17 ;;
-      denied) cat "$c/error.json"; exit 4 ;;
+      denied) case "$1 $2" in "pending confirm") cat "$c/pending-confirm-refused.json" ;; *) cat "$c/error.json" ;; esac; exit 4 ;;
     esac ;;
   *) exit 2 ;;
 esac
@@ -169,6 +171,20 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     btn(&ui, &format!("Confirm with {}: {}", proof(&ui), rows[4].spoken)).invoke_accessible_default_action();
     until("the confirm", || g.get_said_kind() == 1);
     assert_eq!(changes(&fake.dir), [format!("pending confirm {sam} --json")], "that one item, by name");
+    assert!(g.get_said().starts_with("Confirmed: "), "{}", g.get_said());
+
+    // `pending confirm --json` unlocks the owner key here (the phone, then
+    // Touch ID); with none that counts, the CLI's refusal is said in full
+    // and the rule stays queued.
+    fake.arm("denied", "ok");
+    let ui = page("R/rules");
+    let g = ui.global::<pop::Access>();
+    let row = g.get_rules().row_data(4).unwrap();
+    assert!(row.queued);
+    btn(&ui, &format!("Confirm with {}: {}", proof(&ui), row.spoken)).invoke_accessible_default_action();
+    until("the refusal", || g.get_said_kind() == 2);
+    assert_eq!(changes(&fake.dir), [format!("pending confirm {} --json", row.key)]);
+    assert!(g.get_said().contains("needs the owner key on this device (Touch ID, Windows Hello, or the OS password)"), "{}", g.get_said());
 
     // The composer: no Save before the effect; the effect from --preview;
     // Save runs exactly that sentence, once, without --preview.

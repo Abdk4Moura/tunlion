@@ -1343,7 +1343,7 @@ fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
 }
 
 /// The only accepted `--phrase-file` value: `-`, standard input. A path
-/// would mean the rank-2 recovery phrase sits in a file, and it is never
+/// would mean the rank-3 recovery phrase sits in a file, and it is never
 /// stored. Used as the clap value parser and again before reading.
 pub(crate) fn phrase_source_stdin_only(raw: &str) -> std::result::Result<String, String> {
     if raw == "-" {
@@ -1617,7 +1617,7 @@ fn sign_with_owner_auth_for(
         if !allow_rank1 {
             return Err(err(
                 ExitKind::Denied,
-                "an owner key (rank 1) cannot authorize this operation; provide a passkey or recovery phrase (rank 2)",
+                "an owner key (rank 1) cannot authorize this operation; provide a passkey (rank 2) or the recovery phrase (rank 3)",
             ));
         }
         if self_dev.is_none() {
@@ -2138,7 +2138,7 @@ pub(crate) fn pending_confirm_allows_touchid(
 /// (it may lift a freeze made with a passkey, and the batch cannot see the
 /// freeze's signer here). A removal whose target this store does not know is
 /// refused too: the safe answer when the rank cannot be established.
-fn batch_allows_touchid(items: &[BatchItem], creds: &[CredentialSummary]) -> bool {
+pub(crate) fn batch_allows_touchid(items: &[BatchItem], creds: &[CredentialSummary]) -> bool {
     !items.iter().any(|it| match &it.object {
         Object::CredRm { key, .. } => creds
             .iter()
@@ -2435,6 +2435,286 @@ fn migrate_legacy_config_into_store(
     Ok(summary)
 }
 
+/// One owner credential `tunlion setup` creates (docs/design-access.md
+/// section 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetupKey {
+    /// This Mac's Touch ID key: a Secure Enclave passkey held here. The
+    /// primary-device key.
+    TouchId,
+    /// An owner key in a file on this device (`--primary-device` where no
+    /// Touch ID key can be made).
+    OwnerKeyFile,
+    /// A passkey made elsewhere (`--add-passkey HEX`): held on no device.
+    GivenPasskey,
+}
+
+/// Who signs a declaration of a key setup creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Declarer {
+    /// The recovery phrase setup made or was given: rank 3.
+    Phrase,
+    /// The new key itself (KEYDECL), for a key held on this device.
+    Itself,
+}
+
+/// Why setup made no hardware key on this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoHardwareKey {
+    /// No Touch ID key can be made here (not a Mac, or no helper).
+    NoChip,
+    /// The chip is here, but nobody is at the terminal to touch it.
+    NoPerson,
+}
+
+impl NoHardwareKey {
+    /// Its `--json` name.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            NoHardwareKey::NoChip => "no_chip",
+            NoHardwareKey::NoPerson => "no_person",
+        }
+    }
+}
+
+/// The owner keys a setup makes, in the order it makes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SetupKeys {
+    pub(crate) keys: Vec<SetupKey>,
+    /// Set when no Touch ID key is planned, with the reason.
+    pub(crate) no_hardware: Option<NoHardwareKey>,
+}
+
+impl SetupKey {
+    /// The declared kind, so the rank: rank is the kind's (object.rs).
+    pub(crate) fn kind(self) -> CredKind {
+        match self {
+            SetupKey::TouchId | SetupKey::GivenPasskey => CredKind::Passkey,
+            SetupKey::OwnerKeyFile => CredKind::Device,
+        }
+    }
+
+    /// Whether the key is held on this device.
+    pub(crate) fn held_here(self) -> bool {
+        !matches!(self, SetupKey::GivenPasskey)
+    }
+
+    /// Who declares it: always the phrase (rank 3, above every key setup
+    /// makes), and a key held here also declares itself.
+    pub(crate) fn declared_by(self) -> &'static [Declarer] {
+        if self.held_here() { &[Declarer::Phrase, Declarer::Itself] } else { &[Declarer::Phrase] }
+    }
+}
+
+/// Which owner keys `tunlion setup` makes, at which rank, declared by whom.
+/// `chip`: a Touch ID key can be made here; `person`: someone is at the
+/// terminal to touch it; `primary_device`: `--primary-device`;
+/// `given_passkey`: `--add-passkey`. Pure.
+///
+/// The primary-device key is this Mac's Touch ID key (design section 4):
+/// with the chip and a person to touch it, setup makes it, rank 2, while the
+/// new phrase is in hand to declare it, whether or not `--primary-device` was
+/// given, and no owner key file beside it (a file is what malware or a
+/// backup copies). Without either, `--primary-device` adds a rank-1 owner key
+/// in a file, and setup says that no hardware key was made.
+pub(crate) fn setup_keys(chip: bool, person: bool, primary_device: bool, given_passkey: bool) -> SetupKeys {
+    let mut keys = Vec::new();
+    let no_hardware = if chip && person {
+        keys.push(SetupKey::TouchId);
+        None
+    } else {
+        if primary_device {
+            keys.push(SetupKey::OwnerKeyFile);
+        }
+        Some(if chip { NoHardwareKey::NoPerson } else { NoHardwareKey::NoChip })
+    };
+    if given_passkey {
+        keys.push(SetupKey::GivenPasskey);
+    }
+    SetupKeys { keys, no_hardware }
+}
+
+/// The chip setup makes this Mac's key with: create it, and sign with it
+/// (one touch). The Secure Enclave on a Mac; a software key in tests.
+pub(crate) trait SetupChip {
+    fn create(&mut self) -> Result<[u8; 33]>;
+    fn sign(&mut self, object: Object, verifier: &OwnerVerifier) -> Result<Signed>;
+}
+
+/// The Secure Enclave, through the Touch ID helper.
+struct MacChip<'a>(&'a Path);
+
+impl SetupChip for MacChip<'_> {
+    fn create(&mut self) -> Result<[u8; 33]> {
+        crate::touchid::create_key(self.0)
+    }
+    fn sign(&mut self, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
+        sign_object_named(self.0, object, verifier)
+    }
+}
+
+/// What a setup recorded of the keys it planned.
+#[derive(Debug, Default)]
+pub(crate) struct SetupKeysRecorded {
+    pub(crate) touchid: Option<[u8; 33]>,
+    /// Why the planned Touch ID key was not made (a cancelled touch, a Mac
+    /// whose chip cannot make it). Setup still finishes.
+    pub(crate) touchid_failed: Option<String>,
+    pub(crate) owner_device: Option<[u8; 32]>,
+    pub(crate) passkey: Option<[u8; 33]>,
+}
+
+impl SetupKeysRecorded {
+    /// This device holds an owner key now, so it is a primary device.
+    pub(crate) fn holds_owner_key(&self) -> bool {
+        self.touchid.is_some() || self.owner_device.is_some()
+    }
+}
+
+/// The label of this Mac's Touch ID key, as `owner add --passkey` names it.
+pub(crate) const TOUCHID_LABEL: &str = "Touch ID";
+
+/// Record this Mac's Touch ID key: create it, sign its own declaration with
+/// the one touch (before anything is recorded, so a cancel records nothing),
+/// then record the phrase's declaration of it, rank 2 held here, and the
+/// key's own. The same two objects `owner add --passkey` records.
+fn record_touchid_key(
+    ps: &mut PersistentAccessStore,
+    genesis_pk: &PublicKey,
+    sign_phrase: &dyn Fn(&[u8]) -> Vec<u8>,
+    self_dev: DeviceKey,
+    chip: &mut dyn SetupChip,
+    verifier: &OwnerVerifier,
+    inserted_count: &mut usize,
+) -> Result<[u8; 33]> {
+    let public = chip.create()?;
+    let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+    let obj = Object::CredAdd {
+        cred: Credential { kind: CredKind::Passkey, key: key.clone(), label: TOUCHID_LABEL.to_string(), held_on: Some(self_dev) },
+    };
+    let declaration = chip.sign(obj.clone(), verifier)?;
+    if declaration.signer != key || declaration.object != obj {
+        bail!("the Touch ID key signed something other than its own declaration; nothing was recorded");
+    }
+    record_signed_object(ps, genesis_pk, sign_phrase, obj, inserted_count)?;
+    if matches!(ps.insert_signed(&declaration)?, Inserted::New(_)) {
+        *inserted_count += 1;
+    }
+    Ok(public)
+}
+
+/// Record the owner keys `keys` plans, each declared by the phrase
+/// (`sign_phrase`, in hand) and, held here, by itself.
+#[allow(clippy::too_many_arguments)]
+fn record_setup_keys(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    genesis_pk: &PublicKey,
+    sign_phrase: &dyn Fn(&[u8]) -> Vec<u8>,
+    self_dev: DeviceKey,
+    keys: &SetupKeys,
+    resumed: bool,
+    given_passkey: Option<([u8; 33], String)>,
+    chip: &mut dyn SetupChip,
+    verifier: &OwnerVerifier,
+    say: bool,
+    inserted_count: &mut usize,
+) -> Result<SetupKeysRecorded> {
+    let mut out = SetupKeysRecorded::default();
+    for key in &keys.keys {
+        match key {
+            SetupKey::TouchId => {
+                // A resumed setup that already recorded this Mac's key keeps it.
+                let creds = collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+                if let Some(held) = crate::touchid::stored_public_key(config_dir).filter(|k| touchid_key_offerable(&creds, &self_dev, k)) {
+                    out.touchid = Some(held);
+                    continue;
+                }
+                if say {
+                    ui::say("  Creating this Mac's Touch ID key: touch the sensor once. The recovery phrase approves it; there is nothing to type.");
+                }
+                match record_touchid_key(ps, genesis_pk, sign_phrase, self_dev, chip, verifier, inserted_count) {
+                    Ok(public) => out.touchid = Some(public),
+                    // Never a weaker key instead: setup finishes and says how
+                    // to add it.
+                    Err(e) => out.touchid_failed = Some(format!("{e:#}")),
+                }
+            }
+            SetupKey::OwnerKeyFile => {
+                let kp = if resumed && owner_device_key_path(config_dir).exists() {
+                    load_owner_device_key(config_dir)?
+                } else {
+                    let (pkcs8, _) = new_owner_device_key()?;
+                    write_owner_device_key_file(config_dir, &pkcs8)?;
+                    load_owner_device_key(config_dir)?
+                };
+                let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+                let obj = Object::CredAdd {
+                    cred: Credential {
+                        kind: CredKind::Device,
+                        key: PublicKey::ed25519(pub_bytes),
+                        label: crate::display_name(),
+                        held_on: Some(self_dev),
+                    },
+                };
+                record_signed_object(ps, genesis_pk, sign_phrase, obj.clone(), inserted_count)?;
+                if matches!(ps.insert_signed(&self_declaration(obj, &kp))?, Inserted::New(_)) {
+                    *inserted_count += 1;
+                }
+                out.owner_device = Some(pub_bytes);
+            }
+            SetupKey::GivenPasskey => {
+                let Some((pk_bytes, ref label)) = given_passkey else { continue };
+                record_signed_object(
+                    ps,
+                    genesis_pk,
+                    sign_phrase,
+                    Object::CredAdd {
+                        cred: Credential {
+                            kind: CredKind::Passkey,
+                            key: PublicKey { alg: Alg::P256, key: pk_bytes.to_vec() },
+                            label: label.clone(),
+                            held_on: None,
+                        },
+                    },
+                    inserted_count,
+                )?;
+                out.passkey = Some(pk_bytes);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The lines setup prints about the owner keys it made, and plainly when it
+/// made no hardware key. Pure.
+pub(crate) fn setup_key_lines(keys: &SetupKeys, recorded: &SetupKeysRecorded) -> Vec<String> {
+    let mut out = Vec::new();
+    let short = |b: &[u8]| hex::encode(b)[..12].to_string();
+    if let Some(k) = recorded.touchid {
+        out.push(format!("  Touch ID key added: {} (rank 2, held on this Mac; owner actions here ask for a touch)", short(&k)));
+    }
+    if let Some(why) = &recorded.touchid_failed {
+        out.push(format!(
+            "  warning:  no Touch ID key was made ({why}); add it with `tunlion owner add --passkey` (one touch and the recovery phrase)"
+        ));
+    }
+    match keys.no_hardware {
+        Some(NoHardwareKey::NoChip) => out.push("  no hardware key was made: this device has no Touch ID chip to make one with".to_string()),
+        Some(NoHardwareKey::NoPerson) => out.push(
+            "  no Touch ID key was made: nobody was at the terminal to touch it; add it with `tunlion owner add --passkey`".to_string(),
+        ),
+        None => {}
+    }
+    if let Some(k) = recorded.owner_device {
+        out.push(format!("  owner key added: {} (rank 1, a file on this device)", short(&k)));
+    }
+    if let Some(k) = recorded.passkey {
+        out.push(format!("  passkey added: {} (rank 2)", short(&k)));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_cmd(
     posture_arg: Option<String>,
@@ -2538,6 +2818,13 @@ pub(crate) async fn setup_cmd(
         }
     } else {
         Posture::Files
+    };
+    // Which owner keys this setup makes, decided once, before the phrase is
+    // shown: a bad --add-passkey stops here with nothing written.
+    let keys = setup_keys(crate::touchid::available(), interactive, owner_device, add_passkey.is_some());
+    let given_passkey = match add_passkey {
+        Some(ref h) => Some((decode_p256_compressed_hex(h, "--add-passkey")?, passkey_label.clone())),
+        None => None,
     };
 
     let (phrase, generated) = if resumed {
@@ -2671,51 +2958,20 @@ pub(crate) async fn setup_cmd(
         )?;
     }
 
-    let mut owner_device_pub_hex: Option<String> = None;
-    if owner_device {
-        let kp = if resumed && owner_device_key_path(&config_dir).exists() {
-            load_owner_device_key(&config_dir)?
-        } else {
-            let (pkcs8, _) = new_owner_device_key()?;
-            write_owner_device_key_file(&config_dir, &pkcs8)?;
-            load_owner_device_key(&config_dir)?
-        };
-        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-        let pub_hex = hex::encode(pub_bytes);
-        owner_device_pub_hex = Some(pub_hex);
-        let obj = Object::CredAdd {
-            cred: Credential {
-                kind: CredKind::Device,
-                key: PublicKey::ed25519(pub_bytes),
-                label: crate::display_name(),
-                held_on: Some(self_dev),
-            },
-        };
-        record_signed_object(&mut ps, &genesis_pk, sign_phrase_fn, obj.clone(), &mut inserted_count)?;
-        if matches!(ps.insert_signed(&self_declaration(obj, &kp))?, Inserted::New(_)) {
-            inserted_count += 1;
-        }
-    }
-
-    let mut passkey_hex: Option<String> = None;
-    if let Some(ref pk_hex) = add_passkey {
-        let pk_bytes = decode_p256_compressed_hex(pk_hex, "--add-passkey")?;
-        passkey_hex = Some(hex::encode(pk_bytes));
-        record_signed_object(
-            &mut ps,
-            &genesis_pk,
-            sign_phrase_fn,
-            Object::CredAdd {
-                cred: Credential {
-                    kind: CredKind::Passkey,
-                    key: PublicKey { alg: Alg::P256, key: pk_bytes.to_vec() },
-                    label: passkey_label,
-                    held_on: None,
-                },
-            },
-            &mut inserted_count,
-        )?;
-    }
+    let recorded = record_setup_keys(
+        &config_dir,
+        &mut ps,
+        &genesis_pk,
+        &sign_phrase_fn,
+        self_dev,
+        &keys,
+        resumed,
+        given_passkey,
+        &mut MacChip(&config_dir),
+        &OwnerVerifier::tunlion(),
+        !json_output,
+        &mut inserted_count,
+    )?;
 
     let expose_bindings = crate::expose::load();
     let advertised_routes = crate::l3::advertised_prefixes();
@@ -2737,7 +2993,7 @@ pub(crate) async fn setup_cmd(
         &mut inserted_count,
     )?;
 
-    if owner_device {
+    if recorded.holds_owner_key() {
         ps.update_local_settings(|ls| {
             // Owner devices default to explicit exposure (design section 3 rule 6).
             if ls.explicit_only.is_none() {
@@ -2763,10 +3019,13 @@ pub(crate) async fn setup_cmd(
             "posture": posture.as_str(),
             "grants": grant_names,
             "window_secs": window_secs,
-            "owner_device": owner_device,
-            "owner_device_key": owner_device_pub_hex,
+            "owner_device": recorded.owner_device.is_some(),
+            "owner_device_key": recorded.owner_device.map(hex::encode),
+            "touchid_key": recorded.touchid.map(hex::encode),
+            "touchid_failed": recorded.touchid_failed,
+            "no_hardware_key": keys.no_hardware.map(NoHardwareKey::code),
             "phrase_public_key": phrase_pub_hex,
-            "passkey_added": passkey_hex,
+            "passkey_added": recorded.passkey.map(hex::encode),
             "objects_inserted": inserted_count,
             "phrase_out_notice": (phrase_out.is_some() && !resumed).then_some(PHRASE_OUT_NOTICE.trim()),
             "migrated_exposed": migration.exposed,
@@ -2788,11 +3047,8 @@ pub(crate) async fn setup_cmd(
                 ui::say(&ui::paint(ui::Tone::Warn, PHRASE_OUT_NOTICE));
             }
         }
-        if let Some(ref od) = owner_device_pub_hex {
-            ui::say(&format!("  owner key added: {}", &od[..12]));
-        }
-        if let Some(ref pk) = passkey_hex {
-            ui::say(&format!("  passkey added: {}", &pk[..12]));
+        for line in setup_key_lines(&keys, &recorded) {
+            ui::say(&line);
         }
         if migration.exposed > 0 || migration.routes > 0 {
             ui::say(&format!(
@@ -5173,6 +5429,170 @@ mod tests {
         }
     }
 
+    // ---- What `tunlion setup` makes: the primary-device key ----
+
+    /// Which owner keys setup makes, over every input: this Mac's Touch ID
+    /// key (rank 2) exactly where the chip and a person to touch it are,
+    /// never a file key beside it, a file key (rank 1) only where asked and
+    /// no Touch ID key is made, and each declared by the phrase (rank 3,
+    /// above all of them) and, held here, by itself. No escalation: setup
+    /// never makes a phrase, and nothing is declared above its declarer.
+    #[test]
+    fn setup_makes_the_touchid_key_and_never_a_file_key_beside_it() {
+        use SetupKey::{GivenPasskey, OwnerKeyFile, TouchId};
+        for chip in [false, true] {
+            for person in [false, true] {
+                for primary in [false, true] {
+                    for given in [false, true] {
+                        let at = format!("chip={chip} person={person} --primary-device={primary} --add-passkey={given}");
+                        let p = setup_keys(chip, person, primary, given);
+                        let has = |k| p.keys.contains(&k);
+                        assert_eq!(has(TouchId), chip && person, "{at}");
+                        assert_eq!(has(OwnerKeyFile), primary && !(chip && person), "{at}");
+                        assert!(!(has(TouchId) && has(OwnerKeyFile)), "a file key beside the Touch ID key: {at}");
+                        assert_eq!(has(GivenPasskey), given, "{at}");
+                        let want_none = match (chip, person) {
+                            (true, true) => None,
+                            (true, false) => Some(NoHardwareKey::NoPerson),
+                            (false, _) => Some(NoHardwareKey::NoChip),
+                        };
+                        assert_eq!(p.no_hardware, want_none, "{at}");
+                        let mut seen = p.keys.clone();
+                        seen.dedup();
+                        assert_eq!(seen.len(), p.keys.len(), "a key twice: {at}");
+                        for k in &p.keys {
+                            let rank = k.kind().rank();
+                            assert_eq!(rank, if *k == OwnerKeyFile { 1 } else { 2 }, "{k:?} {at}");
+                            assert_eq!(k.declared_by().first(), Some(&Declarer::Phrase), "{k:?} {at}");
+                            assert!(CredKind::Phrase.rank() > rank, "declared above its declarer: {k:?} {at}");
+                            assert_eq!(k.declared_by().contains(&Declarer::Itself), k.held_here(), "{k:?} {at}");
+                            assert_eq!(k.held_here(), *k != GivenPasskey, "{k:?} {at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A software P-256 key standing in for the Secure Enclave: the same
+    /// signature path the helper's output goes through.
+    struct SoftChip {
+        kp: EcdsaKeyPair,
+        public: [u8; 33],
+        touches: usize,
+        cancel: bool,
+    }
+
+    impl SoftChip {
+        fn new(cancel: bool) -> SoftChip {
+            let (kp, public) = gen_p256();
+            SoftChip { kp, public, touches: 0, cancel }
+        }
+    }
+
+    impl SetupChip for SoftChip {
+        fn create(&mut self) -> Result<[u8; 33]> {
+            Ok(self.public)
+        }
+        fn sign(&mut self, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
+            self.touches += 1;
+            if self.cancel {
+                return Err(crate::policy::cancelled());
+            }
+            let public = self.public;
+            crate::touchid::signed_object_with(&public, object, verifier, &mut touchid_signer(&self.kp))
+        }
+    }
+
+    /// The owner's Mac at setup, as the fleet reset ran it (`setup
+    /// --primary-device` at a terminal): the store ends with the phrase at
+    /// rank 3 and this Mac's Touch ID key live at rank 2, held here, declared
+    /// by the phrase and by itself, after one touch; no file key exists, and
+    /// routine owner actions here are offered Touch ID. A cancelled touch
+    /// records nothing and never falls back to a file key.
+    #[test]
+    fn setup_records_the_touchid_key_at_rank_2_with_one_touch() {
+        let _cfg = crate::tests::scratch_config_dir("setup-touchid-one-touch");
+        let dir = TempDir::new("setup-touchid");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let sk = phrase.signing_key();
+        let genesis = sk.public_key();
+        let sign = |m: &[u8]| sk.sign(m).to_vec();
+        let mut chip = SoftChip::new(false);
+        let public = chip.public;
+        let plan = setup_keys(true, true, true, false);
+        let mut n = 0;
+        let rec = record_setup_keys(&dir.0, &mut ps, &genesis, &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
+            .unwrap();
+        assert_eq!(rec.touchid, Some(public), "{rec:?}");
+        assert!(rec.owner_device.is_none() && rec.touchid_failed.is_none(), "{rec:?}");
+        assert_eq!(chip.touches, 1, "one touch");
+        assert_eq!(n, 2, "the phrase's declaration and the key's own");
+
+        let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        let t = creds.iter().find(|c| c.key == key).expect("the Touch ID credential");
+        assert_eq!((t.kind, t.rank, t.live, t.label.as_str()), (CredKind::Passkey, 2, true, "Touch ID"), "{}", t.state);
+        assert_eq!(t.held_on.as_deref(), Some(device_id(&dev).as_str()));
+        let p = creds.iter().find(|c| c.kind == CredKind::Phrase).expect("the phrase");
+        assert_eq!((p.rank, p.live), (3, true));
+        assert!(!creds.iter().any(|c| c.kind == CredKind::Device), "a file key beside the Touch ID key");
+        assert!(!owner_device_key_path(&dir.0).exists(), "a key file was written");
+        assert!(touchid_key_offerable(&creds, &dev, &public), "routine owner actions are not offered Touch ID");
+        let declared_by = |signer: &PublicKey| {
+            ps.store().iter().any(|(_, s)| matches!(&s.object, Object::CredAdd { cred } if cred.key == key) && &s.signer == signer)
+        };
+        assert!(declared_by(&genesis), "not declared by the phrase");
+        assert!(declared_by(&key), "not declared by itself");
+        assert!(rec.holds_owner_key());
+        let lines = setup_key_lines(&plan, &rec).join("\n");
+        assert!(lines.contains("Touch ID key added: ") && lines.contains("(rank 2, held on this Mac"), "{lines}");
+        assert!(!lines.contains("owner key added") && !lines.contains("no hardware key"), "{lines}");
+
+        // A cancelled touch: nothing recorded, no file key instead, and setup
+        // says how to add the key.
+        let dir = TempDir::new("setup-touchid-cancel");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let sk = phrase.signing_key();
+        let sign = |m: &[u8]| sk.sign(m).to_vec();
+        let before = ps.store().len();
+        let mut chip = SoftChip::new(true);
+        let mut n = 0;
+        let rec = record_setup_keys(&dir.0, &mut ps, &sk.public_key(), &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
+            .unwrap();
+        assert!(rec.touchid.is_none() && rec.owner_device.is_none(), "{rec:?}");
+        assert!(rec.touchid_failed.as_deref().is_some_and(|w| w.contains("cancel")), "{rec:?}");
+        assert_eq!((ps.store().len(), n), (before, 0), "a cancelled touch recorded something");
+        assert!(!owner_device_key_path(&dir.0).exists());
+        let lines = setup_key_lines(&plan, &rec).join("\n");
+        assert!(lines.contains("no Touch ID key was made") && lines.contains("tunlion owner add --passkey"), "{lines}");
+    }
+
+    /// Where no Touch ID key can be made, `--primary-device` keeps its
+    /// rank-1 file key, the chip is never touched, and setup says plainly
+    /// that no hardware key was made.
+    #[test]
+    fn setup_without_a_chip_makes_the_file_key_and_says_no_hardware_key() {
+        let _cfg = crate::tests::scratch_config_dir("setup-nochip-file-key");
+        let dir = TempDir::new("setup-nochip");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let sk = phrase.signing_key();
+        let sign = |m: &[u8]| sk.sign(m).to_vec();
+        let mut chip = SoftChip::new(false);
+        let plan = setup_keys(false, true, true, false);
+        let mut n = 0;
+        let rec = record_setup_keys(&dir.0, &mut ps, &sk.public_key(), &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
+            .unwrap();
+        assert_eq!(chip.touches, 0);
+        let file = rec.owner_device.expect("the file key");
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        let c = creds.iter().find(|c| c.key == PublicKey::ed25519(file)).unwrap();
+        assert_eq!((c.kind, c.rank, c.live), (CredKind::Device, 1, true));
+        assert!(!creds.iter().any(|c| c.kind == CredKind::Passkey));
+        let lines = setup_key_lines(&plan, &rec).join("\n");
+        assert!(lines.contains("no hardware key was made") && lines.contains("(rank 1, a file on this device)"), "{lines}");
+    }
+
     /// The assertion is built and verified with the verifier every device
     /// runs; a signature from another key is refused; a cancel signs nothing.
     #[test]
@@ -5459,6 +5879,36 @@ mod tests {
 
     /// A run that cannot finish must not create a sealed key: the relying
     /// party is fixed at creation and the add needs the phrase.
+    /// `pending confirm --json` from the desktop window (no terminal, no
+    /// `--yes`) takes the owner unlock instead of refusing for want of
+    /// `--yes`; on a device whose only owner key is the rank-1 file, the
+    /// unlock refuses and signs nothing: the file key is never unlocked into
+    /// a rank-2 confirmation. The queue and the store stay as they were.
+    #[tokio::test]
+    async fn pending_confirm_unattended_unlocks_rank_2_only_never_the_file_key() {
+        let _cfg = crate::tests::scratch_config_dir("confirm-unlock-rank2");
+        let dir = TempDir::new("confirm-unlock");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let file = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        assert!(creds.iter().any(|c| c.live && c.rank == 1 && c.key == PublicKey::ed25519(file)), "a live rank-1 file key here");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        ps.mark_setup_complete_and_activate(&dev).unwrap();
+        let before = ps.store().len();
+        drop(ps);
+        let entry = build_pending_entry(&Object::Enrol { device: [5u8; 32], until: None, name: Some("box".into()) }, dev, Some("laptop".into())).unwrap();
+        save_pending_entries(&dir.0, std::slice::from_ref(&entry)).unwrap();
+        let plan = build_batch_plan(std::slice::from_ref(&entry), &dev).unwrap();
+
+        let e = crate::owner_ceremony::confirm_queue(&dir.0, &plan, &OwnerAuthArgs::default(), &OwnerVerifier::tunlion(), false, false, dev)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains(OWNER_UNLOCK_NEEDED), "{e:#}");
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        assert_eq!(ps.store().len(), before, "the file key signed a confirmation");
+        assert_eq!(load_pending_entries(&dir.0).unwrap().len(), 1, "the queue changed");
+    }
+
     #[tokio::test]
     async fn a_touchid_key_refuses_a_custom_relying_party_before_creating_one() {
         let dir = TempDir::new("touchid-rp");

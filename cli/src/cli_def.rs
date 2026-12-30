@@ -213,9 +213,9 @@ pub(crate) struct Cli {
     /// leave the background service off, as a script would. On grant, revoke,
     /// never, freeze, unfreeze and remove with owner proof, skipping the prompt
     /// queues the change for `pending confirm`: it is never signed without a
-    /// person. On freeze and remove, `--json` without `--yes` asks for the
-    /// owner unlock (phone, then Touch ID or the OS password) and refuses
-    /// without one.
+    /// person. On freeze, remove and pending confirm, `--json` without `--yes`
+    /// asks for the owner unlock (phone, then Touch ID or the OS password) and
+    /// refuses without one; it never uses an owner key in a file.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]
@@ -226,6 +226,9 @@ pub(crate) struct Cli {
 pub(crate) enum Cmd {
     // ── Start ───────────────────────────────────────────────────────
     /// Create your mesh access root, initial credentials, and sharing posture.
+    ///
+    /// On a Mac with Touch ID, at a terminal, it also makes this Mac's Touch ID
+    /// key (rank 2, one touch), declared by the new recovery phrase.
     ///
     /// Never stores the recovery phrase on disk. Without a terminal it asks
     /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file -`
@@ -238,7 +241,10 @@ pub(crate) enum Cmd {
         /// Optional device display name to record for this machine.
         #[arg(long)]
         name: Option<String>,
-        /// Also add a rank-1 owner key held on this device.
+        /// Make this a primary device: it holds an owner key. On a Mac with
+        /// Touch ID, at a terminal, that is its Touch ID key (rank 2), made
+        /// with or without this flag, and no key file. Elsewhere, a rank-1
+        /// owner key in a file.
         #[arg(long = "primary-device")]
         owner_device: bool,
         /// Fail-closed window for outside peers in seconds (default: 86400).

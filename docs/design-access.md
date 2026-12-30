@@ -257,6 +257,21 @@ because adding a credential is a credential add) and records the key's own
 declaration with one touch. After that, every routine owner action on that Mac
 asks "Confirm with Touch ID? [Y/n]" before the owner key and the phrase.
 
+`tunlion setup` at a terminal on such a Mac makes it in the same ceremony,
+while the new phrase is in hand: the phrase declares it (rank 2, held on the
+Mac) and the key declares itself with the one touch, so no phrase is typed
+again. Setup makes no owner key file beside it, with or without
+`--primary-device`: a file is what malware or a backup copies. Where no
+Touch ID key can be made (Linux, a Mac without the helper) or nobody is at the
+terminal to touch it, setup says that no hardware key was made, and
+`--primary-device` there adds a rank-1 owner key in a file. A cancelled touch
+finishes setup without the key, never with a weaker one instead
+(`owner add --passkey` adds it later).
+
+`pending confirm` with `--json` and no `--yes` (the desktop window) takes the
+same owner unlock as `freeze` and `remove`: the phone, then the Touch ID key.
+It signs only with a rank-2 key; an owner key in a file never confirms there.
+
 The assertion is WebAuthn-shaped, so every device verifies it with the same
 verifier as a real passkey. Three honest notes:
 
