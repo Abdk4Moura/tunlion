@@ -22,6 +22,8 @@
 //       (no session card stuck connecting, no stale terminal, the code box
 //       one click away) and the host ends the session, saying why, instead
 //       of holding it (temporary access has no reconnect)
+//   R2  the guest R1 reloaded lands on Home told "Your temporary session
+//       ended" with the code box ready, not on an empty Devices screen
 //
 //   TUNLION_BIN=... node frontend/tests/browser-e2e.spec.cjs
 //   BE_OUT=<dir> keeps screenshots, logs and results.json there.
@@ -369,6 +371,22 @@ async function typeLine(page, line) {
     const before = await waitFor(async () => (await termText(page)).split('\n').some((l) => l.trim() === 'ok'), 15000);
     const t0 = Date.now();
     await page.reload({ waitUntil: 'domcontentloaded' });
+    // R2: where the reloaded guest lands, before anything is clicked. The
+    // reload ended the session, so the guest is told so with the code box
+    // ready, not sent to an empty Devices screen.
+    const landing = async () => {
+      const notice = await page.getByTestId('temporary-ended-notice').first().isVisible().catch(() => false);
+      const codeBox = await page.getByPlaceholder('WORDS-AND-NUMBER').first().isVisible().catch(() => false);
+      const empty = /No devices yet/.test(await page.evaluate(() => document.body.innerText).catch(() => ''));
+      return { notice, codeBox, empty };
+    };
+    const landed = await waitFor(async () => { const l = await landing(); return l.notice || l.empty ? l : null; }, 15000)
+      || await landing();
+    const noticeText = landed.notice ? (await page.getByTestId('temporary-ended-notice').first().innerText()).trim() : '';
+    await page.screenshot({ path: path.join(OUT, 'r2-landing.png') });
+    record('R2 a guest whose session ended by reload is told so, with the code box ready',
+      landed.notice && landed.codeBox && !landed.empty && /Your temporary session ended/.test(noticeText),
+      `notice ${landed.notice} ${JSON.stringify(noticeText)}; code box ${landed.codeBox}; "No devices yet" shown ${landed.empty}`);
     // Settled: the session card came back live, or ended with a reason, or
     // the tab is a fresh page with no card and no terminal left over (a
     // returning visitor lands on Devices) whose code box is one click away.

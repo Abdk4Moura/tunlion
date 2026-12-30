@@ -22,6 +22,7 @@ import { deviceRowKey, devicesDedupe } from '../lib/devices.js'
 import { oneRowPerDevice } from '../net/app/peerRows.js'
 import { secondsLeft, durationLabel } from '../net/app/temporaryAccess.js'
 import { codeFeedback } from './codeFeedback.js'
+import { landingFromStorage, TEMPORARY_KEY } from './landing.js'
 import { telemetryEnabled, setTelemetryEnabled } from '../lib/tel.js'
 
 // Relay honesty (transport-resilience P1, §3.5). Relay (TURN) is still
@@ -847,13 +848,16 @@ export default function Tunlion(props) {
 
   const isDeepLink = !!initialCode || state.scope === 'link'
   const [toast, showToast] = useToast()
-  const [screen, setScreen] = useState(() => {
-    try {
-      return !isDeepLink && localStorage.getItem('tunlion.connected') === '1' ? 'devices' : 'home'
-    } catch {
-      return 'home'
-    }
+  // Where this visit starts, decided once at mount (see landing.js).
+  const [landed] = useState(() => {
+    let storage = null
+    try { storage = localStorage } catch {}
+    return landingFromStorage(storage, { deepLink: isDeepLink, knownDevices: knownDevices.length })
   })
+  const [screen, setScreen] = useState(landed.screen)
+  // A temporary session that ran here and is gone: said once on Home, until
+  // a new code is entered.
+  const [temporaryEndedNotice, setTemporaryEndedNotice] = useState(landed.notice === 'temporary-ended')
 
   useEffect(() => {
     if (isDeepLink) setScreen('home')
@@ -1181,6 +1185,27 @@ export default function Tunlion(props) {
     }
   }, [readyPeers.length, state.pairStatus])
 
+  // A temporary session leaves nothing behind but this mark, so the next visit
+  // can say it ended. Remembering a device makes the mark moot.
+  useEffect(() => {
+    try {
+      if (knownDevices.length > 0 || state.pairStatus === 'paired') localStorage.removeItem(TEMPORARY_KEY)
+      else if (state.temporaryAccess) localStorage.setItem(TEMPORARY_KEY, '1')
+    } catch {}
+  }, [!!state.temporaryAccess, knownDevices.length, state.pairStatus])
+  useEffect(() => {
+    if (state.temporaryAccess || state.pairStatus) setTemporaryEndedNotice(false)
+  }, [!!state.temporaryAccess, state.pairStatus])
+
+  const temporaryEndedLine = temporaryEndedNotice && !state.temporaryAccess ? (
+    <div role="status" data-testid="temporary-ended-notice" style={{
+      padding: '12px 14px', borderRadius: 10, border: '1px solid ' + T.rule, background: T.soft,
+      fontSize: 14.5, lineHeight: 1.5,
+    }}>
+      Your temporary session ended. Ask for a new code to connect again.
+    </div>
+  ) : null
+
   const temporaryCard = state.temporaryAccess ? (
     <TemporaryAccessCard access={state.temporaryAccess}
       peer={peers.find((p) => p.id === state.temporaryAccess.peerId) || null}
@@ -1190,6 +1215,7 @@ export default function Tunlion(props) {
 
   const codeEntryBlock = (
     <div style={{ display: 'grid', gap: 12 }}>
+      {temporaryEndedLine}
       {temporaryCard}
       {scope === 'code' && state.roomCode
         ? <CodeCard code={state.roomCode} onDone={onUseAutoRoom || (() => {})} T={T} narrow={narrow} toast={showToast} />
