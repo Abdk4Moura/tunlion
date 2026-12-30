@@ -1597,6 +1597,41 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// The highest rank of the OWNER credentials that sign a live route grant
+    /// on `t` from `s` containing the whole of `prefix`; 0 when there is none.
+    ///
+    /// Asked by `s` before it installs a route `t` advertised. Unlike
+    /// [`Engine::route_prefix_allowed`] a grant `t` signed with its own device
+    /// key does not count: `t` is the device whose claim ("I can reach this
+    /// prefix") is unprovable from its key, so its own signature over that
+    /// claim proves nothing to `s`. Only an owner credential does, and its
+    /// rank is returned so the receiver can ask more of an exit route.
+    /// Whenever this is above 0, `route_prefix_allowed` holds too.
+    pub fn route_prefix_rank(&self, t: &str, s: &str, prefix: Prefix) -> u8 {
+        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
+            return 0;
+        }
+        self.objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Grant(g)
+                    if matches!(&g.verb, GrantVerb::Route(p) if p.len <= prefix.len && p.contains(prefix.addr))
+                        && matches!(g.signer, Signer::Credential(_))
+                        && self.grantee_matches(&g.from, s)
+                        && self.to_matches(&g.target, t, None)
+                        && self.signer_may(&g.signer, t)
+                        && self.intro_held(g)
+                        && !self.is_revoked(g)
+                        && self.grant_end(g, t, s) > self.now =>
+                {
+                    Some(self.rank_live(&g.signer))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The filter's question for a new packet to one of `t`'s own addresses.
     pub fn port_allowed(&self, t: &str, s: &str, port: u16) -> (bool, Reason) {
         self.decide(t, s, &Ask::Connect(self.service_on(t, port)))

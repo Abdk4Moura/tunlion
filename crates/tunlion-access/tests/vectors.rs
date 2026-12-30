@@ -405,6 +405,11 @@ fn every_route_prefix_row_matches_the_model() {
         if got != r["allowed"].as_bool().unwrap() {
             failures.push(format!("row {i} {} via {} for {}: got {got}", prefix, st(&r["via"]), st(&r["subject"])));
         }
+        // What a receiver installs on (an owner-signed grant's rank) is never
+        // more than a route grant the model allows.
+        if e.route_prefix_rank(&st(&r["via"]), &st(&r["subject"]), prefix) > 0 && !got {
+            failures.push(format!("row {i} {} via {} for {}: an owner rank without a route grant", prefix, st(&r["via"]), st(&r["subject"])));
+        }
         allowed += usize::from(got);
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
