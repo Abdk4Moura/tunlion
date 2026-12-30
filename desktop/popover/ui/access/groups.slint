@@ -4,7 +4,7 @@
 // owner proof show where they apply, each with Discard and Confirm: a create
 // above the groups (in the form when its name is typed again), the others in
 // their group's view.
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList, TextField, Choice } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList, TextField, Choice, FocusVisible } from "@tunlion";
 import { Access } from "model.slint";
 import { RuleLine, SaidLine, Hairline, ChangeBox, WaitingLine } from "parts.slint";
 
@@ -36,11 +36,15 @@ component Tabs inherits HorizontalLayout {
         ta := TouchArea {
             mouse-cursor: pointer;
             clicked => {
+                FocusVisible.pointer();
                 fs.focus();
                 Access.pick-group(i);
             }
         }
         fs := FocusScope {
+            focus-changed-event(why) => {
+                FocusVisible.moved(why);
+            }
             focus-on-click: false;
             key-pressed(e) => {
                 if (e.text == " " || e.text == "\n") {
@@ -58,7 +62,7 @@ component Tabs inherits HorizontalLayout {
                 reject
             }
         }
-        if fs.has-focus: Rectangle {
+        if FocusVisible.shown(fs.has-focus): Rectangle {
             x: -3px;
             y: -3px;
             width: parent.width + 6px;
@@ -100,11 +104,15 @@ component MemberName inherits Rectangle {
         x: 0;
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             Access.open-device(root.name);
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") {
@@ -114,7 +122,7 @@ component MemberName inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: Rectangle {
+    if FocusVisible.shown(fs.has-focus): Rectangle {
         x: -3px;
         y: (parent.height - t.preferred-height) / 2 - 3px;
         width: t.preferred-width + 6px;

@@ -6,7 +6,7 @@
 // Pages are under `if`: built when shown, dropped when left.
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
-import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard, FocusVisible } from "@tunlion";
 import { Access, RuleRow, OtherRow, MemberRow, WaitRow } from "access/model.slint";
 import { RulesPage } from "access/rules.slint";
 import { GroupsPage } from "access/groups.slint";
@@ -361,11 +361,15 @@ component DeviceRow inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.clicked();
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") {
@@ -375,7 +379,7 @@ component DeviceRow inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: Rectangle {
+    if FocusVisible.shown(fs.has-focus): Rectangle {
         x: -3px;
         y: -3px;
         width: parent.width + 6px;
@@ -425,10 +429,13 @@ component Segments inherits HorizontalLayout {
     Rectangle {
         width: seg.preferred-width;
         border-width: 1px;
-        border-color: fs.has-focus ? Theme.ink : Theme.rule;
+        border-color: FocusVisible.shown(fs.has-focus) ? Theme.ink : Theme.rule;
         border-radius: Radius.control;
         accessible-role: none;
         fs := FocusScope {
+            focus-changed-event(why) => {
+                FocusVisible.moved(why);
+            }
             key-pressed(e) => {
                 if (e.text == Key.LeftArrow && root.picked > 0) {
                     root.picked -= 1;
@@ -465,6 +472,7 @@ component Segments inherits HorizontalLayout {
                 }
                 TouchArea {
                     clicked => {
+                        FocusVisible.pointer();
                         fs.focus();
                         root.picked = i;
                     }
@@ -664,7 +672,7 @@ component CopyLine inherits Rectangle {
     property <bool> copied;
     min-height: Control.item-height;
     border-radius: Radius.control;
-    background: ta.has-hover || fs.has-focus ? Theme.soft : transparent;
+    background: ta.has-hover || FocusVisible.shown(fs.has-focus) ? Theme.soft : transparent;
     accessible-role: button;
     accessible-label: "Copy " + fact.label + ", " + fact.value;
     accessible-action-default => {
@@ -708,18 +716,22 @@ component CopyLine inherits Rectangle {
             font-size: TypeSize.small;
             color: root.copied ? Theme.ok : Theme.sub;
             vertical-alignment: center;
-            opacity: root.copied || ta.has-hover || fs.has-focus ? 1 : 0;
+            opacity: root.copied || ta.has-hover || FocusVisible.shown(fs.has-focus) ? 1 : 0;
             accessible-role: none;
         }
     }
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.press();
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") {
@@ -729,7 +741,7 @@ component CopyLine inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: Rectangle {
+    if FocusVisible.shown(fs.has-focus): Rectangle {
         border-radius: Radius.control;
         border-width: Control.ring;
         border-color: Theme.ink;
@@ -1467,6 +1479,11 @@ export component AppWindow inherits Window {
     property <[string]> what-labels: ["Send files", "Folders", "Shell", "A service…"];
 
     keys := FocusScope {
+        // Every key in the window passes here first: is the keyboard in use.
+        capture-key-pressed(e) => {
+            FocusVisible.key(e);
+            reject
+        }
         key-pressed(e) => {
             if (e.modifiers.control || e.modifiers.meta) {
                 if (e.text == ",") {

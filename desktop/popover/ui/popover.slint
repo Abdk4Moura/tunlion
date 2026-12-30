@@ -2,7 +2,7 @@
 // clicked one marked, a length select, Decline then Accept, Details, the
 // confirmation line, and a footer that opens the app's windows. Its tokens
 // and components are desktop/ui-slint's (`@tunlion`).
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Icons, Mark, Motion, Words, Row, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Icons, Mark, Motion, Words, Row, SectionLabel, StatusDot, AskRow, AskCard, FocusVisible } from "@tunlion";
 
 // Rust reaches the theme (headless renders force light or dark) through
 // this file.
@@ -127,6 +127,11 @@ export component Popover inherits Window {
     default-font-size: TypeSize.body;
 
     keys := FocusScope {
+        // Every key in the popover passes here first: is the keyboard in use.
+        capture-key-pressed(e) => {
+            FocusVisible.key(e);
+            reject
+        }
         key-pressed(e) => {
             if (e.text == Key.Escape) {
                 root.dismiss();

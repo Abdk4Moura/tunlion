@@ -3,7 +3,7 @@
 // Return picks and opens the next blank. Under it, the effect from
 // `--preview --json` (who gains, who loses) before Save; Save asks for the
 // owner proof once.
-import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Words, Mark, Icon, Icons, Choice, TextField } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Words, Mark, Icon, Icons, Choice, TextField, FocusVisible } from "@tunlion";
 import { Access } from "model.slint";
 
 // A letter, digit or pattern mark: typed on a slot, it opens the slot's
@@ -44,7 +44,7 @@ component Slot inherits VerticalLayout {
         min-width: row.preferred-width;
         border-radius: Radius.control;
         border-width: 1px;
-        border-color: fs.has-focus || root.open ? Theme.ink : root.warn ? Theme.bad : Theme.rule;
+        border-color: FocusVisible.shown(fs.has-focus) || root.open ? Theme.ink : root.warn ? Theme.bad : Theme.rule;
         background: root.open ? Theme.soft : ta.has-hover ? Theme.soft : Theme.surf;
         accessible-role: button;
         accessible-label: root.name + ": " + (root.blank ? "not chosen" : root.word);
@@ -76,11 +76,15 @@ component Slot inherits VerticalLayout {
         ta := TouchArea {
             mouse-cursor: pointer;
             clicked => {
+                FocusVisible.pointer();
                 fs.focus();
                 root.activate();
             }
         }
         fs := FocusScope {
+            focus-changed-event(why) => {
+                FocusVisible.moved(why);
+            }
             focus-on-click: false;
             key-pressed(e) => {
                 if (e.text == " " || e.text == Key.Return || e.text == Key.DownArrow) {
