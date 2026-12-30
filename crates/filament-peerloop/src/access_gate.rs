@@ -829,6 +829,15 @@ pub fn authenticated_key(resolved: bool, bound: bool, device: Option<DeviceKey>)
     if resolved && bound { device } else { None }
 }
 
+/// `cidr` as the network it names (host bits cleared), or `None`. The one
+/// reading of a CIDR for both the route grant check below and the subnet
+/// route decision (`mesh::route::decide_route`), so it is built whether or
+/// not the `mesh` feature is: an access decision must not change with it.
+pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
+    let norm = filament_cap::capability::normalize_cidr(cidr).ok()?;
+    norm.parse().ok()
+}
+
 /// May this device route all of `cidr` through `via`, the device that
 /// advertised it? A route grant on `via` from this device must contain it.
 /// Pure over a store snapshot.
@@ -840,7 +849,7 @@ pub fn route_rank_in(
     cidr: &str,
     clock_now: u64,
 ) -> u8 {
-    let Some(prefix) = crate::mesh::route::parse_prefix(cidr) else { return 0 };
+    let Some(prefix) = parse_prefix(cidr) else { return 0 };
     let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return 0 };
     let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = b.engine(now);

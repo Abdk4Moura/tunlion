@@ -28,6 +28,11 @@
 
 use tunlion_access::Prefix;
 
+// Prefix parsing is an access input, built with or without `mesh`: the route
+// decision here and the route grant check (`access_gate::route_rank_in`) read
+// a CIDR through the one function.
+use crate::access_gate::parse_prefix;
+
 /// Why a prefix is not installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteRefusal {
@@ -92,12 +97,6 @@ pub fn is_exit(p: &Prefix) -> bool {
 /// Do two prefixes share any address? Family-aware.
 pub fn overlaps(a: &Prefix, b: &Prefix) -> bool {
     a.contains(b.addr) || b.contains(a.addr)
-}
-
-/// `cidr` as the network it names (host bits cleared), or `None`.
-pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
-    let norm = filament_cap::capability::normalize_cidr(cidr).ok()?;
-    norm.parse().ok()
 }
 
 /// THE decision: install `cidr` via the peer that advertised it, or refuse.
