@@ -3,7 +3,8 @@
   "bundle": {
     "externalBin": [
       "binaries/tunlion",
-      "binaries/tunlion-touchid"
+      "binaries/tunlion-touchid",
+      "binaries/tunlion-popover"
     ],
     "macOS": {
       "files": {

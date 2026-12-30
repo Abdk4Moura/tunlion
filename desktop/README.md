@@ -373,12 +373,26 @@ one before the app can show them.
     it got no menu-bar item on macOS 26: the menu bar refused its
     status-item scene and AppKit asked again every second. It shows as
     "tunlion" in System Settings > Menu Bar.
+  - **One Dock tile, only with a window open:** the main app is an
+    `LSUIElement` bundle (`src-tauri/Info.plist`), and the popover and the
+    app window (`tunlion-popover`) run from its `Contents/MacOS`, never from
+    the tray helper. The window turns itself into a regular app while it is
+    open, so the Dock shows one tile, "tunlion" with the app icon, for
+    `com.autumated.tunlion.desktop`. Clicking it, or opening tunlion.app
+    again, brings the window forward. Quit on it closes the window; the
+    tray keeps running (its menu has the Quit that ends tunlion). The
+    launcher, the popover and the updater have no tile.
   - **Start at login** is the LaunchAgent
     `~/Library/LaunchAgents/com.autumated.tunlion.desktop.plist`, which runs
     the tray helper. The agent from earlier versions (label `tunlion`) is
-    replaced on the first start after an upgrade.
+    replaced on the first start after an upgrade. On every start, a login
+    item that is on but runs another copy is rewritten for the running copy
+    (on Linux and Windows too); a translocated copy is never recorded.
   - CI checks the item on the runner's real menu bar
-    (`scripts/macos-tray-check.sh`): created once, and no scene errors.
+    (`scripts/macos-tray-check.sh`): created once, and no scene errors. It
+    checks the Dock (`scripts/macos-dock-check.sh`, with `lsappinfo`):
+    exactly one Foreground tunlion app, the main bundle's, while the window
+    is open, none after, and a stale login item rewritten.
 - **Linux**: an indicator menu with text items and submenus only. Send
   opens a small window; Make a code opens the app window's sheet.
   - **No tray host:** where no StatusNotifierWatcher is on the session bus

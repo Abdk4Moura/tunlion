@@ -66,14 +66,19 @@ pub struct Hooks {
 /// Select the winit backend with the software renderer. Call once, before
 /// any window. The popover is an accessory: no Dock icon or menu bar of its
 /// own on macOS, no taskbar button on Windows. The app window (`popover`
-/// false) is a normal app's window, found with Cmd-Tab or the taskbar.
+/// false) is a normal app's window, found with Cmd-Tab or the taskbar. On
+/// macOS both run from the main bundle's Contents/MacOS (an LSUIElement
+/// bundle, common::popover_exe), so the window's one Dock tile is the app's
+/// own, "tunlion": clicking it brings the window forward, and Quit on it
+/// closes the window (the tray, with its own Quit, keeps running).
 pub fn init_backend(popover: bool) -> Result<(), slint::PlatformError> {
     #[allow(unused_mut)]
     let mut b = winit::event_loop::EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        b.with_activation_policy(if popover { ActivationPolicy::Accessory } else { ActivationPolicy::Regular });
+        let role = if popover { common::Role::Popover } else { common::Role::Window };
+        b.with_activation_policy(if common::shows_in_dock(role) { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
     }
     slint::BackendSelector::new()
         .backend_name("winit-software".into())
