@@ -71,7 +71,7 @@ pub use records::{
     principal_revoked, record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
-    record_cert, record_facts, record_held_name, recorded_overlays, release_removed_label, RecordFacts, record_key, record_key_hex, record_label, record_user_key_hex, set_record_key, set_record_label, LABEL_FIELD,
+    record_cert, record_facts, record_held_name, recorded_overlays, release_removed_record, RecordFacts, record_key, record_key_hex, record_label, record_user_key_hex, set_record_key, set_record_label, LABEL_FIELD,
 };
 
 /// The device store's file name, relative to the root.
@@ -1361,6 +1361,21 @@ impl DeviceStore {
         keys.into_iter().filter(|k| read(k) == crate::access_store::Standing::Removed).collect()
     }
 
+    /// Drop the leftover record of `key` when the owner removed that device
+    /// (`records::release_removed_record`); true when one went. The standing
+    /// is asked before the devices lock, as the mesh is (`with_devices_mut`).
+    pub fn devices_release_removed(&self, key: &[u8; 32], now: u64) -> Result<bool> {
+        let removed = self.removed_record_keys_where(now, |r| record_key(r).as_ref() == Some(key));
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        self.with_devices_mut(|arr| {
+            let before = arr.len();
+            records::release_removed_record(arr, key, &removed);
+            Ok(arr.len() != before)
+        })
+    }
+
     /// The access store opened once, as a function of a key: for the readers
     /// that ask about several devices. `None` when this device holds none.
     fn mesh_reader(&self, now: u64) -> Option<impl Fn(&[u8; 32]) -> crate::access_store::Standing> {
@@ -1789,18 +1804,7 @@ impl DeviceStore {
     ) -> Result<String> {
         let clean = sanitize_device_name(name);
         let name = clean.as_str();
-        // A removed device's leftover record holds no name (ONE NAME RULE,
-        // `record_held_name`): the device recorded under that name now gets a
-        // record of its own, not the removed one's rewritten. Asked only of a
-        // record under this name bound to another key than the one written
-        // (a device's own record rewritten never opens the access store), and
-        // before the lock, as the mesh is (see `with_devices_mut`).
-        let incoming = cert.map(|c| c.device_pub);
-        let removed = self.removed_record_keys_where(now_secs(), |r| {
-            record_label(r) == Some(name) && record_key(r).is_some_and(|k| Some(k) != incoming)
-        });
         self.with_devices_mut(|arr| {
-            records::release_removed_label(arr, name, &removed);
             refuse_unowned_rewrite(arr, name, secret, cert, allow_reanchor)?;
             let final_name = upsert_peer_record(
                 arr,

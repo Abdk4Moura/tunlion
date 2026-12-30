@@ -1908,6 +1908,9 @@ async fn pair_with_purpose(
                         if issued_mesh_enrol.is_some() {
                             peer_identity_cert = None;
                         }
+                        // A removed device's leftover record holds no name:
+                        // the device this ceremony records under it gets its own.
+                        crate::device_names::release_removed_name(&n).context("release a removed device's record")?;
                         if peer_identity_cert.is_none() {
                             ui::debug("pair: completing without the peer's certificate");
                             if issued_mesh_enrol.is_none() {

@@ -323,6 +323,20 @@ pub(crate) fn taken_names_here() -> std::collections::HashMap<[u8; 32], String> 
     taken
 }
 
+/// Before a device is recorded under `name`: the leftover record of a
+/// removed device that still goes by it is dropped, as it holds no name
+/// ([`filament_peerloop::recv::store::record_held_name`]). The record is
+/// found by its address ([`record_in`]) and dropped by its key. Without this
+/// the new device's pair secret was written onto the removed device's record
+/// and binding its own key to it was refused.
+pub(crate) fn release_removed_name(name: &str) -> anyhow::Result<()> {
+    let store = crate::devices_store::store();
+    let records = store.devices_snapshot()?;
+    let Some(key) = record_in(&records, &DeviceAddr::new(name)).and_then(record_key) else { return Ok(()) };
+    store.devices_release_removed(&key, crate::identity::now_secs())?;
+    Ok(())
+}
+
 /// Add the name every record holds ([`filament_peerloop::recv::store::record_held_name`]),
 /// under the key it is bound to, to `taken`; a key the access store already
 /// names keeps that name, and a key in `removed` holds none. Pure.

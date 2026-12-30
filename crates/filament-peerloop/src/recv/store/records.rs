@@ -658,22 +658,25 @@ pub fn set_record_key(record: &mut Value, key: &[u8; 32]) {
 /// its key's standing in the access store): a removed device's leftover
 /// record keeps its label but holds no name, so a device that joins under
 /// that name keeps it. None for a record bound to no key. The one answer for
-/// whether a record's label is taken, read by the naming of a new device and
-/// by the write that records it ([`release_removed_label`]). Pure.
+/// whether a record's label is taken, read by the naming of a new device
+/// (`device_names::taken_names_here`). Pure.
 pub fn record_held_name<'a>(record: &'a Value, removed: &std::collections::HashSet<[u8; 32]>) -> Option<([u8; 32], &'a str)> {
     let key = record_key(record)?;
     let label = record_label(record)?;
     (!removed.contains(&key)).then_some((key, label))
 }
 
-/// Let go of `name` where only a removed device's leftover record holds it
-/// ([`record_held_name`]): that record goes, so the record written under the
-/// name next is the joining device's own and not the removed one's rewritten.
-/// The removed key stays refused by the owner's signed `Remove`, which the
-/// record never carried. A record bound to no key, or to a key in good
-/// standing, is kept. Pure.
-pub fn release_removed_label(arr: &mut Vec<Value>, name: &str, removed: &std::collections::HashSet<[u8; 32]>) {
-    arr.retain(|r| record_label(r) != Some(name) || record_key(r).is_none() || record_held_name(r, removed).is_some());
+/// Drop the leftover record bound to `key`, a device the owner removed
+/// (`removed`): it holds no name ([`record_held_name`]), so the device
+/// recorded under its old label next gets a record of its own instead of the
+/// removed one's being rewritten. The removed key stays refused by the
+/// owner's signed `Remove`, which the record never carried. A key in good
+/// standing keeps its record. Found by key: the caller found the record by
+/// its address. Pure.
+pub fn release_removed_record(arr: &mut Vec<Value>, key: &[u8; 32], removed: &std::collections::HashSet<[u8; 32]>) {
+    if removed.contains(key) {
+        arr.retain(|r| record_key(r).as_ref() != Some(key));
+    }
 }
 
 /// Bind the record `name`, stored with `secret` by an enrolling ceremony, to
@@ -721,15 +724,15 @@ mod bind_enrolled_key_tests {
         assert_eq!(record_held_name(&old, &Default::default()), Some((gone, "dev-c")));
         assert_eq!(record_held_name(&json!({"label": "dev-c"}), &removed), None, "an unbound record names no key");
         let mut arr = vec![old, json!({"label": "dev-d", "deviceKey": hex::encode(live)}), json!({"label": "dev-e", "secret": "s0"})];
-        release_removed_label(&mut arr, "dev-c", &removed);
-        assert!(arr.iter().all(|r| record_label(r) != Some("dev-c")), "{arr:?}");
+        // A live device's record is kept.
+        let before = arr.clone();
+        release_removed_record(&mut arr, &live, &removed);
+        assert_eq!(arr, before);
+        release_removed_record(&mut arr, &gone, &removed);
+        assert_eq!(arr.len(), 2, "{arr:?}");
+        assert!(arr.iter().all(|r| record_key(r) != Some(gone)), "{arr:?}");
         upsert_peer_record(&mut arr, "dev-c", Some("s1"), None, None, None, None, None);
         bind_enrolled_key(&mut arr, "dev-c", "s1", &new).unwrap();
-        // A live device and an unbound record keep their labels.
-        let before = arr.clone();
-        release_removed_label(&mut arr, "dev-d", &removed);
-        release_removed_label(&mut arr, "dev-e", &removed);
-        assert_eq!(arr, before);
     }
 
     #[test]
