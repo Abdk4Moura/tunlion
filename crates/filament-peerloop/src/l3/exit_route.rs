@@ -53,19 +53,39 @@ pub fn is_default_route(net: IpAddr, len: u8) -> bool {
     len == 0 && net.is_unspecified()
 }
 
-/// The routes a VPN interface carries: the mesh's own addresses, and with an
-/// exit node selected both default routes. Android installs this list on its
-/// VpnService interface, so selecting an exit node adds `0.0.0.0/0` and `::/0`
-/// and clearing it removes them anywhere else.
-pub fn vpn_routes(exit_node: bool) -> Vec<String> {
+/// THE answer to "may this peer be the exit node": the default routes
+/// installed through it, from the prefixes the route table holds for it
+/// ([`super::L3::installed_routes`]). Every prefix there was decided by
+/// `mesh::route::decide_route` (a default route needs an owner grant signed
+/// at rank 2 or more, on a prefix the peer itself advertised) and applied by
+/// `L3::set_peer_subnets`; a revoke, an expiry, a withdrawn advertisement or
+/// a lost link takes it out of the table. Empty: it may not be the exit node.
+/// IPv4 first, each once.
+pub fn exit_defaults(installed: &[(IpAddr, u8)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for want in ["0.0.0.0/0", "::/0"] {
+        let hit = installed.iter().any(|(net, len)| {
+            is_default_route(*net, *len) && net.is_ipv4() == want.starts_with("0.")
+        });
+        if hit {
+            out.push(want.to_string());
+        }
+    }
+    out
+}
+
+/// The routes a VPN interface carries: the mesh's own addresses, plus the
+/// default routes installed through the chosen exit node ([`exit_defaults`]
+/// of `through_exit`, the prefixes installed via that peer). Android installs
+/// this list on its VpnService interface; a default route no decision
+/// installed would capture traffic the tunnel then drops, so none is added
+/// for a peer that may not be the exit node.
+pub fn vpn_routes(through_exit: &[(IpAddr, u8)]) -> Vec<String> {
     let mut routes = vec![
         filament_overlay::prefix_cidr(),
         filament_overlay::prefix_v4_cidr(),
     ];
-    if exit_node {
-        routes.push("0.0.0.0/0".to_string());
-        routes.push("::/0".to_string());
-    }
+    routes.extend(exit_defaults(through_exit));
     routes
 }
 
@@ -204,15 +224,43 @@ mod tests {
 
     #[test]
     fn a_vpn_interface_carries_only_the_mesh_until_an_exit_node_is_chosen() {
-        let mesh = vpn_routes(false);
+        let mesh = vpn_routes(&[]);
         assert_eq!(mesh, vec![filament_overlay::prefix_cidr(), filament_overlay::prefix_v4_cidr()]);
         assert!(!mesh.iter().any(|r| is_default_route(
             r.split('/').next().unwrap().parse().unwrap(),
             r.split('/').nth(1).unwrap().parse().unwrap(),
         )));
-        let exit = vpn_routes(true);
+        let both = [("0.0.0.0".parse().unwrap(), 0), ("::".parse().unwrap(), 0)];
+        let exit = vpn_routes(&both);
         assert!(exit.contains(&"0.0.0.0/0".to_string()));
         assert!(exit.contains(&"::/0".to_string()));
+    }
+
+    /// Exhaustive over every subset of {v4 default, v6 default, a subnet, a
+    /// malformed /0}: the exit node's default routes are exactly the default
+    /// routes installed through it, each family on its own.
+    #[test]
+    fn exit_defaults_are_exactly_the_installed_default_routes() {
+        let universe: [(IpAddr, u8); 4] = [
+            ("0.0.0.0".parse().unwrap(), 0),
+            ("::".parse().unwrap(), 0),
+            ("10.9.0.0".parse().unwrap(), 16),
+            ("10.0.0.1".parse().unwrap(), 0),
+        ];
+        for mask in 0u32..(1 << universe.len()) {
+            let installed: Vec<(IpAddr, u8)> =
+                (0..universe.len()).filter(|i| mask & (1 << i) != 0).map(|i| universe[i]).collect();
+            let mut want: Vec<String> = Vec::new();
+            if mask & 1 != 0 {
+                want.push("0.0.0.0/0".into());
+            }
+            if mask & 2 != 0 {
+                want.push("::/0".into());
+            }
+            assert_eq!(exit_defaults(&installed), want, "installed {installed:?}");
+            let routes = vpn_routes(&installed);
+            assert_eq!(routes.len(), 2 + want.len(), "only the mesh and the installed defaults: {routes:?}");
+        }
     }
 
     #[test]

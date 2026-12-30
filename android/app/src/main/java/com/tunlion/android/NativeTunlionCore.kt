@@ -102,6 +102,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             codeEnrollmentSupported = true,
             vpnExitNode = vpn?.exitNode,
             vpnExitNodes = vpn?.exitNodes ?: emptyList(),
+            vpnExitNodeRefusal = vpn?.exitNodeRefusal,
+            vpnExitRefused = vpn?.exitRefused?.map { CoreExitRefusal(it.name, it.reason) } ?: emptyList(),
             transfers = history.records().takeLast(20).reversed().map {
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
@@ -141,7 +143,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         dnsServer = plan.dnsServer,
         searchDomains = plan.searchDomains,
         exitNode = plan.exitNode,
+        exitNodeRefusal = plan.exitNodeRefusal,
         exitNodes = plan.exitNodes,
+        exitRefused = plan.exitRefused.map { CoreExitRefusal(it.name, it.reason) },
     )
 
     override suspend fun vpnPlan(): CoreVpnPlan? = withContext(Dispatchers.IO) {

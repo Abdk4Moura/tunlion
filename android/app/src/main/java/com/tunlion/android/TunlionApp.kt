@@ -408,8 +408,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 if (turnOn) startAvailable() else perform({ core.stop() })
                             })
                             status.engineError?.let { SecondaryText(it) }
-                            if (status.vpnExitNodes.isNotEmpty() || status.vpnExitNode != null) {
-                                ExitNodeRow(status.vpnExitNode, status.vpnExitNodes, busy) { name ->
+                            if (status.vpnExitNodes.isNotEmpty() || status.vpnExitNode != null || status.vpnExitRefused.isNotEmpty()) {
+                                ExitNodeRow(status.vpnExitNode, status.vpnExitNodeRefusal, status.vpnExitNodes,
+                                    status.vpnExitRefused, busy) { name ->
                                     perform({ core.setExitNode(name) })
                                 }
                             }

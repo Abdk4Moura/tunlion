@@ -1411,6 +1411,36 @@ impl L3 {
         (addrs, unknown)
     }
 
+    /// Every attached peer's overlay address (v6) with the prefixes installed
+    /// through it, as the route table holds them now: what
+    /// [`exit_route::exit_defaults`] reads to say whether a peer may be the
+    /// exit node. Snapshots, so no lock is held across the two tables.
+    pub async fn installed_routes(&self) -> Vec<(IpAddr, Vec<(IpAddr, u8)>)> {
+        let by_pid = self.by_pid.lock().await.clone();
+        let table = self.routes.lock().await;
+        let mut out: Vec<(IpAddr, Vec<(IpAddr, u8)>)> = Vec::new();
+        for (pid, ips) in by_pid {
+            let Some(v6) = ips.iter().find(|i| i.is_ipv6()).copied() else { continue };
+            let prefixes: Vec<(IpAddr, u8)> = table
+                .subnets
+                .iter()
+                .filter(|(_, _, _, owner)| *owner == pid)
+                .map(|(n, l, _, _)| (*n, *l))
+                .collect();
+            match out.iter_mut().find(|(o, _)| *o == v6) {
+                Some((_, have)) => {
+                    for p in prefixes {
+                        if !have.contains(&p) {
+                            have.push(p);
+                        }
+                    }
+                }
+                None => out.push((v6, prefixes)),
+            }
+        }
+        out
+    }
+
     pub async fn set_peer_subnets(
         &self,
         pid: &str,
@@ -3081,6 +3111,89 @@ mod tests {
         l3.endpoint_alive
             .store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(!l3.l3_live(), "a stopped pump means the endpoint is gone");
+    }
+
+    /// The guard on "may this peer be the exit node". Exhaustive over the
+    /// owner rank behind the grant (0 none, 1 the owner key file, 2 and 3),
+    /// every subset the router advertises of {v4 default, v6 default, a
+    /// subnet}, and what happens next (the grant revoked, re-ranked, or the
+    /// advertisement withdrawn): the decision (`RouteBook` over
+    /// `mesh::route::decide_route`) is applied as the daemon applies it
+    /// (`set_peer_subnets`), and the exit routes read back from the table
+    /// ([`exit_route::exit_defaults`] of [`L3::installed_routes`]) are
+    /// exactly the advertised default routes granted at rank 2 or more, at
+    /// every step.
+    #[tokio::test]
+    async fn the_exit_node_is_exactly_the_one_its_installed_decision_allows() {
+        use crate::mesh::route::{RouteBasis, RouteBook};
+        let universe = ["0.0.0.0/0", "::/0", "10.9.0.0/16"];
+        let subsets: Vec<Vec<String>> = (0u32..8)
+            .map(|m| (0..3).filter(|i| m & (1 << i) != 0).map(|i| universe[i].to_string()).collect())
+            .collect();
+        let oracle = |advertised: &[String], rank: u8| -> Vec<String> {
+            ["0.0.0.0/0", "::/0"]
+                .into_iter()
+                .filter(|d| rank >= 2 && advertised.iter().any(|a| a == d))
+                .map(str::to_string)
+                .collect()
+        };
+        let v6: IpAddr = "fdf1:1af7:c30d::7".parse().unwrap();
+        let key = [7u8; 32];
+        let mut cases = 0;
+        for first_rank in 0u8..=3 {
+            for advertised in &subsets {
+                for second_rank in 0u8..=3 {
+                    for withdraw in [false, true] {
+                        let l3 = test_l3();
+                        let t: std::sync::Arc<dyn super::Transport> = std::sync::Arc::new(DgramTransport);
+                        l3.add_peer("pidX", "desk", v6, None, Some(key), t.clone()).await;
+                        let mut book: RouteBook<std::sync::Arc<dyn super::Transport>> = RouteBook::default();
+                        let exits = |installed: Vec<(IpAddr, Vec<(IpAddr, u8)>)>| -> Vec<String> {
+                            let through: Vec<(IpAddr, u8)> = installed
+                                .into_iter()
+                                .filter(|(o, _)| *o == v6)
+                                .flat_map(|(_, p)| p)
+                                .collect();
+                            super::exit_route::exit_defaults(&through)
+                        };
+                        let step = |book: &mut RouteBook<_>, revision: u64, rank: u8| {
+                            book.judge(
+                                RouteBasis { revision, connected: Vec::new(), epoch: 0 },
+                                |_| true,
+                                move |_, _| rank,
+                            )
+                        };
+                        book.claim("pidX", key, "desk", advertised.clone(), t.clone());
+                        for ch in step(&mut book, 1, first_rank) {
+                            if let Some(set) = &ch.install {
+                                l3.set_peer_subnets(&ch.pid, &ch.transport, set).await;
+                            }
+                        }
+                        assert_eq!(
+                            exits(l3.installed_routes().await),
+                            oracle(advertised, first_rank),
+                            "first: {advertised:?} at rank {first_rank}"
+                        );
+                        let now: Vec<String> = if withdraw { Vec::new() } else { advertised.clone() };
+                        book.claim("pidX", key, "desk", now.clone(), t.clone());
+                        for ch in step(&mut book, 2, second_rank) {
+                            if let Some(set) = &ch.install {
+                                l3.set_peer_subnets(&ch.pid, &ch.transport, set).await;
+                            }
+                        }
+                        assert_eq!(
+                            exits(l3.installed_routes().await),
+                            oracle(&now, second_rank),
+                            "then: {now:?} at rank {second_rank} (was {advertised:?} at rank {first_rank})"
+                        );
+                        l3.remove_by_pid("pidX").await;
+                        assert!(exits(l3.installed_routes().await).is_empty(), "a gone link is no exit node");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 8 * 4 * 2);
     }
 
     #[tokio::test]
