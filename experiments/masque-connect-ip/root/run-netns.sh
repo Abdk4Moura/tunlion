@@ -101,7 +101,9 @@ one_run() {  # rtt mode phase n profile
     echo stop >&7; read -r _ <&8 || true
     exec 7>&- 8<&-
     wait "$perfpid" || true
-    perf report --stdio --no-children --sort dso,symbol -i "$WORK/perf.data" 2>/dev/null | head -70 | as_user tee "$OUT/perf-$mode-rtt$rtt.txt" >/dev/null
+    # the report parses symbols from builder's binary, so builder runs it, on a copy
+    as_user tee "$OUT/perf-$mode-rtt$rtt.data" <"$WORK/perf.data" >/dev/null
+    as_user sh -c 'perf report --stdio --no-children --sort dso,symbol -i "$1" 2>/dev/null | head -70 > "$2"' sh "$OUT/perf-$mode-rtt$rtt.data" "$OUT/perf-$mode-rtt$rtt.txt"
     rm -f "$WORK/ctl" "$WORK/ack" "$WORK/perf.data"
   fi
   tc_snapshot "$tag-after"
