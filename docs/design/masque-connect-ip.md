@@ -498,106 +498,129 @@ Superseded files are not kept as results.
 
 ### 14.4 Numbers
 
-| Mbit/s (median of 3) | quinn stream | quinn datagrams | CONNECT-IP datagrams |
+Two measured sets exist. **The first set (a bench whose CONNECT-IP sender did
+more work per packet than its quinn sender) is superseded for the comparison
+of the two modes** and is kept only in the commit history. The second set
+below is the one to read: one sender function for both modes (one allocation
+and one copy per packet, `send_datagram_wait`, the same 2 header bytes on the
+wire), one run per invocation, counters read around every run.
+
+Medians of 3 runs, Mbit/s (follow-up run, `results/followup/`):
+
+| | quinn stream | quinn datagrams | CONNECT-IP datagrams |
 |---|---|---|---|
-| 0 ms | 7857 | 2643 | 2082 |
-| 20 ms | 368 | 302 | 287 |
+| 0 ms | 4885 | 2604 | 2694 |
+| 20 ms | 539 | 541 | 733 |
 
-Idle ping, median / p99 in ms: 0 ms: quinn 0.055 / 0.097, CONNECT-IP 0.038 /
-0.104. 20 ms: quinn 20.36 / 22.58, CONNECT-IP 20.38 / 23.26. At idle the
-CONNECT-IP path adds no measurable latency.
+Per run: 0 ms stream 4580, 4885, 4961; quinn datagrams 2562, 2604, 2619;
+CONNECT-IP 2817, 2684, 2694. 20 ms stream 380, 539, 570; quinn datagrams 388,
+541, 1127; CONNECT-IP 631, 733, 1288. Idle ping, median / p99 in ms: 0 ms:
+quinn 0.054 / 0.115, CONNECT-IP 0.034 / 0.164; 20 ms: quinn 20.32 / 20.43,
+CONNECT-IP 20.29 / 20.44.
 
-Per run (Mbit/s): quinn stream 8189, 7857, 6612 at 0 ms and 401, 326, 368 at
-20 ms; quinn datagrams 3245, 2643, 2576 and 741, 220, 302; CONNECT-IP
-datagrams 2110, 2056, 2082 and 293, 287, 224. Raw files with every counter:
-`experiments/masque-connect-ip/results/`.
+**Read these with two cautions.**
+
+- The host is shared. The same configuration gave 7857 Mbit/s for the quinn
+  stream at 0 ms in the first set and 4885 in this one, and 368 against 539 at
+  20 ms. Absolute figures change between sessions by a factor of up to 1.5;
+  only comparisons inside one run are meaningful, and 20 ms figures are a
+  range (about 300 to 700 Mbit/s for every mode here), not a point.
+- At 20 ms the later runs of a series are faster in all three series (631,
+  733, 1288; 388, 541, 1127; 380, 539, 570), although each run has its own
+  connection, endpoint and socket. I have not found why. Three runs cannot
+  separate this from host load, so no 20 ms ratio between modes is claimed
+  beyond "the same order".
 
 ### 14.5 What binds at 20 ms
 
-**The congestion window, after loss; not CPU, not the socket buffer alone.**
+The loss-based congestion controller, reacting to datagram loss of 0.1 to 0.8
+% on a 20 ms path. Every run shows 5 to 25 congestion events. I earlier
+matched the throughput to the window at the end of the run (cwnd_end / RTT);
+that does not hold up: the 1288 Mbit/s run ended with a 0.92 MB window, which
+at 20 ms could carry only 370 Mbit/s. The end-of-run window is a point on a
+sawtooth, not the average. The statement that survives is the weaker one: the
+rate is set by how often and how deep the controller backs off, not by CPU
+(next paragraph) and not by the socket buffer alone (14.6).
 
-CONNECT-IP at 20 ms, per run: window at the end 0.84, 0.65, 0.65 MB; rate
-cwnd / RTT = 336, 260, 260 Mbit/s against 293, 287, 224 measured. Congestion
-events 16, 17, 7. quinn datagrams and the stream have the same shape (windows
-0.5 to 0.8 MB, 8 to 23 events). The two modes agree at 20 ms (287 against 302)
-because both are limited by the same thing: a loss-based controller on a
-20 ms path with 0.2 to 0.6 % datagram loss.
+CPU: the client's CPU time is 3.8 to 9.7 s per 10 s run at 20 ms and rises with
+throughput (1.7 to 2.4 s for the stream at 380 to 570 Mbit/s), and the server
+uses 1.4 to 6.1 s. Neither side is saturated at the rates reached here. The
+earlier reading that the client was CPU-bound came from the bench's idle spin,
+which is gone from the timed part.
 
-Client CPU is not the limit. The client's CPU time is 10.5 to 11 s per 10 s
-run in every datagram run, including the quinn run at 220 Mbit/s, while the
-quinn stream at the same 370 Mbit/s uses 1.6 to 1.95 s. The difference is the
-bench sender's idle loop (`yield_now` while the send buffer is full), which
-spins a core. That figure says nothing about the cost of the protocol, and the
-0 ms comparison below carries the same caveat.
+### 14.6 Where the 20 ms loss goes
 
-### 14.6 What the rmem_max cap accounts for
+What each run lets me say:
 
-`net.core.rmem_max` is 212992, so the server's UDP receive buffer is about
-416 KiB however much quinn asks for. Server `RcvbufErrors` per run against the
-packets the sender's controller declared lost (the per-run delta):
-
-| 20 ms | RcvbufErrors | lost | cap's share |
+| 20 ms | lost (quinn's count) | server UDP RcvbufErrors | share |
 |---|---|---|---|
-| CONNECT-IP, 3 runs | 261, 275, 357 | 1536, 2302, 697 | 17 %, 12 %, 51 % (20 % together) |
-| quinn datagrams | 506, 244, 147 | 3651, 1776, 719 | 14 %, 14 %, 20 % |
-| quinn stream | 39, 33, 285 | 346, 251, 2819 | 11 %, 13 %, 10 % |
+| CONNECT-IP, 3 runs | 1749, 1839, 6070 | 257, 305, 939 | 15 %, 17 %, 15 % |
+| quinn datagrams | 468, 5155, 4013 | 162, 833, 462 | 35 %, 16 %, 12 % |
+| quinn stream | 256, 5313, 3482 | 27, 535, 353 | 11 %, 10 %, 10 % |
 
-Two facts make this accounting exact and not a bound:
+- **The receive buffer (`rmem_max` 212992) accounts for 10 to 17 % of the loss**
+  (one run 35 %, on 468 packets). The server's receive counts equal its receive
+  calls in every run, so there is no GRO and one kernel drop is one QUIC
+  packet; the sender's GSO is 6 to 7 datagrams per call.
+- **The netem queue dropped nothing**: `dropped 0` in every `tc -s qdisc`
+  snapshot, before and after every run, both ends.
+- **The kernel input backlog dropped nothing**: `softnet_dropped` and
+  `softnet_squeezed` are 0 in every run.
+- **The loss happens after netem's egress and before the server's receive
+  count.** In the CONNECT-IP 20 ms run 3, netem passed 1,620,123 packets
+  (sent counter 7,279,906 - 5,659,783) against 1,620,071 datagrams sent, and the
+  server received 1,614,017; the 6,106 missing match quinn's count of 6,070.
+  Every declared loss was a real loss: sent minus unique received equals
+  quinn's lost count in every quinn run and in CONNECT-IP runs 1 and 2 at 20 ms
+  and run 1 at 0 ms. The CONNECT-IP runs where it falls short are in 14.7.
+- **So about 85 % of the loss is at a point no counter I read covers**: between
+  the veth and the socket queue. I read `RcvbufErrors` only. The bench read UDP
+  `InErrors` but did not record it, which is my omission, and it did not read
+  the veth's `rx_dropped` or the IP layer's discards. Those three are the next
+  counters, and none needs more than the bench's own netns file access.
 
-- **Every declared loss was a real loss.** For CONNECT-IP at 20 ms,
-  sent - unique received equals the lost count in all three runs (1536, 2302,
-  697). So there is no spurious loss detection, and the counters can be
-  compared one to one.
-- **No GRO on the receive side.** The server's UDP datagrams equal its receive
-  calls (367316 against 367317) in every run, so one kernel drop is one QUIC
-  packet; there is no multiplication. The sender does use GSO: 6 to 7 datagrams
-  per send call (368853 over 59534 at 20 ms). My earlier guess that GRO makes
-  each drop several packets is refuted.
+What this means for the owner's proposal: raising `rmem_max`, or using
+`SO_RCVBUFFORCE` in the daemon (#1361 cause 4), would remove at most 10 to 17 %
+of the loss at 20 ms on this rig. It is not shown to be the main lever. It is
+still a proposal; nothing was changed.
 
-So the cap accounts for about a fifth of the loss at 20 ms and about a tenth of
-the stream's. The rest, 80 to 90 %, is lost somewhere the UDP counters do not
-see. The leading, unproven candidate is the kernel's per-CPU input backlog
-(`net.core.netdev_max_backlog`, 1000 by default), which a veth feeds with
-GSO-sized bursts that netem then releases together; its drops appear in
-`/proc/net/softnet_stat`, not in the UDP counters. The second candidate is the
-netem queue (`tc -s`). Neither was read. Next step, cheap: read both in the
-bench, per run.
+### 14.7 The 0 ms gap: gone, it was the bench
 
-What this means for the proposal: raising `rmem_max` (or `SO_RCVBUFFORCE` in
-the daemon, which has CAP_NET_ADMIN, as #1361 cause 4 did) would remove at
-most 10 to 20 % of the loss seen here, and so is not the main lever at 20 ms
-on this rig. It remains a proposal for the owner. It was not changed.
+With one sender for both modes, CONNECT-IP datagrams are at 2694 Mbit/s against
+2604 for bare datagrams (+3 %, runs 2684 to 2817 against 2562 to 2619). The
+earlier -21 % was the first bench's CONNECT-IP sender making two allocations
+and copies per packet against one. CONNECT-IP is not slower here.
 
-### 14.7 What the 21 % at 0 ms is
+Server CPU per delivered packet agrees: 2.91, 3.09, 2.93 µs for CONNECT-IP and
+2.94, 2.95, 2.93 µs for quinn datagrams. The microbenchmark gives parse plus
+`filter::check` 49 ns, the counter 17 ns and the framing 2 ns per packet, about
+2 % of that 3 µs.
 
-CONNECT-IP datagrams reach 2082 Mbit/s against 2643 for bare datagrams (-21 %).
-The cause is not shown. What was measured:
+The server profiles of the two 0 ms run-2 runs (`perf record` on the server
+process only, flat, about 9 thousand samples each, one run each) show where
+the prototype's own cost is. Both are led by AES-GCM decryption (9.4 % and
+9.9 %). The CONNECT-IP profile adds, from our code: the packet handler
+(`handle`, with the filter inlined) 1.9 %, the session's datagram poll 0.8 %,
+and the per-packet counter and its notification (`State::bump` 1.5 %, tokio
+`notify_waiters` 4.0 % and 2.0 %, `watch::send_replace` 0.7 %), 8.2 % in all.
+The quinn profile has the equivalent loop at 1.2 %. So the framing and the
+filter are about 2.7 % of the server's cycles, and the largest piece of
+CONNECT-IP-specific cost is a bug of the prototype: it wakes a `watch` on every
+packet to serve the control `wait` command. Removing it is a one-line change
+and is not worth a rerun; it is not in the product design.
 
-- The filter and the framing are cheap. In a release microbenchmark
-  (`gate.rs`, `cost`): parse plus `filter::check` 49 ns per packet, the counter
-  bump 17 ns, the two varints of the framing 2 ns. About 70 ns together, plus
-  four uncontended mutexes. Server CPU per delivered packet is 3.1 µs for
-  CONNECT-IP (8.2 s over 2.6 M packets) against 2.6 µs for quinn datagrams
-  (9.3 s over 3.5 M), a gap of about 0.5 µs. The filter and the framing are
-  therefore a small part (at most a fifth, a few percent of the whole
-  packet) of that gap. The capsule codec is not in the data path at all after
-  setup.
-- The rest of the gap is not attributed. Candidates in the prototype, none
-  tested: the h3-datagram reader (decode and payload hand-over), a counter
-  with a heap allocation per packet and a `watch` notification per packet, two
-  clock reads per packet in the flood accounting, and, on the sender side,
-  two allocations and copies per packet in the bench's CONNECT-IP sender
-  against one in the quinn sender. The sender sent 2.7 M packets against 3.3 to
-  4.1 M, so the sender is a confound and the 21 % is not all protocol.
-- CONNECT-IP lost more at 0 ms: 2.3 to 2.5 % against 0.06 to 0.97 %, with
-  RcvbufErrors 6.4 to 6.8 thousand against 0.3 to 3.3 thousand. Again most of
-  the loss (about 10 %) is not at the UDP buffer. A slower receiver loop would
-  make both worse.
+One real CONNECT-IP cost showed up: at 0 ms runs 2 and 3, sent minus unique
+exceeds quinn's lost count by 4.6 and 4.5 thousand packets (about 0.14 %),
+which is datagrams that arrived and were then dropped by quinn's 1 MiB
+datagram receive queue because the single reader loop fell behind. Bare
+datagrams show no such excess. This is the receive loop of the prototype, and
+it argues for the bounded-by-time queue of the extraction document (5.4)
+rather than a bigger one.
 
-So "the capsule and h3 framing or the filter" is answered: they are not what
-costs 21 %. What does is unknown; a profile (`perf`) of the server on one run
-would split it, and the benchmark needs the same sender code in both modes
-before the two numbers can be compared fairly.
+CONNECT-IP also lost more than bare datagrams at 0 ms in runs 2 and 3: 2.2 and
+2.5 % against 0.2 to 0.3 %, with 270 to 336 congestion events against 38 to
+53. Run 1 was 0.14 %. The throughput did not suffer, and I have no cause for
+it.
 
 ### 14.8 What the owner is asked, changed by this
 
@@ -607,8 +630,9 @@ before the two numbers can be compared fairly.
    hybrid-only rule, for quic-go.
 3. Item 5 (Go) is done and verified.
 4. New: whether to raise the receive buffer (`rmem_max`, or
-   `SO_RCVBUFFORCE` in the daemon). This work does not support it as the main
-   fix at 20 ms (14.6).
+   `SO_RCVBUFFORCE` in the daemon). The measurements put it at 10 to 17 % of
+   the loss at 20 ms, so it is not the main fix (14.6); where the other 85 %
+   goes is open, with three named counters to read.
 5. New: the measurements above are datagram goodput, not TCP through a tunnel.
    If the owner wants the TCP figure, it needs a TUN, so root or a host that
    allows user namespaces.
