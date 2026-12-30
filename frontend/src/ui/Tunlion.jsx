@@ -22,6 +22,7 @@ import { deviceRowKey, devicesDedupe } from '../lib/devices.js'
 import { oneRowPerDevice } from '../net/app/peerRows.js'
 import { secondsLeft, durationLabel } from '../net/app/temporaryAccess.js'
 import { codeFeedback } from './codeFeedback.js'
+import { telemetryEnabled, setTelemetryEnabled } from '../lib/tel.js'
 
 // Relay honesty (transport-resilience P1, §3.5). Relay (TURN) is still
 // end-to-end encrypted but is NOT a direct link; the "no middleman on the wire"
@@ -804,6 +805,28 @@ function DeviceNameField({ name, onRename, T, narrow }) {
   )
 }
 
+// Opt-in connection diagnostics, off by default. Same wording as the CLI's
+// setup prompt; the decision itself is telemetryEnabled() in lib/tel.js.
+function TelemetryToggle({ T }) {
+  const [on, setOn] = useState(() => telemetryEnabled())
+  return (
+    <label data-testid="telemetry-toggle" style={{
+      display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer',
+      fontSize: 13, lineHeight: 1.5, color: T.sub,
+    }}>
+      <input
+        type="checkbox"
+        data-testid="telemetry-checkbox"
+        className="tl-focus"
+        checked={on}
+        onChange={(e) => setOn(setTelemetryEnabled(e.target.checked))}
+        style={{ marginTop: 3, accentColor: T.ink }}
+      />
+      <span>Send connection diagnostics to help fix failures? Timings and failure reasons only, no names or contents.</span>
+    </label>
+  )
+}
+
 export default function Tunlion(props) {
   const { state, onSendFiles, onAccept, onDecline, onSave, onClear, onCopyRoomLink,
     onPairWithCode, onReceiveWithCode, onGenerateCode, onUseAutoRoom, onAcceptKeep, onDeclineKeep,
@@ -1269,6 +1292,7 @@ export default function Tunlion(props) {
         Remembered devices are stored only in this browser. Clearing site data forgets them. What each device lets this browser do is decided on that device.{' '}
         <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>What is tunlion?</a>
       </p>
+      <TelemetryToggle T={T} />
     </>,
   )
 

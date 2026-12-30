@@ -13,16 +13,46 @@
 //     800ms, or connecting -> failed after 21s of lingering)
 import { api } from './api.js'
 
+// Telemetry is opt-in and off by default (owner decision, same as the CLI's
+// `tunlion set telemetry`). The choice lives in localStorage under this key;
+// only the exact string '1' means on. Any storage failure means off.
+export const TELEMETRY_KEY = 'tunlion.telemetry'
+
+/// The one decision: may this browser send connection diagnostics?
+export function telemetryEnabled() {
+  try {
+    return globalThis.localStorage?.getItem(TELEMETRY_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/// Record the user's choice. Turning it off also drops anything queued.
+/// Returns the effective state after the write (off if storage failed).
+export function setTelemetryEnabled(on) {
+  try {
+    if (on) globalThis.localStorage.setItem(TELEMETRY_KEY, '1')
+    else globalThis.localStorage.removeItem(TELEMETRY_KEY)
+  } catch {}
+  if (!telemetryEnabled()) Q.length = 0
+  return telemetryEnabled()
+}
+
 const Q = []
 let session = Math.random().toString(36).slice(2, 10)
 let seq = 0
 
 export function tel(ev, data = {}) {
+  if (!telemetryEnabled()) return
   Q.push({ ev, s: session, n: seq++, t: Date.now(), ...data })
   if (Q.length >= 20) flush()
 }
 
 export function flush() {
+  if (!telemetryEnabled()) {
+    Q.length = 0
+    return
+  }
   if (!Q.length) return
   const body = JSON.stringify(Q.splice(0, 50))
   try {

@@ -12,7 +12,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import * as linkdiag from '../lib/linkdiag.js'
-import { tel, flush as telFlush } from '../lib/tel.js'
+import { tel, flush as telFlush, telemetryEnabled } from '../lib/tel.js'
 
 export default function DiagPanel({ T, accent, font }) {
   const [open, setOpen] = useState(false)
@@ -70,6 +70,10 @@ export default function DiagPanel({ T, accent, font }) {
   // so the server-side sink receives it without a bespoke endpoint; the user can
   // still Download/Copy for the full clean blob.
   const onSend = useCallback(() => {
+    if (!telemetryEnabled()) {
+      flash('diagnostics off: turn on in Devices, or Copy')
+      return
+    }
     const snap = linkdiag.snapshot()
     tel('linkdiag-header', { header: snap.header })
     for (let i = 0; i < snap.timeline.length; i += 25) {
