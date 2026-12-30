@@ -24,7 +24,6 @@ use crate::local_request;
 use crate::pidfile;
 use crate::request_entries;
 use crate::ui;
-use crate::up_log;
 use anyhow::{Result, anyhow};
 use filament_peerloop::authkey_access::SelfMembership;
 use serde_json::{Value, json};
@@ -622,15 +621,6 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         ui::say(&ui::paint(ui::Tone::Dim, "  recent transfers:"));
         for r in &recent {
             ui::say(&format!("    {}", crate::transfer_history::human_line(r)));
-        }
-    } else if let Ok(log) = std::fs::read_to_string(up_log()) {
-        // A daemon from before the structured history only has its log.
-        let recent: Vec<&str> = log.lines().rev().take(RECENT).collect();
-        if !recent.is_empty() {
-            ui::say(&ui::paint(ui::Tone::Dim, "  recent receives:"));
-            for l in recent.iter().rev() {
-                ui::say(&format!("    {l}"));
-            }
         }
     }
     match code {

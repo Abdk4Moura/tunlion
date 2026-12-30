@@ -202,41 +202,6 @@ impl Paths {
         Self::config_dir().join(relative)
     }
 
-    /// Repair permissions on sensitive state left by older releases. This is
-    /// intentionally separate from SecretFile::write: an unchanged legacy
-    /// file is otherwise never rewritten and never gets its mode repaired.
-    ///
-    /// #178: this is a MIGRATION, so it runs ONCE per version, stamped in the
-    /// config dir. SecretFile applies the owner-only ACL at write time, so
-    /// every file this version creates is correct when created; the sweep
-    /// exists solely to catch files written by older releases. Without the
-    /// stamp it would (on Windows) shell out to icacls for every sensitive
-    /// file on every command, adding 150-600ms to `--version`, `--help`, and
-    /// everything else. Steady state after the stamp: zero process spawns,
-    /// zero stat calls, no message. The stamp is a version number, not a
-    /// boolean, so a future migration can bump it and re-run.
-    pub fn repair_sensitive_permissions() -> std::io::Result<usize> {
-        const MIGRATION_VERSION: u32 = 1;
-        let dir = Self::config_dir();
-        let stamp = dir.join("permissions-migration");
-        let current = std::fs::read_to_string(&stamp)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        if current == Some(MIGRATION_VERSION) {
-            return Ok(0);
-        }
-        let repaired = repair_sensitive_permissions_in(&dir)?;
-        // A directory with nothing in it has nothing to repair and nothing to
-        // stamp: a read of a fresh directory leaves it empty.
-        if std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none()) {
-            return Ok(repaired);
-        }
-        // Best-effort stamp: a failure to write it just means the sweep runs
-        // once more next time, which is acceptable for a migration.
-        let _ = SecretFile::write_str(&stamp, &MIGRATION_VERSION.to_string());
-        Ok(repaired)
-    }
-
     /// Platform-aware home directory for the current user.
     /// Unix: `$HOME`, else the password database's home for this uid.
     /// Windows: `%USERPROFILE%`. Falls back to `"."` when neither says; a
@@ -559,37 +524,13 @@ pub(super) fn passwd_home() -> Option<PathBuf> {
     (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
-pub(super) fn repair_sensitive_permissions_in(dir: &Path) -> std::io::Result<usize> {
-    let mut repaired = 0;
-    for name in [
-        crate::state_files::CAPS_FILE,
-        filament_peerloop::recv::store::DEVICES_FILE,
-        "device.id",
-        "peerconf",
-        filament_peerloop::recv::store::OVERLAY_KEY_FILE,
-        "diag.jsonl",
-    ] {
-        let path = dir.join(name);
-        if !path.exists() {
-            continue;
-        }
-        if path.is_dir() {
-            repaired += repair_sensitive_dir(&path)?;
-        } else if repair_sensitive_file(&path)? {
-            repaired += 1;
-        }
-    }
-    Ok(repaired)
-}
-
 /// Tighten a directory we just created to owner-only, where the platform has
 /// POSIX modes. BOTH ARMS LIVE HERE, per docs/architecture/PLATFORM.md: on
 /// Windows a directory created under the user's profile inherits an ACL that is
 /// already owner-only, so there is nothing to set, and saying so in code is the
 /// difference between "portable" and "never tested on the other platform".
 /// Best effort: a config dir that exists with the wrong mode is not a reason to
-/// fail the command that created it, and `repair_sensitive_permissions()` is the
-/// path that reports on modes.
+/// fail the command that created it.
 pub fn tighten_new_dir(dir: &Path) {
     #[cfg(unix)]
     {
@@ -606,8 +547,7 @@ pub fn tighten_new_dir(dir: &Path) {
 // receiver's path bounds. Re-exported so every existing caller keeps its path.
 pub use filament_transfer::path_bounds::{create_content_dirs, create_inbox_dir};
 
-/// Keep the config dir owner-only on EVERY start, not just at the one-time
-/// migration: it holds keys, grants and the proxy token, and a dir someone
+/// Keep the config dir owner-only on EVERY start: it holds keys, grants and the proxy token, and a dir someone
 /// loosened (or a tool created 0755) would expose new files' NAMES and any file
 /// a writer forgot to restrict. Only a directory this user owns, that is not a
 /// symlink, and that is not a shared sticky dir (a TUNLION_CONFIG_DIR pointed
@@ -728,52 +668,6 @@ pub fn file_mode(path: &Path) -> Option<u32> {
     {
         let _ = path;
         None
-    }
-}
-
-fn repair_sensitive_dir(dir: &Path) -> std::io::Result<usize> {
-    let mut repaired = 0;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            repaired += 1;
-        }
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file() && repair_sensitive_file(&path)? {
-            repaired += 1;
-        }
-    }
-    Ok(repaired)
-}
-
-fn repair_sensitive_file(path: &Path) -> std::io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path)?.permissions().mode() & 0o777 == 0o600 {
-            return Ok(false);
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        // Reassert the owner-only ACL on existing files. APPDATA is already
-        // user-scoped, but old files may predate the SecretFile writer. This
-        // arm of the sweep is only reached by the one-time migration stamp
-        // (repair_sensitive_permissions skips the sweep entirely once it has
-        // run for this version), so its cost is not on the command hot path.
-        SecretFile::restrict(path)?;
-        return Ok(true);
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Ok(false)
     }
 }
 

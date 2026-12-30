@@ -174,18 +174,11 @@ pub(crate) async fn async_main() -> Result<()> {
     // `TransportContext` by each command/daemon bootstrap.
     install_transport_hooks();
     // `tunlion demo` plays a scripted tour: point it away from the real config
-    // directory, and skip the housekeeping below, which writes a stamp file.
+    // directory, and skip the housekeeping below.
     if crate::demo::invoked(&std::env::args().collect::<Vec<_>>()) {
         crate::demo::isolate();
     }
     if !crate::demo::isolated() {
-        match platform::Paths::repair_sensitive_permissions() {
-            Ok(repaired) if repaired > 0 => {
-                eprintln!("tunlion: repaired permissions on {repaired} sensitive config path(s)");
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("tunlion: sensitive config permission repair failed: {e}"),
-        }
         platform::tighten_config_dir(&platform::Paths::config_dir());
     }
     // Every process that serves anything decides with this device's lockdown:

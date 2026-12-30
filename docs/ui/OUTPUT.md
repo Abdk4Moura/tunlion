@@ -463,8 +463,8 @@ Rules that go with them:
   `{code, exit, reason, message}` on failure. `--json` with `-o -` is refused
   (both write to stdout).
 - **A corrupt state file is an error, never an empty store.** When
-  `devices.json`, `revoked-keys.json`, `used-invitations.json`, `caps.json`,
-  `peerconf` or `config` does not parse, or exists but is empty (tunlion never
+  `devices.json`, `revoked-keys.json`, `used-invitations.json`, `peerconf`
+  or `config` does not parse, or exists but is empty (tunlion never
   writes an empty one, so an empty file is a truncation), every command (except `reset`, `down`, `restart`, `logs`,
   `config`, `completions`, `man`, `update`) exits 2 naming the file and the
   parse error, and no write replaces it. Every write first keeps the previous

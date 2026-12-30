@@ -348,9 +348,9 @@ pub fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Sidecar metadata for a partial receive (`<name>.part.meta`).
-/// JSON {"size":N,"head":"hex","full":"hex"}; legacy files hold a bare size
-/// string. `full` is the whole-file sha256 the sender offered (P4), persisted so
-/// a resume after a process restart can still verify-on-completion.
+/// JSON {"size":N,"head":"hex","full":"hex"}. `full` is the whole-file sha256
+/// the sender offered (P4), persisted so a resume after a process restart can
+/// still verify-on-completion.
 pub struct PartMeta {
     pub size: u64,
     pub head: Option<String>,
@@ -360,19 +360,11 @@ pub struct PartMeta {
 impl PartMeta {
     pub fn load(path: &Path) -> Option<PartMeta> {
         let raw = std::fs::read_to_string(path).ok()?;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(size) = v["size"].as_u64() {
-                return Some(PartMeta {
-                    size,
-                    head: v["head"].as_str().map(|s| s.to_string()),
-                    full: v["full"].as_str().map(|s| s.to_string()),
-                });
-            }
-        }
-        raw.trim().parse::<u64>().ok().map(|size| PartMeta {
-            size,
-            head: None,
-            full: None,
+        let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+        Some(PartMeta {
+            size: v["size"].as_u64()?,
+            head: v["head"].as_str().map(|s| s.to_string()),
+            full: v["full"].as_str().map(|s| s.to_string()),
         })
     }
 
@@ -1499,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn part_meta_roundtrip_and_legacy() {
+    fn part_meta_roundtrip() {
         let dir = mode_dir("meta");
         let p = dir.join("x.part.meta");
         PartMeta {
@@ -1514,13 +1506,9 @@ mod tests {
         assert_eq!(m.head.as_deref(), Some("abc"));
         // P4: the whole-file digest survives the round-trip too.
         assert_eq!(m.full.as_deref(), Some("deadbeef"));
-        // legacy plain-size format still parses
+        // a bare size is not a sidecar, nor is garbage
         std::fs::write(&p, "1234").unwrap();
-        let m = PartMeta::load(&p).unwrap();
-        assert_eq!(m.size, 1234);
-        assert!(m.head.is_none());
-        assert!(m.full.is_none());
-        // garbage does not
+        assert!(PartMeta::load(&p).is_none());
         std::fs::write(&p, "{not json").unwrap();
         assert!(PartMeta::load(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);

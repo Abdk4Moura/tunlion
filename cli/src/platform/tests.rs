@@ -671,26 +671,6 @@ fn shell_host_preserves_shell_argv_prefix() {
     assert_eq!(args[2], "echo x");
 }
 
-#[cfg(unix)]
-#[test]
-fn repairs_preexisting_world_readable_caps_store() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!("filament-perm-repair-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let caps = dir.join(crate::state_files::CAPS_FILE);
-    std::fs::write(&caps, "[]").unwrap();
-    std::fs::set_permissions(&caps, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(std::fs::metadata(&caps).unwrap().permissions().mode() & 0o777, 0o644);
-
-    let repaired = repair_sensitive_permissions_in(&dir).unwrap();
-
-    assert_eq!(repaired, 1);
-    assert_eq!(std::fs::metadata(&caps).unwrap().permissions().mode() & 0o777, 0o600);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// tunlion and filament can be installed side by side, so tunlion must
 /// never resolve its config dir to filament's, even when filament's dir is
 /// the only one that exists. A populated `$HOME/.config/filament` is

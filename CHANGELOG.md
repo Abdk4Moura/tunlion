@@ -13,6 +13,14 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- Removed: reading state that older releases wrote. An access log object
+  this build cannot read makes the store corrupt again, whatever its kind
+  (0.9.9 left out such objects when they only granted). Also gone: the
+  one-time permission repair of files older releases wrote (and its
+  `permissions-migration` stamp), the `caps.json` corrupt-state check, the
+  two-line `up.pid`, the bare-size `.part.meta` sidecar, join keys signed
+  without a `max_offline` ceiling, and the `status` fallback to the daemon
+  log. Every device is set up fresh on this release.
 - `tunlion devices`, `devices --json` and `requests --json` no longer take
   seconds to minutes on a mesh with a long access history or many devices:
   they read and verify the access store once per listing instead of once

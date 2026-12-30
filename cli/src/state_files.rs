@@ -35,16 +35,11 @@ pub(crate) enum Shape {
     KeyValue,
 }
 
-/// Legacy capability store file name, kept in the manifest for corrupt-state checks.
-pub(crate) use filament_peerloop::access_store::LEGACY_CAPS_FILE as CAPS_FILE;
-
 /// The files checked, relative to the config directory.
-pub(crate) const FILES: [(&str, Shape); 6] = [
+pub(crate) const FILES: [(&str, Shape); 5] = [
     (filament_peerloop::recv::store::DEVICES_FILE, Shape::JsonArray),
     (filament_peerloop::recv::store::KEY_REVOCATIONS_FILE, Shape::JsonArray),
     (filament_peerloop::recv::store::USED_INVITATIONS_FILE, Shape::JsonArray),
-    // The signed capability store: grants and their revocations.
-    (CAPS_FILE, Shape::JsonArray),
     ("peerconf", Shape::JsonObject),
     ("config", Shape::KeyValue),
 ];
@@ -200,18 +195,16 @@ mod tests {
 
     /// A: `: > devices.json` listed "No devices yet." with exit 0, and an
     /// empty revoked-keys.json dropped the revocation list. Both are refused
-    /// by name now, as is a corrupt caps.json, and none is written over.
+    /// by name now, and none is written over.
     #[test]
     fn an_empty_or_truncated_store_is_corrupt_and_left_alone() {
         let d = std::env::temp_dir().join(format!("tunlion-state-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        assert!(FILES.iter().any(|(n, _)| *n == "caps.json"), "caps.json is checked");
         for (name, body) in [
             ("devices.json", ""),
             ("revoked-keys.json", ""),
             ("used-invitations.json", "  \n"),
-            ("caps.json", "[{"),
             ("peerconf", ""),
         ] {
             let p = d.join(name);

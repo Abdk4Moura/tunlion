@@ -45,10 +45,8 @@ pub(crate) fn daemon_alive() -> Option<u32> {
 pub(crate) fn daemon_alive_in(pidfile: &Path, lock: &Path) -> Option<u32> {
     let raw = std::fs::read_to_string(pidfile).ok()?;
     // `up.pid` is the pid alone; the executable the daemon recorded is in
-    // `up.exe` beside it. A daemon started by an older build wrote both into
-    // `up.pid` (pid, then path), so that second line is still honoured, and it
-    // wins over an `up.exe` that may be left from another run.
-    let (pid, legacy_exe) = crate::file_io::parse_pidfile(&raw)?;
+    // `up.exe` beside it.
+    let pid = crate::file_io::parse_pidfile(&raw)?;
     match platform::instance_lock_holder(lock) {
         // Held by the process the pidfile names: that is this config's daemon.
         platform::LockHolder::Held(Some(holder)) => (holder == pid).then_some(pid),
@@ -58,13 +56,11 @@ pub(crate) fn daemon_alive_in(pidfile: &Path, lock: &Path) -> Option<u32> {
         // Held, holder unnamed; or the platform cannot say. The executable
         // check, as before.
         platform::LockHolder::Held(None) | platform::LockHolder::Unknown => {
-            let recorded = legacy_exe.or_else(|| {
-                std::fs::read_to_string(pidfile.with_file_name("up.exe"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
+            let recorded = std::fs::read_to_string(pidfile.with_file_name("up.exe"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
             // With neither, the daemon and this CLI are the same installed
             // binary.
             let expected = recorded.or_else(|| std::env::current_exe().ok())?;
