@@ -445,7 +445,7 @@ async fn main() -> Result<()> {
     let mut kx = "hybrid-first".to_string();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
-        Some("run") if argv.len() == 4 => return bench::run(&argv[1], &argv[2], &argv[3]).await,
+        Some("run") if argv.len() == 6 => return bench::run(&argv[1], &argv[2], &argv[3], argv[4].parse()?, &argv[5]).await,
         Some("serve") if argv.len() == 2 => return serve_main(&argv[1]).await,
         _ => {}
     }

@@ -15,6 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{capsule, hex, hybrid_kx, Conn, State};
 
+/// The HTTP Datagram header of CONNECT-IP (quarter stream id and context 0). Bare quinn
+/// sends two dummy bytes, so both modes put the same number of bytes on the wire.
+pub const FRAME: usize = 2;
 pub const PKT: usize = 1000; // IP packet bytes, and the bare datagram size
 pub const RUN: Duration = Duration::from_secs(10);
 pub const RUNS: usize = 3;
@@ -98,8 +101,9 @@ pub async fn serve_bench(conn: quinn::Connection, st: Arc<State>) -> Result<()> 
         *st.drain.lock().unwrap() = Some(dtx);
         tokio::spawn(async move {
             let note = |d: &Bytes| {
-                if d.len() >= 16 {
-                    st.flood.lock().unwrap().note(u64::from_be_bytes(d[..8].try_into().unwrap()), u64::from_be_bytes(d[8..16].try_into().unwrap()), d.len());
+                if d.len() >= FRAME + 16 {
+                    let b = &d[FRAME..];
+                    st.flood.lock().unwrap().note(u64::from_be_bytes(b[..8].try_into().unwrap()), u64::from_be_bytes(b[8..16].try_into().unwrap()), b.len());
                 }
             };
             loop {
@@ -251,6 +255,15 @@ pub fn cpu_ms() -> u64 {
     (g(11) + g(12)) * 10
 }
 
+/// Kernel input-backlog drops and squeezes, summed over CPUs (not per namespace).
+pub fn softnet() -> (u64, u64) {
+    let t = std::fs::read_to_string("/proc/net/softnet_stat").unwrap_or_default();
+    t.lines().fold((0, 0), |(d, q), l| {
+        let f: Vec<u64> = l.split_whitespace().map(|x| u64::from_str_radix(x, 16).unwrap_or(0)).collect();
+        (d + f.get(1).copied().unwrap_or(0), q + f.get(2).copied().unwrap_or(0))
+    })
+}
+
 /// Counters that do not reset between runs are reported as the change over this run.
 struct Before {
     err: (u64, u64, u64),
@@ -259,6 +272,7 @@ struct Before {
     srv_cpu: u64,
     lost: u64,
     ce: u64,
+    soft: (u64, u64),
 }
 
 async fn before(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection) -> Result<Before> {
@@ -270,19 +284,22 @@ async fn before(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection) -
         srv_cpu: kv(&c.ctl(ctl, "cpu").await?, "ms"),
         lost: st.path.lost_packets,
         ce: st.path.congestion_events,
+        soft: softnet(),
     })
 }
 
-/// The run's diagnostics as JSON: the same fields for every phase and mode.
-async fn after(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b: &Before, extra: &str) -> Result<String> {
+/// The run's diagnostics as JSON. `cpu_end` is the client's CPU time when the timed
+/// part of the run ended (the wait for the send buffer to empty is not part of it).
+async fn after(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b: &Before, cpu_end: u64, extra: &str) -> Result<String> {
     let (e, se) = (sub(udp_errors(), b.err), sub(server_udp(c, ctl).await?, b.srv_err));
     let st = data.stats();
     let q = c.ctl(ctl, "qstats").await?;
+    let sn = softnet();
     Ok(format!(
-        "{{{extra}\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"lost_packets\":{},\"congestion_events\":{},\"cwnd_end\":{},\"rtt_ms\":{:.2},\"client_cpu_ms\":{},\"server_cpu_ms\":{},\"client_udp_tx_datagrams\":{},\"client_udp_tx_ios\":{},\"server_udp_rx_datagrams\":{},\"server_udp_rx_ios\":{},\"server_lost_packets\":{}}}",
-        e.1, se.1, e.2, se.2,
+        "{{{extra}\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"softnet_dropped\":{},\"softnet_squeezed\":{},\"lost_packets\":{},\"congestion_events\":{},\"cwnd_end\":{},\"rtt_ms\":{:.2},\"client_cpu_ms\":{},\"server_cpu_ms\":{},\"client_udp_tx_datagrams\":{},\"client_udp_tx_ios\":{},\"server_udp_rx_datagrams\":{},\"server_udp_rx_ios\":{},\"server_lost_packets\":{}}}",
+        e.1, se.1, e.2, se.2, sn.0 - b.soft.0, sn.1 - b.soft.1,
         st.path.lost_packets - b.lost, st.path.congestion_events - b.ce, st.path.cwnd, st.path.rtt.as_secs_f64() * 1e3,
-        cpu_ms() - b.cpu, kv(&c.ctl(ctl, "cpu").await?, "ms") - b.srv_cpu,
+        cpu_end - b.cpu, kv(&c.ctl(ctl, "cpu").await?, "ms") - b.srv_cpu,
         st.udp_tx.datagrams, st.udp_tx.ios, kv(&q, "rx_datagrams"), kv(&q, "rx_ios"), kv(&q, "lost")
     ))
 }
@@ -320,7 +337,24 @@ async fn stream_run(server: &str) -> Result<(f64, String)> {
     let r = rx.read_to_end(16).await?;
     let (n, ns) = (u64::from_be_bytes(r[..8].try_into()?), u64::from_be_bytes(r[8..16].try_into()?));
     let mbit = n as f64 * 8.0 / ns as f64 * 1e3;
-    Ok((mbit, after(&c, &ctl, &data, &b, &format!("\"mbit\":{mbit:.1},")).await?))
+    Ok((mbit, after(&c, &ctl, &data, &b, cpu_ms(), &format!("\"mbit\":{mbit:.1},")).await?))
+}
+
+/// The one sender both modes use: a template of the whole datagram (frame header and
+/// payload) is copied once per packet, the run and sequence numbers are written at
+/// `off`, and the datagram waits for room in quinn's send buffer; there is no spin.
+/// Returns (datagrams handed over, client CPU ms when the timed part ended).
+async fn send_flood(conn: &quinn::Connection, template: &[u8], off: usize, epoch: u64) -> Result<(u64, u64)> {
+    let end = Instant::now() + RUN;
+    let mut seq = 0u64;
+    while Instant::now() < end {
+        let mut d = template.to_vec();
+        d[off..off + 8].copy_from_slice(&epoch.to_be_bytes());
+        d[off + 8..off + 16].copy_from_slice(&seq.to_be_bytes());
+        conn.send_datagram_wait(Bytes::from(d)).await?;
+        seq += 1;
+    }
+    Ok((seq, cpu_ms()))
 }
 
 async fn quinn_flood_run(server: &str, epoch: u64) -> Result<Result1> {
@@ -329,33 +363,22 @@ async fn quinn_flood_run(server: &str, epoch: u64) -> Result<Result1> {
     let cap = data.datagram_send_buffer_space();
     let b = before(&c, &ctl, &data).await?;
     c.ctl(&ctl, &format!("flood reset {epoch}")).await?;
-    let end = Instant::now() + RUN;
-    let mut seq = 0u64;
-    while Instant::now() < end {
-        if data.datagram_send_buffer_space() >= PKT {
-            let mut d = vec![0u8; PKT];
-            d[..8].copy_from_slice(&epoch.to_be_bytes());
-            d[8..16].copy_from_slice(&seq.to_be_bytes());
-            data.send_datagram(Bytes::from(d))?;
-            seq += 1;
-        } else {
-            tokio::task::yield_now().await;
-        }
-    }
+    let template = vec![0u8; FRAME + PKT];
+    let (seq, cpu_end) = send_flood(&data, &template, FRAME, epoch).await?;
     while data.datagram_send_buffer_space() < cap {
-        tokio::task::yield_now().await; // every datagram is with the socket
+        tokio::task::yield_now().await; // outside the timed part: every datagram is with the socket
     }
-    finish_flood(&c, &ctl, &data, &b, seq).await
+    finish_flood(&c, &ctl, &data, &b, seq, cpu_end).await
 }
 
-async fn finish_flood(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b: &Before, sent: u64) -> Result<Result1> {
+async fn finish_flood(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b: &Before, sent: u64, cpu_end: u64) -> Result<Result1> {
     let line = c.ctl(ctl, "flood").await?;
     let (unique, nanos, bytes) = (kv(&line, "unique"), kv(&line, "nanos"), kv(&line, "bytes"));
     let extra = format!("\"sent\":{sent},\"unique\":{unique},\"dup\":{},\"stale\":{},", kv(&line, "dup"), kv(&line, "stale"));
     Ok(Result1 {
         mbit: if nanos == 0 { 0.0 } else { bytes as f64 * 8.0 / nanos as f64 * 1e3 },
         loss_pct: 100.0 * (1.0 - unique as f64 / sent as f64),
-        diag: after(c, ctl, data, b, &extra).await?,
+        diag: after(c, ctl, data, b, cpu_end, &extra).await?,
     })
 }
 
@@ -430,22 +453,13 @@ async fn cip_flood_run(server: &str, epoch: u64) -> Result<Result1> {
     let cap = conn.datagram_send_buffer_space();
     let b = before(&c, &ctl, &conn).await?;
     c.ctl(&ctl, &format!("flood reset {epoch}")).await?;
-    let end = Instant::now() + RUN;
-    let mut seq = 0u64;
-    while Instant::now() < end {
-        if conn.datagram_send_buffer_space() >= PKT + hdr.len() {
-            let mut d = hdr.clone();
-            d.extend_from_slice(&udp_packet(src, dst, epoch, seq));
-            conn.send_datagram(Bytes::from(d))?;
-            seq += 1;
-        } else {
-            tokio::task::yield_now().await;
-        }
-    }
+    let mut template = hdr.clone();
+    template.extend_from_slice(&udp_packet(src, dst, 0, 0));
+    let (seq, cpu_end) = send_flood(&conn, &template, hdr.len() + 48, epoch).await?;
     while conn.datagram_send_buffer_space() < cap {
         tokio::task::yield_now().await;
     }
-    finish_flood(&c, &ctl, &conn, &b, seq).await
+    finish_flood(&c, &ctl, &conn, &b, seq, cpu_end).await
 }
 
 async fn cip_ping_run(server: &str) -> Result<Vec<f64>> {
@@ -493,48 +507,27 @@ async fn quinn_ping_run(server: &str) -> Result<Vec<f64>> {
     Ok(lat)
 }
 
-/// Every run, in every phase and mode, is on its own connection, endpoint and socket.
-pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
-    let mut json = vec![format!("\"mode\":\"{mode}\""), format!("\"packet_bytes\":{PKT}"), format!("\"run_seconds\":{}", RUN.as_secs()), "\"connection_per_run\":true".to_string()];
-    let (mut dg_mbit, mut dg_loss, mut diag) = (Vec::new(), Vec::new(), Vec::new());
-    let lat;
-    match mode {
-        "quinn" => {
-            let (mut sm, mut sd) = (Vec::new(), Vec::new());
-            for _ in 0..RUNS {
-                let (m, d) = stream_run(server).await?;
-                sm.push(m);
-                sd.push(d);
-            }
-            json.push(format!("\"stream_mbit\":{sm:?}"));
-            json.push(format!("\"stream_mbit_median\":{:.1}", median(&mut sm.clone())));
-            json.push(format!("\"stream_runs\":[{}]", sd.join(",")));
-            for run in 0..RUNS as u64 {
-                let r = quinn_flood_run(server, run + 1).await?;
-                dg_mbit.push(r.mbit);
-                dg_loss.push(r.loss_pct);
-                diag.push(r.diag);
-            }
-            lat = quinn_ping_run(server).await?;
+/// One run of one phase, on its own connection, endpoint and socket, written as JSON.
+/// The caller (the namespace script) loops over runs, so it can read the kernel's
+/// counters around each one.
+pub async fn run(server: &str, mode: &str, phase: &str, epoch: u64, out: &str) -> Result<()> {
+    let head = format!("\"mode\":\"{mode}\",\"phase\":\"{phase}\",\"epoch\":{epoch},\"packet_bytes\":{PKT},\"run_seconds\":{}", RUN.as_secs());
+    let body = match (mode, phase) {
+        ("quinn", "stream") => {
+            let (m, d) = stream_run(server).await?;
+            format!("\"mbit\":{m:.1},\"diag\":{d}")
         }
-        "connect-ip" => {
-            for run in 0..RUNS as u64 {
-                let r = cip_flood_run(server, run + 1).await?;
-                dg_mbit.push(r.mbit);
-                dg_loss.push(r.loss_pct);
-                diag.push(r.diag);
-            }
-            lat = cip_ping_run(server).await?;
+        ("quinn", "flood") | ("connect-ip", "flood") => {
+            let r = if mode == "quinn" { quinn_flood_run(server, epoch).await? } else { cip_flood_run(server, epoch).await? };
+            format!("\"mbit\":{:.1},\"loss_pct\":{:.4},\"diag\":{}", r.mbit, r.loss_pct, r.diag)
         }
-        other => return Err(anyhow!("mode {other}: quinn or connect-ip")),
-    }
-    json.push(format!("\"dgram_mbit\":{dg_mbit:?}"));
-    json.push(format!("\"dgram_mbit_median\":{:.1}", median(&mut dg_mbit.clone())));
-    json.push(format!("\"dgram_loss_pct\":{dg_loss:?}"));
-    json.push(format!("\"dgram_runs\":[{}]", diag.join(",")));
-    json.push(format!("\"ping_ms_median\":{:.3}", pct(&mut lat.clone(), 0.5)));
-    json.push(format!("\"ping_ms_p99\":{:.3}", pct(&mut lat.clone(), 0.99)));
-    std::fs::write(out, format!("{{{}}}\n", json.join(",")))?;
+        ("quinn", "ping") | ("connect-ip", "ping") => {
+            let mut lat = if mode == "quinn" { quinn_ping_run(server).await? } else { cip_ping_run(server).await? };
+            format!("\"ping_ms_median\":{:.3},\"ping_ms_p99\":{:.3}", pct(&mut lat.clone(), 0.5), pct(&mut lat, 0.99))
+        }
+        _ => return Err(anyhow!("mode quinn|connect-ip, phase stream|flood|ping (stream is quinn only)")),
+    };
+    std::fs::write(out, format!("{{{head},{body}}}\n"))?;
     println!("{}", std::fs::read_to_string(out)?);
     Ok(())
 }
