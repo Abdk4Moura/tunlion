@@ -44,6 +44,8 @@ jobs:
           node-version: "22"
       - name: Formula / npm / Windows / winget shape
         run: python3 packaging/check-package-shape.py
+      - name: winget single-submission tests (stubbed gh)
+        run: bash packaging/test-winget-pr.sh
       - name: npm launcher tests
         working-directory: packaging/npm
         run: npm test

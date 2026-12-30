@@ -104,6 +104,10 @@ def main() -> int:
     aliases = [line.strip() for line in winget.splitlines() if line.strip().startswith("PortableCommandAlias:")]
     if aliases != ["PortableCommandAlias: tunlion"]:
         errors.append(f"{rel}: must expose exactly the canonical tunlion alias, got {aliases}")
+    # winget policy 1.5.1: moderators require a public privacy statement,
+    # linked from the default-locale manifest.
+    rel = "packaging/winget/Abdk4Moura.Tunlion.locale.en-US.yaml.tmpl"
+    require(rel, read(rel), "\nPrivacyUrl: https://github.com/Abdk4Moura/tunlion/blob/main/PRIVACY.md\n")
 
     # ------------------------------------------------------------ user docs
     # Exact paragraph: the installers do NOT all preserve an existing `tl`, and
