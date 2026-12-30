@@ -632,7 +632,9 @@ pub enum VerdictRepair {
     /// reaper completes that departure (the peer-left handler), not a redial.
     ReapDeferredLeave,
     /// The link is retired, and redialled over its binding when `redial`.
-    Retire { redial: bool },
+    /// `back_off`: its device was not admitted, so its sid is retired for a
+    /// window that grows each time (`Conn::retire_sid_unadmitted`) instead.
+    Retire { redial: bool, back_off: bool },
 }
 
 /// The facts [`verdict_repair`] decides on, read for one link.
@@ -652,6 +654,10 @@ pub struct VerdictRepairObs {
     pub deferred_leave: bool,
     /// The sid already left signaling: it is never redialled.
     pub sid_departed: bool,
+    /// The link's device is not admitted (`Conn::link_unadmitted`): its
+    /// fleet-hello was held as not a member, or a link of this sid already
+    /// ended so. A refusal is no transient fault a redial might clear.
+    pub unadmitted: bool,
 }
 
 /// What a link's verdict does to it. Pure.
@@ -685,7 +691,7 @@ pub fn verdict_repair(o: VerdictRepairObs) -> VerdictRepair {
             } else if o.deferred_leave {
                 VerdictRepair::ReapDeferredLeave
             } else {
-                VerdictRepair::Retire { redial: o.bound && !o.sid_departed }
+                VerdictRepair::Retire { redial: o.bound && !o.sid_departed && !o.unadmitted, back_off: o.unadmitted }
             }
         }
         _ => VerdictRepair::Keep,
@@ -703,7 +709,7 @@ mod verdict_repair_guard {
         let verdicts = [Liveness::Dialing, Liveness::Proving, Liveness::Up { rtt_ms: 5 }, Liveness::Suspect, Liveness::Down];
         let mut out = Vec::new();
         for verdict in verdicts {
-            for bits in 0u8..32 {
+            for bits in 0u8..64 {
                 let b = |i: u8| bits & (1 << i) != 0;
                 out.push(VerdictRepairObs {
                     verdict,
@@ -712,6 +718,7 @@ mod verdict_repair_guard {
                     bound: b(2),
                     deferred_leave: b(3),
                     sid_departed: b(4),
+                    unadmitted: b(5),
                 });
             }
         }
@@ -721,7 +728,7 @@ mod verdict_repair_guard {
     #[test]
     fn a_down_link_is_never_left_where_nothing_bounded_ends_or_replaces_it() {
         let all = every_obs();
-        assert_eq!(all.len(), 5 * 32);
+        assert_eq!(all.len(), 5 * 64);
         for o in all {
             let r = verdict_repair(o);
             let down = o.verdict == Liveness::Down;
@@ -758,9 +765,11 @@ mod verdict_repair_guard {
             if r == VerdictRepair::ReapDeferredLeave {
                 assert!(o.deferred_leave, "{o:?}");
             }
-            // A redial needs a binding and a sid that has not left.
-            if let VerdictRepair::Retire { redial } = r {
-                assert_eq!(redial, o.bound && !o.sid_departed, "{o:?}");
+            // A redial needs a binding, a sid that has not left, and a device
+            // that was not refused: a refused device backs off instead.
+            if let VerdictRepair::Retire { redial, back_off } = r {
+                assert_eq!(redial, o.bound && !o.sid_departed && !o.unadmitted, "{o:?}");
+                assert_eq!(back_off, o.unadmitted, "{o:?}");
                 assert!(!o.deferred_leave, "{o:?}");
             }
         }

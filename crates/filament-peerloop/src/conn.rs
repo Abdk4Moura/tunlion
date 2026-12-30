@@ -1189,6 +1189,17 @@ impl WarmSettings {
 pub use crate::link_manager::{WarmDecision, WarmLinkView, WarmRosterView, warm_decide};
 
 
+/// What a fleet-hello's verdict says about admission (`Conn::note_fleet_hello`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloAdmission {
+    /// The certificate is fine; the access store does not hold the key as a member.
+    NotMember,
+    /// Admitted as a member.
+    Member,
+    /// Refused another way (own key, cut, revoked), which retires the link itself.
+    Refused,
+}
+
 /// Why a link is being dropped. Closed set: every `drop_link` caller
 /// names its reason, and the verdict gate in `drop_link` refuses the
 /// non-immediate ones against a link held Up. A source scan pins the set.
@@ -3256,9 +3267,42 @@ impl Conn {
         self.roster.insert(pid.to_string(), v.clone());
     }
 
-    /// Has a link of this sid ended before while its device was not a member?
-    pub fn ended_unadmitted(&self, pid: &str) -> bool {
-        self.digest.unadmitted_ends.contains_key(pid)
+    /// Note the verdict on this sid's latest fleet-hello, as far as
+    /// admission goes: held as not a member, admitted, or refused another way
+    /// (which retires its link itself). A member's hello clears the count of
+    /// its unadmitted ends: it is admitted now.
+    pub fn note_fleet_hello(&mut self, pid: &str, verdict: HelloAdmission) {
+        match verdict {
+            HelloAdmission::NotMember => {
+                self.digest.hello_not_member.insert(pid.to_string());
+            }
+            HelloAdmission::Member => {
+                self.digest.hello_not_member.remove(pid);
+                self.digest.unadmitted_ends.remove(pid);
+            }
+            HelloAdmission::Refused => {
+                self.digest.hello_not_member.remove(pid);
+            }
+        }
+    }
+
+    /// Is this sid's device not admitted: its fleet-hello held as not a
+    /// member, or a link of this sid already ended while it was? The one
+    /// answer the Down decision (`link_manager::verdict_repair`) reads.
+    pub fn link_unadmitted(&self, pid: &str) -> bool {
+        self.digest.hello_not_member.contains(pid) || self.digest.unadmitted_ends.contains_key(pid)
+    }
+
+    /// Retire a link at Down, the one path the verdict's repair
+    /// (`redial_for_verdict`) and the upkeep sweep share: the link is dropped
+    /// and, when its device was not admitted (`back_off`, the decision's
+    /// answer from [`Conn::link_unadmitted`]), its sid is retired for a
+    /// window that grows each return.
+    pub(crate) fn retire_down_link(&mut self, pid: &str, back_off: bool) {
+        self.drop_link(pid, DropReason::VerdictDown);
+        if back_off {
+            self.retire_sid_unadmitted(pid);
+        }
     }
 
     /// Retire the sid of a device the access store does not know: its link
@@ -4268,6 +4312,7 @@ impl Conn {
         self.note_sid_departed(pid_val);
         // A device that returns does so on a new sid: its refusals are not this one's.
         self.digest.unadmitted_ends.remove(pid_val);
+        self.digest.hello_not_member.remove(pid_val);
         // A force/revoked departure is an IMMEDIATE teardown order. It must not
         // be swallowed by a hand-over already in flight: clear BOTH once-only
         // markers first, so the queued barrier and the controls it carried can

@@ -229,7 +229,7 @@ impl Conn {
             // partial parked for its resume, the rejoin window), not through
             // a retire and a redial.
             VerdictRepair::ReapDeferredLeave => self.reap_deferred(),
-            VerdictRepair::Retire { redial } => {
+            VerdictRepair::Retire { redial, back_off } => {
                 // A sid that already left (`on_known_peer_left` marked its
                 // link) is retired and not redialled: its signals are refused,
                 // so a dial could only fall back to a build toward it.
@@ -239,7 +239,7 @@ impl Conn {
                     if ended { "its transport ended" } else { "silent on a carrier that never ends on its own" },
                     if redial { " and redialling" } else { "" }
                 ));
-                self.drop_link(pid, DropReason::VerdictDown);
+                self.retire_down_link(pid, back_off);
                 // The Suspect verdict's probe for direct was built alongside
                 // this link and has nothing left to upgrade. Kept, it held
                 // the peer's pending: the redial below started nothing, the
@@ -281,6 +281,7 @@ impl Conn {
             bound,
             deferred_leave: self.digest.deferred_left.contains_key(pid),
             sid_departed: self.builds.departed.contains(pid),
+            unadmitted: self.link_unadmitted(pid),
         })
     }
 

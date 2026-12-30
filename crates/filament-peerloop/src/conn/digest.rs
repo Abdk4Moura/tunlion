@@ -91,6 +91,9 @@ pub struct DigestTracker {
     /// a sid's signal lifts its retirement (`note_sid_contact`), and a
     /// stranger's offers must not also wipe the count of its refusals.
     pub(super) unadmitted_ends: SimHashMap<String, u32>,
+    /// Sids whose latest fleet-hello was held as "not a member"
+    /// (`Conn::note_fleet_hello`).
+    pub(super) hello_not_member: SimHashSet<String>,
 }
 
 impl DigestTracker {

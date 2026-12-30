@@ -408,6 +408,7 @@ impl RecvLoop<'_> {
                     // is never admitted as a peer.
                     Ok(ok) if decision == Some(VerifiedHello::OwnDeviceKey) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::Refused);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: {}",
                             fleet_bind::OWN_DEVICE_KEY
@@ -456,6 +457,7 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::NotMember);
                         fleet_unlisted_hellos.insert(
                             pid.clone(),
                             DeferredControl {
@@ -475,6 +477,7 @@ impl RecvLoop<'_> {
                     // either path (`say_key_refusals`).
                     Ok(ok) if matches!(decision, Some(VerifiedHello::CutInStore | VerifiedHello::Revoked)) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::Refused);
                         let cut_in_store = decision == Some(VerifiedHello::CutInStore);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: device revoked (device {})",
@@ -499,6 +502,7 @@ impl RecvLoop<'_> {
                     }
                     Ok(ok) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::Member);
                         // verified_name is resolved from the PROVEN
                         // certificate key, never
                         // from the name the peer sent. A peer that could
