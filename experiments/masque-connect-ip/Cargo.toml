@@ -17,6 +17,7 @@ zeroize = "1.8"
 x509-parser = "0.16"
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
+futures-util = "0.3"
 http = "1"
 anyhow = "1"
 tunlion-access = { path = "/var/tmp/masque/tree/crates/tunlion-access" }

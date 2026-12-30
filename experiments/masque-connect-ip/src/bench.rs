@@ -20,22 +20,43 @@ pub const RUN: Duration = Duration::from_secs(10);
 pub const RUNS: usize = 3;
 pub const PINGS: usize = 200;
 
+/// What the receiver saw of one run. A datagram carries (epoch, seq); a datagram of
+/// another epoch is stale (counted, never part of this run), and a seq seen twice
+/// is a duplicate (counted, never part of unique).
 #[derive(Default, Debug)]
 pub struct Flood {
-    pub count: u64,
-    pub max_seq: u64,
+    pub epoch: u64,
+    seen: Vec<u64>,
+    pub unique: u64,
+    pub dup: u64,
+    pub stale: u64,
     pub bytes: u64,
     pub first: Option<Instant>,
     pub last: Option<Instant>,
 }
 
 impl Flood {
-    pub fn note(&mut self, seq: u64, len: usize) {
+    pub fn reset(&mut self, epoch: u64) {
+        *self = Flood { epoch, ..Default::default() };
+    }
+    pub fn note(&mut self, epoch: u64, seq: u64, len: usize) {
+        if epoch != self.epoch {
+            self.stale += 1;
+            return;
+        }
+        let (w, b) = ((seq / 64) as usize, seq % 64);
+        if self.seen.len() <= w {
+            self.seen.resize(w + 1, 0);
+        }
+        if self.seen[w] >> b & 1 == 1 {
+            self.dup += 1;
+            return;
+        }
+        self.seen[w] |= 1 << b;
         let now = Instant::now();
         self.first.get_or_insert(now);
         self.last = Some(now);
-        self.count += 1;
-        self.max_seq = self.max_seq.max(seq);
+        self.unique += 1;
         self.bytes += len as u64;
     }
     pub fn line(&self) -> String {
@@ -43,8 +64,17 @@ impl Flood {
             (Some(a), Some(b)) => b.duration_since(a).as_nanos(),
             _ => 0,
         };
-        format!("count={} max={} bytes={} nanos={}", self.count, self.max_seq, self.bytes, nanos)
+        format!("unique={} dup={} stale={} bytes={} nanos={}", self.unique, self.dup, self.stale, self.bytes, nanos)
     }
+}
+
+/// UDP counters of this process's network namespace: (InErrors, RcvbufErrors, SndbufErrors).
+pub fn udp_errors() -> (u64, u64, u64) {
+    let t = std::fs::read_to_string("/proc/net/snmp").unwrap_or_default();
+    let mut it = t.lines().filter(|l| l.starts_with("Udp:"));
+    let (Some(h), Some(v)) = (it.next(), it.next()) else { return (0, 0, 0) };
+    let get = |k: &str| h.split_whitespace().position(|x| x == k).and_then(|p| v.split_whitespace().nth(p)?.parse().ok()).unwrap_or(0);
+    (get("InErrors"), get("RcvbufErrors"), get("SndbufErrors"))
 }
 
 pub fn transport() -> Arc<quinn::TransportConfig> {
@@ -64,10 +94,28 @@ pub fn transport() -> Arc<quinn::TransportConfig> {
 pub async fn serve_bench(conn: quinn::Connection, st: Arc<State>) -> Result<()> {
     let dg = {
         let (conn, st) = (conn.clone(), st.clone());
+        let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+        *st.drain.lock().unwrap() = Some(dtx);
         tokio::spawn(async move {
-            while let Ok(d) = conn.read_datagram().await {
-                if d.len() >= 8 {
-                    st.flood.lock().unwrap().note(u64::from_be_bytes(d[..8].try_into().unwrap()), d.len());
+            let note = |d: &Bytes| {
+                if d.len() >= 16 {
+                    st.flood.lock().unwrap().note(u64::from_be_bytes(d[..8].try_into().unwrap()), u64::from_be_bytes(d[8..16].try_into().unwrap()), d.len());
+                }
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(ack) = drx.recv() => {
+                        // everything that arrived before the control request is queued in quinn
+                        while let Some(Ok(d)) = futures_util::FutureExt::now_or_never(conn.read_datagram()) {
+                            note(&d);
+                        }
+                        let _ = ack.send(());
+                    }
+                    r = conn.read_datagram() => match r {
+                        Ok(d) => note(&d),
+                        Err(_) => break,
+                    },
                 }
             }
         })
@@ -182,17 +230,42 @@ fn median(v: &mut Vec<f64>) -> f64 {
     v[(v.len() - 1) / 2]
 }
 
-/// (goodput Mbit/s, loss % relative to the highest sequence seen)
-fn flood_result(line: &str) -> (f64, f64) {
-    let (count, max, bytes, nanos) = (kv(line, "count"), kv(line, "max"), kv(line, "bytes"), kv(line, "nanos"));
-    let mbit = if nanos == 0 { 0.0 } else { bytes as f64 * 8.0 / nanos as f64 * 1e3 };
-    let loss = if count == 0 { 100.0 } else { 100.0 * (1.0 - count as f64 / (max + 1) as f64) };
-    (mbit, loss)
-}
-
 fn pct(v: &mut Vec<f64>, p: f64) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[(((v.len() - 1) as f64) * p).round() as usize]
+}
+
+/// One flood run as the sender and receiver saw it.
+struct Result1 {
+    mbit: f64,
+    loss_pct: f64,
+    diag: String,
+}
+
+/// loss = 1 - unique received / sent, over the same run; the sender had handed every
+/// datagram to the socket (its buffer is empty) before the receiver was asked.
+fn flood_result(line: &str, sent: u64, c_err: (u64, u64, u64), s_err: (u64, u64, u64), conn: &quinn::Connection) -> Result1 {
+    let (unique, nanos, bytes) = (kv(line, "unique"), kv(line, "nanos"), kv(line, "bytes"));
+    let st = conn.stats();
+    Result1 {
+        mbit: if nanos == 0 { 0.0 } else { bytes as f64 * 8.0 / nanos as f64 * 1e3 },
+        loss_pct: 100.0 * (1.0 - unique as f64 / sent as f64),
+        diag: format!(
+            "{{\"sent\":{sent},\"unique\":{unique},\"dup\":{},\"stale\":{},\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"cwnd\":{},\"lost_packets\":{},\"congestion_events\":{},\"rtt_ms\":{:.2}}}",
+            kv(line, "dup"), kv(line, "stale"), c_err.1, s_err.1, c_err.2, s_err.2,
+            st.path.cwnd, st.path.lost_packets, st.path.congestion_events, st.path.rtt.as_secs_f64() * 1e3
+        ),
+    }
+}
+
+/// UDP error counters of the server's namespace, over the control stream.
+async fn server_udp(c: &Client, ctl: &quinn::Connection) -> Result<(u64, u64, u64)> {
+    let l = c.ctl(ctl, "snmp").await?;
+    Ok((kv(&l, "in"), kv(&l, "rcvbuf"), kv(&l, "sndbuf")))
+}
+
+fn sub(a: (u64, u64, u64), b: (u64, u64, u64)) -> (u64, u64, u64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
 }
 
 pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
@@ -202,6 +275,7 @@ pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
     let mut lat = Vec::new();
     let mut dg_mbit = Vec::new();
     let mut dg_loss = Vec::new();
+    let mut diag: Vec<String> = Vec::new();
     match mode {
         "quinn" => {
             let mut stream_mbit = Vec::new();
@@ -218,27 +292,37 @@ pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
                 let (n, ns) = (u64::from_be_bytes(r[..8].try_into()?), u64::from_be_bytes(r[8..16].try_into()?));
                 stream_mbit.push(n as f64 * 8.0 / ns as f64 * 1e3);
             }
+            {
+                let st = ctl.stats();
+                json.push(format!("\"stream_conn_stats\":{{\"cwnd\":{},\"lost_packets\":{},\"congestion_events\":{},\"rtt_ms\":{:.2},\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{}}}", st.path.cwnd, st.path.lost_packets, st.path.congestion_events, st.path.rtt.as_secs_f64() * 1e3, udp_errors().1, server_udp(&c, &ctl).await?.1));
+            }
             json.push(format!("\"stream_mbit\":{:?}", stream_mbit));
             json.push(format!("\"stream_mbit_median\":{:.1}", median(&mut stream_mbit)));
-            for _ in 0..RUNS {
-                c.ctl(&ctl, "flood reset").await?;
+            let cap = ctl.datagram_send_buffer_space();
+            for run in 0..RUNS as u64 {
+                let (e0, s0) = (udp_errors(), server_udp(&c, &ctl).await?);
+                c.ctl(&ctl, &format!("flood reset {}", run + 1)).await?;
                 let end = Instant::now() + RUN;
                 let mut seq = 0u64;
                 while Instant::now() < end {
                     if ctl.datagram_send_buffer_space() >= PKT {
                         let mut d = vec![0u8; PKT];
-                        d[..8].copy_from_slice(&seq.to_be_bytes());
+                        d[..8].copy_from_slice(&(run + 1).to_be_bytes());
+                        d[8..16].copy_from_slice(&seq.to_be_bytes());
                         ctl.send_datagram(Bytes::from(d))?;
                         seq += 1;
                     } else {
                         tokio::task::yield_now().await;
                     }
                 }
-                // a stream round trip after the flood: the server has read every datagram that was coming
+                while ctl.datagram_send_buffer_space() < cap {
+                    tokio::task::yield_now().await; // every datagram is with the socket
+                }
                 let line = c.ctl(&ctl, "flood").await?;
-                let (m, l) = flood_result(&line);
-                dg_mbit.push(m);
-                dg_loss.push(l);
+                let r = flood_result(&line, seq, sub(udp_errors(), e0), sub(server_udp(&c, &ctl).await?, s0), &ctl);
+                dg_mbit.push(r.mbit);
+                dg_loss.push(r.loss_pct);
+                diag.push(r.diag);
             }
             let (mut tx, mut rx) = ctl.open_bi().await?;
             tx.write_all(b"P").await?;
@@ -296,7 +380,7 @@ pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
             tokio::spawn(async move { while let Ok(Some(_)) = r.recv_data().await {} });
             let src = assigned.octets();
             let dst = own.octets();
-            let udp = |seq: u64| -> Vec<u8> {
+            let udp = |epoch: u64, seq: u64| -> Vec<u8> {
                 let mut p = vec![0u8; PKT];
                 p[0] = 0x60;
                 p[4..6].copy_from_slice(&((PKT - 40) as u16).to_be_bytes());
@@ -307,27 +391,34 @@ pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
                 p[40..42].copy_from_slice(&40000u16.to_be_bytes());
                 p[42..44].copy_from_slice(&9u16.to_be_bytes());
                 p[44..46].copy_from_slice(&((PKT - 40) as u16).to_be_bytes());
-                p[48..56].copy_from_slice(&seq.to_be_bytes());
+                p[48..56].copy_from_slice(&epoch.to_be_bytes());
+                p[56..64].copy_from_slice(&seq.to_be_bytes());
                 p
             };
-            for _ in 0..RUNS {
-                c.ctl(&ctl, "flood reset").await?;
+            let cap = conn.datagram_send_buffer_space();
+            for run in 0..RUNS as u64 {
+                let (e0, s0) = (udp_errors(), server_udp(&c, &ctl).await?);
+                c.ctl(&ctl, &format!("flood reset {}", run + 1)).await?;
                 let end = Instant::now() + RUN;
                 let mut seq = 0u64;
                 while Instant::now() < end {
                     if conn.datagram_send_buffer_space() >= PKT + hdr.len() {
                         let mut d = hdr.clone();
-                        d.extend_from_slice(&udp(seq));
+                        d.extend_from_slice(&udp(run + 1, seq));
                         conn.send_datagram(Bytes::from(d))?;
                         seq += 1;
                     } else {
                         tokio::task::yield_now().await;
                     }
                 }
+                while conn.datagram_send_buffer_space() < cap {
+                    tokio::task::yield_now().await;
+                }
                 let line = c.ctl(&ctl, "flood").await?;
-                let (m, l) = flood_result(&line);
-                dg_mbit.push(m);
-                dg_loss.push(l);
+                let r = flood_result(&line, seq, sub(udp_errors(), e0), sub(server_udp(&c, &ctl).await?, s0), &conn);
+                dg_mbit.push(r.mbit);
+                dg_loss.push(r.loss_pct);
+                diag.push(r.diag);
             }
             // ping: ICMPv6 echo to the serving device, one at a time
             for i in 0..PINGS {
@@ -359,6 +450,7 @@ pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
     json.push(format!("\"dgram_mbit\":{:?}", dg_mbit));
     json.push(format!("\"dgram_mbit_median\":{:.1}", median(&mut dg_mbit.clone())));
     json.push(format!("\"dgram_loss_pct\":{:?}", dg_loss));
+    json.push(format!("\"dgram_runs\":[{}]", diag.join(",")));
     json.push(format!("\"ping_ms_median\":{:.3}", pct(&mut lat.clone(), 0.5)));
     json.push(format!("\"ping_ms_p99\":{:.3}", pct(&mut lat, 0.99)));
     std::fs::write(out, format!("{{{}}}\n", json.join(",")))?;
@@ -384,4 +476,30 @@ fn csum(parts: &[&[u8]]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicate_and_a_stale_epoch_never_count_as_received() {
+        let mut f = Flood::default();
+        f.reset(2);
+        f.note(2, 0, 1000);
+        f.note(2, 1, 1000);
+        f.note(2, 1, 1000); // a duplicate
+        f.note(1, 5, 1000); // the previous run's straggler
+        assert_eq!((f.unique, f.dup, f.stale, f.bytes), (2, 1, 1, 2000));
+    }
+
+    #[test]
+    fn loss_cannot_be_negative_when_every_received_seq_was_sent() {
+        let mut f = Flood::default();
+        f.reset(1);
+        (0..10u64).for_each(|s| f.note(1, s, 1));
+        (0..10u64).for_each(|s| f.note(1, s, 1)); // all again
+        assert!(f.unique <= 10);
+        assert_eq!(f.dup, 10);
+    }
 }

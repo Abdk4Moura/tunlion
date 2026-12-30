@@ -39,6 +39,7 @@ struct State {
     sessions: Mutex<Vec<(Key, mpsc::UnboundedSender<Msg>)>>,
     ct: Mutex<Conntrack<Key>>,
     flood: Mutex<bench::Flood>,
+    drain: Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     own: Own,
     own_addr: IpAddr,
     start: Instant,
@@ -237,49 +238,68 @@ async fn session(st: Arc<State>, key: Key, mut stream: Stream, mut reader: Rd, m
         anyhow::Ok(())
     };
     let st2 = st.clone();
+    let (dtx, mut drx) = mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+    *st.drain.lock().unwrap() = Some(dtx);
     let dg = async move {
         loop {
-            let d = reader.read_datagram().await?;
-            if d.stream_id() != sid {
-                st2.bump("drop_other_stream");
-                continue;
-            }
-            let payload = d.into_payload();
-            let Some((ctx, n)) = capsule::get_varint(payload.chunk()) else {
-                st2.bump("drop_no_context");
-                continue;
-            };
-            if ctx != 0 {
-                st2.bump("drop_unknown_context");
-                continue;
-            }
-            let pkt = &payload.chunk()[n..];
-            let now = st2.start.elapsed().as_secs();
-            let v = {
-                let rules = st2.rules.lock().unwrap();
-                let ct = st2.ct.lock().unwrap();
-                gate::inbound(&key, assigned, &st2.own, &rules, &ct, now, pkt)
-            };
-            match v {
-                Verdict::Drop(why) => st2.bump(&format!("drop_{why}")),
-                Verdict::Pass => {
-                    st2.bump("delivered");
-                    if pkt.len() >= 56 && pkt[0] >> 4 == 6 && pkt[6] == 17 {
-                        st2.flood.lock().unwrap().note(u64::from_be_bytes(pkt[48..56].try_into().unwrap()), pkt.len());
+            let d = tokio::select! {
+                biased;
+                Some(ack) = drx.recv() => {
+                    // no more than what already arrived: poll once, hand over what is queued
+                    while let Some(Ok(d)) = futures_util::FutureExt::now_or_never(reader.read_datagram()) {
+                        handle(&st2, &key, assigned, sid, d, &mut sender);
                     }
-                    if let Some(r) = gate::echo_reply(pkt) {
-                        let mut out = vec![0u8];
-                        out.extend_from_slice(&r);
-                        let _ = sender.send_datagram(Bytes::from(out));
-                        st2.bump("echo_replied");
-                    }
+                    let _ = ack.send(());
+                    continue;
                 }
-            }
+                d = reader.read_datagram() => d?,
+            };
+            handle(&st2, &key, assigned, sid, d, &mut sender);
         }
         #[allow(unreachable_code)]
         anyhow::Ok(())
     };
     tokio::select! { r = rd => r, r = wr => r, r = dg => r }
+}
+
+/// One HTTP Datagram from the client: context 0 is an IP packet, decided by the filter.
+fn handle<B: Buf>(st2: &State, key: &Key, assigned: IpAddr, sid: h3::quic::StreamId, d: h3_datagram::datagram::Datagram<B>, sender: &mut Dg) {
+    let key = *key;
+    if d.stream_id() != sid {
+        st2.bump("drop_other_stream");
+        return;
+    }
+    let payload = d.into_payload();
+    let Some((ctx, n)) = capsule::get_varint(payload.chunk()) else {
+        st2.bump("drop_no_context");
+        return;
+    };
+    if ctx != 0 {
+        st2.bump("drop_unknown_context");
+        return;
+    }
+    let pkt = &payload.chunk()[n..];
+    let now = st2.start.elapsed().as_secs();
+    let v = {
+        let rules = st2.rules.lock().unwrap();
+        let ct = st2.ct.lock().unwrap();
+        gate::inbound(&key, assigned, &st2.own, &rules, &ct, now, pkt)
+    };
+    match v {
+        Verdict::Drop(why) => st2.bump(&format!("drop_{why}")),
+        Verdict::Pass => {
+            st2.bump("delivered");
+            if pkt.len() >= 64 && pkt[0] >> 4 == 6 && pkt[6] == 17 {
+                st2.flood.lock().unwrap().note(u64::from_be_bytes(pkt[48..56].try_into().unwrap()), u64::from_be_bytes(pkt[56..64].try_into().unwrap()), pkt.len());
+            }
+            if let Some(r) = gate::echo_reply(pkt) {
+                let mut out = vec![0u8];
+                out.extend_from_slice(&r);
+                let _ = sender.send_datagram(Bytes::from(out));
+                st2.bump("echo_replied");
+            }
+        }
+    }
 }
 
 /// Line protocol on a loopback TCP port, for the test driver.
@@ -348,11 +368,25 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
             }
         }
         ["own"] => Ok(st.own_addr.to_string()),
-        ["flood", "reset"] => {
-            *st.flood.lock().unwrap() = Default::default();
+        ["flood", "reset", e] => {
+            st.flood.lock().unwrap().reset(e.parse()?);
             Ok("ok".into())
         }
-        ["flood"] => Ok(st.flood.lock().unwrap().line()),
+        ["flood"] => {
+            // let the datagram reader take everything that arrived before this request
+            let tx = st.drain.lock().unwrap().clone();
+            if let Some(tx) = tx {
+                let (a, b) = tokio::sync::oneshot::channel();
+                if tx.send(a).is_ok() {
+                    let _ = b.await;
+                }
+            }
+            Ok(st.flood.lock().unwrap().line())
+        }
+        ["snmp"] => {
+            let (i, r, s) = bench::udp_errors();
+            Ok(format!("in={i} rcvbuf={r} sndbuf={s}"))
+        }
         ["stats"] => Ok(st.counters.lock().unwrap().0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")),
         _ => Err(anyhow!("unknown command")),
     }
@@ -389,6 +423,7 @@ async fn start(kx: &str, bind: SocketAddr) -> Result<(Arc<State>, quinn::Endpoin
         sessions: Mutex::default(),
         ct: Mutex::default(),
         flood: Mutex::default(),
+        drain: Mutex::default(),
         own: Own { addrs: vec![own_addr], overlays: vec![filament_overlay::prefix_cidr().parse().map_err(|_| anyhow!("prefix"))?], relayed: vec![] },
         own_addr,
         start: Instant::now(),
