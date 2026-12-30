@@ -151,4 +151,107 @@ export component DeviceAccess inherits VerticalLayout {
         text: "No rule reaches " + Access.dev-name + " now.";
         color: Theme.sub;
     }
+    // The prefixes it advertises: each one shared by a rule, written in the
+    // composer (who is the owner's to pick there).
+    if Access.dev-routes.length > 0: SectionLabel {
+        text: "Networks it carries";
+        spoken: "Networks " + Access.dev-name + " carries";
+    }
+    if Access.dev-routes.length > 0: Hairline { }
+    for r in Access.dev-routes: Rectangle {
+        min-height: 40px;
+        accessible-role: list-item;
+        accessible-label: Access.dev-name + " " + r.words;
+        HorizontalLayout {
+            padding-top: Space.s4;
+            padding-bottom: Space.s4;
+            spacing: Space.s8;
+            // An exit node carries all traffic, not one network: its own
+            // tone and mark.
+            if r.exit: Rectangle {
+                width: 3px;
+                border-radius: 1px;
+                background: Theme.warn;
+            }
+            Text {
+                text: r.words;
+                font-weight: 600;
+                color: r.exit ? Theme.warn-text : Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Share with…";
+                    spoken: r.spoken;
+                    enabled: !Access.busy;
+                    clicked => {
+                        Access.share-route(r.cidr);
+                    }
+                }
+            }
+        }
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.rule;
+        }
+    }
+    // Other devices' networks this one could use: one action per router.
+    if Access.dev-uses.length > 0: SectionLabel {
+        text: "Networks through other devices";
+        spoken: "Networks " + Access.dev-name + " could use";
+    }
+    if Access.dev-uses.length > 0: Hairline { }
+    for u in Access.dev-uses: Rectangle {
+        min-height: 40px;
+        accessible-role: list-item;
+        accessible-label: u.router + " carries " + u.words;
+        HorizontalLayout {
+            padding-top: Space.s4;
+            padding-bottom: Space.s4;
+            spacing: Space.s8;
+            VerticalLayout {
+                alignment: center;
+                spacing: Space.s2;
+                Text {
+                    text: u.router;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                Text {
+                    text: u.words;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Use " + u.router + "'s network";
+                    enabled: !Access.busy;
+                    clicked => {
+                        Access.use-route(u.router);
+                    }
+                }
+            }
+        }
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.rule;
+        }
+    }
 }

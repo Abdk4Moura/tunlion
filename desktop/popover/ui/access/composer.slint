@@ -689,6 +689,33 @@ export component Composer inherits Rectangle {
                     }
                 }
             }
+            // An exit route gives all traffic, not one network: said before
+            // Confirm, in its own tone.
+            if Access.exit-line != "": Rectangle {
+                border-radius: Radius.card;
+                border-width: 1px;
+                border-color: Theme.warn;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: "Exit node";
+                VerticalLayout {
+                    padding: Space.s12;
+                    spacing: Space.s2;
+                    Text {
+                        text: "Exit node";
+                        font-size: TypeSize.small;
+                        font-weight: 600;
+                        color: Theme.warn-text;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: Access.exit-line;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: Access.exit-line;
+                    }
+                }
+            }
             if Access.refusal != "": Rectangle {
                 border-radius: Radius.card;
                 border-width: 1px;

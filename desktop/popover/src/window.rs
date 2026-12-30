@@ -3085,6 +3085,11 @@ pub const STATES: &[(&str, bool)] = &[
     ("R/waiting", true),
     ("R/default", true),
     ("R/device", true),
+    // Subnet routes: studio advertises a LAN and offers itself as an exit
+    // node; its page, and nas's page with Use studio's network.
+    ("R/routes", true),
+    ("R/useroute", true),
+    ("R/routeexit", true),
 ];
 
 #[cfg(feature = "renders")]
@@ -3165,6 +3170,11 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "longnames" | "longvalue" => {
             if let Some(d) = devices.pointer_mut("/data/devices/0/name") {
                 *d = Value::String("the-render-farm-machine-in-the-basement-rack-three.example.internal".into());
+            }
+        }
+        "routes" | "useroute" | "routeexit" => {
+            if let Some(st) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).and_then(|d| d.iter_mut().find(|x| x["name"] == "studio")) {
+                st["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
             }
         }
         // First run: no device but this one, nothing waiting, nothing sent.
@@ -3398,7 +3408,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "this", false);
             ui.set_lock_confirm(key == "thisconfirm");
         }
-        "rules" | "open" | "compose" | "asked" => sel(&c, "rules", false),
+        "rules" | "open" | "compose" | "asked" | "routeexit" => sel(&c, "rules", false),
         "groups" => sel(&c, "groups", false),
         "waiting" => {
             sel(&c, "groups", false);
@@ -3408,7 +3418,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "groups", false);
             c.st.borrow_mut().access.group = "@default".into();
         }
-        "device" => sel(&c, "studio", true),
+        "device" | "routes" => sel(&c, "studio", true),
+        "useroute" => sel(&c, "nas", true),
         _ => {}
     }
     if preview {

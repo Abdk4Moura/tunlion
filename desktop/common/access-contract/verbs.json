@@ -3,5 +3,7 @@
  {"verb": "files", "phrase": "send files", "prep": "to"},
  {"verb": "folders", "phrase": "open folders", "prep": "on"},
  {"verb": "connect", "phrase": "connect", "prep": "to"},
- {"verb": "route:", "phrase": "route {cidr}", "prep": "via"}
+ {"verb": "route:", "phrase": "route {cidr}", "prep": "via"},
+ {"verb": "route:0.0.0.0/0", "phrase": "send all internet traffic (exit node)", "prep": "via"},
+ {"verb": "route:::/0", "phrase": "send all internet traffic (exit node)", "prep": "via"}
 ]}

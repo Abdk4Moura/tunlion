@@ -65,6 +65,11 @@ pub struct Device {
     /// here. None for a device that is not a key member, or an older CLI.
     pub group_online: Option<u32>,
     pub group_total: Option<u32>,
+    /// The prefixes it advertises (`routes`): for this device its own
+    /// advertise-routes, for a peer what its signed announce carried.
+    /// `0.0.0.0/0` or `::/0` offers it as an exit node. Empty when the CLI
+    /// gives none.
+    pub routes: Vec<String>,
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -99,6 +104,21 @@ impl Device {
     pub fn shown(&self) -> String {
         if self.label.is_empty() { safe_text(&self.name) } else { self.label.clone() }
     }
+}
+
+/// A row's advertised prefixes: another device's words, so only text that
+/// is a prefix (digits, hex, `.`, `:`, one `/` and a length) is kept, each
+/// once, in the CLI's order.
+fn routes(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for r in v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim) {
+        let ok = r.len() <= 43
+            && r.split_once('/').is_some_and(|(a, n)| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':') && !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()));
+        if ok && !out.iter().any(|o| o == r) {
+            out.push(r.to_string());
+        }
+    }
+    out
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -141,6 +161,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 lockdown: d["lockdown"].as_bool(),
                 group_online: d["groupOnline"].as_u64().map(|n| n as u32),
                 group_total: d["groupTotal"].as_u64().map(|n| n as u32),
+                routes: routes(&d["routes"]),
             })
         })
         .collect();
@@ -1768,6 +1789,18 @@ mod tests {
         assert_eq!(row_line(&by("studio")), "files, shell here");
         assert_eq!(row_line(&by("dvps")), "nothing here");
         assert_eq!(devices(&json!({"devices": [{"name": "x"}]})), vec![], "the envelope (`data.devices`) only");
+    }
+
+    #[test]
+    fn advertised_routes_keep_only_prefixes_and_are_empty_without_the_key() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "studio", "routes": ["192.168.1.0/24", " 0.0.0.0/0", "::/0", "192.168.1.0/24", "fd00::/8", "evil; rm -rf /", "10.0.0.0", "1.2.3.4/abc", 7]},
+            {"name": "nas"},
+            {"name": "pi", "routes": null}
+        ]}}));
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().routes.clone();
+        assert_eq!(by("studio"), ["192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::/8"]);
+        assert!(by("nas").is_empty() && by("pi").is_empty());
     }
 
     #[test]

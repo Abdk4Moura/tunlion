@@ -260,6 +260,34 @@ pub fn prep(verb: &str) -> &'static str {
 /// The verbs the composer offers, in its order.
 pub const VERBS: [&str; 4] = ["shell", "files", "folders", "connect"];
 
+/// A prefix a device advertises that is a default route (`0.0.0.0/0`,
+/// `::/0`): the device offers itself as an exit node for all traffic.
+pub fn is_exit(cidr: &str) -> bool {
+    matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
+}
+
+/// The grant verb that lets a device use a prefix: `route:192.168.1.0/24`.
+pub fn route_verb(cidr: &str) -> String {
+    format!("route:{}", cidr.trim())
+}
+
+/// An advertised prefix as a device's page says it: "can reach
+/// 192.168.1.0/24", or "can be an exit node (all internet traffic)".
+pub fn reach_line(cidr: &str) -> String {
+    if is_exit(cidr) { "can be an exit node (all internet traffic)".into() } else { format!("can reach {}", cidr.trim()) }
+}
+
+/// The composer's confirmation for a sentence whose verb is an exit route,
+/// naming what it gives; None for any other verb.
+pub fn exit_line(verb: &str, who: Option<&Sel>, on: Option<&Sel>) -> Option<String> {
+    if !verb.strip_prefix("route:").is_some_and(is_exit) {
+        return None;
+    }
+    let who = who.filter(|w| !w.name.is_empty() || w.kind != "pattern").map_or_else(|| "who you pick".to_string(), Sel::word);
+    let on = on.map_or_else(|| "this device".to_string(), Sel::word);
+    Some(format!("This makes {on} an exit node: all internet traffic from {who} goes out through it, not just one network."))
+}
+
 /// The words between the two sides: "may open a shell on"; a never rule's
 /// "never" is its own tag, so here only "open a shell on".
 pub fn middle(r: &Rule) -> String {
@@ -1282,6 +1310,29 @@ mod tests {
         let p = Preview { gains: vec![Change { device: "web-1".into(), on: "pop-os".into(), verb: "files".into() }], ..Preview::default() };
         assert_eq!(effect_words(&p), "web-1 gains send files to pop-os.");
         assert!(VERBS.iter().all(|v| verb_table().iter().any(|r| r.0 == *v)), "every composer verb is in verbs.json");
+    }
+
+    #[test]
+    fn an_exit_prefix_is_named_as_an_exit_node_everywhere() {
+        let phone = Sel::named("device", "phone");
+        let studio = Sel::named("device", "studio");
+        for cidr in ["0.0.0.0/0", "::/0"] {
+            assert!(is_exit(cidr));
+            assert_eq!(reach_line(cidr), "can be an exit node (all internet traffic)");
+            let v = route_verb(cidr);
+            assert_eq!((verb_phrase(&v), prep(&v)), ("send all internet traffic (exit node)".to_string(), "via"));
+            let d = Draft { never: false, who: phone.clone(), verb: v.clone(), on: studio.clone(), until: None };
+            assert_eq!(d.sentence(), "phone may send all internet traffic (exit node) via studio");
+            assert_eq!(exit_line(&v, Some(&phone), Some(&studio)).as_deref(), Some("This makes studio an exit node: all internet traffic from phone goes out through it, not just one network."));
+            assert!(exit_line(&v, None, Some(&studio)).unwrap().contains("from who you pick"));
+        }
+        assert!(!is_exit("192.168.1.0/24") && !is_exit("10.0.0.0/8"));
+        assert_eq!(reach_line("192.168.1.0/24"), "can reach 192.168.1.0/24");
+        assert_eq!(exit_line("route:192.168.1.0/24", Some(&phone), Some(&studio)), None);
+        assert_eq!(exit_line("shell", Some(&phone), Some(&studio)), None);
+        let d = Draft { never: false, who: phone, verb: route_verb("192.168.1.0/24"), on: studio, until: None };
+        assert_eq!(draft_args(&d, true), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--preview", "--json"]);
+        assert_eq!(d.sentence(), "phone may route 192.168.1.0/24 via studio");
     }
 
     #[test]

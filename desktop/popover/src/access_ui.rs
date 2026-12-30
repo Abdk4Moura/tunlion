@@ -9,7 +9,7 @@
 //! works out who a rule reaches.
 
 use super::{Ctx, State};
-use crate::{Access, AppWindow, Choice, MemberRow, OtherRow, RuleRow, WaitRow};
+use crate::{Access, AppWindow, Choice, MemberRow, OtherRow, RouteRow, RuleRow, UseRow, WaitRow};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::time::Duration;
@@ -37,7 +37,11 @@ pub(super) struct AccessState {
     pub composing: bool,
     pub never: bool,
     pub who: Option<ax::Sel>,
+    /// An index into `verbs()`: the fixed verbs, then `routes`.
     pub verb: usize,
+    /// The prefixes this composer offers as `route:CIDR` verbs, after the
+    /// fixed ones: the router's, when Share with… or Use a network opened it.
+    pub routes: Vec<String>,
     pub on: Option<ax::Sel>,
     pub until: usize,
     pub patterning: bool,
@@ -77,6 +81,11 @@ pub(super) struct AccessState {
 }
 
 impl AccessState {
+    /// The verbs the composer offers now, in its order.
+    fn verbs(&self) -> Vec<String> {
+        ax::VERBS.iter().map(|v| v.to_string()).chain(self.routes.iter().map(|c| ax::route_verb(c))).collect()
+    }
+
     fn known(&self) -> Vec<String> {
         ax::known_devices(self.groups.as_deref().unwrap_or_default(), self.rules.as_deref().unwrap_or_default())
     }
@@ -112,6 +121,7 @@ impl AccessState {
         self.never = false;
         self.who = None;
         self.verb = 0;
+        self.routes.clear();
         self.on = None;
         self.until = 0;
         self.patterning = false;
@@ -142,7 +152,7 @@ impl AccessState {
 
     pub fn draft(&self, now: u64) -> Option<ax::Draft> {
         let who = self.who.clone().filter(|w| w.kind != "pattern" || !w.name.trim().is_empty())?;
-        let d = ax::Draft { never: self.never, who, verb: ax::VERBS.get(self.verb)?.to_string(), on: self.on.clone()?, until: ax::UNTILS.get(self.until).and_then(|u| u.at(now)) };
+        let d = ax::Draft { never: self.never, who, verb: self.verbs().get(self.verb)?.clone(), on: self.on.clone()?, until: ax::UNTILS.get(self.until).and_then(|u| u.at(now)) };
         d.complete().then_some(d)
     }
 }
@@ -184,6 +194,18 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
             let p = ax::preview(&serde_json::from_str(include_str!("../../common/access-contract/preview-grant.json")).expect("desktop/common/access-contract")).expect("an effect");
             a.effect = (2, ax::effect_words(&p));
             (a.gains, a.loses) = ax::effect_parts(&p);
+        }
+        // Share with… pressed on studio's exit prefix, pixel picked.
+        "routeexit" => {
+            let routes = s.device("studio").map(|d| d.routes.clone()).unwrap_or_default();
+            let a = &mut s.access;
+            a.composing = true;
+            a.who = Some(ax::Sel::named("device", "pixel"));
+            a.verb = ax::VERBS.len() + routes.iter().position(|c| ax::is_exit(c)).unwrap_or(0);
+            a.routes = routes;
+            a.on = Some(ax::Sel::named("device", "studio"));
+            a.effect = (2, String::new());
+            a.gains = "pixel gains send all internet traffic (exit node) via studio.".into();
         }
         "asked" => {
             let now = s.now;
@@ -310,7 +332,8 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     if g.get_query().as_str() != a.query {
         g.set_query(a.query.clone().into());
     }
-    g.set_verb_choices(choices(ax::VERBS.iter().map(|v| (v.to_string(), ax::verb_phrase(v)))));
+    let verbs = a.verbs();
+    g.set_verb_choices(choices(verbs.iter().map(|v| (v.clone(), ax::verb_phrase(v)))));
     g.set_until_choices(choices(ax::UNTILS.iter().map(|u| (String::new(), u.label(s.now)))));
     let at = |list: &[ax::Sel], x: &Option<ax::Sel>| x.as_ref().and_then(|x| list.iter().position(|c| c == x || (c.kind == "pattern" && x.kind == "pattern"))).map_or(-1, |i| i as i32);
     g.set_who(at(&who, &a.who));
@@ -318,9 +341,10 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     g.set_never(a.never);
     g.set_verb(a.verb as i32);
     g.set_until(a.until as i32);
-    let verb = ax::VERBS.get(a.verb).copied().unwrap_or("shell");
+    let verb = verbs.get(a.verb).map_or("shell", String::as_str);
     g.set_verb_word(ax::verb_phrase(verb).into());
     g.set_prep(ax::prep(verb).into());
+    g.set_exit_line(a.composing.then(|| ax::exit_line(verb, a.who.as_ref(), a.on.as_ref())).flatten().unwrap_or_default().into());
     g.set_who_word(a.who.as_ref().map(|w| if w.kind == "pattern" && w.name.is_empty() { "a pattern…".to_string() } else { w.word() }).unwrap_or_else(|| "pick who".into()).into());
     g.set_who_picked(a.who.is_some());
     g.set_on_picked(a.on.is_some());
@@ -378,7 +402,54 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
         g.set_others(ModelRc::new(VecModel::from(
             ax::other_rows(&rules, &d).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
         )));
+        // Its advertised prefixes (the `routes` of its devices row), and the
+        // other devices that advertise some.
+        let mine = s.device(&d).map(|x| x.routes.clone()).unwrap_or_default();
+        g.set_dev_routes(ModelRc::new(VecModel::from(
+            mine.iter()
+                .map(|c| RouteRow {
+                    cidr: c.clone().into(),
+                    words: ax::reach_line(c).into(),
+                    exit: ax::is_exit(c),
+                    spoken: if ax::is_exit(c) { format!("Share {d} as an exit node with…") } else { format!("Share {d}'s {c} with…") }.into(),
+                })
+                .collect::<Vec<_>>(),
+        )));
+        g.set_dev_uses(ModelRc::new(VecModel::from(
+            s.devices
+                .iter()
+                .filter(|x| x.name != d && !x.routes.is_empty())
+                .map(|x| UseRow { router: x.name.clone().into(), words: x.routes.iter().map(|c| if ax::is_exit(c) { "exit node".to_string() } else { c.clone() }).collect::<Vec<_>>().join(", ").into() })
+                .collect::<Vec<_>>(),
+        )));
+    } else {
+        g.set_dev_routes(ModelRc::default());
+        g.set_dev_uses(ModelRc::default());
     }
+}
+
+/// Open the composer on the Rules page for a router's prefix: the verb
+/// `route:CIDR` (the router's other prefixes one pick away), where = the
+/// router, and who as given (None: the owner picks, its picker open). The
+/// one composer: its effect before Save, its Confirm, its refusal.
+fn compose_route(c: &Ctx, who: Option<ax::Sel>, router: &str, cidr: &str) {
+    let Some(routes) = c.st.borrow().device(router).map(|d| d.routes.clone()).filter(|r| r.iter().any(|x| x == cidr)) else { return };
+    c.select("rules");
+    {
+        let mut s = c.st.borrow_mut();
+        s.access.said = (0, String::new());
+        let a = &mut s.access;
+        a.close_composer();
+        a.composing = true;
+        a.verb = ax::VERBS.len() + routes.iter().position(|x| x == cidr).unwrap_or(0);
+        a.routes = routes;
+        a.who = who.clone();
+        a.on = Some(ax::Sel::named("device", router));
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        ui.global::<Access>().set_slot(if who.is_none() { 0 } else { -1 });
+    }
+    ask_effect(c);
 }
 
 fn add_list(a: &AccessState, g: &ax::Group) -> Vec<String> {
@@ -629,7 +700,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                         }
                     }
                     1 => a.never = i == 1,
-                    2 => a.verb = i.min(ax::VERBS.len() - 1),
+                    2 => a.verb = i.min(a.verbs().len() - 1),
                     3 => a.on = a.on_list(3).get(i).cloned(),
                     _ => a.until = i.min(ax::UNTILS.len() - 1),
                 }
@@ -933,6 +1004,29 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 }
                 redraw(&c2);
             });
+        });
+    }
+    {
+        let c = c.clone();
+        // Share with… on a router's page: who is left to pick.
+        g.on_share_route(move |cidr| {
+            let Some(d) = device_shown(&c.st.borrow()) else { return };
+            compose_route(&c, None, &d, &cidr);
+        });
+    }
+    {
+        let c = c.clone();
+        // Use ROUTER's network on another device's page: who is this device;
+        // the router's first network that is not an exit, else its exit.
+        g.on_use_route(move |router| {
+            let (who, cidr) = {
+                let s = c.st.borrow();
+                let Some(d) = device_shown(&s) else { return };
+                let Some(r) = s.device(&router) else { return };
+                let Some(cidr) = r.routes.iter().find(|x| !ax::is_exit(x)).or(r.routes.first()).cloned() else { return };
+                (d, cidr)
+            };
+            compose_route(&c, Some(ax::Sel::named("device", &who)), &router, &cidr);
         });
     }
     {
