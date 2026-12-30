@@ -255,6 +255,50 @@ pub fn cpu_ms() -> u64 {
     (g(11) + g(12)) * 10
 }
 
+/// Drop and discard counters of this process's network namespace, by name: the UDP and IP
+/// MIB fields that count packets lost on the receive path, and the interfaces' own
+/// drop and error counters (summed over every interface but lo). Names are fixed.
+pub fn ns_counters() -> std::collections::BTreeMap<String, u64> {
+    let mut m = std::collections::BTreeMap::new();
+    let t = std::fs::read_to_string("/proc/net/snmp").unwrap_or_default();
+    for proto in ["Udp", "Ip"] {
+        let mut it = t.lines().filter(|l| l.starts_with(&format!("{proto}:")));
+        let (Some(h), Some(v)) = (it.next(), it.next()) else { continue };
+        let want: &[&str] = if proto == "Udp" { &["InErrors", "RcvbufErrors", "InCsumErrors", "MemErrors"] } else { &["InDiscards", "InHdrErrors", "InAddrErrors", "InNoRoutes", "OutDiscards"] };
+        for (k, x) in h.split_whitespace().zip(v.split_whitespace()).skip(1) {
+            if want.contains(&k) {
+                m.insert(format!("{}_{}", proto.to_lowercase(), k), x.parse().unwrap_or(0));
+            }
+        }
+    }
+    for f in ["rx_dropped", "tx_dropped", "rx_errors", "tx_errors"] {
+        let mut sum = 0;
+        for e in std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+            if e.file_name() != "lo" {
+                sum += std::fs::read_to_string(e.path().join("statistics").join(f)).ok().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(0);
+            }
+        }
+        m.insert(format!("if_{f}"), sum);
+    }
+    m
+}
+
+pub fn ns_line_pub() -> String {
+    ns_line(&ns_counters())
+}
+
+fn ns_line(m: &std::collections::BTreeMap<String, u64>) -> String {
+    m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+}
+
+fn ns_parse(l: &str) -> std::collections::BTreeMap<String, u64> {
+    l.split_whitespace().filter_map(|w| w.split_once('=')).filter_map(|(k, v)| Some((k.to_string(), v.parse().ok()?))).collect()
+}
+
+fn ns_delta_json(a: &std::collections::BTreeMap<String, u64>, b: &std::collections::BTreeMap<String, u64>) -> String {
+    format!("{{{}}}", a.iter().map(|(k, v)| format!("\"{k}\":{}", v.saturating_sub(b.get(k).copied().unwrap_or(0)))).collect::<Vec<_>>().join(","))
+}
+
 /// Kernel input-backlog drops and squeezes, summed over CPUs (not per namespace).
 pub fn softnet() -> (u64, u64) {
     let t = std::fs::read_to_string("/proc/net/softnet_stat").unwrap_or_default();
@@ -273,6 +317,8 @@ struct Before {
     lost: u64,
     ce: u64,
     soft: (u64, u64),
+    ns: std::collections::BTreeMap<String, u64>,
+    srv_ns: std::collections::BTreeMap<String, u64>,
 }
 
 async fn before(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection) -> Result<Before> {
@@ -285,6 +331,8 @@ async fn before(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection) -
         lost: st.path.lost_packets,
         ce: st.path.congestion_events,
         soft: softnet(),
+        ns: ns_counters(),
+        srv_ns: ns_parse(&c.ctl(ctl, "nsc").await?),
     })
 }
 
@@ -296,8 +344,9 @@ async fn after(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b:
     let q = c.ctl(ctl, "qstats").await?;
     let sn = softnet();
     Ok(format!(
-        "{{{extra}\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"softnet_dropped\":{},\"softnet_squeezed\":{},\"lost_packets\":{},\"congestion_events\":{},\"cwnd_end\":{},\"rtt_ms\":{:.2},\"client_cpu_ms\":{},\"server_cpu_ms\":{},\"client_udp_tx_datagrams\":{},\"client_udp_tx_ios\":{},\"server_udp_rx_datagrams\":{},\"server_udp_rx_ios\":{},\"server_lost_packets\":{}}}",
+        "{{{extra}\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"softnet_dropped\":{},\"softnet_squeezed\":{},\"client_ns\":{},\"server_ns\":{},\"lost_packets\":{},\"congestion_events\":{},\"cwnd_end\":{},\"rtt_ms\":{:.2},\"client_cpu_ms\":{},\"server_cpu_ms\":{},\"client_udp_tx_datagrams\":{},\"client_udp_tx_ios\":{},\"server_udp_rx_datagrams\":{},\"server_udp_rx_ios\":{},\"server_lost_packets\":{}}}",
         e.1, se.1, e.2, se.2, sn.0 - b.soft.0, sn.1 - b.soft.1,
+        ns_delta_json(&ns_counters(), &b.ns), ns_delta_json(&ns_parse(&c.ctl(ctl, "nsc").await?), &b.srv_ns),
         st.path.lost_packets - b.lost, st.path.congestion_events - b.ce, st.path.cwnd, st.path.rtt.as_secs_f64() * 1e3,
         cpu_end - b.cpu, kv(&c.ctl(ctl, "cpu").await?, "ms") - b.srv_cpu,
         st.udp_tx.datagrams, st.udp_tx.ios, kv(&q, "rx_datagrams"), kv(&q, "rx_ios"), kv(&q, "lost")

@@ -385,6 +385,7 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
             }
             Ok(st.flood.lock().unwrap().line())
         }
+        ["nsc"] => Ok(bench::ns_line_pub()),
         ["cpu"] => Ok(format!("ms={}", bench::cpu_ms())),
         ["qstats"] => {
             let c = st.last_conn.lock().unwrap().clone().context("no connection")?;
