@@ -627,9 +627,10 @@ mod tests {
         assert!(dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("cut")).is_empty());
     }
 
-    /// tunlion's own overlay is an interface like any other: the address of
-    /// laptop on it is dropped only when dialing laptop, and a third device's
-    /// overlay address stays a valid path.
+    /// The route-ownership guard by itself: an address carried by the link to
+    /// laptop is dropped only when dialing laptop. (Overlay addresses are not
+    /// local-network candidates at all; the dial guard in the adapter drops
+    /// them before any dial, see tunlion_lan::iface::lan_candidate.)
     #[test]
     fn ownership_guard_uses_stored_and_live_overlay_addresses() {
         let own = Ownership::build(
