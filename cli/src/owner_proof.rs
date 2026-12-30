@@ -2131,13 +2131,6 @@ pub(crate) fn print_or_json_challenge(
 
 // ---- Command Entry Points ---------------------------------------------------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MigrationSummary {
-    pub(crate) exposed: usize,
-    pub(crate) routes: usize,
-    pub(crate) skipped_expose_peers: Vec<(u16, String)>,
-}
-
 fn record_signed_object(
     ps: &mut PersistentAccessStore,
     signer_pk: &PublicKey,
@@ -2154,13 +2147,6 @@ fn record_signed_object(
         }
     }
     Ok(())
-}
-
-fn parse_cidr_prefix(s: &str) -> Option<Prefix> {
-    let (addr_str, len_str) = s.trim().split_once('/')?;
-    let addr: IpAddr = addr_str.trim().parse().ok()?;
-    let len: u8 = len_str.trim().parse().ok()?;
-    Prefix::new(addr, len)
 }
 
 fn format_last_heard_ago(last_heard: u64, now: u64) -> String {
@@ -2386,124 +2372,19 @@ pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> 
 }
 
 /// Open this device's access store and its signing key for `expose` and
-/// `unexpose`, or `None` when there is no store (then `setup` migrates
-/// expose.json).
-pub(crate) fn open_store_for_share() -> Result<Option<(PersistentAccessStore, crate::overlay::Identity)>> {
+/// `unexpose`. An exposed port is a share the store records; with no store
+/// this refuses, and nothing is written anywhere.
+pub(crate) fn open_store_for_share() -> Result<(PersistentAccessStore, crate::overlay::Identity)> {
     let config_dir = crate::settings::config_dir();
     if !PersistentAccessStore::has_files(&config_dir) {
-        return Ok(None);
+        return Err(err(
+            ExitKind::NoIdentity,
+            "an exposed port is a share this device's access store records, and it has none yet: run `tunlion setup`, or join a mesh, first",
+        ));
     }
     let ps = PersistentAccessStore::open_with_verifier(&config_dir, Arc::new(OwnerVerifier::tunlion()))?;
     let id = crate::overlay::load_identity().context("load the local device key")?;
-    Ok(Some((ps, id)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn migrate_legacy_config_into_store(
-    ps: &mut PersistentAccessStore,
-    self_dev: [u8; 32],
-    sign_device: impl Fn(&[u8]) -> Vec<u8>,
-    owner_pk: &PublicKey,
-    sign_owner: impl Fn(&[u8]) -> Vec<u8>,
-    expose_bindings: &[crate::expose::Binding],
-    advertised_routes: &[String],
-    explicit_only_setting: Option<bool>,
-    resolve_peer: impl Fn(&str) -> Option<[u8; 32]>,
-    inserted_count: &mut usize,
-) -> Result<MigrationSummary> {
-    let mut summary = MigrationSummary::default();
-    let self_pk = PublicKey::ed25519(self_dev);
-
-    for binding in expose_bindings {
-        let svc = format!("port-{}", binding.port);
-        record_signed_object(
-            ps,
-            &self_pk,
-            &sign_device,
-            Object::Publish { service: svc.clone(), port: binding.port },
-            inserted_count,
-        )?;
-        // `mine` (or no name at all) is the live grant below, which the
-        // engine decides when a packet arrives; each other name is a key.
-        let named: Vec<String> = binding
-            .peers
-            .iter()
-            .flatten()
-            .filter(|x| !crate::expose::is_keyword(x, crate::expose::PEER_MINE))
-            .cloned()
-            .collect();
-        let mine = binding.peers.as_ref().is_none_or(|p| p.is_empty())
-            || binding.peers.iter().flatten().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_MINE));
-        if mine {
-            record_signed_object(
-                ps,
-                owner_pk,
-                &sign_owner,
-                Object::Grant(Grant { accounts: None,
-                    intro: None,
-                    from: Grantee::All,
-                    verb: GrantVerb::Connect,
-                    target: Target::Service(self_dev, svc.clone()),
-                    until: None,
-                }),
-                inserted_count,
-            )?;
-        }
-        // An owner-proof grant counts only for a member of the mesh (enrolled,
-        // or joined by key); a peer that is only paired would get a grant that
-        // rests on nothing, so it is skipped and said.
-        let members = filament_peerloop::access_store::member_keys(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
-        for peer in &named {
-            if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
-                record_signed_object(
-                    ps,
-                    owner_pk,
-                    &sign_owner,
-                    Object::Grant(Grant { accounts: None,
-                        intro: None,
-                        from: Grantee::Device(pk),
-                        verb: GrantVerb::Connect,
-                        target: Target::Service(self_dev, svc.clone()),
-                        until: None,
-                    }),
-                    inserted_count,
-                )?;
-            } else {
-                summary.skipped_expose_peers.push((binding.port, peer.clone()));
-            }
-        }
-        summary.exposed += 1;
-    }
-
-    for cidr in advertised_routes {
-        let Some(prefix) = parse_cidr_prefix(cidr) else {
-            continue;
-        };
-        record_signed_object(
-            ps,
-            owner_pk,
-            &sign_owner,
-            Object::Grant(Grant { accounts: None,
-                intro: None,
-                from: Grantee::All,
-                verb: GrantVerb::Route(prefix),
-                target: Target::Device(self_dev),
-                until: None,
-            }),
-            inserted_count,
-        )?;
-        summary.routes += 1;
-    }
-
-    if let Some(exp) = explicit_only_setting {
-        ps.update_local_settings(|ls| {
-            if ls.explicit_only.is_none() {
-                ls.explicit_only = Some(exp);
-            }
-        })?;
-    }
-
-    Ok(summary)
+    Ok((ps, id))
 }
 
 /// One owner credential `tunlion setup` creates (docs/design-access.md
@@ -3047,26 +2928,6 @@ pub(crate) async fn setup_cmd(
         &mut inserted_count,
     )?;
 
-    let expose_bindings = crate::expose::load();
-    let advertised_routes = crate::l3::advertised_prefixes();
-    let explicit_only_setting = match crate::settings::get_str("explicit-only", None).as_deref() {
-        Some("on") => Some(true),
-        Some("off") => Some(false),
-        _ => None,
-    };
-    let migration = migrate_legacy_config_into_store(
-        &mut ps,
-        self_dev,
-        |m| overlay_id.sign(m).to_vec(),
-        &genesis_pk,
-        sign_phrase_fn,
-        &expose_bindings,
-        &advertised_routes,
-        explicit_only_setting,
-        resolve_expose_peer_device_key,
-        &mut inserted_count,
-    )?;
-
     if recorded.holds_owner_key() {
         ps.update_local_settings(|ls| {
             // Owner devices default to explicit exposure (design section 3 rule 6).
@@ -3102,9 +2963,6 @@ pub(crate) async fn setup_cmd(
             "passkey_added": recorded.passkey.map(hex::encode),
             "objects_inserted": inserted_count,
             "phrase_out_notice": (phrase_out.is_some() && !resumed).then_some(PHRASE_OUT_NOTICE.trim()),
-            "migrated_exposed": migration.exposed,
-            "migrated_routes": migration.routes,
-            "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
         }));
     } else {
         let heading = if resumed {
@@ -3123,18 +2981,6 @@ pub(crate) async fn setup_cmd(
         }
         for line in setup_key_lines(&keys, &recorded) {
             ui::say(&line);
-        }
-        if migration.exposed > 0 || migration.routes > 0 {
-            ui::say(&format!(
-                "  migrated: {} exposed port(s), {} advertised route(s)",
-                migration.exposed, migration.routes
-            ));
-        }
-        for (port, peer) in &migration.skipped_expose_peers {
-            ui::say(&format!(
-                "  warning:  skipped expose peer '{peer}' for port {port}: not a member of your mesh",
-                peer = crate::device_names::shown(&peer)
-            ));
         }
         ui::say("  next: tunlion owner list");
     }
@@ -6268,119 +6114,31 @@ mod tests {
         assert!(!reach(&ps, bob));
     }
 
+}
+
+#[cfg(test)]
+mod no_legacy_migration_tests {
+    /// `expose` and `unexpose` write the share to the access store, or refuse:
+    /// with no store there is no later `setup` that reads expose.json.
     #[test]
-    fn legacy_expose_and_routes_migrate_into_signed_store_objects() {
-        let dir = TempDir::new("migrate");
-        let phrase = RecoveryPhrase::generate().unwrap();
-        let sk = phrase.signing_key();
-        let owner_pk = sk.public_key();
-        let root = owner_fingerprint(&owner_pk);
-        let (self_kp, self_dev) = gen_ed();
-        let (_peer_kp, peer_ok) = gen_ed();
+    fn a_share_without_an_access_store_is_refused() {
+        let _cfg = crate::tests::scratch_config_dir("share_without_store");
+        let e = match super::open_store_for_share() {
+            Ok(_) => panic!("a share opened with no access store"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("tunlion setup"), "{e}");
+    }
 
-        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
-        ps.set_root(root).unwrap();
-        ps.insert_signed(&sign_phrase(
-            &phrase,
-            Object::Genesis {
-                cred: Credential {
-                    kind: CredKind::Phrase,
-                    key: owner_pk.clone(),
-                    label: "phrase".into(),
-                    held_on: None,
-                },
-            },
-        ))
-        .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
-            .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None, name: None }))
-            .unwrap();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer_ok, until: None, name: None }))
-            .unwrap();
-
-        let bindings = vec![
-            crate::expose::Binding {
-                port: 8080,
-                target: "127.0.0.1:8080".into(),
-                peers: None,
-            },
-            crate::expose::Binding {
-                port: 9090,
-                target: "127.0.0.1:9090".into(),
-                peers: Some(vec!["nas".into(), "missing-peer".into()]),
-            },
-        ];
-        let routes = vec!["10.42.0.0/24".to_string()];
-        let mut inserted = 0usize;
-        let summary = migrate_legacy_config_into_store(
-            &mut ps,
-            self_dev,
-            |m| self_kp.sign(m).as_ref().to_vec(),
-            &owner_pk,
-            |m| sk.sign(m).to_vec(),
-            &bindings,
-            &routes,
-            Some(true),
-            |name| (name == "nas").then_some(peer_ok),
-            &mut inserted,
-        )
-        .unwrap();
-
-        assert_eq!(summary.exposed, 2);
-        assert_eq!(summary.routes, 1);
-        assert_eq!(summary.skipped_expose_peers, vec![(9090, "missing-peer".to_string())]);
-        assert!(inserted >= 5);
-
-        ps.record_heard(100).unwrap();
-        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
-
-        let self_id = device_id(&self_dev);
-        let peer_id = device_id(&peer_ok);
-        let mut listening = BTreeMap::new();
-        listening.insert(
-            self_id.clone(),
-            tunlion_access::Ports::Only([8080, 9090].into_iter().collect()),
-        );
-        let mut interfaces = BTreeMap::new();
-        interfaces.insert(
-            self_id.clone(),
-            tunlion_access::Interfaces {
-                addrs: vec!["100.64.0.1".parse().unwrap()],
-                subnets: vec!["10.42.0.0/24".parse().unwrap()],
-            },
-        );
-        let overlays = vec!["100.64.0.0/10".parse().unwrap()];
-
-        let bridged = bridge_store(
-            ps.store(),
-            Some(&self_dev),
-            ps.local_state(),
-            listening.clone(),
-            interfaces.clone(),
-            overlays.clone(),
-            100,
-        );
-        let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, 100);
-        let (_other_kp, other_dev) = gen_ed();
-        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None, name: None }))
-            .unwrap();
-        let bridged2 = bridge_store(
-            ps.store(),
-            Some(&self_dev),
-            ps.local_state(),
-            listening,
-            interfaces,
-            overlays,
-            100,
-        );
-        let eng2 = Engine::new(&bridged2.objects, &bridged2.local, &bridged2.world, 100);
-        let other_id = device_id(&other_dev);
-
-        assert!(eng.port_allowed(&self_id, &peer_id, 8080).0);
-        assert!(eng.port_allowed(&self_id, &peer_id, 9090).0);
-        assert!(!eng2.port_allowed(&self_id, &other_id, 9090).0);
-        assert!(eng.decide(&self_id, &peer_id, &tunlion_access::Ask::Route("10.42.0.5".parse().unwrap())).0);
+    /// `setup` reads no legacy config: no expose.json, no advertised routes
+    /// turned into grants, no explicit-only setting.
+    #[test]
+    fn setup_migrates_no_legacy_config() {
+        let src = include_str!("owner_proof.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("tests module")];
+        for needle in ["expose::load(", "advertised_prefixes(", "\"explicit-only\"", "fn migrate_legacy_config_into_store", "struct MigrationSummary"] {
+            assert!(!prod.contains(needle), "setup still carries {needle}");
+        }
     }
 }
 

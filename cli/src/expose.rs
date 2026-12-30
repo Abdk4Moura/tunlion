@@ -483,6 +483,9 @@ pub async fn expose_cmd(
     } else {
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
+    // A share lives in the access store: with none, refuse before saying or
+    // saving anything.
+    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
     ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()))));
     let peers = Some(peers);
 
@@ -490,23 +493,15 @@ pub async fn expose_cmd(
     // The command that repeats this one exactly, for the hints below: plain
     // `expose <port>` asks or refuses now, so it must carry `--peer`.
     let rerun = rerun_command(&binding);
-    // With an access store the port is a share: this device publishes it and
-    // grants connect to exactly the peers named (`mine` is each of the
-    // owner's own devices, live), before any listener exists. A
-    // name with no known key refuses the whole command rather than widening
-    // or silently narrowing the share.
-    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
-        let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
-        crate::owner_proof::share_port_in_store(
-            &mut ps,
-            id.public_key_bytes(),
-            |m| id.sign(m).to_vec(),
-            port,
-            &grantees,
-        )?;
-        drop(ps);
-        let _ = crate::ctl::try_access_sync().await;
-    }
+    // The port is a share: this device publishes it and grants connect to
+    // exactly the peers named (`mine` is each of the owner's own devices,
+    // live), before any listener exists. With no access store this refuses
+    // and writes nothing (above). A name with no known key refuses the whole
+    // command rather than widening or silently narrowing the share.
+    let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
+    crate::owner_proof::share_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port, &grantees)?;
+    drop(ps);
+    let _ = crate::ctl::try_access_sync().await;
     let mut cfg = load();
     cfg.retain(|b| b.port != port);
     cfg.push(binding.clone());
@@ -634,12 +629,13 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
         ui::say(&ui::paint(ui::Tone::Dim, &format!("  :{port} was not exposed")));
         return Ok(());
     }
+    // The share leaves the store first; with no store this refuses and
+    // expose.json is left as it is.
+    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
+    crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
+    drop(ps);
     save(&cfg)?;
-    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
-        crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
-        drop(ps);
-        let _ = crate::ctl::try_access_sync().await;
-    }
+    let _ = crate::ctl::try_access_sync().await;
     ui::say(&format!("  {} stopped exposing :{port}", ui::paint(ui::Tone::Ok, ui::glyph_ok())));
     notify_daemon().await;
     Ok(())

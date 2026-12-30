@@ -1112,6 +1112,24 @@ pub fn set(key: &str, value: &str, peer: Option<&str>) -> Result<Change> {
     set_with(key, value, peer, false)
 }
 
+/// `explicit-only` lives in the access store's local state, where the gates
+/// read it (`auto`: none, so an owner device's default decides). With no
+/// store there is nothing to write: the device has no gates yet.
+fn explicit_only_to_store(value: &str) -> Result<()> {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let dir = config_dir();
+    if !PersistentAccessStore::has_files(&dir) {
+        return Ok(());
+    }
+    let want = match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    PersistentAccessStore::open_with_verifier(&dir, std::sync::Arc::new(tunlion_owner_proof::OwnerVerifier::tunlion()))?.update_local_settings(|l| l.explicit_only = want)?;
+    Ok(())
+}
+
 /// `set`, with the prefer strength (`--hard`) that only `prefer` stores.
 pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Result<Change> {
     let s = lookup(key)?;
@@ -1130,6 +1148,9 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         // The latch keeps lockdown on whatever the file later says, until the
         // owner approves turning it off.
         filament_peerloop::access_gate::record_lockdown_on(&global_path());
+    }
+    if s.key == "explicit-only" {
+        explicit_only_to_store(&new)?;
     }
     let stored = encode_for_store(s, &new, hard);
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
@@ -1822,6 +1843,36 @@ pub fn extract_archive(path: &Path, into: &Path) -> Result<usize> {
     }
     let _ = skipped;
     Ok(written)
+}
+
+#[cfg(test)]
+mod explicit_only_store_tests {
+    use filament_peerloop::access_store::PersistentAccessStore;
+
+    /// `setup` no longer copies the explicit-only setting into the access
+    /// store, so `set explicit-only` writes the store's local state itself:
+    /// the gates read it there, and a setting that only a migration read
+    /// would do nothing.
+    #[test]
+    fn set_explicit_only_takes_effect_in_the_access_store() {
+        let _cfg = crate::tests::scratch_config_dir("explicit_only_store");
+        let dir = super::config_dir();
+        PersistentAccessStore::open(&dir).unwrap().update_local_settings(|l| l.explicit_only = Some(true)).unwrap();
+        let read = || PersistentAccessStore::open(&dir).unwrap().local_state().explicit_only;
+        super::set_with("explicit-only", "off", None, false).unwrap();
+        assert_eq!(read(), Some(false));
+        super::set_with("explicit-only", "on", None, false).unwrap();
+        assert_eq!(read(), Some(true));
+        super::set_with("explicit-only", "auto", None, false).unwrap();
+        assert_eq!(read(), None, "auto: the owner-device default decides");
+    }
+
+    #[test]
+    fn set_explicit_only_without_a_store_writes_none() {
+        let _cfg = crate::tests::scratch_config_dir("explicit_only_nostore");
+        super::set_with("explicit-only", "off", None, false).unwrap();
+        assert!(!PersistentAccessStore::has_files(&super::config_dir()), "no store is created by a setting");
+    }
 }
 
 #[cfg(test)]

@@ -1385,7 +1385,8 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
 /// A: a member of B's mesh holding `verbs` on B (the owner's ceremony, as
 /// `revoked_device_direct_blocked_gets_no_fallback_access` sets it up), both
 /// daemons up, and A's daemon holding its link to B. `before_b` runs on B's
-/// config dir before its access store is made and before its daemon starts. Both control channels are the
+/// config dir once its access store is made (a share is written there) and
+/// before its daemon starts. Both control channels are the
 /// platform's own transport (a named pipe on Windows), which is what the warm
 /// cells below cross.
 fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, verbs: &[&str], before_b: impl FnOnce(&Path)) {
@@ -1393,9 +1394,9 @@ fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, v
     let server = h.server_url();
     live_pair(&bin, &server, env, &h.a_dir, &h.b_dir, &format!("{word}-p{:x}", std::process::id()));
     h.stop_daemons();
-    // Before the access store is made: it reads B's saved shares.
-    before_b(&h.b_dir);
     access_allow(&bin, &server, &h.b_dir, &h.a_dir, verbs);
+    // After B's access store is made: a share is written to it.
+    before_b(&h.b_dir);
     let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     h.daemon_a = Some(daemon_a);
     h.daemon_a_log = log_a;
@@ -1570,7 +1571,7 @@ fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
             .output()
             .expect("expose");
         // With no daemon up yet `expose` exits nonzero by design; the share
-        // is saved either way, and that is what the store's setup reads.
+        // is in B's access store and its request in expose.json either way.
         let json = std::fs::read_to_string(dir.join("expose.json")).unwrap_or_default();
         assert!(
             json.contains(&rport.to_string()),
