@@ -155,19 +155,6 @@
       ]
     },
     {
-      "path": "cli/tests/gen-release-store-fixture.sh",
-      "disposition": "operational",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/gen-release-store-fixture.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ],
-      "activation": "manual",
-      "invoked_by": []
-    },
-    {
       "path": "cli/tests/fleet-direct-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/fuzz/tunlion bash cli/tests/fleet-direct-gates.sh",
@@ -730,8 +717,7 @@
         "cli/tests/sibling-shell-refusal-gates.sh",
         "cli/tests/term-restore-gates.sh",
         "cli/tests/warm-hold-idle-gates.sh",
-        "cli/tests/fleet-direct-gates.sh",
-        "cli/tests/gen-release-store-fixture.sh"
+        "cli/tests/fleet-direct-gates.sh"
       ]
     },
     {
@@ -767,8 +753,7 @@
       "invoked_by": [
         "cli/tests/overlay-chaos-gates.sh",
         "scripts/macos-utun-helper-acceptance.sh",
-        "cli/tests/fleet-direct-gates.sh",
-        "cli/tests/gen-release-store-fixture.sh"
+        "cli/tests/fleet-direct-gates.sh"
       ]
     },
     {
