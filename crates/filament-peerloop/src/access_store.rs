@@ -1872,7 +1872,20 @@ pub fn owner_given_names(
     });
     let mut names = given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect());
     owned_key_names(&mut names, owned, &removed);
+    release_removed_names(&mut names, &removed);
     names
+}
+
+/// ONE NAME RULE: a removed device keeps its name for display only while no
+/// other device holds it. Once a device not `removed` is given the same name
+/// (a reset device re-joining under its old name), the name means that
+/// device, for the listing and for every verb that takes a name: the removed
+/// key gives it up and goes by its key name. Without this, a lookup of the
+/// name could answer the removed key, and a grant written by name went to it.
+/// Pure.
+pub fn release_removed_names(names: &mut BTreeMap<DeviceKey, String>, removed: &BTreeSet<DeviceKey>) {
+    let held: BTreeSet<String> = names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(_, n)| n.clone()).collect();
+    names.retain(|k, n| !removed.contains(k) || !held.contains(n));
 }
 
 /// The names owned keys give the devices they admitted (`owned`: device, the
@@ -6919,6 +6932,28 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
 }
 
 // ---- Tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod release_removed_names_tests {
+    use super::*;
+
+    /// A removed device keeps its name while no other device holds it, and
+    /// gives it up to a device given the same name since: the name then
+    /// resolves to that device alone.
+    #[test]
+    fn a_removed_device_gives_its_name_up_to_the_device_that_takes_it() {
+        let (gone, new, other) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        let removed: BTreeSet<DeviceKey> = [gone].into();
+        let mut names: BTreeMap<DeviceKey, String> = [(gone, "dev-c".to_string()), (other, "dev-d".to_string())].into();
+        release_removed_names(&mut names, &removed);
+        assert_eq!(names.get(&gone).map(String::as_str), Some("dev-c"), "kept while no one holds it");
+        names.insert(new, "dev-c".to_string());
+        release_removed_names(&mut names, &removed);
+        assert_eq!(names.get(&gone), None);
+        assert_eq!(names.get(&new).map(String::as_str), Some("dev-c"));
+        assert_eq!(names.get(&other).map(String::as_str), Some("dev-d"));
+    }
+}
 
 #[cfg(test)]
 mod given_name_tests {

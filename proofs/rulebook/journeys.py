@@ -79,6 +79,18 @@ RESTART = [
     ("ping_ip", {"a": "b", "b": "a"}),
 ]
 
+# A removed device holds no name. The owner removes c, c is reset and joins
+# again by code with no name given: it keeps the name it announces. FAILS on
+# 1722ab51 (fuzz root seed 2662): the removed device's leftover pairing record
+# still held "dev-c", so the new device was signed "dev-c-<key>".
+REMOVED_NAME_IS_FREE = [
+    ("setup", {"d": "b"}),
+    ("owned_join", {"d": "c"}),
+    ("remove", {"d": "c"}),
+    ("reset_device", {"d": "c"}),
+    ("code_join", {"d": "c"}),
+]
+
 JOURNEYS = {
     "code_join_then_owner_add": (["a", "b", "c"], CODE_JOIN_THEN_OWNER_ADD),
     "signed_names": (["a", "b", "c"], SIGNED_NAMES),
@@ -86,5 +98,6 @@ JOURNEYS = {
     "exec_reasons": (["a", "b"], EXEC_REASONS),
     "group_join": (["a", "c"], GROUP_JOIN),
     "restart": (["a", "b"], RESTART),
+    "removed_name_is_free": (["a", "b", "c"], REMOVED_NAME_IS_FREE),
 }
 

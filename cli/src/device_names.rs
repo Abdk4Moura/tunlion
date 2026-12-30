@@ -312,19 +312,27 @@ pub(crate) fn taken_names_here() -> std::collections::HashMap<[u8; 32], String> 
     };
     // A pairing record bound to a key holds its label for that key: a new
     // device (a reset one re-joining under its old name included) is named
-    // apart from it, or its record would collide with the old key's.
-    if let Ok(records) = crate::devices_store::store().devices_snapshot() {
-        add_record_names(&mut taken, &records);
+    // apart from it, or its record would collide with the old key's. A
+    // removed device's record holds none, as its signed name does not
+    // (`record_held_name`).
+    let store = crate::devices_store::store();
+    if let Ok(records) = store.devices_snapshot() {
+        let removed = store.removed_record_keys_where(now, |_| true);
+        add_record_names(&mut taken, &records, &removed);
     }
     taken
 }
 
-/// Add every record's label, under the key it is bound to, to `taken`; a
-/// key the access store already names keeps that name. Pure.
-pub(crate) fn add_record_names(taken: &mut std::collections::HashMap<[u8; 32], String>, records: &[serde_json::Value]) {
-    use filament_peerloop::recv::store::{record_key, record_label};
+/// Add the name every record holds ([`filament_peerloop::recv::store::record_held_name`]),
+/// under the key it is bound to, to `taken`; a key the access store already
+/// names keeps that name, and a key in `removed` holds none. Pure.
+pub(crate) fn add_record_names(
+    taken: &mut std::collections::HashMap<[u8; 32], String>,
+    records: &[serde_json::Value],
+    removed: &std::collections::HashSet<[u8; 32]>,
+) {
     for r in records {
-        if let (Some(label), Some(key)) = (record_label(r), record_key(r)) {
+        if let Some((key, label)) = filament_peerloop::recv::store::record_held_name(r, removed) {
             taken.entry(key).or_insert_with(|| label.to_string());
         }
     }
@@ -1758,7 +1766,7 @@ mod record_names_tests {
         let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
         let records = vec![json!({"label": "boxa", "secret": "s", "deviceKey": hex::encode(old)})];
         let mut taken = std::collections::HashMap::new();
-        add_record_names(&mut taken, &records);
+        add_record_names(&mut taken, &records, &Default::default());
         let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
         let obj = enrol_named_among(&mut among, new, None, "boxa");
         assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n != "boxa"), "{obj:?}");
@@ -1767,8 +1775,27 @@ mod record_names_tests {
         assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n == "boxa"), "{obj:?}");
         // An unbound record (no key yet) holds no name for anyone.
         let mut taken = std::collections::HashMap::new();
-        add_record_names(&mut taken, &[json!({"label": "boxc", "secret": "s"})]);
+        add_record_names(&mut taken, &[json!({"label": "boxc", "secret": "s"})], &Default::default());
         assert!(taken.is_empty());
+    }
+
+    /// ONE NAME RULE: a removed device holds no name, its leftover pairing
+    /// record included. A device joining under that name (no name given, so
+    /// the one it announces) is signed it as it is, with no suffix and no
+    /// line about a held name.
+    #[test]
+    fn a_removed_devices_record_holds_no_name() {
+        let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
+        let records = vec![json!({"label": "dev-c", "deviceKey": hex::encode(old)})];
+        let removed: std::collections::HashSet<[u8; 32]> = [old].into();
+        let mut taken = std::collections::HashMap::new();
+        add_record_names(&mut taken, &records, &removed);
+        assert!(taken.is_empty(), "{taken:?}");
+        let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
+        let (want, _) = super::joiner_name(None, "dev-c");
+        assert_eq!(held_name_line(&among, Some(&new), &want), None);
+        let obj = enrol_named_among(&mut among, new, None, &want);
+        assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n == "dev-c"), "{obj:?}");
     }
 }
 
