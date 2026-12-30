@@ -317,12 +317,12 @@ impl RecvLoop<'_> {
                                         ));
                                     }
                                     L3AnnounceOutcome::Proceed { acceptance, advertised } => {
-                                        let before = l3_claims.get(&pid).map(|c| c.applied.clone()).unwrap_or_default();
+                                        let before = l3_claims.get(&pid).map(|c| c.last.clone()).unwrap_or_default();
                                         // ALWAYS restate, including the
                                         // empty case: a full restatement is
                                         // how a WITHDRAWAL is applied.
                                         l3.set_peer_subnets(&pid, &transport, &acceptance.accepted).await;
-                                        say_route_acceptance(log.as_ref(), &who, &before, &acceptance);
+                                        say_route_news(log.as_ref(), &who, &crate::mesh::route_news(&before, &acceptance));
                                         l3_claims.insert(
                                             pid.clone(),
                                             crate::recv::dispatch::recv_loop::RouteClaim {
@@ -330,7 +330,7 @@ impl RecvLoop<'_> {
                                                 who: who.clone(),
                                                 advertised,
                                                 transport: transport.clone(),
-                                                applied: acceptance.accepted,
+                                                last: acceptance,
                                             },
                                         );
                                     }
@@ -2024,34 +2024,22 @@ mod authkey_reply_tests {
         );
     }
 }
-/// Tell the person what a route decision changed: the routes installed via
-/// `who` when the set moved, a withdrawal when it emptied, and every refusal
-/// worth reading (an ungranted prefix only in the debug log). The same words
-/// at an announce and at a later judgement (`l3_route_rejudge`).
+/// Tell the person what a route decision changed ([`crate::mesh::route_news`]):
+/// the routes installed via `who` when the set moved, a withdrawal when it
+/// emptied, and each new refusal worth reading. The same words at an
+/// announce and at a later judgement (`l3_route_rejudge`).
 #[cfg(feature = "mesh")]
-pub(in crate::recv::dispatch) fn say_route_acceptance(
-    log: &dyn LogSink,
-    who: &str,
-    before: &[String],
-    acceptance: &crate::mesh::RouteAcceptance,
-) {
-    if acceptance.accepted.as_slice() != before {
-        if acceptance.accepted.is_empty() {
-            log.say(&format!("  routes via {who} withdrawn: {}", before.join(", ")));
-        } else {
-            log.say(&format!(
-                "  {} routes via {who}: {}",
-                log.paint(Tone::Ok, log.glyph_ok()),
-                acceptance.accepted.join(", ")
-            ));
-        }
-    }
-    for (cidr, why) in &acceptance.refused {
-        let words = why.words(cidr, who);
-        if why.is_notable() {
-            log.say(&log.paint(Tone::Warn, &format!("  {} {words}", log.glyph_warn())));
-        } else {
-            log.debug(&format!("  {words}"));
+pub(in crate::recv::dispatch) fn say_route_news(log: &dyn LogSink, who: &str, news: &[crate::mesh::RouteNews]) {
+    use crate::mesh::RouteNews;
+    for n in news {
+        match n {
+            RouteNews::Installed(set) => {
+                log.say(&format!("  {} routes via {who}: {}", log.paint(Tone::Ok, log.glyph_ok()), set.join(", ")))
+            }
+            RouteNews::Withdrawn(set) => log.say(&format!("  routes via {who} withdrawn: {}", set.join(", "))),
+            RouteNews::Refused(cidr, why) => {
+                log.say(&log.paint(Tone::Warn, &format!("  {} {}", log.glyph_warn(), why.words(cidr, who))))
+            }
         }
     }
 }

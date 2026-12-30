@@ -1314,15 +1314,19 @@ impl RecvLoop<'_> {
                 .map(|c| crate::access_gate::route_rank_in(&snap.store, &snap.local, &self_key, &claim.via, c, now))
                 .collect();
             let acceptance = crate::mesh::accept_advertised(&claim.advertised, &ranks, &basis.connected);
-            if acceptance.accepted != claim.applied {
-                let before = std::mem::replace(&mut claim.applied, acceptance.accepted.clone());
-                changed.push((pid.clone(), claim.transport.clone(), claim.who.clone(), before, acceptance));
+            let news = crate::mesh::route_news(&claim.last, &acceptance);
+            let moved = acceptance.accepted != claim.last.accepted;
+            claim.last = acceptance;
+            if moved || !news.is_empty() {
+                changed.push((pid.clone(), claim.transport.clone(), claim.who.clone(), moved.then(|| claim.last.accepted.clone()), news));
             }
         }
         self.mesh.l3_route_basis = Some(basis);
-        for (pid, transport, who, before, acceptance) in changed {
-            l3.set_peer_subnets(&pid, &transport, &acceptance.accepted).await;
-            super::store_done::say_route_acceptance(self.log.as_ref(), &who, &before, &acceptance);
+        for (pid, transport, who, install, news) in changed {
+            if let Some(set) = install {
+                l3.set_peer_subnets(&pid, &transport, &set).await;
+            }
+            super::store_done::say_route_news(self.log.as_ref(), &who, &news);
         }
     }
 

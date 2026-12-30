@@ -19,7 +19,7 @@ use filament_overlay::Announce;
 use filament_transport::net::Transport;
 
 pub mod route;
-pub use route::{RouteAcceptance, RouteFacts, RouteRefusal, accept_advertised, decide_route};
+pub use route::{RouteAcceptance, RouteFacts, RouteNews, RouteRefusal, accept_advertised, decide_route, route_news};
 
 /// The TUN interface name the daemon creates for the overlay.
 pub const IFNAME: &str = "tunlion0";

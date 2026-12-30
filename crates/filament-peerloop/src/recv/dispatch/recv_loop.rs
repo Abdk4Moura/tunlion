@@ -422,7 +422,8 @@ pub(super) struct RouteClaim {
     pub(super) who: String,
     pub(super) advertised: Vec<String>,
     pub(super) transport: Arc<dyn filament_transport::net::Transport>,
-    pub(super) applied: Vec<String>,
+    /// The last decision: what is installed, and what was refused and why.
+    pub(super) last: crate::mesh::RouteAcceptance,
 }
 
 /// The inputs a route decision depends on besides the claim itself: the

@@ -176,7 +176,7 @@ pub fn connected_prefixes() -> Vec<Prefix> {
     Vec::new()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteAcceptance {
     /// The prefixes to install, normalized, each once, in advertisement order.
     /// Empty is a withdrawal: the caller still restates the peer's set.
@@ -199,6 +199,39 @@ pub fn accept_advertised(advertised: &[String], ranks: &[u8], connected: &[Prefi
                 }
             }
             Err(why) => out.refused.push((cidr.clone(), why)),
+        }
+    }
+    out
+}
+
+/// What one router's decision changed, in the order the person reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteNews {
+    /// The set installed via the router is now this (non-empty).
+    Installed(Vec<String>),
+    /// Everything installed via the router is gone; these were.
+    Withdrawn(Vec<String>),
+    /// A refusal worth reading ([`RouteRefusal::is_notable`]) that the last
+    /// decision did not hold.
+    Refused(String, RouteRefusal),
+}
+
+/// What changed from `before` to `now` for one router. A refusal is news
+/// when it is new, whether or not the installed set moved: a grant that
+/// lands on an overlap installs nothing, and the person must still learn
+/// why. The same decision again is no news. Pure.
+pub fn route_news(before: &RouteAcceptance, now: &RouteAcceptance) -> Vec<RouteNews> {
+    let mut out = Vec::new();
+    if now.accepted != before.accepted {
+        if now.accepted.is_empty() {
+            out.push(RouteNews::Withdrawn(before.accepted.clone()));
+        } else {
+            out.push(RouteNews::Installed(now.accepted.clone()));
+        }
+    }
+    for (cidr, why) in &now.refused {
+        if why.is_notable() && !before.refused.iter().any(|(c, w)| c == cidr && w == why) {
+            out.push(RouteNews::Refused(cidr.clone(), *why));
         }
     }
     out
@@ -377,6 +410,35 @@ mod tests {
         assert!(decide_route("192.168.2.0/24", &RouteFacts { rank: 1, connected: &lan }).is_ok(), "a neighbour is fine");
         let words = RouteRefusal::OverlapsConnected(lan[0]).words("192.168.1.0/24", "studio");
         assert!(words.contains("192.168.1.0/24") && words.contains("studio") && words.contains("this device's own network"), "{words}");
+    }
+
+    /// The laptop on 192.168.1.0/24 is granted the studio LAN after its first
+    /// announce: nothing is installed before or after, but the refusal changed
+    /// from "not granted" to "overlaps your own network", and the person must
+    /// read it. Comparing the installed set alone said nothing at all (the
+    /// namespace run, 2026-12-30: no refusal in laptop.log).
+    #[test]
+    fn a_new_refusal_is_news_even_when_nothing_installed_changes() {
+        let lan = pf("192.168.1.0/24");
+        let adv = vec!["192.168.1.0/24".to_string()];
+        let before = accept_advertised(&adv, &[0], &[lan]);
+        let after = accept_advertised(&adv, &[1], &[lan]);
+        assert_eq!(before.accepted, after.accepted, "nothing installed either way");
+        assert_eq!(
+            route_news(&before, &after),
+            vec![RouteNews::Refused("192.168.1.0/24".into(), RouteRefusal::OverlapsConnected(lan))]
+        );
+        assert!(route_news(&after, &after).is_empty(), "the same decision again is no news");
+        assert!(route_news(&RouteAcceptance::default(), &before).is_empty(), "an ungranted prefix is not news");
+    }
+
+    #[test]
+    fn installs_and_withdrawals_are_news() {
+        let adv = vec!["192.168.1.0/24".to_string()];
+        let none = accept_advertised(&adv, &[0], &[]);
+        let some = accept_advertised(&adv, &[1], &[]);
+        assert_eq!(route_news(&none, &some), vec![RouteNews::Installed(adv.clone())]);
+        assert_eq!(route_news(&some, &none), vec![RouteNews::Withdrawn(adv.clone())]);
     }
 
     #[test]
