@@ -321,7 +321,7 @@ impl RecvLoop<'_> {
                                         // empty case: a full restatement is
                                         // how a WITHDRAWAL is applied.
                                         l3.set_peer_subnets(&pid, &transport, &acceptance.accepted).await;
-                                        let news = l3_claims.decided(&pid, ann.pubkey, &who, advertised, transport.clone(), acceptance);
+                                        let news = l3_claims.decided(&pid, ann.pubkey, &who, advertised, &transport, acceptance);
                                         say_route_news(log.as_ref(), &who, &news);
                                     }
                                     _ => unreachable!("refusals handled above"),

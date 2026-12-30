@@ -239,13 +239,17 @@ pub fn route_news(before: &RouteAcceptance, now: &RouteAcceptance) -> Vec<RouteN
 /// What one verified peer advertises (its signed announce), and the last
 /// decision about it.
 #[derive(Clone, Debug)]
-pub struct RouteClaim<T> {
+pub struct RouteClaim<T: ?Sized> {
     /// The advertiser's device key (its announce key).
     pub via: [u8; 32],
     /// Its name, for what the person reads.
     pub who: String,
     pub advertised: Vec<String>,
-    pub transport: T,
+    /// The link the announce arrived on, never owned here: the link's own
+    /// teardown (`conn::close_dropped_link`) is the one release of its
+    /// transport and socket, on every path that retires it. A claim whose
+    /// link is gone is dropped by the next [`RouteBook::judge`].
+    transport: std::sync::Weak<T>,
     /// The last decision: what is installed, and what was refused and why.
     pub last: RouteAcceptance,
     /// Made by a path that decided nothing (a cached announce replayed when
@@ -267,10 +271,10 @@ pub struct RouteBasis {
 /// One decision that changed something for a router: the set to install
 /// (`None`: unchanged) and what the person reads.
 #[derive(Clone, Debug)]
-pub struct RouteChange<T> {
+pub struct RouteChange<T: ?Sized> {
     pub pid: String,
     pub who: String,
-    pub transport: T,
+    pub transport: std::sync::Arc<T>,
     pub install: Option<Vec<String>>,
     pub news: Vec<RouteNews>,
 }
@@ -280,23 +284,29 @@ pub struct RouteChange<T> {
 /// verified router goes undecided: a router whose announce was decided where
 /// it arrived ([`RouteBook::decided`]), and one whose cached announce was
 /// replayed when its channel became ready ([`RouteBook::claim`]).
+///
+/// The book never owns a link's transport (`RouteClaim::transport` is weak):
+/// a link retired on any path, the heartbeat's Down repair included, which
+/// leaves the peer's verified announce in place, is released by its own
+/// teardown and not held open here until the peer is next judged.
 #[derive(Debug)]
-pub struct RouteBook<T> {
+pub struct RouteBook<T: ?Sized> {
     claims: std::collections::HashMap<String, RouteClaim<T>>,
     basis: Option<RouteBasis>,
 }
 
-impl<T> Default for RouteBook<T> {
+impl<T: ?Sized> Default for RouteBook<T> {
     fn default() -> Self {
         RouteBook { claims: Default::default(), basis: None }
     }
 }
 
-impl<T: Clone> RouteBook<T> {
+impl<T: ?Sized> RouteBook<T> {
     /// A verified announce no decision has seen yet.
-    pub fn claim(&mut self, pid: &str, via: [u8; 32], who: &str, advertised: Vec<String>, transport: T) {
+    pub fn claim(&mut self, pid: &str, via: [u8; 32], who: &str, advertised: Vec<String>, transport: &std::sync::Arc<T>) {
         let last = self.claims.get(pid).map(|c| c.last.clone()).unwrap_or_default();
         let who = who.to_string();
+        let transport = std::sync::Arc::downgrade(transport);
         self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last, due: true });
     }
 
@@ -308,11 +318,12 @@ impl<T: Clone> RouteBook<T> {
         via: [u8; 32],
         who: &str,
         advertised: Vec<String>,
-        transport: T,
+        transport: &std::sync::Arc<T>,
         acceptance: RouteAcceptance,
     ) -> Vec<RouteNews> {
         let news = route_news(&self.claims.get(pid).map(|c| c.last.clone()).unwrap_or_default(), &acceptance);
         let who = who.to_string();
+        let transport = std::sync::Arc::downgrade(transport);
         self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last: acceptance, due: false });
         news
     }
@@ -321,26 +332,29 @@ impl<T: Clone> RouteBook<T> {
         self.claims.is_empty()
     }
 
+    /// The claims whose link is still held by its owner.
     pub fn claims(&self) -> impl Iterator<Item = &RouteClaim<T>> {
-        self.claims.values()
+        self.claims.values().filter(|c| c.transport.strong_count() > 0)
     }
 
     /// Judge again: every claim when the basis moved, else only the claims no
     /// decision has seen. `keep`: the peer is still verified (others are
-    /// dropped). `rank`: the owner rank behind `cidr` via `via`.
+    /// dropped, as is a claim whose link is gone). `rank`: the owner rank
+    /// behind `cidr` via `via`.
     pub fn judge(
         &mut self,
         basis: RouteBasis,
         keep: impl Fn(&str) -> bool,
         rank: impl Fn(&[u8; 32], &str) -> u8,
     ) -> Vec<RouteChange<T>> {
-        self.claims.retain(|pid, _| keep(pid));
+        self.claims.retain(|pid, c| keep(pid) && c.transport.strong_count() > 0);
         let all = self.basis.as_ref() != Some(&basis);
         let mut out = Vec::new();
         for (pid, c) in self.claims.iter_mut() {
             if !all && !c.due {
                 continue;
             }
+            let Some(transport) = c.transport.upgrade() else { continue };
             c.due = false;
             let ranks: Vec<u8> = c.advertised.iter().map(|x| rank(&c.via, x)).collect();
             let acceptance = accept_advertised(&c.advertised, &ranks, &basis.connected);
@@ -351,7 +365,7 @@ impl<T: Clone> RouteBook<T> {
                 out.push(RouteChange {
                     pid: pid.clone(),
                     who: c.who.clone(),
-                    transport: c.transport.clone(),
+                    transport,
                     install: moved.then(|| c.last.accepted.clone()),
                     news,
                 });
@@ -568,9 +582,10 @@ mod tests {
         let lan = pf("192.168.1.0/24");
         let basis = RouteBasis { revision: 7, connected: vec![lan], epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
-        book.claim("mac", [1; 32], "mac", Vec::new(), 0);
+        let link = std::sync::Arc::new(0u8);
+        book.claim("mac", [1; 32], "mac", Vec::new(), &link);
         assert!(book.judge(basis.clone(), |_| true, |_, _| 0).is_empty());
-        book.claim("studio", [2; 32], "studio", vec!["192.168.1.0/24".into()], 0);
+        book.claim("studio", [2; 32], "studio", vec!["192.168.1.0/24".into()], &link);
         let ch = book.judge(basis.clone(), |_| true, |_, _| 1);
         assert_eq!(ch.len(), 1, "studio's replayed claim is decided");
         assert_eq!(ch[0].news, vec![RouteNews::Refused("192.168.1.0/24".into(), RouteRefusal::OverlapsConnected(lan))]);
@@ -582,17 +597,43 @@ mod tests {
     fn a_replayed_granted_prefix_installs() {
         let basis = RouteBasis { revision: 3, connected: Vec::new(), epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
+        let link = std::sync::Arc::new(0u8);
         assert!(book.judge(basis.clone(), |_| true, |_, _| 0).is_empty());
-        book.claim("studio", [2; 32], "studio", vec!["192.168.1.0/24".into()], 0);
+        book.claim("studio", [2; 32], "studio", vec!["192.168.1.0/24".into()], &link);
         let ch = book.judge(basis, |_| true, |_, _| 1);
         assert_eq!(ch[0].install, Some(vec!["192.168.1.0/24".to_string()]));
+    }
+
+    /// A link retired while its peer's announce stays verified (the
+    /// heartbeat's Down repair retires and redials without touching the
+    /// announce state) is released by its own teardown: the book holds no
+    /// reference to its transport, so the socket is not kept open, and the
+    /// claim leaves at the next judgement (idle-cpu gate I3: eight churned
+    /// direct links' sockets held until the daemon exited).
+    #[test]
+    fn a_claim_never_keeps_its_link_alive() {
+        let basis = RouteBasis { revision: 1, connected: Vec::new(), epoch: 1 };
+        let mut book: RouteBook<u8> = RouteBook::default();
+        let link = std::sync::Arc::new(0u8);
+        book.claim("studio", [2; 32], "studio", vec!["10.0.0.0/8".into()], &link);
+        let acceptance = accept_advertised(&["10.0.0.1/32".to_string()], &[1], &[]);
+        book.decided("mac", [1; 32], "mac", vec!["10.0.0.1/32".into()], &link, acceptance);
+        assert_eq!(std::sync::Arc::strong_count(&link), 1, "the book owns no transport");
+        assert_eq!(book.claims().count(), 2);
+        let weak = std::sync::Arc::downgrade(&link);
+        drop(link);
+        assert!(weak.upgrade().is_none(), "the link's own release frees it");
+        assert_eq!(book.claims().count(), 0, "a claim whose link is gone is not shown");
+        assert!(book.judge(basis, |_| true, |_, _| 1).is_empty(), "nor judged");
+        assert!(book.is_empty(), "and leaves the book though its peer is still verified");
     }
 
     #[test]
     fn a_peer_no_longer_verified_leaves_the_book() {
         let basis = RouteBasis { revision: 1, connected: Vec::new(), epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
-        book.claim("studio", [2; 32], "studio", vec!["10.0.0.0/8".into()], 0);
+        let link = std::sync::Arc::new(0u8);
+        book.claim("studio", [2; 32], "studio", vec!["10.0.0.0/8".into()], &link);
         assert!(book.judge(basis, |p| p != "studio", |_, _| 1).is_empty());
         assert!(book.is_empty());
     }

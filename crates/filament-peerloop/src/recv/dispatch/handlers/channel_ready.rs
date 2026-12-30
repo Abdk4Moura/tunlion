@@ -436,7 +436,7 @@ impl RecvLoop<'_> {
                             // that only became a peer left a granted prefix
                             // uninstalled and a refusal unsaid for as long as
                             // the link lived (namespace run 3).
-                            l3_claims.claim(&pid, pending.pubkey, &l3_name, pending.verify_routes(&cb), t.clone());
+                            l3_claims.claim(&pid, pending.pubkey, &l3_name, pending.verify_routes(&cb), &t);
                             l3_route.binding_changed();
                             conn.note_announced_key(&pid, pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`,

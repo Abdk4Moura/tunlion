@@ -435,7 +435,7 @@ pub(super) struct MeshState {
     /// change, and once for any claim no decision has seen
     /// (`l3_route_rejudge`).
     #[cfg(feature = "mesh")]
-    pub(super) l3_claims: crate::mesh::route::RouteBook<Arc<dyn filament_transport::net::Transport>>,
+    pub(super) l3_claims: crate::mesh::route::RouteBook<dyn filament_transport::net::Transport>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     /// The last ready status, so a repaired endpoint restores its mode and
