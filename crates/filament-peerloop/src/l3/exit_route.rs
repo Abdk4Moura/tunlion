@@ -103,23 +103,28 @@ pub fn carve_outs(underlay: &[IpAddr]) -> Vec<String> {
 }
 
 /// The `ip` argument vectors that install a default route through `dev`, with
-/// `underlay` carved back out via the pre-existing gateway.
+/// `underlay` and the private ranges carved back out as `throw` routes: a
+/// lookup that hits one leaves this table and continues in main, where the
+/// device's own connected networks, the subnet routes it was granted and its
+/// ordinary default route decide as if no exit route existed. No gateway is
+/// named, so the plan holds on a device that has none.
 ///
 /// Returned as data rather than executed, because this is the only way to test
 /// code whose failure mode is destroying the connectivity of the machine running
 /// the test.
-pub fn install_plan(dev: &str, gateway: Option<&str>, underlay: &[IpAddr]) -> Vec<Vec<String>> {
+pub fn install_plan(dev: &str, underlay: &[IpAddr]) -> Vec<Vec<String>> {
     let mut plan: Vec<Vec<String>> = Vec::new();
     // Carve-outs FIRST. If this dies halfway, a table holding only exceptions is
     // harmless; a table holding only a default route is a disconnected machine.
     for cidr in carve_outs(underlay) {
-        let mut cmd = vec!["route".to_string(), "replace".to_string(), cidr];
-        if let Some(gw) = gateway {
-            cmd.push("via".to_string());
-            cmd.push(gw.to_string());
-        }
-        cmd.extend(["table".to_string(), EXIT_TABLE.to_string()]);
-        plan.push(cmd);
+        plan.push(vec![
+            "route".to_string(),
+            "replace".to_string(),
+            "throw".to_string(),
+            cidr,
+            "table".to_string(),
+            EXIT_TABLE.to_string(),
+        ]);
     }
     plan.push(vec![
         "route".into(),
@@ -261,7 +266,7 @@ mod tests {
     /// The difference between an exit node and a disconnected machine.
     #[test]
     fn the_default_route_goes_only_to_the_dedicated_table() {
-        let plan = install_plan("tunlion0", Some("192.0.2.1"), &[]);
+        let plan = install_plan("tunlion0", &[]);
         let defaults: Vec<_> = plan
             .iter()
             .filter(|c| c.contains(&"0.0.0.0/0".to_string()))
@@ -279,7 +284,7 @@ mod tests {
     #[test]
     fn carve_outs_are_installed_before_the_default_route() {
         let peer: IpAddr = "203.0.113.9".parse().unwrap();
-        let plan = install_plan("tunlion0", Some("192.0.2.1"), &[peer]);
+        let plan = install_plan("tunlion0", &[peer]);
         let default_at = plan
             .iter()
             .position(|c| c.contains(&"0.0.0.0/0".to_string()))
@@ -289,6 +294,25 @@ mod tests {
             .position(|c| c.contains(&"203.0.113.9/32".to_string()))
             .unwrap();
         assert!(peer_at < default_at);
+    }
+
+    /// Carve-outs fall through to the main table (`throw`), never `via` a
+    /// gateway. The exit table is consulted BEFORE main, so a carve-out sent
+    /// via the gateway took 192.168.0.0/16 there ahead of the LAN route this
+    /// device was granted (192.168.1.0/24 dev tunlion0, in main) and ahead of
+    /// its own connected LAN; and on a device with no default gateway a
+    /// carve-out with no next hop could not be installed at all, so the exit
+    /// route never came (namespace run, 2026-12-30: no "exit route active").
+    #[test]
+    fn carve_outs_fall_through_to_the_main_table() {
+        let plan = install_plan("tunlion0", &["203.0.113.9".parse().unwrap()]);
+        let carve: Vec<_> = plan.iter().filter(|c| c[0] == "route" && !c.contains(&"0.0.0.0/0".to_string())).collect();
+        assert!(!carve.is_empty());
+        for c in carve {
+            assert_eq!(&c[..3], &["route", "replace", "throw"], "{c:?}");
+            assert!(!c.contains(&"via".to_string()) && !c.contains(&"dev".to_string()), "{c:?}");
+            assert!(c.ends_with(&["table".to_string(), EXIT_TABLE.to_string()]), "{c:?}");
+        }
     }
 
     /// A rule pointing at an emptied table black-holes instead of falling

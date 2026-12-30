@@ -623,25 +623,6 @@ pub mod policy_route {
         cfg!(target_os = "linux")
     }
 
-    pub fn default_gateway() -> Option<String> {
-        #[cfg(target_os = "linux")]
-        {
-            let out = command("ip").args(["-4", "route", "show", "default"]).output().ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut fields = text.split_whitespace();
-            while let Some(f) = fields.next() {
-                if f == "via" {
-                    return fields.next().map(str::to_string);
-                }
-            }
-            None
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
     /// Run one `ip` plan. Every step is attempted even after one fails: a
     /// partly-applied plan whose CARVE-OUTS succeeded is safer than one
     /// abandoned after the default route went in.
@@ -1567,8 +1548,7 @@ impl L3 {
                         self.log.paint(Tone::Warn, self.log.glyph_warn())
                     ));
                 } else {
-                    let gw = policy_route::default_gateway();
-                    desired = Some(exit_route::install_plan(ifname(), gw.as_deref(), &underlay));
+                    desired = Some(exit_route::install_plan(ifname(), &underlay));
                     excluded = underlay.len();
                 }
             }
