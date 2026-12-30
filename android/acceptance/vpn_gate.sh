@@ -65,13 +65,34 @@ done
 curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8188/api/health >/dev/null || { echo "signaling fixture did not become healthy"; exit 1; }
 
 # Host peer: owner identity, default-route advertisement, persistent receiver.
-# The advertised prefixes are set before setup so the migration writes their
-# route grants into the owner's verified access store with the mesh.
+# An advertisement proves nothing by itself: a device installs a route only on
+# an owner-signed grant of it on the router, and an exit route only on one
+# signed at rank 2 or more (mesh::route::decide_route). setup signs no route
+# grant, so the owner grants both exit routes on this host with the recovery
+# phrase (rank 3), for every device of the mesh, before the phone joins: the
+# phone holds the grant from its first store and judges the host's first
+# announce with it.
 [ -e /dev/net/tun ] || { $SUDO mkdir -p /dev/net; $SUDO mknod /dev/net/tun c 10 200 2>/dev/null || $SUDO modprobe tun; }
 H set advertise-routes '0.0.0.0/0,::/0' >/dev/null
 H set route-snat true >/dev/null
 H setup --posture files --primary-device --name desktop-vpn \
     --phrase-out "$WORK/recovery.txt" --yes >/dev/null
+# Unattended, `grant` queues the change (exit 17) and `pending confirm`
+# signs the queue with the phrase; the owner key file (rank 1) cannot.
+for exit_prefix in 0.0.0.0/0 ::/0; do
+    grant_rc=0
+    H grant @all "route:$exit_prefix" >>"$WORK/grant-exit.log" 2>&1 || grant_rc=$?
+    if [ "$grant_rc" != 17 ]; then
+        echo "owner could not queue the exit route grant $exit_prefix (exit $grant_rc, want 17: queued)"
+        cat "$WORK/grant-exit.log"
+        exit 1
+    fi
+done
+if ! $SUDO cat "$WORK/recovery.txt" | H pending confirm --phrase-file - --yes >>"$WORK/grant-exit.log" 2>&1; then
+    echo "owner could not sign the exit route grants with the phrase"
+    cat "$WORK/grant-exit.log"
+    exit 1
+fi
 H up --detach >/dev/null
 host_l3_ready() {
     python3 - "$RESULTS/vpn-host-status.json" <<'PY'
