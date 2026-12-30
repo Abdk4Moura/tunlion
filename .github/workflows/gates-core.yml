@@ -650,15 +650,24 @@ jobs:
       # An idle daemon is idle: two linked daemons, then the same with a client
       # reading the links 2.5 times a second, each under a CPU budget (the
       # dovm daemon spent 12 h of CPU in 20 h with a silent log).
+      # The verdicts are the gates' own (CPU, sockets, the census, store
+      # reads); none is wall time, and every wait in the gate is bounded and
+      # fails by name. The guard here only stops a hang, so it sits above the
+      # sum of those bounds (about 18 min with the pairing ceremony), and the
+      # output is streamed: a gate the guard stops prints the phase it was in.
+      # A 300 s guard was a verdict of its own on the runner's speed: a starved
+      # runner took 165 s to pair and the guard killed the gate in I4 with
+      # I1-I3 passed and no reason printed.
       - name: Idle CPU gates
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           work_root="$RUNNER_TEMP/idle"
           mkdir -p "$work_root"
-          out="$(TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 300 bash cli/tests/idle-cpu-gates.sh 2>&1)" || { echo "$out"; exit 1; }
-          echo "$out"
-          got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
+          rc=0
+          TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 1200 bash cli/tests/idle-cpu-gates.sh 2>&1 | tee "$work_root/out.txt" || rc=$?
+          [ "$rc" -eq 0 ] || { echo "::error::idle-cpu-gates exited $rc"; exit 1; }
+          got=$(grep -c '^PASS:' "$work_root/out.txt" || true)
           [ "$got" -eq 5 ] || { echo "::error::idle-cpu-gates passed $got of 5"; exit 1; }
 
       - name: Loop budget verdict

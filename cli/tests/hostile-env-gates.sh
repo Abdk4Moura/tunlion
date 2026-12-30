@@ -51,6 +51,8 @@ CLI_DIR="$(dirname "$HERE")"
 source "$HERE/lib/backend.sh"
 # shellcheck source=cli/tests/lib/access.sh
 source "$HERE/lib/access.sh"
+# shellcheck source=cli/tests/lib/procs.sh
+source "$HERE/lib/procs.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8131
@@ -111,10 +113,8 @@ wait_for() { for _ in $(seq 1 60); do [ -f "$1" ] && return 0; sleep 0.5; done; 
 for i in 1 2 3 4 5; do wait_for "$WORK/race-$i.rc"; done
 sleep 4
 ndaemons=0
-for p in $(pgrep -f "tunlion.*up" 2>/dev/null); do
-  if grep -qx "TUNLION_CONFIG_DIR=$DR" <<<"$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null)"; then
-    ndaemons=$((ndaemons+1)); pids+=("$p")
-  fi
+for p in $(config_dir_pids "$BIN" "$DR"); do
+  ndaemons=$((ndaemons+1)); pids+=("$p")
 done
 rcs="$(cat "$WORK"/race-*.rc 2>/dev/null | tr '\n' ' ')"
 already=$(grep -l "already running" "$WORK"/race-*.log 2>/dev/null | wc -l)

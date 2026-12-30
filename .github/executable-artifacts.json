@@ -1650,6 +1650,14 @@
       ]
     },
     {
+      "path": "cli/tests/lib/procs.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/hostile-env-gates.sh",
+        "cli/tests/idle-cpu-gates.sh"
+      ]
+    },
+    {
       "path": "cli/tests/lib/records.sh",
       "disposition": "support",
       "invoked_by": [
