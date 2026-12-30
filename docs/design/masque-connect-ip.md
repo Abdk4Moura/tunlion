@@ -1,6 +1,6 @@
 # MASQUE CONNECT-IP: standard clients join a tunlion device's overlay
 
-Status: DESIGN for owner approval (Phase 1 of the masque lane). No product code.
+Status: DESIGN for owner approval, with the Phase 2 and 3 results of the masque lane in section 14. No product code.
 Written 2026-12-30 on `work/masque-connect-ip`, cut from `work/fresh-mesh` at
 `9f1165788`. Owner decision of 2026-12-19: tunlion's QUIC link supports MASQUE
 CONNECT-IP (RFC 9484, over HTTP Datagrams, RFC 9297), so standard clients can
@@ -13,9 +13,9 @@ mode), `docs/design/quic-over-turn.md`, `docs/design/wireguard-link.md`,
 `docs/design/wireguard-edge.md` (the other non-tunlion peer design; this one
 follows its object model).
 
-Nothing here is measured yet. Every "decide" below names the prototype that
-decides it (Phase 2 or 3). Where this document and a measurement disagree
-later, the measurement wins and this file is corrected.
+Sections 1 to 13 are the design as first written (2026-12-30). Section 14 holds
+what the prototype and the measurements then showed, and where they change
+the design. Where the two disagree, section 14 wins.
 
 ## 0. Summary
 
@@ -405,11 +405,210 @@ the comparison includes the L3 overlay at 0 and 20 ms as the third row.
 
 Nothing in Phase 2 needs a decision above; it needs only item 5.
 
-## 13. What this document did not verify
+## 13. What this document did not verify (as first written)
 
 - That `h3` 0.0.9 serves extended CONNECT with datagrams to the extent
   CONNECT-IP needs, and that quic-go's client accepts our server. Both are P2.
+  Answered in section 14.
 - That the listener can carry three ALPNs with the direct handshake unchanged
-  (section 2).
+  (section 2). Partly answered in section 14.
 - That a user namespace on this host can host TUN and veth (section 11).
-- Any throughput or latency figure. There are none in this document.
+  Answered: it cannot, section 14.1.
+- Any throughput or latency figure. Answered in section 14.4.
+
+## 14. Results of the prototype and the measurements (2026-12-30)
+
+Code: `experiments/masque-connect-ip/` on this branch (server and bench in one
+binary, a Go client scenario, the two scripts, the four result files).
+Everything runs the real `tunlion_access::filter::check`, not a copy.
+
+### 14.1 What could not be done, and why
+
+- Rootless network namespaces do not work on build-1: `unshare -Urn` fails with
+  "write failed /proc/self/uid_map: Operation not permitted", because
+  `kernel.apparmor_restrict_unprivileged_userns` is 1. No agent has root here.
+  Phase 2 was therefore proved on loopback in userspace (no TUN, packets built
+  and sent by the client library), and Phase 3 ran in namespaces under a root
+  script (`root/run-netns.sh`) that the owner's session reviewed, pinned by
+  sha256 and ran.
+- A TUN needs capabilities the script does not give the benchmark. So there is
+  no TCP through a CONNECT-IP tunnel, no kernel `ping`, and no number that is
+  comparable to the 96 Mbit/s overlay figure of #1361. What is measured is
+  datagram goodput through the real filter.
+
+### 14.2 Phase 2: the standard client works
+
+Client: quic-go `connect-ip-go` (8a364108, Go 1.27.5, sha256 of the toolchain
+checked). Server: quinn 0.11.9, h3 0.0.9, h3-datagram 0.0.3, h3-quinn 0.0.12 and
+a 130-line capsule codec of ours (`src/capsule.rs`, no tunlion types). All 17
+checks pass with the server offering the hybrid group only, the hybrid group
+first with classical groups behind it, and classical only:
+
+an unenrolled key is refused 403; a client with no certificate fails the
+handshake; a wrong server pin is refused by the client; an enrolled client
+connects; ADDRESS_ASSIGN is the key-derived /128; ROUTE_ADVERTISEMENT is the
+serving device's address only; a ping of the overlay address is answered, with
+valid ICMPv6 checksums; a deny blocks the ping at the filter; a granted route
+is advertised to the live client and the ping is answered; a revoke is
+advertised and the next ping is dropped; a TCP port is dropped until
+`Connect` is granted; an ADDRESS_REQUEST for another address gets the derived
+one; removing the client ends its session.
+
+Changes to the design that this forced:
+
+1. **Post-quantum (decision 3 in section 12): answered.** quic-go negotiated
+   X25519MLKEM768 against a server that offers nothing else. The `h3` path can
+   keep the same hybrid-only rule as the peer path. No classical fallback is
+   needed for this client. Other standard clients are untested.
+2. **The standard client enforces the advertisement itself.** It will not send
+   to an address that is not advertised ("destination address / protocol not
+   allowed"). So with a standard client the filter is the second line, and the
+   differential test in section 8 (advertisement against filter) needs a sender
+   that ignores the advertisement. The prototype has a test-only hook that
+   advertises an ungranted range for exactly this. It is not product code.
+3. **One listener, two ALPNs, dispatched on the negotiated protocol, works.**
+   The prototype's listener serves `h3` and a benchmark ALPN. The client
+   certificate is mandatory on both there. The variant in section 2 option (a),
+   an optional certificate with the direct handshake unchanged, was not tested.
+   The frozen `filament-direct/3` path was not touched.
+4. **Not tested:** IPv4 assignment, path-MTU growth, ICMP Packet Too Big
+   towards a client, a TUN, any client other than connect-ip-go.
+
+### 14.3 Method of Phase 3
+
+Two namespaces, one veth, `tc netem` with half the delay on each end (0 and 20
+ms RTT, `limit 200000`), run as builder. Transport settings are those of
+`direct_transport_config` (CUBIC, 16 MiB stream window, 32 MiB connection
+window, 1 MiB datagram buffers, hybrid-only handshake). Each figure is the
+median of 3 runs of 10 s; every run, in every phase and mode, has its own
+connection, endpoint and socket. Packets are 1000 bytes of IP. quinn stream is
+one stream written in 64 KiB chunks. quinn datagrams are bare 1000-byte QUIC
+datagrams. CONNECT-IP datagrams are 1000-byte IPv6/UDP packets through the
+h3 framing, the real filter and a counter. Loss is 1 - unique received / sent;
+a run's sender waits until every datagram is with the socket before the
+receiver is asked.
+
+Three defects in the instrument were found and fixed before these numbers:
+loss was counted without a run identity or duplicate check (negative values);
+the first runs shared one connection across phases, so later runs started
+with a window cut by earlier loss (the 4.4 times gap between modes at 20 ms
+was that, and the stream's 473 Mbit/s was a post-loss state: a fresh
+connection ran 2022 Mbit/s once); and the sender's idle loop spins (below).
+Superseded files are not kept as results.
+
+### 14.4 Numbers
+
+| Mbit/s (median of 3) | quinn stream | quinn datagrams | CONNECT-IP datagrams |
+|---|---|---|---|
+| 0 ms | 7857 | 2643 | 2082 |
+| 20 ms | 368 | 302 | 287 |
+
+Idle ping, median / p99 in ms: 0 ms: quinn 0.055 / 0.097, CONNECT-IP 0.038 /
+0.104. 20 ms: quinn 20.36 / 22.58, CONNECT-IP 20.38 / 23.26. At idle the
+CONNECT-IP path adds no measurable latency.
+
+Per run (Mbit/s): quinn stream 8189, 7857, 6612 at 0 ms and 401, 326, 368 at
+20 ms; quinn datagrams 3245, 2643, 2576 and 741, 220, 302; CONNECT-IP
+datagrams 2110, 2056, 2082 and 293, 287, 224. Raw files with every counter:
+`experiments/masque-connect-ip/results/`.
+
+### 14.5 What binds at 20 ms
+
+**The congestion window, after loss; not CPU, not the socket buffer alone.**
+
+CONNECT-IP at 20 ms, per run: window at the end 0.84, 0.65, 0.65 MB; rate
+cwnd / RTT = 336, 260, 260 Mbit/s against 293, 287, 224 measured. Congestion
+events 16, 17, 7. quinn datagrams and the stream have the same shape (windows
+0.5 to 0.8 MB, 8 to 23 events). The two modes agree at 20 ms (287 against 302)
+because both are limited by the same thing: a loss-based controller on a
+20 ms path with 0.2 to 0.6 % datagram loss.
+
+Client CPU is not the limit. The client's CPU time is 10.5 to 11 s per 10 s
+run in every datagram run, including the quinn run at 220 Mbit/s, while the
+quinn stream at the same 370 Mbit/s uses 1.6 to 1.95 s. The difference is the
+bench sender's idle loop (`yield_now` while the send buffer is full), which
+spins a core. That figure says nothing about the cost of the protocol, and the
+0 ms comparison below carries the same caveat.
+
+### 14.6 What the rmem_max cap accounts for
+
+`net.core.rmem_max` is 212992, so the server's UDP receive buffer is about
+416 KiB however much quinn asks for. Server `RcvbufErrors` per run against the
+packets the sender's controller declared lost (the per-run delta):
+
+| 20 ms | RcvbufErrors | lost | cap's share |
+|---|---|---|---|
+| CONNECT-IP, 3 runs | 261, 275, 357 | 1536, 2302, 697 | 17 %, 12 %, 51 % (20 % together) |
+| quinn datagrams | 506, 244, 147 | 3651, 1776, 719 | 14 %, 14 %, 20 % |
+| quinn stream | 39, 33, 285 | 346, 251, 2819 | 11 %, 13 %, 10 % |
+
+Two facts make this accounting exact and not a bound:
+
+- **Every declared loss was a real loss.** For CONNECT-IP at 20 ms,
+  sent - unique received equals the lost count in all three runs (1536, 2302,
+  697). So there is no spurious loss detection, and the counters can be
+  compared one to one.
+- **No GRO on the receive side.** The server's UDP datagrams equal its receive
+  calls (367316 against 367317) in every run, so one kernel drop is one QUIC
+  packet; there is no multiplication. The sender does use GSO: 6 to 7 datagrams
+  per send call (368853 over 59534 at 20 ms). My earlier guess that GRO makes
+  each drop several packets is refuted.
+
+So the cap accounts for about a fifth of the loss at 20 ms and about a tenth of
+the stream's. The rest, 80 to 90 %, is lost somewhere the UDP counters do not
+see. The leading, unproven candidate is the kernel's per-CPU input backlog
+(`net.core.netdev_max_backlog`, 1000 by default), which a veth feeds with
+GSO-sized bursts that netem then releases together; its drops appear in
+`/proc/net/softnet_stat`, not in the UDP counters. The second candidate is the
+netem queue (`tc -s`). Neither was read. Next step, cheap: read both in the
+bench, per run.
+
+What this means for the proposal: raising `rmem_max` (or `SO_RCVBUFFORCE` in
+the daemon, which has CAP_NET_ADMIN, as #1361 cause 4 did) would remove at
+most 10 to 20 % of the loss seen here, and so is not the main lever at 20 ms
+on this rig. It remains a proposal for the owner. It was not changed.
+
+### 14.7 What the 21 % at 0 ms is
+
+CONNECT-IP datagrams reach 2082 Mbit/s against 2643 for bare datagrams (-21 %).
+The cause is not shown. What was measured:
+
+- The filter and the framing are cheap. In a release microbenchmark
+  (`gate.rs`, `cost`): parse plus `filter::check` 49 ns per packet, the counter
+  bump 17 ns, the two varints of the framing 2 ns. About 70 ns together, plus
+  four uncontended mutexes. Server CPU per delivered packet is 3.1 µs for
+  CONNECT-IP (8.2 s over 2.6 M packets) against 2.6 µs for quinn datagrams
+  (9.3 s over 3.5 M), a gap of about 0.5 µs. The filter and the framing are
+  therefore a small part (at most a fifth, a few percent of the whole
+  packet) of that gap. The capsule codec is not in the data path at all after
+  setup.
+- The rest of the gap is not attributed. Candidates in the prototype, none
+  tested: the h3-datagram reader (decode and payload hand-over), a counter
+  with a heap allocation per packet and a `watch` notification per packet, two
+  clock reads per packet in the flood accounting, and, on the sender side,
+  two allocations and copies per packet in the bench's CONNECT-IP sender
+  against one in the quinn sender. The sender sent 2.7 M packets against 3.3 to
+  4.1 M, so the sender is a confound and the 21 % is not all protocol.
+- CONNECT-IP lost more at 0 ms: 2.3 to 2.5 % against 0.06 to 0.97 %, with
+  RcvbufErrors 6.4 to 6.8 thousand against 0.3 to 3.3 thousand. Again most of
+  the loss (about 10 %) is not at the UDP buffer. A slower receiver loop would
+  make both worse.
+
+So "the capsule and h3 framing or the filter" is answered: they are not what
+costs 21 %. What does is unknown; a profile (`perf`) of the server on one run
+would split it, and the benchmark needs the same sender code in both modes
+before the two numbers can be compared fairly.
+
+### 14.8 What the owner is asked, changed by this
+
+1. Items 1, 2 and 4 of section 12 stand as written (the object kind, the rank
+   bound, the flag value and setting).
+2. Item 3 (post-quantum on the `h3` path) can be closed in favour of the same
+   hybrid-only rule, for quic-go.
+3. Item 5 (Go) is done and verified.
+4. New: whether to raise the receive buffer (`rmem_max`, or
+   `SO_RCVBUFFORCE` in the daemon). This work does not support it as the main
+   fix at 20 ms (14.6).
+5. New: the measurements above are datagram goodput, not TCP through a tunnel.
+   If the owner wants the TCP figure, it needs a TUN, so root or a host that
+   allows user namespaces.

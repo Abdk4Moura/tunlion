@@ -259,3 +259,48 @@ mod tests {
         usize::from(p[0] & 15) * 4
     }
 }
+
+#[cfg(test)]
+mod cost {
+    use super::*;
+    use packet::build;
+    use std::time::Instant;
+
+    /// Per-packet cost of the pieces on the server's datagram path. Run with
+    /// `cargo test --release cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn per_packet_cost() {
+        const N: u32 = 2_000_000;
+        let k: Key = [7; 32];
+        let a: IpAddr = "fdf1:1af7:c30d::9".parse().unwrap();
+        let own = Own { addrs: vec!["fdf1:1af7:c30d::1".parse().unwrap()], overlays: vec!["fdf1:1af7:c30d::/48".parse().unwrap()], relayed: vec![] };
+        let mut c = ClientRules::default();
+        c.ports.insert(9);
+        let rules = Rules { clients: HashMap::from([(k, c)]) };
+        let ct = Conntrack::default();
+        let mut p = build::udp(a, 40000, "fdf1:1af7:c30d::1".parse().unwrap(), 9, &[0u8; 952]);
+        p.truncate(1000);
+        let t = Instant::now();
+        let mut pass = 0;
+        for _ in 0..N {
+            if inbound(&k, a, &own, &rules, &ct, 1, std::hint::black_box(&p)) == Verdict::Pass {
+                pass += 1;
+            }
+        }
+        let filter_ns = t.elapsed().as_nanos() as f64 / N as f64;
+        let t = Instant::now();
+        let mut counters = Counters::default();
+        for _ in 0..N {
+            counters.bump("delivered");
+        }
+        let bump_ns = t.elapsed().as_nanos() as f64 / N as f64;
+        let t = Instant::now();
+        let mut x = 0u64;
+        for _ in 0..N {
+            x += crate::capsule::get_varint(std::hint::black_box(&[0u8, 0x60])).unwrap().0;
+        }
+        let varint_ns = t.elapsed().as_nanos() as f64 / N as f64;
+        println!("pass={pass} x={x} parse+filter {filter_ns:.0} ns/pkt, counter bump {bump_ns:.0} ns/pkt, two varints {varint_ns:.0} ns/pkt");
+    }
+}
