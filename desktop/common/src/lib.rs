@@ -110,8 +110,9 @@ mod plain_keys_tests {
 
 /// The binaries ship side by side in one directory, on every platform:
 /// - Windows: the install dir;
-/// - macOS: `tunlion.app/Contents/MacOS` (only the tray runs from its own
-///   helper app, see [`TRAY_HELPER`]);
+/// - macOS: `tunlion.app/Contents/MacOS`, the popover and the app window
+///   included (only the tray runs from its own helper app, see
+///   [`TRAY_HELPER`]);
 /// - .deb and .rpm: `/usr/bin`;
 /// - AppImage: its `usr/bin`.
 ///
@@ -204,17 +205,52 @@ pub fn tray_exe() -> PathBuf {
     dir.join(exe_name("tunlion-tray"))
 }
 
-/// The popover (`tunlion-popover`, Slint): beside the running tray's own
-/// binary. On macOS that is inside the tray's helper app
-/// (`Helpers/tunlion-tray.app/Contents/MacOS`), so the popover runs under
-/// the helper's LSUIElement identity, never the main app's.
+/// The popover and the app window (`tunlion-popover`, Slint): with the
+/// app's other binaries ([`exe_dir`]). On macOS that is the main bundle's
+/// `Contents/MacOS`, never the tray's helper app, so the window runs under
+/// the main app's identity (`com.autumated.tunlion.desktop`, "tunlion",
+/// the app icon). The main app is an LSUIElement bundle: the popover
+/// (Accessory) has no Dock tile, and the window (Regular) has exactly one,
+/// the app's own, which a click on tunlion.app brings forward. From the
+/// helper the window would be a second app, "tunlion-tray", in the Dock.
 pub fn popover_exe() -> PathBuf {
     let own = std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok())
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    own.join(exe_name("tunlion-popover"))
+    popover_exe_for(&own)
+}
+
+/// The popover's path for a caller running from `own` (its directory):
+/// the main bundle's `Contents/MacOS` when `own` is the tray's helper app,
+/// else `own`. Pure.
+pub fn popover_exe_for(own: &Path) -> PathBuf {
+    main_dir_from_helper(own).unwrap_or_else(|| own.to_path_buf()).join(exe_name("tunlion-popover"))
+}
+
+/// The app's processes, for the one Dock decision ([`shows_in_dock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// `tunlion-popover`: the popover under the tray icon.
+    Popover,
+    /// `tunlion-popover --window`: the app window.
+    Window,
+    /// `tunlion-desktop --send`: the Send window.
+    Send,
+    /// `tunlion-desktop --check-update`: no window.
+    Updater,
+    /// `tunlion-tray`, in its own LSUIElement helper app.
+    Tray,
+}
+
+/// macOS: whether a process of the app is a Dock app (activation policy
+/// Regular) or not (Accessory). Every process that can ask for a tile runs
+/// from the main bundle, an LSUIElement bundle (src-tauri/Info.plist), so
+/// the only tile is the app's own, "tunlion", and only while a window is
+/// open. Pure.
+pub fn shows_in_dock(role: Role) -> bool {
+    matches!(role, Role::Window | Role::Send)
 }
 
 /// Per-user state for the app (never the CLI's config dir, which belongs to
@@ -806,6 +842,45 @@ mod tests {
         assert_eq!(main_dir_from_helper(main), None);
         assert_eq!(main_dir_from_helper(Path::new("/usr/bin")), None);
         assert_eq!(main_dir_from_helper(Path::new("/x/Contents/Other/y.app/Contents/MacOS")), None);
+    }
+
+    /// The window must carry the main app's identity (one Dock tile,
+    /// "tunlion"), so the popover binary runs from the main bundle's
+    /// Contents/MacOS even when the tray, in its helper app, starts it.
+    #[test]
+    fn the_window_runs_from_the_main_bundle_not_the_tray_helper() {
+        let helper = Path::new("/Applications/tunlion.app/Contents/Helpers/tunlion-tray.app/Contents/MacOS");
+        assert_eq!(popover_exe_for(helper), Path::new("/Applications/tunlion.app/Contents/MacOS/tunlion-popover"));
+        let main = Path::new("/Applications/tunlion.app/Contents/MacOS");
+        assert_eq!(popover_exe_for(main), main.join("tunlion-popover"));
+        // Outside a macOS bundle it is beside the caller.
+        assert_eq!(popover_exe_for(Path::new("/usr/bin")), Path::new("/usr/bin").join(exe_name("tunlion-popover")));
+    }
+
+    /// The packaging that gives the window that identity: the main app is
+    /// an LSUIElement bundle (no Dock tile until a window asks for one), the
+    /// popover ships in its Contents/MacOS, and the tray's helper holds the
+    /// tray only.
+    #[test]
+    fn the_macos_bundle_ships_the_popover_in_the_main_app() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../../src-tauri/tauri.macos.conf.json")).unwrap();
+        let bins: Vec<&str> = conf["bundle"]["externalBin"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(bins.contains(&"binaries/tunlion-popover"), "macOS externalBin: {bins:?}");
+        assert!(!bins.contains(&"binaries/tunlion-tray"), "the tray is the helper's, never Contents/MacOS: {bins:?}");
+        let plist = include_str!("../../src-tauri/Info.plist");
+        let compact: String = plist.split_whitespace().collect();
+        assert!(compact.contains("<key>LSUIElement</key><true/>"), "the main app's Info.plist: {plist}");
+        let stage = include_str!("../../scripts/stage.sh");
+        assert!(!stage.contains("Contents/MacOS/tunlion-popover"), "stage.sh puts no popover in the tray helper");
+    }
+
+    #[test]
+    fn only_a_window_shows_in_the_dock() {
+        assert!(shows_in_dock(Role::Window));
+        assert!(shows_in_dock(Role::Send));
+        assert!(!shows_in_dock(Role::Popover));
+        assert!(!shows_in_dock(Role::Updater));
+        assert!(!shows_in_dock(Role::Tray));
     }
 
     #[test]

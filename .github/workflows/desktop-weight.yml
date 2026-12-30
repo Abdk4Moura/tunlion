@@ -242,11 +242,16 @@ jobs:
               cp -R $b/macos/*.app "$inst/"
               app=$(ls -d "$inst"/*.app | head -1)
               helper="$app/Contents/Helpers/tunlion-tray.app"
-              ls -la "$helper/Contents/MacOS"
-              codesign --verify --strict --verbose=2 "$helper/Contents/MacOS/tunlion-popover"
+              ls -la "$app/Contents/MacOS" "$helper/Contents/MacOS"
+              # One Dock identity: the main app is an LSUIElement bundle and
+              # the popover (the window too) runs from its Contents/MacOS;
+              # the helper holds the tray only.
+              [ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" = true ] || { echo "::error::the main app's Info.plist has no LSUIElement"; exit 1; }
+              [ ! -e "$helper/Contents/MacOS/tunlion-popover" ] || { echo "::error::a popover is still in the tray helper"; exit 1; }
+              [ -x "$app/Contents/MacOS/tunlion-popover" ] || { echo "::error::no popover in the main app's Contents/MacOS"; exit 1; }
               codesign --verify --strict --verbose=2 "$helper"
               echo "bin=$app/Contents/MacOS" >> "$GITHUB_OUTPUT"
-              echo "popover=$helper/Contents/MacOS/tunlion-popover" >> "$GITHUB_OUTPUT"
+              echo "popover=$app/Contents/MacOS/tunlion-popover" >> "$GITHUB_OUTPUT"
               echo "tray=$helper/Contents/MacOS/tunlion-tray" >> "$GITHUB_OUTPUT"
               echo "installers=$(ls $b/dmg/*.dmg | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
             Windows)
@@ -361,6 +366,13 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: bash desktop/scripts/macos-tray-check.sh "$(ls -d "${{ steps.lay.outputs.dir }}"/*.app | head -1)"
+      # macOS: one Dock tile, the app's own ("tunlion"), only while the
+      # window is open; the login item follows the app (lsappinfo, on the
+      # runner's logged-in session).
+      - name: macOS Dock identity and login item
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash desktop/scripts/macos-dock-check.sh "$(ls -d "${{ steps.lay.outputs.dir }}"/*.app | head -1)"
       - name: MSIX prototype (unsigned; the Store signs on submission)
         if: runner.os == 'Windows'
         shell: pwsh
