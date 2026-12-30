@@ -332,6 +332,20 @@ pub(crate) fn add_record_names(taken: &mut std::collections::HashMap<[u8; 32], S
     }
 }
 
+/// The name a device or person joining by code gets: the name given when
+/// the code was made (`add NAME`, `--name`, the window's field), else the
+/// name the joiner announces for itself (`set name`, `TUNLION_NAME`, else
+/// its host's). A name is optional when making a code. The bool is true for
+/// the joiner's own name, so the success line says how to rename it. The
+/// one name rule ([`enrol_named`]) then keeps it apart from a name another
+/// device holds. Pure.
+pub(crate) fn joiner_name(given: Option<&str>, announced: &str) -> (String, bool) {
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => (g.to_string(), false),
+        None => (announced.to_string(), true),
+    }
+}
+
 /// The `Enrol` the owner signs for `device`: with the name the owner confirmed
 /// (`want`, cleaned to a label), made distinct from every name already given
 /// ([`filament_peerloop::access_store::unique_device_name`]). With no usable
@@ -1766,5 +1780,33 @@ mod record_names_tests {
         let mut taken = std::collections::HashMap::new();
         add_record_names(&mut taken, &[json!({"label": "boxc", "secret": "s"})]);
         assert!(taken.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod joiner_name_tests {
+    use super::{enrol_named_among, joiner_name};
+
+    /// A code made without a name: the joiner gets the name it announced for
+    /// itself, said as a default (the success line names `devices rename`).
+    /// A name given when the code was made wins; a blank one is no name.
+    #[test]
+    fn a_joiner_without_a_given_name_takes_its_own() {
+        assert_eq!(joiner_name(None, "named-joiner"), ("named-joiner".to_string(), true));
+        assert_eq!(joiner_name(Some(""), "named-joiner"), ("named-joiner".to_string(), true));
+        assert_eq!(joiner_name(Some("  "), "named-joiner"), ("named-joiner".to_string(), true));
+        assert_eq!(joiner_name(Some(" phone "), "named-joiner"), ("phone".to_string(), false));
+    }
+
+    /// Two devices announcing the same name keep the one name rule: the
+    /// second is given the suffixed name, as a given name would be.
+    #[test]
+    fn an_announced_name_already_held_is_suffixed_like_a_given_one() {
+        let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut taken: std::collections::BTreeMap<[u8; 32], String> = [(old, "laptop".to_string())].into();
+        let (want, _) = joiner_name(None, "laptop");
+        let obj = enrol_named_among(&mut taken, new, None, &want);
+        let tunlion_objects::Object::Enrol { name: Some(given), .. } = &obj else { panic!("{obj:?}") };
+        assert!(given.starts_with("laptop-") && given != "laptop", "{given}");
     }
 }

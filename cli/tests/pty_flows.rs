@@ -736,6 +736,96 @@ fn temporary_service_pairing_uses_real_transport_and_end_closes_the_socket() {
     echo.join().unwrap();
 }
 
+/// `tunlion` over `dir` alone: its config, home and working directory.
+#[cfg(unix)]
+fn tl_in(dir: &std::path::Path) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_tunlion"));
+    c.env("TUNLION_CONFIG_DIR", dir).env("HOME", dir).current_dir(dir);
+    c
+}
+
+/// Wait for `child` on a thread, up to `secs`: its stdout and exit code.
+#[cfg(unix)]
+fn finished(child: std::process::Child, secs: u64) -> Option<(Option<i32>, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let out = child.wait_with_output();
+        let _ = tx.send(out.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))));
+    });
+    rx.recv_timeout(Duration::from_secs(secs)).ok().and_then(Result::ok)
+}
+
+/// A code made with no name, the way the desktop window makes one (`add
+/// --for device|person --via code --json`, a program holding its stdin),
+/// pairs, and the owner lists the joiner under the name the joiner gave
+/// itself. The name is optional when making a code.
+#[cfg(unix)]
+#[test]
+fn a_code_made_without_a_name_lists_the_joiner_under_its_own_name() {
+    use std::io::BufRead;
+    let Some(backend) = backend() else { return; };
+    let root = std::env::temp_dir().join(format!("tunlion-code-no-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let owner = root.join("owner");
+    std::fs::create_dir_all(&owner).unwrap();
+    let setup = tl_in(&owner)
+        .args(["setup", "--name", "owner-a", "--posture", "files", "--primary-device", "--phrase-out"])
+        .arg(root.join("owner.phrase"))
+        .arg("--yes")
+        .output()
+        .expect("setup");
+    assert!(setup.status.success(), "setup: {}", String::from_utf8_lossy(&setup.stderr));
+    for (kind, joiner_name) in [("device", "joiner-dev"), ("person", "joiner-per")] {
+        let mut offer = tl_in(&owner)
+            .args(["--server", &backend.url, "--json", "add", "--for", kind, "--via", "code"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("add");
+        let held = offer.stdin.take();
+        let out = offer.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let code = loop {
+            let line = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("add --for {kind} with no name minted no code"));
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            if v["event"] == "code" {
+                break v["code"].as_str().unwrap().to_string();
+            }
+        };
+        let jdir = root.join(joiner_name);
+        std::fs::create_dir_all(&jdir).unwrap();
+        let join = tl_in(&jdir)
+            .env("TUNLION_NAME", joiner_name)
+            .args(["--server", &backend.url, "join", &code, "--yes"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("join");
+        let (jrc, jsaid) = finished(join, 90).unwrap_or_else(|| panic!("join of a {kind} code did not end in 90 s"));
+        let (arc, asaid) = finished(offer, 60).unwrap_or_else(|| panic!("add --for {kind} did not end in 60 s"));
+        drop(held);
+        // The reader ends with the output, so this ends once it is all read.
+        let result: serde_json::Value = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(30)).ok())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+            .find(|v| v.get("event").is_none())
+            .unwrap_or_else(|| panic!("no result line from add --for {kind}:\n{asaid}\njoin:\n{jsaid}"));
+        assert_eq!((arc, jrc), (Some(0), Some(0)), "add --for {kind}: {result}\n{asaid}\njoin:\n{jsaid}");
+        assert_eq!(result["label"].as_str(), Some(joiner_name), "add --for {kind} saved the joiner under another name: {result}");
+        let devices = tl_in(&owner).args(["devices", "--json"]).output().expect("devices");
+        let v: serde_json::Value = serde_json::from_slice(&devices.stdout).expect("devices --json");
+        let names: Vec<&str> = v["data"]["devices"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()).collect();
+        assert!(names.contains(&joiner_name), "the owner does not list {joiner_name} after a {kind} code with no name: {names:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[cfg(unix)]
 struct EchoService {
     address: std::net::SocketAddr,

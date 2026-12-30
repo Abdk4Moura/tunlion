@@ -414,7 +414,8 @@ pub(crate) enum Cmd {
         /// --expires 10m`) it is temporary access instead, and the name only
         /// labels the guest.
         who: Option<String>,
-        /// What to call them (asked interactively if omitted)
+        /// What to call them. Optional: without it they keep the name they
+        /// give themselves (a name another device holds gets its key suffix).
         #[arg(long)]
         name: Option<String>,
         /// Choose your own pairing words instead of minting (the SPAKE2

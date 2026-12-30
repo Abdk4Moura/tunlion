@@ -216,9 +216,11 @@ desktop-window-design.md with the owner's settled answers.
   screenshots and screen sharing (macOS `NSWindowSharingNone`, Windows
   `WDA_EXCLUDEFROMCAPTURE`).
 - **Make a code** (Add one of my devices, Share with someone, the popover's
-  and the menu's Make a code): pick a device of yours or a person and a name,
-  and Show code runs `tunlion add --for device|person --name NAME --via
-  code --json`. The CLI mints the words; its first line,
+  and the menu's Make a code): pick a device of yours or a person and,
+  optionally, a name, and Show code runs `tunlion add --for device|person
+  [--name NAME] --via code --json`. With no name, the device or person
+  keeps the name it gives itself, and the window says the name the result
+  line's `label` gives. The CLI mints the words; its first line,
   `{"event":"code","code":"..."}`, is drawn large, with a QR of the
   same link (qrcodegen, ink on white), Copy code and Copy link, while the
   window waits for the result line, whose `outcome`

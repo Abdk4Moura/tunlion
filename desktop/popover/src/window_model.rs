@@ -1544,17 +1544,24 @@ fn plain_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && !n.starts_with('-') && !n.chars().any(char::is_control)
 }
 
-/// Make a code: `tunlion add --for device|person --name NAME --via code
-/// --json`. `kind` 0 is a device of mine, 1 a person. The CLI mints the
-/// words and prints the code as one event line first (`{"event":"code"}`),
-/// then waits for the other side. None for a name that is not plain. Pure.
+/// Make a code: `tunlion add --for device|person [--name NAME] --via code
+/// --json`. `kind` 0 is a device of mine, 1 a person. The name is optional,
+/// as it is for `add`: with none, the device or person is called by the name
+/// it gives itself. The CLI mints the words and prints the code as one event
+/// line first (`{"event":"code"}`), then waits for the other side. None for
+/// a name typed that is not plain. Pure.
 pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
     let name = name.trim();
-    if !plain_name(name) {
-        return None;
-    }
     let who = if kind == 1 { "person" } else { "device" };
-    Some(["add", "--for", who, "--name", name, "--via", "code", "--json"].map(String::from).to_vec())
+    let mut argv: Vec<String> = ["add", "--for", who].map(String::from).to_vec();
+    if !name.is_empty() {
+        if !plain_name(name) {
+            return None;
+        }
+        argv.extend(["--name".to_string(), name.to_string()]);
+    }
+    argv.extend(["--via", "code", "--json"].map(String::from));
+    Some(argv)
 }
 
 /// One stdout line of `add --json`.
@@ -1591,12 +1598,16 @@ pub fn failure(said: &str) -> String {
 /// How Make a code ended, as (tone, line): 1 done, 2 not done, 3
 /// cancelled. `shown`: the code was on screen. The result line's `outcome`
 /// (`member`, `external`, `paired`, `browser`, `unconfirmed`) says what the pairing
-/// became; nothing is claimed that it does not say. Pure.
+/// became; nothing is claimed that it does not say. The device or person is
+/// called by the result's `label`, the name the CLI saved it under (with no
+/// name typed, the name it gave itself), else by `name`. Pure.
 pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, shown: bool, name: &str) -> (i32, String) {
     if cancelled {
         return (3, "Code cancelled. Nobody can use it now.".into());
     }
     if exit == Some(0) {
+        let saved = result.and_then(|r| r["label"].as_str()).map(str::trim).filter(|l| !l.is_empty());
+        let name = saved.or(Some(name.trim()).filter(|n| !n.is_empty())).unwrap_or("The other device");
         let outcome = result.and_then(|r| r["outcome"].as_str());
         return match outcome {
             Some("member") => (1, format!("They used the code. {name} is one of your devices now.")),
@@ -2325,7 +2336,10 @@ mod tests {
         assert_eq!(code_args(0, " phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
         assert_eq!(code_args(1, "dana").unwrap()[2], "person");
         assert!(code_args(0, "phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
-        assert_eq!(code_args(0, ""), None);
+        // The name is optional (the owner's decision, reversing the required
+        // name this test asserted since 6f225aea7): no name, no --name.
+        assert_eq!(code_args(0, "").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
+        assert_eq!(code_args(1, "  ").unwrap(), ["add", "--for", "person", "--via", "code", "--json"]);
         assert_eq!(code_args(0, "--out=x"), None, "never read as a flag");
         assert_eq!(code_args(1, "a\nb"), None);
         assert_eq!(code_args(1, &"x".repeat(65)), None);
@@ -2357,6 +2371,13 @@ mod tests {
         let err = json!({"ok": false, "error": {"message": "the code expired"}});
         assert_eq!(code_end(Some(1), Some(&err), false, true, "p").1, "The code ended: the code expired");
         assert!(code_end(Some(1), None, false, false, "p").1.starts_with("No code was made"));
+        // No name typed: the name the CLI saved it under, which is also said
+        // over a typed name the one name rule had to suffix.
+        let saved = json!({"ok": true, "verb": "add", "label": "pixel", "outcome": "member"});
+        assert_eq!(code_end(Some(0), Some(&saved), false, true, "").1, "They used the code. pixel is one of your devices now.");
+        let suffixed = json!({"ok": true, "verb": "add", "label": "phone-1a2b", "outcome": "paired"});
+        assert!(code_end(Some(0), Some(&suffixed), false, true, "phone").1.contains("phone-1a2b is paired"));
+        assert!(code_end(Some(0), Some(&out("paired")), false, true, "").1.starts_with("They used the code. The other device is paired"));
     }
 
     #[test]

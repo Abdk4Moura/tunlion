@@ -2682,10 +2682,8 @@ async fn pair_with_purpose(
                         ),
                         _ => None,
                     };
-                    let who = petname
-                        .clone()
-                        .or_else(|| conn.link(&from).map(|l| l.name.clone()))
-                        .unwrap_or_else(|| "this device".to_string());
+                    let announced = conn.link(&from).map(|l| l.name.clone()).unwrap_or_else(|| "this device".to_string());
+                    let (who, _) = crate::device_names::joiner_name(petname.as_deref(), &announced);
                     let inputs = EnrolOfferInputs {
                         owner_here: authority_here,
                         operator_said_own: internal,
@@ -3015,10 +3013,11 @@ async fn pair_with_purpose(
                 // one command (`devices rename`), which the success line names.
                 // Only from the ceremony's partner: in a shared room the first
                 // link up can be a bystander (see `partner_for`).
-                if petname.is_none() && !prompted && pake_peer.as_deref() == Some(pid.as_str()) {
+                if !prompted && pake_peer.as_deref() == Some(pid.as_str()) {
                     prompted = true;
-                    petname = Some(display.clone());
-                    named_by_default = true;
+                    let (n, by_default) = crate::device_names::joiner_name(petname.as_deref(), &display);
+                    petname = Some(n);
+                    named_by_default = by_default;
                 }
             }
             Ev::StdinLine(line) => {

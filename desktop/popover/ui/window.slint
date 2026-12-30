@@ -3798,7 +3798,7 @@ export component AppWindow inherits Window {
                     if root.sheet == "make": VerticalLayout {
                         spacing: 6px;
                         Text {
-                            text: root.make-kind == 0 ? "WHAT IS THE DEVICE CALLED" : "WHAT IS THEIR NAME";
+                            text: root.make-kind == 0 ? "WHAT IS THE DEVICE CALLED (OPTIONAL)" : "WHAT IS THEIR NAME (OPTIONAL)";
                             font-size: TypeSize.label;
                             font-weight: 600;
                             color: Theme.sub;
@@ -3810,10 +3810,10 @@ export component AppWindow inherits Window {
                                 text <=> root.make-name;
                                 placeholder: root.make-kind == 0 ? "phone" : "dana";
                                 spoken: root.make-kind == 0 ? "What the device is called" : "Their name";
+                                // The name is optional: with none, they keep
+                                // the name they give themselves.
                                 accepted => {
-                                    if (root.make-name != "") {
-                                        root.make-code(root.make-kind, root.make-name);
-                                    }
+                                    root.make-code(root.make-kind, root.make-name);
                                 }
                             }
                             Rectangle {
@@ -3831,12 +3831,12 @@ export component AppWindow inherits Window {
                             y: Space.s12;
                             width: parent.width - 2 * Space.s12;
                             height: self.preferred-height;
-                            property <string> who: root.make-name != "" ? root.make-name : "the name above";
+                            property <string> called: root.make-name != "" ? " as " + root.make-name : root.make-kind == 0 ? " under the name it gives itself" : " under the name they give themselves";
                             // Only a device that holds a live owner key here
                             // (Fleet shows) can make another one of yours.
                             text: (root.make-kind == 0 && root.fleet-here
-                                ? "Whoever uses this code joins your devices as " + self.who + "."
-                                : "Whoever uses this code is paired with " + root.this-lower + " as " + self.who + (root.make-kind == 0 ? ". Only a device that holds your owner key can make it one of your devices." : "."))
+                                ? "Whoever uses this code joins your devices" + self.called + "."
+                                : "Whoever uses this code is paired with " + root.this-lower + self.called + (root.make-kind == 0 ? ". Only a device that holds your owner key can make it one of your devices." : "."))
                                 + " The code works once, and only proves someone typed it, not whose device it is.";
                             color: Theme.ink;
                             wrap: word-wrap;
@@ -3856,7 +3856,7 @@ export component AppWindow inherits Window {
                                 pulse: true;
                             }
                             Text {
-                                text: root.sheet == "making" ? "Making the code for " + root.make-name + "…" : "Joining with " + root.entry + "…";
+                                text: root.sheet == "making" ? (root.make-name != "" ? "Making the code for " + root.make-name + "…" : "Making the code…") : "Joining with " + root.entry + "…";
                                 color: Theme.ink;
                                 vertical-alignment: center;
                             }
@@ -4378,7 +4378,8 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.sheet == "mcode": Text {
-                        text: root.make-kind == 0 && root.fleet-here ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
+                        text: root.make-name == "" ? (root.make-kind == 0 && root.fleet-here ? "For a device of yours, under the name it gives itself." : "Under the name they give themselves.")
+                            : root.make-kind == 0 && root.fleet-here ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
                         font-size: TypeSize.small;
                         color: Theme.sub;
                     }
@@ -4482,7 +4483,6 @@ export component AppWindow inherits Window {
                             text: "Show code";
                             icon: Icons.code;
                             kind: ButtonKind.primary;
-                            enabled: root.make-name != "";
                             clicked => {
                                 root.make-code(root.make-kind, root.make-name);
                             }
