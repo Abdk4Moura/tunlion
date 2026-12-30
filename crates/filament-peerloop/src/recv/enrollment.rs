@@ -27,7 +27,7 @@ use crate::recv::store::{
 use anyhow::{bail, Result};
 use base64::Engine;
 use filament_cap::ephemeral::{
-    EnrollmentPayload, EnrollmentPrincipal, EnrollmentState, Invitation,
+    EnrollmentPayload, EnrollmentState, Invitation,
 };
 use filament_id::{now_secs, DeviceCert, IntroScope};
 use serde_json::{json, Value};
@@ -91,7 +91,7 @@ impl EnrollmentService {
         }
 
         // ONE READER: the compact invitation payload only.
-        let ak = {
+        let inv = {
             let Some(v2_b64) = v.get("auth_key_v2").and_then(|x| x.as_str()) else {
                 self.deny(&t, "enrollment denied").await;
                 return;
@@ -101,7 +101,7 @@ impl EnrollmentService {
                 return;
             };
             match Invitation::from_payload(&bytes) {
-                Some(inv) => EnrollmentPrincipal::Compact(inv),
+                Some(inv) => inv,
                 None => {
                     self.deny(&t, "enrollment denied").await;
                     return;
@@ -130,43 +130,30 @@ impl EnrollmentService {
                 return;
             }
         };
-        let _ak = match &ak {
-            EnrollmentPrincipal::Compact(inv) => {
-                if !inv.verify_against_owner(&owner_pub) {
-                    self.log
-                        .debug("enroll request join-key rejected (fingerprint or signature)");
-                    self.deny(&t, "enrollment denied").await;
-                    return;
-                }
-                if now_secs() >= inv.expires {
-                    self.log.debug("enroll request join-key expired");
-                    self.deny(&t, "enrollment denied").await;
-                    return;
-                }
-                // Refuse a withdrawn invitation at the first message, so the
-                // joiner hears why without a challenge round. This is the
-                // early answer only; the response handler re-checks under the
-                // use-file lock, which is the decision.
-                if self
-                    .store
-                    .invitation_withdrawn(&hex::encode(inv.enroll_pub), now_secs())
-                    == Ok(true)
-                {
-                    self.log.debug("enroll request refused: invitation withdrawn");
-                    self.deny(&t, InvitationRefusal::Withdrawn.wire_reason()).await;
-                    return;
-                }
-                inv.to_auth_key(&owner_pub)
-            }
-            EnrollmentPrincipal::Legacy(ak) => {
-                if ak.verify_against_owner(&owner_pub, &verifier_pub).is_err() {
-                    self.log.debug("enroll request legacy join-key rejected");
-                    self.deny(&t, "enrollment denied").await;
-                    return;
-                }
-                ak.clone()
-            }
-        };
+        if !inv.verify_against_owner(&owner_pub) {
+            self.log
+                .debug("enroll request join-key rejected (fingerprint or signature)");
+            self.deny(&t, "enrollment denied").await;
+            return;
+        }
+        if now_secs() >= inv.expires {
+            self.log.debug("enroll request join-key expired");
+            self.deny(&t, "enrollment denied").await;
+            return;
+        }
+        // Refuse a withdrawn invitation at the first message, so the
+        // joiner hears why without a challenge round. This is the
+        // early answer only; the response handler re-checks under the
+        // use-file lock, which is the decision.
+        if self
+            .store
+            .invitation_withdrawn(&hex::encode(inv.enroll_pub), now_secs())
+            == Ok(true)
+        {
+            self.log.debug("enroll request refused: invitation withdrawn");
+            self.deny(&t, InvitationRefusal::Withdrawn.wire_reason()).await;
+            return;
+        }
 
         let nonce = match self
             .runtime
@@ -1230,7 +1217,7 @@ mod tests {
             .generate_nonce_at(&pid, std::time::Instant::now())
             .unwrap();
         let payload = EnrollmentPayload::build(
-            EnrollmentPrincipal::Compact(inv),
+            inv,
             device_pub,
             &enroll_kp,
             &device_kp,

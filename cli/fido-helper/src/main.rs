@@ -48,7 +48,6 @@ struct Request {
     uv: String,
     timeout_ms: u64,
     /// create only: base64url, no padding.
-    #[serde(default)]
     user_id: String,
 }
 

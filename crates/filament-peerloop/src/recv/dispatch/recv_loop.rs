@@ -77,7 +77,7 @@ pub(super) struct CodeClaim {
     pub(super) recv_code_path: bool,
     pub(super) recv_pake_template: Option<(String, String)>,
     pub(super) identity_nonces: HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-    pub(super) recv_pending_direct: HashMap<String, (Vec<String>, Option<String>, Option<String>, u8)>,
+    pub(super) recv_pending_direct: HashMap<String, (Vec<String>, Option<String>, Option<String>)>,
     pub(super) recv_identity_hold: HashMap<String, Instant>,
     pub(super) recv_identity_resent: HashMap<String, Instant>,
     pub(super) recv_pake_done: bool,

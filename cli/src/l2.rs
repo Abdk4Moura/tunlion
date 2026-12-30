@@ -958,17 +958,13 @@ async fn bring_up_to_known_in_span(
                     crate::ui::debug(&format!("role election deferred for {pid}: local session ID unavailable"));
                     continue;
                 };
-                let polite = match uid.as_deref() {
-                    Some(peer_uid) => net::polite_role(&my_uid, peer_uid, &mine, &pid)?,
-                    None => {
-                        let source = if peer_present {
-                            "presence"
-                        } else {
-                            "absent-roster"
-                        };
-                        net::polite_role_legacy(&my_uid, None, &mine, &pid, source, peer_present)?
-                    }
+                // Without the peer's uid the two ends could take the same
+                // role: wait for presence to deliver it.
+                let Some(their_uid) = uid.as_deref() else {
+                    crate::ui::debug(&format!("role election deferred for {pid}: no peer UID"));
+                    continue;
                 };
+                let polite = net::polite_role(&my_uid, their_uid, &mine, &pid)?;
                 generation += 1;
                 candidate_bound.restart();
                 spawn_timer(pid.clone(), generation);
@@ -1027,10 +1023,8 @@ async fn bring_up_to_known_in_span(
                     if endpoint.is_some() {
                         if let Some((c, server_public)) = &direct_cands {
                             // #237: advertise the address adopted on the server's
-                            // say-so (the peer dials it and may have to name it)
-                            // and our protocol version (gates the observed-address
-                            // exchange on both sides).
-                            let mut offer = json!({ "type": "transport-offer", "v": 1, "proto": 2, "addrs": c });
+                            // say-so (the peer dials it and may have to name it).
+                            let mut offer = json!({ "type": "transport-offer", "v": 1, "addrs": c });
                             if let Some(s) = server_public {
                                 offer["server_public"] = json!(s);
                             }
@@ -1236,12 +1230,6 @@ async fn bring_up_to_known_in_span(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        // #237: the initiated race only runs the observed-address
-                        // exchange when the PEER's offer says it speaks it; the
-                        // peer makes the same decision from OUR offer (we always
-                        // advertise proto 2), so both ends skip or both run.
-                        let peer_proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
-                        let exchange = peer_proto >= 2;
                         // The L2 initiator has no fallback to attribute, and
                         // does not track the peer's claimed server-asserted
                         // address (dial-tracking is unused here, held so the
@@ -1285,7 +1273,6 @@ async fn bring_up_to_known_in_span(
                                 my_id_for_race,
                                 tx.clone(),
                                 "direct-quic",
-                                exchange,
                                 None,
                                 l2_dialed,
                             )

@@ -39,12 +39,6 @@ eq('first load generates a name', /^[a-z]+-[a-z]+$/.test(first), true)
 eq('generated name is persisted', localStorage.getItem('tunlion.deviceName'), first)
 eq('legacy per-tab key is mirrored', sessionStorage.getItem('tunlion.name'), first)
 
-// The old per-tab-only name migrates instead of being replaced.
-localStorage.clear(); sessionStorage.clear()
-sessionStorage.setItem('tunlion.name', 'silken-chickadee')
-eq('legacy name migrates', loadDeviceName(), 'silken-chickadee')
-eq('migrated name persists', localStorage.getItem('tunlion.deviceName'), 'silken-chickadee')
-
 // A chosen name wins and blank cannot erase the identity.
 eq('chosen name saves', saveDeviceName('studio-ipad'), 'studio-ipad')
 eq('chosen name loads', loadDeviceName(), 'studio-ipad')

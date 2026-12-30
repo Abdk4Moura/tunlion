@@ -321,10 +321,10 @@ pub struct DirectPending {
 }
 
 /// A transport-offer held until its peer has a pending or a link:
-/// (candidates, srflx, server_public, proto, ch). `ch` is the meeting place
+/// (candidates, srflx, server_public, ch). `ch` is the meeting place
 /// the offer named (absent from a one-shot dialer), kept so a replay goes
 /// through the same forgotten-channel and fleet checks as the original.
-pub type BufferedOffer = (Vec<String>, Option<String>, Option<String>, u8, Option<String>);
+pub type BufferedOffer = (Vec<String>, Option<String>, Option<String>, Option<String>);
 
 /// A buffered transport-offer together with what this end knew about its peer
 /// at the moment it was buffered. The install-time replay (`install_built`)
@@ -350,8 +350,8 @@ pub struct StagedOffer {
 /// cannot be attributed to another peer. `probe` is deliberately not carried:
 /// the upgrade-probe answer already ran when the offer first arrived.
 pub(super) fn buffered_offer_signal(pid: &str, offer: BufferedOffer) -> Value {
-    let (cands, srflx, server_public, proto, ch) = offer;
-    let mut data = json!({ "type": "transport-offer", "v": 1, "proto": proto, "addrs": cands });
+    let (cands, srflx, server_public, ch) = offer;
+    let mut data = json!({ "type": "transport-offer", "v": 1, "addrs": cands });
     if let Some(s) = srflx {
         data["srflx"] = json!(s);
     }
@@ -620,7 +620,7 @@ async fn gather_and_offer(job: GatherJob) {
     // signals) in plaintext: the server CAN read it, including every
     // interface address it lists. It cannot forge one: a tampered offer
     // fails the MAC after connect.
-    let mut offer = json!({ "type": "transport-offer", "v": 1, "proto": 2, "addrs": cands });
+    let mut offer = json!({ "type": "transport-offer", "v": 1, "addrs": cands });
     // The meeting place this dial is for. A daemon that has since FORGOTTEN
     // the secret behind it can then answer "not recognized" at once instead
     // of buffering an offer it can never match (recv_cmd, forgotten_channels).
@@ -1882,9 +1882,9 @@ impl Conn {
         // DirectPending (the sender re-dialed after a mid-transfer death), or
         // one that arrived while this attempt was gathering.
         let offer = stashed.or_else(|| self.direct.buffered_offers.remove(&pid).map(|s| s.offer));
-        if let Some((cands, srflx, server_public, proto, _ch)) = offer {
+        if let Some((cands, srflx, server_public, _ch)) = offer {
             self.log.debug(&format!("replaying buffered transport-offer from {pid}"));
-            self.on_transport_offer(&pid, cands, srflx, server_public, proto);
+            self.on_transport_offer(&pid, cands, srflx, server_public);
         }
     }
 
@@ -1901,17 +1901,16 @@ impl Conn {
     /// and haven't started the race yet, consume the endpoint and spawn the
     /// simultaneous-open + auth race; the winner posts Ev::DirectReady (or, for an
     /// upgrade probe, Ev::DirectUpgradeReady, verify-before-upgrade).
-    /// `peer_server_public`/`peer_proto` come from the peer's transport-offer
-    /// (#237): the server-asserted candidate the peer adopted (which OUR race
-    /// will dial) and the protocol version that gates the observed-address
-    /// exchange.
+    /// `peer_server_public` comes from the peer's transport-offer (#237): the
+    /// server-asserted candidate the peer adopted (which OUR race will dial).
+    /// A peer of another direct link protocol is refused at the handshake
+    /// (DIRECT-VERSION-REFUSED), not here.
     pub fn on_transport_offer(
         &mut self,
         pid: &str,
         peer_cands: Vec<String>,
         peer_srflx: Option<String>,
         peer_server_public: Option<String>,
-        peer_proto: u8,
     ) {
         // A peer that announced `direct:false` cannot consume this path. Ignore
         // a late/contradictory offer rather than spawning a race that could
@@ -1928,7 +1927,7 @@ impl Conn {
         // The latest offer wins, as a re-emit replaces a buffered one.
         if self.direct_gathering_for(pid) {
             if let Some(g) = self.direct.direct_gathering.get_mut(pid) {
-                g.offer = Some((peer_cands, peer_srflx, peer_server_public, peer_proto, None));
+                g.offer = Some((peer_cands, peer_srflx, peer_server_public, None));
             }
             return;
         }
@@ -1947,7 +1946,6 @@ impl Conn {
         // race consumes the endpoint. The claim is WIRE DATA and untrusted:
         // it only becomes a fact when the race dials that exact address (the
         // dial site sets server_public_dialed, nothing else can).
-        let peer_name = p.secret.0.clone();
         // An unparseable claim can never be dialed (there is no such address);
         // passing None keeps it silent, which is the safe direction.
         let peer_claimed = peer_server_public
@@ -1957,17 +1955,6 @@ impl Conn {
         let answered = p.answered.clone();
         let refused = p.refused.clone();
         p.peer_server_public = peer_server_public;
-        // #237 (mixed-fleet): a peer running an older build (no `proto` >= 2 in
-        // its offer) gets a clear sentence instead of a hang or a mismatch. The
-        // observed-address exchange is skipped on BOTH sides (the race below is
-        // told `exchange=false`, so the stream stays byte-identical to the old
-        // protocol and the direct link still forms). A refusal without a
-        // sentence is just a support mystery; this is the sentence.
-        if peer_proto < 2 {
-            self.log.say(&format!(
-                "peer {peer_name} is running an older build without the direct address exchange; link still works, address supersession skipped"
-            ));
-        }
         p.racing = true;
         let secret = p.secret.1.clone();
         // P5 (GAP-6): is THIS the upgrade-probe pending? Then the winner posts
@@ -1995,11 +1982,6 @@ impl Conn {
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
         let tx = self.tx.clone();
         let pid_s = pid.to_string();
-        // #237: the observed-address exchange runs only when BOTH ends agreed
-        // (our build is proto 2, so the negotiator is the peer's advertised
-        // version). The peer computes the same boolean from OUR offer, so both
-        // sides skip or both sides run - never one of each.
-        let exchange = peer_proto >= 2;
         let peer_uid = self
             .roster
             .get(pid)
@@ -2084,7 +2066,6 @@ impl Conn {
                 my_id.clone(),
                 tx.clone(),
                 "direct-quic",
-                exchange,
                 peer_claimed,
                 server_public_dialed.clone(),
                 answered.clone(),

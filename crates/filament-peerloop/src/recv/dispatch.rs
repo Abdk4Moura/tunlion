@@ -562,7 +562,7 @@ async fn recv_run(
     let identity_nonces: HashMap<String, ([u8; 32], Instant, [u8; 32])> = HashMap::new();
     let recv_pending_direct: HashMap<
         String,
-        (Vec<String>, Option<String>, Option<String>, u8),
+        (Vec<String>, Option<String>, Option<String>),
     > = HashMap::new();
     // #161: first-offer hold start times per peer. On the typed-code path the
     // buffered offer is replayed at PAKE confirm, BEFORE DirectReady issues the

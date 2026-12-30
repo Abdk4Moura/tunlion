@@ -625,14 +625,6 @@ pub fn open_private_log(path: &Path, truncate: bool) -> std::io::Result<std::fs:
 /// its mode test keep resolving to the one implementation.
 pub use filament_peerloop::recv::create_new_private;
 
-/// Make an already-open file owner-only (0600 on unix) through its handle,
-/// never through a path that could have been swapped for a symlink. Used on a
-/// resumed partial that an older build created with a looser mode. Windows:
-/// nothing to set.
-pub fn restrict_open_file(file: &std::fs::File) -> std::io::Result<()> {
-    fs_at::set_mode_via_handle(file, 0o600)
-}
-
 /// The same received-file mode for something auto-extract just created at
 /// `path` (never a symlink: extraction skips links and never overwrites):
 /// 0644 under the umask, or 0755 for a directory or an executable. Windows:

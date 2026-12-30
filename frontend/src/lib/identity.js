@@ -53,19 +53,12 @@ export function normalizeDeviceName(raw) {
 }
 
 /// Load this browser's device name, generating + persisting one on first use.
-/// Migrates the old per-tab `tunlion.name` so existing users keep the name
-/// they already had.
 export function loadDeviceName() {
   try {
     const stored = normalizeDeviceName(localStorage.getItem(NAME_KEY) || '')
     if (stored) {
       try { sessionStorage.setItem(LEGACY_NAME_KEY, stored) } catch {}
       return stored
-    }
-    const legacy = normalizeDeviceName(sessionStorage.getItem(LEGACY_NAME_KEY) || '')
-    if (legacy) {
-      try { localStorage.setItem(NAME_KEY, legacy) } catch {}
-      return legacy
     }
   } catch {}
   const name = randomDeviceName()

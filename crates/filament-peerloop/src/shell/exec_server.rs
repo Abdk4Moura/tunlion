@@ -742,13 +742,8 @@ pub async fn serve_exec(
                         r.annotate(&mut close);
                     }
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
-                        // The host carries the invitation end as a typed fact;
-                        // parsing the reason is only the compatibility fallback
-                        // for an older host that did not fill `expires_at`.
-                        let at = cut
-                            .as_ref()
-                            .and_then(|c| c.expires_at)
-                            .or_else(|| expired_at_from_reason(&reason));
+                        // The host carries the invitation end as a typed fact.
+                        let at = cut.as_ref().and_then(|c| c.expires_at);
                         let r = match at {
                             Some(at) => Refusal::expired(
                                 at,

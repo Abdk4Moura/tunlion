@@ -3916,13 +3916,9 @@ fn invitation_v2_roundtrips_without_argv_parsing() {
     assert_eq!(parsed.enroll_pub, inv.enroll_pub, "derived pub round-trips");
     assert!(parse_invitation("secret-as-a-positional-argument").is_err());
 
-    // CROSS-RELEASE COMPATIBILITY, pinned. 0.8.4/0.8.5 mint the `v2:` form
-    // above; unreleased builds between #291 and its fix minted the same bytes
-    // with no `v2:`; 0.8.0-0.8.3 minted `v1:`. A mixed fleet mid-upgrade hands
-    // the next release all three.
-    let unprefixed = parse_invitation(&format!("filament-invite:{b64}"))
-        .expect("the unprefixed form carries the same v2 payload and must parse");
-    assert_eq!(unprefixed.enroll_pub, inv.enroll_pub);
+    // Only the `v2:` form parses: the same payload without its version is
+    // refused, and the pre-0.8.4 `v1:` form is refused by name.
+    assert!(parse_invitation(&format!("filament-invite:{b64}")).is_err(), "no version, no parse");
     let v1 = parse_invitation("filament-invite:v1:AAAA")
         .err()
         .expect("v1 is refused");

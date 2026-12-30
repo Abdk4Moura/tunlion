@@ -933,17 +933,16 @@ async fn drive_over(
                         .unwrap_or_default();
                     let srflx = data["srflx"].as_str().map(String::from);
                     let public = data["server_public"].as_str().map(String::from);
-                    let proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
                     if !conn.direct_pending.contains_key(&from) {
                         if let Some((name, secret)) = known_target.as_ref() {
                             conn.start_direct(&from, secret).await;
                         }
                     }
                     if conn.direct_pending.contains_key(&from) {
-                        conn.on_transport_offer(&from, cands, srflx, public, proto);
+                        conn.on_transport_offer(&from, cands, srflx, public);
                     } else {
                         let ch = data["ch"].as_str().map(String::from);
-                        conn.buffer_offer(&from, (cands, srflx, public, proto, ch));
+                        conn.buffer_offer(&from, (cands, srflx, public, ch));
                     }
                     continue;
                 }
@@ -990,7 +989,6 @@ async fn drive_over(
                                                 &from,
                                                 &secret,
                                                 crate::conn::PromoteRole::Lead,
-                                                cer.peer_supports_handoff(),
                                             )
                                             .await
                                         } else {

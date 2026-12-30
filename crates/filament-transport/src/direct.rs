@@ -2254,23 +2254,16 @@ pub async fn race_connect(
     peer_uid: String,
     my_id: String,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
-    exchange: bool,
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
     answered: Arc<AtomicBool>,
 ) -> Option<UnreadTransport> {
-    race_connect_answered(context, endpoint, peer_cands, secret, peer_id, attempt, my_uid, peer_uid, my_id, tx, "direct-quic", exchange, peer_claimed, server_public_dialed, answered).await
+    race_connect_answered(context, endpoint, peer_cands, secret, peer_id, attempt, my_uid, peer_uid, my_id, tx, "direct-quic", peer_claimed, server_public_dialed, answered).await
 }
 
 /// Same race, but with the route label parameterized so rung-2 (hole-punch) can
 /// reuse this verbatim and emit `route: holepunched`. rung-1 calls the wrapper
 /// above with `direct-quic`; nothing else about the race changes.
-///
-/// `exchange` is the negotiated observed-address exchange agreement: true only
-/// when BOTH ends' transport-offers said `proto >= 2`. When either side is an
-/// older build the frame is skipped on BOTH sides (byte-identical stream, no
-/// hang, no misalignment), it is never read without the peer having agreed to
-/// write it.
 ///
 /// `peer_claimed` is the peer's wire-carried `server_public` claim, parsed. It
 /// is UNTRUSTED: it only becomes a fact when the dial loop below actually
@@ -2290,12 +2283,11 @@ pub async fn race_connect_labeled(
     my_id: String,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
     route: &'static str,
-    exchange: bool,
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
 ) -> Option<UnreadTransport> {
     let answered = Arc::new(AtomicBool::new(false));
-    race_connect_answered(context, endpoint, peer_cands, secret, peer_id, attempt, my_uid, peer_uid, my_id, tx, route, exchange, peer_claimed, server_public_dialed, answered).await
+    race_connect_answered(context, endpoint, peer_cands, secret, peer_id, attempt, my_uid, peer_uid, my_id, tx, route, peer_claimed, server_public_dialed, answered).await
 }
 
 /// `race_connect_labeled`, with `answered` set once a QUIC handshake with the
@@ -2315,7 +2307,6 @@ pub async fn race_connect_answered(
     my_id: String,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
     route: &'static str,
-    exchange: bool,
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
     answered: Arc<AtomicBool>,
@@ -2332,7 +2323,6 @@ pub async fn race_connect_answered(
         my_id,
         tx,
         route,
-        exchange,
         peer_claimed,
         server_public_dialed,
         answered,
@@ -2366,7 +2356,6 @@ pub async fn race_connect_legs(
     my_id: String,
     tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
     route: &'static str,
-    exchange: bool,
     peer_claimed: Option<SocketAddr>,
     server_public_dialed: Arc<AtomicBool>,
     answered: Arc<AtomicBool>,
@@ -2451,16 +2440,12 @@ pub async fn race_connect_legs(
         conn: quinn::Connection,
         tkey: [u8; 32],
         is_dialer: bool,
-        exchange: bool,
     ) -> Result<(quinn::Connection, SendStream, RecvStream, bool)> {
         let (mut s, mut r) = authenticate(&conn, &tkey, is_dialer).await?;
         // #237: after auth, exchange the peer-observed address. The acceptor
         // tells the dialer the source address it saw the dialer connect from;
         // the dialer records it and supersedes the server's whoami assertion.
-        // Only when BOTH ends agreed (proto >= 2 in their transport-offers),
-        // so a mixed old/new fleet skips the frame on both sides instead of
-        // hanging or misaligning the stream.
-        exchange_observed_address(context, &conn, is_dialer, &mut s, &mut r, exchange).await?;
+        exchange_observed_address(context, &conn, is_dialer, &mut s, &mut r).await?;
         Ok((conn, s, r, is_dialer))
     }
 
@@ -2471,28 +2456,21 @@ pub async fn race_connect_legs(
     /// is handed to `DirectTransport`, so the transport's own framing stays
     /// aligned. Auth failures already dropped the connection, so both sides are
     /// authenticated here; a malformed frame just means no observation recorded.
-    /// When `exchange` is false (either side predates #237's exchange) the frame
-    /// is skipped on BOTH sides - the stream is byte-identical to the old
-    /// protocol, so an old peer links fine and a clear refusal is surfaced by
-    /// the caller (on_transport_offer) instead.
+    /// Every peer that completes the handshake speaks this ALPN, which always
+    /// carries the frame; a peer of another version is refused at the handshake
+    /// (`version_refusal`).
     async fn exchange_observed_address(
         context: &crate::TransportContext,
         conn: &quinn::Connection,
         is_dialer: bool,
         send: &mut SendStream,
         recv: &mut RecvStream,
-        exchange: bool,
     ) -> Result<()> {
-        if !exchange {
-            return Ok(());
-        }
         if is_dialer {
-            // Defensive: a peer that AGREED to the exchange but never sends the
-            // frame must not hang the direct link (a hang and a refusal are
-            // indistinguishable to the operator). Time out, skip the exchange,
-            // and keep the authenticated connection - the stream is clean on
-            // our side, and a conforming peer wrote the frame immediately after
-            // auth, so this only ever fires on an inconsistent build.
+            // A peer that never sends the frame must not hang the direct link
+            // (a hang and a refusal are indistinguishable to the operator).
+            // Time out, skip the observation, and keep the authenticated
+            // connection: the stream is clean on our side.
             let timeout_read = async {
                 let mut lenb = [0u8; 2];
                 recv.read_exact(&mut lenb).await.context("read observed-address length")?;
@@ -2519,7 +2497,7 @@ pub async fn race_connect_legs(
                     crate::hooks::debug(&format!("tunlion: observed-address exchange failed ({e}); skipping"));
                 }
                 Err(_) => {
-                    crate::hooks::say("tunlion: peer agreed to the observed-address exchange but never sent the frame; skipping (inconsistent older build)");
+                    crate::hooks::say("tunlion: the peer never sent its observed-address frame; skipping");
                 }
             }
         } else {
@@ -2571,7 +2549,6 @@ pub async fn race_connect_legs(
         ep: Endpoint,
         shared: bool,
         tkey: [u8; 32],
-        exchange: bool,
         inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
         relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
@@ -2580,7 +2557,7 @@ pub async fn race_connect_legs(
         let conn = incoming.await.map_err(|e| handshake_error(e, "accept handshake"))?;
         let (path, label) = inbound(conn.remote_address());
         handshook(path, false);
-        let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, false, exchange).await?;
+        let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, false).await?;
         Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
@@ -2594,14 +2571,13 @@ pub async fn race_connect_legs(
         path: RacePath,
         label: &'static str,
         tkey: [u8; 32],
-        exchange: bool,
         relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
     ) -> Result<Authed> {
         let connecting = ep.connect(addr, "filament-direct").context("connect")?;
         let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
         handshook(path, true);
-        let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, true, exchange).await?;
+        let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, true).await?;
         Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
@@ -2616,7 +2592,7 @@ pub async fn race_connect_legs(
         // new selection rule.
         let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
             Arc::new(move |_| (RacePath::Direct, route));
-        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, exchange, direct, None, handshook.clone())));
+        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, direct, None, handshook.clone())));
         // Dialer side: one future per candidate, auth as dialer.
         for cand in peer_cands {
             let Ok(addr) = cand.parse::<SocketAddr>() else { continue };
@@ -2637,7 +2613,6 @@ pub async fn race_connect_legs(
                 RacePath::Direct,
                 route,
                 tkey,
-                exchange,
                 None,
                 handshook.clone(),
             )));
@@ -2665,7 +2640,6 @@ pub async fn race_connect_legs(
                                 ep.clone(),
                                 shared,
                                 tkey,
-                                exchange,
                                 r.inbound.clone(),
                                 relay.clone(),
                                 handshook.clone(),
@@ -2680,7 +2654,6 @@ pub async fn race_connect_legs(
                                 path,
                                 label,
                                 tkey,
-                                exchange,
                                 relay.clone(),
                                 handshook.clone(),
                             )));

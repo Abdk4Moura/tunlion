@@ -309,27 +309,6 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Not a command, path, code, or paired device. Give a tunlion-native
                     // error with a did-you-mean over BOTH commands and device names,
                     // instead of clap's bare "unrecognized subcommand" (smart errors).
-                    // The 0.7.5 rule: a deleted legacy name errors with a did-you-mean.
-                    // The levenshtein hint below cannot match the renames (recv->receive
-                    // is distance 3, pair->add is 4, identity->id is 8), so map them
-                    // explicitly: this audience meets the product afresh and the old
-                    // names should teach the new ones, not silently route.
-                    let legacy = match first.as_str() {
-                        "recv" => Some("receive"),
-                        "pair" => Some("add"),
-                        "identity" => Some("id"),
-                        // 0.8.3: invite was absorbed into add --for <device|person>.
-                        // The did-you-mean teaches instead of silently routing.
-                        "invite" => Some("add --for"),
-                        _ => None,
-                    };
-                    if let Some(h) = legacy {
-                        eprintln!("tunlion: '{first}' is not a command");
-                        eprintln!(
-                            "  did you mean '{h}'?  the command was renamed; `tunlion --help` lists everything"
-                        );
-                        return Err(crate::exit_codes::exit_with(2));
-                    }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
                     cands.extend(crate::devices_store::paired_labels());
                     let hint = cands

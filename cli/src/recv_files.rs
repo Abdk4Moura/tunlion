@@ -113,21 +113,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Resuming a partial an older build left group/world readable tightens it.
-    #[tokio::test]
-    async fn resumed_part_is_tightened_to_owner_only() {
-        let d = mode_dir("resume");
-        let p = d.join("data.bin.part");
-        let f = std::fs::File::create(&p).unwrap();
-        crate::platform::fs_at::set_mode_via_handle(&f, 0o666).unwrap();
-        drop(f);
-        drop(super::safe_resume_part(&p).await.unwrap());
-        if let Some(m) = crate::platform::file_mode(&p) {
-            assert_eq!(m & 0o777, 0o600, "a resumed .part must be 0600, got {m:o}");
-        }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
     /// The inbox deleted under a running daemon: the next offer recreates it
     /// (status and doctor say it is missing until then); one that cannot be
     /// recreated is a typed refusal naming the inbox, not a bare ENOENT.

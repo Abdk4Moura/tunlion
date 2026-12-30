@@ -2305,11 +2305,8 @@ pub(crate) async fn send_cmd(
                     // rung-2: optional server-reflexive candidate for hole-punch.
                     let srflx = data["srflx"].as_str().map(String::from);
                     // #237: the candidate the peer adopted on the server's say-so
-                    // alone (the one OUR race will dial and may have to name),
-                    // and the peer's protocol version (gates the observed-address
-                    // exchange; an offer without `proto` is an older build).
+                    // alone (the one OUR race will dial and may have to name).
                     let peer_server_public = data["server_public"].as_str().map(String::from);
-                    let peer_proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
                     // P5 (GAP-6): a `probe:true` offer is a relay->direct UPGRADE
                     // probe from the other end. If we're serving this peer on relay
                     // and have no probe of our own yet, ARM one so the symmetric
@@ -2333,7 +2330,6 @@ pub(crate) async fn send_cmd(
                             cands,
                             srflx,
                             peer_server_public,
-                            peer_proto,
                         );
                     } else {
                         let known = conn.links.get(&from).and_then(|l| crate::device_names::pairing_of(&l.name));
@@ -2346,7 +2342,6 @@ pub(crate) async fn send_cmd(
                                 cands,
                                 srflx,
                                 peer_server_public,
-                                peer_proto,
                             );
                         } else {
                             conn.buffer_offer(
@@ -2355,7 +2350,6 @@ pub(crate) async fn send_cmd(
                                     cands,
                                     srflx,
                                     peer_server_public,
-                                    peer_proto,
                                     data["ch"].as_str().map(String::from),
                                 ),
                             );
@@ -2430,7 +2424,6 @@ pub(crate) async fn send_cmd(
                                                 &from,
                                                 &sec,
                                                 crate::conn::PromoteRole::Lead,
-                                                cer.peer_supports_handoff(),
                                             )
                                             .await
                                         } else {

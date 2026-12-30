@@ -337,15 +337,6 @@ export function politeRole({ myUid, peerUid, myId, peerId }) {
   return myUid > peerUid || (myUid === peerUid && myId > peerId)
 }
 
-// Phase-1 compatibility only. Mixed-version peers can still disagree here;
-// this path is measured and must be removed in phase 2.
-export function legacyPoliteRole({ myUid, peerUid, myId, peerId }) {
-  console.warn('politeRole: legacy path', { peerPresent: true, uidAvailable: peerUid != null, myId, peerId })
-  if (myUid && peerUid && myUid !== peerUid) return myUid > peerUid
-  if (myId && peerId) return myId > peerId
-  return true
-}
-
 // A browser has no direct-QUIC rung: the native clients race an authenticated
 // QUIC dial before falling back to WebRTC, and a browser can never answer that
 // transport-offer. Without a hint a direct-first CLI spends its whole direct

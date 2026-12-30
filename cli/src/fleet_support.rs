@@ -276,29 +276,9 @@ pub(crate) fn rename_device(old: &str, new: &str) -> Result<()> {
         Ok(())
     })
 }
-/// Local-only fleet certificate revocation marker. This deliberately lives
-/// beside the device record: no CRL or network dependency is introduced.
-///
-/// Absence semantics: a device with NO record at all is UNKNOWN, not revoked
-/// (#161: the typed-code possession ceremony resolves a fresh code peer's
-/// cert, which has no record yet; treating unknown as revoked would deny every
-/// one-shot transfer the product ships). Revocation is a decision about a
-/// KNOWN device: only a record that EXISTS and is marked `certRevoked` denies.
-/// The #156 fix is the field-absence half: a KNOWN record whose field is
-/// absent starts clean (NOT revoked) - the old `.and_then(...).unwrap_or(true)`
-/// collapsed it with `true`, so every legacy record without the field read as
-/// revoked (6 live production records).
-///
-/// A revoked device whose record was deleted is NOT re-authorized: deleting
-/// the record also deletes the pair secret, so the pair-proof fails, the link
-/// is untrusted, and the gate denies it before revocation is even consulted.
-/// The local petname for a device, looked up by its PROVEN certificate key.
-///
-/// `Link::verified_name` is the capability-store key, so it may only ever be set
-/// from something the peer PROVED, never from a name it asserted. A fleet peer
-/// that could name itself could name itself after a device that holds grants.
-/// Returns None when we hold no record for that key, which is the normal case
-/// for a sibling met for the first time.
+
+/// Whether `name` names a fleet device this device holds a record for (a
+/// record without a pair secret), by its label or by its certificate key.
 pub(crate) fn fleet_indexed_name(name: &str) -> bool {
     devices_store::store().devices_records().iter().any(|d| {
         d["secret"].as_str().is_none()

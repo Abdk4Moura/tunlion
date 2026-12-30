@@ -3411,9 +3411,7 @@ impl Conn {
     /// replaces the link any more (make-before-break), so after one this always
     /// has the serving transport to announce, and the transfer starts on it.
     pub fn rearm_channel_ready(&self, pid: &str, outcome: Promotion) {
-        if outcome == Promotion::Replaced {
-            return; // the replacement transport announces itself
-        }
+        let Promotion::Retained = outcome;
         let Some(l) = self.links.get(pid) else { return };
         let Some(t) = l.transport.as_ref() else {
             return;
@@ -4958,7 +4956,7 @@ mod relay_privacy_tests {
             conn.start_direct("peer-sid", "00").await;
             conn.start_direct_fleet("peer-sid", "00").await;
             let _ = conn
-                .start_direct_promote("peer-sid", "peer", "00", PromoteRole::Lead, true)
+                .start_direct_promote("peer-sid", "peer", "00", PromoteRole::Lead)
                 .await;
             assert!(conn.direct_pending.is_empty(), "no direct attempt may be armed");
             // Control: the recorder really does see what this client emits.

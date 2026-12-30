@@ -397,7 +397,7 @@ async fn a_known_peer_dial_never_waits_for_candidate_gathering() {
     assert_eq!(conn.direct_pending[pid].attempt, attempt, "a repeat contact re-armed");
 
     // The peer's offer lands before our candidates: it waits for them.
-    conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None, 2);
+    conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
     assert!(!conn.direct_pending[pid].racing, "raced before our candidates were gathered");
 
     // Gathering ends; the loop's pump hands it over and races the held offer.
@@ -434,7 +434,7 @@ async fn a_stale_gathering_report_touches_no_newer_attempt() {
         pid.into(),
         DirectGathering {
             attempt: stale,
-            offer: Some((vec!["127.0.0.1:9".into()], None, None, 2, None)),
+            offer: Some((vec!["127.0.0.1:9".into()], None, None, None)),
         },
     );
     conn.apply_direct_gathered(DirectGathered {
@@ -2985,6 +2985,8 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
         },
     );
     let pid = "sid-no-direct-attempt";
+    // Presence knows the peer, so its uid is there for role election.
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-peer" }));
     assert!(
         conn.accept_transport_hint(pid, &json!({ "direct": false }))
             .await
@@ -3010,6 +3012,8 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
     let (mut conn, _far, _rx) = test_conn().await;
     conn.direct_ok = true;
     let pid = "sid-existing-link";
+    // Presence knows the peer, so its uid is there for role election.
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-peer" }));
     let hint = json!({ "direct": false });
     assert!(conn.accept_transport_hint(pid, &hint).await);
     assert!(conn.links.contains_key(pid));
@@ -3156,6 +3160,8 @@ async fn a_hint_still_builds_the_relay_responder() {
     conn.direct_ok = true;
     conn.relay_only = true;
     let pid = "sid-relay-browser";
+    // Presence knows the peer, so its uid is there for role election.
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-peer" }));
     assert!(
         conn.accept_transport_hint(pid, &json!({ "direct": false }))
             .await
@@ -3382,7 +3388,7 @@ async fn a_promotion_keeps_the_serving_link_and_announces_it() {
     let pid = "sid-code";
     code_link(&mut conn, pid, Rec::new("webrtc", &log));
     let promo = conn
-        .start_direct_promote(pid, pid, "ceremony", PromoteRole::Lead, true)
+        .start_direct_promote(pid, pid, "ceremony", PromoteRole::Lead)
         .await;
     assert!(conn.links.contains_key(pid), "the promotion tore the serving link down");
     assert!(conn.is_active(pid), "the promotion released the transfer slot");
@@ -3415,34 +3421,6 @@ async fn a_promotion_keeps_the_serving_link_and_announces_it() {
     );
 }
 
-/// A peer that does not advertise `handoff` (an older CLI) tears its own
-/// WebRTC link down at confirm and never answers `path-promote`. Against
-/// it the promotion must do what it always did: replace the link at once,
-/// arm no promotion and no frame gate, and let the winner adopt directly.
-#[tokio::test]
-async fn an_old_peer_gets_the_old_promotion() {
-    let (mut conn, _far, mut rx) = test_conn().await;
-    conn.direct_ok = true;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-old-cli";
-    code_link(&mut conn, pid, Rec::new("webrtc", &log));
-    let promo = conn
-        .start_direct_promote(pid, pid, "ceremony", PromoteRole::Lead, false)
-        .await;
-    assert_eq!(promo, Promotion::Replaced);
-    assert!(!conn.links.contains_key(pid), "kept a link the old peer is closing");
-    assert!(conn.promote.entries.is_empty(), "armed a handoff the old peer cannot answer");
-    assert!(conn.direct_pending.get(pid).is_some_and(|p| p.ephemeral));
-    conn.rearm_channel_ready(pid, promo);
-    assert!(
-        !std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|ev| matches!(ev, Ev::ChannelReady(..))),
-        "announced a link that was replaced"
-    );
-    // The race's expiry still falls back to WebRTC, as before.
-    conn.direct_pending.get_mut(pid).unwrap().deadline = Instant::now() - Duration::from_millis(1);
-    assert_eq!(conn.expired_direct().len(), 1, "the old fallback was not armed");
-}
 
 /// A FLEET direct is keyed by the secret the whole fleet shares: it proves
 /// fleet membership, not who the peer is. So a link that had been
@@ -3752,45 +3730,6 @@ async fn a_verified_fleet_hello_supersedes_the_earlier_daemon_link_of_that_devic
     );
 }
 
-/// Code authority follows the old-peer promotion: the direct link the
-/// ceremony's armed attempt publishes holds; another attempt is refused.
-#[tokio::test]
-async fn a_replaced_promotion_carries_code_authority_to_its_own_direct_link() {
-    let (mut conn, _far, _rx) = test_conn().await;
-    conn.direct_ok = true;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pid = "sid-code-old";
-    code_link(&mut conn, pid, Rec::new("webrtc", &log));
-    let promo = conn
-        .start_direct_promote(pid, pid, "ceremony", PromoteRole::Lead, false)
-        .await;
-    assert_eq!(promo, Promotion::Replaced);
-    conn.bind_code_session(pid, ("fp-a", "fp-b"), "ceremony");
-    let attempt = conn.direct_pending.get(pid).expect("an armed attempt").attempt;
-    let mut cache = CodeAuthorityCache::default();
-    assert_eq!(conn.code_continuation(pid, &mut cache).await, CodeContinuation::NoLink);
-
-    let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
-    assert!(matches!(
-        conn.adopt_direct(pid, quic.clone(), "direct-quic"),
-        DirectAdoption::Adopted { .. }
-    ));
-    assert_eq!(conn.code_authority(pid).await, Ok(()));
-    assert_eq!(conn.code_continuation(pid, &mut cache).await, CodeContinuation::Holds);
-
-    let foreign: Arc<dyn Transport> = Rec::with_attempt("foreign", &log, net::AttemptId::next());
-    assert!(!matches!(
-        conn.adopt_direct(pid, foreign, "direct-quic"),
-        DirectAdoption::Adopted { .. }
-    ));
-    assert!(conn.transport_of(pid).is_some_and(|t| Arc::ptr_eq(&t, &quic)));
-    assert_eq!(conn.code_continuation(pid, &mut cache).await, CodeContinuation::Holds);
-
-    // The same link under another attempt is not this ceremony's.
-    conn.links.get_mut(pid).unwrap().attempt = Some(net::AttemptId::next());
-    assert_eq!(conn.code_authority(pid).await, Err(CodeAuthorityRefusal::ForeignDirect));
-    assert_eq!(conn.code_continuation(pid, &mut cache).await, CodeContinuation::Lost);
-}
 
 /// Code authority follows the make-before-break handoff: the confirmed
 /// WebRTC link holds before it, the ceremony's direct link after it.
@@ -3804,7 +3743,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
     let webrtc_attempt = webrtc.attempt_id().expect("a fixture attempt");
     code_link(&mut conn, pid, webrtc);
     let promo = conn
-        .start_direct_promote(pid, pid, "ceremony", PromoteRole::Lead, true)
+        .start_direct_promote(pid, pid, "ceremony", PromoteRole::Lead)
         .await;
     assert_eq!(promo, Promotion::Retained);
     conn.bind_code_session(pid, ("fp-a", "fp-b"), "ceremony");
@@ -4203,7 +4142,7 @@ fn prepared_plan(conn: &mut Conn, pid: &str, binding: Option<(&str, &str)>) -> B
         conn.note_binding(pid, (name.to_string(), secret.to_string()));
     }
     conn.prepare_build(
-        json!({ "id": pid, "name": "peer" }),
+        json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
         None,
         std::panic::Location::caller(),
         Replace::StuckAttempt,
@@ -4660,7 +4599,7 @@ async fn an_answering_link_with_a_buffered_direct_offer_dials_direct() {
     let secret = "ab".repeat(32);
     conn.links.get_mut(pid).unwrap().expected_secret = Some(("mac".into(), secret));
     conn.active = Some(pid.to_string());
-    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
+    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, None));
     let staged_intent = conn.direct.buffered_offers[pid].intent;
     assert!(conn.direct.buffered_offers[pid].linked, "premise: staged under the link");
     let exhausted = conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
@@ -4938,7 +4877,7 @@ async fn a_failed_build_is_retried_with_backoff() {
     let pid = "sid-fail";
     let plan = conn
         .prepare_build(
-            json!({ "id": pid, "name": "peer" }),
+            json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -4965,7 +4904,7 @@ async fn failed_builds_exhaust_after_three_attempts() {
     let pid = "sid-exhaust";
     let mut plan = conn
         .prepare_build(
-            json!({ "id": pid, "name": "peer" }),
+            json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -5001,6 +4940,8 @@ async fn relay_escalation_keeps_the_pair_binding() {
     let pid = "sid-relay";
     let mut link = relay_link(pid, "peer", "peer", Rec::new("relay", &log));
     link.expected_secret = Some(("peer".into(), "secret".into()));
+    // The link was built from presence, which named the peer's uid.
+    link.info["uid"] = json!("uid-peer");
     conn.links.insert(pid.to_string(), link);
     conn.escalate_to_relay(pid).await;
     assert_eq!(
@@ -5023,6 +4964,8 @@ async fn relay_escalation_builds_beside_a_frozen_heartbeat_live_direct_link() {
     let frozen = FakeQuic::with(25_000, None, true, false, false);
     let mut incumbent = direct_link(pid, "peer", "peer", frozen);
     incumbent.generation = 7;
+    // The link was built from presence, which named the peer's uid.
+    incumbent.info["uid"] = json!("uid-peer");
     conn.links.insert(pid.into(), incumbent);
     conn.observe_heartbeats();
     conn.observe_heartbeats();
@@ -5063,7 +5006,7 @@ async fn a_terminal_failure_keeps_a_newer_direct_link() {
     let pid = "sid-fail-race";
     let mut plan = conn
         .prepare_build(
-            json!({ "id": pid, "name": "peer" }),
+            json!({ "id": pid, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,
@@ -5418,11 +5361,10 @@ async fn a_buffered_offer_is_replayed_once_when_its_link_installs() {
             vec!["10.0.0.2:4433".to_string()],
             Some("203.0.113.7:5000".to_string()),
             None,
-            2,
             Some("chan-fleet".to_string()),
         ),
     );
-    conn.buffer_offer(other, (vec!["10.0.0.3:4433".to_string()], None, None, 1, None));
+    conn.buffer_offer(other, (vec!["10.0.0.3:4433".to_string()], None, None, None));
     for generation in [5u32, 6u32] {
         let peer = net::Peer::connect(
             pid.to_string(),
@@ -5481,7 +5423,6 @@ async fn a_buffered_offer_is_replayed_once_when_its_link_installs() {
             assert_eq!(v["data"]["addrs"][0].as_str(), Some("10.0.0.2:4433"));
             assert_eq!(v["data"]["srflx"].as_str(), Some("203.0.113.7:5000"));
             assert!(v["data"]["server_public"].is_null());
-            assert_eq!(v["data"]["proto"].as_u64(), Some(2));
             assert_eq!(v["data"]["ch"].as_str(), Some("chan-fleet"));
             assert!(v["data"]["probe"].is_null(), "a replay re-answered an upgrade probe");
         } else {
@@ -5556,8 +5497,8 @@ async fn a_first_link_install_replays_only_its_own_buffered_offer() {
     let carol = "sid-carol";
     conn.builds.current_intent.insert(bob.to_string(), 7);
     conn.builds.current_intent.insert(carol.to_string(), 9);
-    conn.buffer_offer(bob, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
-    conn.buffer_offer(carol, (vec!["10.0.0.3:4433".to_string()], None, None, 2, None));
+    conn.buffer_offer(bob, (vec!["10.0.0.2:4433".to_string()], None, None, None));
+    conn.buffer_offer(carol, (vec!["10.0.0.3:4433".to_string()], None, None, None));
     assert_eq!(conn.direct.buffered_offers[bob].intent, Some(7));
     assert!(!conn.direct.buffered_offers[bob].linked);
 
@@ -5585,7 +5526,7 @@ async fn an_install_that_supersedes_a_link_replays_but_the_driver_declines_it() 
     let pid = "sid-superseded";
     conn.builds.current_intent.insert(pid.to_string(), 8);
     // Buffered before any link, so only the supersede itself can refuse it.
-    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
+    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, None));
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let t: Arc<dyn Transport> = Rec::new("old", &log);
     conn.links.insert(pid.to_string(), direct_link(pid, "peer", "peer", t));
@@ -5602,7 +5543,7 @@ async fn an_install_that_supersedes_a_link_replays_but_the_driver_declines_it() 
     );
     // The driver arm declines it: no pending attempt was created for the
     // old incarnation's offer (no second dialer against the new link).
-    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None, 2);
+    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None);
     assert!(
         !conn.direct_pending.contains_key(pid),
         "the driver armed a direct attempt from the superseded link's offer"
@@ -5624,7 +5565,7 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
     old.uid = Some("uid-same".to_string());
     conn.links.insert(pid.to_string(), old);
     conn.builds.current_intent.insert(pid.to_string(), 7);
-    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
+    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, None));
     assert!(conn.direct.buffered_offers[pid].linked, "the offer was not tagged with its link");
     // The reconnect's candidate takes the next intent.
     conn.builds.current_intent.insert(pid.to_string(), 9);
@@ -5640,7 +5581,7 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
     .await;
     assert_eq!(offers.len(), 1, "a same-uid reconnect did not replay by rule");
     assert!(!conn.direct.buffered_offers.contains_key(pid));
-    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None, 2);
+    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None);
     assert!(
         !conn.direct_pending.contains_key(pid),
         "the driver armed a direct attempt from the old link's re-emitted offer"
@@ -5655,7 +5596,7 @@ async fn a_stale_generation_buffered_offer_is_not_replayed() {
     let (mut conn, _far, mut rx) = test_conn().await;
     let pid = "sid-stale-gen";
     conn.builds.current_intent.insert(pid.to_string(), 3);
-    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
+    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, None));
     // A re-pair superseded generation 3 before it installed.
     conn.builds.current_intent.insert(pid.to_string(), 4);
 
@@ -5664,7 +5605,7 @@ async fn a_stale_generation_buffered_offer_is_not_replayed() {
     assert!(conn.links.contains_key(pid), "the candidate was not installed");
     assert_eq!(offers.len(), 1, "a stale-generation install did not replay by rule");
     assert!(!conn.direct.buffered_offers.contains_key(pid));
-    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None, 2);
+    conn.on_transport_offer(pid, vec!["10.0.0.2:4433".to_string()], None, None);
     assert!(
         !conn.direct_pending.contains_key(pid),
         "the driver armed a direct attempt from a stale generation's offer"
@@ -5712,7 +5653,7 @@ async fn a_build_stages_only_sdp_and_cancel_keeps_other_frames() {
     let other = "sid-stage-deferred";
     let plan = conn
         .prepare_build(
-            json!({ "id": other, "name": "peer" }),
+            json!({ "id": other, "name": "peer", "uid": "uid-peer" }),
             None,
             std::panic::Location::caller(),
             Replace::NeverLive,

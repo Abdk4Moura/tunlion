@@ -28,9 +28,8 @@ pub struct PendingRequest {
     pub status: String,
     pub granted_at: Option<u64>,
     /// How long the asker asked for, in seconds, when it named a window
-    /// (`exec --request --for 1d`, the "Ask for 1 day" choice). Absent on
-    /// requests filed before asks carried one; a bare `requests approve`
-    /// then grants one hour (the CLI's `api_types::accept_window`, the one
+    /// (`exec --request --for 1d`, the "Ask for 1 day" choice). Absent when
+    /// the ask named none; a bare `requests approve` then grants one hour (the CLI's `api_types::accept_window`, the one
     /// rule every surface reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants_secs: Option<u64>,

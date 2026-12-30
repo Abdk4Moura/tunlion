@@ -653,7 +653,6 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
             "id-new".to_string(),
             tx,
             "direct-quic",
-            true,
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),

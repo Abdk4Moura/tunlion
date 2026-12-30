@@ -774,7 +774,6 @@ impl Conn {
             self.retire_build(&peer_id);
         }
         let uid = info["uid"].as_str().map(|s| s.to_string());
-        let peer_present = self.roster.contains_key(&peer_id);
         let name = info["name"].as_str().unwrap_or("peer").to_string();
         // An offer held during the direct attempt makes this build its
         // responder: the peer already offered, so answering it is the only role
@@ -791,16 +790,13 @@ impl Conn {
             None if held_offer => true,
             None => match uid.as_deref() {
                 Some(uid) => net::polite_role(&self.my_uid, uid, &self.my_id, &peer_id)?,
+                // Without the peer's uid the two ends could take the same
+                // role: defer until presence delivers it.
                 None => {
-                    let source = if peer_present { "presence" } else { "absent-roster" };
-                    net::polite_role_legacy(
-                        &self.my_uid,
-                        None,
-                        &self.my_id,
-                        &peer_id,
-                        source,
-                        peer_present,
-                    )?
+                    self.log.debug(&format!(
+                        "role election deferred for {peer_id} caller={caller}: no peer UID"
+                    ));
+                    return Ok(None);
                 }
             },
         };

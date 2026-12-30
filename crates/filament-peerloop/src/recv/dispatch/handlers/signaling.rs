@@ -906,17 +906,15 @@ impl RecvLoop<'_> {
                 })
                 .unwrap_or_default();
             let srflx = data["srflx"].as_str().map(String::from);
-            // #237: peer's server-asserted candidate + protocol version
-            // (see the send-side handler; absent `proto` means older build).
+            // #237: peer's server-asserted candidate (see the send-side handler).
             let peer_server_public = data["server_public"].as_str().map(String::from);
-            let peer_proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
             // If we're on the code path and this peer hasn't authenticated yet,
             // buffer the transport-offer until PAKE completes. Otherwise
             // on_transport_offer would find no DirectPending (no secret) and
             // silently drop the offer, causing the QUIC race to fail.
             if recv_code_path && !*recv_pake_done {
                 recv_pending_direct
-                    .insert(from.clone(), (cands, srflx, peer_server_public, peer_proto));
+                    .insert(from.clone(), (cands, srflx, peer_server_public));
                 log.debug(&format!("buffering pre-auth transport-offer from {from}"));
                 return Ok(Step::NextPass);
             }
@@ -957,7 +955,7 @@ impl RecvLoop<'_> {
             if crate::test_hooks::hold_transport_offers() && !conn.direct_pending.contains_key(&from) {
                 conn.buffer_offer(
                     &from,
-                    (cands, srflx, peer_server_public, peer_proto, data["ch"].as_str().map(String::from)),
+                    (cands, srflx, peer_server_public, data["ch"].as_str().map(String::from)),
                 );
                 log.debug(&format!("buffering transport-offer from {from} (test hook)"));
                 return Ok(Step::NextPass);
@@ -973,7 +971,6 @@ impl RecvLoop<'_> {
                     cands,
                     srflx,
                     peer_server_public,
-                    peer_proto,
                 );
             } else {
                 // Also try to re-arm direct proactively: if we still
@@ -1202,7 +1199,6 @@ impl RecvLoop<'_> {
                         cands,
                         srflx,
                         peer_server_public,
-                        peer_proto,
                     );
                 } else {
                     conn.buffer_offer(
@@ -1211,7 +1207,6 @@ impl RecvLoop<'_> {
                             cands,
                             srflx,
                             peer_server_public,
-                            peer_proto,
                             data["ch"].as_str().map(String::from),
                         ),
                     );
@@ -1314,13 +1309,11 @@ impl RecvLoop<'_> {
             let mut is_abort = false;
             let mut abort_why = String::new();
             let mut peer_direct = false;
-            let mut peer_handoff = false;
             if let Some(cer) = st.recv_cers.get_mut(&from) {
                 match cer.on_signal(&data, fp_ref) {
                     PakeInbound::Consumed => {
                         secret_opt = cer.secret().cloned();
                         peer_direct = cer.peer_supports_direct();
-                        peer_handoff = cer.peer_supports_handoff();
                     }
                     PakeInbound::Abort(why) => {
                         // Tell the other side the code did not match, so it ends with
@@ -1378,7 +1371,6 @@ impl RecvLoop<'_> {
                         &from,
                         &sec,
                         crate::conn::PromoteRole::Follow,
-                        peer_handoff,
                     )
                     .await
                 } else {
@@ -1436,10 +1428,10 @@ impl RecvLoop<'_> {
                 }
                 // Replay any buffered transport-offer that arrived before PAKE
                 // (now that start_direct created a DirectPending with the secret)
-                if let Some((cands, srflx, server_public, proto)) =
+                if let Some((cands, srflx, server_public)) =
                     recv_pending_direct.remove(&from)
                 {
-                    conn.on_transport_offer(&from, cands, srflx, server_public, proto);
+                    conn.on_transport_offer(&from, cands, srflx, server_public);
                 }
                 recv_pending_direct.clear();
                 // Replay any buffered file offers from this peer

@@ -140,20 +140,6 @@ fn create_new_private_is_owner_only() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-#[test]
-fn restrict_open_file_tightens_a_loose_file() {
-    let d = mode_tmp("restrict");
-    let p = d.join("old.part");
-    let f = std::fs::File::create(&p).unwrap();
-    fs_at::set_mode_via_handle(&f, 0o666).unwrap();
-    restrict_open_file(&f).unwrap();
-    drop(f);
-    if let Some(m) = file_mode(&p) {
-        assert_eq!(m & 0o777, 0o600, "a resumed partial must end up 0600, got {m:o}");
-    }
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// A finished receive gets the ordinary create mode back: 0644 under the
 /// process umask, never more than that and never executable.
 #[test]

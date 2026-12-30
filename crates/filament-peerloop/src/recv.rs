@@ -241,8 +241,9 @@ pub use report::{
 /// never be declared "done" (the runner had to bolt this above the transport;
 /// P4 makes it a core guarantee). Streamed in 1 MiB reads so a large payload
 /// doesn't have to be slurped into RAM. `None` if the file can't be read, the
-/// offer then omits `full` and the receiver degrades to the legacy size-only
-/// check (backward-compat; bounded, never a hang).
+/// offer then omits `full` and the receiver checks the size only, as for any
+/// offer without a digest (the enrolment file offer, a browser on an origin
+/// without Web Crypto).
 pub fn full_hash(path: &Path) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut h = Sha256::new();
@@ -856,9 +857,10 @@ pub struct IncomingFile {
     pub part_path: PathBuf,
     /// P4 (GAP-5): the whole-file sha256 the SENDER offered (`full`). On
     /// completion we hash the received `.part` and compare, only a match
-    /// finalizes + acks. `None` = the sender offered no digest (old peer / an
-    /// un-hashable source); we fall back to the legacy size-only acceptance and
-    /// do NOT ack (nothing to verify), which the sender's bounded fallback covers.
+    /// finalizes + acks. `None` = the sender offered no digest (the enrolment
+    /// file offer, a browser without Web Crypto, a source it could not read
+    /// to hash); we accept on size alone and do NOT ack (nothing to verify),
+    /// which the sender's bounded fallback covers.
     pub full: Option<String>,
     /// Number of inflight spawn_blocking write tasks. The event loop uses
     /// this to decide when a file is ready for finalization:
@@ -1113,8 +1115,6 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
             ));
         }
         clear_nonblock(&file)?;
-        // A partial left by an older build may be group/world readable.
-        let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
     // Other Unix (macOS, the BSDs): no RESOLVE_BENEATH, so O_NOFOLLOW, and
@@ -1124,7 +1124,6 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
         let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true);
         let file = open_regular_nonblocking(path, opts).await?;
-        let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
 }
@@ -1257,11 +1256,7 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
         ));
     }
 
-    // Portable tighten-through-the-handle (a no-op on this platform, where
-    // the file takes the directory's ACL); kept so every resume does it.
-    let file = file.into_std().await;
-    let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
-    Ok(tokio::fs::File::from_std(file))
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -1763,22 +1758,6 @@ mod tests {
         drop(safe_create_part(&p).await.unwrap());
         if let Some(m) = file_mode(&p) {
             assert_eq!(m & 0o777, 0o600, "a fresh .part must be 0600, got {m:o}");
-        }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// Resuming a partial an older build left group/world readable tightens it.
-    #[cfg(all(unix, feature = "mount-server"))]
-    #[tokio::test]
-    async fn resumed_part_is_tightened_to_owner_only() {
-        let d = mode_dir("resume");
-        let p = d.join("data.bin.part");
-        let f = std::fs::File::create(&p).unwrap();
-        crate::fs_at::set_mode_via_handle(&f, 0o666).unwrap();
-        drop(f);
-        drop(safe_resume_part(&p).await.unwrap());
-        if let Some(m) = file_mode(&p) {
-            assert_eq!(m & 0o777, 0o600, "a resumed .part must be 0600, got {m:o}");
         }
         let _ = std::fs::remove_dir_all(&d);
     }

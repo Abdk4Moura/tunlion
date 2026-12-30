@@ -143,7 +143,7 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
                 if let Ok((_ep, port)) = filament_transport::direct::bind_endpoint_with_context(&ctx) {
                     let (addrs, _) =
                         filament_transport::direct::gather_candidates(&ctx, "http://sim.local", port).await;
-                    let offer = json!({ "type": "transport-offer", "v": 1, "proto": 2, "addrs": addrs });
+                    let offer = json!({ "type": "transport-offer", "v": 1, "addrs": addrs });
                     let _ = sig.emit("signal", json!({ "to": pid, "data": offer })).await;
                 }
             }
@@ -170,7 +170,6 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
                     .as_array()
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default();
-                let exchange = data["proto"].as_u64().unwrap_or(1) >= 2;
                 let (ctx2, rv, uid, won) = (ctx.clone(), d.fleet_rv.clone(), d.uid.clone(), won_tx.clone());
                 let ev_tx = tx.clone();
                 tokio::spawn(async move {
@@ -186,7 +185,6 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
                         me,
                         ev_tx,
                         "direct-quic",
-                        exchange,
                         None,
                         Arc::new(AtomicBool::new(false)),
                     )

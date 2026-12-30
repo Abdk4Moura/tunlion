@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
 import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey, setupRetryDelayMs } from './signalReady.js'
 import { createSession } from './session.js'
-import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
+import { PeerLink, politeRole } from './webrtc.js'
 import { api } from './api.js'
 import { tel, telPeer, installTel, flush as telFlush } from './tel.js'
 import * as linkdiag from './linkdiag.js'
@@ -471,17 +471,13 @@ export function useTunlion() {
           }
         }
       }
-      // Phase 1: tolerate peers without a UID while measuring the legacy path.
-      // Phase 2 removes this branch once stale records and old clients are gone.
       const roleArgs = { myUid: uidRef.current, peerUid: uid, myId: myIdRef.current, peerId: id }
       let polite
       try {
-        // `known-peer` can precede welcome on a relay reconnect, leaving
-        // myIdRef null briefly. Handle that explicitly instead of letting
-        // politeRole throw into an unhandled promise rejection.
-        polite = (uid == null || myIdRef.current == null)
-          ? legacyPoliteRole(roleArgs)
-          : politeRole(roleArgs)
+        // politeRole throws without both uids and session ids (`known-peer`
+        // can precede welcome on a relay reconnect, leaving myIdRef null
+        // briefly); the catch keeps that out of an unhandled rejection.
+        polite = politeRole(roleArgs)
       } catch (err) {
         log.warn('politeness identity missing; deferring role election', id.slice(-6), err)
         polite = true

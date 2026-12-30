@@ -21,6 +21,18 @@ release build failed and nothing was published under it.
   two-line `up.pid`, the bare-size `.part.meta` sidecar, join keys signed
   without a `max_offline` ceiling, and the `status` fallback to the daemon
   log. Every device is set up fresh on this release.
+- Removed: accommodation of older builds and their state. A stored owner
+  object signed by a passkey without user verification now makes the access
+  store corrupt like any invalid signature. A direct link no longer carries
+  a `proto` field in its transport-offer; a peer of another direct link
+  protocol is refused at the handshake (DIRECT-VERSION-REFUSED). Without the
+  peer's uid, role election waits for presence instead of guessing (CLI and
+  browser). An invitation without its `v2:` prefix is refused. The PAKE
+  ceremony no longer advertises `handoff`: every peer runs the
+  make-before-break promotion. A shell bootstrap answer without its `sshd`
+  report is refused. The did-you-mean for renamed commands (`recv`, `pair`,
+  `identity`, `invite`) and the hidden legacy enrolment path are gone, and
+  fields the current build always writes are required when files are read.
 - `tunlion devices`, `devices --json` and `requests --json` no longer take
   seconds to minutes on a mesh with a long access history or many devices:
   they read and verify the access store once per listing instead of once

@@ -12,9 +12,7 @@
 //! match after normalizing and ignoring dashes and case (`homebox`, `HomeBox` and
 //! `"home box"` all find `home-box`), but only when exactly ONE device matches. Two
 //! candidates is a question for the person, never a guess, so it is refused
-//! with the list and the unknown-device exit code. Stored names are never
-//! renamed: a record saved as `home box` before this rule still resolves, both
-//! exactly and by the forgiving match.
+//! with the list and the unknown-device exit code.
 
 use crate::cli_def::{Cmd, DevicesAction};
 use crate::ui;
@@ -1214,15 +1212,6 @@ mod tests {
         let known: Vec<Known> = known.iter().map(|n| Known::named(n)).collect();
         let err = resolve_arg_in("HomeBox", &known).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::UnknownDevice);
-    }
-
-    #[test]
-    fn a_legacy_name_with_a_space_still_resolves() {
-        // Saved before the rule; never renamed behind the person's back.
-        let known = names(&["home box", "desk"]);
-        assert_eq!(resolve("home box", &known), Resolution::Exact("home box".into()));
-        assert_eq!(resolve("home-box", &known), Resolution::Unique("home box".into()));
-        assert_eq!(resolve("homebox", &known), Resolution::Unique("home box".into()));
     }
 
     #[test]

@@ -26,13 +26,17 @@ use std::time::{Duration, Instant};
 /// instead of a clear "zero shell" denial).
 /// Result of the bootstrap (warm or cold path). `sshd` is
 /// the peer's report of whether an sshd is listening on the port `tunlion ssh`
-/// will dial: `Some(true)` reachable, `Some(false)` nothing there (so ssh would
-/// fail blindly - caller bails with a clear message), `None` when the peer is an
-/// older build that didn't report it (caller proceeds, status unknown).
+/// will dial: `true` reachable, `false` nothing there (so ssh would fail
+/// blindly - caller bails with a clear message).
 struct BootstrapInfo {
     hostkeys: Vec<String>,
     user: Option<String>,
-    sshd: Option<bool>,
+    sshd: bool,
+}
+
+/// The bootstrap answer's `sshd` report; an answer without it is refused.
+fn reported_sshd(v: &serde_json::Value) -> Result<bool> {
+    v["sshd"].as_bool().ok_or_else(|| anyhow!("the peer's shell bootstrap answer does not say whether sshd is listening"))
 }
 
 async fn shell_bootstrap(
@@ -150,9 +154,7 @@ async fn shell_bootstrap(
                     // The acceptor reports the account it serves as,
                     // authoritative for the ssh login (see ssh_cmd).
                     let user = v["user"].as_str().map(String::from);
-                    // Older acceptors omit `sshd` -> None (unknown, proceed).
-                    let sshd = v["sshd"].as_bool();
-                    break Ok(BootstrapInfo {
+                    break reported_sshd(&v).map(|sshd| BootstrapInfo {
                         hostkeys,
                         user,
                         sshd,
@@ -222,10 +224,10 @@ fn warm_bootstrap_answer(peer: &crate::device_names::DeviceAddr, v: &serde_json:
     if hostkeys.is_empty() {
         return None;
     }
-    Some(Ok(BootstrapInfo {
+    Some(reported_sshd(v).map(|sshd| BootstrapInfo {
         hostkeys,
         user: v["user"].as_str().map(String::from),
-        sshd: v["sshd"].as_bool(),
+        sshd,
     }))
 }
 
@@ -792,16 +794,9 @@ fn ssh_failed_hint(peer: &crate::device_names::DeviceAddr, outcome: &SshOutcome)
 
 /// Confirm an sshd is reachable on `rport` before spawning ssh, so it fails fast
 /// with a clear message instead of hanging on a refused/black-holed connection.
-/// A beta.20+ peer already `reported` it in the bootstrap ack; for an older peer
-/// (`None`) fall back to a quick client-side probe over the warm link, which works
-/// regardless of the peer's version. Only a DEFINITE "no sshd" stops us; an
-/// inconclusive probe proceeds (never make ssh worse than before).
-async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reported: Option<bool>) -> anyhow::Result<()> {
-    let sshd = match reported {
-        Some(b) => Some(b),
-        None => probe_sshd_warm(peer, rport).await,
-    };
-    if sshd != Some(false) {
+/// The peer `reported` it in the bootstrap ack.
+async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reported: bool) -> anyhow::Result<()> {
+    if reported {
         return Ok(());
     }
     crate::ui::problem(
@@ -823,24 +818,6 @@ async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reporte
         ],
     );
     Err(crate::exit_codes::exit_with(1))
-}
-
-/// Client-side "is there an sshd on `peer:rport`" probe over the daemon's WARM
-/// link only (fast, never a cold establish, so it can't hang). Opens one L2
-/// stream and reads: an immediate EOF means the acceptor's local dial was refused
-/// (no listener); any bytes (the SSH banner) mean a listener is there. No warm
-/// link or no banner in time -> `None` (unknown, caller proceeds). Works against
-/// any peer version, since it relies only on the old l2-open/l2-close path.
-async fn probe_sshd_warm(peer: &crate::device_names::DeviceAddr, rport: u16) -> Option<bool> {
-    use tokio::io::AsyncReadExt;
-    let mut s = crate::ctl::try_open(peer.address_form(), rport).await?;
-    let mut buf = [0u8; 8];
-    match tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf)).await {
-        Ok(Ok(0)) => Some(false),  // refused: stream closed before any byte
-        Ok(Ok(_)) => Some(true),   // a listener answered (sshd banner)
-        Ok(Err(_)) => Some(false), // stream error: treat as unreachable
-        Err(_) => None,            // no banner in time: inconclusive, don't block
-    }
 }
 
 #[cfg(test)]
