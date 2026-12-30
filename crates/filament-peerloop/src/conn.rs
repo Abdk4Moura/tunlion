@@ -5104,7 +5104,7 @@ mod ice_fallback_tests {
     fn a_slow_config_api_falls_back_to_stun_unless_relay_is_forced() {
         assert!(ice_fallback_allowed(false));
         assert!(!ice_fallback_allowed(true), "a forced relay needs TURN and must say so");
-        let cfg = stun_only_ice_config();
+        let cfg = stun_only_ice_config(&filament_transport::TransportContext::default());
         assert_eq!(cfg.ice_servers.len(), 1);
         assert!(cfg.ice_servers.iter().all(net::is_stun_only), "the fallback must never claim a relay");
         assert!(cfg.chunk_size > 0 && cfg.chunk_size <= 64 * 1024);

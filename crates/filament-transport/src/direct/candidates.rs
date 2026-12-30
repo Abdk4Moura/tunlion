@@ -227,7 +227,7 @@ pub fn local_ip_snapshot() -> Vec<String> {
 }
 
 /// Public IP for cross-NAT reachability: `TUNLION_PUBLIC_IP` override wins,
-/// else a one-line `GET /api/whoami` echo of CF-Connecting-IP (the droplet is
+/// else a one-line `GET /api/whoami` echo of CF-Connecting-IP (the VPS is
 /// behind Cloudflare; the backend reads that header). Best-effort, failure
 /// just means we advertise no public candidate.
 /// Our public IP, learned from `{server}/api/whoami`. This sits on the

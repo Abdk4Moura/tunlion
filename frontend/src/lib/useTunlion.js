@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, withBrowserStun, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -490,7 +490,7 @@ export function useTunlion() {
       const link = new PeerLink({
         id,
         name,
-        iceServers: cfgRef.current.iceServers,
+        iceServers: withBrowserStun(cfgRef.current.iceServers),
         // P1 (GAP-4): force this link's ICE through the TURN relay when we're
         // rebuilding after a persistent stall (see onStall below).
         relayOnly: !!relayOnly,

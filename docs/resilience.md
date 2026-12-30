@@ -180,7 +180,7 @@ allocation → no relay candidates → relay-dependent pairs fail.
 every **10 minutes** in the background, so new links always carry fresh
 credentials; the server-side TTL was raised to 6h so long-running relayed
 sessions can keep refreshing their allocations.
-*Files:* `useTunlion.js` (status-handler + interval refresh), droplet `.env`
+*Files:* `useTunlion.js` (status-handler + interval refresh), VPS `.env`
 (`FIL_TURN_TTL`).
 
 ## 10. Zombie registry entries → duplicate peer tiles

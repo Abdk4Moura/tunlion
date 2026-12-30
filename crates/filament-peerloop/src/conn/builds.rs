@@ -63,20 +63,10 @@ const ICE_CONFIG_FRESH: Duration = Duration::from_secs(60);
 const ICE_CONFIG_BUDGET: Duration = Duration::from_secs(3);
 /// A failed GET falls back to a cached config younger than this.
 const ICE_CONFIG_STALE_OK: Duration = Duration::from_secs(20 * 60);
-/// The STUN server used when the config API does not answer in time; the same
-/// default the backend hands out (backend/config.py DEFAULT_ICE).
-const FALLBACK_STUN: &str = "stun:stun.l.google.com:19302";
-
-/// A config that finds direct paths without the API: STUN only, default chunks.
-pub(super) fn stun_only_ice_config() -> net::ServerConfig {
-    net::ServerConfig {
-        ice_servers: vec![webrtc::ice_transport::ice_server::RTCIceServer {
-            urls: vec![FALLBACK_STUN.to_string()],
-            username: String::new(),
-            credential: String::new(),
-        }],
-        chunk_size: 64 * 1024,
-    }
+/// A config that finds direct paths without the API: the owner's STUN list
+/// (the `stun` setting, possibly empty), default chunks.
+pub(super) fn stun_only_ice_config(context: &filament_transport::TransportContext) -> net::ServerConfig {
+    net::stun_only_config(context)
 }
 /// Ceiling on building a WebRTC peer connection inside an establish.
 pub(super) const PEER_BUILD_BUDGET: Duration = Duration::from_secs(5);
@@ -372,7 +362,7 @@ async fn run_build_task(
                     lock_ice(&cache).cfg = Some((Instant::now(), cfg.clone()));
                     cfg
                 }
-                _ if ice_fallback_allowed(connect_relay) => stun_only_ice_config(),
+                _ if ice_fallback_allowed(connect_relay) => stun_only_ice_config(&context),
                 _ => anyhow::bail!("ICE config: no answer within {ICE_CONFIG_BUDGET:?}"),
             },
         };
@@ -669,7 +659,7 @@ impl Conn {
                 self.log.debug(&format!("{e:#}; continuing with STUN only, TURN when the config arrives"));
             }
             self.refresh_ice_config_off_loop();
-            return Ok(stun_only_ice_config());
+            return Ok(stun_only_ice_config(&self.transport_context));
         }
         got
     }
@@ -925,7 +915,7 @@ impl Conn {
             .await
             {
                 Ok(Ok(cfg)) => cfg,
-                _ if ice_fallback_allowed(plan.relay_ice) => stun_only_ice_config(),
+                _ if ice_fallback_allowed(plan.relay_ice) => stun_only_ice_config(&self.transport_context),
                 _ => anyhow::bail!("ICE config: no answer within {ICE_CONFIG_BUDGET:?}"),
             },
         };

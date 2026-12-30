@@ -273,6 +273,56 @@ pub fn is_stun_only(s: &RTCIceServer) -> bool {
         })
 }
 
+/// The STUN server a device uses until its owner says otherwise (the `stun`
+/// setting's default). Google sees the device's public IP when it is asked.
+pub const DEFAULT_STUN: &str = "stun:stun.l.google.com:19302";
+
+/// How the `stun` setting spells an empty list: a stored empty value reads as
+/// unset, which would bring the default back.
+pub const STUN_NONE: &str = "none";
+
+fn is_stun_url(u: &str) -> bool {
+    let u = u.trim().to_ascii_lowercase();
+    u.starts_with("stun:") || u.starts_with("stuns:")
+}
+
+/// The owner's STUN list from the `stun` setting: the default when there is no
+/// setting at all, nothing for `none` or an explicit empty value. Pure.
+pub fn stun_list(setting: Option<&str>) -> Vec<String> {
+    match setting.map(str::trim) {
+        None => vec![DEFAULT_STUN.to_string()],
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case(STUN_NONE) => Vec::new(),
+        Some(v) => v.split(',').map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect(),
+    }
+}
+
+/// The ICE servers a connection uses: the owner's STUN list first, then the
+/// server's relays with every STUN url the server advertised removed. This is
+/// the one place a STUN server is chosen; a server can hand out TURN, never
+/// decide which STUN server sees this device. Pure.
+pub fn ice_with_stun(server_ice: Vec<RTCIceServer>, stun: &[String]) -> Vec<RTCIceServer> {
+    let mut out = Vec::new();
+    if !stun.is_empty() {
+        out.push(RTCIceServer { urls: stun.to_vec(), username: String::new(), credential: String::new() });
+    }
+    out.extend(server_ice.into_iter().filter_map(|mut s| {
+        s.urls.retain(|u| !is_stun_url(u));
+        (!s.urls.is_empty()).then_some(s)
+    }));
+    out
+}
+
+/// [`ice_with_stun`] with the STUN list this context's settings name.
+pub fn context_ice(context: &crate::TransportContext, server_ice: Vec<RTCIceServer>) -> Vec<RTCIceServer> {
+    ice_with_stun(server_ice, &stun_list(context.setting("stun", None).as_deref()))
+}
+
+/// A config that finds direct paths without the API: the owner's STUN list
+/// only (possibly empty), default chunks.
+pub fn stun_only_config(context: &crate::TransportContext) -> ServerConfig {
+    ServerConfig { ice_servers: context_ice(context, Vec::new()), chunk_size: 64 * 1024 }
+}
+
 /// C5: callers fetch this fresh before EVERY peer connection, TURN
 /// credentials are expiry-stamped HMACs and go stale in long-lived processes.
 pub async fn fetch_config(context: &crate::TransportContext, server: &str) -> Result<ServerConfig> {
@@ -297,7 +347,7 @@ pub async fn fetch_config(context: &crate::TransportContext, server: &str) -> Re
     }
     let chunk_size = body["chunkSize"].as_u64().unwrap_or(64 * 1024) as usize;
     Ok(ServerConfig {
-        ice_servers,
+        ice_servers: context_ice(context, ice_servers),
         chunk_size: chunk_size.min(MAX_DC_PAYLOAD),
     })
 }
@@ -576,5 +626,119 @@ use std::path::{Path, PathBuf};
             cached_addrs_from_doc(&doc, "h", 443),
             vec!["192.0.2.7:443".parse::<SocketAddr>().unwrap()]
         );
+    }
+}
+
+#[cfg(test)]
+mod stun_list_tests {
+    //! The owner's STUN list is the only STUN a connection asks: the server's
+    //! advertised STUN never overrides it, and an empty list asks none while
+    //! the server's relays stay.
+    use super::*;
+
+    fn ctx(stun: Option<&'static str>) -> crate::TransportContext {
+        crate::TransportContext::new(
+            None,
+            move |key: &str, _: Option<&str>| (key == "stun").then_some(stun).flatten().map(String::from),
+            |_: Option<&str>| String::new(),
+        )
+    }
+
+    fn turn() -> RTCIceServer {
+        RTCIceServer {
+            urls: vec!["turn:198.51.100.9:3478".into(), "stun:198.51.100.9:3478".into()],
+            username: "1".into(),
+            credential: "c".into(),
+        }
+    }
+
+    fn stun_urls(ice: &[RTCIceServer]) -> Vec<String> {
+        ice.iter().flat_map(|s| s.urls.iter()).filter(|u| is_stun_url(u)).cloned().collect()
+    }
+
+    #[test]
+    fn the_list_is_the_setting_google_by_default_and_none_is_empty() {
+        assert_eq!(stun_list(None), vec![DEFAULT_STUN.to_string()]);
+        assert!(stun_list(Some("none")).is_empty());
+        assert!(stun_list(Some("")).is_empty());
+        assert_eq!(
+            stun_list(Some("stun:a.example:3478, stun:b.example:3478")),
+            vec!["stun:a.example:3478".to_string(), "stun:b.example:3478".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_server_never_chooses_stun_and_its_relays_stay() {
+        let server = vec![RTCIceServer { urls: vec![DEFAULT_STUN.into()], ..Default::default() }, turn()];
+        let mine = vec!["stun:stun.example.net:3478".to_string()];
+        let ice = ice_with_stun(server.clone(), &mine);
+        assert_eq!(stun_urls(&ice), mine, "only the owner's STUN, the server's is dropped");
+        assert!(ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn:"))), "TURN kept");
+
+        let none = ice_with_stun(server, &[]);
+        assert!(stun_urls(&none).is_empty(), "empty list asks no STUN server");
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].urls, vec!["turn:198.51.100.9:3478".to_string()]);
+        assert_eq!(none[0].username, "1", "relay credentials untouched");
+    }
+
+    #[test]
+    fn the_fallback_config_uses_the_list_and_is_empty_for_none() {
+        assert_eq!(stun_urls(&stun_only_config(&ctx(None)).ice_servers), vec![DEFAULT_STUN.to_string()]);
+        assert!(stun_only_config(&ctx(Some("none"))).ice_servers.is_empty());
+        assert_eq!(
+            stun_urls(&stun_only_config(&ctx(Some("stun:x.example:1"))).ice_servers),
+            vec!["stun:x.example:1".to_string()]
+        );
+    }
+
+    /// A real `/api/config` over HTTP that advertises Google STUN and a TURN
+    /// relay: with the list empty, nothing in the fetched config would contact
+    /// a STUN server, while the relay a connection falls back to is still
+    /// there.
+    #[tokio::test]
+    async fn an_empty_list_fetches_a_config_with_relays_and_no_stun() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = json!({
+            "iceServers": [
+                { "urls": "stun:stun.l.google.com:19302" },
+                { "urls": ["turn:127.0.0.1:3478"], "username": "1797644451", "credential": "pw" }
+            ],
+            "chunkSize": 65536
+        })
+        .to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let server = format!("http://{addr}");
+
+        let cfg = fetch_config(&ctx(Some("none")), &server).await.expect("config");
+        let urls: Vec<String> = cfg.ice_servers.iter().flat_map(|s| s.urls.iter().cloned()).collect();
+        assert!(stun_urls(&cfg.ice_servers).is_empty(), "no STUN contact with an empty list: {urls:?}");
+        assert_eq!(
+            crate::relay::servers::relay_servers(&cfg.ice_servers).len(),
+            1,
+            "the relay a connection falls back to is still offered: {urls:?}"
+        );
+
+        let cfg = fetch_config(&ctx(Some("stun:stun.example.net:3478")), &server).await.expect("config");
+        assert_eq!(stun_urls(&cfg.ice_servers), vec!["stun:stun.example.net:3478".to_string()]);
+
+        let cfg = fetch_config(&ctx(None), &server).await.expect("config");
+        assert_eq!(stun_urls(&cfg.ice_servers), vec![DEFAULT_STUN.to_string()]);
     }
 }

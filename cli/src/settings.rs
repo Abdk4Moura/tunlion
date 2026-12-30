@@ -382,6 +382,33 @@ pub fn registry() -> &'static [Setting] {
             daemon: true,
             help: "Interfaces where local discovery stays silent (no beacons, no probes, no replies): interface names or CIDRs, e.g. eth1,10.20.0.0/16. Remembered addresses of paired devices are still dialed.",
         },
+        // Privacy. Telemetry is opt-in: setup asks once (default no) and
+        // nothing leaves the machine until it is on (diag::beacon_allowed).
+        Setting {
+            key: "telemetry",
+            aliases: &[],
+            store: "telemetry",
+            kind: Kind::Bool,
+            default: "off",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: false,
+            help: "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. Off unless you turn it on.",
+        },
+        // The STUN servers asked to find direct paths. The owner's list is the
+        // only source: the signaling server's advertised STUN is ignored
+        // (filament_transport::net::ice_with_stun). `none` is the empty list.
+        Setting {
+            key: "stun",
+            aliases: &[],
+            store: "stun",
+            kind: Kind::List,
+            default: filament_transport::net::DEFAULT_STUN,
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: false,
+            help: "STUN servers that find direct paths; each sees this device's public IP. Add one: tunlion set stun +stun:host:port. Remove one: tunlion set stun -- -stun:host:port. None: tunlion set stun none (devices still connect through the relay).",
+        },
         Setting {
             key: "gate.settle_ms",
             aliases: &[],
@@ -809,6 +836,7 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             Ok(raw.to_string())
         }
         Kind::List if s.key == "network.transports" => validate_transports(raw),
+        Kind::List if s.key == "stun" => validate_stun(raw),
         Kind::List => {
             if s.key == "advertise-routes" {
                 for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
@@ -825,6 +853,127 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             Ok(raw.to_string())
         }
     }
+}
+
+/// The STUN list, canonical: each item a `stun:`/`stuns:` URL with a host
+/// (a bare `host:port` gets `stun:`), no repeats, joined by commas. Empty or
+/// `none` is the empty list, stored as `none` (an empty stored value reads as
+/// unset, which would bring the default back). Pure.
+pub(crate) fn validate_stun(raw: &str) -> Result<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if item.eq_ignore_ascii_case(filament_transport::net::STUN_NONE) {
+            continue;
+        }
+        let lower = item.to_ascii_lowercase();
+        let url = if lower.starts_with("stun:") || lower.starts_with("stuns:") { item.to_string() } else { format!("stun:{item}") };
+        let rest = url.split_once(':').map(|(_, r)| r).unwrap_or_default();
+        let host = rest.split('?').next().unwrap_or_default();
+        if host.is_empty() || host.starts_with(['+', '-']) || host.contains('/') || host.contains(char::is_whitespace) || lower.starts_with("turn") {
+            bail!("'{item}' is not a STUN server; stun takes URLs like stun:stun.example.net:3478");
+        }
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    Ok(if out.is_empty() { filament_transport::net::STUN_NONE.to_string() } else { out.join(",") })
+}
+
+/// A `+item` or `-item` value adds to or removes from a list setting's
+/// current value instead of replacing it; any other value is the whole new
+/// value. Items are comma separated after the sign. A value that starts with
+/// a dash comes after `--` on the command line (`set stun -- -stun:h:p`), as
+/// every dash value already does; the app's argv always puts it there. `none` (the STUN list's
+/// empty word) counts as no items. Pure.
+pub(crate) fn list_edit(kind: Kind, current: &str, raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let (add, rest) = match raw.chars().next() {
+        Some('+') => (true, &raw[1..]),
+        Some('-') => (false, &raw[1..]),
+        _ => return Ok(raw.to_string()),
+    };
+    if kind != Kind::List {
+        bail!("'{raw}': a leading + or - adds to or removes from a list setting; this one takes a single value");
+    }
+    let items: Vec<&str> = rest.split(',').map(str::trim).filter(|i| !i.is_empty()).collect();
+    if items.is_empty() {
+        bail!("nothing to {} after the {}", if add { "add" } else { "remove" }, if add { "+" } else { "-" });
+    }
+    let mut list: Vec<String> = current
+        .split(',')
+        .map(str::trim)
+        .filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case(filament_transport::net::STUN_NONE))
+        .map(str::to_string)
+        .collect();
+    for item in items {
+        let at = list.iter().position(|x| x == item || x.strip_prefix("stun:") == Some(item));
+        match (add, at) {
+            (true, None) => list.push(item.to_string()),
+            (true, Some(_)) => {}
+            (false, Some(i)) => {
+                list.remove(i);
+            }
+            (false, None) => bail!("'{item}' is not in the list (now: {})", if list.is_empty() { "empty".to_string() } else { list.join(",") }),
+        }
+    }
+    Ok(list.join(","))
+}
+
+/// The whole value a `set` writes: a list edit applied to this scope's
+/// current value, or the value as given.
+fn full_value(s: &Setting, peer: Option<&str>, raw: &str) -> Result<String> {
+    list_edit(s.kind, &resolve(s, peer).0, raw)
+}
+
+// ------------------------------------------------------- setup's questions --
+
+/// Setup's telemetry question. Default no.
+pub(crate) const TELEMETRY_PROMPT: &str =
+    "  Send connection diagnostics to help fix failures? Timings and failure reasons only, no names or contents. [y/N] ";
+/// Setup's STUN question. Default yes.
+pub(crate) const STUN_PROMPT: &str = "  Use Google's public STUN server (stun.l.google.com) to find direct paths? Google sees this device's public IP when it connects. [Y/n] ";
+
+/// A yes/no answer: empty or anything unrecognised takes the default. Pure.
+pub(crate) fn yes_no_answer(answer: &str, default_yes: bool) -> bool {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        _ => default_yes,
+    }
+}
+
+/// What setup writes for each answer: telemetry on or off; the Google STUN
+/// list kept, or the empty list. Pure.
+pub(crate) fn privacy_values(telemetry: bool, google_stun: bool) -> [(&'static str, &'static str); 2] {
+    [
+        ("telemetry", if telemetry { "on" } else { "off" }),
+        ("stun", if google_stun { filament_transport::net::DEFAULT_STUN } else { filament_transport::net::STUN_NONE }),
+    ]
+}
+
+/// Setup's two privacy questions, each asked once: a setting already in the
+/// config file is the earlier answer and is not asked again. Without a
+/// terminal nothing is asked and the defaults stand (telemetry off, Google
+/// STUN on).
+pub(crate) fn ask_privacy_once(interactive: bool) -> Result<()> {
+    if !interactive {
+        return Ok(());
+    }
+    let asked = |key: &str| global_get(find(key).map(|s| s.store).unwrap_or(key)).is_some();
+    let telemetry = if asked("telemetry") {
+        None
+    } else {
+        Some(yes_no_answer(&crate::prompt_line(TELEMETRY_PROMPT).unwrap_or_default(), false))
+    };
+    let stun = if asked("stun") { None } else { Some(yes_no_answer(&crate::prompt_line(STUN_PROMPT).unwrap_or_default(), true)) };
+    let [t, g] = privacy_values(telemetry.unwrap_or(false), stun.unwrap_or(true));
+    if telemetry.is_some() {
+        set(t.0, t.1, None)?;
+    }
+    if stun.is_some() {
+        set(g.0, g.1, None)?;
+    }
+    Ok(())
 }
 
 /// The accounts a machine lends (`shell-user`), canonical: each a possible
@@ -985,6 +1134,7 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         }
         require_peer_known(&crate::device_names::DeviceAddr::new(p))?;
     }
+    let value = &full_value(s, peer, value)?;
     let new = canonicalize(s, value)?;
     if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
         bail!("{no}");
@@ -1252,7 +1402,9 @@ pub async fn run_set(
             // Validate the value once (fail fast before writing anything), and
             // every target device, so a typo in peer 2 never half-applies peer 1.
             // What is STORED is decided by `encode_for_store` inside `set_with`.
-            let new = canonicalize(s, v)?;
+            // A `+item`/`-item` list edit is checked against the first
+            // target's value here; each target applies it to its own.
+            let new = canonicalize(s, &full_value(s, peers.first().map(String::as_str), v)?)?;
             // Lockdown off takes the owner's approval at this device.
             if s.key == "lockdown" && new == "off" && !dry_run && lockdown_on() {
                 if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
@@ -1276,6 +1428,7 @@ pub async fn run_set(
             for tgt in targets {
                 if dry_run {
                     let old = resolve(s, tgt).0;
+                    let new = canonicalize(s, &full_value(s, tgt, v)?)?;
                     let scope_str = tgt.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
                     eprintln!(
                         "would set {} {} {} ({}) {}{strength_note}",
@@ -1758,6 +1911,90 @@ mod tests {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
+
+    #[test]
+    fn setup_answers_default_to_no_telemetry_and_google_stun() {
+        assert!(!yes_no_answer("", false) && yes_no_answer("", true));
+        assert!(yes_no_answer("Y", false) && !yes_no_answer("no", true));
+        assert_eq!(privacy_values(false, true), [("telemetry", "off"), ("stun", "stun:stun.l.google.com:19302")]);
+        assert_eq!(privacy_values(true, false), [("telemetry", "on"), ("stun", "none")]);
+        assert!(TELEMETRY_PROMPT.ends_with("[y/N] ") && STUN_PROMPT.ends_with("[Y/n] "));
+        with_tmp_cfg(|| {
+            // No terminal: nothing asked, nothing written, defaults stand.
+            ask_privacy_once(false).unwrap();
+            assert!(global_get("telemetry").is_none() && global_get("stun").is_none());
+            assert!(!get_bool("telemetry", None));
+            // A "no" to Google is stored as the empty list and reads as no STUN.
+            for (k, v) in privacy_values(false, false) {
+                set(k, v, None).unwrap();
+            }
+            assert!(filament_transport::net::stun_list(get_str("stun", None).as_deref()).is_empty());
+        });
+    }
+
+    #[test]
+    fn telemetry_is_off_and_stun_is_google_by_default() {
+        with_tmp_cfg(|| {
+            assert!(!get_bool("telemetry", None), "telemetry is opt-in");
+            assert_eq!(resolve(find("stun").unwrap(), None).0, "stun:stun.l.google.com:19302");
+            assert_eq!(get_str("stun", None).as_deref(), Some(filament_transport::net::DEFAULT_STUN));
+        });
+    }
+
+    #[test]
+    fn a_list_takes_plus_to_add_and_minus_to_remove() {
+        assert_eq!(list_edit(Kind::List, "a,b", "+c").unwrap(), "a,b,c");
+        assert_eq!(list_edit(Kind::List, "a,b", "+b").unwrap(), "a,b", "adding what is there changes nothing");
+        assert_eq!(list_edit(Kind::List, "a,b", "-a").unwrap(), "b");
+        assert_eq!(list_edit(Kind::List, "a", "-a").unwrap(), "");
+        assert_eq!(list_edit(Kind::List, "none", "+stun:x:1").unwrap(), "stun:x:1");
+        assert_eq!(list_edit(Kind::List, "", "+c,d").unwrap(), "c,d");
+        assert_eq!(list_edit(Kind::List, "a,b", "x,y").unwrap(), "x,y", "a plain value replaces the list");
+        assert!(list_edit(Kind::List, "a,b", "-z").is_err(), "removing what is absent says so");
+        assert!(list_edit(Kind::List, "a", "-").is_err());
+        assert!(list_edit(Kind::Str, "x", "-v").is_err(), "a single-value setting never takes a stray flag as its value");
+        assert_eq!(list_edit(Kind::Str, "x", "y").unwrap(), "y");
+    }
+
+    #[test]
+    fn list_add_and_remove_parse_as_documented() {
+        use clap::Parser;
+        let parse = |a: &[&str]| crate::Cli::try_parse_from(std::iter::once("tunlion").chain(a.iter().copied()));
+        assert!(parse(&["set", "stun", "+stun:stun.example.net:3478"]).is_ok());
+        assert!(parse(&["set", "stun", "--", "-stun:stun.example.net:3478"]).is_ok());
+        assert!(parse(&["set", "stun", "none"]).is_ok());
+    }
+
+    #[test]
+    fn stun_values_are_urls_and_empty_is_none() {
+        assert_eq!(validate_stun("stun:a.example:3478").unwrap(), "stun:a.example:3478");
+        assert_eq!(validate_stun("a.example:3478").unwrap(), "stun:a.example:3478");
+        assert_eq!(validate_stun("stun:a:1,stun:a:1,stuns:b:2").unwrap(), "stun:a:1,stuns:b:2");
+        assert_eq!(validate_stun("").unwrap(), "none");
+        assert_eq!(validate_stun("none").unwrap(), "none");
+        assert!(validate_stun("turn:relay.example:3478").is_err());
+        assert!(validate_stun("stun:").is_err());
+        assert!(validate_stun("+stun:a:1").is_err(), "an edit sign is never part of a URL");
+    }
+
+    #[test]
+    fn set_stun_adds_removes_and_empties_through_the_store() {
+        with_tmp_cfg(|| {
+            let g = filament_transport::net::DEFAULT_STUN;
+            set("stun", "+stun:stun.example.net:3478", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), format!("{g},stun:stun.example.net:3478"));
+            set("stun", &format!("-{g}"), None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), "stun:stun.example.net:3478");
+            set("stun", "-stun:stun.example.net:3478", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), "none", "the last one removed is the empty list, not the default");
+            assert!(filament_transport::net::stun_list(get_str("stun", None).as_deref()).is_empty());
+            set("stun", "+stun.example.org:19302", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), "stun:stun.example.org:19302");
+            assert!(set("stun", "-stun:absent:1", None).is_err());
+            unset("stun", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), g, "unset brings Google back");
+        });
+    }
 
     #[test]
     fn find_resolves_aliases_and_did_you_mean() {

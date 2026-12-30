@@ -1,4 +1,4 @@
-# Tunlion backend stack for the DigitalOcean droplet (shared box — stays small).
+# Tunlion backend stack for the InterServer VPS (shared box, stays small).
 #   api        — Flask signaling (gunicorn+eventlet). NOT exposed to the host;
 #                only reachable inside this compose network.
 #   cloudflared— Cloudflare Tunnel: dials OUT to Cloudflare and routes
@@ -6,7 +6,7 @@
 #   coturn     — self-hosted STUN/TURN (host networking for the UDP relay range).
 #
 # Frontend is NOT here — it's static on Cloudflare Pages (see README.md).
-# The image is built in CI and pushed to GHCR; the droplet only pulls it.
+# The image is built in CI and pushed to GHCR; the VPS only pulls it.
 #
 # Resource caps are env-driven (defaults below) so you can scale a single knob
 # and redeploy just the api container:  API_MEM, API_CPUS, COTURN_MEM, ...
@@ -33,7 +33,7 @@ services:
         soft: 65536
         hard: 65536
     image: ghcr.io/abdk4moura/filament-api:latest
-    build: # only used for local builds; CI/droplet use the GHCR image
+    build: # only used for local builds; CI/the VPS use the GHCR image
       context: ..
       dockerfile: deploy/api.Dockerfile
     restart: unless-stopped

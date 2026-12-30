@@ -923,6 +923,8 @@ fn render_settings(ui: &AppWindow, s: &State) {
     ui.set_set_name(v("name").map(|x| x.value.clone()).unwrap_or_else(|| s.me.clone()).into());
     ui.set_set_drop(v("drop-dir").map(|x| wm::home_short(&x.value, s.home.as_deref())).unwrap_or_default().into());
     ui.set_set_unpack(v("auto-extract").is_some_and(|x| x.value == "on"));
+    ui.set_set_telemetry(v("telemetry").is_some_and(|x| x.value == "on"));
+    ui.set_stun_list(list(v("stun").map(|x| wm::stun_items(&x.value)).unwrap_or_default().into_iter().map(slint::SharedString::from).collect()));
     let relay = v("relay");
     let choices: Vec<String> = relay.map(|r| r.choices.clone()).unwrap_or_default();
     ui.set_relay_choices(list(choices.iter().map(|c| Choice { value: c.into(), label: wm::relay_word(c).into() }).collect()));

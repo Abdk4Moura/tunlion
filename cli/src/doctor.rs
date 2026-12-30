@@ -620,6 +620,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ),
     };
     let ifaces = list_interfaces();
+    let stun_servers = filament_transport::net::stun_list(context.setting("stun", None).as_deref());
     let history = diag::summarize(HISTORY_LIMIT);
     // The RUNNING daemon, not just a fresh connection from here: a daemon stuck
     // re-dialing the server passed every check above while no peer could reach
@@ -638,6 +639,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         // that has since been replaced (status --json's `daemon`).
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
+        v["ice"]["stun"] = json!(stun_servers);
         v["daemon_log"] = log.clone();
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
@@ -802,8 +804,8 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         IceResult::NoServer => crate::outln!(
             "  {:<13} {}  {}",
             "ice/stun",
-            ui::paint(Tone::Warn, "no STUN server"),
-            ui::paint(Tone::Dim, "config advertises no stun: url; direct path limited"),
+            ui::paint(Tone::Dim, "off"),
+            ui::paint(Tone::Dim, "your STUN list is empty; devices connect through the relay when no direct path is found"),
         ),
         IceResult::Failed(e) => crate::outln!(
             "  {:<13} {}  {}",
@@ -812,6 +814,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
             ui::paint(Tone::Dim, &format!("no srflx learned: {e}")),
         ),
     }
+    crate::outln!("  {:<13} {}", "", ui::paint(Tone::Dim, &stun_list_line(&stun_servers)));
 
     // Local discovery.
     {
@@ -988,6 +991,16 @@ async fn check_key_exchange(context: &filament_transport::TransportContext, serv
     signaling.into_iter().chain(turn).collect()
 }
 
+/// The doctor's line for the STUN list: which servers are asked, from the
+/// `stun` setting. Pure.
+fn stun_list_line(servers: &[String]) -> String {
+    if servers.is_empty() {
+        "stun list: none (tunlion set stun +stun:host:port to add one)".to_string()
+    } else {
+        format!("stun list: {} (tunlion set stun)", servers.join(", "))
+    }
+}
+
 enum IceResult {
     Ok { srflx: String, class: String, ms: u64 },
     NoServer,
@@ -997,19 +1010,12 @@ enum IceResult {
 /// One STUN binding to learn the srflx address: fetch the config's iceServers,
 /// pick a stun: url, bind a UDP socket, send a Binding request, classify the
 /// reflexive address. Reuses holepunch::{stun_srflx, stun_server_addr}.
-async fn check_stun(context: &filament_transport::TransportContext, server: &str) -> IceResult {
-    // Pull the stun urls from the live config (the same source a connect uses).
-    let cfg = match crate::net::fetch_config(context, server).await {
-        Ok(c) => c,
-        Err(e) => return IceResult::Failed(format!("config fetch: {e}")),
-    };
-    let mut stun_urls: Vec<String> = Vec::new();
-    for s in &cfg.ice_servers {
-        for u in &s.urls {
-            if u.starts_with("stun:") || u.starts_with("stuns:") {
-                stun_urls.push(u.clone());
-            }
-        }
+async fn check_stun(context: &filament_transport::TransportContext, _server: &str) -> IceResult {
+    // The owner's STUN list (the `stun` setting), the one source a connect
+    // uses; the server's advertised STUN is never asked.
+    let stun_urls = filament_transport::net::stun_list(context.setting("stun", None).as_deref());
+    if stun_urls.is_empty() {
+        return IceResult::NoServer;
     }
     // Resolve a STUN server to an IPv4 address. The hand-rolled STUN parser
     // (holepunch::stun_srflx) reads the IPv4 XOR-MAPPED-ADDRESS family, and the
@@ -1200,7 +1206,7 @@ fn preflight_json(
     };
     let ice_json = match ice {
         IceResult::Ok { srflx, class, ms } => json!({ "works": true, "srflx": srflx, "class": class, "round_trip_ms": ms }),
-        IceResult::NoServer => json!({ "works": false, "reason": "no stun server in config" }),
+        IceResult::NoServer => json!({ "works": false, "reason": "the stun list is empty" }),
         IceResult::Failed(e) => json!({ "works": false, "error": e }),
     };
     let identity = crate::status_cmd::identity_fields(crate::auth_keys::self_membership().as_ref());
@@ -1472,6 +1478,15 @@ mod tests {
         assert_eq!(v.culprit, Some(Phase::Establishing));
         assert!(v.line.contains("FAILED"));
         assert!(v.line.contains("establishing"));
+    }
+
+    #[test]
+    fn the_stun_list_line_names_the_setting() {
+        assert_eq!(
+            stun_list_line(&["stun:stun.l.google.com:19302".to_string()]),
+            "stun list: stun:stun.l.google.com:19302 (tunlion set stun)"
+        );
+        assert!(stun_list_line(&[]).starts_with("stun list: none"));
     }
 
     #[test]

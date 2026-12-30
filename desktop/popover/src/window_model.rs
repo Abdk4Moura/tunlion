@@ -1216,6 +1216,11 @@ pub fn value_of<'a>(all: &'a [Setting], key: &str) -> Option<&'a Setting> {
     all.iter().find(|s| s.key == key)
 }
 
+/// The `stun` setting as its servers: comma separated, `none` for no server.
+pub fn stun_items(v: &str) -> Vec<String> {
+    v.split(',').map(str::trim).filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("none")).map(str::to_string).collect()
+}
+
 /// The relay choices in words, in the CLI's order.
 pub fn relay_word(v: &str) -> &str {
     match v {
@@ -2185,6 +2190,16 @@ mod tests {
             {"key": "prefer", "value": "", "scope": "global", "origin": "default", "default": "", "help": "Prefer", "kind": "list", "choices": [], "per_device": true, "group": "Connections", "strength": "soft"},
             {"key": "relay", "value": "never", "scope": "peer:studio", "origin": "peer:studio", "default": "auto"}
         ])
+    }
+
+    #[test]
+    fn the_stun_setting_reads_as_its_servers_and_none_as_empty() {
+        assert_eq!(stun_items("stun:stun.l.google.com:19302"), ["stun:stun.l.google.com:19302"]);
+        assert_eq!(stun_items("stun:a:1, stun:b:2"), ["stun:a:1", "stun:b:2"]);
+        assert!(stun_items("none").is_empty());
+        assert!(stun_items("").is_empty());
+        // A removal is `-URL` after `--`, so it is never read as a flag.
+        assert_eq!(set_args("stun", "-stun:a:1", "", ""), ["set", "stun", "--", "-stun:a:1"]);
     }
 
     #[test]

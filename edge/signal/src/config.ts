@@ -4,7 +4,8 @@
 import { envInt, originAllowed, type Env } from "./shared";
 import { networkKey } from "./ip";
 
-const DEFAULT_ICE = [{ urls: "stun:stun.l.google.com:19302" }];
+// Relays only, as backend/config.py DEFAULT_ICE: each client picks its own STUN.
+const DEFAULT_ICE: Ice[] = [];
 const CF_TURN_RETRY = 60;
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 

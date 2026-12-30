@@ -2867,6 +2867,9 @@ pub(crate) async fn setup_cmd(
             );
         }
     }
+    // Telemetry (opt-in, default no) and the STUN list (Google, default yes),
+    // asked once at a terminal; non-interactive setup keeps the defaults.
+    crate::settings::ask_privacy_once(interactive && !json_output)?;
     if resumed && phrase_out.is_some() && phrase_file.is_none() {
         bail_usage!(
             "cannot regenerate a new phrase while resuming an incomplete setup; pass `--phrase-file -` with the phrase on stdin"

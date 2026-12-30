@@ -69,8 +69,19 @@ Already installed? `tunlion update` fetches and checksum-verifies the latest
 release and swaps itself atomically. Shell completions: `tunlion completions
 <bash|zsh|fish>` (the installer wires them up automatically). Releases carry
 SHA256SUMS + GitHub build provenance attestations; the Linux binary is fully
-static. No telemetry: the binary talks to the signaling server you point it
-at and to your peer, nothing else.
+static.
+
+What the binary talks to: your peers; the signaling server you point it at
+(`tunlion set server`) and the TURN relays it hands out; the STUN servers in
+your list (`tunlion set stun`, Google's `stun.l.google.com` by default; setup
+asks, and `tunlion set stun none` turns STUN off, leaving the relay for
+connections without a direct path); GitHub, only when you run `tunlion
+update`; and, when you name a mesh (`tunlion set mesh-name`), your system's
+DNS resolvers, plus Cloudflare (1.1.1.1) and Quad9 (9.9.9.9) if those drop
+the query, to check the name is not a real top-level domain. Connection
+diagnostics (timings and failure reasons, no names or contents) are sent to
+the signaling server only if you opt in (`tunlion set telemetry on`; setup
+asks, default no).
 
 ## Build from source
 

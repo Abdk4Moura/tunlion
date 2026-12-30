@@ -42,6 +42,16 @@ export function decideStallEscalation({ reason, relayOnly, relayedCount }) {
 // otherwise be rebuilt direct every time. `relayAvailable` is whether the ICE
 // config holds a TURN server; `onRelay` whether the stuck link was already
 // relay-preferred, which stays so on every later retry.
+/// The browser's own STUN server. The signaling server hands out relays only
+/// (each CLI device asks the STUN servers its owner listed), so the browser
+/// adds the one it has always used when the config names none.
+export const BROWSER_STUN = 'stun:stun.l.google.com:19302'
+export function withBrowserStun(iceServers) {
+  const list = iceServers || []
+  const hasStun = list.some((s) => [].concat(s && s.urls ? s.urls : []).some((u) => /^stuns?:/i.test(String(u))))
+  return hasStun ? list : [{ urls: BROWSER_STUN }, ...list]
+}
+
 /// Does this ICE config hold a TURN server (a relay the link can escalate to)?
 export function hasRelayServer(iceServers) {
   return (iceServers || []).some((s) => [].concat(s && s.urls ? s.urls : []).some((u) => /^turns?:/i.test(String(u))))

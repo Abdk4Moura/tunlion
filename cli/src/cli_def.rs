@@ -690,6 +690,8 @@ pub(crate) enum Cmd {
         tunlion set auto-extract on          change one setting (partial, never resets others)\n  \
         tunlion set shell on --peer laptop   per-device override\n  \
         tunlion set drop-dir                 read one value (bare value on stdout when piped)\n  \
+        tunlion set stun +stun:host:3478     add to a list setting\n  \
+        tunlion set stun -- -stun:host:3478  remove from a list setting\n  \
         tunlion set relay --unset            reset one setting to its default\n  \
         tunlion set --reset --yes            reset ALL settings to their defaults\n\n\
         Some keys: name, server, drop-dir, relay, auto-extract, shell, shell-user (`tunlion set` lists all)"
@@ -699,7 +701,8 @@ pub(crate) enum Cmd {
         key: Option<String>,
         /// New value. `tunlion set` with no arguments opens the settings menu
         /// at a terminal and lists every setting otherwise; `tunlion set <key>`
-        /// edits one at a terminal and reads it otherwise.
+        /// edits one at a terminal and reads it otherwise. For a list
+        /// setting, `+item` adds an entry and `-item` (after `--`) removes one.
         value: Option<String>,
         /// Scope this change to one or more known devices (per-peer settings
         /// only). Comma-separated or repeatable: --peer a,b  or  --peer a --peer b

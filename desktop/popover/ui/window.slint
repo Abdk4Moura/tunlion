@@ -1310,6 +1310,9 @@ export component AppWindow inherits Window {
     in property <string> set-name;
     in property <string> set-drop;
     in property <bool> set-unpack;
+    // Privacy: `telemetry` (opt-in) and the `stun` list (Google by default).
+    in property <bool> set-telemetry;
+    in property <[string]> stun-list;
     in property <int> set-relay;
     in property <[Choice]> relay-choices;
     // The terminal Open a shell starts (Q4): "System default" first, then
@@ -1474,6 +1477,7 @@ export component AppWindow inherits Window {
     property <bool> choosing-dev;
     property <bool> choosing-len;
     property <string> name-draft: set-name;
+    property <string> stun-draft;
     property <bool> is-device: sel != "requests" && sel != "rules" && sel != "groups" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings" && !is-group;
     property <[string]> what-words: ["ask to send files", "open folders", "open a shell", "connect to a service"];
     property <[string]> what-labels: ["Send files", "Folders", "Shell", "A service…"];
@@ -3151,6 +3155,78 @@ export component AppWindow inherits Window {
                                             chosen(i) => {
                                                 root.choosing-terminal = false;
                                                 root.set-terminal(root.terminal-choices[i].value);
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "Send connection diagnostics";
+                                        sub: "Timings and failure reasons only, no names or contents. Off unless you turn it on.";
+                                        command: "tl set telemetry " + (root.set-telemetry ? "on" : "off");
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Toggle {
+                                                checked: root.set-telemetry;
+                                                enabled: root.busy-key == "";
+                                                spoken: "Send connection diagnostics";
+                                                toggled(v) => {
+                                                    root.set-value("telemetry", v ? "on" : "off", "", "");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "STUN servers";
+                                        sub: root.stun-list.length == 0 ? "None. Devices still connect, through the relay when no direct path is found." : "They find direct paths, and each one sees this device's public IP.";
+                                    }
+                                    for url in root.stun-list: HorizontalLayout {
+                                        padding-left: Space.s12;
+                                        padding-bottom: 4px;
+                                        spacing: Space.s8;
+                                        Text {
+                                            text: url;
+                                            font-family: Words.mono;
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            kind: ButtonKind.quiet;
+                                            text: "Remove";
+                                            enabled: root.busy-key == "";
+                                            spoken: "Remove the STUN server " + url;
+                                            clicked => {
+                                                root.set-value("stun", "-" + url, "", "");
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: Space.s12;
+                                        padding-bottom: 6px;
+                                        spacing: Space.s8;
+                                        TextField {
+                                            text <=> root.stun-draft;
+                                            placeholder: "stun:host:port";
+                                            enabled: root.busy-key == "";
+                                            spoken: "A STUN server to add";
+                                            accepted => {
+                                                if root.stun-draft != "" {
+                                                    root.set-value("stun", "+" + root.stun-draft, "", "");
+                                                    root.stun-draft = "";
+                                                }
+                                            }
+                                        }
+                                        Button {
+                                            text: "Add";
+                                            enabled: root.busy-key == "" && root.stun-draft != "";
+                                            spoken: "Add the STUN server";
+                                            clicked => {
+                                                root.set-value("stun", "+" + root.stun-draft, "", "");
+                                                root.stun-draft = "";
                                             }
                                         }
                                     }

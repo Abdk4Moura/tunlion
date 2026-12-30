@@ -15,7 +15,9 @@
 //       future `tunlion doctor` can replay,
 //   (b) a fire-and-forget POST to {server}/api/telemetry (the same endpoint the
 //       browser beacons to), so a live device's stalls surface in the backend
-//       `TEL web:<ev>` log without the user having to ship a file.
+//       `TEL web:<ev>` log without the user having to ship a file. OPT-IN: sent
+//       only when the owner turned `telemetry` on (setup asks once, default
+//       no); `beacon_allowed` is the one decision.
 //
 // PRIVACY: lifecycle only. NEVER a file name, file contents, a secret, or a
 // petname. The peer is a SHORT HASH (channel_of of the pair secret, or a
@@ -295,7 +297,7 @@ impl Attempt {
         obj.insert("peer".into(), json!(self.peer));
         obj.insert("id".into(), json!(self.id));
         write_jsonl(&fields);
-        if self.beacon {
+        if beacon_allowed(self.beacon, telemetry_opted_in()) {
             beacon(&self.server, fields);
         }
     }
@@ -326,6 +328,18 @@ fn write_jsonl(v: &Value) {
         line.push('\n');
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+/// Whether a connect event is sent off this machine: only for a span that
+/// beacons at all, and only when the owner opted in to telemetry. The one
+/// decision; nothing reaches `beacon` without it. Pure.
+pub(crate) fn beacon_allowed(span_beacons: bool, opted_in: bool) -> bool {
+    span_beacons && opted_in
+}
+
+/// The owner's `telemetry` setting (default off).
+pub(crate) fn telemetry_opted_in() -> bool {
+    crate::settings::get_bool("telemetry", None)
 }
 
 /// Remote beacon sink. Fire-and-forget: spawn a detached POST to
@@ -551,6 +565,61 @@ enum Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacons_only_when_opted_in() {
+        assert!(!beacon_allowed(true, false), "telemetry off: nothing leaves the machine");
+        assert!(!beacon_allowed(false, false));
+        assert!(!beacon_allowed(false, true), "a local span never beacons");
+        assert!(beacon_allowed(true, true));
+    }
+
+    /// GUARD: a full connect span against a listening "server" posts NOTHING
+    /// while telemetry is unset or off, and the same span does post once it is
+    /// on (so the listener would have seen an off-switch leak).
+    #[test]
+    fn nothing_is_posted_while_telemetry_is_off() {
+        let _cfg = crate::tests::scratch_config_dir("telemetry-guard");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (server, hits) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let h = hits.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        });
+        let span = |rt: &tokio::runtime::Runtime| {
+            rt.block_on(async {
+                let mut a = Attempt::new(&server, "0123456789", "test");
+                a.enter(Phase::Presence);
+                a.stall(Phase::Presence, 1);
+                a.fail("guard");
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            })
+        };
+        let posted = || hits.load(std::sync::atomic::Ordering::SeqCst);
+
+        span(&rt);
+        assert_eq!(posted(), 0, "telemetry unset (the default) must post nothing");
+        crate::settings::set("telemetry", "off", None).unwrap();
+        span(&rt);
+        assert_eq!(posted(), 0, "telemetry off must post nothing");
+        crate::settings::set("telemetry", "on", None).unwrap();
+        span(&rt);
+        assert!(posted() > 0, "opted in: the same span posts (the guard can see a post)");
+    }
 
     #[test]
     fn a_probe_reads_its_own_span_not_the_latest_writer() {

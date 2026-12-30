@@ -335,6 +335,32 @@
  {
   "choices": [],
   "daemon": false,
+  "default": "off",
+  "group": "This device",
+  "help": "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. Off unless you turn it on.",
+  "key": "telemetry",
+  "kind": "bool",
+  "origin": "default",
+  "per_device": false,
+  "scope": "global",
+  "value": "off"
+ },
+ {
+  "choices": [],
+  "daemon": false,
+  "default": "stun:stun.l.google.com:19302",
+  "group": "Connections",
+  "help": "STUN servers that find direct paths; each sees this device's public IP. Add one: tunlion set stun +stun:host:port. Remove one: tunlion set stun -- -stun:host:port. None: tunlion set stun none (devices still connect through the relay).",
+  "key": "stun",
+  "kind": "list",
+  "origin": "default",
+  "per_device": false,
+  "scope": "global",
+  "value": "stun:stun.l.google.com:19302"
+ },
+ {
+  "choices": [],
+  "daemon": false,
   "default": "2000",
   "group": "Shell",
   "help": "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",

@@ -58,7 +58,7 @@ the application m-section of every description it relays
 (`advertise_max_message_size`), and uses DETACHED data channels
 (`SettingEngine::detach_data_channels`) with its own 1 MiB read loop. The
 backend also now serves `chunkSize: 61440` by default (belt-and-suspenders;
-optional one-line env on the droplet — `FIL_CHUNK_SIZE=61440` — tightens prod
+optional one-line env on the VPS — `FIL_CHUNK_SIZE=61440` — tightens prod
 the same way, but is no longer required for correctness).
 **Verified by:** gate 6 (61440 framing), gate 12 (a fixture backend serving
 chunkSize 65536 — the exact production config — browser sends two 65,540-byte-
@@ -78,7 +78,7 @@ address property.
 **Verified by:** unit `route_address_classification`; gate 1 (local detected,
 no false relayed); gate 10 (`route: relayed` under relay-only policy).
 **Residual:** on a multi-homed host with a PUBLIC IP on its NIC running BOTH
-peers (our droplet test topology), ICE may select different interface
+peers (our VPS test topology), ICE may select different interface
 addresses per side and the ends can report local/direct asymmetrically — each
 end is reporting its own selected pair truthfully. Across two distinct
 machines the labels agree.
@@ -257,7 +257,7 @@ end-to-end against the LIVE release:
   completes, `route: relayed` reported.
 - Live production: CLI↔CLI through `api.tunlion.autumated.com` — direct
   (8.3 MB/s, `route: local`/`direct`) and forced `--relay` through the
-  droplet's coturn (5–7 MB/s, **`route: relayed` on both ends**, sha256
+  VPS's coturn (5–7 MB/s, **`route: relayed` on both ends**, sha256
   verified). TURN ephemeral credentials, the Cloudflare tunnel, and the :3478
   relay all exercised end to end.
 

@@ -122,7 +122,7 @@ regional, and it's the natural free-vs-paid line.
   ensure the channel-hash / room-id derivation is collision-safe (it already is —
   a hash of the secret).
 - **Cost model** — DO request + duration + WS message pricing vs the current
-  droplet; hibernation should keep idle cost near zero, but model the active-
+  VPS; hibernation should keep idle cost near zero, but model the active-
   connection cost at target scale.
 - **Web transport** — pairs with the WebTransport-for-reachable-peers plan
   (docs/…): once the data path is QUIC/WebTransport, the whole stack (signaling
