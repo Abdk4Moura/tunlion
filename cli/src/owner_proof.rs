@@ -2371,6 +2371,15 @@ pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> 
     Ok(out)
 }
 
+/// Write the `explicit-only` setting into the access store's local state at
+/// `config_dir`, where the gates read it (`None`: an owner device's default
+/// decides). The store is opened with the owner-proof verifier, as every
+/// other write here is.
+pub(crate) fn set_explicit_only_in_store(config_dir: &Path, want: Option<bool>) -> Result<()> {
+    PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?.update_local_settings(|l| l.explicit_only = want)?;
+    Ok(())
+}
+
 /// Open this device's access store and its signing key for `expose` and
 /// `unexpose`. An exposed port is a share the store records; with no store
 /// this refuses, and nothing is written anywhere.
@@ -6134,8 +6143,7 @@ mod no_legacy_migration_tests {
     /// turned into grants, no explicit-only setting.
     #[test]
     fn setup_migrates_no_legacy_config() {
-        let src = include_str!("owner_proof.rs");
-        let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("tests module")];
+        let prod = tunlion_source_scan::production(&tunlion_source_scan::source!("owner_proof.rs"));
         for needle in ["expose::load(", "advertised_prefixes(", "\"explicit-only\"", "fn migrate_legacy_config_into_store", "struct MigrationSummary"] {
             assert!(!prod.contains(needle), "setup still carries {needle}");
         }

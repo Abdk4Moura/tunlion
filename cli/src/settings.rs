@@ -1126,8 +1126,7 @@ fn explicit_only_to_store(value: &str) -> Result<()> {
         "off" => Some(false),
         _ => None,
     };
-    PersistentAccessStore::open_with_verifier(&dir, std::sync::Arc::new(tunlion_owner_proof::OwnerVerifier::tunlion()))?.update_local_settings(|l| l.explicit_only = want)?;
-    Ok(())
+    crate::owner_proof::set_explicit_only_in_store(&dir, want)
 }
 
 /// `set`, with the prefer strength (`--hard`) that only `prefer` stores.

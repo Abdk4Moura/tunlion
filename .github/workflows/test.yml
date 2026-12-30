@@ -250,7 +250,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --profile ci-test --locked --test cli_integration l3_state_cli:: -- --nocapture | tee "$RUNNER_TEMP/l3-state-cli.log"
-          grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/l3-state-cli.log"
+          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/l3-state-cli.log"
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
