@@ -237,6 +237,132 @@ pub fn route_news(before: &RouteAcceptance, now: &RouteAcceptance) -> Vec<RouteN
     out
 }
 
+/// What one verified peer advertises (its signed announce), and the last
+/// decision about it.
+#[derive(Clone, Debug)]
+pub struct RouteClaim<T> {
+    /// The advertiser's device key (its announce key).
+    pub via: [u8; 32],
+    /// Its name, for what the person reads.
+    pub who: String,
+    pub advertised: Vec<String>,
+    pub transport: T,
+    /// The last decision: what is installed, and what was refused and why.
+    pub last: RouteAcceptance,
+    /// Made by a path that decided nothing (a cached announce replayed when
+    /// the channel became ready): judged at the next [`RouteBook::judge`]
+    /// whatever its basis.
+    due: bool,
+}
+
+/// What every claim was last judged against besides the claim itself: the
+/// access store's revision, this device's own networks, and the half-minute
+/// (a grant's end passes without a new revision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteBasis {
+    pub revision: u64,
+    pub connected: Vec<Prefix>,
+    pub epoch: u64,
+}
+
+/// One decision that changed something for a router: the set to install
+/// (`None`: unchanged) and what the person reads.
+#[derive(Clone, Debug)]
+pub struct RouteChange<T> {
+    pub pid: String,
+    pub who: String,
+    pub transport: T,
+    pub install: Option<Vec<String>>,
+    pub news: Vec<RouteNews>,
+}
+
+/// Every verified peer's advertisement on this device and its last
+/// decision. EVERY path that verifies an announce enters it here, so no
+/// verified router goes undecided: a router whose announce was decided where
+/// it arrived ([`RouteBook::decided`]), and one whose cached announce was
+/// replayed when its channel became ready ([`RouteBook::claim`]).
+#[derive(Debug)]
+pub struct RouteBook<T> {
+    claims: std::collections::HashMap<String, RouteClaim<T>>,
+    basis: Option<RouteBasis>,
+}
+
+impl<T> Default for RouteBook<T> {
+    fn default() -> Self {
+        RouteBook { claims: Default::default(), basis: None }
+    }
+}
+
+impl<T: Clone> RouteBook<T> {
+    /// A verified announce no decision has seen yet.
+    pub fn claim(&mut self, pid: &str, via: [u8; 32], who: &str, advertised: Vec<String>, transport: T) {
+        let last = self.claims.get(pid).map(|c| c.last.clone()).unwrap_or_default();
+        let who = who.to_string();
+        self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last, due: true });
+    }
+
+    /// A verified announce decided where it arrived: what changed for the
+    /// person since the last decision about this peer.
+    pub fn decided(
+        &mut self,
+        pid: &str,
+        via: [u8; 32],
+        who: &str,
+        advertised: Vec<String>,
+        transport: T,
+        acceptance: RouteAcceptance,
+    ) -> Vec<RouteNews> {
+        let news = route_news(&self.claims.get(pid).map(|c| c.last.clone()).unwrap_or_default(), &acceptance);
+        let who = who.to_string();
+        self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last: acceptance, due: false });
+        news
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_empty()
+    }
+
+    pub fn claims(&self) -> impl Iterator<Item = &RouteClaim<T>> {
+        self.claims.values()
+    }
+
+    /// Judge again: every claim when the basis moved, else only the claims no
+    /// decision has seen. `keep`: the peer is still verified (others are
+    /// dropped). `rank`: the owner rank behind `cidr` via `via`.
+    pub fn judge(
+        &mut self,
+        basis: RouteBasis,
+        keep: impl Fn(&str) -> bool,
+        rank: impl Fn(&[u8; 32], &str) -> u8,
+    ) -> Vec<RouteChange<T>> {
+        self.claims.retain(|pid, _| keep(pid));
+        let all = self.basis.as_ref() != Some(&basis);
+        let mut out = Vec::new();
+        for (pid, c) in self.claims.iter_mut() {
+            if !all && !c.due {
+                continue;
+            }
+            c.due = false;
+            let ranks: Vec<u8> = c.advertised.iter().map(|x| rank(&c.via, x)).collect();
+            let acceptance = accept_advertised(&c.advertised, &ranks, &basis.connected);
+            let news = route_news(&c.last, &acceptance);
+            let moved = acceptance.accepted != c.last.accepted;
+            c.last = acceptance;
+            if moved || !news.is_empty() {
+                out.push(RouteChange {
+                    pid: pid.clone(),
+                    who: c.who.clone(),
+                    transport: c.transport.clone(),
+                    install: moved.then(|| c.last.accepted.clone()),
+                    news,
+                });
+            }
+        }
+        self.basis = Some(basis);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +556,46 @@ mod tests {
         );
         assert!(route_news(&after, &after).is_empty(), "the same decision again is no news");
         assert!(route_news(&RouteAcceptance::default(), &before).is_empty(), "an ungranted prefix is not news");
+    }
+
+    /// THE LOSING ORDER (namespace run 3, 2026-12-30): the laptop judged its
+    /// routes at one store revision, and studio's announce, cached because it
+    /// arrived before the channel was ready, was replayed afterwards under the
+    /// same revision. Judged by the basis alone it was never decided: no
+    /// refusal reached laptop.log, and a granted prefix would never have
+    /// installed. A claim no decision has seen is judged whatever the basis.
+    #[test]
+    fn a_claim_made_after_its_basis_was_judged_is_still_judged() {
+        let lan = pf("192.168.1.0/24");
+        let basis = RouteBasis { revision: 7, connected: vec![lan], epoch: 1 };
+        let mut book: RouteBook<u8> = RouteBook::default();
+        book.claim("mac", [1; 32], "mac", Vec::new(), 0);
+        assert!(book.judge(basis.clone(), |_| true, |_, _| 0).is_empty());
+        book.claim("studio", [2; 32], "studio", vec!["192.168.1.0/24".into()], 0);
+        let ch = book.judge(basis.clone(), |_| true, |_, _| 1);
+        assert_eq!(ch.len(), 1, "studio's replayed claim is decided");
+        assert_eq!(ch[0].news, vec![RouteNews::Refused("192.168.1.0/24".into(), RouteRefusal::OverlapsConnected(lan))]);
+        assert!(book.judge(basis, |_| true, |_, _| 1).is_empty(), "and decided once");
+    }
+
+    /// The same order on the phone: a replayed, granted prefix installs.
+    #[test]
+    fn a_replayed_granted_prefix_installs() {
+        let basis = RouteBasis { revision: 3, connected: Vec::new(), epoch: 1 };
+        let mut book: RouteBook<u8> = RouteBook::default();
+        assert!(book.judge(basis.clone(), |_| true, |_, _| 0).is_empty());
+        book.claim("studio", [2; 32], "studio", vec!["192.168.1.0/24".into()], 0);
+        let ch = book.judge(basis, |_| true, |_, _| 1);
+        assert_eq!(ch[0].install, Some(vec!["192.168.1.0/24".to_string()]));
+    }
+
+    #[test]
+    fn a_peer_no_longer_verified_leaves_the_book() {
+        let basis = RouteBasis { revision: 1, connected: Vec::new(), epoch: 1 };
+        let mut book: RouteBook<u8> = RouteBook::default();
+        book.claim("studio", [2; 32], "studio", vec!["10.0.0.0/8".into()], 0);
+        assert!(book.judge(basis, |p| p != "studio", |_, _| 1).is_empty());
+        assert!(book.is_empty());
     }
 
     #[test]

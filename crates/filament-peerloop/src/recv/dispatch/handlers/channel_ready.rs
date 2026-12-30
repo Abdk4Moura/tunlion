@@ -54,6 +54,8 @@ impl RecvLoop<'_> {
                 #[cfg(feature = "mesh")]
                 ref mut l3_verified,
                 #[cfg(feature = "mesh")]
+                ref mut l3_claims,
+                #[cfg(feature = "mesh")]
                 ref mut l3_route,
                 ..
             },
@@ -429,6 +431,12 @@ impl RecvLoop<'_> {
                             l3.attach_peer(&pid, &l3_name, ip.into(), Some(v4.into()), Some(pending.pubkey), t.clone())
                                 .await;
                             l3_verified.insert(pid.clone(), pending.pubkey);
+                            // Its routes are decided on the next tick, like
+                            // every verified announce's: a replayed announce
+                            // that only became a peer left a granted prefix
+                            // uninstalled and a refusal unsaid for as long as
+                            // the link lived (namespace run 3).
+                            l3_claims.claim(&pid, pending.pubkey, &l3_name, pending.verify_routes(&cb), t.clone());
                             l3_route.binding_changed();
                             conn.note_announced_key(&pid, pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`,

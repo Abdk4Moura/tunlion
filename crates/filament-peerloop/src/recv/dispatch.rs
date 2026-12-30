@@ -1759,9 +1759,7 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_rejudged: HashMap::new(),
             #[cfg(feature = "mesh")]
-            l3_claims: HashMap::new(),
-            #[cfg(feature = "mesh")]
-            l3_route_basis: None,
+            l3_claims: Default::default(),
             #[cfg(feature = "mesh")]
             l3_status,
             #[cfg(feature = "mesh")]

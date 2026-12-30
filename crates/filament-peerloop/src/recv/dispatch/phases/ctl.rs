@@ -366,7 +366,7 @@ impl RecvLoop<'_> {
                     #[cfg(feature = "mesh")]
                     if let Some(o) = state.as_object_mut() {
                         let routes: Vec<Value> = l3_claims
-                            .values()
+                            .claims()
                             .map(|c| json!({ "key": hex::encode(c.via), "advertised": c.advertised, "installed": c.last.accepted }))
                             .collect();
                         o.insert("routes".into(), Value::Array(routes));

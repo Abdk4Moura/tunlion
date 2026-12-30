@@ -317,22 +317,12 @@ impl RecvLoop<'_> {
                                         ));
                                     }
                                     L3AnnounceOutcome::Proceed { acceptance, advertised } => {
-                                        let before = l3_claims.get(&pid).map(|c| c.last.clone()).unwrap_or_default();
                                         // ALWAYS restate, including the
                                         // empty case: a full restatement is
                                         // how a WITHDRAWAL is applied.
                                         l3.set_peer_subnets(&pid, &transport, &acceptance.accepted).await;
-                                        say_route_news(log.as_ref(), &who, &crate::mesh::route_news(&before, &acceptance));
-                                        l3_claims.insert(
-                                            pid.clone(),
-                                            crate::recv::dispatch::recv_loop::RouteClaim {
-                                                via: ann.pubkey,
-                                                who: who.clone(),
-                                                advertised,
-                                                transport: transport.clone(),
-                                                last: acceptance,
-                                            },
-                                        );
+                                        let news = l3_claims.decided(&pid, ann.pubkey, &who, advertised, transport.clone(), acceptance);
+                                        say_route_news(log.as_ref(), &who, &news);
                                     }
                                     _ => unreachable!("refusals handled above"),
                                 }
