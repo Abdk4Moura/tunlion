@@ -251,8 +251,14 @@ data class CoreVpnPlan(
     val dnsServer: String,
     val searchDomains: List<String>,
     val exitNode: String?,
+    /** Why the chosen exit node carries nothing now; null while it does. */
+    val exitNodeRefusal: String?,
     val exitNodes: List<String>,
+    val exitRefused: List<CoreExitRefusal>,
 )
+
+/** A known device the core will not use as the exit node, and the core's words for why. */
+data class CoreExitRefusal(val name: String, val reason: String)
 
 data class CoreStatus(
     val statusLoaded: Boolean = false,
@@ -283,6 +289,9 @@ data class CoreStatus(
     /** The core's chosen exit node and the devices it offers as choices. */
     val vpnExitNode: String? = null,
     val vpnExitNodes: List<String> = emptyList(),
+    /** Why the chosen exit node carries nothing now (the core's words), and the devices it refuses. */
+    val vpnExitNodeRefusal: String? = null,
+    val vpnExitRefused: List<CoreExitRefusal> = emptyList(),
 ) {
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING
