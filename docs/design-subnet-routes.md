@@ -8,6 +8,47 @@
 > explicitly unsupported. Route ceilings became prefix-scoped in `3c6599f`, so a
 > fleet member cannot widen an invitation into an arbitrary subnet or exit route.
 
+## Current design (2026-12-30): one step on the router, one signed grant
+
+1. On the router: `tunlion set advertise-routes 192.168.1.0/24` (`route-snat`
+   is on by default, so LAN hosts need no route back).
+2. The owner signs: `tunlion grant phone route:192.168.1.0/24 --on studio`.
+
+There is no receiver setting. `accept-routes` is removed. A prefix is a claim
+no key proves, and the owner's grant is the proof: it names the device, the
+prefix and the router, which says more than a per-device switch could. Keeping
+the switch as a "never accept" veto would bound nothing, because the owner key
+that could sign a bad route grant already signs every other grant (shell
+included). The guardrails below bound what a grant can do instead.
+
+`filament_peerloop::mesh::route::decide_route` is the one decision ("install
+this prefix via this peer?"), with an exhaustive guard test against an
+independent oracle:
+
+- **No grant, no route.** The grant must be signed by an OWNER credential
+  (`tunlion_access::Engine::route_prefix_rank`); the router's own device
+  signature does not count, since the router is the claimant. The grant flow
+  therefore always asks for owner proof for a route grant, on the router too.
+- **Exit routes need rank 2.** `0.0.0.0/0` and `::/0` install only on a grant
+  signed with a passkey, Touch ID or the phrase. The grant flow refuses the
+  rank-1 owner key for one (at the prompt and in `pending confirm`) and its
+  question defaults to no.
+- **No hijacking the local network.** A route that overlaps a network the
+  receiving device is directly connected to (its LAN, the overlay itself), or a
+  reserved range, is refused and the reason is logged. Equal or more specific it
+  would send traffic for the device's own LAN to a remote router; less specific
+  it makes addresses on both networks ambiguous. Exit routes are exempt: every
+  connected route beats a default route.
+- **The router's filter checks the destination**, per packet
+  (`Ask::Route(dst)` in `l3::gate`), not only the device.
+- Grants, revokes and moves between networks take effect while the link stays
+  up: the receiver judges every verified advertisement again when the access
+  store's revision or its own networks change (`l3_route_rejudge`).
+
+Proof: `crates/filament-peerloop/src/mesh/route.rs` (decision and guard test),
+`crates/tunlion-access/tests/route_rank.rs`, and the namespace end-to-end run
+(old binary against new, same scenario).
+
 ## What the overlay gives you today, and what it does not
 
 Every node has an overlay address, and packets sent to it arrive wherever that
@@ -48,12 +89,10 @@ where the bits line up.
 
 ## 2. Policy surface (built)
 
-Two settings, not one, because advertising and accepting are different trust
-decisions made by different people:
+(Historical: the 2026-09-01 design had two settings, `advertise-routes` and a
+per-device `accept-routes`. `accept-routes` is removed; see "Current design".)
 
 - `advertise-routes` (global, list of CIDRs): what this machine offers to carry.
-- `accept-routes` (bool, per-peer via `--peer`, **default off**): whether to
-  install what a peer offers.
 
 ## 3. Forwarding (historical: not built on 2026-09-01)
 

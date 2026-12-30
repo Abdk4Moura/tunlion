@@ -4,9 +4,10 @@
 use super::*;
 
 /// `devices --json`: the rows in the shared `--json` envelope. Pure.
-pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
+pub(crate) fn devices_json_envelope(mut rows: Vec<Value>, l3: Value) -> Value {
     // `data.l3` is the LOCAL endpoint's live state, shared by every row: a
     // stored overlay address does not become reachable because it is listed.
+    attach_routes(&mut rows, &l3);
     json!({
         "ok": true,
         "verb": "devices",
@@ -15,6 +16,24 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
     })
 }
 
+
+/// Each row's `routes`: the prefixes that device advertises (its signed
+/// announce, as the daemon holds it in `l3.routes`) and `routesInstalled`,
+/// those this device routes through it now (an owner grant covers them).
+/// Matched by key; a device that advertises nothing has no `routes`. Pure.
+pub(crate) fn attach_routes(rows: &mut [Value], l3: &Value) {
+    let Some(claims) = l3.get("routes").and_then(Value::as_array) else { return };
+    for row in rows.iter_mut() {
+        let Some(key) = row.get("key").and_then(Value::as_str).map(str::to_string) else { continue };
+        if let Some(c) = claims.iter().find(|c| c.get("key").and_then(Value::as_str) == Some(key.as_str())) {
+            let advertised = c.get("advertised").cloned().unwrap_or_else(|| json!([]));
+            if advertised.as_array().is_some_and(|a| !a.is_empty()) {
+                row["routes"] = advertised;
+                row["routesInstalled"] = c.get("installed").cloned().unwrap_or_else(|| json!([]));
+            }
+        }
+    }
+}
 
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
 /// the gate enforces now, liveness from the daemon's answering links, and the
@@ -682,7 +701,15 @@ mod l3_envelope_tests {
 
     #[test]
     fn devices_envelope_carries_ready_and_mode() {
-        let l3 = json!({"state": "ready", "mode": "userspace"});
+        let l3 = json!({"state": "ready", "mode": "userspace", "routes": [
+            {"key": "aa", "advertised": ["192.168.1.0/24", "0.0.0.0/0"], "installed": ["192.168.1.0/24"]},
+            {"key": "bb", "advertised": [], "installed": []}
+        ]});
+        let v = devices_json_envelope(vec![json!({"name": "studio", "key": "aa"}), json!({"name": "nas", "key": "bb"}), json!({"name": "x"})], l3.clone());
+        let d = &v["data"]["devices"];
+        assert_eq!(d[0]["routes"], json!(["192.168.1.0/24", "0.0.0.0/0"]), "a router's row carries its advertised networks");
+        assert_eq!(d[0]["routesInstalled"], json!(["192.168.1.0/24"]));
+        assert!(d[1].get("routes").is_none() && d[2].get("routes").is_none(), "nothing advertised, no routes");
         let v = devices_json_envelope(vec![], l3);
         assert_eq!(v["data"]["l3"]["state"], "ready");
         assert_eq!(v["data"]["l3"]["mode"], "userspace");
