@@ -53,6 +53,13 @@ ip link add "$V_A" netns "$A" type veth peer name "$V_B" netns "$B"
 in_a ip addr add 10.77.0.1/24 dev "$V_A"; in_a ip link set "$V_A" up; in_a ip link set lo up
 in_b ip addr add 10.77.0.2/24 dev "$V_B"; in_b ip link set "$V_B" up; in_b ip link set lo up
 
+drain() {  # kill every process in namespace $1, repeat until the list is empty
+  local p
+  while p=$(ip netns pids "$1") && [ -n "$p" ]; do
+    kill -KILL $p 2>/dev/null || true
+  done
+}
+
 run_one() {  # $1 = rtt in ms (0 or 20), $2 = quinn or connect-ip
   local rtt=$1 mode=$2 fifo="$WORK/ready" srv
   if [ "$rtt" -gt 0 ]; then
@@ -68,7 +75,9 @@ run_one() {  # $1 = rtt in ms (0 or 20), $2 = quinn or connect-ip
   read -r line <"$fifo"                       # blocks until the server says it is listening
   [ "$line" = ready ] || { echo "server said: $line" >&2; return 1; }
   in_b runuser -u "$USER_RUN" -- "$BIN" run 10.77.0.1:4433 "$mode" "$OUT/${mode}-rtt${rtt}.json"
-  kill "$srv" 2>/dev/null || true
+  # runuser forks rather than execs, so killing it can leave the server holding
+  # the port. Kill everything in both namespaces and wait until none is left.
+  drain "$A"; drain "$B"
   wait "$srv" 2>/dev/null || true
   rm -f "$fifo"
 }
