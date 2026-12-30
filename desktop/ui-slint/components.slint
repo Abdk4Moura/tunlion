@@ -357,11 +357,6 @@ export component SelectField inherits Rectangle {
     callback pick(int);
     height: Control.height;
     width: 92px;
-    border-radius: Radius.control;
-    border-width: 1px;
-    border-color: open ? Theme.ink : Theme.rule;
-    background: ta.has-hover ? Theme.soft : Theme.surf;
-    opacity: enabled ? 1 : 0.5;
     accessible-role: combobox;
     accessible-label: spoken;
     property <string> label: picked >= 0 && picked < choices.length ? choices[picked].label : raw-value;
@@ -383,33 +378,42 @@ export component SelectField inherits Rectangle {
             pick(picked - 1);
         }
     }
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: Space.s8;
-        Text {
-            text: root.label;
-            font-size: TypeSize.body;
-            font-weight: 500;
-            color: Theme.ink;
-            vertical-alignment: center;
-            overflow: elide;
-            accessible-role: none;
-        }
-        // The chevron: a stroked vector path, never a font glyph.
-        Rectangle {
-            width: 10px;
-            accessible-role: none;
-            Path {
-                x: 0px;
-                y: (parent.height - 6px) / 2;
+    // The face carries the look and the dimming, as in Button: opacity on
+    // the root would make Slint copy the whole select into every use.
+    Rectangle {
+        border-radius: Radius.control;
+        border-width: 1px;
+        border-color: root.open ? Theme.ink : Theme.rule;
+        background: ta.has-hover ? Theme.soft : Theme.surf;
+        opacity: root.enabled ? 1 : 0.5;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: Space.s8;
+            Text {
+                text: root.label;
+                font-size: TypeSize.body;
+                font-weight: 500;
+                color: Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            // The chevron: a stroked vector path, never a font glyph.
+            Rectangle {
                 width: 10px;
-                height: 6px;
-                viewbox-width: 10;
-                viewbox-height: 6;
-                commands: "M 1 1 L 5 5 L 9 1";
-                stroke: Theme.sub;
-                stroke-width: 1.5px;
-                fill: transparent;
+                accessible-role: none;
+                Path {
+                    x: 0px;
+                    y: (parent.height - 6px) / 2;
+                    width: 10px;
+                    height: 6px;
+                    viewbox-width: 10;
+                    viewbox-height: 6;
+                    commands: "M 1 1 L 5 5 L 9 1";
+                    stroke: Theme.sub;
+                    stroke-width: 1.5px;
+                    fill: transparent;
+                }
             }
         }
     }
@@ -457,6 +461,7 @@ export component SelectField inherits Rectangle {
     if FocusVisible.shown(fs.has-focus): FocusRing {
         around-width: root.width;
         around-height: root.height;
+        opacity: root.enabled ? 1 : 0.5;
     }
 }
 
