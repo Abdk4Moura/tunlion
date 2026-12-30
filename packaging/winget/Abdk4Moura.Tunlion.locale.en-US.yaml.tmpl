@@ -10,18 +10,24 @@ PackageName: Tunlion
 PackageUrl: https://tunlion.autumated.com
 License: MIT
 LicenseUrl: https://github.com/Abdk4Moura/tunlion/blob/main/LICENSE
-ShortDescription: P2P file transfer between terminals and browsers - no upload, no account
+ShortDescription: Your own private network with no account and no company in the middle
 Description: |-
-  Tunlion sends files directly between devices over WebRTC. The other end
-  can be another terminal or any browser at tunlion.autumated.com - nothing
-  to install on the receiving phone or laptop. One-time speakable pairing
-  codes, resumable transfers that survive restarts, and visible routing
-  (local / direct / relayed). Self-hostable.
+  Tunlion connects your devices into a private mesh network with direct,
+  encrypted QUIC links, and falls back to a relay only when no direct path
+  exists. There is no account: your devices pair with each other, and
+  access rules are signed by keys you hold. Shell, exec, file transfer,
+  port forwarding and mounts work across the mesh. Guests need nothing installed: a browser and
+  a spoken one-time code are enough, and access ends on its own when it
+  expires. Self-hostable, MIT-licensed.
 Tags:
-  - file-transfer
+  - vpn
+  - mesh
   - p2p
-  - webrtc
-  - airdrop
-  - file-sharing
+  - quic
+  - networking
+  - remote-access
+  - ssh
+  - file-transfer
+  - self-hosted
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
