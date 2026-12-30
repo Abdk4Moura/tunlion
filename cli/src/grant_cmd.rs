@@ -316,7 +316,7 @@ pub(crate) async fn grant_cmd(
     let text = grant_text(&grant);
     let warning = owner_shell_warning(&grant, &me, |t| covers_owner_device(&ps, &me, t));
     let object = Object::Grant(grant.clone());
-    if device_layer && objects.len() == 1 {
+    if filament_peerloop::owner_plan::signs_as_device(&grant, device_layer, objects.len()) {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
         report_signed("grant", &text, signed.hash(), "this device", json_out)?;
         say_warning(warning, json_out);
@@ -331,7 +331,7 @@ pub(crate) async fn grant_cmd(
         yes,
         "grant",
         &text,
-        vec![format!("Grant {text}?"), "  This is not this device's own access, so it needs owner proof.".into()],
+        grant_screen(&grant, &text, device_layer),
         "  Sign it now?",
     )
     .await?
@@ -340,6 +340,23 @@ pub(crate) async fn grant_cmd(
         say_warning(warning, json_out);
     }
     Ok(())
+}
+
+/// What the owner reads before signing a grant with owner proof. An exit
+/// route says plainly what it does (all traffic, not one network) and that
+/// it takes a passkey, Touch ID or the phrase; the question then defaults to
+/// no ([`through_the_ceremony`]), so it is confirmed only by an explicit yes.
+fn grant_screen(grant: &Grant, text: &str, device_layer: bool) -> Vec<String> {
+    let mut say = vec![format!("Grant {text}?")];
+    if filament_peerloop::owner_plan::needs_rank2_signer(&[Object::Grant(grant.clone())]) {
+        say.push("  This is an EXIT route: ALL internet traffic of the devices it names goes out through the router, not one network.".into());
+        say.push("  It needs a passkey, Touch ID or the recovery phrase; the owner key in a file cannot sign it.".into());
+    } else if matches!(grant.verb, GrantVerb::Route(_)) && device_layer {
+        say.push("  A route grant needs owner proof even on the router: the devices that use the route trust only an owner signature.".into());
+    } else {
+        say.push("  This is not this device's own access, so it needs owner proof.".into());
+    }
+    say
 }
 
 /// The devices whose enrolment waits in `pending` (a grant queued with it
@@ -430,9 +447,12 @@ pub(crate) async fn through_the_ceremony(
     question: &str,
 ) -> Result<Option<tunlion_objects::Signed>> {
     use crate::owner_ceremony::{Ceremony, Entry, Outcome, Screen};
+    // An exit route grant is signed at rank 2 or more only, and its question
+    // defaults to no: Enter alone does not route a device's traffic away.
+    let rank2 = filament_peerloop::owner_plan::needs_rank2_signer(&objects);
     let c = Ceremony::begin(json_out, yes, auth)?;
-    c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: true })?;
-    match c.finish(ps, &objects, me, auth, json_out, true).await? {
+    c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: !rank2 })?;
+    match c.finish(ps, &objects, me, auth, json_out, !rank2).await? {
         Outcome::Challenged => Ok(None),
         Outcome::Queued { added, count, review } => {
             report_queued(action, text, added, count, review, json_out)?;

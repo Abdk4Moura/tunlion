@@ -2188,7 +2188,7 @@ fn format_last_heard_ago(last_heard: u64, now: u64) -> String {
 /// command, so it needs a passkey assertion or the phrase.
 pub(crate) fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
     let objects: Vec<Object> = items.iter().map(|i| i.object.clone()).collect();
-    interactive && !yes && !resigns_cut_narrowing(&objects)
+    interactive && !yes && !resigns_cut_narrowing(&objects) && !filament_peerloop::owner_plan::needs_rank2_signer(&objects)
 }
 
 /// Pure: may `pending confirm` offer Touch ID for this batch? A removal of a
@@ -4647,6 +4647,19 @@ mod tests {
         ];
         assert!(!pending_confirm_allows_rank1(&keep, true, false));
         assert!(pending_confirm_allows_rank1(&keep[..1], true, false));
+        // an exit route grant needs rank 2, even at the prompt
+        let exit = vec![BatchItem {
+            queued_by: me,
+            object: Object::Grant(tunlion_objects::Grant {
+                accounts: None,
+                intro: None,
+                from: tunlion_objects::Grantee::All,
+                verb: tunlion_objects::GrantVerb::Route(tunlion_objects::Prefix::new("0.0.0.0".parse().unwrap(), 0).unwrap()),
+                target: tunlion_objects::Target::Device([1; 32]),
+                until: None,
+            }),
+        }];
+        assert!(!pending_confirm_allows_rank1(&exit, true, false));
     }
 
     #[test]

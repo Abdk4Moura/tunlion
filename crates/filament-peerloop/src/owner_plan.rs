@@ -92,6 +92,27 @@ pub fn needs_rank2(objects: &[Object]) -> bool {
     objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
 }
 
+/// Whether `objects` hold a grant of an EXIT route (`0.0.0.0/0` or `::/0`),
+/// which only a rank-2 or rank-3 owner credential signs (a passkey, Touch ID
+/// or the recovery phrase), never the rank-1 owner key held in a file: an
+/// exit route captures everything the device sends, so a key that a copied
+/// file can yield must not be able to steer it. The receiving device refuses
+/// one signed below rank 2 as well (`mesh::route::decide_route`). Pure.
+pub fn needs_rank2_signer(objects: &[Object]) -> bool {
+    objects
+        .iter()
+        .any(|o| matches!(o, Object::Grant(g) if matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0)))
+}
+
+/// Whether `grant` is signed by this device's own key rather than with owner
+/// proof: a grant on this device alone (`device_layer`), made with nothing
+/// else (`objects`, the grant and any group it makes). Never a route grant:
+/// the device that installs the route asks for an OWNER signature, because
+/// the router is the one whose claim needs proving. Pure.
+pub fn signs_as_device(grant: &Grant, device_layer: bool, objects: usize) -> bool {
+    device_layer && objects == 1 && !matches!(grant.verb, GrantVerb::Route(_))
+}
+
 /// This device and every device holding a live owner credential.
 pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<DeviceKey> {
     let clock = now_utc_secs();
@@ -376,6 +397,50 @@ pub fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow,
 /// done: a second would change nothing and leave a redundant record. Pure.
 pub fn revoke_refusal(r: &GrantRow) -> Option<String> {
     r.revoked.then(|| format!("grant {} is already revoked; nothing was signed", &hash_id(&r.name)[..12]))
+}
+
+#[cfg(test)]
+mod exit_route_tests {
+    use super::*;
+    use tunlion_objects::Prefix;
+
+    fn route(cidr: &str) -> Object {
+        let (a, l) = cidr.split_once('/').unwrap();
+        Object::Grant(Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::All,
+            verb: GrantVerb::Route(Prefix::new(a.parse().unwrap(), l.parse().unwrap()).unwrap()),
+            target: Target::Device([1; 32]),
+            until: None,
+        })
+    }
+
+    /// An exit route captures everything a device sends: the owner key in a
+    /// file (rank 1) never signs one, anywhere it is offered.
+    #[test]
+    fn an_exit_route_grant_needs_a_rank_two_signer() {
+        assert!(needs_rank2_signer(&[route("0.0.0.0/0")]));
+        assert!(needs_rank2_signer(&[route("::/0")]));
+        assert!(needs_rank2_signer(&[route("192.168.1.0/24"), route("::/0")]));
+        assert!(!needs_rank2_signer(&[route("192.168.1.0/24")]));
+        assert!(!needs_rank2_signer(&[route("0.0.0.0/1"), route("128.0.0.0/1")]), "only the default route is an exit");
+        assert!(!needs_rank2_signer(&[]));
+    }
+
+    /// The router's own signature over a route grant is no proof to the
+    /// device that installs it, so a route grant always takes owner proof,
+    /// on the router too.
+    #[test]
+    fn a_route_grant_is_never_signed_by_the_device() {
+        let Object::Grant(r) = route("192.168.1.0/24") else { unreachable!() };
+        assert!(!signs_as_device(&r, true, 1));
+        let mut shell = r.clone();
+        shell.verb = GrantVerb::Use(tunlion_objects::Verb::Shell);
+        assert!(signs_as_device(&shell, true, 1), "this device's own grants still sign here");
+        assert!(!signs_as_device(&shell, false, 1));
+        assert!(!signs_as_device(&shell, true, 2), "a grant that makes a group takes owner proof");
+    }
 }
 
 #[cfg(test)]
