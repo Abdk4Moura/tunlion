@@ -25,7 +25,7 @@ pub mod packet;
 pub mod requests;
 pub mod selector;
 
-pub use engine::{Ask, DeclState, Engine, Reason, Service, ShellCover};
+pub use engine::{may_add, Ask, DeclState, Engine, Reason, Service, ShellCover};
 pub use net::Prefix;
 pub use selector::{Membership, Selector};
 pub use objects::*;

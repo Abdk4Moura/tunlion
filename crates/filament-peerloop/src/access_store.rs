@@ -8133,7 +8133,7 @@ mod tests {
         let mut pstore = PersistentAccessStore::open(dir.0.as_path()).unwrap();
         pstore.set_root(root).unwrap();
 
-        // Genesis (rank 2 phrase), Mesh window, rank-1 owner-device key on Mac.
+        // Genesis (the rank-3 phrase), Mesh window, rank-1 owner-device key on Mac.
         pstore
             .insert_signed(&sign_phrase(
                 &phrase,

@@ -427,6 +427,42 @@ pub(crate) const STATE_NEEDS_OWN: &str = "waiting for its own declaration";
 /// removal that did not keep it.
 pub(crate) const STATE_REMOVED_WITH_ADDER: &str = "removed with the key that added it";
 
+/// [`CredentialSummary::state`] of a key whose device was removed.
+pub(crate) const STATE_DEVICE_REMOVED: &str = "removed with its device";
+
+/// [`CredentialSummary::state`] of a key whose device was frozen with the
+/// recovery phrase.
+pub(crate) const STATE_FROZEN_FOR_GOOD: &str = "frozen for good with its device";
+
+/// Pure: the state of a key whose declarations agree but that is not live,
+/// from how the device holding it stands. The one place a removal and a
+/// freeze are told apart for a key: a removal is permanent and a freeze signed
+/// with the phrase is never lifted, so neither key counts again; any other cut
+/// (a freeze another key may lift, or a cut key it rests on) may end.
+pub(crate) fn cut_key_state(holder_removed: bool, holder_frozen_for_good: bool) -> &'static str {
+    if holder_removed {
+        STATE_DEVICE_REMOVED
+    } else if holder_frozen_for_good {
+        STATE_FROZEN_FOR_GOOD
+    } else {
+        "cut"
+    }
+}
+
+/// Pure: why a kept key that is not live is not live, as a refusal says it
+/// ([`cut_key_state`] decides which).
+fn kept_key_reason(state: &str) -> &'static str {
+    match state {
+        STATE_DEVICE_REMOVED => "which was removed for good with its device: a removal is permanent, so it no longer counts",
+        STATE_FROZEN_FOR_GOOD => {
+            "which is frozen for good with its device: a freeze signed with the recovery phrase is never lifted, so it no longer counts"
+        }
+        _ => {
+            "which is not live (its device is frozen, or a key it rests on was cut) but not removed: it counts again once the freeze is lifted with owner proof, so its key is kept"
+        }
+    }
+}
+
 pub(crate) fn collect_credentials(
     store: &Store,
     self_key: Option<&DeviceKey>,
@@ -517,7 +553,13 @@ pub(crate) fn collect_credentials(
             match engine.declaration_state(&cid) {
                 DeclState::NeedsOwn => STATE_NEEDS_OWN,
                 DeclState::Disagree => "declarations disagree",
-                DeclState::Agreed => "cut",
+                DeclState::Agreed => {
+                    let holder = declared.as_ref().and_then(|(_, h)| h.as_deref());
+                    cut_key_state(
+                        holder.is_some_and(|h| engine.is_removed(h)),
+                        holder.is_some_and(|h| engine.is_cut_final(h)),
+                    )
+                }
             }
         };
         out.push(CredentialSummary {
@@ -1118,17 +1160,18 @@ pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, key_hex: &str) -> R
 }
 
 /// `owner add --passkey` with no key on macOS creates the key here, so it can
-/// declare itself; adding it is still a credential add, approved by the
-/// recovery phrase as every `owner add --passkey` is. Refuse the other ways of
-/// signing before the key is created, so a run that cannot finish leaves
-/// nothing behind. Pure.
-pub(crate) fn local_add_needs_phrase(auth: &OwnerAuthArgs) -> Result<()> {
-    if auth.owner_device || auth.assertion_file.is_some() || auth.challenge {
+/// declare itself; adding it is still a credential add, approved by a signer
+/// that may add a passkey ([`tunlion_access::may_add`]): a passkey or the
+/// recovery phrase, never the owner key in a file. Refuse that way of signing
+/// before the key is created, so a run that cannot finish leaves nothing
+/// behind. Pure.
+pub(crate) fn local_passkey_add_signer(auth: &OwnerAuthArgs) -> Result<()> {
+    if auth.owner_device && !tunlion_access::may_add(CredKind::Device.rank(), CredKind::Passkey.rank()) {
         return Err(err(
             ExitKind::Denied,
-            "adding the Touch ID key needs the recovery phrase: the key is created here and declares itself, and the phrase is \
-             what approves its addition. Run the same command again without --primary-device, --assertion-file or --challenge, and \
-             confirm with the recovery phrase (at the prompt, or with --phrase-file -)",
+            "adding the Touch ID key needs a passkey or the recovery phrase: an owner key (rank 1) adds owner keys only. Run the \
+             same command again without --primary-device, and confirm with a passkey or the recovery phrase (at the prompt, or \
+             with --phrase-file -)",
         ));
     }
     Ok(())
@@ -1151,6 +1194,33 @@ pub(crate) fn require_phrase_signed(store: &Store, signed: &Signed) -> Result<()
     Err(err(
         ExitKind::Denied,
         "this addition was not signed with the recovery phrase, so the new key would not count; nothing was recorded",
+    ))
+}
+
+/// After signing a credential add here: the signer must be one that may add
+/// a credential of the `declared` kind ([`tunlion_access::may_add`]), judged
+/// on its rank now (the phrase 3, a live credential its kind's, anything else
+/// 0), the rule every device's engine and store judge the add by. Anything
+/// else is refused before it is recorded.
+pub(crate) fn require_may_add(ps: &PersistentAccessStore, signed: &Signed, declared: CredKind) -> Result<()> {
+    let rank = if phrase_key(ps.store()).as_ref() == Some(&signed.signer) {
+        CredKind::Phrase.rank()
+    } else {
+        collect_credentials(ps.store(), None, ps.local_state(), now_utc_secs())
+            .iter()
+            .find(|c| c.key == signed.signer && c.live)
+            .map_or(0, |c| c.rank)
+    };
+    if tunlion_access::may_add(rank, declared.rank()) {
+        return Ok(());
+    }
+    let who = match declared {
+        CredKind::Device => "the recovery phrase, a passkey or an owner key",
+        _ => "the recovery phrase or a passkey",
+    };
+    Err(err(
+        ExitKind::Denied,
+        format!("this addition was not signed by a live key that may add it ({who}), so the new key would not count; nothing was recorded"),
     ))
 }
 
@@ -1261,10 +1331,11 @@ fn add_local_owner_device_key(
                 )
             } else {
                 format!(
-                    "the key file {} holds the key of owner credential '{}' ({}), which is not live (its device is frozen, or a key it rests on was cut) but not removed: it counts again once the freeze is lifted with owner proof, so its key is kept. To replace it instead, move {} aside first",
+                    "the key file {} holds the key of owner credential '{}' ({}), {}. To replace it instead, move {} aside first",
                     path.display(),
                     kept.label,
                     &hex[..16],
+                    kept_key_reason(kept.state),
                     path.display()
                 )
             };
@@ -3114,8 +3185,8 @@ fn add_passkey_choice(chip: bool, security_key: bool, interactive: bool) -> Resu
 }
 
 /// `owner add --passkey` with no key on macOS: create this Mac's Touch ID key,
-/// add it as a rank-2 passkey held on this device (the recovery phrase approves
-/// the addition, as for any passkey), then record the key's own declaration
+/// add it as a rank-2 passkey held on this device (a passkey or the recovery
+/// phrase approves the addition, as for any passkey), then record the key's own declaration
 /// with one Touch ID touch so it counts without the phrase from then on. The
 /// sealed key and its public key are written before the credential exists; a
 /// run that fails leaves an orphan the prompt never offers (it is not live),
@@ -3128,9 +3199,9 @@ async fn add_touchid_key_cmd(
     verifier: &OwnerVerifier,
     json_output: bool,
 ) -> Result<()> {
-    local_add_needs_phrase(auth)?;
+    local_passkey_add_signer(auth)?;
     // A run that cannot finish must not create a sealed key. The key is bound
-    // to the hosted relying party, and the add is approved by the phrase:
+    // to the hosted relying party, and the add needs a passkey or the phrase:
     // refuse before the key exists, not after the person has touched the
     // sensor and the run fails.
     if auth.rp_id.is_some() || auth.origin.is_some() {
@@ -3138,9 +3209,10 @@ async fn add_touchid_key_cmd(
             "a Touch ID key is bound to the hosted relying party; it cannot be created with --rp-id or --origin"
         );
     }
-    if auth.phrase_file.is_none() && !interactive_allowed() {
+    if auth.phrase_file.is_none() && auth.assertion_file.is_none() && !auth.challenge && !interactive_allowed() {
         bail_usage!(
-            "adding a Touch ID key needs the recovery phrase: run it at a terminal, or pipe the phrase with --phrase-file -"
+            "adding a Touch ID key needs a passkey or the recovery phrase to approve it: run it at a terminal, pass \
+             --assertion-file or --challenge, or pipe the phrase with --phrase-file -"
         );
     }
     if !crate::touchid::available() {
@@ -3162,9 +3234,10 @@ async fn add_touchid_key_cmd(
                 )
             } else {
                 format!(
-                    "a Touch ID key is stored here ({}), and its credential '{}' is not live (its device is frozen, or a key it rests on was cut) but not removed: it counts again once that is lifted, so its key is kept. To replace it instead, move {} aside first",
+                    "a Touch ID key is stored here ({}) for credential '{}', {}. To replace it instead, move {} aside first",
                     &key_hex[..16],
                     kept.label,
+                    kept_key_reason(kept.state),
                     sealed.display()
                 )
             };
@@ -3183,14 +3256,16 @@ async fn add_touchid_key_cmd(
         },
     };
     if !json_output {
-        ui::say("  Creating this Mac's Touch ID key: one touch now, then the recovery phrase approves adding it.");
+        ui::say("  Creating this Mac's Touch ID key: one touch now, then a passkey or the recovery phrase approves adding it.");
     }
     // KEYDECL: the key's own declaration, signed by the key with one Touch ID
-    // touch, made before the phrase is asked for so a refused prompt records
+    // touch, made before the approval is asked for so a refused prompt records
     // nothing. Its adder names this device and the same rank, so it counts.
     let declaration = sign_object_named(config_dir, obj.clone(), verifier)?;
-    let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, verifier)?;
-    require_phrase_signed(ps.store(), &signed)?;
+    // Approved by a passkey (a security key, the phone, an assertion) or the
+    // phrase; never the owner key in a file (`tunlion_access::may_add`).
+    let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: true }, verifier)?;
+    require_may_add(ps, &signed, CredKind::Passkey)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     ps.insert_signed(&declaration).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(config_dir, counter_upd)?;
@@ -4819,6 +4894,49 @@ mod tests {
         added.public
     }
 
+    /// `owner add` on a device whose owner key is kept but not live says why:
+    /// a removal of its device is for good, a freeze counts again once lifted.
+    #[test]
+    fn a_kept_owner_key_refusal_tells_a_removal_from_a_freeze() {
+        let refusal = |dir: &TempDir, ps: &mut PersistentAccessStore, phrase: &RecoveryPhrase, dev: DeviceKey| {
+            match add_local_owner_device_key(&dir.0, ps, "again", dev, |_ps, obj| Ok((sign_phrase(phrase, obj), None))) {
+                Ok(_) => panic!("a kept key was replaced"),
+                Err(e) => format!("{e:#}"),
+            }
+        };
+        // Frozen with a passkey: the phrase may lift that freeze.
+        let dir = TempDir::new("kept-frozen");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (pk_kp, pk_pub) = gen_p256();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Passkey, key: PublicKey { alg: Alg::P256, key: pk_pub.to_vec() }, label: "phone".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        let mut sign_pk = touchid_signer(&pk_kp);
+        let freeze = crate::touchid::signed_object_with(&pk_pub, Object::Freeze { device: dev }, &OwnerVerifier::tunlion(), &mut sign_pk).unwrap();
+        ps.insert_signed(&freeze).unwrap();
+        let e = refusal(&dir, &mut ps, &phrase, dev);
+        assert!(e.contains("counts again once the freeze is lifted"), "{e}");
+        // Removed: for good, and never "once the freeze is lifted".
+        let dir = TempDir::new("kept-removed");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: dev })).unwrap();
+        let e = refusal(&dir, &mut ps, &phrase, dev);
+        assert!(e.contains("removed for good") && !e.contains("counts again"), "{e}");
+        // Frozen with the phrase: never lifted either.
+        let dir = TempDir::new("kept-frozen-final");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: dev })).unwrap();
+        let e = refusal(&dir, &mut ps, &phrase, dev);
+        assert!(e.contains("never lifted") && !e.contains("counts again"), "{e}");
+    }
+
     /// `owner remove` offers the keys the removed key added, and lists the
     /// freezes and device removals that lift with the keys it does not keep:
     /// a kept key's, and a key another adder also added, are not listed.
@@ -5703,7 +5821,7 @@ mod tests {
         // With the phrase piped in, the same run signs and records nothing new
         // by itself, as before.
         let auth = OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() };
-        assert!(local_add_needs_phrase(&auth).is_ok());
+        assert!(local_passkey_add_signer(&auth).is_ok());
     }
 
     fn cred_summary(
@@ -6008,22 +6126,77 @@ mod tests {
         assert!(touchid_key_offerable(&creds, &dev, &public));
     }
 
-    /// Creating a key here is a credential add: the phrase is what approves it,
-    /// and the other ways of signing are refused before anything is created.
+    /// A passkey approves adding another passkey here exactly as every
+    /// device's engine and store accept it (one rule,
+    /// `tunlion_access::may_add`); the owner key in a file approves owner keys
+    /// only, and the store refuses what the CLI refuses.
     #[test]
-    fn adding_the_touchid_key_needs_the_phrase() {
-        assert!(local_add_needs_phrase(&OwnerAuthArgs::default()).is_ok());
-        assert!(local_add_needs_phrase(&OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() }).is_ok());
-        for (owner_device, assertion, challenge) in [(true, false, false), (false, true, false), (false, false, true)] {
+    fn a_passkey_approves_adding_a_passkey_as_every_verifier_accepts() {
+        let dir = TempDir::new("passkey-adds-passkey");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let verifier = OwnerVerifier::tunlion();
+        let p256 = |public: &[u8; 33]| PublicKey { alg: Alg::P256, key: public.to_vec() };
+        let live = |ps: &PersistentAccessStore, key: &PublicKey| {
+            collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs()).iter().any(|c| c.key == *key && c.live)
+        };
+        // The first passkey: approved by the phrase, declared by itself.
+        let (a_kp, a_pub) = gen_p256();
+        let a_add = touchid_credential(&a_pub, "first", dev);
+        ps.insert_signed(&sign_phrase(&phrase, a_add.clone())).unwrap();
+        let mut sign_a = touchid_signer(&a_kp);
+        ps.insert_signed(&crate::touchid::signed_object_with(&a_pub, a_add, &verifier, &mut sign_a).unwrap()).unwrap();
+        assert!(live(&ps, &p256(&a_pub)));
+        // The second passkey, approved by the first.
+        let (n_kp, n_pub) = gen_p256();
+        let n_add = touchid_credential(&n_pub, "second", dev);
+        let by_a = crate::touchid::signed_object_with(&a_pub, n_add.clone(), &verifier, &mut sign_a).unwrap();
+        assert!(require_may_add(&ps, &by_a, CredKind::Passkey).is_ok(), "the CLI refuses a passkey add every verifier accepts");
+        ps.insert_signed(&by_a).unwrap();
+        let mut sign_n = touchid_signer(&n_kp);
+        ps.insert_signed(&crate::touchid::signed_object_with(&n_pub, n_add, &verifier, &mut sign_n).unwrap()).unwrap();
+        assert!(live(&ps, &p256(&n_pub)), "the engine does not count the passkey a passkey added");
+        // The owner key in a file adds owner keys, never a passkey.
+        let (ok_kp, ok_pub) = gen_ed();
+        let ok_add = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(ok_pub), label: "file".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, ok_add.clone())).unwrap();
+        let by_ok = |obj: Object| Signed::sign(obj, PublicKey::ed25519(ok_pub), |m| ok_kp.sign(m).as_ref().to_vec());
+        ps.insert_signed(&by_ok(ok_add)).unwrap();
+        assert!(live(&ps, &PublicKey::ed25519(ok_pub)));
+        let (_t_kp, t_pub) = gen_p256();
+        let passkey_by_ok = by_ok(touchid_credential(&t_pub, "third", dev));
+        assert!(require_may_add(&ps, &passkey_by_ok, CredKind::Passkey).is_err(), "an owner key approved a passkey");
+        assert!(ps.insert_signed(&passkey_by_ok).is_err(), "the store took a passkey an owner key added");
+        let (_d_kp, d_pub) = gen_ed();
+        let device_by_ok = by_ok(Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(d_pub), label: "d".into(), held_on: Some(dev) },
+        });
+        assert!(require_may_add(&ps, &device_by_ok, CredKind::Device).is_ok(), "an owner key may add an owner key");
+        // A signer that is not live approves nothing.
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: p256(&a_pub), keep: vec![] })).unwrap();
+        let (_u_kp, u_pub) = gen_p256();
+        let by_removed = crate::touchid::signed_object_with(&a_pub, touchid_credential(&u_pub, "u", dev), &verifier, &mut sign_a).unwrap();
+        assert!(require_may_add(&ps, &by_removed, CredKind::Passkey).is_err(), "a removed passkey approved an add");
+    }
+
+    /// Creating a key here is a credential add: a signer that may add a
+    /// passkey approves it (a passkey or the phrase), and the owner key in a
+    /// file is refused before anything is created.
+    #[test]
+    fn adding_the_touchid_key_takes_a_signer_that_may_add_a_passkey() {
+        assert!(local_passkey_add_signer(&OwnerAuthArgs::default()).is_ok());
+        assert!(local_passkey_add_signer(&OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() }).is_ok());
+        for (assertion, challenge) in [(true, false), (false, true)] {
             let auth = OwnerAuthArgs {
-                owner_device,
                 assertion_file: assertion.then(|| PathBuf::from("a.json")),
                 challenge,
                 ..OwnerAuthArgs::default()
             };
-            let e = local_add_needs_phrase(&auth).unwrap_err();
-            assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
+            assert!(local_passkey_add_signer(&auth).is_ok(), "a passkey may approve a passkey");
         }
+        let e = local_passkey_add_signer(&OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() }).unwrap_err();
+        assert!(e.to_string().contains("needs a passkey or the recovery phrase"), "{e}");
     }
 
     #[test]

@@ -19,6 +19,8 @@ hash-count = []
 [dependencies]
 ring = "0.17"
 sha2 = "0.11.0"
+# The access rules: who may add a credential is the engine's one rule.
+tunlion-access = { path = "../tunlion-access", version = "0.1.0" }
 
 [dev-dependencies]
 serde_json = "1.0.150"

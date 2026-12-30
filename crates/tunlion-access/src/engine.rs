@@ -214,6 +214,17 @@ pub enum DeclState {
     NeedsOwn,
 }
 
+/// ADD: whether a signer of rank `signer` may add a credential of rank
+/// `declared`. The one rule for who adds a credential (section 4, "Adding and
+/// removing"): a signer of at least its rank, so a passkey adds passkeys and
+/// owner keys and an owner key adds owner keys only; rank 3 is the genesis
+/// alone, never added. The engine admits declarations by it, the store takes
+/// `CredAdd` objects by it, and the CLI refuses a signer by it, so a verifier
+/// never accepts what the signer refuses (or the reverse).
+pub fn may_add(signer: u8, declared: u8) -> bool {
+    (1..=2).contains(&declared) && signer >= declared
+}
+
 fn cred(s: &Signer) -> Option<&Id> {
     match s {
         Signer::Credential(c) => Some(c),
@@ -300,7 +311,7 @@ impl<'a> Engine<'a> {
     /// A credential's rank and holder come from its DECLARATIONS (its genesis
     /// and each `CredAdd` of its key; the bridge sets the rank from the
     /// declared kind). A declaration is admitted only when its signer's rank
-    /// is at least the rank it declares; rank 3 is only the genesis.
+    /// may add the rank it declares ([`may_add`]); rank 3 is only the genesis.
     fn ranks(&mut self) {
         let mut decls: Vec<Decl> = Vec::new();
         for o in &self.objs {
@@ -330,10 +341,10 @@ impl<'a> Engine<'a> {
             grew = false;
             for d in &decls {
                 let Some(s) = &d.signer else { continue };
-                if !(1..=2).contains(&d.rank) || self.r3.contains(&d.key) || admitted.contains(d) {
+                if self.r3.contains(&d.key) || admitted.contains(d) {
                     continue;
                 }
-                if stat.get(s).copied().unwrap_or(0) >= d.rank {
+                if may_add(stat.get(s).copied().unwrap_or(0), d.rank) {
                     let r = stat.entry(d.key.clone()).or_default();
                     *r = (*r).max(d.rank);
                     admitted.push(d.clone());
@@ -656,6 +667,12 @@ impl<'a> Engine<'a> {
 
     pub fn is_frozen(&self, d: &str) -> bool {
         self.frozen.contains(d)
+    }
+
+    /// Removed: a `Remove` of `d` counts, at any rank. A removal is never
+    /// lifted (no unfreeze names it).
+    pub fn is_removed(&self, d: &str) -> bool {
+        self.removed.contains(d)
     }
 
     /// Cut for good: frozen with the phrase (nothing lifts that), or removed

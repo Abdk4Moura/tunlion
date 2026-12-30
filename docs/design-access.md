@@ -214,7 +214,13 @@ owner keys rank 1.
 
 - **Genesis.** Always the phrase. It is never removed and never added again.
 - **Adding and removing.** A credential is added only by a signer of at least
-  its rank, so the primary-device key adds passkeys and owner keys.
+  its rank, so the primary-device key (any passkey) adds passkeys and owner
+  keys, and an owner key adds owner keys only. One rule decides this
+  (`tunlion_access::may_add`): the engine admits declarations by it, every
+  device's store takes `Credential` adds by it, and the CLI refuses a signer by
+  it. A passkey a passkey added is that passkey's: a freeze or removal it
+  signs holds through a passkey's freeze of its adder's device, as any two
+  rank-2 keys' freezes do, until the phrase cuts the adder (section 5).
   **Only the phrase removes a rank-2 key** (a lost phone's passkey, or the
   primary key of a stolen Mac: that is recovery); rank 2 or 3 removes a rank-1
   key; a rank-1 key may add rank-1 keys but never remove one.
@@ -252,9 +258,10 @@ the phrase, and the phrase and the other passkeys cannot be touched.
 **The primary-device key on macOS.** The Mac's key is a P-256 key in the
 Secure Enclave, created and used by a small helper installed beside the CLI. It
 is a passkey like any other: rank 2, held on that Mac, no protocol change.
-`tunlion owner add --passkey` with no key on macOS creates it (one phrase entry,
-because adding a credential is a credential add) and records the key's own
-declaration with one touch. After that, every routine owner action on that Mac
+`tunlion owner add --passkey` with no key on macOS creates it (approved by a
+passkey you hold, or the phrase when you hold none, because adding a
+credential is a credential add; never by the owner key in a file) and records
+the key's own declaration with one touch. After that, every routine owner action on that Mac
 asks "Confirm with Touch ID? [Y/n]" before the owner key and the phrase.
 
 `tunlion setup` at a terminal on such a Mac makes it in the same ceremony,
@@ -960,8 +967,9 @@ shell into servers.
 10:20  Your phone: Face ID → Freeze work-macbook-pro, with "revoke the join keys
        created on it" ticked → its sessions close everywhere; anything it added,
        and any key the thief added through its key, stops counting for routine
-       work. A spite freeze the thief signed with the Mac's key still holds,
-       because two rank-2 keys freezing each other both hold.
+       work. A spite freeze the thief signed with the Mac's key, or with a
+       passkey it added through that key, still holds, because two rank-2 keys
+       freezing each other both hold.
 10:25  The phrase settles it: Freeze work-macbook-pro with the phrase → every
        freeze, removal and key the thief signed with the Mac's key lapses, for
        good.
