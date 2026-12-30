@@ -1,0 +1,23 @@
+[package]
+name = "masque-proto"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+h3 = "0.0.9"
+h3-quinn = { version = "0.0.12", features = ["datagram"] }
+h3-datagram = "0.0.3"
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+zeroize = "1.8"
+x509-parser = "0.16"
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+http = "1"
+anyhow = "1"
+tunlion-access = { path = "/var/tmp/masque/tree/crates/tunlion-access" }
+filament-overlay = { package = "tunlion-overlay", path = "/var/tmp/masque/tree/crates/filament-overlay" }
