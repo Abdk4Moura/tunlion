@@ -636,3 +636,18 @@ it.
 5. New: the measurements above are datagram goodput, not TCP through a tunnel.
    If the owner wants the TCP figure, it needs a TUN, so root or a host that
    allows user namespaces.
+
+### 14.9 rustls version
+
+The prototype now pins rustls `=0.23.46`, the version in the workspace lock.
+Before this it resolved 0.23.49, and with that version the tunlion test
+`hybrid_kx::tests::the_server_provider_falls_back_to_x25519_without_a_retry`
+failed (3 groups offered where it expects 2). CI on `work/fresh-mesh` passes
+the same test with 0.23.46. So the newer rustls offers one more key-exchange
+group than the product's server provider assumes, and the test is doing its
+job as a guard; moving the workspace to a newer rustls will need that test
+and the hybrid-only rule looked at together. The measurements in 14.4 to 14.7
+and the 17 checks of 14.1 ran on a build with 0.23.49. After the pin, all 22
+unit tests pass and the loopback checks pass 17 of 17 in the three key
+exchange modes; the namespace measurements were not rerun, and the
+`ring` AES-GCM path they exercise is the same.

@@ -9,7 +9,7 @@ quinn = { version = "0.11.9", default-features = false, features = ["runtime-tok
 h3 = "0.0.9"
 h3-quinn = { version = "0.0.12", features = ["datagram"] }
 h3-datagram = "0.0.3"
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }
 ring = "0.17"
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
