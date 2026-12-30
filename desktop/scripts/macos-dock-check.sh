@@ -119,7 +119,7 @@ n=$(printf '%s' "$fg" | grep -c . || true)
 [ "$n" -eq 1 ] || bad "1: $n Foreground tunlion apps (Dock tiles), want exactly 1"
 [ "$(printf '%s' "$fg" | cut -f2 | head -1)" = "$main_id" ] || bad "1: the Dock app is '$(printf '%s' "$fg" | cut -f2)', want $main_id"
 [ "$(printf '%s' "$fg" | cut -f5 | head -1)" = "$app/Contents/MacOS/tunlion-popover" ] || bad "1: the Dock app runs '$(printf '%s' "$fg" | cut -f5)', want the window from the main bundle"
-! awk -F'\t' -v t="$tray_id" '$1 == "Foreground" && $2 == t' "$work/1.txt" | grep -q . || bad "1: the tray helper is a Dock app"
+! awk -F'\t' -v t="$tray_id" '$1 == "Foreground" && $2 == t {f = 1} END {exit !f}' "$work/1.txt" || bad "1: the tray helper is a Dock app"
 echo "| opened | Dock apps: $n | $(printf '%s' "$fg" | cut -f2,4 | tr '\t' ' ') |" >> "$summary"
 
 # 2. The login item now runs this copy.
@@ -182,7 +182,7 @@ sleep 6
 echo "== 5. the window from the helper (the old layout)"
 apps | tee "$work/5.txt"
 kill "$op" 2>/dev/null || true
-awk -F'\t' -v t="$tray_id" '$1 == "Foreground" && $2 == t' "$work/5.txt" | grep -q . \
+awk -F'\t' -v t="$tray_id" '$1 == "Foreground" && $2 == t {f = 1} END {exit !f}' "$work/5.txt" \
   || bad "5: the window run from the tray helper did not show as a Foreground app of $tray_id: this check cannot see the two-icon defect"
 
 rm -rf "$work"
