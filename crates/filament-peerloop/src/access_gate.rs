@@ -832,20 +832,19 @@ pub fn authenticated_key(resolved: bool, bound: bool, device: Option<DeviceKey>)
 /// May this device route all of `cidr` through `via`, the device that
 /// advertised it? A route grant on `via` from this device must contain it.
 /// Pure over a store snapshot.
-pub fn route_via_in(
+pub fn route_rank_in(
     store: &Store,
     local: &LocalState,
     self_key: &DeviceKey,
     via: &DeviceKey,
     cidr: &str,
     clock_now: u64,
-) -> bool {
-    let Ok(norm) = filament_cap::capability::normalize_cidr(cidr) else { return false };
-    let Ok(prefix) = norm.parse::<tunlion_access::Prefix>() else { return false };
-    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return false };
+) -> u8 {
+    let Some(prefix) = crate::mesh::route::parse_prefix(cidr) else { return 0 };
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return 0 };
     let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = b.engine(now);
-    engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
+    engine.route_prefix_rank(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
 /// What the overlay gives a peer that announces itself: the one answer to "is
@@ -903,25 +902,19 @@ pub fn peer_overlay(host: &dyn HostServices, cache: &SharedAccessStore, peer: Op
     }
 }
 
-/// [`route_via_in`] against the store this device holds. No store or no
-/// authenticated key for `via`: not allowed.
-pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option<DeviceKey>, cidr: &str) -> bool {
-    routes_via(host, cache, via, &[cidr.to_string()]).ok().and_then(|g| g.first().copied()).unwrap_or(false)
-}
-
-/// [`route_via`] for every prefix a peer advertises, in ONE wait for the
+/// [`route_rank_in`] for every prefix a peer advertises, in ONE wait for the
 /// store (at most `DECISION_WAIT`), so an announce of N prefixes never holds
 /// the caller N times over. `Err(StoreBusy)` when the store was not free:
 /// that is no answer, and the caller keeps the routes it has installed (an
 /// empty list would withdraw them, an exit route included). An unreadable
 /// store grants nothing.
-pub fn routes_via(
+pub fn route_ranks_via(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     via: Option<DeviceKey>,
     cidrs: &[String],
-) -> std::result::Result<Vec<bool>, StoreBusy> {
-    let none = || vec![false; cidrs.len()];
+) -> std::result::Result<Vec<u8>, StoreBusy> {
+    let none = || vec![0; cidrs.len()];
     let (Some(via), Some(self_key)) = (via, host.device_pubkey_bytes()) else { return Ok(none()) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
@@ -931,11 +924,11 @@ pub fn routes_via(
     if let Some(snap) = cache.decision_snapshot(&dir) {
         return Ok(cidrs
             .iter()
-            .map(|c| route_via_in(&snap.store, &snap.local, &self_key, &via, c, now))
+            .map(|c| route_rank_in(&snap.store, &snap.local, &self_key, &via, c, now))
             .collect());
     }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(cidrs.iter().map(|c| route_via_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
+        Ok(cidrs.iter().map(|c| route_rank_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
     }) {
         Ok(granted) => Ok(granted),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
@@ -2193,7 +2186,7 @@ mod tests {
         let (me, peer) = (m.me, m.peer);
         let local = LocalState { last_heard: now(), ..LocalState::default() };
         // `me` installs routes `peer` advertises.
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), 0, "no grant, no route");
         m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(me),
@@ -2201,13 +2194,13 @@ mod tests {
             target: Target::Device(peer),
             until: None,
         }));
-        assert!(route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()));
-        assert!(route_via_in(&m.store, &local, &me, &peer, " 10.66.0.9/24", now()), "host bits are masked");
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "0.0.0.0/0", now()), "never wider than the grant");
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "192.168.1.0/24", now()));
-        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.66.0.0/24", now()), "one direction per grant");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), 3, "the phrase signed it");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, " 10.66.0.9/24", now()), 3, "host bits are masked");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "0.0.0.0/0", now()), 0, "never wider than the grant");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "192.168.1.0/24", now()), 0);
+        assert_eq!(route_rank_in(&m.store, &local, &peer, &me, "10.66.0.0/24", now()), 0, "one direction per grant");
         m.owner(Object::Freeze { device: peer });
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "a frozen router carries nothing");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), 0, "a frozen router carries nothing");
     }
 
     #[test]
@@ -2260,7 +2253,7 @@ mod tests {
             decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), 0),
             Verdict::refused(Reason::FailClosed)
         );
-        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.0.0.0/8", 0));
+        assert_eq!(route_rank_in(&m.store, &local, &peer, &me, "10.0.0.0/8", 0), 0);
         // The same ask with a trusted clock is allowed.
         assert!(decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), now()).allowed);
     }

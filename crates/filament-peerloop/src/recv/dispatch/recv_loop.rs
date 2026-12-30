@@ -412,6 +412,30 @@ pub(super) struct SignalingHeal {
     pub(super) reconnect_task: Option<tokio::task::JoinHandle<anyhow::Result<filament_signal::Client>>>,
 }
 
+/// A verified peer's advertised prefixes (from its signed announce) and the
+/// set installed for them now.
+#[cfg(feature = "mesh")]
+pub(super) struct RouteClaim {
+    /// The advertiser's device key (its announce key).
+    pub(super) via: [u8; 32],
+    /// Its name, for what the person reads.
+    pub(super) who: String,
+    pub(super) advertised: Vec<String>,
+    pub(super) transport: Arc<dyn filament_transport::net::Transport>,
+    pub(super) applied: Vec<String>,
+}
+
+/// The inputs a route decision depends on besides the claim itself: the
+/// access store's revision, this device's own networks, and the half-minute
+/// (a grant's end passes without a new revision).
+#[cfg(feature = "mesh")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RouteBasis {
+    pub(super) revision: u64,
+    pub(super) connected: Vec<tunlion_access::Prefix>,
+    pub(super) epoch: u64,
+}
+
 /// The L3 overlay: the tunnel, the announces seen, and its status.
 pub(super) struct MeshState {
     pub(super) l3: Option<Arc<dyn MeshTunnel>>,
@@ -430,6 +454,14 @@ pub(super) struct MeshState {
     /// when it announced (`l3_rejudge`).
     #[cfg(feature = "mesh")]
     pub(super) l3_rejudged: HashMap<String, u64>,
+    /// Each verified peer's advertised prefixes and what was installed for
+    /// them, judged again whenever the grants or this device's own networks
+    /// change (`l3_route_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_claims: HashMap<String, RouteClaim>,
+    /// What the claims were last judged against.
+    #[cfg(feature = "mesh")]
+    pub(super) l3_route_basis: Option<RouteBasis>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     /// The last ready status, so a repaired endpoint restores its mode and

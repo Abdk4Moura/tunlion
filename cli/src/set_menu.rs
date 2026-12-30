@@ -38,7 +38,6 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
             "wireguard",
             "auto-proxy",
             "advertise-routes",
-            "accept-routes",
             "route-snat",
             "network.transports",
             "network.lan-skip",

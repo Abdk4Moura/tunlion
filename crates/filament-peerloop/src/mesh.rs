@@ -19,7 +19,7 @@ use filament_overlay::Announce;
 use filament_transport::net::Transport;
 
 pub mod route;
-pub use route::{RouteAcceptance, RoutePolicy, accept_advertised};
+pub use route::{RouteAcceptance, RouteFacts, RouteRefusal, accept_advertised, decide_route};
 
 /// The TUN interface name the daemon creates for the overlay.
 pub const IFNAME: &str = "tunlion0";
@@ -283,43 +283,6 @@ pub fn sanitize_host(name: &str) -> String {
         })
         .collect();
     s.trim_matches('-').to_string()
-}
-
-/// Which advertised prefixes may actually be installed from one peer.
-///
-/// TWO GATES, both required, and they answer different questions:
-///
-/// - `accept_routes` is the RECEIVER's decision: "do I take routes from this
-///   device at all". Off by default, per peer.
-/// - `authorized` is the OWNER's decision, carried by a signed CAP_ROUTE grant
-///   naming that exact prefix as its resource.
-///
-/// Requiring both is not belt-and-braces. The grant says the owner designated
-/// this device to carry this prefix; accept-routes says this machine wants to
-/// route through it. A device can be legitimately granted a prefix that a given
-/// peer still has no business sending its traffic through, and a peer can want
-/// routes from a device the owner never authorized. Neither implies the other.
-///
-/// A verified signature on the advertisement is a THIRD, prior condition handled
-/// by the caller (`Announce::verify_routes`): it establishes who said it, which
-/// is what makes asking these two questions meaningful at all.
-pub fn installable_routes<F>(
-    advertised: &[String],
-    accept_routes: bool,
-    authorized: F,
-) -> Vec<String>
-where
-    F: Fn(&str) -> bool,
-{
-    if !accept_routes {
-        // Cheap and total: no grant can override the receiver declining.
-        return Vec::new();
-    }
-    advertised
-        .iter()
-        .filter(|c| authorized(c))
-        .cloned()
-        .collect()
 }
 
 /// One accepted overlay connection, however the host provides it: a kernel

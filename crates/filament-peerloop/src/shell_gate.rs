@@ -499,13 +499,13 @@ mod tests {
         let host = rig.host();
         let cache = crate::access_store::SharedAccessStore::new();
         let cidrs: Vec<String> = (0..8).map(|i| format!("10.{i}.0.0/24")).collect();
-        let free = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
-        assert_eq!(free, Ok(vec![false; 8]), "no route grant: none granted");
+        let free = crate::access_gate::route_ranks_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
+        assert_eq!(free, Ok(vec![0; 8]), "no route grant: none granted");
         let held = hold_lock(&rig);
         let at = std::time::Instant::now();
-        let busy = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
+        let busy = crate::access_gate::route_ranks_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
         let took = at.elapsed();
-        assert_eq!(busy, Ok(vec![false; 8]), "the snapshot answers for all eight");
+        assert_eq!(busy, Ok(vec![0; 8]), "the snapshot answers for all eight");
         assert!(took < std::time::Duration::from_secs(1), "no wait for all eight: {took:?}");
         drop(held);
     }

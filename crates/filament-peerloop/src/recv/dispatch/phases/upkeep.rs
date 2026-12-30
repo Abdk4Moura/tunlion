@@ -1278,6 +1278,52 @@ impl RecvLoop<'_> {
         }
         #[cfg(feature = "mesh")]
         self.l3_rejudge().await;
+        #[cfg(feature = "mesh")]
+        self.l3_route_rejudge().await;
+    }
+
+    /// Subnet routes follow the owner's grants and this device's own networks
+    /// while the router stays linked: a grant made, revoked or ended, or a
+    /// move onto a network a route overlaps, changes what is installed now,
+    /// not at the next announce (which a linked router never sends). Judged
+    /// from the published store snapshot only, so the loop never waits for
+    /// the store; with no snapshot it judges on a later tick. The decision is
+    /// [`crate::mesh::decide_route`]'s, the one an announce gets.
+    #[cfg(feature = "mesh")]
+    async fn l3_route_rejudge(&mut self) {
+        let Some(l3) = self.mesh.l3.clone() else { return };
+        if self.mesh.l3_claims.is_empty() {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else { return };
+        let dir = self.host.config_dir();
+        let Some(snap) = self.reads.access_cache.decision_snapshot(&dir) else { return };
+        let now = self.host.now_secs();
+        let connected = crate::mesh::route::connected_prefixes();
+        let basis = crate::recv::dispatch::recv_loop::RouteBasis { revision: snap.revision, connected, epoch: now / 30 };
+        if self.mesh.l3_route_basis.as_ref() == Some(&basis) {
+            return;
+        }
+        let verified = &self.mesh.l3_verified;
+        self.mesh.l3_claims.retain(|pid, _| verified.contains_key(pid));
+        let mut changed = Vec::new();
+        for (pid, claim) in self.mesh.l3_claims.iter_mut() {
+            let ranks: Vec<u8> = claim
+                .advertised
+                .iter()
+                .map(|c| crate::access_gate::route_rank_in(&snap.store, &snap.local, &self_key, &claim.via, c, now))
+                .collect();
+            let acceptance = crate::mesh::accept_advertised(&claim.advertised, &ranks, &basis.connected);
+            if acceptance.accepted != claim.applied {
+                let before = std::mem::replace(&mut claim.applied, acceptance.accepted.clone());
+                changed.push((pid.clone(), claim.transport.clone(), claim.who.clone(), before, acceptance));
+            }
+        }
+        self.mesh.l3_route_basis = Some(basis);
+        for (pid, transport, who, before, acceptance) in changed {
+            l3.set_peer_subnets(&pid, &transport, &acceptance.accepted).await;
+            super::store_done::say_route_acceptance(self.log.as_ref(), &who, &before, &acceptance);
+        }
     }
 
     /// An announce seen from a device that was no member then is judged again

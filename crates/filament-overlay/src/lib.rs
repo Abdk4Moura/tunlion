@@ -519,7 +519,8 @@ pub struct Announce {
     /// this, now, on this link".
     ///
     /// Being signed is NOT authorization. It proves who said it; whether to
-    /// install it is a CAP_ROUTE decision plus the receiver's accept-routes.
+    /// install it is the receiver's: an owner-signed route grant covering it
+    /// (`filament_peerloop::mesh::route::decide_route`).
     pub routes: Vec<String>,
     /// Signature over `routes_message`. `None` from a peer that advertises none.
     pub routes_sig: Option<[u8; 64]>,
@@ -604,7 +605,7 @@ impl Announce {
     /// safe reading of each.
     ///
     /// PROVES AUTHORSHIP, NOT PERMISSION. The caller must still check CAP_ROUTE
-    /// for every prefix and the receiver's own accept-routes.
+    /// for every prefix: an owner-signed route grant (`decide_route`).
     pub fn verify_routes(&self, cb: &[u8]) -> Vec<String> {
         if self.routes.is_empty() {
             return Vec::new();

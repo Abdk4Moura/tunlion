@@ -54,6 +54,8 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref l3_verified,
+                #[cfg(feature = "mesh")]
+                ref l3_claims,
                 ref mut l3_status_json,
                 ..
             },
@@ -357,6 +359,17 @@ impl RecvLoop<'_> {
                     if let (Some(o), Some(m)) = (state.as_object_mut(), l3.as_ref()) {
                         o.insert("access".into(), m.access_report());
                         o.insert("datagrams".into(), m.datagram_report());
+                    }
+                    // What each verified peer advertises (its signed
+                    // announce) and what of it is installed here: the
+                    // devices view shows a router's networks from this.
+                    #[cfg(feature = "mesh")]
+                    if let Some(o) = state.as_object_mut() {
+                        let routes: Vec<Value> = l3_claims
+                            .values()
+                            .map(|c| json!({ "key": hex::encode(c.via), "advertised": c.advertised, "installed": c.applied }))
+                            .collect();
+                        o.insert("routes".into(), Value::Array(routes));
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;
                 } else if matches!(&req.kind, ReqKind::ReloadExpose) {

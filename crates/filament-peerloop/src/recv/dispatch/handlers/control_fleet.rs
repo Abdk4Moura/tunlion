@@ -1286,6 +1286,7 @@ impl RecvLoop<'_> {
                                 );
                                 priority_lane.write("l3-announce check", move || {
                                     let paired = crate::recv::fleet::secret_is_pairing(&host.pairings(), link_secret.as_deref());
+                                    let connected = crate::mesh::route::connected_prefixes();
                                     let outcome = announce_store_check(AnnounceCheck {
                                         store: &store,
                                         identity: &identity,
@@ -1297,6 +1298,7 @@ impl RecvLoop<'_> {
                                         idev,
                                         paired,
                                         advertised: &advertised,
+                                        connected: &connected,
                                     });
                                     StoreDone::L3AnnounceChecked(L3AnnounceChecked {
                                         pid: pid2,
@@ -1411,11 +1413,14 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
     /// that pairing, not by the access store.
     pub(in crate::recv::dispatch) paired: bool,
     pub(in crate::recv::dispatch) advertised: &'a [String],
+    /// The networks this device is directly connected to, read where the
+    /// check runs (`mesh::route::connected_prefixes`).
+    pub(in crate::recv::dispatch) connected: &'a [tunlion_access::Prefix],
 }
 
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
-    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
+    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised, connected } = check;
     // ONE notion of "one of ours", of its kind: an owner's device may have an
     // overlay route; a member that joined with a group key is a member (no
     // refusal) and has none; a link that proves nothing else (no pair secret)
@@ -1477,32 +1482,17 @@ pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) 
             }
         }
     }
-    let accept = host
-        .settings_get_str_for("accept-routes", Some(who))
-        .map(|v| v == "on" || v == "true")
-        .unwrap_or(false);
     // Every prefix in ONE wait for the store. A busy store is no answer:
     // the routes installed stay as they are, and the next announce decides.
-    let grants = match crate::access_gate::routes_via(host.as_ref(), access_cache, idev, advertised) {
-        Ok(g) => g,
+    // No receiver setting takes part: the owner's grant is the proof a
+    // prefix claim lacks (`mesh::route`).
+    let ranks = match crate::access_gate::route_ranks_via(host.as_ref(), access_cache, idev, advertised) {
+        Ok(r) => r,
         Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
     };
-    let granted = |cidr: &str| advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr);
-    let RouteAcceptance {
-        accepted,
-        declined,
-    } = accept_advertised(
-        advertised,
-        RoutePolicy {
-            accept_routes: accept,
-            granted: &granted,
-        },
-    );
     L3AnnounceOutcome::Proceed {
-        accepted,
-        declined,
-        accept,
-        advertised_len: advertised.len(),
+        acceptance: accept_advertised(advertised, &ranks, connected),
+        advertised: advertised.to_vec(),
     }
 }
 

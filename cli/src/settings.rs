@@ -170,10 +170,14 @@ pub fn registry() -> &'static [Setting] {
             daemon: false,
             help: "Allow-list (closed set): only these interfaces or subnets are eligible. Complements avoid; setting either replaces the membership config.",
         },
-        // Subnet routing. Two settings because advertising and accepting are
-        // different trust decisions made by different people: the router's owner
-        // decides what to offer, and each peer's owner decides whether to believe
-        // it. Collapsing them into one flag would make believing automatic.
+        // Subnet routing. The router says what it can reach; nothing on the
+        // receiving side is a setting. A prefix is a claim no key proves, so
+        // what makes a device install it is the owner's signed grant
+        // (`tunlion grant phone route:192.168.1.0/24 --on studio`), decided in
+        // filament_peerloop::mesh::route. There is no `accept-routes`: the
+        // grant names this device, the prefix and the router, which says more
+        // than any per-device switch could, and the same owner key that could
+        // abuse a route grant already holds every other grant.
         Setting {
             key: "advertise-routes",
             aliases: &["advertise"],
@@ -183,7 +187,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
+            help: "CIDRs this machine can reach and offers to carry for peers (a subnet router). A device uses one only once the owner grants it a route through this device (tunlion grant, verb route:CIDR).",
         },
         Setting {
             key: "route-snat",
@@ -215,23 +219,6 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "Carry overlay traffic to DIRECT peers over kernel WireGuard instead of QUIC datagrams. Linux only, needs wireguard-tools and CAP_NET_ADMIN; falls back to the QUIC path per peer when unavailable.",
-        },
-        Setting {
-            key: "accept-routes",
-            aliases: &["accept"],
-            store: "accept-routes",
-            kind: Kind::Bool,
-            // DEFAULT OFF, and this is the security property, not a preference.
-            // An overlay ADDRESS is self-certifying: it derives from the peer's
-            // key, so an announce proves it. A PREFIX does not derive from any
-            // key, so "I can reach 10.0.0.0/24" is an unbacked claim, and any
-            // peer could otherwise claim to be the path to your bank. Off until
-            // a human says otherwise, per device.
-            default: "off",
-            scope: ScopeKind::GlobalOrPeer,
-            env: None,
-            daemon: true,
-            help: "Install subnet routes advertised by a device. OFF by default: a prefix is a claim about what someone can reach, and unlike an overlay address it is not provable from their key. Scope it per device with --peer.",
         },
         Setting {
             key: "auto-extract",

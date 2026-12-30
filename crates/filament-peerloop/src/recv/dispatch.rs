@@ -12,7 +12,7 @@ use crate::limits::MAX_ATTEMPTS;
 #[cfg(feature = "mesh")]
 use crate::mesh::{
     accept_advertised, advertised_prefixes, host_overlay_mode, l3_mode_word, sanitize_host,
-    L3Mode, L3Status, OverlayPreference, RouteAcceptance, RoutePolicy, IFNAME,
+    L3Mode, L3Status, OverlayPreference, RouteAcceptance, IFNAME,
 };
 use crate::present::{Ask, Presentation};
 use crate::recv::ceremony::{Ceremony, Inbound as PakeInbound};
@@ -1758,6 +1758,10 @@ async fn recv_run(
             l3_route: Default::default(),
             #[cfg(feature = "mesh")]
             l3_rejudged: HashMap::new(),
+            #[cfg(feature = "mesh")]
+            l3_claims: HashMap::new(),
+            #[cfg(feature = "mesh")]
+            l3_route_basis: None,
             #[cfg(feature = "mesh")]
             l3_status,
             #[cfg(feature = "mesh")]

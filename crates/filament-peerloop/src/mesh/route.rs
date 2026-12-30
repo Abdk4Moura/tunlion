@@ -1,69 +1,397 @@
-//! Pure subnet-route acceptance, not signature verification or installation.
+//! The one decision about a subnet route a peer advertised: install it on this
+//! device, through that peer, or refuse it and say why.
 //!
-//! The caller supplies host snapshots and applies the full result, including an
-//! empty withdrawal. Packet endpoints, OS routes and their lifetime stay outside
-//! this module. This extraction does not repair replay or route-table teardown.
+//! A prefix is a claim about what someone can reach. Unlike an overlay address
+//! it does not derive from the advertiser's key, so the advertisement alone
+//! proves nothing, however well it is signed. What proves it is the OWNER: a
+//! grant `route:<cidr>` on the router, for this device, signed with an owner
+//! credential ([`tunlion_access::Engine::route_prefix_rank`]). The router's own
+//! device signature does not count, because it is the claimant. No grant, no
+//! route; there is no receiver-side setting that adds or removes trust.
+//!
+//! Two guardrails stand even with a grant:
+//! - an EXIT route (`0.0.0.0/0` or `::/0`) captures everything this device
+//!   sends, so it needs a grant signed at rank 2 or more (a passkey or Touch
+//!   ID, or the phrase), never the rank-1 owner key held in a file;
+//! - a route that overlaps a network this device is directly connected to (its
+//!   own LAN, the overlay itself) or a reserved range (loopback, link-local,
+//!   multicast) is refused: equal or more specific, it would send traffic meant
+//!   for the printer next to you through a remote router (a hijack of the local
+//!   network); less specific, it makes the addresses both networks use
+//!   ambiguous, so half of it silently does not work. An exit route is exempt:
+//!   it is the least specific route there is, every connected route beats it,
+//!   and `exit_route` carves the private ranges out of it.
+//!
+//! The caller verifies the announce and its channel binding first
+//! (`Announce::verify_routes`), and applies the result as a full restatement:
+//! an empty `accepted` is a withdrawal.
 
-/// Host-resolved inputs to the receiver-consent and route-grant gates.
-pub struct RoutePolicy<'a> {
-    /// Receiver's per-peer consent; no grant overrides false.
-    pub accept_routes: bool,
-    /// Does a route grant on the advertising device, from this device,
-    /// contain this prefix? The access engine's answer
-    /// ([`crate::access_gate::route_via`]).
-    pub granted: &'a dyn Fn(&str) -> bool,
+use tunlion_access::Prefix;
+
+/// Why a prefix is not installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteRefusal {
+    /// Not a prefix (`ADDRESS/LENGTH` with the length in range).
+    Malformed,
+    /// No live owner-signed grant `route:<cidr>` on the router, for this
+    /// device, contains it.
+    NotGranted,
+    /// An exit route whose best grant is signed below rank 2.
+    ExitBelowRank2 { rank: u8 },
+    /// It overlaps this network, which this device is directly connected to.
+    OverlapsConnected(Prefix),
+    /// It overlaps a range that is never routed (loopback, link-local,
+    /// multicast, the unspecified or limited-broadcast address).
+    Reserved(Prefix),
+}
+
+impl RouteRefusal {
+    /// What the person reads: the prefix, the router, and why.
+    pub fn words(&self, cidr: &str, via: &str) -> String {
+        match self {
+            RouteRefusal::Malformed => format!("route '{cidr}' from {via} refused: it is not a prefix"),
+            RouteRefusal::NotGranted => format!(
+                "route {cidr} via {via} not installed: no owner grant of route:{cidr} on {via} names this device"
+            ),
+            RouteRefusal::ExitBelowRank2 { rank } => format!(
+                "exit route {cidr} via {via} refused: its grant is signed at rank {rank}, and an exit route needs a passkey, Touch ID or the recovery phrase (rank 2)"
+            ),
+            RouteRefusal::OverlapsConnected(net) => format!(
+                "route {cidr} via {via} refused: it overlaps {net}, a network this device is on, so it would send traffic for this device's own network through {via}"
+            ),
+            RouteRefusal::Reserved(net) => {
+                format!("route {cidr} via {via} refused: it overlaps {net}, which is never routed")
+            }
+        }
+    }
+
+    /// Worth telling the person, rather than only the debug log: an ungranted
+    /// prefix is the normal state of every advertisement nobody asked for.
+    pub fn is_notable(&self) -> bool {
+        !matches!(self, RouteRefusal::NotGranted)
+    }
+}
+
+/// The facts the decision needs besides the prefix, all read by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteFacts<'a> {
+    /// The highest rank of the owner credentials signing a live route grant
+    /// on the router, for this device, that contains the prefix; 0 for none
+    /// ([`tunlion_access::Engine::route_prefix_rank`]).
+    pub rank: u8,
+    /// The networks this device is directly connected to: its interfaces'
+    /// subnets, both families, the overlay's own included.
+    pub connected: &'a [Prefix],
+}
+
+/// Is this prefix a default route, the one an exit node offers?
+pub fn is_exit(p: &Prefix) -> bool {
+    p.len == 0
+}
+
+/// Do two prefixes share any address? Family-aware.
+pub fn overlaps(a: &Prefix, b: &Prefix) -> bool {
+    a.contains(b.addr) || b.contains(a.addr)
+}
+
+/// `cidr` as the network it names (host bits cleared), or `None`.
+pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
+    let norm = filament_cap::capability::normalize_cidr(cidr).ok()?;
+    norm.parse().ok()
+}
+
+/// THE decision: install `cidr` via the peer that advertised it, or refuse.
+/// Nothing else decides whether a subnet route is installed.
+pub fn decide_route(cidr: &str, facts: &RouteFacts<'_>) -> Result<Prefix, RouteRefusal> {
+    let p = parse_prefix(cidr).ok_or(RouteRefusal::Malformed)?;
+    if facts.rank == 0 {
+        return Err(RouteRefusal::NotGranted);
+    }
+    if is_exit(&p) {
+        if facts.rank < 2 {
+            return Err(RouteRefusal::ExitBelowRank2 { rank: facts.rank });
+        }
+        return Ok(p);
+    }
+    if let Some(net) = tunlion_access::net::special_prefixes().iter().find(|r| overlaps(&p, r)) {
+        return Err(RouteRefusal::Reserved(*net));
+    }
+    if let Some(net) = facts.connected.iter().find(|c| overlaps(&p, c)) {
+        return Err(RouteRefusal::OverlapsConnected(*net));
+    }
+    Ok(p)
+}
+
+/// The networks this host is directly connected to: every interface's
+/// subnet, both families, as network prefixes (host bits cleared), the
+/// overlay's own and loopback's included. A subnet route that overlaps one
+/// is refused (`mesh::route::decide_route`). Enumerated live.
+#[cfg(unix)]
+pub fn connected_prefixes() -> Vec<Prefix> {
+    fn len_of(mask: &[u8]) -> u8 {
+        mask.iter().map(|b| b.count_ones() as u8).sum()
+    }
+    let mut out: Vec<Prefix> = Vec::new();
+    // SAFETY: getifaddrs hands back a linked list we only read and then free
+    // with freeifaddrs; every pointer is checked for null before use.
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut p = ifap;
+        while !p.is_null() {
+            let ifa = &*p;
+            if !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() {
+                let found = match i32::from((*ifa.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let a = (*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr.to_ne_bytes();
+                        let m = (*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr.to_ne_bytes();
+                        Some((std::net::IpAddr::V4(std::net::Ipv4Addr::from(a)), len_of(&m)))
+                    }
+                    libc::AF_INET6 => {
+                        let a = (*(ifa.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr;
+                        let m = (*(ifa.ifa_netmask as *const libc::sockaddr_in6)).sin6_addr.s6_addr;
+                        Some((std::net::IpAddr::V6(std::net::Ipv6Addr::from(a)), len_of(&m)))
+                    }
+                    _ => None,
+                };
+                if let Some(n) = found.and_then(|(a, l)| parse_prefix(&format!("{a}/{l}"))) {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+            p = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+/// Without enumeration nothing is known to be connected: the reserved
+/// ranges are still refused, and so is every route without a grant.
+#[cfg(not(unix))]
+pub fn connected_prefixes() -> Vec<Prefix> {
+    Vec::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteAcceptance {
-    /// Accepted strings, unchanged and in advertisement order. Empty is a
-    /// withdrawal: the caller must still restate the peer's subnet set.
+    /// The prefixes to install, normalized, each once, in advertisement order.
+    /// Empty is a withdrawal: the caller still restates the peer's set.
     pub accepted: Vec<String>,
-    /// Always `advertised.len() - accepted.len()` (duplicates count).
-    pub declined: usize,
+    /// Every advertised prefix not installed, with why.
+    pub refused: Vec<(String, RouteRefusal)>,
 }
 
-/// Apply receiver consent AND a route grant. Nothing else installs a route.
-///
-/// The caller must first verify the base announce/channel binding, refuse
-/// revoked/expired peers, accept its fresh sequence, and complete identity and
-/// transport admission. `advertised` must be the output of
-/// `filament_overlay::Announce::verify_routes` for that same announce/binding.
-pub fn accept_advertised(advertised: &[String], policy: RoutePolicy<'_>) -> RouteAcceptance {
-    let accepted = super::installable_routes(advertised, policy.accept_routes, policy.granted);
-    RouteAcceptance {
-        declined: advertised.len() - accepted.len(),
-        accepted,
+/// [`decide_route`] for every prefix one peer advertised. `ranks[i]` is the
+/// owner rank behind `advertised[i]` (a missing rank is 0: not granted).
+pub fn accept_advertised(advertised: &[String], ranks: &[u8], connected: &[Prefix]) -> RouteAcceptance {
+    let mut out = RouteAcceptance { accepted: Vec::new(), refused: Vec::new() };
+    for (i, cidr) in advertised.iter().enumerate() {
+        let rank = ranks.get(i).copied().unwrap_or(0);
+        match decide_route(cidr, &RouteFacts { rank, connected }) {
+            Ok(p) => {
+                let s = p.to_string();
+                if !out.accepted.contains(&s) {
+                    out.accepted.push(s);
+                }
+            }
+            Err(why) => out.refused.push((cidr.clone(), why)),
+        }
     }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(|s| (*s).to_string()).collect()
+    fn pf(s: &str) -> Prefix {
+        s.parse().unwrap()
+    }
+
+    /// An independent oracle: prefixes as closed integer ranges, written
+    /// without `Prefix::contains`, so the guard below compares two
+    /// implementations rather than one with itself.
+    fn range(cidr: &str) -> Option<(bool, u128, u128, u8)> {
+        let (a, l) = cidr.split_once('/')?;
+        let ip: IpAddr = a.trim().parse().ok()?;
+        let len: u32 = l.trim().parse().ok()?;
+        let (v6, bits, width) = match ip {
+            IpAddr::V4(x) => (false, u128::from(u32::from(x)), 32u32),
+            IpAddr::V6(x) => (true, u128::from(x), 128u32),
+        };
+        if len > width {
+            return None;
+        }
+        let free = width - len;
+        let host = if free == 128 { u128::MAX } else { (1u128 << free) - 1 };
+        let lo = bits & !host;
+        Some((v6, lo, lo | host, len as u8))
+    }
+
+    fn oracle_overlap(a: &str, b: &str) -> bool {
+        match (range(a), range(b)) {
+            (Some((fa, la, ha, _)), Some((fb, lb, hb, _))) => fa == fb && la <= hb && lb <= ha,
+            _ => false,
+        }
+    }
+
+    const RESERVED: [&str; 9] = [
+        "127.0.0.0/8",
+        "::1/128",
+        "0.0.0.0/32",
+        "::/128",
+        "169.254.0.0/16",
+        "fe80::/10",
+        "224.0.0.0/4",
+        "ff00::/8",
+        "255.255.255.255/32",
+    ];
+
+    /// What the decision must be, stated from the rules alone.
+    fn oracle(cidr: &str, rank: u8, connected: &[&str]) -> Result<(), &'static str> {
+        let Some((_, _, _, len)) = range(cidr) else { return Err("malformed") };
+        if rank == 0 {
+            return Err("not granted");
+        }
+        if len == 0 {
+            return if rank >= 2 { Ok(()) } else { Err("exit below rank 2") };
+        }
+        if RESERVED.iter().any(|r| oracle_overlap(cidr, r)) {
+            return Err("reserved");
+        }
+        if connected.iter().any(|c| oracle_overlap(cidr, c)) {
+            return Err("overlaps connected");
+        }
+        Ok(())
+    }
+
+    fn kind(r: &Result<Prefix, RouteRefusal>) -> Result<(), &'static str> {
+        match r {
+            Ok(_) => Ok(()),
+            Err(RouteRefusal::Malformed) => Err("malformed"),
+            Err(RouteRefusal::NotGranted) => Err("not granted"),
+            Err(RouteRefusal::ExitBelowRank2 { .. }) => Err("exit below rank 2"),
+            Err(RouteRefusal::Reserved(_)) => Err("reserved"),
+            Err(RouteRefusal::OverlapsConnected(_)) => Err("overlaps connected"),
+        }
+    }
+
+    /// THE GUARD: every prefix shape x every rank x every connected set, the
+    /// decision equals the rules. Install exactly when there is an owner
+    /// grant, an exit route only at rank 2 or more, and a non-exit route only
+    /// when it touches neither this device's own networks nor a reserved range.
+    #[test]
+    fn the_decision_is_the_rules_for_every_combination() {
+        let prefixes = [
+            // the LAN behind the router, and shapes around it
+            "192.168.1.0/24",
+            "192.168.1.5/24",
+            "192.168.1.128/25",
+            "192.168.1.7/32",
+            "192.168.0.0/16",
+            "192.168.2.0/24",
+            "10.66.0.0/24",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            // exits
+            "0.0.0.0/0",
+            "::/0",
+            // IPv6
+            "fd00:1::/64",
+            "fd00:2::/48",
+            "2001:db8::/32",
+            // reserved
+            "127.0.0.0/8",
+            "169.254.1.0/24",
+            "224.0.0.0/8",
+            "fe80::/64",
+            "ff02::/16",
+            // malformed
+            "",
+            "192.168.1.0",
+            "192.168.1.0/33",
+            "::/129",
+            "nonsense/8",
+            "192.168.1.0/-1",
+        ];
+        let connected_sets: [&[&str]; 5] = [
+            &[],
+            &["192.168.1.0/24"],
+            &["192.168.1.0/24", "fd00:1::/64"],
+            &["10.66.0.0/16", "198.18.0.0/15"],
+            &["192.168.1.128/26"],
+        ];
+        let mut cases = 0;
+        let mut installed = 0;
+        for cidr in prefixes {
+            for rank in 0..=3u8 {
+                for set in connected_sets {
+                    let connected: Vec<Prefix> = set.iter().map(|c| pf(c)).collect();
+                    let got = decide_route(cidr, &RouteFacts { rank, connected: &connected });
+                    let want = oracle(cidr, rank, set);
+                    assert_eq!(kind(&got), want, "{cidr} rank {rank} connected {set:?}");
+                    cases += 1;
+                    installed += usize::from(got.is_ok());
+                }
+            }
+        }
+        assert_eq!(cases, 27 * 4 * 5);
+        assert!(installed > 0 && installed < cases, "both answers occur ({installed} of {cases})");
     }
 
     #[test]
-    fn consent_and_a_grant_are_both_needed() {
-        let advertised = strings(&["10.66.0.0/24", "192.168.1.0/24"]);
-        let granted = |c: &str| c == "10.66.0.0/24";
-        let r = accept_advertised(&advertised, RoutePolicy { accept_routes: true, granted: &granted });
-        assert_eq!(r.accepted, strings(&["10.66.0.0/24"]));
-        assert_eq!(r.declined, 1);
-        let r = accept_advertised(&advertised, RoutePolicy { accept_routes: false, granted: &granted });
-        assert!(r.accepted.is_empty(), "no consent, no route, whatever is granted");
+    fn no_grant_no_route_whatever_else_holds() {
+        for cidr in ["192.168.1.0/24", "0.0.0.0/0", "::/0", "10.0.0.0/8"] {
+            assert_eq!(decide_route(cidr, &RouteFacts { rank: 0, connected: &[] }), Err(RouteRefusal::NotGranted), "{cidr}");
+        }
     }
 
-    /// An enrolment ceiling (here `route:10.0.0.0/8`, as an invitation once
-    /// carried) is not an input: with no route grant nothing is installed.
     #[test]
-    fn no_route_grant_installs_nothing_whatever_a_ceiling_said() {
-        let advertised = strings(&["10.1.0.0/16", "10.0.0.0/8"]);
-        let never = |_: &str| false;
-        let r = accept_advertised(&advertised, RoutePolicy { accept_routes: true, granted: &never });
-        assert!(r.accepted.is_empty());
-        assert_eq!(r.declined, 2);
+    fn an_exit_route_needs_rank_two() {
+        let f = |rank| decide_route("0.0.0.0/0", &RouteFacts { rank, connected: &[pf("192.168.1.0/24")] });
+        assert_eq!(f(1), Err(RouteRefusal::ExitBelowRank2 { rank: 1 }), "the owner key in a file is not enough");
+        assert_eq!(f(2), Ok(pf("0.0.0.0/0")), "a passkey or Touch ID is");
+        assert_eq!(f(3), Ok(pf("0.0.0.0/0")), "so is the phrase");
+        assert_eq!(decide_route("::/0", &RouteFacts { rank: 1, connected: &[] }), Err(RouteRefusal::ExitBelowRank2 { rank: 1 }));
+    }
+
+    /// The laptop on 192.168.1.0/24 at home must not send its own LAN through
+    /// the studio router, however the owner granted it.
+    #[test]
+    fn a_route_over_this_devices_own_network_is_refused() {
+        let lan = [pf("192.168.1.0/24")];
+        for cidr in ["192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16"] {
+            assert_eq!(
+                decide_route(cidr, &RouteFacts { rank: 3, connected: &lan }),
+                Err(RouteRefusal::OverlapsConnected(lan[0])),
+                "{cidr}"
+            );
+        }
+        assert!(decide_route("192.168.2.0/24", &RouteFacts { rank: 1, connected: &lan }).is_ok(), "a neighbour is fine");
+        let words = RouteRefusal::OverlapsConnected(lan[0]).words("192.168.1.0/24", "studio");
+        assert!(words.contains("192.168.1.0/24") && words.contains("studio") && words.contains("this device's own network"), "{words}");
+    }
+
+    #[test]
+    fn acceptance_restates_the_whole_set_once_each_normalized() {
+        let adv: Vec<String> = ["192.168.1.5/24", "192.168.1.0/24", "10.66.0.0/24", "0.0.0.0/0", "bad"].iter().map(|s| s.to_string()).collect();
+        let r = accept_advertised(&adv, &[1, 1, 0, 1], &[]);
+        assert_eq!(r.accepted, vec!["192.168.1.0/24".to_string()]);
+        assert_eq!(
+            r.refused,
+            vec![
+                ("10.66.0.0/24".to_string(), RouteRefusal::NotGranted),
+                ("0.0.0.0/0".to_string(), RouteRefusal::ExitBelowRank2 { rank: 1 }),
+                ("bad".to_string(), RouteRefusal::Malformed),
+            ]
+        );
+        assert!(accept_advertised(&[], &[], &[]).accepted.is_empty(), "nothing advertised is a withdrawal");
     }
 }

@@ -292,12 +292,6 @@ impl HostServices for CoreHost {
     }
 
     fn settings_get_str_for(&self, key: &str, peer: Option<&str>) -> Option<String> {
-        if self.vpn.active() && key == "accept-routes" {
-            // The route capability in the signed ceiling still gates which
-            // prefixes are installed; the VPN accepts routes so an exit node
-            // chosen in the app takes effect without a link restart.
-            return Some("true".to_string());
-        }
         self.settings.setting(key, peer)
     }
 
