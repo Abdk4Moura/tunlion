@@ -500,7 +500,7 @@ Superseded files are not kept as results.
 
 Two measured sets exist. **The first set (a bench whose CONNECT-IP sender did
 more work per packet than its quinn sender) is superseded for the comparison
-of the two modes** and is kept only in the commit history. The second set
+of the two modes** and is kept in `results/first-set-superseded/` for the record. The second set
 below is the one to read: one sender function for both modes (one allocation
 and one copy per packet, `send_datagram_wait`, the same 2 header bytes on the
 wire), one run per invocation, counters read around every run.
