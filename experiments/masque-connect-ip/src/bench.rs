@@ -242,20 +242,49 @@ struct Result1 {
     diag: String,
 }
 
-/// loss = 1 - unique received / sent, over the same run; the sender had handed every
-/// datagram to the socket (its buffer is empty) before the receiver was asked.
-fn flood_result(line: &str, sent: u64, c_err: (u64, u64, u64), s_err: (u64, u64, u64), conn: &quinn::Connection) -> Result1 {
-    let (unique, nanos, bytes) = (kv(line, "unique"), kv(line, "nanos"), kv(line, "bytes"));
-    let st = conn.stats();
-    Result1 {
-        mbit: if nanos == 0 { 0.0 } else { bytes as f64 * 8.0 / nanos as f64 * 1e3 },
-        loss_pct: 100.0 * (1.0 - unique as f64 / sent as f64),
-        diag: format!(
-            "{{\"sent\":{sent},\"unique\":{unique},\"dup\":{},\"stale\":{},\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"cwnd\":{},\"lost_packets\":{},\"congestion_events\":{},\"rtt_ms\":{:.2}}}",
-            kv(line, "dup"), kv(line, "stale"), c_err.1, s_err.1, c_err.2, s_err.2,
-            st.path.cwnd, st.path.lost_packets, st.path.congestion_events, st.path.rtt.as_secs_f64() * 1e3
-        ),
-    }
+/// This process's CPU time in ms (user + system), from /proc/self/stat; ticks are 10 ms.
+pub fn cpu_ms() -> u64 {
+    let t = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let rest = t.rsplit(')').next().unwrap_or("");
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let g = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    (g(11) + g(12)) * 10
+}
+
+/// Counters that do not reset between runs are reported as the change over this run.
+struct Before {
+    err: (u64, u64, u64),
+    srv_err: (u64, u64, u64),
+    cpu: u64,
+    srv_cpu: u64,
+    lost: u64,
+    ce: u64,
+}
+
+async fn before(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection) -> Result<Before> {
+    let st = data.stats();
+    Ok(Before {
+        err: udp_errors(),
+        srv_err: server_udp(c, ctl).await?,
+        cpu: cpu_ms(),
+        srv_cpu: kv(&c.ctl(ctl, "cpu").await?, "ms"),
+        lost: st.path.lost_packets,
+        ce: st.path.congestion_events,
+    })
+}
+
+/// The run's diagnostics as JSON: the same fields for every phase and mode.
+async fn after(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b: &Before, extra: &str) -> Result<String> {
+    let (e, se) = (sub(udp_errors(), b.err), sub(server_udp(c, ctl).await?, b.srv_err));
+    let st = data.stats();
+    let q = c.ctl(ctl, "qstats").await?;
+    Ok(format!(
+        "{{{extra}\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{},\"client_udp_sndbuf_errors\":{},\"server_udp_sndbuf_errors\":{},\"lost_packets\":{},\"congestion_events\":{},\"cwnd_end\":{},\"rtt_ms\":{:.2},\"client_cpu_ms\":{},\"server_cpu_ms\":{},\"client_udp_tx_datagrams\":{},\"client_udp_tx_ios\":{},\"server_udp_rx_datagrams\":{},\"server_udp_rx_ios\":{},\"server_lost_packets\":{}}}",
+        e.1, se.1, e.2, se.2,
+        st.path.lost_packets - b.lost, st.path.congestion_events - b.ce, st.path.cwnd, st.path.rtt.as_secs_f64() * 1e3,
+        cpu_ms() - b.cpu, kv(&c.ctl(ctl, "cpu").await?, "ms") - b.srv_cpu,
+        st.udp_tx.datagrams, st.udp_tx.ios, kv(&q, "rx_datagrams"), kv(&q, "rx_ios"), kv(&q, "lost")
+    ))
 }
 
 /// UDP error counters of the server's namespace, over the control stream.
@@ -268,191 +297,243 @@ fn sub(a: (u64, u64, u64), b: (u64, u64, u64)) -> (u64, u64, u64) {
     (a.0 - b.0, a.1 - b.1, a.2 - b.2)
 }
 
-pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
+/// A fresh endpoint, socket and control connection: no run shares congestion state
+/// or socket buffers with another.
+async fn fresh(server: &str) -> Result<(Client, quinn::Connection)> {
     let c = Client::new(server.parse()?)?;
     let ctl = c.connect("bench").await?;
-    let mut json = vec![format!("\"mode\":\"{mode}\""), format!("\"packet_bytes\":{PKT}"), format!("\"run_seconds\":{}", RUN.as_secs())];
+    Ok((c, ctl))
+}
+
+async fn stream_run(server: &str) -> Result<(f64, String)> {
+    let (c, ctl) = fresh(server).await?;
+    let data = c.connect("bench").await?; // the server's newest connection is the one measured
+    let b = before(&c, &ctl, &data).await?;
+    let (mut tx, mut rx) = data.open_bi().await?;
+    tx.write_all(b"U").await?;
+    let chunk = vec![0u8; 65536];
+    let end = Instant::now() + RUN;
+    while Instant::now() < end {
+        tx.write_all(&chunk).await?;
+    }
+    tx.finish()?;
+    let r = rx.read_to_end(16).await?;
+    let (n, ns) = (u64::from_be_bytes(r[..8].try_into()?), u64::from_be_bytes(r[8..16].try_into()?));
+    let mbit = n as f64 * 8.0 / ns as f64 * 1e3;
+    Ok((mbit, after(&c, &ctl, &data, &b, &format!("\"mbit\":{mbit:.1},")).await?))
+}
+
+async fn quinn_flood_run(server: &str, epoch: u64) -> Result<Result1> {
+    let (c, ctl) = fresh(server).await?;
+    let data = c.connect("bench").await?;
+    let cap = data.datagram_send_buffer_space();
+    let b = before(&c, &ctl, &data).await?;
+    c.ctl(&ctl, &format!("flood reset {epoch}")).await?;
+    let end = Instant::now() + RUN;
+    let mut seq = 0u64;
+    while Instant::now() < end {
+        if data.datagram_send_buffer_space() >= PKT {
+            let mut d = vec![0u8; PKT];
+            d[..8].copy_from_slice(&epoch.to_be_bytes());
+            d[8..16].copy_from_slice(&seq.to_be_bytes());
+            data.send_datagram(Bytes::from(d))?;
+            seq += 1;
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    while data.datagram_send_buffer_space() < cap {
+        tokio::task::yield_now().await; // every datagram is with the socket
+    }
+    finish_flood(&c, &ctl, &data, &b, seq).await
+}
+
+async fn finish_flood(c: &Client, ctl: &quinn::Connection, data: &quinn::Connection, b: &Before, sent: u64) -> Result<Result1> {
+    let line = c.ctl(ctl, "flood").await?;
+    let (unique, nanos, bytes) = (kv(&line, "unique"), kv(&line, "nanos"), kv(&line, "bytes"));
+    let extra = format!("\"sent\":{sent},\"unique\":{unique},\"dup\":{},\"stale\":{},", kv(&line, "dup"), kv(&line, "stale"));
+    Ok(Result1 {
+        mbit: if nanos == 0 { 0.0 } else { bytes as f64 * 8.0 / nanos as f64 * 1e3 },
+        loss_pct: 100.0 * (1.0 - unique as f64 / sent as f64),
+        diag: after(c, ctl, data, b, &extra).await?,
+    })
+}
+
+/// A CONNECT-IP session on a fresh connection: (client, control conn, data conn, datagram header, src, dst).
+async fn cip_open(server: &str) -> Result<(Client, quinn::Connection, quinn::Connection, Vec<u8>, [u8; 16], [u8; 16])> {
+    let (c, ctl) = fresh(server).await?;
+    let hexkey = hex(&c.pubkey);
+    let own: std::net::Ipv6Addr = c.ctl(&ctl, "own").await?.trim().parse()?;
+    let assigned = filament_overlay::addr_from_pubkey(&c.pubkey);
+    c.ctl(&ctl, &format!("client add {hexkey}")).await?;
+    c.ctl(&ctl, &format!("grant {hexkey} port 9")).await?;
+    let conn = c.connect("h3").await?;
+    let (mut driver, mut send_req): (h3::client::Connection<Conn, Bytes>, _) =
+        h3::client::builder().enable_extended_connect(true).enable_datagram(true).build(h3_quinn::Connection::new(conn.clone())).await?;
+    tokio::spawn(async move {
+        let _ = driver.wait_idle().await;
+    });
+    let req = http::Request::builder().method(http::Method::CONNECT).uri("https://proxy/vpn").extension(Protocol::CONNECT_IP).body(())?;
+    let mut stream = send_req.send_request(req).await?;
+    let rsp = stream.recv_response().await?;
+    if rsp.status() != 200 {
+        return Err(anyhow!("CONNECT-IP refused: {}", rsp.status()));
+    }
+    let mut buf = Vec::new();
+    let got = loop {
+        let mut chunk = stream.recv_data().await?.ok_or_else(|| anyhow!("closed before ADDRESS_ASSIGN"))?;
+        while chunk.has_remaining() {
+            let n = chunk.chunk().len();
+            buf.extend_from_slice(chunk.chunk());
+            chunk.advance(n);
+        }
+        if let Some((ty, v, _)) = capsule::next_capsule(&buf) {
+            assert_eq!(ty, capsule::ADDRESS_ASSIGN);
+            break capsule::parse_address_list(v).ok_or_else(|| anyhow!("bad assign"))?;
+        }
+    };
+    if got[0].addr != std::net::IpAddr::V6(assigned) {
+        return Err(anyhow!("assigned {}, expected {assigned}", got[0].addr));
+    }
+    // HTTP Datagram framing (RFC 9297) is a varint and a context ID.
+    let mut hdr = Vec::new();
+    capsule::put_varint(&mut hdr, stream.id().into_inner() / 4);
+    hdr.push(0);
+    // the send half stays open for the life of the connection: closing it ends the session
+    let (s, mut r) = stream.split();
+    tokio::spawn(async move {
+        let _keep = (s, send_req); // h3 closes the connection when the last request handle goes
+        while let Ok(Some(_)) = r.recv_data().await {}
+        std::future::pending::<()>().await
+    });
+    Ok((c, ctl, conn, hdr, assigned.octets(), own.octets()))
+}
+
+fn udp_packet(src: [u8; 16], dst: [u8; 16], epoch: u64, seq: u64) -> Vec<u8> {
+    let mut p = vec![0u8; PKT];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&((PKT - 40) as u16).to_be_bytes());
+    p[6] = 17;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&src);
+    p[24..40].copy_from_slice(&dst);
+    p[40..42].copy_from_slice(&40000u16.to_be_bytes());
+    p[42..44].copy_from_slice(&9u16.to_be_bytes());
+    p[44..46].copy_from_slice(&((PKT - 40) as u16).to_be_bytes());
+    p[48..56].copy_from_slice(&epoch.to_be_bytes());
+    p[56..64].copy_from_slice(&seq.to_be_bytes());
+    p
+}
+
+async fn cip_flood_run(server: &str, epoch: u64) -> Result<Result1> {
+    let (c, ctl, conn, hdr, src, dst) = cip_open(server).await?;
+    let cap = conn.datagram_send_buffer_space();
+    let b = before(&c, &ctl, &conn).await?;
+    c.ctl(&ctl, &format!("flood reset {epoch}")).await?;
+    let end = Instant::now() + RUN;
+    let mut seq = 0u64;
+    while Instant::now() < end {
+        if conn.datagram_send_buffer_space() >= PKT + hdr.len() {
+            let mut d = hdr.clone();
+            d.extend_from_slice(&udp_packet(src, dst, epoch, seq));
+            conn.send_datagram(Bytes::from(d))?;
+            seq += 1;
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    while conn.datagram_send_buffer_space() < cap {
+        tokio::task::yield_now().await;
+    }
+    finish_flood(&c, &ctl, &conn, &b, seq).await
+}
+
+async fn cip_ping_run(server: &str) -> Result<Vec<f64>> {
+    let (_c, _ctl, conn, hdr, src, dst) = cip_open(server).await?;
     let mut lat = Vec::new();
-    let mut dg_mbit = Vec::new();
-    let mut dg_loss = Vec::new();
-    let mut diag: Vec<String> = Vec::new();
+    for i in 0..PINGS {
+        let mut m = vec![128u8, 0, 0, 0, 0, 1, (i >> 8) as u8, i as u8];
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&(m.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        let cs = csum(&[&pseudo, &m]);
+        m[2..4].copy_from_slice(&cs.to_be_bytes());
+        let mut p = vec![0x60, 0, 0, 0, 0, m.len() as u8, 58, 64];
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p.extend_from_slice(&m);
+        let mut d = hdr.clone();
+        d.extend_from_slice(&p);
+        let t = Instant::now();
+        conn.send_datagram(Bytes::from(d))?;
+        let pl = conn.read_datagram().await?;
+        if pl.get(hdr.len() + 40).copied() != Some(129) {
+            return Err(anyhow!("not an echo reply"));
+        }
+        lat.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(lat)
+}
+
+async fn quinn_ping_run(server: &str) -> Result<Vec<f64>> {
+    let (c, _ctl) = fresh(server).await?;
+    let data = c.connect("bench").await?;
+    let (mut tx, mut rx) = data.open_bi().await?;
+    tx.write_all(b"P").await?;
+    let mut lat = Vec::new();
+    for _ in 0..PINGS {
+        let t = Instant::now();
+        tx.write_all(&[1]).await?;
+        let mut b = [0u8; 1];
+        rx.read_exact(&mut b).await?;
+        lat.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(lat)
+}
+
+/// Every run, in every phase and mode, is on its own connection, endpoint and socket.
+pub async fn run(server: &str, mode: &str, out: &str) -> Result<()> {
+    let mut json = vec![format!("\"mode\":\"{mode}\""), format!("\"packet_bytes\":{PKT}"), format!("\"run_seconds\":{}", RUN.as_secs()), "\"connection_per_run\":true".to_string()];
+    let (mut dg_mbit, mut dg_loss, mut diag) = (Vec::new(), Vec::new(), Vec::new());
+    let lat;
     match mode {
         "quinn" => {
-            let mut stream_mbit = Vec::new();
+            let (mut sm, mut sd) = (Vec::new(), Vec::new());
             for _ in 0..RUNS {
-                let (mut tx, mut rx) = ctl.open_bi().await?;
-                tx.write_all(b"U").await?;
-                let chunk = vec![0u8; 65536];
-                let end = Instant::now() + RUN;
-                while Instant::now() < end {
-                    tx.write_all(&chunk).await?;
-                }
-                tx.finish()?;
-                let r = rx.read_to_end(16).await?;
-                let (n, ns) = (u64::from_be_bytes(r[..8].try_into()?), u64::from_be_bytes(r[8..16].try_into()?));
-                stream_mbit.push(n as f64 * 8.0 / ns as f64 * 1e3);
+                let (m, d) = stream_run(server).await?;
+                sm.push(m);
+                sd.push(d);
             }
-            {
-                let st = ctl.stats();
-                json.push(format!("\"stream_conn_stats\":{{\"cwnd\":{},\"lost_packets\":{},\"congestion_events\":{},\"rtt_ms\":{:.2},\"client_udp_rcvbuf_errors\":{},\"server_udp_rcvbuf_errors\":{}}}", st.path.cwnd, st.path.lost_packets, st.path.congestion_events, st.path.rtt.as_secs_f64() * 1e3, udp_errors().1, server_udp(&c, &ctl).await?.1));
-            }
-            json.push(format!("\"stream_mbit\":{:?}", stream_mbit));
-            json.push(format!("\"stream_mbit_median\":{:.1}", median(&mut stream_mbit)));
-            let cap = ctl.datagram_send_buffer_space();
+            json.push(format!("\"stream_mbit\":{sm:?}"));
+            json.push(format!("\"stream_mbit_median\":{:.1}", median(&mut sm.clone())));
+            json.push(format!("\"stream_runs\":[{}]", sd.join(",")));
             for run in 0..RUNS as u64 {
-                let (e0, s0) = (udp_errors(), server_udp(&c, &ctl).await?);
-                c.ctl(&ctl, &format!("flood reset {}", run + 1)).await?;
-                let end = Instant::now() + RUN;
-                let mut seq = 0u64;
-                while Instant::now() < end {
-                    if ctl.datagram_send_buffer_space() >= PKT {
-                        let mut d = vec![0u8; PKT];
-                        d[..8].copy_from_slice(&(run + 1).to_be_bytes());
-                        d[8..16].copy_from_slice(&seq.to_be_bytes());
-                        ctl.send_datagram(Bytes::from(d))?;
-                        seq += 1;
-                    } else {
-                        tokio::task::yield_now().await;
-                    }
-                }
-                while ctl.datagram_send_buffer_space() < cap {
-                    tokio::task::yield_now().await; // every datagram is with the socket
-                }
-                let line = c.ctl(&ctl, "flood").await?;
-                let r = flood_result(&line, seq, sub(udp_errors(), e0), sub(server_udp(&c, &ctl).await?, s0), &ctl);
+                let r = quinn_flood_run(server, run + 1).await?;
                 dg_mbit.push(r.mbit);
                 dg_loss.push(r.loss_pct);
                 diag.push(r.diag);
             }
-            let (mut tx, mut rx) = ctl.open_bi().await?;
-            tx.write_all(b"P").await?;
-            for _ in 0..PINGS {
-                let t = Instant::now();
-                tx.write_all(&[1]).await?;
-                let mut b = [0u8; 1];
-                rx.read_exact(&mut b).await?;
-                lat.push(t.elapsed().as_secs_f64() * 1e3);
-            }
+            lat = quinn_ping_run(server).await?;
         }
         "connect-ip" => {
-            let hexkey = hex(&c.pubkey);
-            let own: std::net::Ipv6Addr = c.ctl(&ctl, "own").await?.trim().parse()?;
-            let assigned = filament_overlay::addr_from_pubkey(&c.pubkey);
-            c.ctl(&ctl, &format!("client add {hexkey}")).await?;
-            c.ctl(&ctl, &format!("grant {hexkey} port 9")).await?;
-            let conn = c.connect("h3").await?;
-            let (mut driver, mut send_req): (h3::client::Connection<Conn, Bytes>, _) =
-                h3::client::builder().enable_extended_connect(true).enable_datagram(true).build(h3_quinn::Connection::new(conn.clone())).await?;
-            tokio::spawn(async move {
-                let _ = driver.wait_idle().await;
-            });
-            let req = http::Request::builder().method(http::Method::CONNECT).uri("https://proxy/vpn").extension(Protocol::CONNECT_IP).body(())?;
-            let mut stream = send_req.send_request(req).await?;
-            let rsp = stream.recv_response().await?;
-            if rsp.status() != 200 {
-                return Err(anyhow!("CONNECT-IP refused: {}", rsp.status()));
-            }
-            // the first capsule is ADDRESS_ASSIGN
-            let mut buf = Vec::new();
-            let got = loop {
-                let mut chunk = stream.recv_data().await?.ok_or_else(|| anyhow!("closed before ADDRESS_ASSIGN"))?;
-                while chunk.has_remaining() {
-                    let n = chunk.chunk().len();
-                    buf.extend_from_slice(chunk.chunk());
-                    chunk.advance(n);
-                }
-                if let Some((ty, v, _)) = capsule::next_capsule(&buf) {
-                    assert_eq!(ty, capsule::ADDRESS_ASSIGN);
-                    break capsule::parse_address_list(v).ok_or_else(|| anyhow!("bad assign"))?;
-                }
-            };
-            let got = got[0].addr;
-            if got != std::net::IpAddr::V6(assigned) {
-                return Err(anyhow!("assigned {got}, expected {assigned}"));
-            }
-            // HTTP Datagram framing (RFC 9297) is a varint and a context ID; written here
-            // so the client side needs nothing of h3 but the request.
-            let mut hdr = Vec::new();
-            capsule::put_varint(&mut hdr, stream.id().into_inner() / 4);
-            hdr.push(0);
-            // keep reading the request stream so capsules never back up
-            let (_s, mut r) = stream.split();
-            tokio::spawn(async move { while let Ok(Some(_)) = r.recv_data().await {} });
-            let src = assigned.octets();
-            let dst = own.octets();
-            let udp = |epoch: u64, seq: u64| -> Vec<u8> {
-                let mut p = vec![0u8; PKT];
-                p[0] = 0x60;
-                p[4..6].copy_from_slice(&((PKT - 40) as u16).to_be_bytes());
-                p[6] = 17;
-                p[7] = 64;
-                p[8..24].copy_from_slice(&src);
-                p[24..40].copy_from_slice(&dst);
-                p[40..42].copy_from_slice(&40000u16.to_be_bytes());
-                p[42..44].copy_from_slice(&9u16.to_be_bytes());
-                p[44..46].copy_from_slice(&((PKT - 40) as u16).to_be_bytes());
-                p[48..56].copy_from_slice(&epoch.to_be_bytes());
-                p[56..64].copy_from_slice(&seq.to_be_bytes());
-                p
-            };
-            let cap = conn.datagram_send_buffer_space();
             for run in 0..RUNS as u64 {
-                let (e0, s0) = (udp_errors(), server_udp(&c, &ctl).await?);
-                c.ctl(&ctl, &format!("flood reset {}", run + 1)).await?;
-                let end = Instant::now() + RUN;
-                let mut seq = 0u64;
-                while Instant::now() < end {
-                    if conn.datagram_send_buffer_space() >= PKT + hdr.len() {
-                        let mut d = hdr.clone();
-                        d.extend_from_slice(&udp(run + 1, seq));
-                        conn.send_datagram(Bytes::from(d))?;
-                        seq += 1;
-                    } else {
-                        tokio::task::yield_now().await;
-                    }
-                }
-                while conn.datagram_send_buffer_space() < cap {
-                    tokio::task::yield_now().await;
-                }
-                let line = c.ctl(&ctl, "flood").await?;
-                let r = flood_result(&line, seq, sub(udp_errors(), e0), sub(server_udp(&c, &ctl).await?, s0), &conn);
+                let r = cip_flood_run(server, run + 1).await?;
                 dg_mbit.push(r.mbit);
                 dg_loss.push(r.loss_pct);
                 diag.push(r.diag);
             }
-            // ping: ICMPv6 echo to the serving device, one at a time
-            for i in 0..PINGS {
-                let mut m = vec![128u8, 0, 0, 0, 0, 1, (i >> 8) as u8, i as u8];
-                let mut pseudo = Vec::new();
-                pseudo.extend_from_slice(&src);
-                pseudo.extend_from_slice(&dst);
-                pseudo.extend_from_slice(&(m.len() as u32).to_be_bytes());
-                pseudo.extend_from_slice(&[0, 0, 0, 58]);
-                let cs = csum(&[&pseudo, &m]);
-                m[2..4].copy_from_slice(&cs.to_be_bytes());
-                let mut p = vec![0x60, 0, 0, 0, 0, m.len() as u8, 58, 64];
-                p.extend_from_slice(&src);
-                p.extend_from_slice(&dst);
-                p.extend_from_slice(&m);
-                let mut d = hdr.clone();
-                d.extend_from_slice(&p);
-                let t = Instant::now();
-                conn.send_datagram(Bytes::from(d))?;
-                let pl = conn.read_datagram().await?;
-                if pl.get(hdr.len() + 40).copied() != Some(129) {
-                    return Err(anyhow!("not an echo reply"));
-                }
-                lat.push(t.elapsed().as_secs_f64() * 1e3);
-            }
+            lat = cip_ping_run(server).await?;
         }
         other => return Err(anyhow!("mode {other}: quinn or connect-ip")),
     }
-    json.push(format!("\"dgram_mbit\":{:?}", dg_mbit));
+    json.push(format!("\"dgram_mbit\":{dg_mbit:?}"));
     json.push(format!("\"dgram_mbit_median\":{:.1}", median(&mut dg_mbit.clone())));
-    json.push(format!("\"dgram_loss_pct\":{:?}", dg_loss));
+    json.push(format!("\"dgram_loss_pct\":{dg_loss:?}"));
     json.push(format!("\"dgram_runs\":[{}]", diag.join(",")));
     json.push(format!("\"ping_ms_median\":{:.3}", pct(&mut lat.clone(), 0.5)));
-    json.push(format!("\"ping_ms_p99\":{:.3}", pct(&mut lat, 0.99)));
+    json.push(format!("\"ping_ms_p99\":{:.3}", pct(&mut lat.clone(), 0.99)));
     std::fs::write(out, format!("{{{}}}\n", json.join(",")))?;
     println!("{}", std::fs::read_to_string(out)?);
     Ok(())

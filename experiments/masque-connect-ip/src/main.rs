@@ -39,6 +39,7 @@ struct State {
     sessions: Mutex<Vec<(Key, mpsc::UnboundedSender<Msg>)>>,
     ct: Mutex<Conntrack<Key>>,
     flood: Mutex<bench::Flood>,
+    last_conn: Mutex<Option<quinn::Connection>>,
     drain: Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     own: Own,
     own_addr: IpAddr,
@@ -150,6 +151,7 @@ async fn serve(inc: quinn::Incoming, st: Arc<State>) -> Result<()> {
             return Err(e.into());
         }
     };
+    *st.last_conn.lock().unwrap() = Some(conn.clone());
     if conn.handshake_data().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok()).and_then(|d| d.protocol) == Some(b"bench".to_vec()) {
         return bench::serve_bench(conn, st).await;
     }
@@ -383,6 +385,12 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
             }
             Ok(st.flood.lock().unwrap().line())
         }
+        ["cpu"] => Ok(format!("ms={}", bench::cpu_ms())),
+        ["qstats"] => {
+            let c = st.last_conn.lock().unwrap().clone().context("no connection")?;
+            let s = c.stats();
+            Ok(format!("rx_datagrams={} rx_ios={} lost={}", s.udp_rx.datagrams, s.udp_rx.ios, s.path.lost_packets))
+        }
         ["snmp"] => {
             let (i, r, s) = bench::udp_errors();
             Ok(format!("in={i} rcvbuf={r} sndbuf={s}"))
@@ -423,6 +431,7 @@ async fn start(kx: &str, bind: SocketAddr) -> Result<(Arc<State>, quinn::Endpoin
         sessions: Mutex::default(),
         ct: Mutex::default(),
         flood: Mutex::default(),
+        last_conn: Mutex::default(),
         drain: Mutex::default(),
         own: Own { addrs: vec![own_addr], overlays: vec![filament_overlay::prefix_cidr().parse().map_err(|_| anyhow!("prefix"))?], relayed: vec![] },
         own_addr,
