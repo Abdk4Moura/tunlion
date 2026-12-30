@@ -303,6 +303,23 @@ pub struct LanBinding {
     pub device: Option<(String, String)>,
 }
 
+impl LanBinding {
+    /// The device name this LAN reservation stands for, for dedup and for
+    /// waiting on a link in flight, never for identity: a device binding's
+    /// name; a fleet binding's dial target only while the link has verified
+    /// no identity (`identified`). The fleet secret is held by every member,
+    /// so a fleet dial of a device's remembered address is answered by
+    /// whichever member holds that address (an address several machines
+    /// carry, such as a container bridge's): once the link's hello names who
+    /// answered, the dial target says nothing more about it. Pure.
+    pub fn standing_for(&self, identified: bool) -> Option<&str> {
+        if self.device.is_none() && identified {
+            return None;
+        }
+        peer_name_of_binding(&self.name)
+    }
+}
+
 /// Resolve a LAN reservation to the CURRENT store's canonical device name, only
 /// for an exact authenticated DEVICE binding.
 ///
@@ -548,6 +565,35 @@ impl Link {
     pub fn carrier(&self) -> String {
         crate::daemon_ctl::route_label(self.direct, &self.direct_route, Some(net::ROUTE_WEBRTC.to_string()))
     }
+
+    /// The device name its LAN reservation stands for now
+    /// (`LanBinding::standing_for`): a fleet dial's target stops naming the
+    /// link once the link verified who answered.
+    pub fn lan_reservation_name(&self) -> Option<&str> {
+        let identified = self.verified_name.is_some() || self.identity_device_pub.is_some();
+        self.lan_binding.as_ref().and_then(|b| b.standing_for(identified))
+    }
+
+    /// Does this link ride a direct path between the two devices: a QUIC link
+    /// whose route is direct (`direct-quic`, `holepunched`) and whose socket
+    /// is not a relay allocation? A relayed QUIC link (`relay via ...`, the
+    /// relay leg of the direct race) is a QUIC link (`direct` is set) but not
+    /// a direct path, and a LAN route is neither. The one predicate for "this
+    /// link's path is direct": the direct-flap memory counts only such a link.
+    pub fn on_direct_path(&self) -> bool {
+        self.direct
+            && crate::route_kind::RouteKind::is_direct(&self.direct_route)
+            && !self.transport.as_ref().is_some_and(|t| t.relayed())
+    }
+
+    /// Does this link's carrier end itself when the path goes silent? A QUIC
+    /// link does (its idle timeout, `direct::IDLE_TIMEOUT`); a WebRTC data
+    /// channel does not: it ends only on EOF, an error or a write the
+    /// association never acknowledges, so a lost relay allocation or a dead
+    /// ICE pair leaves it open, and silent, for good.
+    pub fn carrier_ends_on_silence(&self) -> bool {
+        self.direct
+    }
 }
 
 pub struct Link {
@@ -743,7 +789,7 @@ impl Link {
         self.verified_name
             .as_deref()
             .or(self.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n)))
-            .or(self.lan_binding.as_ref().and_then(|b| peer_name_of_binding(&b.name)))
+            .or(self.lan_reservation_name())
             .unwrap_or(&self.name)
     }
 
@@ -1658,7 +1704,7 @@ impl Conn {
         if let Some(n) = link.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n)) {
             names.push(n.to_string());
         }
-        if let Some(n) = link.lan_binding.as_ref().and_then(|b| peer_name_of_binding(&b.name)) {
+        if let Some(n) = link.lan_reservation_name() {
             names.push(n.to_string());
         }
         if !link.name.is_empty() {
@@ -1685,7 +1731,7 @@ fn link_mentions_peer(l: &Link, peer: &str) -> bool {
     let name_match = |n: &str| crate::device_name::name_matches(n, peer);
     l.verified_name.as_deref().is_some_and(name_match)
         || l.expected_secret.as_ref().and_then(|(n, _)| peer_name_of_binding(n)).is_some_and(name_match)
-        || l.lan_binding.as_ref().and_then(|b| peer_name_of_binding(&b.name)).is_some_and(name_match)
+        || l.lan_reservation_name().is_some_and(name_match)
         || name_match(&l.name)
         || l.info["name"].as_str().is_some_and(name_match)
         || crate::access_gate::peer_device_key(l)

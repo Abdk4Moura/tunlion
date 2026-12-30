@@ -615,6 +615,159 @@ pub fn flap_keys(device: Option<&[u8; 32]>) -> Vec<String> {
 }
 
 // ============================================================================
+// VERDICT REPAIR: what a link's Suspect or Down verdict does to it. The one
+// decision; `Conn::verdict_repair_for` gathers its inputs, `redial_for_verdict`
+// acts on it, and the upkeep sweep asks it whether Down retires a link.
+// ============================================================================
+
+/// What one link's verdict does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictRepair {
+    /// Nothing: the link stays and nothing is dialled for it.
+    Keep,
+    /// The link stays, and a direct candidate is built beside it (the upgrade
+    /// probe): a proven replacement or the transport ending removes it.
+    BuildDirectBeside,
+    /// The sid's leave was deferred while its link flowed: the deferred-leave
+    /// reaper completes that departure (the peer-left handler), not a redial.
+    ReapDeferredLeave,
+    /// The link is retired, and redialled over its binding when `redial`.
+    Retire { redial: bool },
+}
+
+/// The facts [`verdict_repair`] decides on, read for one link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerdictRepairObs {
+    /// The registry's verdict for the link's current generation.
+    pub verdict: liveness::Liveness,
+    /// The link's transport has ended (closed, or latched dead).
+    pub transport_ended: bool,
+    /// The carrier ends itself when the path goes silent
+    /// (`Link::carrier_ends_on_silence`: QUIC's idle timeout; a WebRTC data
+    /// channel never does).
+    pub carrier_ends_on_silence: bool,
+    /// The link holds a device binding it can be redialled over.
+    pub bound: bool,
+    /// The sid's leave was deferred while the link still flowed.
+    pub deferred_leave: bool,
+    /// The sid already left signaling: it is never redialled.
+    pub sid_departed: bool,
+}
+
+/// What a link's verdict does to it. Pure.
+///
+/// Suspect builds a direct candidate beside a bound link and keeps it.
+///
+/// Down keeps a link only while something bounded will still end or replace
+/// it: an open transport whose carrier ends itself on silence (a QUIC link's
+/// idle timeout retires it within `IDLE_TIMEOUT`, and a direct candidate is
+/// built beside it meanwhile), or an unbound link, whose return roster and
+/// warm-hold events own. A bound link on a carrier that never ends on silence
+/// (WebRTC) is retired and redialled at Down: a candidate for direct beside it
+/// is no repair where direct cannot work (an endpoint-dependent NAT, a
+/// firewall dropping inbound UDP, a device in its direct-flap cooldown), and
+/// nothing else would ever end it (the owner's Mac and build-1, 2026-12-30:
+/// both ends on a silent TURN link for seven minutes). The redial races
+/// direct first, then rebuilds over WebRTC, as any dial does. An ended
+/// transport is retired.
+pub fn verdict_repair(o: VerdictRepairObs) -> VerdictRepair {
+    use liveness::Liveness;
+    match o.verdict {
+        Liveness::Suspect if o.bound => VerdictRepair::BuildDirectBeside,
+        Liveness::Down => {
+            let kept = !o.transport_ended && (!o.bound || o.carrier_ends_on_silence);
+            if kept {
+                if o.bound {
+                    VerdictRepair::BuildDirectBeside
+                } else {
+                    VerdictRepair::Keep
+                }
+            } else if o.deferred_leave {
+                VerdictRepair::ReapDeferredLeave
+            } else {
+                VerdictRepair::Retire { redial: o.bound && !o.sid_departed }
+            }
+        }
+        _ => VerdictRepair::Keep,
+    }
+}
+
+#[cfg(test)]
+mod verdict_repair_guard {
+    use super::*;
+    use liveness::Liveness;
+
+    /// Every input of the decision, every value: the rules hold over the
+    /// whole space, not over the cases someone thought of.
+    fn every_obs() -> Vec<VerdictRepairObs> {
+        let verdicts = [Liveness::Dialing, Liveness::Proving, Liveness::Up { rtt_ms: 5 }, Liveness::Suspect, Liveness::Down];
+        let mut out = Vec::new();
+        for verdict in verdicts {
+            for bits in 0u8..32 {
+                let b = |i: u8| bits & (1 << i) != 0;
+                out.push(VerdictRepairObs {
+                    verdict,
+                    transport_ended: b(0),
+                    carrier_ends_on_silence: b(1),
+                    bound: b(2),
+                    deferred_leave: b(3),
+                    sid_departed: b(4),
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_down_link_is_never_left_where_nothing_bounded_ends_or_replaces_it() {
+        let all = every_obs();
+        assert_eq!(all.len(), 5 * 32);
+        for o in all {
+            let r = verdict_repair(o);
+            let down = o.verdict == Liveness::Down;
+            // Only Suspect and Down act; an answering or proving link is left alone.
+            if !matches!(o.verdict, Liveness::Suspect | Liveness::Down) {
+                assert_eq!(r, VerdictRepair::Keep, "{o:?}");
+                continue;
+            }
+            // Suspect never retires: a candidate beside a bound link, nothing else.
+            if !down {
+                let want = if o.bound { VerdictRepair::BuildDirectBeside } else { VerdictRepair::Keep };
+                assert_eq!(r, want, "{o:?}");
+                continue;
+            }
+            // Down on an ended transport always gives the link up.
+            if o.transport_ended {
+                assert!(matches!(r, VerdictRepair::Retire { .. } | VerdictRepair::ReapDeferredLeave), "{o:?} -> {r:?}");
+            }
+            // The 2026-12-30 class: a bound link on a carrier that never ends on
+            // silence is rebuilt at Down, never kept with only a direct
+            // candidate beside it.
+            if o.bound && !o.carrier_ends_on_silence {
+                assert!(matches!(r, VerdictRepair::Retire { .. } | VerdictRepair::ReapDeferredLeave), "{o:?} -> {r:?}");
+            }
+            // A kept bound link is a QUIC link whose idle timeout ends it.
+            if matches!(r, VerdictRepair::BuildDirectBeside) {
+                assert!(o.bound && o.carrier_ends_on_silence && !o.transport_ended, "{o:?}");
+            }
+            // A kept link with nothing dialled is an unbound, open one.
+            if r == VerdictRepair::Keep {
+                assert!(!o.bound && !o.transport_ended, "{o:?}");
+            }
+            // A departure finishes through the reaper, only for a deferred leave.
+            if r == VerdictRepair::ReapDeferredLeave {
+                assert!(o.deferred_leave, "{o:?}");
+            }
+            // A redial needs a binding and a sid that has not left.
+            if let VerdictRepair::Retire { redial } = r {
+                assert_eq!(redial, o.bound && !o.sid_departed, "{o:?}");
+                assert!(!o.deferred_leave, "{o:?}");
+            }
+        }
+    }
+}
+
+// ============================================================================
 // STALL: which correction rung a stalled link gets. The ladder's policy is
 // `resilience::decide_stall_action`; it is named here so every link decision is
 // reachable from one module.

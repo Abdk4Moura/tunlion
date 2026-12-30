@@ -2453,7 +2453,10 @@ impl Conn {
         // peer (`peer_name_of_binding`); a fleet link names nothing until
         // its hello verifies, so it goes by its session id (a raw id is never
         // announced as a name), never by the placeholder.
+        // A fleet LAN dial carries the name it was dialed for, which is not
+        // who answered (`Conn::seed_lan`): it is born under its session id too.
         let born_name = crate::conn::peer_name_of_binding(&name)
+            .filter(|_| !fleet)
             .map(str::to_string)
             .unwrap_or_else(|| pid.to_string());
         // A LAN link never mints `expected_secret`: that field also keys the

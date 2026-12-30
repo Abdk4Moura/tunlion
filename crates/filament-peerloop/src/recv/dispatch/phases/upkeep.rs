@@ -48,7 +48,7 @@ impl RecvLoop<'_> {
                 .iter()
                 // Down, and retired by the one rule for that
                 // (`down_retires_link`): a silent peer on an open transport
-                // keeps its link.
+                // keeps its link while its carrier ends itself on silence.
                 .filter(|(pid, _)| {
                     matches!(
                         conn.link_liveness(pid),

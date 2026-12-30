@@ -7217,6 +7217,51 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
     assert!(auth.device_binding.is_some());
 }
 
+/// A fleet LAN dial is answered by whichever member holds the address it
+/// dialed (the fleet secret is every member's), so the name it was dialed
+/// for is never the name the link is filed under: the Mac's daemon filed a
+/// link that authenticated as dovm under "build-1" (2026-12-30; build-1
+/// announces its docker bridge 172.17.0.1, which dovm carries too). The dial
+/// target stands for the device only until the link's hello names who
+/// answered; after that nothing on the link names build-1.
+#[tokio::test]
+async fn a_fleet_lan_link_is_filed_under_who_answered_not_who_was_dialed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-lan-fleet-dialed";
+    let t: Arc<dyn Transport> = Rec::with_attempt("lan-fleet-dialed", &log, net::AttemptId::next());
+    let attempt = t.attempt_id().unwrap();
+    conn.seed_lan(pid, "build-1", "fleet-rv", true, attempt);
+    assert!(matches!(
+        conn.adopt_direct(pid, t, filament_transport::lan::ROUTE_LAN),
+        DirectAdoption::Adopted { .. }
+    ));
+    let link = &conn.links[pid];
+    assert_ne!(link.name, "build-1", "the link was filed under the name it was dialed for");
+    assert_ne!(link.info["name"], "build-1", "its presence entry names the dial target");
+    // Unverified, the dial target stands for the device (dedup, a hold, the
+    // display label of a link still being dialed).
+    assert_eq!(link.label(), "build-1");
+    assert_eq!(link.lan_reservation_name(), Some("build-1"));
+    assert!(link_mentions_peer(link, "build-1"));
+
+    // Its hello verifies a different member.
+    let link = conn.links.get_mut(pid).unwrap();
+    link.verified_name = Some("dovm".into());
+    link.identity_device_pub = Some([0x3d; 32]);
+    let link = &conn.links[pid];
+    assert_eq!(link.lan_reservation_name(), None, "the refuted dial target still names the link");
+    assert!(!link_mentions_peer(link, "build-1"), "a request for build-1 would wait on dovm's link");
+    assert!(link_mentions_peer(link, "dovm"));
+    assert_eq!(link.label(), "dovm");
+    conn.note_recent_drop(link, "test", true);
+    let drops = conn.recently_dropped.lock().unwrap();
+    assert!(
+        !drops.iter().any(|d| d.names.iter().any(|n| n == "build-1")),
+        "a drop of dovm's link was recorded under build-1"
+    );
+}
+
 /// A live LAN link is deduped by its authenticated reservation. Its exact
 /// device binding drives
 /// revocation, while a dead LAN link no longer dedups and unrelated device
@@ -9930,6 +9975,41 @@ async fn the_second_early_direct_death_builds_the_next_link_on_webrtc() {
     conn.start_direct("sid-o", "s-other").await;
     assert!(conn.direct_pending.contains_key("sid-o"), "a stable device lost direct");
     assert!(!conn.resil.relay_committed.contains("sid-o"));
+}
+
+/// The relay leg of the direct race is a QUIC link (`direct` is set) whose
+/// path is a relay server: its end says nothing about the direct path, so
+/// it is never a direct-flap strike, under any relay or leg (build-1,
+/// 2026-12-30: dying TURN legs put the Mac's device in a one-hour
+/// DIRECT-COOLDOWN). A true direct path that dies the same way strikes.
+#[tokio::test]
+async fn a_relayed_quic_link_ending_is_never_a_direct_flap() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    for (i, route) in ["relay via tunlion", "relay via tunlion over tls", "relay via cloudflare over tcp"]
+        .into_iter()
+        .enumerate()
+    {
+        for n in 0..3 {
+            let pid = format!("sid-r{i}-{n}");
+            let mut relayed = mac_direct(&pid, FlapQuic::lost_after(30_000));
+            relayed.direct_route = route.to_string();
+            assert!(relayed.direct, "premise: the relay leg is a QUIC link");
+            conn.links.insert(pid.clone(), relayed);
+            conn.drop_link(&pid, DropReason::VerdictDown);
+        }
+    }
+    assert!(
+        conn.resil.direct_flap.is_empty(),
+        "a relayed QUIC link's end was counted as a direct flap: {:?}",
+        conn.resil.direct_flap
+    );
+    conn.links.insert("sid-d".into(), mac_direct("sid-d", FlapQuic::lost_after(30_000)));
+    conn.drop_link("sid-d", DropReason::VerdictDown);
+    assert_eq!(
+        conn.resil.direct_flap.get(&mac_key()).map(|st| st.strikes),
+        Some(1),
+        "a true direct path lost at 30 s is a strike (the test is not vacuous)"
+    );
 }
 
 /// A killed command process leaves the same idle timeout on our side as a

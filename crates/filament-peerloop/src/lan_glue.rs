@@ -58,8 +58,15 @@ impl Conn {
     /// Record that `pid` is a LAN link authenticated with `secret` for `name`.
     /// The reservation carries the exact attempt and device binding. It mints
     /// no worker key; adoption makes a live device binding the pair.
+    ///
+    /// A fleet link is filed under no device name, whichever end dialed: the
+    /// fleet secret proves membership, not which member answered, so the
+    /// name it was dialed for (`name`) is kept only in its reservation, where
+    /// it stands for the device until the link's hello names who answered
+    /// (`LanBinding::standing_for`). The answering end files it the same way.
     pub fn seed_lan(&mut self, pid: &str, name: &str, secret: &str, fleet: bool, attempt: AttemptId) {
-        self.roster.insert(pid.to_string(), json!({ "id": pid, "name": name, "via": lan::ROUTE_LAN }));
+        let filed = if fleet { crate::limits::FLEET_LINK_NAME } else { name };
+        self.roster.insert(pid.to_string(), json!({ "id": pid, "name": filed, "via": lan::ROUTE_LAN }));
         self.next_gen += 1;
         let auth = if fleet {
             DirectAuth::lan_fleet(self.next_gen)
@@ -118,9 +125,8 @@ impl Conn {
             link.direct
                 && link.direct_route == lan::ROUTE_LAN
                 && link
-                    .lan_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
+                    .lan_reservation_name()
+                    .is_some_and(|reserved| reserved.eq_ignore_ascii_case(name))
                 && self.link_liveness(pid).answering()
         })
     }

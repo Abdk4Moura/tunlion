@@ -88,6 +88,7 @@ mod pass_gap_tests {
     }
 }
 use crate::link_manager::liveness::{Liveness, RedialIntent};
+use crate::link_manager::{VerdictRepair, VerdictRepairObs};
 
 impl Conn {
     /// Gather a generation-consistent snapshot. The registry owns the
@@ -211,23 +212,10 @@ impl Conn {
     }
 
     async fn redial_for_verdict(&mut self, pid: &str, verdict: Liveness) {
-        let binding = self
-            .links
-            .get(pid)
-            .and_then(|l| l.expected_secret.clone())
-            .or_else(|| {
-                let name = self.links.get(pid)?.verified_name.clone()?;
-                self.store_devices()
-                    .into_iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&name))
-            });
-        match verdict {
-            // A link that stops answering keeps its transport: a candidate is
-            // built beside it, at Suspect and again at Down while the
-            // transport is open (`down_retires_link`).
-            Liveness::Suspect | Liveness::Down
-                if verdict == Liveness::Suspect || !self.down_retires_link(pid) =>
-            {
+        let binding = self.redial_binding(pid);
+        match self.verdict_repair_for(pid, verdict, binding.is_some()) {
+            VerdictRepair::Keep => {}
+            VerdictRepair::BuildDirectBeside => {
                 if let Some(binding) = binding {
                     self.log.debug(&format!(
                         "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
@@ -235,23 +223,21 @@ impl Conn {
                     self.fire_upgrade_probe(pid, &binding).await;
                 }
             }
-            Liveness::Down => {
-                // A sid whose leave was deferred while its link still flowed
-                // has left: the transport's end completes that departure,
-                // through the deferred-leave reaper and the peer-left handler
-                // (a transfer's partial parked for its resume, the rejoin
-                // window), not through a retire and a redial.
-                if self.digest.deferred_left.contains_key(pid) {
-                    self.reap_deferred();
-                    return;
-                }
+            // A sid whose leave was deferred while its link still flowed has
+            // left: the link's end completes that departure, through the
+            // deferred-leave reaper and the peer-left handler (a transfer's
+            // partial parked for its resume, the rejoin window), not through
+            // a retire and a redial.
+            VerdictRepair::ReapDeferredLeave => self.reap_deferred(),
+            VerdictRepair::Retire { redial } => {
                 // A sid that already left (`on_known_peer_left` marked its
                 // link) is retired and not redialled: its signals are refused,
                 // so a dial could only fall back to a build toward it.
-                let departed = self.builds.departed.contains(pid);
+                let ended = self.link_ended(pid);
                 self.log.debug(&format!(
-                    "heartbeat: link {pid} down; retiring it{}",
-                    if departed { " (its sid left)" } else { " and redialling direct" }
+                    "heartbeat: link {pid} down ({}); retiring it{}",
+                    if ended { "its transport ended" } else { "silent on a carrier that never ends on its own" },
+                    if redial { " and redialling" } else { "" }
                 ));
                 self.drop_link(pid, DropReason::VerdictDown);
                 // The Suspect verdict's probe for direct was built alongside
@@ -264,22 +250,53 @@ impl Conn {
                 if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
                     let _ = self.take_direct_pending(pid);
                 }
-                if let Some(binding) = binding.filter(|_| !departed) {
+                if let Some(binding) = binding.filter(|_| redial) {
                     self.redial_direct(pid, &binding).await;
                 }
             }
-            _ => {}
         }
     }
 
-    /// Does a Down verdict retire `pid`'s link? Only when its transport has
-    /// ended: nothing can cross it again. A peer that stopped answering on an
-    /// open transport may be behind a slow path, and retiring the link there
-    /// drops every session it carries for a rebuild over that same path; its
-    /// replacement is built beside it, and a proven replacement or the
-    /// transport ending removes it.
+    /// The binding a verdict's redial or candidate dials `pid` over: the one
+    /// its link was born with, else the stored pairing of its proven name.
+    fn redial_binding(&self, pid: &str) -> Option<(String, String)> {
+        self.links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .or_else(|| {
+                let name = self.links.get(pid)?.verified_name.clone()?;
+                self.store_devices()
+                    .into_iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            })
+    }
+
+    /// The one decision for what `pid`'s verdict does to its link
+    /// (`link_manager::verdict_repair`), with its inputs read here.
+    fn verdict_repair_for(&self, pid: &str, verdict: Liveness, bound: bool) -> VerdictRepair {
+        crate::link_manager::verdict_repair(VerdictRepairObs {
+            verdict,
+            transport_ended: self.link_ended(pid),
+            carrier_ends_on_silence: self.links.get(pid).is_some_and(|l| l.carrier_ends_on_silence()),
+            bound,
+            deferred_leave: self.digest.deferred_left.contains_key(pid),
+            sid_departed: self.builds.departed.contains(pid),
+        })
+    }
+
+    /// Does a Down verdict retire `pid`'s link (`link_manager::verdict_repair`)?
+    /// When its transport has ended, nothing can cross it again. On an open
+    /// transport only when nothing bounded would end or replace it: a bound
+    /// link whose carrier never ends on silence (WebRTC). A silent QUIC link
+    /// is kept with a candidate built beside it, since retiring it there
+    /// drops every session it carries for a rebuild over the same path, and
+    /// its idle timeout ends it if the path is gone.
     pub(crate) fn down_retires_link(&self, pid: &str) -> bool {
-        self.link_ended(pid)
+        let bound = self.redial_binding(pid).is_some();
+        matches!(
+            self.verdict_repair_for(pid, Liveness::Down, bound),
+            VerdictRepair::Retire { .. } | VerdictRepair::ReapDeferredLeave
+        )
     }
 
     pub fn link_liveness(&self, pid: &str) -> Liveness {

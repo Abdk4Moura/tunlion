@@ -154,6 +154,17 @@ pub enum Fault {
         b: String,
         active: bool,
     },
+    /// Every transport open between `a` and `b` at this moment loses its
+    /// path for good and never says so: whatever is sent on it, from either
+    /// end, is gone (heartbeats, controls, data, a close). Neither end's
+    /// transport ends on its own unless its carrier times out on silence
+    /// (QUIC's idle timeout); a WebRTC data channel stays open. A transport
+    /// made after the fault is unaffected. A lost TURN allocation or a dead
+    /// ICE pair under a channel whose peer connection still reads connected.
+    StrandPaths {
+        a: String,
+        b: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,6 +295,10 @@ struct NetInner {
     /// Pairs whose direct (UDP) data frames are silently dropped while
     /// heartbeats and control keep flowing (`Fault::BlackholeData`).
     data_blackholes: BTreeSet<(String, String)>,
+    /// Per pair, how many times its open paths were stranded
+    /// (`Fault::StrandPaths`): a transport whose reader started at an
+    /// earlier count rides a stranded path.
+    strand_epochs: BTreeMap<(String, String), u64>,
     hangs: BTreeMap<(String, HangSite), u64>,
     direct_waiters: Vec<DirectWaiter>,
     /// WebRTC peer connections made and not yet paired with the far end's.
@@ -446,6 +461,11 @@ impl NetInner {
         udp && self.data_blackholes.contains(&Self::pair_key(a, b))
     }
 
+    /// The pair's strand count now (`Fault::StrandPaths`).
+    fn strand_epoch(&self, a: &str, b: &str) -> u64 {
+        self.strand_epochs.get(&Self::pair_key(a, b)).copied().unwrap_or(0)
+    }
+
     fn is_partitioned(&self, a: &str, b: &str, udp: bool) -> bool {
         let key = Self::pair_key(a, b);
         match self.partitions.get(&key) {
@@ -514,6 +534,7 @@ impl SimNetwork {
                 impair: BTreeMap::new(),
                 partitions: BTreeMap::new(),
                 data_blackholes: BTreeSet::new(),
+                strand_epochs: BTreeMap::new(),
                 hangs: BTreeMap::new(),
                 direct_waiters: Vec::new(),
                 webrtc_waiters: Vec::new(),
@@ -744,6 +765,10 @@ impl SimNetwork {
                 } else {
                     g.data_blackholes.remove(&key);
                 }
+            }
+            Fault::StrandPaths { a, b } => {
+                g.record(format!("fault:strand_paths:{a}:{b}"));
+                *g.strand_epochs.entry(NetInner::pair_key(&a, &b)).or_insert(0) += 1;
             }
             Fault::LosePeerLeft { node, active } => {
                 g.record(format!("fault:lose_peer_left:{node}:{active}"));
@@ -1566,6 +1591,12 @@ async fn sim_transport_reader(
             SimWireMsg::Close => true,
         }
     };
+    // The path this transport rides: stranded once the pair's strand count
+    // moves past the one it was born at (`Fault::StrandPaths`).
+    let born_epoch = net.inner.lock().unwrap_or_else(|e| e.into_inner()).strand_epoch(&my_node, &peer_node);
+    let stranded = |net: &Arc<SimNetwork>| {
+        net.inner.lock().unwrap_or_else(|e| e.into_inner()).strand_epoch(&my_node, &peer_node) != born_epoch
+    };
     let mut held: Option<SimWireMsg> = None;
     while let Some(msg) = match held.take() {
         Some(m) => Some(m),
@@ -1580,6 +1611,9 @@ async fn sim_transport_reader(
                 g.is_partitioned(&my_node, &peer_node, udp)
             } {
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if stranded(&net) {
+                break;
             }
             let mut pending = vec![msg];
             while let Ok(m) = rx.try_recv() {
@@ -1616,6 +1650,9 @@ async fn sim_transport_reader(
             } {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            if stranded(&net) {
+                break;
+            }
             let mut pending = vec![msg];
             while let Ok(m) = rx.try_recv() {
                 pending.push(m);
@@ -1626,6 +1663,11 @@ async fn sim_transport_reader(
                 }
             }
             break;
+        }
+        if stranded(&net) {
+            // The path is gone: nothing sent on it arrives, and the far end's
+            // transport hears nothing, not even a close.
+            continue;
         }
         last_heard_ms.store(clock::now_ms(), Ordering::Release);
         if matches!(msg, SimWireMsg::Frame { .. }) && {
@@ -1823,11 +1865,16 @@ impl Transport for SimTransport {
         !self.is_dead()
     }
 
-    /// Closed, or silent past the real transport's idle timeout: QUIC ends a
-    /// connection that heard nothing for `IDLE_TIMEOUT` for good, so a
-    /// simulated one must too, or a link kept across a Down verdict never ends.
+    /// Closed, or (a direct, QUIC, transport) silent past the real
+    /// transport's idle timeout: QUIC ends a connection that heard nothing
+    /// for `IDLE_TIMEOUT` for good, so a simulated one must too, or a link
+    /// kept across a Down verdict never ends. A WebRTC data channel has no
+    /// such timeout (`DataChannelTransport::is_dead`: EOF, an error or an
+    /// unacknowledged write only), so a simulated one ends on silence never.
     fn is_dead(&self) -> bool {
-        if self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64) {
+        if self.dtls.is_none()
+            && self.heard_ms().is_some_and(|ms| ms >= filament_transport::direct::IDLE_TIMEOUT.as_millis() as u64)
+        {
             self.dead.store(true, Ordering::Release);
         }
         // Data that fits the window but is never acknowledged: QUIC

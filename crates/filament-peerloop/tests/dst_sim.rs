@@ -1599,3 +1599,69 @@ fn a_world_run_leaves_no_file_open() {
         assert!(after <= before, "{name}: 10 worlds left {} more files open ({before} -> {after})", after as i64 - before as i64);
     }
 }
+
+/// The verdict lines `node` said about its link to `peer`:
+/// (at_ms, transition, route, gen).
+fn verdict_lines(out: &filament_peerloop::sim::SimOutcome, node: &str, peer: &str) -> Vec<(u64, String, String, u64)> {
+    let field = |m: &str, k: &str| -> Option<String> {
+        let at = m.find(&format!(" {k}="))? + k.len() + 2;
+        Some(m[at..].split(' ').next()?.to_string())
+    };
+    out.events
+        .iter()
+        .filter(|e| e.node == node && e.message.contains("link verdict ") && e.message.contains(&format!("verified=Some(\"{peer}\")")))
+        .filter_map(|e| {
+            let m = &e.message;
+            let at = m.find("link verdict ")? + "link verdict ".len();
+            let transition = m[at..].split(" (").next()?.to_string();
+            Some((e.at_ms, transition, field(m, "route")?, field(m, "gen")?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// A WebRTC link whose path dies without either end's transport ending (a
+/// lost TURN allocation, a dead ICE pair: the data channel stays open and
+/// silent) is rebuilt within a bound of its Down verdict, while direct can
+/// never work between the two (UDP is cut, as an endpoint-dependent NAT on
+/// one side and a firewall dropping inbound UDP on the other do). The owner's
+/// Mac and build-1, 2026-12-30: both ends sat on such a link for seven
+/// minutes, Down, with only a direct candidate built beside it.
+#[test]
+fn test_a_silent_webrtc_link_is_rebuilt_within_the_bound_of_down() {
+    let strand_ms = 20_000u64;
+    let bound_ms = 30_000u64;
+    let mut cfg = fleet_config(7, vec![]);
+    cfg.duration_ms = strand_ms + 9_000 + bound_ms + 10_000;
+    cfg.schedule = vec![
+        ScheduledFault {
+            at_ms: 0,
+            fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::Udp },
+        },
+        ScheduledFault {
+            at_ms: strand_ms,
+            fault: Fault::StrandPaths { a: "alpha".into(), b: "bravo".into() },
+        },
+    ];
+    let out = SimWorld::run(cfg);
+    for (node, peer) in [("alpha", "bravo"), ("bravo", "alpha")] {
+        let lines = verdict_lines(&out, node, peer);
+        let shown = || format!("{lines:#?}");
+        let up_before = lines.iter().any(|(at, t, route, _)| *at < strand_ms && t.ends_with("-> Up") && route == "webrtc");
+        assert!(up_before, "{node}: no Up WebRTC link to {peer} before the strand (the world is vacuous): {}", shown());
+        let (down_at, _, route, down_gen) = lines
+            .iter()
+            .find(|(at, t, _, _)| *at >= strand_ms && t.ends_with("-> Down"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{node}: the stranded link to {peer} never read Down: {}", shown()));
+        assert_eq!(route, "webrtc", "{node}: the stranded link was not the WebRTC link");
+        let rebuilt = lines
+            .iter()
+            .find(|(at, t, _, g)| *at > down_at && *g != down_gen && t.ends_with("-> Up"));
+        println!("{node}: Down at {down_at} ms (gen {down_gen}), rebuilt: {rebuilt:?}");
+        assert!(
+            rebuilt.is_some_and(|(at, _, _, _)| *at <= down_at + bound_ms),
+            "{node}: no Up link to {peer} on a new generation within {bound_ms} ms of Down at {down_at} (gen {down_gen}); first: {rebuilt:?}: {}",
+            shown()
+        );
+    }
+}

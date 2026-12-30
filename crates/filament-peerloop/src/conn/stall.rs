@@ -2335,7 +2335,7 @@ impl Conn {
     /// recorded as a chosen end, not a strike (#892 review: a restarted
     /// daemon sends no QUIC close, so our side reads a lost path).
     pub fn note_sid_departed(&mut self, pid: &str) {
-        if self.links.get(pid).is_some_and(|l| l.direct) {
+        if self.links.get(pid).is_some_and(|l| l.on_direct_path()) {
             self.resil.departed.insert(pid.to_string());
         }
     }
@@ -2348,10 +2348,13 @@ impl Conn {
         use crate::link_manager::{DirectEnd, classify_direct_end, note_direct_end};
         let departed = self.resil.departed.remove(pid);
         let Some(l) = self.links.get(pid) else { return };
-        // Only the path `start_direct_inner` chooses is remembered: a LAN
-        // link rides the local network, which an internet path's NAT says
-        // nothing about, and it is adopted by the LAN listener, not chosen.
-        if !l.direct || l.lan_binding.is_some() {
+        // Only a direct path `start_direct_inner` chose is remembered
+        // (`Link::on_direct_path`): a relayed QUIC link (`relay via ...`)
+        // rides a relay server, so its end says nothing about whether the
+        // direct path to the device holds; a LAN link rides the local
+        // network, which an internet path's NAT says nothing about, and it is
+        // adopted by the LAN listener, not chosen.
+        if !l.on_direct_path() || l.lan_binding.is_some() {
             return;
         }
         let Some(life) = l.transport.as_ref().and_then(|t| t.path_life()) else {
