@@ -4644,6 +4644,168 @@ RUN_MUTANTS = [
 ]
 
 
+# --- Agents (AGENT-*) -----------------------------------------------------------
+#
+# An agent is a local account on a device, written account@device. The host
+# daemon names it from the peer credential of its socket and says so on the
+# open; the target trusts that name exactly as far as it trusts the host, which
+# can already do anything its agents can. An agent holds only the grants that
+# name it: none of its host's, a group's or everyone's. Whatever cuts the host
+# cuts its agents. Only an owner grants an agent, and every such grant ends.
+AGENT_HOST, AGENT_TARGET = "box", "server"
+AGENT_NAMES = ("claude", "other")
+AGENT_VERBS = ("shell", "files")
+# (grantee, signer, ends): a grantee is (device, account or None), "group"
+# (a group the host is in) or "everyone"; ends None is no end.
+AGENT_GRANTS = (
+    (("box", "claude"), "owner", 2),
+    (("box", "claude"), "owner", None),
+    (("box", "claude"), "box", 2),
+    (("box", "claude"), "claude", 2),
+    (("box", "other"), "owner", 2),
+    (("box", None), "owner", None),
+    ("group", "owner", None),
+    ("everyone", "owner", None),
+)
+AGENT_CLOCK = 3
+AGENT_OPS = ("exec", "send", "devices", "status", "requests-ask", "requests-list")
+ALL_OPS = AGENT_OPS + ("approve", "grant", "revoke", "freeze", "settings", "pty-of-device")
+
+
+def agent_decide(state, opener, verb, mutant=None):
+    """Whether the target lets `opener` (the account the open names, None for
+    the device itself) use `verb` now."""
+    now, grant, revoked, frozen, never, aware = state
+    if frozen and not (mutant == "agent-outlives-host" and opener):
+        return False
+    if never == opener or (never == "host" and mutant != "agent-outlives-host"):
+        if not (mutant == "agent-ignores-never" and never == opener):
+            return False
+    if grant is None:
+        return False
+    grantee, signer, end = grant
+    if revoked and mutant != "agent-revoke-ignored":
+        return False
+    if end is not None and now >= end and mutant != "agent-expired":
+        return False
+    if opener is None:
+        if grantee == (AGENT_HOST, None) or grantee in ("group", "everyone"):
+            return True
+        return mutant == "agent-grant-covers-host" and grantee == (AGENT_HOST, "claude")
+    if not aware:
+        # A target that does not know agents must not read the open as the host's.
+        return mutant == "agent-old-target-falls-back" and grantee == (AGENT_HOST, None)
+    if grantee == (AGENT_HOST, None):
+        return mutant == "agent-inherits-host"
+    if grantee in ("group", "everyone"):
+        return mutant == "agent-inherits-group"
+    if grantee != (AGENT_HOST, opener) and mutant != "agent-grant-covers-sibling":
+        return False
+    if signer != "owner" and mutant != "agent-device-signed":
+        return False
+    if end is None and mutant != "agent-unbounded":
+        return False
+    return True
+
+
+def agent_named(socket_account, claimed, mutant=None):
+    """The name the host daemon puts on an open."""
+    if mutant == "agent-names-itself" and claimed is not None:
+        return claimed
+    return socket_account
+
+
+def agent_ops(mutant=None):
+    return AGENT_OPS + (("approve",) if mutant == "agent-can-approve" else ())
+
+
+def agent_logged(opener, mutant=None):
+    """What the target's history names."""
+    return (AGENT_HOST, None if mutant == "agent-log-drops-name" else opener)
+
+
+def agent_check(mutant=None):
+    """AGENT-*: every grant, cut, never, time and target kind against every
+    opener, then the socket's naming, ops and history."""
+    n = 0
+    for grant in (None,) + AGENT_GRANTS:
+        for now in range(AGENT_CLOCK):
+            for revoked in (False, True):
+                for frozen in (False, True):
+                    for never in (None, "host") + AGENT_NAMES:
+                        for aware in (True, False):
+                            state = (now, grant, revoked, frozen, never, aware)
+                            for opener in (None,) + AGENT_NAMES:
+                                for verb in AGENT_VERBS:
+                                    n += 1
+                                    if not agent_decide(state, opener, verb, mutant):
+                                        continue
+                                    err = agent_violation(state, opener)
+                                    if err:
+                                        return n, err
+    for socket_account in AGENT_NAMES:
+        for claimed in (None,) + AGENT_NAMES:
+            n += 1
+            if agent_named(socket_account, claimed, mutant) != socket_account:
+                return n, f"AGENT-NAME violated: {socket_account} opened as {claimed}"
+        n += 1
+        if agent_logged(socket_account, mutant) != (AGENT_HOST, socket_account):
+            return n, f"AGENT-LOG violated: history does not name {socket_account}"
+    for op in ALL_OPS:
+        n += 1
+        if op in agent_ops(mutant) and op not in ("exec", "send", "devices", "status", "requests-ask", "requests-list"):
+            return n, f"AGENT-OPS violated: an agent may {op}"
+    return n, None
+
+
+def agent_violation(state, opener):
+    """Why an allowed open should not have been."""
+    now, grant, revoked, frozen, never, aware = state
+    grantee, signer, end = grant
+    who = opener or "the host"
+    if frozen:
+        return f"AGENT-HOST violated: {who} of a frozen host was let in"
+    if never == "host":
+        return f"AGENT-HOST violated: {who} got past a never on the host"
+    if opener and never == opener:
+        return f"AGENT-NEVER violated: {who} got past a never"
+    if revoked:
+        return f"AGENT-REVOKE violated: {who} used a revoked grant"
+    if end is not None and now >= end:
+        return f"AGENT-END violated: {who} used an ended grant"
+    if opener is None:
+        if grantee not in ((AGENT_HOST, None), "group", "everyone"):
+            return f"AGENT-SEPARATE violated: the host used a grant for {grantee}"
+        return None
+    if not aware:
+        return f"AGENT-DOWN violated: {who} was read as its host by a target that does not know agents"
+    if grantee != (AGENT_HOST, opener):
+        return f"AGENT-OWN violated: {who} used a grant for {grantee}"
+    if signer != "owner":
+        return f"AGENT-OWNER violated: {who} used a grant signed by {signer}"
+    if end is None:
+        return f"AGENT-END violated: {who} used a grant with no end"
+    return None
+
+
+AGENT_MUTANTS = [
+    ("agent-inherits-host", "AGENT-OWN", "an agent uses its host's grant"),
+    ("agent-inherits-group", "AGENT-OWN", "an agent uses a group's or everyone's grant"),
+    ("agent-grant-covers-sibling", "AGENT-OWN", "a grant to one agent covers another"),
+    ("agent-grant-covers-host", "AGENT-SEPARATE", "an agent's grant covers the host device"),
+    ("agent-outlives-host", "AGENT-HOST", "a freeze or never of the host leaves its agents"),
+    ("agent-ignores-never", "AGENT-NEVER", "a never naming the agent is ignored"),
+    ("agent-revoke-ignored", "AGENT-REVOKE", "a revoked agent grant still counts"),
+    ("agent-expired", "AGENT-END", "an ended agent grant still counts"),
+    ("agent-unbounded", "AGENT-END", "an agent grant with no end counts"),
+    ("agent-device-signed", "AGENT-OWNER", "a grant the host or agent signed counts"),
+    ("agent-old-target-falls-back", "AGENT-DOWN", "a target that does not know agents applies the host's grants"),
+    ("agent-names-itself", "AGENT-NAME", "the name the agent claims is sent"),
+    ("agent-can-approve", "AGENT-OPS", "the agent socket offers an approval"),
+    ("agent-log-drops-name", "AGENT-LOG", "history names only the host"),
+]
+
+
 # --- "Ask my phone" (ASK-*) ------------------------------------------------------
 #
 # One of the owner's devices that needs owner proof signs an OwnerAsk carrying
@@ -6221,7 +6383,7 @@ def main(argv):
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
               ("firstsight", first_sight_check), ("collateral", collateral_check),
               ("batch", lambda: (0, batch_check())),
-              ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("run", run_check), ("history", lambda: (0, history_check())),
+              ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("run", run_check), ("agent", agent_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
               ("ownedkey", ownedkey_check), ("selectors", selector_check)]
@@ -6319,6 +6481,8 @@ def main(argv):
             ok &= report(m, expect, what, ask_check(m)[1])
         for m, expect, what in RUN_MUTANTS:
             ok &= report(m, expect, what, run_check(m)[1])
+        for m, expect, what in AGENT_MUTANTS:
+            ok &= report(m, expect, what, agent_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
         for m, what in ITEMNAME_MUTANTS:
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])
