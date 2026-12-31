@@ -47,7 +47,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun TunlionTheme(content: @Composable () -> Unit) = TlTheme(content)
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONNECT, INVITE, OWNER_KEY, WHOSE, RULES, GROUPS }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONNECT, INVITE, OWNER_KEY, RULES, GROUPS, APPROVALS, NETWORKS, ROUTER, GRANT, LET_IN, LET_IN_PATH }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -80,6 +80,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var setupName by rememberSaveable { mutableStateOf("") }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
+    var routerKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var letInPath by rememberSaveable { mutableStateOf(LetInPath.OWN_DEVICE) }
+    var waitingRequests by remember { mutableIntStateOf(0) }
     // This phone's security chip as an owner key: the core's word (a live owner credential in this
     // phone's mesh store is READY). Null until the core answers, so nothing is claimed before it does.
     var ownerKey by remember { mutableStateOf<CoreOwnerKeyState?>(null) }
@@ -105,7 +108,22 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "join" -> navigation.navigate(Screen.PAIR.name)
             "joined" -> { joinedDone = true; navigation.navigate(Screen.PAIR.name) }
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
-            "whose" -> navigation.navigate(Screen.WHOSE.name)
+            "approvals" -> navigation.navigate(Screen.APPROVALS.name)
+            "networks" -> navigation.navigate(Screen.NETWORKS.name)
+            "router", "grant" -> {
+                routerKey = status.devices.firstOrNull { it.name == "build-1" }?.deviceKey
+                navigation.navigate(if (demoScreen == "router") Screen.ROUTER.name else Screen.GRANT.name)
+            }
+            "let-in" -> navigation.navigate(Screen.LET_IN.name)
+            "let-in-own", "let-in-nobody", "let-in-person", "let-in-later" -> {
+                letInPath = when (demoScreen) {
+                    "let-in-own" -> LetInPath.OWN_DEVICE
+                    "let-in-nobody" -> LetInPath.NOBODY
+                    "let-in-person" -> LetInPath.PERSON
+                    else -> LetInPath.LATER
+                }
+                navigation.navigate(Screen.LET_IN_PATH.name)
+            }
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
             "rules" -> navigation.navigate(Screen.RULES.name)
@@ -171,7 +189,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             while (true) {
                 notificationsEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
                 // An unchanged snapshot keeps the same objects, so nothing on the page recomposes.
-                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false; pollAsks() }
+                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false; pollAsks(); if (status.identityLoaded) waitingRequests = core.phoneRequests().size }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     loadFailed = true
@@ -358,7 +376,11 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.SEND -> "Send a file"
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
-                    Screen.CONNECT, Screen.INVITE, Screen.WHOSE -> ""
+                    Screen.CONNECT, Screen.INVITE, Screen.LET_IN, Screen.LET_IN_PATH -> ""
+                    Screen.APPROVALS -> PhoneStrings.APPROVALS
+                    Screen.NETWORKS -> "Networks"
+                    Screen.ROUTER -> "Router page"
+                    Screen.GRANT -> "Grant access"
                     Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
                     Screen.RULES -> AccessWords.TITLE
                     Screen.GROUPS -> "Groups"
@@ -419,6 +441,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             homeRoleLine(role, ownerKey)?.let { SecondaryText(it) }
                             AskSection(core, asks, onChanged = { askRefetch++ })
+                            if (waitingRequests > 0) Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp).testTag("requests-waiting")) {
+                                ActionRow(Icons.Outlined.Fingerprint, PhoneStrings.APPROVALS,
+                                    if (waitingRequests == 1) "1 request waiting" else "$waitingRequests requests waiting") { navigate(Screen.APPROVALS) }
+                            }
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
                             else DevicesPanel(status.devices, remember {
                                 { device: CoreDevice ->
@@ -429,7 +455,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 }
                             })
                             Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
-                                ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
+                                ActionRow(Icons.Outlined.Lan, "Networks", "Shared networks and your exit node") { navigate(Screen.NETWORKS) }
                                 ActionRow(Icons.Outlined.Rule, AccessWords.TITLE, "Who can do what on your devices") { navigate(Screen.RULES) }
                                 ActionRow(Icons.Outlined.Workspaces, "Groups", "Which devices are in which group") { navigate(Screen.GROUPS) }
                             }
@@ -441,7 +467,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             initialText = openedJoinCode.orEmpty(),
                             connectTail = if (destination != Screen.CONNECT) null else { pickFile ->
                                 ConnectTail(incomingOffer(role, ownerKey, core.canInvite), busy, status.enrollmentSupported, pickFile,
-                                    onShowCode = { navigate(Screen.WHOSE) },
+                                    onShowCode = { navigate(Screen.LET_IN) },
                                     onUnattended = { inviteKind = CoreInviteKind.JOIN_KEY; inviteLength = null; navigate(Screen.INVITE) },
                                     onSetUpKey = { navigate(Screen.OWNER_KEY) },
                                     onSetUpPhone = { navigate(Screen.SETUP) })
@@ -483,9 +509,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 perform({ core.confirmIdentity(phrase, setupName) }) { navigate(Screen.HOME) }
                             }
                         }
-                        Screen.WHOSE -> WhoseScreen(
-                            onMine = { inviteKind = CoreInviteKind.OWN_DEVICE; inviteLength = null; navigate(Screen.INVITE) },
-                            onTheirs = { secs -> inviteKind = CoreInviteKind.PERSON; inviteLength = secs; navigate(Screen.INVITE) })
+                        Screen.LET_IN -> LetInScreen { letInPath = it; navigate(Screen.LET_IN_PATH) }
+                        Screen.LET_IN_PATH -> LetInPathScreen(core, letInPath,
+                            onCode = { kind, secs -> inviteKind = kind; inviteLength = secs; navigate(Screen.INVITE) },
+                            onRequests = { navigate(Screen.APPROVALS) })
+                        Screen.APPROVALS -> ApprovalsScreen(core) { scope.launch { waitingRequests = core.phoneRequests().size } }
+                        Screen.NETWORKS -> NetworksScreen(core, status, busy) { name -> perform({ core.setExitNode(name) }) }
+                        Screen.ROUTER -> routerKey?.let { key ->
+                            RouterScreen(core, key, ownerKey == CoreOwnerKeyState.READY) { navigate(Screen.GRANT) }
+                        }
+                        Screen.GRANT -> routerKey?.let { key ->
+                            GrantScreen(core, key, status.devices) { navigation.popBackStack() }
+                        }
                         Screen.INVITE -> InviteScreen(core, inviteKind, inviteLength, onDone = { navigate(Screen.HOME) })
                         Screen.FILES -> FilesScreen(status, busy, onReceive = { code -> requestNotifications(); perform({ core.receiveCode(code) }) },
                             onMakeCode = { selectedDevice = null; navigate(Screen.SEND) },
@@ -548,6 +583,11 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                         core.revokeCapability(device.name, action)
                                     }
                                 })
+                            var routes by remember(device?.id) { mutableStateOf<CoreRouterPage?>(null) }
+                            LaunchedEffect(device?.id) { routes = device?.deviceKey?.let { core.routerPage(it) } }
+                            routes?.takeIf { it.forwards || it.networks.isNotEmpty() || it.exitUsers.isNotEmpty() }?.let { r ->
+                                SecondaryButton("Router page") { routerKey = r.key; navigate(Screen.ROUTER) }
+                            }
                             if (device != null) DeviceAccessSection(core, device.name, onRule = { ruleOnOpen = it; navigate(Screen.RULES) })
                             pendingRemoval?.let { mode ->
                                 RemovalConfirmDialog(mode, device?.name ?: selectedDevice?.name.orEmpty(), busy,

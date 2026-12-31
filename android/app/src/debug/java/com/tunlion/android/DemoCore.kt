@@ -100,11 +100,20 @@ class DemoCore : TunlionCore {
         CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", keyOf("nas"), true),
         CoreOwnerGrant("a2", "Let build-1 send files to nas, until Fri 15 Jan", keyOf("nas"), true))
     override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
-        CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
+        if (request.kind == CoreOwnerActionKind.GRANT && request.verb?.startsWith("route:") == true)
+            net.grantScreen(devices.firstOrNull { it.deviceKey == request.granteeKey }?.name ?: "this device", request.verb)
+        else CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
             emptyList(), "Go on?", false))
     override suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         CoreOwnerActionResult.Ok(listOf("Demo: done."))
     override suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult = no()
+
+    private val net = DemoNet(::keyOf)
+    override suspend fun phoneRequests() = net.requests
+    override suspend fun answerPhoneRequest(id: String, approve: Boolean, length: String?) = net.answer(id, approve)
+    override suspend fun askNetwork(routerKey: String, cidr: String) = net.ask(routerKey, cidr)
+    override suspend fun phoneNetworks() = net.networks
+    override suspend fun routerPage(routerKey: String) = net.page(routerKey)
 
     private val access = DemoAccess()
     override suspend fun accessRules(): String = access.rules()

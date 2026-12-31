@@ -123,11 +123,18 @@ interface TunlionCore {
     /** The one answer: consent and the kept items. The chip key signs once. Returns the core's result lines. */
     suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         CoreOwnerActionResult.Failed("this build can't do owner actions")
-    /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
-    suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
-    /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
-    suspend fun answerRequest(id: String, accept: Boolean): CoreResult =
-        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "requests are not linked in this build")
+    /** Signed requests waiting for the owner (`tunlion requests`), as the core words them. */
+    suspend fun phoneRequests(): List<CorePhoneRequest> = emptyList()
+    /** Approve or decline one; an approval signs [length] with the chip key. Returns the core's line. */
+    suspend fun answerPhoneRequest(id: String, approve: Boolean, length: String?): CoreOwnerActionResult<String> =
+        CoreOwnerActionResult.Failed("this build can't answer requests")
+    /** File this phone's own ask for a router's network. Returns the core's line. */
+    suspend fun askNetwork(routerKey: String, cidr: String): CoreOwnerActionResult<String> =
+        CoreOwnerActionResult.Failed("this build can't ask")
+    /** The networks other devices share, and where this phone stands with each. */
+    suspend fun phoneNetworks(): List<CorePhoneNetwork> = emptyList()
+    /** A router's networks, who may use each, and what a grant may give; null when unknown. */
+    suspend fun routerPage(routerKey: String): CoreRouterPage? = null
 
     // Groups and rules (access brief, section 6): the same JSON the CLI's `--json` prints, read by
     // AccessJson. The native core answers them over FFI (AccessCore); a core without them answers the
@@ -213,18 +220,6 @@ data class CoreOwnerAskHistoryRow(val title: String, val outcome: String, val at
 
 /** Mirror of the core's `OwnerKeyState`, plus UNAVAILABLE for a build without the chip key. */
 enum class CoreOwnerKeyState { UNAVAILABLE, NO_MESH, NOT_SET_UP, READY, OTHER_KEY_HERE, NOT_COUNTING }
-
-/**
- * Approving other devices' requests from this phone (spec 5.1, 21.5). Off until the
- * requests engine (M2) gives the core a request list and an answer; the card data
- * and the switch exist so the Home section is one flag away.
- */
-object OwnerRequests {
-    const val ENABLED = false
-}
-
-/** One request card, as the core will word it. */
-data class CoreRequestCard(val id: String, val title: String, val sentence: String, val until: String?)
 
 /** One probe of a held link, as `tunlion reach` reads it. */
 sealed interface CoreProbe {

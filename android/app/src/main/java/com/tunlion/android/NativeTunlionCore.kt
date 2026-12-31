@@ -646,6 +646,52 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             catch (error: CoreException) { CoreOwnerActionResult.Failed(coreFailure(error).message) }
         }
 
+    override suspend fun phoneRequests(): List<CorePhoneRequest> = withContext(Dispatchers.IO) {
+        try { session.phoneRequests(utcOffsetMinutes()).map { r ->
+            CorePhoneRequest(r.id, when (r.kind) {
+                uniffi.tunlion_core.PhoneRequestKind.NETWORK -> CorePhoneRequestKind.NETWORK
+                uniffi.tunlion_core.PhoneRequestKind.EXIT -> CorePhoneRequestKind.EXIT
+                uniffi.tunlion_core.PhoneRequestKind.ACCESS -> CorePhoneRequestKind.ACCESS
+            }, r.title, r.asker, r.askerKind, r.askedAt.toLong(), r.warning,
+                r.lengths.map { CorePhoneLength(it.value, it.label, it.sentence) }, r.defaultLength,
+                r.canApprove, r.canDecline, r.cannotLine)
+        } } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { emptyList() }
+    }
+
+    private suspend fun coreLine(call: () -> String): CoreOwnerActionResult<String> = withContext(Dispatchers.IO) {
+        try { CoreOwnerActionResult.Ok(call()) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { CoreOwnerActionResult.Failed(coreFailure(error).message) }
+    }
+
+    override suspend fun answerPhoneRequest(id: String, approve: Boolean, length: String?) =
+        coreLine { session.phoneAnswerRequest(utcOffsetMinutes(), id, approve, length) }
+
+    override suspend fun askNetwork(routerKey: String, cidr: String) = coreLine { session.phoneAskNetwork(routerKey, cidr) }
+
+    override suspend fun phoneNetworks(): List<CorePhoneNetwork> = withContext(Dispatchers.IO) {
+        try { session.phoneNetworks().map {
+            CorePhoneNetwork(it.routerKey, it.router, it.cidr, when (it.state) {
+                uniffi.tunlion_core.PhoneNetworkState.IN_USE -> CoreNetworkState.IN_USE
+                uniffi.tunlion_core.PhoneNetworkState.GRANTED -> CoreNetworkState.GRANTED
+                uniffi.tunlion_core.PhoneNetworkState.ASKED -> CoreNetworkState.ASKED
+                uniffi.tunlion_core.PhoneNetworkState.NOT_GRANTED -> CoreNetworkState.NOT_GRANTED
+            })
+        } } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { emptyList() }
+    }
+
+    override suspend fun routerPage(routerKey: String): CoreRouterPage? = withContext(Dispatchers.IO) {
+        try {
+            val p = session.phoneRouterPage(routerKey)
+            fun users(u: List<uniffi.tunlion_core.PhoneRouterUser>) = u.map { CoreRouterUser(it.who, it.grantId) }
+            CoreRouterPage(p.key, p.name, p.forwards, p.networks.map { CoreRouterNetwork(it.cidr, users(it.users)) },
+                users(p.exitUsers), p.choices.map { CoreGrantChoice(it.verb, it.label, it.exit) })
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { null }
+    }
+
     private fun mapFailureKind(kind: uniffi.tunlion_core.CoreErrorKind?): CoreErrorKind = when (kind) {
         uniffi.tunlion_core.CoreErrorKind.USAGE -> CoreErrorKind.INVALID_INPUT
         uniffi.tunlion_core.CoreErrorKind.UNREACHABLE -> CoreErrorKind.UNREACHABLE

@@ -56,12 +56,6 @@ internal object ConnectStrings {
     const val SET_UP_KEY_SUB = "Set up an owner key in this phone's chip, with your recovery words."
     const val SET_UP_PHONE = "Set up this phone as my first device"
     const val SET_UP_PHONE_SUB = "Your identity is made here and stays here."
-    const val WHOSE = "Is it yours, or someone else's?"
-    const val MINE = "Mine"
-    const val MINE_SUB = "A laptop, a server or another phone of yours."
-    const val THEIRS = "Someone else's"
-    const val THEIRS_SUB = "They get only what you choose, until a time you pick."
-    const val UNTIL = "Until when?"
     const val OWN_TITLE = "Add one of your devices"
     const val PERSON_TITLE = "Share with someone"
     const val KEY_TITLE = "An unattended device"
@@ -156,38 +150,6 @@ internal fun noCodeRow(offer: IncomingOffer): Pair<String, String> = when (offer
     else -> ConnectStrings.VERSION_TITLE to ConnectStrings.WHY_VERSION
 }
 
-/** "Show a code for another device": the one question, whose device it is. */
-@Composable
-internal fun WhoseScreen(onMine: () -> Unit, onTheirs: (Long) -> Unit) {
-    val tl = LocalTl.current
-    var theirs by rememberSaveable { mutableStateOf(false) }
-    // Back from "Until when?" returns to the question, not out of it.
-    androidx.activity.compose.BackHandler(enabled = theirs) { theirs = false }
-    Text(if (theirs) ConnectStrings.UNTIL else ConnectStrings.WHOSE, style = TlType.display, color = tl.ink,
-        modifier = Modifier.semantics { heading() })
-    if (!theirs) {
-        Column(Modifier.fillMaxWidth().panel()) {
-            IntentRow(Icons.Outlined.Devices, ConnectStrings.MINE, ConnectStrings.MINE_SUB, onClick = onMine)
-            Hairline()
-            IntentRow(Icons.Outlined.PersonAdd, ConnectStrings.THEIRS, ConnectStrings.THEIRS_SUB) { theirs = true }
-        }
-    } else {
-        Text(ConnectStrings.PERSON_CAN, style = TlType.body, color = tl.sub)
-        Column(Modifier.fillMaxWidth().panel()) {
-            LENGTHS.forEachIndexed { i, (label, secs) ->
-                if (i > 0) Hairline()
-                IntentRow(Icons.Outlined.Schedule, label, lengthLine(secs)) { onTheirs(secs) }
-            }
-        }
-    }
-}
-
-private fun lengthLine(secs: Long) = when (secs) {
-    0L -> "Until midnight tonight"
-    3_600L -> "For the next hour"
-    else -> "For the next ${secs / 86_400} days"
-}
-
 /** A thing this phone does not do here, not a button: an icon, a title and a line. */
 @Composable
 private fun InfoRow(icon: ImageVector, title: String, sub: String) {
@@ -243,7 +205,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     var joined by remember { mutableStateOf<CoreDevice?>(null) }
     var expired by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf<CoreInviteEnd.Asking?>(null) }
-    var length by remember { mutableStateOf(LENGTHS.firstOrNull { it.second == chosenLength } ?: LENGTHS[0]) }
+    var length by remember { mutableStateOf(CODE_LENGTHS.firstOrNull { it.second == chosenLength } ?: CODE_LENGTHS[0]) }
     LaunchedEffect(attempt, length) {
         invite = null; failure = null; joined = null; expired = false; asking = null
         when (val r = core.invite(kind, length.second)) {
@@ -273,7 +235,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel(ConnectStrings.LENGTH, Modifier.padding(start = 4.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LENGTHS.forEach { option ->
+                CODE_LENGTHS.forEach { option ->
                     val on = length == option
                     Box(Modifier.heightIn(min = 40.dp).clip(Radii.control).background(if (on) tl.ink else tl.surf, Radii.control)
                         .border(1.dp, if (on) tl.ink else tl.rule, Radii.control)
@@ -311,8 +273,6 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     }
     if (joined == null) QuietLink(ConnectStrings.CANCEL, Modifier.fillMaxWidth()) { scope.launch { core.endInvite(); onDone() } }
 }
-
-private val LENGTHS = listOf("1 hour" to 3_600L, "Today" to 0L, "7 days" to 604_800L, "30 days" to 2_592_000L)
 
 /**
  * Why a code could not be made, as one fragment for [ConnectStrings.failed].
