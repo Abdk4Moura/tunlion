@@ -4336,6 +4336,7 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2 0.11.0",
+ "tunlion-source-scan",
 ]
 
 [[package]]

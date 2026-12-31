@@ -3,7 +3,9 @@
 //! (`proofs/access_model.py`, `client_check`) and its vectors pin what it decides. This test pins where
 //! the engine decides it: a second reader of the object would be a second copy of the rule.
 
-const ENGINE: &str = include_str!("../src/engine.rs");
+fn engine() -> String {
+    tunlion_source_scan::production(&tunlion_source_scan::source!("../src/engine.rs"))
+}
 
 fn count(src: &str, needle: &str) -> usize {
     src.matches(needle).count()
@@ -13,9 +15,10 @@ fn count(src: &str, needle: &str) -> usize {
 /// client may ask) goes through it, so a client has one end and one meaning.
 #[test]
 fn only_client_until_reads_the_client_enrolment() {
-    assert_eq!(count(ENGINE, "Object::ClientEnrol"), 1, "a second reader of ClientEnrol in the engine");
-    let at = ENGINE.find("Object::ClientEnrol").unwrap();
-    let before = &ENGINE[..at];
+    let engine = engine();
+    assert_eq!(count(&engine, "Object::ClientEnrol"), 1, "a second reader of ClientEnrol in the engine");
+    let at = engine.find("Object::ClientEnrol").unwrap();
+    let before = &engine[..at];
     assert!(before.rfind("pub fn client_until").is_some_and(|f| !before[f..].contains("\n    }\n")), "the reader is not client_until");
 }
 
@@ -23,7 +26,7 @@ fn only_client_until_reads_the_client_enrolment() {
 /// the default group or a pattern can reach one.
 #[test]
 fn no_selector_reads_a_client() {
-    let selector = include_str!("../src/selector.rs");
-    assert_eq!(count(selector, "ClientEnrol"), 0, "selectors must not know clients");
-    assert_eq!(count(selector, "client_until"), 0, "selectors must not know clients");
+    let selector = tunlion_source_scan::production(&tunlion_source_scan::source!("../src/selector.rs"));
+    assert_eq!(count(&selector, "ClientEnrol"), 0, "selectors must not know clients");
+    assert_eq!(count(&selector, "client_until"), 0, "selectors must not know clients");
 }
