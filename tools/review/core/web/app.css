@@ -280,3 +280,9 @@ body.plain .map-canvas path.everywhere:not(.lit) { opacity: .07; }
 .bar #state-group { flex: 0 1 auto; }
 #states { overflow-x: auto; scrollbar-width: none; }
 @media (max-width: 1500px) { .bar { gap: 10px; } .bar .seg button { padding: 5px 7px; } #build-pick { max-width: 180px; } }
+/* Set by review.js when the state buttons would be cut: the labels give up their room. */
+.bar.tight .tool .tl, .bar.tight .group .label, .bar.tight .brand .sub, .bar.tight .brand .word { display: none; }
+.bar.tighter { gap: 8px; }
+.bar.tighter #build-pick { max-width: 110px; }
+.bar.tighter #build { display: none; }
+.bar.tighter #more-states { max-width: 105px; }

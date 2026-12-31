@@ -78,3 +78,15 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("#gate").addEventListener("click", () => openDiff());
 });
+
+// No state button may be cut off: when they do not fit, drop the labels, then narrow the pickers.
+(() => {
+  const states = document.querySelector("#states"), bar = states.closest(".bar");
+  const fit = () => {
+    bar.classList.remove("tight", "tighter");
+    for (const step of ["tight", "tighter"]) if (states.scrollWidth > states.clientWidth) bar.classList.add(step);
+  };
+  new MutationObserver(fit).observe(bar, { childList: true, subtree: true, characterData: true });
+  window.addEventListener("resize", fit);
+  document.fonts.ready.then(fit);
+})();
