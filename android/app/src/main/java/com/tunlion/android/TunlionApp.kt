@@ -563,6 +563,11 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             if (device != null) DeviceHeader(device,
                                 onRename = if (CoreOwnerActionKind.RENAME in offered) ({ asking = CoreOwnerActionKind.RENAME }) else null)
+                            var routes by remember(device?.id) { mutableStateOf<CoreRouterPage?>(null) }
+                            LaunchedEffect(device?.id) { routes = device?.deviceKey?.let { core.routerPage(it) } }
+                            routes?.takeIf { it.forwards || it.networks.isNotEmpty() || it.exitUsers.isNotEmpty() }?.let { r ->
+                                SecondaryButton("Router page") { routerKey = r.key; navigate(Screen.ROUTER) }
+                            }
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
@@ -584,11 +589,6 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                         core.revokeCapability(device.name, action)
                                     }
                                 })
-                            var routes by remember(device?.id) { mutableStateOf<CoreRouterPage?>(null) }
-                            LaunchedEffect(device?.id) { routes = device?.deviceKey?.let { core.routerPage(it) } }
-                            routes?.takeIf { it.forwards || it.networks.isNotEmpty() || it.exitUsers.isNotEmpty() }?.let { r ->
-                                SecondaryButton("Router page") { routerKey = r.key; navigate(Screen.ROUTER) }
-                            }
                             if (device != null) DeviceAccessSection(core, device.name, onRule = { ruleOnOpen = it; navigate(Screen.RULES) })
                             pendingRemoval?.let { mode ->
                                 RemovalConfirmDialog(mode, device?.name ?: selectedDevice?.name.orEmpty(), busy,

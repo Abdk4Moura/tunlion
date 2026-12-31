@@ -19,6 +19,8 @@ class DemoCore : TunlionCore {
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
     private var running = true
+    private var exit: String? = "build-1"
+    override suspend fun setExitNode(name: String?): CoreResult { exit = name; return CoreResult.Success }
     private val demoAsks = DemoAsks()
     override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
     override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
@@ -27,7 +29,8 @@ class DemoCore : TunlionCore {
     override suspend fun ownerAskHistory(utcOffsetMinutes: Int) = demoAsks.history()
     override suspend fun ownerFreezeDevice(deviceKey: String): String? = demoAsks.freeze(deviceKey)
     override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, deviceName = "Pixel 6a",
-        fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices)
+        fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices,
+        vpnExitNode = exit, vpnExitNodes = listOf("build-1", "nas"))
     override suspend fun refresh() = status()
     private fun no() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "Demo mode: nothing is sent or changed.")
     override suspend fun prepareIdentity(): String = throw IllegalStateException("demo")

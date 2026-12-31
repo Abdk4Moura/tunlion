@@ -206,7 +206,8 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
             }
             return@Column
         }
-        card.detail.forEach { Text(it, style = TlType.body, color = tl.ink) }
+        // A script an ask carries arrives as detail lines the core marks with "| ": monospace, wrapped, never cut.
+        card.detail.forEach { Text(it, style = if (it.startsWith("| ")) TlType.body.copy(fontFamily = TlMono) else TlType.body, color = tl.ink) }
         card.warn?.let { Text(it, style = TlType.small, color = tl.warnText) }
         Text(card.caution, style = TlType.small.copy(fontWeight = FontWeight.Medium), color = tl.ink,
             modifier = Modifier.padding(top = 6.dp))

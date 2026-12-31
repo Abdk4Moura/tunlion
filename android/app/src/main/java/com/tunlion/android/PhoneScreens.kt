@@ -1,5 +1,7 @@
 package com.tunlion.android
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
@@ -7,6 +9,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -58,7 +62,7 @@ private fun RequestCardView(core: TunlionCore, request: CorePhoneRequest, onAnsw
         Text("From ${request.asker} · ${request.askerKind}", style = TlType.small, color = tl.sub)
         card.warning?.let { Text(it, style = TlType.body, color = tl.warnText) }
         if (card.picker.isNotEmpty()) Choices("How long", card.picker.map { it.value to it.label }, card.length) { chosen = it }
-        Column(Modifier.fillMaxWidth().soft(Radii.control).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.fillMaxWidth().background(tl.soft, Radii.control).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             SectionLabel(PhoneStrings.SIGNING)
             Text(card.signing, style = TlType.body, color = tl.ink, modifier = Modifier.testTag("request-signing"))
         }
@@ -82,10 +86,11 @@ internal fun <T> Choices(label: String, options: List<Pair<T, String>>, selected
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEach { (value, words) ->
                 val on = value == selected
-                Box(Modifier.heightIn(min = 40.dp).then(if (on) Modifier.soft(Radii.control) else Modifier.panel(Radii.control))
+                Box(Modifier.heightIn(min = 40.dp).clip(Radii.control).background(if (on) tl.ink else tl.surf, Radii.control)
+                    .border(1.dp, if (on) tl.ink else tl.rule, Radii.control)
                     .clickable(role = Role.RadioButton) { onPick(value) }.semantics { this.selected = on }
                     .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                    Text((if (on) "✓ " else "") + words, style = TlType.small, color = tl.ink)
+                    Text(words, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = if (on) tl.inv else tl.ink)
                 }
             }
         }
