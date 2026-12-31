@@ -6,6 +6,7 @@
 //
 //   ?theme=light|dark   palette
 //   ?phone=1            force the phone layout (bottom nav, full-bleed shell)
+//   ?fixture=<name>     a variant of the state below (FIXTURES)
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import Tunlion from '../src/ui/Tunlion.jsx'
@@ -84,6 +85,25 @@ const state = {
     return p ? state.getLink(p.id) : null
   },
 }
+
+const access = { name: 'web-vps', scope: ['Open a shell', 'Send files'], shell: true, peerId: 'p-vps' }
+const transfer = { id: 't1', name: 'holiday-photos.zip', size: 48_000_000, peerName: 'laptop', progress: 0.4 }
+const FIXTURES = {
+  empty: { peers: [], knownDevices: [] },
+  offline: { connected: false },
+  asks: { pendingKeeps: [{ peerId: 'p-stranger', name: 'pixel' }] },
+  transfers: { transfers: [
+    { ...transfer, direction: 'receive', status: 'offered', progress: 0 },
+    { ...transfer, id: 't2', direction: 'send', status: 'transferring' },
+    { ...transfer, id: 't3', direction: 'receive', status: 'complete', progress: 1 },
+    { ...transfer, id: 't4', direction: 'send', status: 'failed' },
+  ] },
+  superseded: { superseded: 'This browser was opened in another tab. This one has stopped.' },
+  'access-review': { temporaryAccess: { ...access, phase: 'review' } },
+  'access-active': { temporaryAccess: { ...access, phase: 'active' } },
+  'access-ended': { temporaryAccess: { phase: 'ended', reason: 'the host ended it' } },
+}
+Object.assign(state, FIXTURES[params.get('fixture')] || {})
 
 function Harness() {
   return React.createElement(Tunlion, {

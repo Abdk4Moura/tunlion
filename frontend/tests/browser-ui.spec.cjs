@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 
 const { chromium } = require(require.resolve('playwright', { paths: [path.join(__dirname, '..')] }));
+const { buildHarness, serveHarness } = require('./lib/ui-harness.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const FRONT = path.join(ROOT, 'frontend');
@@ -42,29 +43,6 @@ function ok(msg) { console.log('[browser-ui] OK:', msg); }
 function cleanup() {
   try { harnessServer && harnessServer.close(); } catch (e) {}
   try { backendProc && backendProc.kill('SIGKILL'); } catch (e) {}
-}
-
-function buildHarness() {
-  const out = path.join(__dirname, '.browser-ui-bundle.js');
-  const r = spawnSync(path.join(FRONT, 'node_modules', '.bin', 'esbuild'),
-    [path.join(__dirname, 'browser-ui-harness.jsx'), '--bundle', '--format=iife',
-      `--outfile=${out}`, '--loader:.js=jsx', '--jsx=automatic', '--define:process.env.NODE_ENV="production"',
-      '--loader:.wasm=file', '--loader:.css=text',
-      '--define:import.meta.env={"VITE_TUNLION_API":""}'],
-    { cwd: FRONT, encoding: 'utf8' });
-  if (r.status !== 0) fail('esbuild harness bundle failed: ' + (r.stderr || r.stdout));
-  return out;
-}
-
-function startHarnessServer(bundlePath) {
-  const bundle = fs.readFileSync(bundlePath);
-  const html = '<!doctype html><html><head><meta charset=utf-8><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>';
-  harnessServer = http.createServer((req, res) => {
-    if (req.url.startsWith('/bundle.js')) { res.setHeader('content-type', 'text/javascript'); res.end(bundle); }
-    else if (req.url.endsWith('.wasm')) { res.statusCode = 404; res.end(); }
-    else { res.setHeader('content-type', 'text/html'); res.end(html); }
-  });
-  return new Promise((resolve) => harnessServer.listen(HARNESS_PORT, '127.0.0.1', resolve));
 }
 
 async function waitHealth(timeoutMs) {
@@ -96,8 +74,8 @@ async function focusRing(page) {
 
 (async () => {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
-  const bundle = buildHarness();
-  await startHarnessServer(bundle);
+  const bundle = buildHarness(path.join(__dirname, '.browser-ui-bundle.js'));
+  harnessServer = await serveHarness(bundle, HARNESS_PORT);
   ok('harness bundled + served');
   const browser = await chromium.launch({ headless: true });
 

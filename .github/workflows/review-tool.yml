@@ -1,0 +1,21 @@
+# The review tool's tests: the core's behaviour and its boundaries.
+name: review-tool
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ["tools/review/**", ".github/workflows/review-tool.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash tools/review/core/bin/get-differ.sh
+      - run: python3 -m unittest discover -s tools/review/core/tests -v

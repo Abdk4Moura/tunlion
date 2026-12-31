@@ -1,0 +1,321 @@
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+import support
+from reviewcore import differ
+from reviewcore.server import make_server
+from reviewcore.store import Problem, Store
+from reviewcore.validate import bundle_errors
+
+OWNER = {"name": "owner", "owner": True}
+AGENT = {"name": "agent-1", "owner": False}
+RED, BLUE = (200, 0, 0), (0, 0, 200)
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.store = Store(os.path.join(self.tmp, "data"))
+
+    def make(self, number, screens, **kw):
+        return support.bundle(os.path.join(self.tmp, f"bundle{number}{kw.get('client', '')}"), number, screens, **kw)
+
+    def ingest(self, number, screens, **kw):
+        return self.store.ingest(self.make(number, screens, **kw))["id"]
+
+    def rows(self, build):
+        return {r["id"]: r for r in self.store.view(build)["screens"]}
+
+
+class Validator(Case):
+    def edit(self, change):
+        directory = self.make(1, {"home": {}})
+        path = os.path.join(directory, "manifest.json")
+        with open(path) as f:
+            manifest = json.load(f)
+        change(manifest)
+        with open(path, "w") as f:
+            json.dump(manifest, f)
+        return "\n".join(bundle_errors(directory))
+
+    def test_a_good_bundle_passes(self):
+        self.assertEqual(bundle_errors(self.make(1, {"home": {}})), [])
+
+    def test_each_fault_is_named(self):
+        cases = {
+            "missing owner": lambda m: m["screens"][0].pop("owner"),
+            "unknown field": lambda m: m["screens"][0].update(extra=1),
+            "must be 1": lambda m: m.update(version=2),
+            "does not match": lambda m: m["build"].update(sha="HEAD"),
+            "not declared": lambda m: m.update(declared=["app/other"]),
+            "captured twice": lambda m: m["screens"].append(dict(m["screens"][0])),
+            "leaves the bundle": lambda m: m["screens"][0].update(file="../x.png"),
+            "missing or empty": lambda m: m["screens"][0].update(file="nope.png"),
+            "id must start": lambda m: m["screens"][0].update(client="web"),
+            "bad path segment": lambda m: m["declared"].append("app/../etc"),
+        }
+        for words, change in cases.items():
+            with self.subTest(words):
+                self.assertIn(words, self.edit(change))
+
+    def test_an_invalid_bundle_is_not_ingested(self):
+        directory = self.make(1, {"home": {}})
+        os.remove(os.path.join(directory, "home-light.png"))
+        with self.assertRaises(Problem):
+            self.store.ingest(directory)
+        self.assertEqual(self.store.builds(), [])
+
+
+class Diff(Case):
+    def test_statuses_against_the_previous_build(self):
+        self.ingest(1, {"same": {}, "edit": {}, "gone": {}, "lost": {}})
+        build = self.ingest(2, {"same": {}, "edit": {"dot": (3, 3)}, "added": {}},
+                            declared=["same", "edit", "added", "lost"])
+        rows = self.rows(build)
+        self.assertEqual({k: v["status"] for k, v in rows.items()},
+                         {"app/same": "unchanged", "app/edit": "changed", "app/added": "new",
+                          "app/gone": "removed", "app/lost": "missing"})
+
+    @unittest.skipUnless(differ.find_odiff(), "odiff not installed: run bin/get-differ.sh")
+    def test_odiff_counts_one_pixel_and_draws_it(self):
+        self.ingest(1, {"edit": {}})
+        diff = self.rows(self.ingest(2, {"edit": {"dot": (3, 3)}}))["app/edit"]["diff"]
+        self.assertEqual((diff["method"], diff["pixels"]), ("odiff", 1))
+        self.assertTrue(os.path.isfile(self.store.path(diff["url"].lstrip("/"))))
+
+    @unittest.skipUnless(differ.find_odiff(), "odiff not installed: run bin/get-differ.sh")
+    def test_a_faint_change_is_a_change(self):
+        self.ingest(1, {"edit": {}})
+        rows = self.rows(self.ingest(2, {"edit": {"colour": (254, 254, 254)}}))
+        self.assertEqual(rows["app/edit"]["status"], "changed")
+
+    def test_previous_skips_a_build_without_that_client(self):
+        self.ingest(1, {"home": {}})
+        self.ingest(2, {"page": {}}, client="web")
+        build = self.ingest(3, {"home": {}})
+        self.assertEqual(self.rows(build)["app/home"]["status"], "unchanged")
+
+
+class Anchoring(Case):
+    def button(self, x, y):
+        return [{"key": "text:Send", "box": [x, y, 10, 6]}]
+
+    def comment(self, build, x, y, author=OWNER):
+        return self.store.add_comment({"build": build, "screen": "app/home", "theme": "light",
+                                       "x": x, "y": y, "text": "move this"}, author)
+
+    def at(self, build):
+        return self.store.comments(build)["comments"][0]["at"]
+
+    def test_same_pixels_keep_the_spot(self):
+        first = self.ingest(1, {"home": {}})
+        self.comment(first, 7, 8)
+        at = self.at(self.ingest(2, {"home": {}}))
+        self.assertEqual((at["x"], at["y"], at["by"]), (7, 8, "exact"))
+
+    def test_the_pin_follows_its_element(self):
+        first = self.ingest(1, {"home": {"anchors": self.button(5, 5)}})
+        self.comment(first, 8, 7)
+        at = self.at(self.ingest(2, {"home": {"anchors": self.button(20, 15), "colour": RED}}))
+        self.assertEqual((at["x"], at["y"], at["by"], at["stale"]), (23, 17, "element", False))
+
+    def test_a_vanished_element_orphans_it(self):
+        first = self.ingest(1, {"home": {"anchors": self.button(5, 5)}})
+        self.comment(first, 8, 7)
+        at = self.at(self.ingest(2, {"home": {"anchors": [], "colour": RED}}))
+        # No anchors at all on the new capture: keep the position, say it may be wrong.
+        self.assertTrue(at["stale"])
+        at = self.at(self.ingest(3, {"home": {"anchors": [{"key": "text:Other", "box": [0, 0, 4, 4]}],
+                                              "colour": BLUE}}))
+        self.assertIn("no longer on the screen", at["orphan"])
+
+    def test_without_anchors_a_changed_screen_is_stale(self):
+        first = self.ingest(1, {"home": {}})
+        self.comment(first, 7, 8)
+        self.assertTrue(self.at(self.ingest(2, {"home": {"colour": RED}}))["stale"])
+
+    def test_a_missing_and_a_removed_screen_say_which(self):
+        first = self.ingest(1, {"home": {}})
+        self.comment(first, 7, 8)
+        self.assertIn("not captured", self.at(self.ingest(2, {"other": {}}, declared=["home", "other"]))["orphan"])
+        self.assertIn("not in this build", self.at(self.ingest(3, {"other": {}}))["orphan"])
+
+    def test_comments_route_to_the_screens_owner(self):
+        first = self.ingest(1, {"home": {"owner": "lane-a"}, "far": {"owner": "lane-b"}})
+        self.comment(first, 7, 8)
+        self.assertEqual(len(self.store.comments(owner="lane-a")["comments"]), 1)
+        self.assertEqual(self.store.comments(owner="lane-b")["comments"], [])
+        with open(self.store.path("comments-by-owner", "lane-a.md")) as f:
+            text = f.read()
+        self.assertIn("by owner (owner)", text)
+        self.assertIn("app/home", text)
+
+    def test_only_the_author_or_owner_rewrites(self):
+        first = self.ingest(1, {"home": {}})
+        mine = self.comment(first, 7, 8, AGENT)
+        theirs = self.comment(first, 7, 8, OWNER)
+        with self.assertRaises(Problem):
+            self.store.change_comment(theirs["id"], AGENT, "edit", {"text": "no"})
+        with self.assertRaises(Problem):
+            self.store.change_comment(theirs["id"], AGENT, "delete")
+        self.store.change_comment(mine["id"], AGENT, "edit", {"text": "yes"})
+        self.store.change_comment(mine["id"], OWNER, "delete")
+
+    def test_comments_outlive_pruned_builds(self):
+        self.store.config["keep"] = 1
+        first = self.ingest(1, {"home": {}})
+        self.comment(first, 7, 8)
+        second = self.ingest(2, {"home": {}})
+        self.assertEqual([b["id"] for b in self.store.builds()], [second])
+        self.assertEqual(self.at(second)["by"], "exact")
+
+
+class Retention(Case):
+    def test_reingest_adds_a_client_and_pruning_drops_stale_diffs(self):
+        self.ingest(1, {"home": {}})
+        build = self.ingest(2, {"home": {"colour": RED}})
+        self.ingest(2, {"page": {}}, client="web")
+        self.assertEqual(sorted(self.rows(build)), ["app/home", "web/page"])
+        self.assertTrue(os.listdir(self.store.path("diff")))
+        self.store.config["keep"] = 1
+        self.ingest(3, {"home": {"colour": RED}})
+        self.assertEqual(os.listdir(self.store.path("diff")), [])
+
+    def test_imported_comments_arrive_once_and_are_placed(self):
+        build = self.ingest(1, {"home": {"anchors": [{"key": "text:Send", "box": [20, 15, 10, 6]}]}})
+        old = {"id": "abc", "screen": "app/home", "theme": "light", "build": "old", "h": "", "size": [40, 30],
+               "x": 3, "y": 3, "rect": None, "anchor": {"key": "text:Send", "index": 0, "dx": 1, "dy": 2},
+               "ownerTag": "lane-a", "source": "", "text": "t", "author": "old-tool", "owner": False,
+               "time": "2026-01-01T00:00:00", "resolved": False, "replies": []}
+        self.assertEqual((self.store.import_comments([old]), self.store.import_comments([old])), (1, 0))
+        at = self.store.comments(build)["comments"][0]["at"]
+        self.assertEqual((at["x"], at["y"], at["by"]), (21, 17, "element"))
+
+
+class Approvals(Case):
+    def test_an_unapproved_change_stays_until_approved(self):
+        first = self.ingest(1, {"home": {}})
+        self.assertTrue(self.store.check(first)["ok"])
+        second = self.ingest(2, {"home": {"colour": RED}})
+        third = self.ingest(3, {"home": {"colour": RED}})
+        self.assertEqual(self.rows(third)["app/home"]["status"], "unchanged")
+        self.assertEqual(self.store.check(third)["unapproved"], ["app/home"])
+        self.store.approve(second, "app/home", OWNER)
+        self.assertTrue(self.store.check(third)["ok"])
+        self.assertTrue(self.store.check(second)["ok"])
+
+    def test_going_back_to_the_start_after_an_approval_is_a_change(self):
+        self.ingest(1, {"home": {}})
+        second = self.ingest(2, {"home": {"colour": RED}})
+        self.store.approve(second, "app/home", OWNER)
+        self.assertFalse(self.store.check(self.ingest(3, {"home": {}}))["ok"])
+
+    def test_a_new_screen_needs_approval(self):
+        self.ingest(1, {"home": {}})
+        second = self.ingest(2, {"home": {}, "added": {}})
+        self.assertEqual(self.store.check(second)["unapproved"], ["app/added"])
+
+    def test_an_agents_approval_is_recorded_but_does_not_pass_the_gate(self):
+        self.ingest(1, {"home": {}})
+        second = self.ingest(2, {"home": {"colour": RED}})
+        self.assertFalse(self.store.approve(second, "app/home", AGENT)["counts"])
+        self.assertFalse(self.store.approve(second, "app/home", {"name": "owner", "owner": False})["counts"])
+        self.assertFalse(self.store.check(second)["ok"])
+
+    def test_revoke(self):
+        self.ingest(1, {"home": {}})
+        second = self.ingest(2, {"home": {"colour": RED}})
+        self.store.approve(second, "app/home", OWNER)
+        with self.assertRaises(Problem):
+            self.store.approve(second, "app/home", AGENT, revoke=True)
+        self.store.approve(second, "app/home", OWNER, revoke=True)
+        self.assertFalse(self.store.check(second)["ok"])
+
+
+class Coverage(Case):
+    def test_missing_captures_and_absent_clients_fail_the_gate(self):
+        self.ingest(1, {"home": {}}, declared=["home", "settings"])
+        self.ingest(2, {"page": {}}, client="web")
+        build = self.store.build("0000001")["id"]
+        result = self.store.check(build)
+        self.assertEqual((result["ok"], result["missing"], result["absentClients"]),
+                         (False, ["app/settings"], ["web"]))
+        self.assertTrue(self.store.check(build, allow_missing=True)["ok"])
+
+    def test_an_expected_client_that_never_reported_shows(self):
+        self.store.config["clients"] = ["app", "cli"]
+        build = self.ingest(1, {"home": {}})
+        self.assertEqual(self.store.view(build)["absent"], ["cli"])
+        self.assertFalse(self.store.check(build)["ok"])
+        self.assertFalse(self.store.check(build, clients=["nosuch"])["ok"])
+
+
+class Http(Case):
+    def setUp(self):
+        super().setUp()
+        self.build = self.ingest(1, {"home": {}})
+        with open(self.store.path("auth.json"), "w") as f:
+            json.dump({"secret": {"name": "owner", "owner": True}, "s2": {"name": "skydive"}}, f)
+        self.server = make_server(self.store, "127.0.0.1", 0)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def call(self, path, body=None, headers=None, method=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(self.url + path, data, method=method,
+                                         headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def post(self, author=None, token=None, **headers):
+        body = {"build": self.build, "screen": "app/home", "theme": "light", "x": 1, "y": 1, "text": "t"}
+        if author:
+            body["author"] = author
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        code, raw = self.call("/api/comments", body, headers)
+        return code, json.loads(raw)
+
+    def test_every_comment_has_an_author_and_only_the_token_makes_an_owner(self):
+        self.assertEqual(self.post()[0], 401)
+        self.assertEqual(self.post(author="owner")[0], 401)
+        self.assertEqual(self.post(author="skydive")[0], 401)
+        self.assertEqual(self.post(token="wrong")[0], 401)
+        self.assertEqual([self.post(author="agent-1")[1][k] for k in ("author", "owner")], ["agent-1", False])
+        self.assertEqual(self.post(token="s2")[1]["author"], "skydive")
+        self.assertTrue(self.post(token="secret")[1]["owner"])
+
+    def test_other_sites_cannot_write_or_rebind(self):
+        self.assertEqual(self.call("/api/builds", headers={"Host": "evil.example"})[0], 421)
+        self.assertEqual(self.post(author="a", **{"Content-Type": "text/plain"})[0], 415)
+
+    def test_files_stay_inside_their_folders(self):
+        self.assertEqual(self.call(f"/b/{self.build}/app/home-light.png")[0], 200)
+        for path in ("/b/../../auth.json", f"/b/{self.build}/../../../auth.json", "/b/%2e%2e/%2e%2e/auth.json", f"/b/{self.build}/app/%2e%2e/%2e%2e/%2e%2e/auth.json",
+                     "/crops/..%2fauth.json", "/..%2fdata%2fauth.json", "/auth.json"):
+            with self.subTest(path):
+                self.assertEqual(self.call(path)[0], 404)
+
+    def test_the_gate_and_the_export_over_http(self):
+        self.assertTrue(json.loads(self.call(f"/api/builds/{self.build}/check")[1])["ok"])
+        self.assertIn(b"# Review comments for lane-a", self.call("/api/export?owner=lane-a")[1])
+
+    def test_a_wildcard_address_is_refused(self):
+        with self.assertRaises(SystemExit):
+            make_server(self.store, "0.0.0.0", 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

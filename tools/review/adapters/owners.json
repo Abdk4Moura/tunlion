@@ -1,0 +1,6 @@
+[
+ ["desktop/", "desktop-ui"],
+ ["android/", "android-ui"],
+ ["web/", "browser-ui"],
+ ["cli/", "cli"]
+]

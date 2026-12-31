@@ -1,0 +1,7 @@
+[Unit]
+Description=Pull and ingest UI review captures from build-1
+
+[Service]
+Type=oneshot
+Environment=REVIEW_ODIFF=/root/Projects/ui-review/odiff
+ExecStart=/root/Projects/ui-review/review/deploy/sync.sh

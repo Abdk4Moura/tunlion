@@ -82,35 +82,7 @@ jobs:
       # landed renders with --preview and its file name says so.
       - name: Window renders, light and dark
         working-directory: desktop
-        run: |
-          set -euo pipefail
-          mkdir -p ../window-renders
-          bin=target/debug/tunlion-popover
-          $bin --window --states | while read -r st kind; do
-            name="${st//\//-}"
-            flag=""
-            if [ "$kind" = preview ]; then flag=--preview; name="$name-preview"; fi
-            case "$st" in A/join|A/rename) name="sheet-$name" ;; esac
-            for t in light dark; do
-              TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
-              case "$st" in B/loading)
-                # The popover's first-read state is a pulse and one line; the
-                # window's render is the evidence (render-check's ink floor
-                # is for panels with content).
-                ;;
-              B/*)
-                pflag=""
-                case "$st" in B/files|B/other|B/touch|B/cancelledproof) pflag=--preview ;; esac
-                TZ=UTC $bin --png "../popover-renders/pop-${st#B/}-$t.png" --theme "$t" --state "$st" $pflag ;;
-              esac
-            done
-          done
-          for t in light dark; do
-            $bin --png "../popover-renders/pop-first-$t.png" --theme "$t" --state B/first
-            $bin --png "../popover-renders/pop-expect-preview-$t.png" --theme "$t" --state B/expect --preview
-          done
-          python3 scripts/check-renders.py --window ../window-renders
-          python3 scripts/check-renders.py ../popover-renders
+        run: bash scripts/render-all.sh ../window-renders target/debug/tunlion-popover ../popover-renders
       - uses: actions/upload-artifact@v4
         if: always()
         with:

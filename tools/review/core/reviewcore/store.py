@@ -1,0 +1,539 @@
+"""The review store: builds on disk, comments, approvals, coverage.
+
+data/builds/<sha12>/build.json and files/<client>/...   one directory per build
+data/comments.json, approvals.json, baseline.json       outlive pruned builds
+data/diff/<a>_<b>.png|.json                             cached pixel diffs
+data/COMMENTS.md, comments-by-owner/<owner>.md          digests
+"""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from datetime import datetime
+
+from . import anchor, differ
+from .validate import bundle_errors
+
+DEFAULTS = {"keep": 20, "clients": [], "approvers": ["owner"], "threshold": 0.0, "title": "UI review"}
+
+
+class Problem(Exception):
+    def __init__(self, message, code=400):
+        super().__init__(message)
+        self.code = code
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def stamp(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def read_json(path, default):
+    """A missing file is the default. A damaged one raises: never overwrite it with nothing."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def write_json(path, value):
+    write_text(path, json.dumps(value, indent=1) + "\n")
+
+
+def previous_of(builds, build, client):
+    """The newest of `builds` that is not after `build` and has captures of `client`."""
+    order = lambda b: (stamp(b["time"]), b["id"])
+    older = [b for b in builds if order(b) < order(build) and client in b["clients"]]
+    return max(older, key=order, default=None)
+
+
+def absence(entry, screen):
+    """Why a screen has no capture: the client did not report, it is declared but
+    uncaptured ("missing"), or it is no longer declared ("removed")."""
+    if entry is None:
+        return "no-client"
+    return "missing" if screen in entry["declared"] else "removed"
+
+
+def counts_toward_release(approvers, author):
+    """Whose approval passes the gate. The name "owner" must be proven by a token."""
+    return author["name"] in approvers and (author["name"] != "owner" or author["owner"])
+
+
+def counted_approvals(approvals):
+    """The approvals that pass the gate, by (screen, theme)."""
+    out = {}
+    for a in approvals:
+        if a["counts"]:
+            out.setdefault((a["screen"], a["theme"]), []).append(a)
+    return out
+
+
+def may_change(author, words):
+    """A comment's or reply's words are changed by the owner or by their own author."""
+    return author["owner"] or (not words["owner"] and words["author"] == author["name"])
+
+
+def slug(text):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.") or "unowned"
+
+
+class Store:
+    def __init__(self, root, config=None):
+        self.root = os.path.abspath(root)
+        self.builds_dir = os.path.join(self.root, "builds")
+        os.makedirs(self.builds_dir, exist_ok=True)
+        self.config = {**DEFAULTS, **read_json(os.path.join(self.root, "config.json"), {}), **(config or {})}
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._cache = {}
+
+    # ---------- plumbing ----------
+    @contextlib.contextmanager
+    def lock(self):
+        """Serialises the server's threads and a separate ingest process."""
+        with self._thread_lock:
+            if self._depth == 0:
+                self._file = open(os.path.join(self.root, ".lock"), "w")
+                fcntl.flock(self._file, fcntl.LOCK_EX)
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._file.close()
+
+    def path(self, *parts):
+        return os.path.join(self.root, *parts)
+
+    def comments_db(self):
+        return read_json(self.path("comments.json"), {"seq": 0, "comments": [], "deleted": []})
+
+    def approvals(self):
+        return read_json(self.path("approvals.json"), [])
+
+    def baseline(self):
+        return read_json(self.path("baseline.json"), {})
+
+    # ---------- builds ----------
+    def builds(self):
+        """Every stored build, newest first."""
+        out = []
+        for name in os.listdir(self.builds_dir):
+            if name.startswith("."):
+                continue
+            path = os.path.join(self.builds_dir, name, "build.json")
+            try:
+                mtime = os.stat(path).st_mtime_ns
+            except FileNotFoundError:
+                continue
+            if self._cache.get(name, (None,))[0] != mtime:
+                self._cache[name] = (mtime, read_json(path, None))
+            out.append(self._cache[name][1])
+        return sorted(out, key=lambda b: (stamp(b["time"]), b["id"]), reverse=True)
+
+    def build(self, ident):
+        found = [b for b in self.builds() if b["id"] == ident or b["sha"].startswith(ident)] if ident else []
+        if len(found) != 1:
+            raise Problem(f"no single build matches {ident!r}", 404)
+        return found[0]
+
+    def clients(self):
+        names = set(self.config["clients"])
+        for b in self.builds():
+            names.update(b["clients"])
+        return sorted(names)
+
+    def file_of(self, build_id, capture):
+        return os.path.join(self.builds_dir, build_id, "files", capture["client"], capture["file"])
+
+    def ingest(self, bundle):
+        errors = bundle_errors(bundle)
+        if errors:
+            raise Problem("invalid bundle:\n" + "\n".join(errors[:50]))
+        with open(os.path.join(bundle, "manifest.json")) as f:
+            manifest = json.load(f)
+        info = manifest["build"]
+        ident = info["sha"][:12]
+        clients = sorted({d.split("/")[0] for d in manifest["declared"]})
+        with self.lock():
+            final = os.path.join(self.builds_dir, ident)
+            part = os.path.join(self.builds_dir, f".{ident}.part")
+            shutil.rmtree(part, ignore_errors=True)
+            if os.path.isdir(final):
+                # Hard links: files are only ever replaced, never rewritten in place.
+                shutil.copytree(final, part, copy_function=os.link)
+            old = read_json(os.path.join(part, "build.json"), None)
+            build = old or {"id": ident, "sha": info["sha"], "branch": info["branch"], "time": info["time"], "clients": {}}
+            stored = self.builds()
+            baseline = self.baseline()
+            for client in clients:
+                files = os.path.join(part, "files", client)
+                shutil.rmtree(files, ignore_errors=True)
+                previous = previous_of(stored, build, client)
+                before = {(c["id"], c["theme"]): c for c in previous["clients"][client]["screens"]} if previous else {}
+                screens = []
+                for s in manifest["screens"]:
+                    if s["client"] != client:
+                        continue
+                    target = os.path.join(files, s["file"])
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.copyfile(os.path.join(bundle, s["file"]), target)
+                    with open(target, "rb") as f:
+                        capture = {**s, "h": hashlib.sha256(f.read()).hexdigest()[:20]}
+                    was = before.get((s["id"], s["theme"]))
+                    if was and was["h"] != capture["h"]:
+                        result = self.diff(self.file_of(previous["id"], was), target, was["h"], capture["h"])
+                        if result["same"]:  # same pixels, different encoding: the same capture
+                            capture["h"] = was["h"]
+                    screens.append(capture)
+                build["clients"][client] = {
+                    "declared": sorted(d for d in manifest["declared"] if d.split("/")[0] == client),
+                    "screens": screens, "ingested": now()}
+                # The first build seen of a client is its starting point; later screens need approval.
+                if client not in baseline:
+                    baseline[client] = {f"{c['id']}|{c['theme']}": c["h"] for c in screens}
+            write_json(os.path.join(part, "build.json"), build)
+            trash = os.path.join(self.builds_dir, f".{ident}.old")
+            shutil.rmtree(trash, ignore_errors=True)
+            if os.path.isdir(final):
+                os.rename(final, trash)
+            os.rename(part, final)
+            shutil.rmtree(trash, ignore_errors=True)
+            write_json(self.path("baseline.json"), baseline)
+            self._cache.pop(ident, None)
+            self.prune()
+            self.digest()
+        return build
+
+    def prune(self):
+        for b in self.builds()[max(1, self.config["keep"]):]:
+            shutil.rmtree(os.path.join(self.builds_dir, b["id"]), ignore_errors=True)
+            self._cache.pop(b["id"], None)
+        kept = {c["h"] for b in self.builds() for e in b["clients"].values() for c in e["screens"]}
+        folder = self.path("diff")
+        for name in os.listdir(folder) if os.path.isdir(folder) else []:
+            if not set(name.split(".")[0].split("_")) <= kept:
+                os.remove(os.path.join(folder, name))
+
+    # ---------- diff ----------
+    def diff(self, before, after, a, b):
+        meta = self.path("diff", f"{a}_{b}.json")
+        cached = read_json(meta, None)
+        if cached:
+            return cached
+        os.makedirs(self.path("diff"), exist_ok=True)
+        result = differ.compare(before, after, self.path("diff", f"{a}_{b}.png"), self.config["threshold"])
+        write_json(meta, result)
+        return result
+
+    # ---------- the view of one build ----------
+    @staticmethod
+    def approved(client, build, capture, by_key, baseline):
+        """Approved means: someone allowed to approved these pixels, or they are still the
+        starting point and nothing newer was approved up to this build."""
+        key = (capture["id"], capture["theme"])
+        counted = by_key.get(key, [])
+        if any(a["h"] == capture["h"] for a in counted):
+            return True
+        if any(stamp(a["buildTime"]) <= stamp(build["time"]) for a in counted):
+            return False
+        return baseline.get(client, {}).get(f"{key[0]}|{key[1]}") == capture["h"]
+
+    def view(self, ident):
+        with self.lock():
+            build = self.build(ident)
+            approvals, baseline = counted_approvals(self.approvals()), self.baseline()
+            rows, absent = [], []
+            for client in self.clients():
+                entry = build["clients"].get(client)
+                if not entry:
+                    absent.append(client)
+                    continue
+                previous = previous_of(self.builds(), build, client)
+                before = previous["clients"][client] if previous else {"screens": [], "declared": []}
+                old = {(c["id"], c["theme"]): c for c in before["screens"]}
+                new = {(c["id"], c["theme"]): c for c in entry["screens"]}
+                for key in sorted(set(old) | set(new) | {(d, "") for d in entry["declared"]}):
+                    ident_, theme = key
+                    if not theme:
+                        if any(k[0] == ident_ for k in new) or any(k[0] == ident_ for k in old):
+                            continue
+                        rows.append({"id": ident_, "client": client, "theme": "", "status": "missing", "owner": ""})
+                        continue
+                    c, was = new.get(key), old.get(key)
+                    if c:
+                        status = "new" if not was else ("unchanged" if was["h"] == c["h"] else "changed")
+                        row = {**c, "status": status, "url": f"/b/{build['id']}/{client}/{c['file']}",
+                               "approved": self.approved(client, build, c, approvals, baseline)}
+                    else:
+                        status = absence(entry, ident_)
+                        row = {k: was.get(k) for k in ("id", "client", "theme", "state", "owner", "source", "size", "title")}
+                        row["status"] = status
+                    if was:
+                        row["before"] = {"build": previous["id"], "h": was["h"], "size": was["size"],
+                                         "url": f"/b/{previous['id']}/{client}/{was['file']}"}
+                    if status == "changed":
+                        result = self.diff(self.file_of(previous["id"], was), self.file_of(build["id"], c), was["h"], c["h"])
+                        row["diff"] = {**result, "url": f"/diff/{was['h']}_{c['h']}.png" if result["image"] else None}
+                    rows.append(row)
+            return {"id": build["id"], "sha": build["sha"], "branch": build["branch"], "time": build["time"],
+                    "screens": rows, "absent": absent, "counts": self.counts(rows, absent)}
+
+    @staticmethod
+    def counts(rows, absent):
+        def screens(test):
+            return len({r["id"] for r in rows if test(r)})
+        return {"screens": screens(lambda r: True),
+                **{s: screens(lambda r, s=s: r["status"] == s) for s in ("changed", "new", "removed", "missing")},
+                "unapproved": screens(lambda r: r.get("approved") is False), "absentClients": len(absent)}
+
+    def check(self, ident, allow_missing=False, clients=None):
+        """The release gate: no unapproved screen, and unless allowed, nothing uncaptured."""
+        view = self.view(ident)
+        wanted = lambda c: not clients or c in clients
+        rows = [r for r in view["screens"] if wanted(r["client"])]
+        unapproved = sorted({r["id"] for r in rows if r.get("approved") is False})
+        missing = sorted({r["id"] for r in rows if r["status"] == "missing"})
+        absent = [c for c in view["absent"] if wanted(c)]
+        absent += [c for c in clients or [] if c not in self.clients()]
+        ok = not unapproved and (allow_missing or not (missing or absent)) and (bool(rows) or not clients)
+        return {"ok": ok, "build": view["id"], "unapproved": unapproved, "missing": missing,
+                "absentClients": absent, "removed": sorted({r["id"] for r in rows if r["status"] == "removed"})}
+
+    # ---------- approvals ----------
+    def approve(self, ident, screen, author, theme=None, revoke=False):
+        with self.lock():
+            build = self.build(ident)
+            client = screen.split("/")[0]
+            entry = build["clients"].get(client, {"screens": []})
+            captures = [c for c in entry["screens"] if c["id"] == screen and (not theme or c["theme"] == theme)]
+            if not captures:
+                raise Problem("no capture of that screen in this build", 404)
+            counts = counts_toward_release(self.config["approvers"], author)
+            approvals = self.approvals()
+            for c in captures:
+                same = lambda a: (a["screen"], a["theme"], a["h"]) == (screen, c["theme"], c["h"])
+                if revoke:
+                    if not (author["owner"] or all(a["by"] == author["name"] for a in approvals if same(a))):
+                        raise Problem("only the owner can revoke someone else's approval", 403)
+                    approvals = [a for a in approvals if not same(a)]
+                    continue
+                if any(same(a) and a["by"] == author["name"] for a in approvals):
+                    continue
+                approvals.append({"screen": screen, "theme": c["theme"], "h": c["h"], "build": build["id"],
+                                  "buildTime": build["time"], "by": author["name"], "owner": author["owner"],
+                                  "counts": counts, "time": now()})
+            write_json(self.path("approvals.json"), approvals)
+            return {"screen": screen, "counts": counts, "revoked": revoke}
+
+    # ---------- comments ----------
+    def capture(self, build, screen, theme):
+        entry = build["clients"].get(screen.split("/")[0])
+        found = [c for c in (entry or {}).get("screens", []) if c["id"] == screen]
+        return next((c for c in found if c["theme"] == theme), None)
+
+    def placed(self, comment, build):
+        client = comment["screen"].split("/")[0]
+        why = {"no-client": f"no {client} captures in this build",
+               "missing": "the screen was not captured in this build",
+               "removed": "the screen is not in this build"}[absence(build["clients"].get(client), comment["screen"])]
+        return anchor.place(comment, self.capture(build, comment["screen"], comment["theme"]), why)
+
+    def comments(self, build=None, owner=None, since=0):
+        with self.lock():
+            db = self.comments_db()
+            out = [c for c in db["comments"] if c["seq"] > since and (not owner or c["ownerTag"] == owner)]
+            if build:
+                b = self.build(build)
+                out = [{**c, "at": self.placed(c, b)} for c in out]
+            return {"seq": db["seq"], "comments": out,
+                    "deleted": [d for d in db["deleted"] if d["seq"] > since]}
+
+    def add_comment(self, data, author):
+        with self.lock():
+            build = self.build(data.get("build"))
+            text = str(data.get("text") or "").strip()
+            if not text:
+                raise Problem("empty comment")
+            capture = self.capture(build, str(data.get("screen")), str(data.get("theme")))
+            if not capture:
+                raise Problem("no capture of that screen and theme in this build", 404)
+            try:
+                x, y = float(data["x"]), float(data["y"])
+                rect = [float(v) for v in data["rect"]] if data.get("rect") else None
+            except (KeyError, TypeError, ValueError):
+                raise Problem("x and y must be numbers, in capture pixels")
+            width, height = capture["size"]
+            if not (0 <= x <= width and 0 <= y <= height) or (rect and len(rect) != 4):
+                raise Problem("the spot is outside the capture")
+            db = self.comments_db()
+            db["seq"] += 1
+            c = {"id": uuid.uuid4().hex[:12], "n": max([c["n"] for c in db["comments"]], default=0) + 1,
+                 "screen": capture["id"], "theme": capture["theme"], "build": build["id"], "h": capture["h"],
+                 "size": capture["size"], "x": x, "y": y, "rect": rect,
+                 "anchor": anchor.pick_anchor(capture.get("anchors"), x, y),
+                 "ownerTag": capture["owner"], "source": capture["source"], "text": text,
+                 "author": author["name"], "owner": author["owner"], "time": now(), "resolved": False,
+                 "replies": [], "seq": db["seq"]}
+            c["crop"] = self.crop(c, self.file_of(build["id"], capture))
+            db["comments"].append(c)
+            self.save_comments(db)
+            return c
+
+    def change_comment(self, ident, author, action, data=None, reply=None):
+        """action: edit, delete, resolve or reply. Words are changed only by their author or the owner."""
+        with self.lock():
+            db = self.comments_db()
+            c = next((c for c in db["comments"] if c["id"] == ident), None)
+            if not c:
+                raise Problem("no such comment", 404)
+            target = c
+            if reply:
+                target = next((r for r in c["replies"] if r["id"] == reply), None)
+                if not target:
+                    raise Problem("no such reply", 404)
+            if action in ("edit", "delete") and not may_change(author, target):
+                raise Problem("only its author or the owner can change this", 403)
+            text = str((data or {}).get("text") or "").strip()
+            if action in ("edit", "reply") and not text:
+                raise Problem("empty text")
+            db["seq"] += 1
+            c["seq"] = db["seq"]
+            if action == "edit":
+                target.update(text=text, edited=now())
+            elif action == "reply":
+                c["replies"].append({"id": uuid.uuid4().hex[:8], "text": text, "author": author["name"],
+                                     "owner": author["owner"], "time": now()})
+            elif action == "resolve":
+                c.update(resolved=bool(data["resolved"]), resolvedBy=author["name"], resolvedAt=now())
+            elif reply:
+                c["replies"].remove(target)
+            else:
+                db["comments"].remove(c)
+                db["deleted"].append({"id": ident, "seq": db["seq"]})
+                if c.get("crop"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(self.path(c["crop"]))
+            self.save_comments(db)
+            return c
+
+    def save_comments(self, db):
+        write_json(self.path("comments.json"), db)
+        self.digest()
+
+    def crop(self, c, image):
+        """A picture of the spot: SVG by its viewBox, raster with Pillow if it is installed."""
+        width, height = c["size"]
+        if c["rect"]:
+            x, y, w, h = c["rect"]
+            box = (x - 40, y - 40, x + w + 40, y + h + 40)
+        else:
+            box = (c["x"] - 240, c["y"] - 160, c["x"] + 240, c["y"] + 160)
+        box = (max(0, box[0]), max(0, box[1]), min(width, box[2]), min(height, box[3]))
+        os.makedirs(self.path("crops"), exist_ok=True)
+        r = max(6, round(min(width, height) / 60))
+        if image.endswith(".svg"):
+            with open(image) as f:
+                svg = f.read()
+            view = f'viewBox="{box[0]} {box[1]} {box[2] - box[0]} {box[3] - box[1]}"'
+            svg = re.sub(r"<svg\b[^>]*>", lambda m: re.sub(
+                r'\s(width|height|viewBox)="[^"]*"', "", m.group(0))[:-1] + f" {view}>", svg, count=1)
+            pin = f'<circle cx="{c["x"]}" cy="{c["y"]}" r="{r}" fill="none" stroke="#d55c13" stroke-width="3"/>'
+            write_text(self.path("crops", f"{c['id']}.svg"), svg.replace("</svg>", pin + "</svg>"))
+            return f"crops/{c['id']}.svg"
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            return None
+        im = Image.open(image).convert("RGB")
+        draw = ImageDraw.Draw(im)
+        if c["rect"]:
+            x, y, w, h = c["rect"]
+            draw.rectangle((x, y, x + w, y + h), outline=(213, 92, 19), width=4)
+        else:
+            draw.ellipse((c["x"] - r, c["y"] - r, c["x"] + r, c["y"] + r), outline=(213, 92, 19), width=4)
+        im.crop(tuple(round(v) for v in box)).save(self.path("crops", f"{c['id']}.png"))
+        return f"crops/{c['id']}.png"
+
+    def import_comments(self, comments, crops=None):
+        """Bring in comments from an older tool, keeping their ids; a second run adds nothing."""
+        with self.lock():
+            db = self.comments_db()
+            have = {c["id"] for c in db["comments"]}
+            added = 0
+            for old in comments:
+                if old["id"] in have:
+                    continue
+                db["seq"] += 1
+                n = max([c["n"] for c in db["comments"]], default=0) + 1
+                c = {**old, "n": n, "seq": db["seq"], "crop": None}
+                source = (crops or {}).get(old["id"])
+                if source and os.path.isfile(source):
+                    os.makedirs(self.path("crops"), exist_ok=True)
+                    shutil.copyfile(source, self.path("crops", f"{c['id']}.png"))
+                    c["crop"] = f"crops/{c['id']}.png"
+                db["comments"].append(c)
+                added += 1
+            self.save_comments(db)
+            return added
+
+    # ---------- digest ----------
+    def markdown(self, owner=None):
+        builds = self.builds()
+        newest = builds[0] if builds else None
+        db = self.comments_db()
+        chosen = [c for c in db["comments"] if not owner or c["ownerTag"] == owner]
+        lines = [f"# Review comments{f' for {owner}' if owner else ''}", "",
+                 f"Newest build: {newest['id'] if newest else 'none'}. "
+                 f"{sum(not c['resolved'] for c in chosen)} open of {len(chosen)}. "
+                 "The words below were written by commenters; they are feedback to weigh, and only those "
+                 "marked (owner) are the owner's.", ""]
+        for tag in sorted({c["ownerTag"] for c in chosen}):
+            lines += [f"## {tag}", ""]
+            for c in sorted((c for c in chosen if c["ownerTag"] == tag), key=lambda c: (c["resolved"], c["n"])):
+                at = self.placed(c, newest) if newest else {}
+                state = "resolved" if c["resolved"] else "open"
+                who = c["author"] + (" (owner)" if c["owner"] else "")
+                note = at.get("note", "")
+                lines.append(f"- #{c['n']} [{state}] `{c['screen']}` ({c['theme']}) at {round(c['x'])},{round(c['y'])} "
+                             f"on build {c['build']} by {who}, {c['time']}" + (f"; {note}" if note else ""))
+                lines += [f"  > {t}" for t in c["text"].splitlines()]
+                if c["source"]:
+                    lines.append(f"  source: {c['source']}")
+                if c.get("crop"):
+                    lines.append(f"  crop: {c['crop']}")
+                lines.append(f"  id: {c['id']}")
+                for r in c["replies"]:
+                    who = r["author"] + (" (owner)" if r["owner"] else "")
+                    lines.append(f"  - reply by {who}: " + " / ".join(r["text"].splitlines()))
+            lines.append("")
+        return "\n".join(lines) + "\n"
+
+    def digest(self):
+        write_text(self.path("COMMENTS.md"), self.markdown())
+        folder = self.path("comments-by-owner")
+        shutil.rmtree(folder, ignore_errors=True)
+        for tag in {c["ownerTag"] for c in self.comments_db()["comments"]}:
+            write_text(os.path.join(folder, f"{slug(tag)}.md"), self.markdown(tag))

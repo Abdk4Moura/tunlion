@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UI review</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <b>UI review</b>
+  <label>Build <select id="build"></select></label>
+  <span id="gate" class="chip"></span>
+  <label>Client <select id="client"></select></label>
+  <label>Theme <select id="theme"></select></label>
+  <span id="filters"></span>
+  <input id="find" placeholder="Find a screen" autocomplete="off">
+  <button id="who"></button>
+</header>
+<div id="absent" class="warn" hidden></div>
+<main>
+  <nav id="list"></nav>
+  <section id="view">
+    <div id="head"></div>
+    <div id="modes"></div>
+    <div id="stage"></div>
+  </section>
+  <aside>
+    <label><input type="checkbox" id="resolved"> Show resolved</label>
+    <div id="comments"></div>
+  </aside>
+</main>
+<div id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

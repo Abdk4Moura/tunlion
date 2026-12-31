@@ -1,0 +1,44 @@
+"""Small real PNG bundles for the tests."""
+import json
+import os
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+
+def png(path, width=40, height=30, colour=(255, 255, 255), dot=None):
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            rows += bytes((0, 0, 0) if dot == (x, y) else colour)
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))
+
+
+def bundle(directory, number, screens, declared=None, client="app"):
+    """screens: {name: {colour, dot, anchors, owner, theme}}. Build `number` is newer than `number - 1`."""
+    out = []
+    for name, spec in screens.items():
+        theme = spec.get("theme", "light")
+        file = f"{name}-{theme}.png"
+        png(os.path.join(directory, file), colour=spec.get("colour", (255, 255, 255)), dot=spec.get("dot"))
+        out.append({"id": f"{client}/{name}", "client": client, "state": "s", "theme": theme, "size": [40, 30],
+                    "file": file, "owner": spec.get("owner", "lane-a"), "source": "src/x.py:1",
+                    **({"anchors": spec["anchors"]} if "anchors" in spec else {})})
+    manifest = {"version": 1,
+                "build": {"sha": f"{number:07x}" + "0" * 33, "branch": "main",
+                          "time": f"2026-01-{number:02d}T00:00:00Z"},
+                "screens": out,
+                "declared": [f"{client}/{n}" for n in (declared or screens)]}
+    with open(os.path.join(directory, "manifest.json"), "w") as f:
+        json.dump(manifest, f)
+    return directory
