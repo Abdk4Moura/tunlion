@@ -3,6 +3,7 @@
 //! (quic-go's connect-ip-go) is the other end; see ../goclient.
 
 mod bench;
+#[path = "../../../crates/filament-peerloop/src/l3/connect_ip/capsule.rs"]
 mod capsule;
 mod gate;
 #[path = "/var/tmp/masque/tree/crates/filament-signal/src/hybrid_kx.rs"]
