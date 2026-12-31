@@ -1613,6 +1613,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3"
+version = "0.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-datagram"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33506259bf069eb8ea1163917f9712bcb0826a8f347ea8d56eba19a3c6f00640"
+dependencies = [
+ "bytes",
+ "h3",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41dac2c8d40fbb0c18ba9b0293aad69b61d0de96fbdd0b6b286bd83d9392d0cf"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h3",
+ "h3-datagram",
+ "quinn",
+ "tokio-util",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2845,6 +2883,7 @@ checksum = "b9e20a958963c291dc322d98411f541009df2ced7b5a4f2bd52337638cfccf20"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -4419,11 +4458,17 @@ dependencies = [
  "filament-id",
  "filament-pair",
  "getrandom 0.2.17",
+ "h3",
+ "h3-datagram",
+ "h3-quinn",
  "hex",
+ "http",
  "libc",
  "proc-macro2",
  "quinn",
+ "rcgen",
  "ring",
+ "rustls",
  "secret-write",
  "serde",
  "serde_json",
@@ -4448,6 +4493,7 @@ dependencies = [
  "webrtc",
  "windows-sys 0.59.0",
  "wintun",
+ "x509-parser",
  "zbus",
  "zeroize",
 ]

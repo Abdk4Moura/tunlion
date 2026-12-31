@@ -146,6 +146,8 @@ fn flow_owner(peers: &HashMap<String, Peer>, pid: &str) -> String {
 pub struct Gate {
     epoch: Instant,
     state: Mutex<State>,
+    /// Counts `refresh`es: the facts a decision rests on may have changed (CONNECT-IP sessions ask again).
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// What lockdown refuses before the filter: a packet of a flow the peer
@@ -304,6 +306,7 @@ impl Gate {
             .collect();
         Gate {
             epoch: Instant::now(),
+            changed: tokio::sync::watch::channel(0).0,
             state: Mutex::new(State {
                 peers: HashMap::new(),
                 host: HostAccess::default(),
@@ -383,6 +386,31 @@ impl Gate {
         st.own.addrs = addrs;
         st.subnets = subnets;
         Self::invalidate(&mut st);
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// Told on every `refresh`.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// The engine's answer for a CONNECT-IP client key: `None` unless it is an enrolled client of this
+    /// mesh, else the prefixes this device serves it (`connect_ip::view::reachable`). Fails closed
+    /// like every gate decision: no store, no answer.
+    #[cfg(feature = "connect-ip")]
+    pub fn client_reach(&self, key: &[u8; 32]) -> Option<Vec<Prefix>> {
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        if st.view.is_none() {
+            st.view = Some(View::build(st));
+        }
+        let v = st.view.as_ref()?;
+        if v.self_id.is_empty() {
+            return None;
+        }
+        let client = access_store::device_id(key);
+        let e = access_store::engine_from_parts(&v.objects, &v.local, &v.world, v.now);
+        (e.client_until(&client) > 0).then(|| super::connect_ip::view::reachable(&e, &v.self_id, &client))
     }
 
     /// Record a packet we are sending through `pid`.
@@ -1309,5 +1337,26 @@ mod tests {
             !g_nokey.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8096)),
             "present store without self_key must fail closed"
         );
+    }
+}
+
+#[cfg(all(test, feature = "connect-ip"))]
+mod client_reach_tests {
+    use super::*;
+
+    /// With no access store the gate has no objects, so no key is a client and none reaches anything.
+    #[test]
+    fn a_gate_with_no_store_knows_no_client() {
+        let gate = Gate::new(Vec::new());
+        assert_eq!(gate.client_reach(&[7; 32]), None);
+    }
+
+    /// A refresh tells every CONNECT-IP session to ask the engine again.
+    #[test]
+    fn a_refresh_is_announced_to_sessions() {
+        let gate = Gate::new(Vec::new());
+        let rx = gate.changes();
+        gate.refresh(HostAccess::default(), (Vec::new(), Vec::new()), &[]);
+        assert!(rx.has_changed().unwrap());
     }
 }

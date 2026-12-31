@@ -7,11 +7,17 @@
 //! module holds no rule store; `tests/connect_ip_boundary.rs` fails if it grows one.
 
 pub mod capsule;
+pub mod host;
+pub mod server;
+pub mod tls;
 pub mod view;
 
 #[cfg(test)]
 mod boundary {
-    const FILES: [(&str, &str); 3] = [
+    const FILES: [(&str, &str); 6] = [
+        ("tls.rs", include_str!("tls.rs")),
+        ("host.rs", include_str!("host.rs")),
+        ("server.rs", include_str!("server.rs")),
         ("mod.rs", include_str!("mod.rs")),
         ("capsule.rs", include_str!("capsule.rs")),
         ("view.rs", include_str!("view.rs")),
@@ -37,6 +43,6 @@ mod boundary {
     fn what_a_client_may_reach_is_asked_in_one_place() {
         let asks = FILES.iter().filter(|(n, s)| *n != "view.rs" && s.split("#[cfg(test)]").next().unwrap().contains("route_prefix_allowed")).count();
         assert_eq!(asks, 0, "route_prefix_allowed is asked only in view.rs");
-        assert!(FILES[2].1.contains("route_prefix_allowed"));
+        assert!(FILES.iter().find(|(n, _)| *n == "view.rs").unwrap().1.contains("route_prefix_allowed"));
     }
 }

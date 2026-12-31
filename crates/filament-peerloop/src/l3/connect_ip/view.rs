@@ -1,6 +1,10 @@
 //! What an enrolled client may reach through this device: the one function that decides it.
 
+use std::net::IpAddr;
+
 use tunlion_access::{Engine, Prefix};
+
+use super::capsule;
 
 /// The prefixes `router` serves that `client` holds a route grant for, in the engine's order. The
 /// engine decides each one (`route_prefix_allowed`; an exit's rank is `route_prefix_rank`, which
@@ -12,6 +16,31 @@ pub fn reachable(engine: &Engine<'_>, router: &str, client: &str) -> Vec<Prefix>
         .into_iter()
         .filter(|p| engine.route_prefix_allowed(router, client, *p))
         .collect()
+}
+
+/// What ROUTE_ADVERTISEMENT carries: this device's own address for the client and each reachable
+/// prefix as an address range, v4 before v6, ascending, no repeats (RFC 9484 section 4.8). Format
+/// only; which prefixes appear is [`reachable`]'s decision.
+pub fn ranges(own: IpAddr, prefixes: &[Prefix]) -> Vec<capsule::Range> {
+    let mut v: Vec<(IpAddr, IpAddr)> = std::iter::once((own, own)).chain(prefixes.iter().map(prefix_range)).collect();
+    v.sort_by_key(|(start, _)| (start.is_ipv6(), *start));
+    v.dedup();
+    v.into_iter().map(|(start, end)| capsule::Range { start, end, proto: 0 }).collect()
+}
+
+fn prefix_range(p: &Prefix) -> (IpAddr, IpAddr) {
+    match p.addr {
+        IpAddr::V4(a) => {
+            let host = u32::MAX.checked_shr(u32::from(p.len)).unwrap_or(0);
+            let net = u32::from(a) & !host;
+            (IpAddr::V4(net.into()), IpAddr::V4((net | host).into()))
+        }
+        IpAddr::V6(a) => {
+            let host = u128::MAX.checked_shr(u32::from(p.len)).unwrap_or(0);
+            let net = u128::from(a) & !host;
+            (IpAddr::V6(net.into()), IpAddr::V6((net | host).into()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -72,5 +101,17 @@ mod tests {
         assert_eq!(got, ["10.9.0.0/16", "192.168.1.0/24"]);
         assert!(asked(&objs, "stranger").is_empty());
         assert!(asked(&objects(&[]), "c").is_empty(), "no grant, no route");
+    }
+
+    /// An exit is the whole space: v4 and v6 each as one range, after the device's own address.
+    #[test]
+    fn ranges_are_sorted_v4_first_and_an_exit_is_the_whole_space() {
+        let own: IpAddr = "fd00::1".parse().unwrap();
+        let ps: Vec<Prefix> = ["::/0", "0.0.0.0/0", "192.168.1.0/24"].iter().map(|p| p.parse().unwrap()).collect();
+        let got: Vec<String> = ranges(own, &ps).iter().map(|r| format!("{}-{}", r.start, r.end)).collect();
+        assert_eq!(
+            got,
+            ["0.0.0.0-255.255.255.255", "192.168.1.0-192.168.1.255", "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fd00::1-fd00::1"]
+        );
     }
 }

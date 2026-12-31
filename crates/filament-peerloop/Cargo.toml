@@ -45,7 +45,7 @@ mesh = ["dep:filament-overlay"]
 l3 = ["mesh", "dep:smoltcp", "dep:wintun", "dep:zbus"]
 # MASQUE CONNECT-IP for enrolled clients (RFC 9484). Off by default: it brings the HTTP/3 stack,
 # which a build that does not serve clients should not carry.
-connect-ip = ["l3"]
+connect-ip = ["l3", "dep:h3", "dep:h3-quinn", "dep:h3-datagram", "dep:http", "dep:x509-parser", "dep:rustls", "dep:rcgen"]
 # The receive dispatch loop and its host capability traits. Default-on for the
 # CLI; a reduced consumer that only wants the mechanics can omit it.
 dispatch = []
@@ -138,6 +138,15 @@ tokio = { version = "1.52.3", features = ["full"] }
 webrtc = "0.17.1"
 # Userspace L3 netstack (zero privilege, no OS device). Only with `l3`.
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"], optional = true }
+
+# MASQUE CONNECT-IP (feature `connect-ip`): the HTTP/3 stack and the client-certificate reader.
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", features = ["datagram"], optional = true }
+h3-datagram = { version = "0.0.3", optional = true }
+http = { version = "1", optional = true }
+x509-parser = { version = "0.16", optional = true }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"], optional = true }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"], optional = true }
 
 # The mount server's directory-relative ("*at") calls are POSIX; the non-unix
 # arm is std-only (Windows mounts go through WinFsp). Same version as the CLI.
