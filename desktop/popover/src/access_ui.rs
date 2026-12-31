@@ -165,7 +165,13 @@ pub(super) type Reads = (Option<Value>, Option<Value>, Option<Value>);
 
 /// The CLI read for these pages.
 pub(super) fn read() -> Reads {
-    (common::run_json(&["rules", "--json"], super::READ), common::run_json(&["groups", "--json"], super::READ), common::run_json(&["pending", "list", "--json"], super::READ))
+    // Three processes at once, as the window's other reads.
+    std::thread::scope(|sc| {
+        let run = |argv: &'static [&'static str]| sc.spawn(move || common::run_json(argv, super::READ));
+        let (rules, groups, pending) = (run(&["rules", "--json"]), run(&["groups", "--json"]), run(&["pending", "list", "--json"]));
+        let got = |h: std::thread::ScopedJoinHandle<'_, Option<Value>>| h.join().ok().flatten();
+        (got(rules), got(groups), got(pending))
+    })
 }
 
 /// The contract's own examples (desktop/common/access-contract), for preview

@@ -1023,25 +1023,43 @@ struct Want {
 }
 
 fn read(w: Want) -> Read {
-    let fleet = w.fleet;
-    Read {
-        me: if w.me { crate::read_me() } else { None },
-        devices: common::run_json(&bridge::devices::ARGV, READ),
-        requests: common::run_json(&["requests", "--json"], READ),
-        status: common::run_json(&["status", "--json"], READ),
-        settings: if w.settings { common::run_json(&["set", "--json"], READ).filter(Value::is_array) } else { None },
+    // Each read is its own `tunlion` process. They run at once: the window
+    // has its data after the slowest one, not after their sum (on a Mac each
+    // process start is a large part of a read, and the first read is nine).
+    std::thread::scope(|sc| {
+        let run = |argv: &'static [&'static str]| sc.spawn(move || common::run_json(argv, READ));
+        let me = w.me.then(|| sc.spawn(crate::read_me));
+        let devices = run(&bridge::devices::ARGV);
+        let requests = run(&["requests", "--json"]);
+        let status = run(&["status", "--json"]);
+        let settings = w.settings.then(|| run(&["set", "--json"]));
         // `owner list` fails where there is no owner store: no Fleet here.
-        owner: fleet.then(|| common::run_json(&["owner", "list", "--json"], READ).filter(|v| v["ok"] != false)),
-        pending: if fleet { common::run_json(&["pending", "list", "--json"], READ) } else { None },
-        keys: if fleet { common::run_json(&["join-keys", "--json"], READ) } else { None },
-        grants: w.grants.then(|| common::run_json(&["grants", "--json"], READ).filter(|v| v["ok"] == true)),
+        let owner = w.fleet.then(|| run(&["owner", "list", "--json"]));
+        let pending = w.fleet.then(|| run(&["pending", "list", "--json"]));
+        let keys = w.fleet.then(|| run(&["join-keys", "--json"]));
+        let grants = w.grants.then(|| run(&["grants", "--json"]));
         // #964's view of one device; where the CLI has none, nothing.
-        view: w.view.map(|n| {
-            let v = common::run_json(&["devices", &n, "--json"], READ).filter(|v| v.get("lines").is_some());
-            (n, v)
-        }),
-        access: w.access.then(access_ui::read),
-    }
+        let view = w.view.map(|n| {
+            let a = n.clone();
+            (n, sc.spawn(move || common::run_json(&["devices", &a, "--json"], READ)))
+        });
+        let access = w.access.then(|| sc.spawn(access_ui::read));
+        // A read whose thread died is a read with no answer.
+        let got = |h: std::thread::ScopedJoinHandle<'_, Option<Value>>| h.join().ok().flatten();
+        Read {
+            me: me.and_then(|h| h.join().ok().flatten()),
+            devices: got(devices),
+            requests: got(requests),
+            status: got(status),
+            settings: settings.and_then(got).filter(Value::is_array),
+            owner: owner.map(|h| got(h).filter(|v| v["ok"] != false)),
+            pending: pending.and_then(got),
+            keys: keys.and_then(got),
+            grants: grants.map(|h| got(h).filter(|v| v["ok"] == true)),
+            view: view.map(|(n, h)| (n, got(h).filter(|v| v.get("lines").is_some()))),
+            access: access.and_then(|h| h.join().ok()),
+        }
+    })
 }
 
 fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
