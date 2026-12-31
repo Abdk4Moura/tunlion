@@ -3,10 +3,15 @@
 
   bundle.py OUT_BUNDLE CRAWL_BUNDLE
 
-A screen's id is its phone state, its route and the crawl's number for it within that route
-("android/owner/device-2"): no wording goes into it, so rewording the app keeps every id.
-What must be there comes from the app's own routes (enum class Screen) and the phone states:
-a route no state reached, or a state with no capture, is missing.
+A screen's id is its phone state and the name the app tags its window with
+("android/owner/home.actions"; "screen:home/actions" in the app, ReviewHook.kt), so neither
+rewording nor the order the crawl finds things in moves it. A second look of the same window
+(a toggle on, another device) is "<name>.2". An app without the tags is named by the route
+and the crawl's count ("device-2"). "formerly" carries the older names, so comments and
+approvals follow.
+What must be there: every route of the app (enum class Screen) reached somewhere, and a
+capture in every phone state. A screen that was there before and is gone fails the release
+check in the server until its removal is approved.
 """
 import argparse
 import glob
@@ -46,13 +51,53 @@ def twin_of(screen):
     return f"{name}.{word}-{hashlib.sha1(way.encode()).hexdigest()[:6]}"
 
 
-def screen_id(state, number):
-    """number: the crawl's own, the route and its count in discovery order ("device-2")."""
-    return f"android/{state}/{number}"
+def screen_id(state, name):
+    return f"android/{state}/{name}"
+
+
+TAG = "screen:"
+
+
+def is_screen_tag(node):
+    return str(node.get("tag", "")).startswith(TAG)
+
+
+def tag_of(screen):
+    """The name the app gave the front window ("home/actions" as "home.actions"), or None."""
+    nodes = screen["frames"][0].get("nodes", [])
+    top = top_root(nodes)
+    found = next((n for n in nodes if (n.get("root") or 0) == top and is_screen_tag(n)), None)
+    return found["tag"][len(TAG):].replace("/", ".") if found else None
+
+
+def names_of(screens):
+    """{crawl id: name} for one phone state's screens."""
+    if not any(is_screen_tag(n) for s in screens for n in s["frames"][0].get("nodes", [])):
+        return {s["id"]: s["id"] for s in screens}
+    untagged = [s["id"] for s in screens if not tag_of(s)]
+    if untagged:
+        raise SystemExit(f"windows without a {TAG}<route>/<name> tag (give the sheet or dialog a name): "
+                         + ", ".join(untagged[:10]))
+    names, seen = {}, {}
+    for s in screens:
+        name = tag_of(s)
+        seen[name] = seen.get(name, 0) + 1
+        names[s["id"]] = name if seen[name] == 1 else f"{name}.{seen[name]}"
+    return names
+
+
+def routes_of(source):
+    """The app's routes, from its Screen enum however it is laid out."""
+    found = re.search(r"enum class Screen\s*\{([^}]*)\}", source)
+    routes = re.findall(r"\b[A-Z][A-Z0-9_]+\b", re.sub(r"//[^\n]*|/\*.*?\*/", "", found.group(1), flags=re.S)) if found else []
+    if not routes:
+        raise SystemExit("no routes found in enum class Screen: route coverage would be silently off")
+    return routes
 
 
 def label_of(node):
-    text = next((node[k] for k in ("text", "desc", "tag") if node.get(k)), "") or str(node.get("key", "")).split(":", 1)[-1]
+    text = next((node[k] for k in ("text", "desc", "tag") if node.get(k) and not (k == "tag" and is_screen_tag(node))),
+                "") or str(node.get("key", "")).split(":", 1)[-1].replace(str(node.get("tag", "")), "")
     return re.sub(r"\s+", " ", str(text)).strip()[:90]
 
 
@@ -106,7 +151,8 @@ def anchors(frames):
     out = []
     for i, frame in enumerate(frames):
         for n in frame.get("nodes", []):
-            label = next((f"{k}:{n[k]}" for k in ("tag", "text", "desc") if n.get(k)), None)
+            label = next((f"{k}:{n[k]}" for k in ("tag", "text", "desc")
+                          if n.get(k) and not (k == "tag" and is_screen_tag(n))), None)
             if label and n.get("b") and not n.get("scroll"):
                 out.append({"key": label[:300], "box": n["b"], "frame": i})
     return out
@@ -189,7 +235,8 @@ def main():
                            "navBar": app.get("navDp", 18), "density": app.get("density", 2.625),
                            "states": [s for s in PRIMARY if s in labels] + [s for s in labels if s not in PRIMARY]}
     for group in app["states"]:
-        targets = {s["id"]: (screen_id(group["state"], s["id"]), s) for s in group["screens"]}
+        names = names_of(group["screens"])
+        targets = {s["id"]: (screen_id(group["state"], names[s["id"]]), s) for s in group["screens"]}
         outgoing = {}
         for e in group["edges"]:
             outgoing.setdefault(e["from"], []).append(e)
@@ -199,7 +246,8 @@ def main():
                 sources[route] = common.source_of(f"Screen.{route} ->", "android/app/src/main/java")
             bundle.declare(ident)
             found = links(screen, outgoing.get(screen["id"], []), targets)
-            extra = {"links": found, "layer": screen.get("windows", 1), "start": screen.get("start"),
+            older = [screen_id(group["state"], n) for n in (twin_of(screen), screen["id"])]
+            extra = {"formerly": sorted(set(older) - {ident}), "links": found, "layer": screen.get("windows", 1), "start": screen.get("start"),
                      "twin": twin_of(screen), "stateLabel": labels[group["state"]], "short": screen["id"],
                      "sheet": sheet_of(screen, app["size"]), "scrollBox": scroll_box(screen)}
             for theme, series in (("light", screen.get("frames") or []), ("dark", screen.get("dark") or [])):
@@ -210,14 +258,15 @@ def main():
                     bundle.add(ident, theme, app["size"], files[0][0], state=group["state"], source=sources[route],
                                anchors=anchors(screen["frames"]), title=title_of(screen), frames=files[1:],
                                thumb=thumb if os.path.isfile(thumb) else None, **extra)
+    captured = {g["state"] for g in app["states"] if g["screens"]}
     for state in STATES:
-        if state not in labels:
+        if state not in captured:
             bundle.declare(screen_id(state, "home"))
     # The app's own list of routes: one the crawl never reached is missing, not forgotten.
-    enum = common.git("grep", "-h", "enum class Screen {", meta["sha"], "--", "android/app/src/main/java")
-    seen = {s["route"] for g in app["states"] for s in g["screens"]}
-    for route in re.findall(r"[A-Z][A-Z_]+", enum.split("{", 1)[1]):
-        if route not in seen:
+    where = common.git("grep", "-l", "enum class Screen", meta["sha"], "--", "android/app/src/main/java")
+    reached = {s["route"] for g in app["states"] for s in g["screens"]}
+    for route in routes_of(common.git("show", where.splitlines()[0])):
+        if route not in reached:
             bundle.declare(f"android/route/{route.lower().replace('_', '-')}")
     sha = a.sha or meta["sha"]
     if not same_app(meta["sha"], sha):

@@ -1,5 +1,6 @@
 package com.tunlion.android
 
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -108,7 +109,7 @@ internal fun RecoveryWordsGroup(onSensitiveScreen: (Boolean) -> Unit = {}) {
         }
     }
     line?.let { Text(it, style = TlType.small, color = tl.sub, modifier = Modifier.padding(horizontal = 4.dp)) }
-    if (confirmRemove) TlConfirmDialog(SealStrings.REMOVE_TITLE, SealStrings.REMOVE_BODY,
+    if (confirmRemove) TlConfirmDialog("remove-words", SealStrings.REMOVE_TITLE, SealStrings.REMOVE_BODY,
         confirmLabel = SealStrings.REMOVE_CONFIRM, destructive = true,
         onConfirm = { confirmRemove = false; SealedPhrase.remove(context); has = false; line = SealStrings.REMOVED },
         onDismiss = { confirmRemove = false })
@@ -125,7 +126,7 @@ internal fun RecoveryWordsGroup(onSensitiveScreen: (Boolean) -> Unit = {}) {
         }
         androidx.compose.ui.window.Dialog(onDismissRequest = { shown = null },
             properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn)) {
-            Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.testTag(screenTag("recovery-words")).fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Your recovery words", style = TlType.heading, color = tl.ink,
                     modifier = Modifier.semantics { heading() })
                 WordGrid(words)

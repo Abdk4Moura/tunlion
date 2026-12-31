@@ -17,6 +17,14 @@ object CurrentScreen {
     @Volatile var name: String = "HOME"
 }
 
+/**
+ * Names what a window shows, for tools that look at the app: the review captures know a screen
+ * by this, never by its words. A tag only, nothing is drawn and nothing behaves differently.
+ * A page's tag comes from its route, so a new screen has one; a sheet or dialog gives its name.
+ */
+internal fun screenTag(name: String? = null, route: String = CurrentScreen.name): String =
+    "screen:" + route.lowercase() + (name?.let { "/$it" } ?: "")
+
 internal fun reviewHook(debuggable: Boolean): ReviewHook? = if (!debuggable) null else try {
     Class.forName("com.tunlion.android.DebugReview").getDeclaredConstructor().newInstance() as ReviewHook
 } catch (_: ReflectiveOperationException) { null }

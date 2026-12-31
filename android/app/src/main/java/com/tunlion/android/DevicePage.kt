@@ -164,7 +164,7 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
         if (reduce) snap() else spring(dampingRatio = 0.45f, stiffness = 160f), label = "straight")
     val run = remember { Animatable(0f) }
     LaunchedEffect(straight >= 0.99f) { if (straight >= 0.99f && !reduce) run.animateTo(1f, tween(700, easing = FastOutSlowInEasing)) }
-    TlSheet(onDismiss, tall = true) {
+    TlSheet("check-connection", onDismiss, tall = true) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

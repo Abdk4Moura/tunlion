@@ -114,7 +114,7 @@ internal fun ExitNodeRow(
             detail = if (current != null && refusal != null) "Not in use, $refusal" else "Send internet traffic through a device",
             onClick = if (busy) null else ({ open = true }))
     }
-    if (open) TlSheet(onDismiss = { open = false }) {
+    if (open) TlSheet("exit-node", onDismiss = { open = false }) {
         Column(Modifier.fillMaxWidth().padding(bottom = Sp.s16)) {
             Row(Modifier.fillMaxWidth().padding(start = Sp.s24, end = Sp.s8, top = Sp.s8),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -270,7 +270,7 @@ internal data class HomeAction(val label: String, val icon: ImageVector, val sub
 @Composable
 internal fun ActionsSheet(actions: List<HomeAction>, onDismiss: () -> Unit) {
     val tl = LocalTl.current
-    TlSheet(onDismiss) {
+    TlSheet("actions", onDismiss) {
         Column(Modifier.fillMaxWidth().padding(bottom = Sp.s16)) {
             Row(Modifier.fillMaxWidth().padding(start = Sp.s24, end = Sp.s8, top = Sp.s8),
                 verticalAlignment = Alignment.CenterVertically) {

@@ -4,7 +4,7 @@ name: review-tool
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["tools/review/**", ".github/workflows/review-tool.yml"]
+    paths: ["tools/review/**", "android/app/src/main/**", ".github/workflows/review-tool.yml"]
 
 permissions:
   contents: read

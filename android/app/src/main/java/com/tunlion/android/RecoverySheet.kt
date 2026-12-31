@@ -60,7 +60,7 @@ internal fun PrintSheetAction(phrase: String) {
     val context = LocalContext.current
     var asking by remember { mutableStateOf(false) }
     QuietLink(SheetStrings.PRINT, androidx.compose.ui.Modifier.fillMaxWidth()) { asking = true }
-    if (asking) TlConfirmDialog(SheetStrings.WARN_TITLE, SheetStrings.WARN,
+    if (asking) TlConfirmDialog("print-warning", SheetStrings.WARN_TITLE, SheetStrings.WARN,
         confirmLabel = SheetStrings.GO, dismissLabel = SheetStrings.CANCEL,
         onConfirm = {
             asking = false

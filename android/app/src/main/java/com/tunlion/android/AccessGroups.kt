@@ -122,7 +122,7 @@ private fun GroupView(g: AccessGroup, data: AccessData, now: Long?, onDevice: ((
 @Composable
 internal fun DevicePickSheet(title: String, devices: List<String>, onDismiss: () -> Unit, newGroup: (() -> Unit)? = null, what: String = "device", onPick: (String) -> Unit) {
     val tl = LocalTl.current
-    TlSheet(onDismiss) {
+    TlSheet("pick-$what", onDismiss) {
         Text(title, style = TlType.title, color = tl.ink, modifier = Modifier.padding(Sp.s16).semantics { heading() })
         Column(Modifier.weight(1f, fill = false)) {
             // The empty value is "New group…": a name, then the same preview.
@@ -141,7 +141,7 @@ internal fun CreateGroupSheet(data: AccessData, onDismiss: () -> Unit, fixedFirs
     var name by rememberSaveable { mutableStateOf("") }
     var first by remember { mutableStateOf(fixedFirst) }
     val problem = AccessWords.groupNameProblem(name.trim(), data.groups.map { it.name })
-    TlSheet(onDismiss, tall = true) {
+    TlSheet("new-group", onDismiss, tall = true) {
         Text("Create a group", style = TlType.title, color = tl.ink, modifier = Modifier.padding(Sp.s16).semantics { heading() })
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = Sp.s16), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
             TlField(name, { name = it.take(40) }, "Group name", error = if (name.isNotEmpty()) problem else null, placeholder = "laptops")
@@ -186,7 +186,7 @@ internal fun GroupChangeSheet(core: TunlionCore, data: AccessData, change: Acces
         } catch (e: AccessJson.Failure) { problem = e.message
         } catch (_: Exception) { problem = "The preview did not come back." }
     }
-    TlSheet({ if (!saving) onDismiss() }) {
+    TlSheet("group-change", { if (!saving) onDismiss() }) {
         Column(Modifier.padding(Sp.s16), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
             Text(if (add) "Add $device to $group" else "Remove $device from $group", style = TlType.title, color = tl.ink,
                 modifier = Modifier.semantics { heading() })

@@ -250,7 +250,7 @@ internal fun ComposerSheet(core: TunlionCore, data: AccessData, start: RuleDraft
         } catch (_: Exception) { previewProblem = "The preview did not come back. Nothing was changed." }
     }
     fun picked(slot: String, next: RuleDraft) { d = next; open = nextOpen(slot, next) }
-    TlSheet(onDismiss = { if (!saving) onDismiss() }, tall = true) {
+    TlSheet("new-rule", onDismiss = { if (!saving) onDismiss() }, tall = true) {
         Row(Modifier.fillMaxWidth().padding(horizontal = Sp.s16, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(AccessWords.NEW, style = TlType.title, color = tl.ink, modifier = Modifier.weight(1f).semantics { heading() })
             QuietLink(if (open != null) "Done" else "Close") { if (open != null) open = null else if (!saving) onDismiss() }

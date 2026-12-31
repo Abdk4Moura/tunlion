@@ -1,5 +1,6 @@
 package com.tunlion.android
 
+import androidx.compose.ui.platform.testTag
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
@@ -430,7 +431,7 @@ internal fun TlField(value: String, onValue: (String) -> Unit, label: String, en
  * page included). Taps inside never fall through.
  */
 @Composable
-internal fun TlSheet(onDismiss: () -> Unit, tall: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+internal fun TlSheet(name: String, onDismiss: () -> Unit, tall: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
     val tl = LocalTl.current
     val rise = remember { Animatable(1f) }
     val reduced = LocalReducedMotion.current
@@ -444,6 +445,7 @@ internal fun TlSheet(onDismiss: () -> Unit, tall: Boolean = false, content: @Com
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClickLabel = "Close", role = Role.Button, onClick = onDismiss),
             contentAlignment = Alignment.BottomCenter) {
             Column((if (tall) Modifier.fillMaxWidth().fillMaxHeight(0.92f) else Modifier.fillMaxWidth().heightIn(max = screenH * 0.92f))
+                .testTag(screenTag(name))
                 .graphicsLayer { translationY = (1f - rise.value) * 240f }
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(tl.surf, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Button) { }
@@ -463,11 +465,11 @@ internal fun TlSheet(onDismiss: () -> Unit, tall: Boolean = false, content: @Com
  * in the bad colour, never the filled primary.
  */
 @Composable
-internal fun TlConfirmDialog(title: String, body: String? = null, confirmLabel: String, dismissLabel: String = "Cancel",
+internal fun TlConfirmDialog(name: String, title: String, body: String? = null, confirmLabel: String, dismissLabel: String = "Cancel",
     destructive: Boolean = false, busy: Boolean = false, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     val tl = LocalTl.current
     Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
-        Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
+        Column(Modifier.testTag(screenTag(name)).fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
             Text(title, style = TlType.heading, color = tl.ink, modifier = Modifier.semantics { heading() })
             if (body != null) Text(body, style = TlType.body, color = tl.sub)
             Row(horizontalArrangement = Arrangement.spacedBy(Sp.s12)) {

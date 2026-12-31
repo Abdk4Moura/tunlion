@@ -400,7 +400,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 operation?.cancel()
                 notice = "Cancelled."
             }
-                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
+                Column(Modifier.testTag(screenTag(route = destination.name)).fillMaxWidth().weight(1f).verticalScroll(pageScroll)
                     .padding(horizontal = 16.dp).padding(top = if (destination == Screen.HOME) 0.dp else 16.dp, bottom = 32.dp).navigationBarsPadding()
                     .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
@@ -923,7 +923,7 @@ private fun DeviceDetails(
     }
     }
     pendingRevoke?.let { kind ->
-        TlConfirmDialog("Revoke ${actionShortLabel(kind)}?",
+        TlConfirmDialog("revoke", "Revoke ${actionShortLabel(kind)}?",
             "This phone records an explicit deny for that capability on ${device.name}. If the access comes from the invitation ceiling, the core refuses and this screen says so instead of reporting success. The device is not contacted.",
             confirmLabel = "Revoke", busy = busy,
             onConfirm = { pendingRevoke = null; onRevoke(kind) },
@@ -969,7 +969,7 @@ private fun CapabilityOutcomeCard(notice: CoreCapabilityNotice, busy: Boolean, o
 private fun RemovalConfirmDialog(mode: CoreRemovalMode, name: String, busy: Boolean,
     onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val forget = mode == CoreRemovalMode.FORGET
-    TlConfirmDialog(if (forget) "Forget $name?" else "Cut off $name?",
+    TlConfirmDialog(if (forget) "forget" else "cut-off", if (forget) "Forget $name?" else "Cut off $name?",
         if (forget)
             "This phone removes the stored device record and writes a key block that refuses the old device key. The device is not contacted and nothing is removed on it. This cannot be undone from this phone."
             else "This phone keeps the record and marks the device revoked. The device is refused when it next checks in. An active session is not ended by this call.",

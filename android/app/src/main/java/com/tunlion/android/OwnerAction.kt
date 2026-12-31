@@ -77,6 +77,7 @@ internal fun OwnerActionSheet(
     }
     val tl = LocalTl.current
     Dialog(onDismissRequest = { if (!busy) onFinished() }) {
+        Box(Modifier.testTag(screenTag("owner-action"))) {
         Column(Modifier.fillMaxWidth().panel().padding(20.dp).verticalScroll(rememberScrollState()).testTag("owner-action"),
             verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
             val s = screen
@@ -112,6 +113,7 @@ internal fun OwnerActionSheet(
                 }
             }
         }
+        }
     }
 }
 
@@ -136,6 +138,7 @@ internal fun OwnerActionAsk(
     var grants by remember { mutableStateOf<List<CoreOwnerGrant>?>(null) }
     LaunchedEffect(kind) { if (kind == CoreOwnerActionKind.REVOKE) grants = core.ownerGrants() }
     Dialog(onDismissRequest = onDismiss) {
+        Box(Modifier.testTag(screenTag("owner-action-ask"))) {
         Column(Modifier.fillMaxWidth().panel().padding(20.dp).verticalScroll(rememberScrollState()).testTag("owner-action-ask"),
             verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
             when (kind) {
@@ -172,6 +175,7 @@ internal fun OwnerActionAsk(
                 else -> onDismiss()
             }
             SecondaryButton("Cancel", modifier = Modifier.fillMaxWidth()) { onDismiss() }
+        }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.tunlion.android
 
+import androidx.compose.ui.platform.testTag
 import android.app.Activity
 import android.content.ClipData
 import android.content.Context
@@ -91,7 +92,7 @@ fun FeedbackEditor(source: Bitmap, onDismiss: () -> Unit, onShare: suspend (Bitm
     val scope = rememberCoroutineScope()
     val tl = LocalTl.current
     Dialog(onDismissRequest = { if (!sharing) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxSize().background(tl.bg)) {
+        Box(Modifier.testTag(screenTag("feedback")).fillMaxSize().background(tl.bg)) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)) {
                 Text(if (cropped == null) "Select a part of the app" else "Comment on this section",
                     style = TlType.title, color = tl.ink)
