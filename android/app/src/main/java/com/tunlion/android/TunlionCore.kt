@@ -151,7 +151,7 @@ interface TunlionCore {
     suspend fun accessLastRefusal(): String? = null
 }
 
-enum class CoreInviteKind { OWN_DEVICE, PERSON, JOIN_KEY }
+enum class CoreInviteKind { OWN_DEVICE, PERSON }
 /** A code to show: the code, the QR payload (exactly what the code carries), and its end in Unix seconds. */
 data class CoreInvite(val code: String, val qr: String, val expiresAt: Long)
 sealed interface CoreInviteResult {

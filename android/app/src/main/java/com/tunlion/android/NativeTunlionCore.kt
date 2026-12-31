@@ -329,11 +329,9 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 ownJoinId?.let { old -> try { session.endOwnerJoin(old) } catch (_: CoreException) { } }
                 inviteId = null; ownJoinId = null; askedKey = null
                 if (kind == CoreInviteKind.OWN_DEVICE) return@withContext ownDeviceCode()
-                val secs: Long = if (lengthSecs > 0) lengthSecs else untilMidnight()
-                val code = session.makeJoinCode(when (kind) {
-                    CoreInviteKind.PERSON -> uniffi.tunlion_core.JoinCodeKind.PERSON
-                    else -> uniffi.tunlion_core.JoinCodeKind.JOIN_KEY
-                }, uniffi.tunlion_core.JoinCodeRequest(secs.toULong(), null, emptyList(), false, null))
+                // The one code this makes besides your own device's: a person's.
+                val code = session.makeJoinCode(uniffi.tunlion_core.JoinCodeKind.PERSON,
+                    uniffi.tunlion_core.JoinCodeRequest(lengthSecs.toULong(), null, emptyList(), false, null))
                 inviteId = code.id
                 val text = String(code.token, Charsets.UTF_8)
                 code.token.fill(0)
@@ -424,11 +422,6 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             own?.let { try { session.endOwnerJoin(it) } catch (_: CoreException) { } }
             id?.let { try { session.endJoinCode(it) } catch (_: CoreException) { } }
         }
-    }
-
-    private fun untilMidnight(): Long {
-        val now = java.time.ZonedDateTime.now()
-        return java.time.Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(now.zone)).seconds.coerceAtLeast(60)
     }
 
     override val canJoinWithKey: Boolean get() = true

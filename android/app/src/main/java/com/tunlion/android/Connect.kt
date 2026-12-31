@@ -27,24 +27,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.tunlion_core.LetInPath
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Every string of the Connect screens, one table (spec §23). */
 internal object ConnectStrings {
     const val TITLE = "Connect a device or share access"
-    // The CLI's "An unattended device" (add --for runner): an invitation a device claims on its
-    // own. A real join key (tlk_, `join-key create`) is not made on this phone.
-    const val KEY = "An unattended device"
-    const val KEY_SUB = "It claims the invitation on its own, as a temporary member."
     const val FIELD_LABEL = "Paste or type a code"
     const val SHOW = "Show a code for another device"
     const val MORE = "More ways"
     const val FEWER = "Fewer ways"
     const val ADD_COMMAND = "tunlion add"
-    const val JOIN_KEY = "Make a join key"
-    const val JOIN_KEY_SUB = "A key any of your machines can join with. Made on a computer of yours:"
-    const val JOIN_KEY_COMMAND = "tunlion join-key create"
     // Why this phone can't show a code, by where it stands (PhoneRole), in one line.
     const val VERSION_TITLE = "Codes are made on a computer for now"
     const val WHY_VERSION = "This version can't make codes yet. On a computer of yours, run:"
@@ -58,7 +52,6 @@ internal object ConnectStrings {
     const val SET_UP_PHONE_SUB = "Your identity is made here and stays here."
     const val OWN_TITLE = "Add one of your devices"
     const val PERSON_TITLE = "Share with someone"
-    const val KEY_TITLE = "An unattended device"
     fun runThere() = "On the other device, run this, then enter the code or scan the QR:"
     const val COMMAND = "tunlion join"
     fun endsIn(left: Long): String = when {
@@ -73,7 +66,6 @@ internal object ConnectStrings {
     const val ASK_YES = "Yes, it's mine"
     const val ASK_NO = "No"
     const val WAITING_PERSON = "Waiting for them to join…"
-    const val WAITING_KEY = "Waiting for the first device to use it…"
     fun joined(name: String) = "$name joined"
     const val JOINED_SUB = "It's on your Home now."
     const val EXPIRED = "This code has ended. Nothing can join with it."
@@ -82,9 +74,6 @@ internal object ConnectStrings {
     const val CANCEL = "Stop sharing"
     fun failed(reason: String) = "Couldn't make a code: $reason. Nothing was shared."
     const val TRY_AGAIN = "Try again"
-    const val PERSON_CAN = "They can send you files."
-    const val KEY_CAN = "Each device that uses it joins with files only, until the key ends."
-    const val LENGTH = "How long"
     const val COPY = "Copy"
     const val COPIED = "Copied"
 }
@@ -105,7 +94,6 @@ internal fun ConnectTail(offer: IncomingOffer, busy: Boolean, invitationsSupport
         Text(JoinStrings.QR, style = TlType.small, color = tl.sub)
     }
     OrRule()
-    val canShow = offer == IncomingOffer.MAKE_CODES
     // Never a dead primary action: the button where this phone can make a code, else what it does instead.
     when (offer) {
         IncomingOffer.MAKE_CODES -> PrimaryButton(ConnectStrings.SHOW, enabled = !busy, onClick = onShowCode)
@@ -133,12 +121,8 @@ internal fun ConnectTail(offer: IncomingOffer, busy: Boolean, invitationsSupport
                 IntentRow(Icons.Outlined.FileOpen, JoinStrings.FILE, JoinStrings.FILE_SUB, enabled = !busy, onClick = pickFile)
                 Hairline()
             }
-            if (canShow) {
-                IntentRow(Icons.Outlined.Dns, ConnectStrings.KEY, ConnectStrings.KEY_SUB, enabled = !busy, onClick = onUnattended)
-                Hairline()
-            }
-            InfoRow(Icons.Outlined.Key, ConnectStrings.JOIN_KEY, ConnectStrings.JOIN_KEY_SUB)
-            Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) { CommandLine(ConnectStrings.JOIN_KEY_COMMAND) }
+            // Let someone in's page for it: one way, whether or not this phone makes codes.
+            IntentRow(Icons.Outlined.Dns, LetInStrings.name(LetInPath.NOBODY), LetInStrings.sub(LetInPath.NOBODY), onClick = onUnattended)
         }
     }
 }
@@ -195,8 +179,9 @@ internal fun CommandLine(command: String) {
  * which asks for the code. Live: waiting turns into "{name} joined" with the
  * device's face settling in.
  */
+/** `lengthSecs`: how long a person's code lasts, as picked in Let someone in; unused for your own device. */
 @Composable
-internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength: Long? = null, onDone: () -> Unit) {
+internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, lengthSecs: Long, onDone: () -> Unit) {
     val tl = LocalTl.current
     val view = LocalView.current
     var attempt by remember { mutableIntStateOf(0) }
@@ -205,11 +190,9 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     var joined by remember { mutableStateOf<CoreDevice?>(null) }
     var expired by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf<CoreInviteEnd.Asking?>(null) }
-    var length by remember { mutableStateOf(CODE_LENGTHS[0]) }
-    // A length picked on the page before (the core's) is passed as it is; this list is only the one offered here.
-    LaunchedEffect(attempt, length) {
+    LaunchedEffect(attempt) {
         invite = null; failure = null; joined = null; expired = false; asking = null
-        when (val r = core.invite(kind, chosenLength ?: length.second)) {
+        when (val r = core.invite(kind, lengthSecs)) {
             is CoreInviteResult.Made -> {
                 invite = r.invite
                 // One of my devices asks once (its name and key); the answer is the person's, below.
@@ -228,13 +211,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     Text(when (kind) {
         CoreInviteKind.OWN_DEVICE -> ConnectStrings.OWN_TITLE
         CoreInviteKind.PERSON -> ConnectStrings.PERSON_TITLE
-        CoreInviteKind.JOIN_KEY -> ConnectStrings.KEY_TITLE
     }, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
-    if (kind != CoreInviteKind.OWN_DEVICE && chosenLength == null) {
-        Text(if (kind == CoreInviteKind.PERSON) ConnectStrings.PERSON_CAN else ConnectStrings.KEY_CAN, style = TlType.body, color = tl.sub)
-        // The lengths the desktop offers (length.rs), the first preselected; never "no end".
-        Choices(ConnectStrings.LENGTH, CODE_LENGTHS.map { it to it.first }, length) { length = it }
-    }
     val scope = rememberCoroutineScope()
     AnimatedContent(Triple(joined != null, expired, failure != null), transitionSpec = {
         (fadeIn(tween(220)) + scaleIn(initialScale = 0.96f)) togetherWith fadeOut(tween(120))
@@ -261,9 +238,6 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     }
     if (joined == null) QuietLink(ConnectStrings.CANCEL, Modifier.fillMaxWidth()) { scope.launch { core.endInvite(); onDone() } }
 }
-
-/** How long a code can be used, as (label, seconds; 0 is until midnight). */
-private val CODE_LENGTHS = listOf("1 hour" to 3_600L, "Today" to 0L, "7 days" to 604_800L, "30 days" to 2_592_000L)
 
 /**
  * Why a code could not be made, as one fragment for [ConnectStrings.failed].
@@ -318,7 +292,6 @@ private fun CodeCard(invite: CoreInvite, kind: CoreInviteKind) {
             Text(when (kind) {
                 CoreInviteKind.OWN_DEVICE -> ConnectStrings.WAITING_OWN
                 CoreInviteKind.PERSON -> ConnectStrings.WAITING_PERSON
-                CoreInviteKind.JOIN_KEY -> ConnectStrings.WAITING_KEY
             }, style = TlType.small, color = tl.sub, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
     }

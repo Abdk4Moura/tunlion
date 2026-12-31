@@ -160,3 +160,22 @@ fn the_phone_reads_who_approves_from_the_core() {
     }
     assert!(shipped.contains("approve_with"), "the card reads approve_with");
 }
+
+/// A device nobody is at joins with a join key, through Let someone in alone
+/// (`phone_let_in`): the app makes no key or code for it itself, and keeps no
+/// lengths of its own.
+#[test]
+fn the_phone_makes_no_code_for_an_unattended_device() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (rel, _) in tunlion_source_scan::workspace_files_with(&["android/app/src/main"], "kt") {
+        if rel.split('/').any(|c| c == "uniffi") {
+            continue;
+        }
+        let source = tunlion_source_scan::read(&root.join(&rel));
+        for l in source.lines().filter(|l| !is_comment(l)) {
+            for needle in ["CoreInviteKind.JOIN_KEY", "JoinCodeKind.JOIN_KEY", "CODE_LENGTHS"] {
+                assert!(!l.contains(needle), "{rel}: {}", l.trim());
+            }
+        }
+    }
+}

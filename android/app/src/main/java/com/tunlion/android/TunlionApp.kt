@@ -80,7 +80,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var joinedDone by rememberSaveable { mutableStateOf(false) }
     var setupName by rememberSaveable { mutableStateOf("") }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
-    var inviteLength by rememberSaveable { mutableStateOf<Long?>(null) }
+    var inviteLength by rememberSaveable { mutableStateOf(0L) }
     var routerKey by rememberSaveable { mutableStateOf<String?>(null) }
     var letInPath by rememberSaveable { mutableStateOf(LetInPath.OWN_DEVICE) }
     var waitingRequests by remember { mutableIntStateOf(0) }
@@ -469,7 +469,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             connectTail = if (destination != Screen.CONNECT) null else { pickFile ->
                                 ConnectTail(incomingOffer(role, ownerKey, core.canInvite), busy, status.enrollmentSupported, pickFile,
                                     onShowCode = { navigate(Screen.LET_IN) },
-                                    onUnattended = { inviteKind = CoreInviteKind.JOIN_KEY; inviteLength = null; navigate(Screen.INVITE) },
+                                    onUnattended = { letInPath = LetInPath.NOBODY; navigate(Screen.LET_IN_PATH) },
                                     onSetUpKey = { navigate(Screen.OWNER_KEY) },
                                     onSetUpPhone = { navigate(Screen.SETUP) })
                             }, onJoinCode = { code, name ->
@@ -512,7 +512,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                         Screen.LET_IN -> LetInScreen { letInPath = it; navigate(Screen.LET_IN_PATH) }
                         Screen.LET_IN_PATH -> LetInPathScreen(core, letInPath,
-                            onCode = { kind, secs -> inviteKind = kind; inviteLength = secs; navigate(Screen.INVITE) },
+                            onCode = { kind, secs -> inviteKind = kind; inviteLength = secs ?: 0L; navigate(Screen.INVITE) },
                             onRequests = { navigate(Screen.APPROVALS) })
                         Screen.APPROVALS -> ApprovalsScreen(core) { scope.launch { waitingRequests = core.phoneRequests().size } }
                         Screen.NETWORKS -> NetworksScreen(core, status, busy) { name -> perform({ core.setExitNode(name) }) }
