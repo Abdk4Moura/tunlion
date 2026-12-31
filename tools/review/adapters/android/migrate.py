@@ -20,8 +20,7 @@ from reviewcore.store import Store  # noqa: E402
 
 def convert(old, author, owner):
     node = old.get("node") or {}
-    screen = screen_id(old.get("state"), {"route": old.get("route") or "HOME", "path": old.get("path"),
-                                          "entry": old.get("entry")})
+    screen = screen_id(old.get("state"), old.get("screen") or (old.get("route") or "home").lower())
     x, y = old.get("x"), old.get("y")
     if x is None and old.get("rect"):
         x, y = old["rect"][0], old["rect"][1]

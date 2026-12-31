@@ -6,7 +6,7 @@ tunlion client into capture bundles; `deploy/` puts the server on dovm.
 | Client | Adapter | Screens declared by |
 |---|---|---|
 | desktop | `adapters/desktop/bundle.py` runs `desktop/scripts/render-all.sh` | the renderer's `--states` |
-| android | `adapters/android/bundle.py` converts a mockup crawl bundle | `adapters/android/declared.txt`, plus the app's `Screen` enum |
+| android | `adapters/android/bundle.py` converts a mockup crawl bundle | the app's `Screen` enum and the phone states |
 | web | `adapters/web/bundle.py`: the real component with fixture states | the list in `web/capture.cjs` |
 | cli | `adapters/cli/bundle.py`: flows in a private tmux, as SVG | the binary's `--help`, and `FLOWS` |
 
@@ -20,5 +20,6 @@ An agent reads only its own comments:
 and answers with `curl -H 'Content-Type: application/json' -d '{"author":"<you>","text":"..."}'
 http://198.19.146.231:5720/api/comments/<id>/replies`.
 
-After an intended change to the phone's screens, refresh the list with
-`adapters/android/bundle.py OUT CRAWL --update-declared` and commit it.
+A phone screen's id is its state, its route and the crawl's number within that route, so
+rewording the app keeps every id. Missing means a route of the app that no state reached, or a
+phone state with no capture; a screen that stops being captured inside a route shows as removed.

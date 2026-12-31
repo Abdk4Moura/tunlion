@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The Android crawl bundle (data/app.json + caps/, from the mockup harness) as a capture bundle.
 
-  bundle.py OUT_BUNDLE CRAWL_BUNDLE [--update-declared]
+  bundle.py OUT_BUNDLE CRAWL_BUNDLE
 
-declared.txt is the list of screens the phone app should have. A screen's id comes from the
-phone state, the route and the taps that reach it, so it holds from build to build.
+A screen's id is its phone state, its route and the crawl's number for it within that route
+("android/owner/device-2"): no wording goes into it, so rewording the app keeps every id.
+What must be there comes from the app's own routes (enum class Screen) and the phone states:
+a route no state reached, or a state with no capture, is missing.
 """
 import argparse
 import glob
@@ -19,21 +21,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import common  # noqa: E402
 
-DECLARED = os.path.join(HERE, "declared.txt")
-
-
 ROUTE_NAMES = {"HOME": "Home", "PAIR": "Join", "CONNECT": "Connect", "SETTINGS": "Settings", "DEVICE": "Device",
                "SEND": "Send a file", "FILES": "Files", "SETUP": "Set up this phone", "RECOVERY": "Recovery words",
                "CONSENT": "Owner question", "INVITE": "Invitation", "OWNER_KEY": "Owner key", "WHOSE": "Whose device"}
-PRIMARY = ["owner", "joined", "chipkey", "fresh", "off"]
+PRIMARY = ["owner", "joined", "chipkey", "fresh", "off"]  # the state buttons
+STATES = PRIMARY + ["asks", "empty", "loading", "error"]  # every state the crawl is run in
 DEAD = {"none": "No visible change on this tap.",
         "external": "Leaves the app for an Android system screen.",
         "unmapped": "Past the capture run's limit: not recorded.",
         "error": "This tap failed when the screens were captured."}
 
 
-def screen_name(screen):
-    """The route, plus the last tap and a short hash of the way there."""
+def twin_of(screen):
+    """What the same place is called in every phone state: the route, plus the last tap and a
+    short hash of the way there. Groups captures within one build only; it is not an id."""
     name = screen["route"].lower().replace("_", "-")
     path = screen.get("path") or []
     entry = screen.get("entry") or "home"
@@ -45,8 +46,9 @@ def screen_name(screen):
     return f"{name}.{word}-{hashlib.sha1(way.encode()).hexdigest()[:6]}"
 
 
-def screen_id(state, screen):
-    return f"android/{state}/{screen_name(screen)}"
+def screen_id(state, number):
+    """number: the crawl's own, the route and its count in discovery order ("device-2")."""
+    return f"android/{state}/{number}"
 
 
 def label_of(node):
@@ -173,7 +175,6 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("crawl")
-    p.add_argument("--update-declared", action="store_true")
     p.add_argument("--branch")
     p.add_argument("--sha", help="publish under this commit; allowed only if its android/ is the crawled one")
     a = p.parse_args()
@@ -181,10 +182,6 @@ def main():
         app = json.load(f)
     meta = app["build"]
     bundle = common.Bundle(a.out, "android")
-    declared = []
-    if os.path.exists(DECLARED):
-        with open(DECLARED) as f:
-            declared = f.read().split()
     sources = {}
     labels = {g["state"]: g.get("label", g["state"]) for g in app["states"]}
     bundle.presentation = {"label": "Android", "subtitle": "Android review", "frame": "phone",
@@ -192,7 +189,7 @@ def main():
                            "navBar": app.get("navDp", 18), "density": app.get("density", 2.625),
                            "states": [s for s in PRIMARY if s in labels] + [s for s in labels if s not in PRIMARY]}
     for group in app["states"]:
-        targets = {s["id"]: (screen_id(group["state"], s), s) for s in group["screens"]}
+        targets = {s["id"]: (screen_id(group["state"], s["id"]), s) for s in group["screens"]}
         outgoing = {}
         for e in group["edges"]:
             outgoing.setdefault(e["from"], []).append(e)
@@ -203,7 +200,7 @@ def main():
             bundle.declare(ident)
             found = links(screen, outgoing.get(screen["id"], []), targets)
             extra = {"links": found, "layer": screen.get("windows", 1), "start": screen.get("start"),
-                     "twin": screen_name(screen), "stateLabel": labels[group["state"]], "short": screen["id"],
+                     "twin": twin_of(screen), "stateLabel": labels[group["state"]], "short": screen["id"],
                      "sheet": sheet_of(screen, app["size"]), "scrollBox": scroll_box(screen)}
             for theme, series in (("light", screen.get("frames") or []), ("dark", screen.get("dark") or [])):
                 files = [(os.path.join(a.crawl, f["img"]), f.get("offset", 0)) for f in series
@@ -213,13 +210,9 @@ def main():
                     bundle.add(ident, theme, app["size"], files[0][0], state=group["state"], source=sources[route],
                                anchors=anchors(screen["frames"]), title=title_of(screen), frames=files[1:],
                                thumb=thumb if os.path.isfile(thumb) else None, **extra)
-    if a.update_declared:
-        with open(DECLARED, "w") as f:
-            f.write("".join(f"{s}\n" for s in sorted(bundle.declared)))
-    elif not declared:
-        raise SystemExit("declared.txt is missing: run once with --update-declared")
-    for ident in [] if a.update_declared else declared:
-        bundle.declare(ident)
+    for state in STATES:
+        if state not in labels:
+            bundle.declare(screen_id(state, "home"))
     # The app's own list of routes: one the crawl never reached is missing, not forgotten.
     enum = common.git("grep", "-h", "enum class Screen {", meta["sha"], "--", "android/app/src/main/java")
     seen = {s["route"] for g in app["states"] for s in g["screens"]}
