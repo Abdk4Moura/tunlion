@@ -77,6 +77,13 @@ export global FocusVisible {
     }
 }
 
+// Where the keyboard goes when the control that had it is gone (a sheet
+// closed by a press or a key): the page underneath, at its tab in the
+// sidebar. The window's land() asks; the selected tab answers.
+export global Landing {
+    in-out property <int> asked;
+}
+
 // The mark: an arch with the accent door.
 export component Mark inherits Rectangle {
     in property <length> size: 20px;
@@ -759,6 +766,12 @@ export component NavItem inherits Rectangle {
     // Its key ("⌘,"), quiet, on the right.
     in property <string> hint;
     callback clicked;
+    property <int> landing: Landing.asked;
+    changed landing => {
+        if (root.selected) {
+            fs.focus();
+        }
+    }
     height: Control.item-height;
     border-radius: Radius.control;
     background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);

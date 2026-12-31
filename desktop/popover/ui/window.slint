@@ -6,7 +6,7 @@
 // Pages are under `if`: built when shown, dropped when left.
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
-import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard, FocusVisible } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard, FocusVisible, Landing } from "@tunlion";
 import { Access, RuleRow, OtherRow, MemberRow, WaitRow, RouteRow, UseRow, ExitRow } from "access/model.slint";
 import { RulesPage } from "access/rules.slint";
 import { GroupsPage } from "access/groups.slint";
@@ -309,6 +309,12 @@ component DeviceRow inherits Rectangle {
     in property <DeviceItem> device;
     in property <bool> selected;
     callback clicked;
+    property <int> landing: Landing.asked;
+    changed landing => {
+        if (root.selected) {
+            fs.focus();
+        }
+    }
     min-height: Control.item-height + 2px;
     border-radius: Radius.control;
     background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
@@ -4741,7 +4747,30 @@ export component AppWindow inherits Window {
     changed sheet => {
         root.sheet-changed(self.sheet);
     }
+    // The sheets open now: a form or a question over part of the window,
+    // each with its own Cancel. One that closes (a press, a key, or the
+    // CLI's answer) takes the control that had the keyboard with it, so
+    // the keyboard lands on the page underneath.
+    property <int> sheets-open: (root.sheet != "" ? 1 : 0) + (Access.composing ? 1 : 0) + (Access.creating ? 1 : 0) + (Access.renaming ? 1 : 0)
+        + (Access.adding ? 1 : 0) + (Access.joining ? 1 : 0) + (Access.ask-key != "" ? 1 : 0) + (Access.change-at != "" ? 1 : 0)
+        + (root.lock-confirm ? 1 : 0) + (root.confirm-reset ? 1 : 0) + (root.send != 0 ? 1 : 0) + (root.grant-confirm != "" ? 1 : 0)
+        + (root.menu-open ? 1 : 0);
+    property <int> sheets-was;
+    changed sheets-open => {
+        if (self.sheets-open < root.sheets-was) {
+            root.land();
+        }
+        root.sheets-was = self.sheets-open;
+    }
+    // The keyboard to the page under a sheet that closed: the window's keys
+    // at once (the shortcuts work again), then the page's own tab in the
+    // sidebar, when the page has one, takes it.
+    function land() {
+        keys.focus();
+        Landing.asked += 1;
+    }
     init => {
+        root.sheets-was = root.sheets-open;
         keys.focus();
     }
 }
