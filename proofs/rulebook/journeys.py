@@ -104,6 +104,21 @@ UNRECORDED_OWNER_CREDENTIAL = [
     ("heal", {}),
 ]
 
+# A rename signed after another holds. The owner renames c twice within a
+# second; both were dated that second and the tie went by hash, so every
+# device, the owner included, kept the first name (mesh-matrix fuzz root seed
+# 1061 on b1b06b3b: a, joined after, saw dev-c-r1 where the model says
+# dev-c-r2). FAILS on b1b06b3b when the two renames share a second and the
+# hashes fall against the second one.
+RENAME_TWICE = [
+    ("setup", {"d": "c"}),
+    ("rename", {"d": "c"}),
+    ("send", {"a": "c", "b": "b"}),
+    ("rename", {"d": "c"}),
+    ("code_join", {"d": "a"}),
+    ("reset_device", {"d": "a"}),
+]
+
 JOURNEYS = {
     "code_join_then_owner_add": (["a", "b", "c"], CODE_JOIN_THEN_OWNER_ADD),
     "signed_names": (["a", "b", "c"], SIGNED_NAMES),
@@ -113,5 +128,6 @@ JOURNEYS = {
     "restart": (["a", "b"], RESTART),
     "removed_name_is_free": (["a", "b", "c"], REMOVED_NAME_IS_FREE),
     "unrecorded_owner_credential": (["a", "b"], UNRECORDED_OWNER_CREDENTIAL),
+    "rename_twice": (["a", "b", "c"], RENAME_TWICE),
 }
 

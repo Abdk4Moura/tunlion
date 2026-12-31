@@ -307,7 +307,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
                 filament_peerloop::access_store::owner_taken_names(ps.store(), Some(&me), ps.local_state(), now)
                     .into_iter()
                     .collect();
-            let object = filament_peerloop::owner_plan::rename_object(&taken, device, &want, now)
+            let object = filament_peerloop::owner_plan::rename_object(ps.store(), &taken, device, &want, now)
                 .ok_or_else(|| CoreError::Usage(format!("'{want}' leaves no usable name (letters, digits and dashes)")))?;
             let Object::Rename { name: to, .. } = &object else { unreachable!("rename_object makes a Rename") };
             let screen = OwnerActionScreen {

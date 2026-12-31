@@ -274,7 +274,9 @@ pub enum Object {
     /// On the wire `name` is absent when `None`.
     Enrol { device: DeviceKey, until: Option<Time>, name: Option<String> },
     /// The owner renames `device`. The newest `at` holds over the name its
-    /// `Enrol` gave (ties by hash).
+    /// `Enrol` gave (ties by hash); a signer dates it past every rename of the
+    /// device it holds, so a tie is only between renames neither signer had
+    /// heard of.
     Rename { device: DeviceKey, name: String, at: Time },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },

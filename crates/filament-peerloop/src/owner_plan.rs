@@ -141,15 +141,18 @@ pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet
 
 
 /// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
-/// every other device's name. None when no usable name is left. Pure over `taken`.
+/// every other device's name, dated after every rename of the device `store`
+/// holds ([`crate::access_store::next_rename_at`]). None when no usable name
+/// is left. Pure over `store` and `taken`.
 pub fn rename_object(
+    store: &Store,
     taken: &BTreeMap<[u8; 32], String>,
     device: [u8; 32],
     want: &str,
-    at: u64,
+    clock_now: u64,
 ) -> Option<Object> {
     let name = crate::access_store::unique_device_name(taken, &device, &crate::device_name::label(want)?);
-    Some(Object::Rename { device, name, at })
+    Some(Object::Rename { device, name, at: crate::access_store::next_rename_at(store, &device, clock_now) })
 }
 
 /// One item of a removal screen.

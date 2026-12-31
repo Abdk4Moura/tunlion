@@ -1871,23 +1871,7 @@ pub fn owner_given_names(
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
-        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
-        _ => None,
-    });
-    // A rename the owner confirmed from the pending queue is signed inside a
-    // batch, like an Enrol is.
-    let batched_renames = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
-        Object::Batch { items } => items
-            .iter()
-            .filter_map(|i| match &i.object {
-                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    });
-    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect());
+    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), device_renames(store));
     owned_key_names(&mut names, owned, &removed);
     release_removed_names(&mut names, &removed);
     names
@@ -1921,6 +1905,41 @@ pub fn owned_key_names(names: &mut BTreeMap<DeviceKey, String>, mut owned: Vec<(
             names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(k, v)| (*k, v.clone())).collect();
         names.insert(d, unique_device_name(&taken, &d, &want));
     }
+}
+
+/// Every `Rename` the store holds, (hash, device, name, at): the top-level
+/// ones and those the owner confirmed from the pending queue, signed inside a
+/// batch like an Enrol is. Pure.
+fn device_renames(store: &Store) -> Vec<(Hash, DeviceKey, String, u64)> {
+    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
+        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+        _ => None,
+    });
+    let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    renames.chain(batched).collect()
+}
+
+/// THE `at` of a new `Rename` of `device`: the clock, but past every rename
+/// of it the store holds. [`given_names`] keeps the newest `at` and breaks a
+/// tie by hash, so a rename signed in the same second as one before it would
+/// lose to it half the time, and every device would keep the older name. A
+/// rename the signer has heard of is always older than the one it signs.
+/// Pure.
+pub fn next_rename_at(store: &Store, device: &DeviceKey, clock_now: u64) -> u64 {
+    device_renames(store)
+        .into_iter()
+        .filter(|r| r.1 == *device)
+        .map(|r| r.3.saturating_add(1))
+        .fold(clock_now, u64::max)
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -7251,6 +7270,48 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// A rename signed after another holds on every device, even in the same
+    /// second and whatever order the two hashes fall in. The owner renamed
+    /// dev-c to dev-c-r1 and then to dev-c-r2 within one second; both were
+    /// dated that second and the tie went by hash, so every device, the owner
+    /// included, kept dev-c-r1 (mesh-matrix fuzz, netns/root seed 1061).
+    #[test]
+    fn a_rename_signed_after_another_holds_within_one_second() {
+        let dir = TempDir::new("rename-same-second");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, c) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: srv, until: None, name: Some("srv".into()) },
+            Object::Enrol { device: c, until: None, name: Some("dev-c".into()) },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let rename = |ps: &PersistentAccessStore, want: &str| {
+            crate::owner_plan::rename_object(ps.store(), &BTreeMap::new(), c, want, 100).unwrap()
+        };
+        let at = |o: &Object| match o {
+            Object::Rename { at, .. } => *at,
+            _ => unreachable!("rename_object makes a Rename"),
+        };
+        let first = rename(&ps, "dev-c-r1");
+        ps.insert_signed(&sign_phrase(&phrase, first.clone())).unwrap();
+        let second = rename(&ps, "dev-c-r2");
+        for (h1, h2) in [([1u8; 32], [2u8; 32]), ([2u8; 32], [1u8; 32])] {
+            let renames = vec![(h1, c, "dev-c-r1".to_string(), at(&first)), (h2, c, "dev-c-r2".to_string(), at(&second))];
+            let got = given_names(&[c], Vec::new(), renames);
+            assert_eq!(got.get(&c).map(String::as_str), Some("dev-c-r2"), "the later rename holds, hashes {h1:?} {h2:?}");
+        }
+        ps.insert_signed(&sign_phrase(&phrase, second)).unwrap();
+        let names = owner_given_names(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert_eq!(names.get(&c).map(String::as_str), Some("dev-c-r2"));
     }
 
     /// A passkey signature with a touch alone (no user verification) is
