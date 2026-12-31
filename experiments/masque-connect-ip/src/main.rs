@@ -3,16 +3,17 @@
 //! (quic-go's connect-ip-go) is the other end; see ../goclient.
 
 mod bench;
-#[path = "../../../crates/filament-peerloop/src/l3/connect_ip/capsule.rs"]
-mod capsule;
-mod gate;
+mod echo;
+mod fixture;
 #[path = "/var/tmp/masque/tree/crates/filament-signal/src/hybrid_kx.rs"]
 mod hybrid_kx;
 mod tun;
 
+// The product's own capsule codec: the bench keeps no copy of it.
+use filament_peerloop::l3::connect_ip::capsule;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
@@ -25,9 +26,8 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
-use tunlion_access::filter::{Conntrack, Own};
 
-use gate::{Counters, Key, Rules, Verdict};
+use echo::{Counters, Key};
 
 enum Msg {
     Capsule(Vec<u8>),
@@ -35,17 +35,15 @@ enum Msg {
 }
 
 struct State {
-    rules: Mutex<Rules>,
+    /// The serving device's signed store and the product's gate over it.
+    fixture: fixture::Fixture,
     counters: Mutex<Counters>,
     changed: watch::Sender<u64>,
     sessions: Mutex<Vec<(Key, mpsc::UnboundedSender<Msg>)>>,
-    ct: Mutex<Conntrack<Key>>,
     flood: Mutex<bench::Flood>,
     last_conn: Mutex<Option<quinn::Connection>>,
     drain: Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    own: Own,
     own_addr: IpAddr,
-    start: Instant,
     /// The TUN of `serve-tun`: accepted packets are written to it, and what it reads goes to the session.
     tun: Option<Arc<tun::Tun>>,
     tun_out: Mutex<Option<mpsc::Sender<Bytes>>>,
@@ -61,23 +59,37 @@ impl State {
             self.changed.send_replace(total); // only a `wait` command is listening; no waker per packet otherwise
         }
     }
+    /// Wake a `wait` without counting: the gate counts its own drops.
+    fn poke(&self) {
+        if self.changed.receiver_count() > 0 {
+            self.changed.send_modify(|n| *n += 1);
+        }
+    }
+    /// The counters, with the gate's drops by reason (`drop_route`, `drop_port`, ...) added.
+    fn all_counters(&self) -> std::collections::BTreeMap<String, u64> {
+        let mut all = self.counters.lock().unwrap().0.clone();
+        let report = self.fixture.gate.report();
+        for per_peer in report["drops"].as_object().into_iter().flat_map(|m| m.values()) {
+            for (why, n) in per_peer.as_object().into_iter().flatten() {
+                *all.entry(format!("drop_{why}")).or_default() += n.as_u64().unwrap_or(0);
+            }
+        }
+        all
+    }
+    fn counter(&self, name: &str) -> u64 {
+        self.all_counters().get(name).copied().unwrap_or(0)
+    }
     /// Tell every session of `key` its current routes, or close it when the key
-    /// is no longer enrolled. Called after any rule change.
+    /// is no longer enrolled. Called after any change of what it may reach.
     fn readvertise(&self, key: &Key) {
-        let rules = self.rules.lock().unwrap();
         let sessions = self.sessions.lock().unwrap();
         for (_, tx) in sessions.iter().filter(|(k, _)| k == key) {
-            let _ = tx.send(match rules.clients.get(key) {
-                Some(c) => Msg::Capsule(advert(self.own_addr, c)),
+            let _ = tx.send(match self.fixture.advert(key) {
+                Some(c) => Msg::Capsule(c),
                 None => Msg::Close,
             });
         }
     }
-}
-
-fn advert(own: IpAddr, c: &gate::ClientRules) -> Vec<u8> {
-    let r: Vec<_> = gate::advertised(own, c).into_iter().map(|(start, end)| capsule::Range { start, end, proto: 0 }).collect();
-    capsule::route_advertisement(&r)
 }
 
 #[derive(Debug)]
@@ -172,7 +184,7 @@ async fn serve(inc: quinn::Incoming, st: Arc<State>) -> Result<()> {
     while let Some(resolver) = h3c.accept().await? {
         let (req, mut stream) = resolver.resolve_request().await?;
         let is_ip = req.method() == http::Method::CONNECT && req.extensions().get::<Protocol>() == Some(&Protocol::CONNECT_IP);
-        let enrolled = key.filter(|k| st.rules.lock().unwrap().clients.contains_key(k));
+        let enrolled = key.filter(|k| st.fixture.gate.client_reach(k).is_some());
         let (Some(key), true, true) = (enrolled, is_ip, reader.is_some()) else {
             let (status, why) = if !is_ip {
                 (400, "refused_not_connect_ip")
@@ -196,6 +208,7 @@ async fn serve(inc: quinn::Incoming, st: Arc<State>) -> Result<()> {
                 eprintln!("session ended: {e:#}");
             }
             st2.sessions.lock().unwrap().retain(|(k, _)| k != &key);
+            st2.fixture.gate.peer_gone(&hex(&key));
             st2.bump("sessions_ended");
         });
     }
@@ -206,8 +219,11 @@ async fn session(st: Arc<State>, key: Key, mut stream: Stream, mut reader: Rd, m
     stream.send_response(http::Response::builder().status(200).header("capsule-protocol", "?1").body(())?).await?;
     let assigned = IpAddr::V6(filament_overlay::addr_from_pubkey(&key));
     let (tx, mut rx) = mpsc::unbounded_channel();
+    // The gate knows this link as the client: its key and the address it was assigned.
+    let pid = hex(&key);
+    st.fixture.gate.peer_up(&pid, &pid, vec![assigned], Some(key));
     st.sessions.lock().unwrap().push((key, tx.clone()));
-    let first = advert(st.own_addr, &st.rules.lock().unwrap().clients[&key]);
+    let first = st.fixture.advert(&key).context("the client's enrolment ended")?;
     let assign = capsule::address_assign(&[capsule::Assigned { request_id: 0, addr: assigned, prefix_len: 128 }]);
     stream.send_data(Bytes::from(assign)).await?;
     stream.send_data(Bytes::from(first)).await?;
@@ -270,14 +286,14 @@ async fn session(st: Arc<State>, key: Key, mut stream: Stream, mut reader: Rd, m
                 Some(ack) = drx.recv() => {
                     // no more than what already arrived: poll once, hand over what is queued
                     while let Some(Ok(d)) = futures_util::FutureExt::now_or_never(reader.read_datagram()) {
-                        handle(&st2, &key, assigned, sid, d, &mut sender);
+                        handle(&st2, &pid, sid, d, &mut sender);
                     }
                     let _ = ack.send(());
                     continue;
                 }
                 d = reader.read_datagram() => d?,
             };
-            handle(&st2, &key, assigned, sid, d, &mut sender);
+            handle(&st2, &pid, sid, d, &mut sender);
         }
         #[allow(unreachable_code)]
         anyhow::Ok(())
@@ -286,8 +302,7 @@ async fn session(st: Arc<State>, key: Key, mut stream: Stream, mut reader: Rd, m
 }
 
 /// One HTTP Datagram from the client: context 0 is an IP packet, decided by the filter.
-fn handle<B: Buf>(st2: &State, key: &Key, assigned: IpAddr, sid: h3::quic::StreamId, d: h3_datagram::datagram::Datagram<B>, sender: &mut Dg) {
-    let key = *key;
+fn handle<B: Buf>(st2: &State, pid: &str, sid: h3::quic::StreamId, d: h3_datagram::datagram::Datagram<B>, sender: &mut Dg) {
     if d.stream_id() != sid {
         st2.bump("drop_other_stream");
         return;
@@ -302,15 +317,9 @@ fn handle<B: Buf>(st2: &State, key: &Key, assigned: IpAddr, sid: h3::quic::Strea
         return;
     }
     let pkt = &payload.chunk()[n..];
-    let now = st2.start.elapsed().as_secs();
-    let v = {
-        let rules = st2.rules.lock().unwrap();
-        let ct = st2.ct.lock().unwrap();
-        gate::inbound(&key, assigned, &st2.own, &rules, &ct, now, pkt)
-    };
-    match v {
-        Verdict::Drop(why) => st2.bump(&format!("drop_{why}")),
-        Verdict::Pass => {
+    match st2.fixture.gate.inbound(pid, pkt) {
+        false => st2.poke(),
+        true => {
             st2.bump("delivered");
             if pkt.len() >= 64 && pkt[0] >> 4 == 6 && pkt[6] == 17 {
                 st2.flood.lock().unwrap().note(u64::from_be_bytes(pkt[48..56].try_into().unwrap()), u64::from_be_bytes(pkt[56..64].try_into().unwrap()), pkt.len());
@@ -321,7 +330,7 @@ fn handle<B: Buf>(st2: &State, key: &Key, assigned: IpAddr, sid: h3::quic::Strea
                 }
                 return;
             }
-            if let Some(r) = gate::echo_reply(pkt) {
+            if let Some(r) = echo::echo_reply(pkt) {
                 let mut out = vec![0u8];
                 out.extend_from_slice(&r);
                 let _ = sender.send_datagram(Bytes::from(out));
@@ -356,32 +365,17 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
     match w.as_slice() {
         ["client", op @ ("add" | "del"), k] => {
             let k = unhex(k).context("key")?;
-            {
-                let mut r = st.rules.lock().unwrap();
-                if *op == "add" {
-                    r.clients.entry(k).or_default();
-                } else {
-                    r.clients.remove(&k);
-                }
+            if *op == "add" {
+                st.fixture.client_add(k)?;
+            } else {
+                st.fixture.client_del(k)?;
             }
             st.readvertise(&k);
             Ok("ok".into())
         }
         [op @ ("grant" | "revoke"), k, what, val] => {
             let k = unhex(k).context("key")?;
-            {
-                let mut r = st.rules.lock().unwrap();
-                let c = r.clients.get_mut(&k).context("not enrolled")?;
-                match (*what, *op) {
-                    ("route", "grant") => c.routes.insert(val.parse().map_err(|_| anyhow!("cidr"))?),
-                    ("route", _) => c.routes.remove(&val.parse().map_err(|_| anyhow!("cidr"))?),
-                    ("lie", "grant") => c.lies.insert(val.parse().map_err(|_| anyhow!("cidr"))?),
-                    ("lie", _) => c.lies.remove(&val.parse().map_err(|_| anyhow!("cidr"))?),
-                    ("port", "grant") => c.ports.insert(val.parse()?),
-                    ("port", _) => c.ports.remove(&val.parse()?),
-                    _ => return Err(anyhow!("route or port")),
-                };
-            }
+            st.fixture.change(k, what, val, *op == "grant")?;
             st.readvertise(&k);
             Ok("ok".into())
         }
@@ -390,7 +384,7 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
             let n: u64 = n.parse()?;
             let mut rx = st.changed.subscribe();
             loop {
-                if st.counters.lock().unwrap().get(name) >= n {
+                if st.counter(name) >= n {
                     return Ok("ok".into());
                 }
                 rx.changed().await?;
@@ -423,7 +417,7 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
             let (i, r, s) = bench::udp_errors();
             Ok(format!("in={i} rcvbuf={r} sndbuf={s}"))
         }
-        ["stats"] => Ok(st.counters.lock().unwrap().0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")),
+        ["stats"] => Ok(st.all_counters().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")),
         _ => Err(anyhow!("unknown command")),
     }
 }
@@ -455,7 +449,7 @@ async fn serve_tun(addr: &str, ifname: &str, stats_file: &str) -> Result<()> {
     tokio::spawn(async move {
         let mut line = String::new();
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut BufReader::new(tokio::io::stdin()), &mut line).await;
-        let counters: Vec<String> = st3.counters.lock().unwrap().0.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+        let counters: Vec<String> = st3.all_counters().iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
         let conn = st3.last_conn.lock().unwrap().clone().map(|c| bench::conn_json(&c)).unwrap_or_else(|| "null".into());
         let json = format!("{{\"side\":\"server\",\"counters\":{{{}}},\"conn\":{conn},\"ns\":{}}}\n", counters.join(","), bench::ns_since_json(&ns0));
         let _ = std::fs::write(&file, json);
@@ -488,26 +482,24 @@ async fn serve_tun(addr: &str, ifname: &str, stats_file: &str) -> Result<()> {
 }
 
 async fn start(kx: &str, bind: SocketAddr, tun: Option<Arc<tun::Tun>>) -> Result<(Arc<State>, quinn::Endpoint, tokio::net::TcpListener)> {
-    let (tls, server_key, _spki) = tls_config(kx)?;
+    let (tls, _server_key, _spki) = tls_config(kx)?;
     let qsc = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(qsc));
     sc.transport_config(bench::transport());
     let ep = quinn::Endpoint::server(sc, bind)?;
     let ctl = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let own_addr = IpAddr::V6(filament_overlay::addr_from_pubkey(&server_key));
+    let fixture = fixture::Fixture::new()?;
+    let own_addr = fixture.own;
     let (changed, _) = watch::channel(0);
     let st = Arc::new(State {
-        rules: Mutex::default(),
+        fixture,
         counters: Mutex::default(),
         changed,
         sessions: Mutex::default(),
-        ct: Mutex::default(),
         flood: Mutex::default(),
         last_conn: Mutex::default(),
         drain: Mutex::default(),
-        own: Own { addrs: vec![own_addr], overlays: vec![filament_overlay::prefix_cidr().parse().map_err(|_| anyhow!("prefix"))?], relayed: vec![] },
         own_addr,
-        start: Instant::now(),
         tun,
         tun_out: Mutex::default(),
     });

@@ -23,3 +23,18 @@ http = "1"
 anyhow = "1"
 tunlion-access = { path = "/var/tmp/masque/tree/crates/tunlion-access" }
 filament-overlay = { package = "tunlion-overlay", path = "/var/tmp/masque/tree/crates/filament-overlay" }
+# The product's own gate, store and CONNECT-IP view: the bench asks them, it keeps no rules of its own.
+tunlion-peerloop = { path = "/var/tmp/masque/tree/crates/filament-peerloop", default-features = false, features = ["connect-ip"] }
+tunlion-objects = { path = "/var/tmp/masque/tree/crates/tunlion-objects" }
+tunlion-owner-proof = { path = "/var/tmp/masque/tree/crates/tunlion-owner-proof" }
+serde_json = "1"
+
+# As the workspace root: the product crates need its patched webrtc.
+[patch.crates-io]
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+

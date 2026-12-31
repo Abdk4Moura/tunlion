@@ -603,7 +603,10 @@ and copies per packet against one. CONNECT-IP is not slower here.
 Server CPU per delivered packet agrees: 2.91, 3.09, 2.93 µs for CONNECT-IP and
 2.94, 2.95, 2.93 µs for quinn datagrams. The microbenchmark gives parse plus
 `filter::check` 49 ns, the counter 17 ns and the framing 2 ns per packet, about
-2 % of that 3 µs.
+2 % of that 3 µs. *Correction (17.3):* that was the prototype's own filter call. The product's
+`Gate::inbound`, which the bench now calls, costs 618 ns per packet (release, one thread, one
+granted UDP flow), about a fifth of that 3 µs. The runs above were made with the 49 ns call; the
+throughput figures do not include the product gate's cost until the netns and TUN runs are repeated.
 
 The server profiles of the two 0 ms run-2 runs (`perf record` on the server
 process only, flat, about 9 thousand samples each, one run each) show where
@@ -965,10 +968,8 @@ signature proves nothing.
 3. *The serve setting* (`connect-ip`, Bool, off, `GlobalOnly`, `daemon: true`,
    after `wireguard` in `cli/src/settings.rs`). A setting nothing reads is dead
    code, so it lands together with 1.
-4. *The prototype's own copy of "what may this client reach"*
-   (`experiments/.../gate.rs::advertised` and its rule store) stays until 1
-   exists; the bench should then call the engine. It is test-bench code, not
-   product code.
+4. *The prototype's own copy of "what may this client reach"* was deleted once 1 existed: the bench
+   now asks the product's gate (17.3).
 
 Items 1 to 3 touch the daemon, the owner-proof flow and the settings table:
 that is a larger step than the engine change and I did not start it.
@@ -1047,28 +1048,77 @@ One build each, no repeat. The desktop bundles the CLI and has a size budget in 
 budget is not changed here, and whether the default desktop build turns the feature on is the owner's
 call (it is off by default in the CLI and in `tunlion-peerloop`).
 
-### 17.3 Plan: the bench calls the engine (coordinator decision, 2026-12-31)
+### 17.3 The bench calls the engine (coordinator decision, 2026-12-31): done
 
-The prototype's `gate.rs` holds a second copy of "what may this client reach": `Rules`/`ClientRules`
-(routes, ports, test-only lies), `advertised`, `inbound` and `Verdict`. The product answers the same
-questions in `Gate::client_reach` and `Gate::inbound`. The bench will use them, so there is one
-decision and the prototype stops being a second one.
+The prototype's `gate.rs` held a second copy of "what may this client reach": `Rules`/`ClientRules`
+(routes, ports, test-only lies), `advertised`, `inbound` and `Verdict`. It is gone. The bench asks the
+product's `Gate`, over a real signed store.
 
-- A fixture (`experiments/.../fixture.rs`) builds a real `tunlion_objects::Store`: a phrase owner
-  (`Genesis`), the serving device's `Enrol`, one `ClientEnrol` per client and the `Grant`s the control
-  commands ask for (`grant <key> route <cidr>` / `port <n>` become `Grant` objects, `revoke` the matching
-  `Revoke`, `client del` a `Remove`), each signed by the phrase and inserted with the Ed25519 verifier.
-- The server holds a `filament_peerloop::l3::gate::Gate` with that store (`HostAccess`), registers each
-  session with `peer_up` (the client key as the peer's device key and its derived address) and calls
-  `Gate::inbound` for every packet and `Gate::client_reach` plus `view::ranges` for the advertisement.
-- Deleted from the prototype: `Rules`, `ClientRules` (except the test-only `lies`, which stay in the
-  bench as extra advertised ranges after `reachable`: they exist to prove the filter does not trust the
-  advertisement and are not a decision), `advertised`, `prefix_range`, `inbound`, `Verdict`.
-  Kept: `echo_reply` and the counters.
-- The prototype crate depends on `tunlion-peerloop` with `connect-ip` and `l3`, which is a much larger
-  build than today; its `Cargo.lock` follows the workspace's.
-- Proof it is the same decision: the loopback check (17 cases) and the Go-client run give the same
-  counters as before; the case "advertised but not granted" stays refused through `Gate::inbound`.
+- `experiments/.../src/fixture.rs` builds a `tunlion_objects::Store` the way the gate tests do: a phrase
+  owner (`Genesis`, `Mesh`), this device's `Enrol`, and one signed object per control command:
+  `client add` is a `ClientEnrol`, `client del` a `Remove`, `grant <key> route <cidr>` a route `Grant`
+  signed by the phrase (a route grant the device signed itself never counts for a client), `grant <key>
+  port <n>` a `Publish` by this device and a `Connect` `Grant` on that service, `revoke` the `Revoke` of
+  the grant the command made. After each one the fixture hands the store to `Gate::refresh`.
+- A session is `Gate::peer_up` with the client key and its assigned address, every datagram is
+  `Gate::inbound`, and the advertisement is `Gate::client_reach` through `view::ranges`.
+- Only `lie` is not a store fact: a range advertised with no grant, added after the engine's answer,
+  to prove the gate does not trust the advertisement. `an_advertised_range_with_no_grant_is_still_refused`.
+- Deleted: `Rules`, `ClientRules`, `advertised`, `prefix_range`, `inbound`, `Verdict`, the `Conntrack` and
+  `Own` the bench kept, and the lane's `#[path]` copy of `capsule.rs` (the bench uses the product's module).
+  Kept: `echo_reply` and the counters (`echo.rs`), which decide nothing. The `drop_<reason>` counters the
+  Go client waits on now come from `Gate::report()`, so the names are the gate's (`drop_unrelated-icmp`
+  replaces `drop_unrelated`; nothing reads it).
+- The lane crate is its own workspace, so it repeats the root's `[patch.crates-io]` (the product crates need
+  the patched `webrtc`) and starts from the root's `Cargo.lock`; it depends on `tunlion-peerloop` with
+  `default-features = false, features = ["connect-ip"]`.
 
-Not started: no builds or runs on build-1 until 20:45 UTC (release CI), by the coordinator's request.
+Same decision, same result: the loopback check passes 17 of 17 for `hybrid-only`, `hybrid-first` and
+`classical` (`run-loopback.sh`, which also reads the server's ready line with a time bound now), and the
+fixture tests pass (route and port open and close with grant and revoke, a lie is advertised and refused,
+a removed client has no advertisement). The netns and TUN runs need root and were not repeated.
 
+Per packet, the product's gate is 618 ns (`per_packet_cost`, release, one thread, a UDP flow to a granted
+port: 2,000,000 packets in 1.25 s), against 49 ns for the bare `filter::check` the earlier runs
+measured. Most of the difference is what the product adds around the check (a lock, the per-peer view and
+answer cache, strings built per packet for the cache key and the flow owner, the admitted-flow table),
+which every device link pays too. It was not profiled here.
+
+Three findings from the change, about the product and the earlier numbers, not the bench:
+
+0. *The earlier "about 2 % of server CPU" for the filter is wrong for the product.* See the correction in
+   section 16. The gate is about a fifth of the 3 µs per packet. Whether it matters for throughput is for
+   the repeated netns and TUN runs to say.
+
+1. *A removed client still pings this device until its link is detached.* `filter::check` lets any attached
+   peer ping this device's own address with no grant. The old bench dropped a removed client at once
+   ("not_enrolled") because it checked its own table per packet. The product's session ends on the next
+   `Gate::changes` tick and `detach`es, so the window is that tick; nothing else is reachable in it
+   (`the_gate_decides_what_an_enrolled_client_reaches`). It is the same for a removed device while its
+   link lasts. Closing it would mean asking the engine per packet for a client's enrolment, which the owner
+   has not asked for; this is recorded, not changed.
+2. *`route_install_guard` fails on `attach_client`.* Only `derive` may install a host route
+   (`tests/route_install_guard.rs`: at most one `route_host` call in `l3/mod.rs`, the test fixture
+   `add_peer`). A CONNECT-IP client's route is installed when its session is accepted, by `attach_client`,
+   because its address is assigned and not derived from a device link `derive` can see. That is a second
+   way to install a host route; the guard says so. I did not change the guard or restructure the call to
+   pass the count. Decision needed (17.4).
+
+### 17.4 Open decision: how a client's host route is installed
+
+`route_install_guard` fails on this branch: `L3::attach_client` calls `route_host`, and the guard allows
+one caller in `l3/mod.rs` (the test fixture). Everything else on the branch passes the guards.
+
+- **A. Let `derive` plan clients.** `derive` plans moves from the connections and bound links it can see.
+  A session would have to appear there with its assigned address: a new input to `plan`, a new kind of
+  entry in `Conn`/`bound`, and tests for the move rules. The most faithful to "only derive routes", and
+  the largest change in a path the owner froze for direct links.
+- **B. Name the one exception in the guard.** `attach_client` is the second installer, for the reason
+  above, and the guard says so by name (`route_host` callers: `derive`, `attach_client`, the test
+  fixture). A small change to a guard, which is the owner's boundary, so it is a decision, not mine.
+- **C. No host route for a client.** Not possible as built: packets for the client's address must reach
+  its link from the TUN.
+
+Recommendation: B. The address is assigned by the server, not derived from a key the way a device's is,
+so `derive` has nothing to plan from, and the exception is one named function with its own test
+(`a_connect_ip_client_is_listed_as_a_client_and_never_as_a_device`). Until decided the guard stays red.
