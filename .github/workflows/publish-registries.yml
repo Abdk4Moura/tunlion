@@ -4,7 +4,9 @@ name: publish-registries
 # crates.io job is paused (see its comment); only the npm job runs today.
 #
 # Each package has its own tag namespace, and a tag publishes ONLY that package:
-#   cli-v<ver>               -> tunlion        (crates.io) + tunlion (npm)
+#   cli-v<ver>               -> tunlion        (crates.io) + tunlion (npm),
+#                               after cli-release succeeds for that tag
+#                               (see "Release order" below)
 #   filament-cap-v<ver>      -> filament-cap   (crates.io)
 #   filament-id-v<ver>       -> filament-id    (crates.io)
 #   filament-pair-v<ver>     -> filament-pair  (crates.io)
@@ -29,11 +31,23 @@ name: publish-registries
 # needs a Trusted Publisher for tunlion on npmjs.com, same repo +
 # workflow. A tag whose crate has no Trusted Publisher configured will fail the
 # publish step with a 403 — configure it, then re-run.
+#
+# Release order: the npm package carries no binary. Its postinstall downloads
+# tunlion-<target> and SHA256SUMS from the cli-v<ver> GitHub release, which
+# cli-release.yml builds and attaches 20-40 minutes after the tag push. So a
+# cli-v* tag push does NOT start this workflow. The CLI publishes on
+# workflow_run: cli-release completed with conclusion success, for the tag that
+# run built (workflow_run.head_branch), the way pkg-publish.yml and
+# winget-publish.yml chain. The npm job then checks the release's assets are
+# downloadable before it publishes. workflow_run runs this file from main, so a
+# change here must reach main before the tag it should apply to.
+# scripts/check_ci_paths.py fails if a registry publish job starts on a
+# cli-release tag push again.
 
 on:
   push:
+    # No cli-v* here: the CLI publishes only after cli-release succeeded.
     tags:
-      - "cli-v*"
       - "filament-cap-v*"
       - "filament-id-v*"
       - "filament-pair-v*"
@@ -45,7 +59,12 @@ on:
       - "tunlion-signal-v*"
       - "tunlion-transfer-v*"
       - "tunlion-transport-v*"
+  workflow_run:
+    workflows: [cli-release]
+    types: [completed]
   workflow_dispatch:
+    # Manual re-run or backfill. For a cli-v* tag the npm job still checks
+    # that the release's assets exist before it publishes.
     inputs:
       tag:
         description: "Tag to publish (e.g. cli-v0.7.3 or filament-cap-v0.1.1)"
@@ -70,11 +89,11 @@ jobs:
       contents: read
       id-token: write # OIDC for crates.io Trusted Publishing (no long-lived token)
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TAG: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch || github.ref_name }}
       - name: Resolve which package this tag publishes
         id: pkg
         run: |
@@ -161,20 +180,53 @@ jobs:
           echo "::error::cargo publish $NAME failed (is a Trusted Publisher configured for the '$NAME' crate on crates.io?)"; exit 1
 
   npm:
-    # Only the CLI has an npm package.
+    # Only the CLI has an npm package, and it publishes only once the release
+    # it downloads from exists: after a successful cli-release run for a
+    # cli-v* tag, or on a manual dispatch for a cli-v* tag. Never on the tag
+    # push itself.
     if: >
-      startsWith(github.ref, 'refs/tags/cli-v') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'cli-v')) ||
       (github.event_name == 'workflow_dispatch' && startsWith(github.event.inputs.tag, 'cli-v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write # OIDC for npm Trusted Publishing (no long-lived token)
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TAG: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch || github.ref_name }}
+      - name: The release's assets exist
+        run: |
+          set -euo pipefail
+          # Validate the tag before it flows into a URL.
+          echo "$TAG" | grep -qE '^cli-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$' \
+            || { echo "::error::unexpected tag format: '$TAG'"; exit 1; }
+          # Exactly what packaging/npm/scripts/postinstall.js downloads: the
+          # SHA256SUMS file and one archive per supported platform, each with
+          # its checksum line. Publishing before these exist ships a version
+          # whose install 404s.
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG"
+          sums=$(curl -fsSL "$base/SHA256SUMS") \
+            || { echo "::error::$TAG has no downloadable SHA256SUMS; not publishing to npm"; exit 1; }
+          missing=0
+          for asset in \
+            tunlion-x86_64-unknown-linux-musl.tar.gz \
+            tunlion-aarch64-apple-darwin.tar.gz \
+            tunlion-x86_64-apple-darwin.tar.gz \
+            tunlion-x86_64-pc-windows-msvc.zip; do
+            if ! curl -fsSIL -o /dev/null "$base/$asset"; then
+              echo "::error::$TAG asset $asset is not downloadable"; missing=1
+            elif ! printf '%s\n' "$sums" | grep -qF "$asset"; then
+              echo "::error::$TAG SHA256SUMS has no line for $asset"; missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || { echo "::error::not publishing $TAG to npm: its release is incomplete"; exit 1; }
+          echo "$TAG release assets present"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
