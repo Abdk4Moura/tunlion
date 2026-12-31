@@ -177,10 +177,12 @@ class Store:
     def known(self):
         known = read_json(self.path("known.json"), None)
         if known is None:  # a store from before screens were remembered
+            # Start from each client's newest build: what went before that was never asked about.
             known = {}
-            for b in self.builds():
+            for b in self.builds():  # newest first
                 for client, entry in b["clients"].items():
-                    note_known(known, b, client, entry["screens"])
+                    if client not in known:
+                        note_known(known, b, client, entry["screens"])
         return known
 
     def rename(self, client, renames, known, baseline):

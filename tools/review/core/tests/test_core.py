@@ -400,6 +400,12 @@ class Removal(Case):
         self.ingest(2, {"home": {}, "added": {}})
         self.assertEqual(sorted(self.rows(first)), ["app/home"])
 
+    def test_a_store_from_before_screens_were_remembered_starts_at_its_newest_build(self):
+        self.ingest(1, {"home": {}, "long-gone": {}})
+        self.ingest(2, {"home": {}, "sheet": {}})
+        os.remove(self.store.path("known.json"))
+        self.assertEqual(self.store.check(self.ingest(3, {"home": {}}))["removed"], ["app/sheet"])
+
     def test_a_renamed_screen_keeps_its_history(self):
         first = self.ingest(1, {"home": {}, "old-name": {}})
         self.store.add_comment({"build": first, "screen": "app/old-name", "theme": "light",
