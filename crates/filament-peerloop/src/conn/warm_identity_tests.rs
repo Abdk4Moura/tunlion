@@ -13864,3 +13864,37 @@ fn a_direct_fleet_link_is_labelled_by_the_peer_not_the_fleet_placeholder() {
     paired.verified_name = None;
     assert_eq!(paired.label(), "laptop", "a pairing's binding name is still the petname");
 }
+
+/// A relayed link whose allocation is lost ends with its transport: Down
+/// retires it and redials at once (`link_manager::verdict_repair`). Every
+/// relayed link has an upgrade prober, and the prober's tick, in the same
+/// pass, found the pid with no link and dropped its entry and with it the
+/// redial's pending: no offer went out, and the pair was linked again only at
+/// the next warm-hold tick, about ten seconds later (relay-quic-gates R5,
+/// #1364). The prober takes only its own probe with it.
+#[tokio::test]
+async fn the_prober_leaves_the_redial_of_a_retired_link_standing() {
+    let (mut conn, _s, _rx) = test_conn().await;
+    let t: Arc<dyn Transport> = FakeQuic::dead();
+    let mut link = direct_link("sid-relay", "x", "user@x", t);
+    link.expected_secret = Some((crate::limits::FLEET_LINK_NAME.to_string(), "rv".to_string()));
+    conn.direct_ok = true;
+    conn.links.insert("sid-relay".into(), link);
+    conn.resil.upgrade_probe.insert("sid-relay".into(), UpgradeProbe::armed());
+    conn.observe_heartbeats();
+    conn.redial_pid("sid-relay").await;
+    assert!(!conn.links.contains_key("sid-relay"), "premise: the ended link was retired");
+    assert!(
+        conn.direct_pending.get("sid-relay").is_some_and(|p| !p.probe),
+        "premise: the retire redialled"
+    );
+    conn.tick_upgrade_prober().await;
+    assert!(
+        conn.direct_pending.get("sid-relay").is_some_and(|p| !p.probe),
+        "the prober's tick dropped the redial of the link it probed"
+    );
+    assert!(
+        !conn.resil.upgrade_probe.contains_key("sid-relay"),
+        "the prober of a retired link stays armed"
+    );
+}

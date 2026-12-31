@@ -1225,7 +1225,14 @@ impl Conn {
             let building = self.builds.builds.contains_key(&pid);
             if !self.served_on_relay(&pid) || (!self.links.contains_key(&pid) && !building) {
                 self.resil.upgrade_probe.remove(&pid);
-                let _ = self.take_direct_pending(&pid);
+                // Only the prober's own probe goes with it. Any other pending
+                // is a dial of its own: the redial a retired link's Down
+                // verdict made earlier in this pass (`redial_for_verdict`),
+                // which taken here sent no offer and left the pair unlinked
+                // until the next warm-hold tick (relay-quic-gates R5).
+                if self.direct_pending.get(&pid).is_some_and(|p| p.probe) {
+                    let _ = self.take_direct_pending(&pid);
+                }
                 continue;
             }
             if !self.links.contains_key(&pid) {
