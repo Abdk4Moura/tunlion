@@ -91,6 +91,19 @@ REMOVED_NAME_IS_FREE = [
     ("code_join", {"d": "c"}),
 ]
 
+# An owner credential no other store holds is listed nowhere. a takes an
+# owner key while cut off and is reset before the heal: its cred_add never
+# reaches b, so b's `owner list` says 2/2 live. The model said 3/3 (mesh-matrix
+# fuzz user seed 2180 on 8859366a; the real mesh said 2/2).
+UNRECORDED_OWNER_CREDENTIAL = [
+    ("setup", {"d": "b"}),
+    ("owned_join", {"d": "a"}),
+    ("partition", {"d": "a"}),
+    ("owner_add", {"d": "a"}),
+    ("reset_device", {"d": "a"}),
+    ("heal", {}),
+]
+
 JOURNEYS = {
     "code_join_then_owner_add": (["a", "b", "c"], CODE_JOIN_THEN_OWNER_ADD),
     "signed_names": (["a", "b", "c"], SIGNED_NAMES),
@@ -99,5 +112,6 @@ JOURNEYS = {
     "group_join": (["a", "c"], GROUP_JOIN),
     "restart": (["a", "b"], RESTART),
     "removed_name_is_free": (["a", "b", "c"], REMOVED_NAME_IS_FREE),
+    "unrecorded_owner_credential": (["a", "b"], UNRECORDED_OWNER_CREDENTIAL),
 }
 

@@ -440,7 +440,8 @@
     "owner_authority": {
       "says": "Owner authority has one owner: nothing else reads the owner signing key files or re-derives 'is the owner key here'.",
       "model": [
-        "holds_credential_here"
+        "holds_credential_here",
+        "cred_recorded_elsewhere"
       ],
       "code": [
         "crates/filament-peerloop/src/owner_authority.rs"
