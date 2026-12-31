@@ -609,7 +609,7 @@
   },
   {
    "choices": [],
-   "daemon": false,
+   "daemon": true,
    "default": "granted",
    "group": "Network",
    "help": "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",

@@ -434,6 +434,10 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 // never mints.
                 "identity": identity,
                 "role": role,
+                // This device can give owner proof now (an owner key here, or
+                // a phone to ask): without it a route for this device is
+                // asked of the owner (`grant` files the request).
+                "owner_proof_here": crate::grant_cmd::owner_proof_here_now(),
                 // This device's key (`key`, 64 hex) and the name others
                 // address it by when no petname is given (`keyName`), or
                 // null when the key cannot be read.

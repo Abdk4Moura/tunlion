@@ -253,6 +253,9 @@ export global Access {
     in property <[UseRow]> dev-uses;
     in property <[ExitRow]> dev-exits;
     callback share-route(string);
+    // This device's own page, and it cannot give owner proof: a Use row
+    // asks the owner (a signed request) instead of opening the composer.
+    in property <bool> ask-owner;
     // The router, and the prefix.
     callback use-route(string, string);
     callback join(int);

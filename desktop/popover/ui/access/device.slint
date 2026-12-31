@@ -313,8 +313,8 @@ export component DeviceAccess inherits VerticalLayout {
             if u.state == "": VerticalLayout {
                 alignment: center;
                 Button {
-                    text: "Use…";
-                    spoken: u.words;
+                    text: Access.ask-owner ? "Ask owner" : "Use…";
+                    spoken: Access.ask-owner ? "Ask the owner: " + u.words : u.words;
                     enabled: !Access.busy;
                     clicked => {
                         Access.use-route(u.router, u.cidr);

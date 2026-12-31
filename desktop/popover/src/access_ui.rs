@@ -487,6 +487,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
         g.set_dev_routes(ModelRc::new(VecModel::from(rows)));
         g.set_dev_exits(ModelRc::new(VecModel::from(exits.into_iter().map(|x| ExitRow { rule: x.rule.into(), who: x.who.into(), sub: x.sub.into() }).collect::<Vec<_>>())));
         let l3_exits = s.status.pointer("/l3/exits");
+        g.set_ask_owner(wm::asks_owner(d == s.me, &s.status));
         g.set_dev_uses(ModelRc::new(VecModel::from(
             wm::use_offers(&s.devices, &d)
                 .into_iter()
@@ -1110,6 +1111,16 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         // the row's prefix (a network, or the exit), where the router.
         g.on_use_route(move |router, cidr| {
             let Some(who) = device_shown(&c.st.borrow()) else { return };
+            // Not the owner, on this device's own page: ask the owner with
+            // the same command a terminal uses, filed (`--yes`).
+            if wm::asks_owner(who == c.st.borrow().me, &c.st.borrow().status) {
+                let words = wm::ask_owner_words(&router, &cidr);
+                let step = wm::ask_owner_args(&who, &router, &cidr);
+                run_steps(&c, vec![step], move |c, r| {
+                    said(c, &r, format!("Asked the owner {words}. It waits in their requests; the route starts once approved."));
+                });
+                return;
+            }
             compose_route(&c, Some(ax::Sel::named("device", &who)), &router, &cidr);
         });
     }

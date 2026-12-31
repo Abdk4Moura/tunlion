@@ -256,6 +256,8 @@ pub(crate) async fn grant_cmd(
     // end is a usage error (exit 2) on any device. Only words a shell made of
     // an unquoted `*` need the store to tell apart, so they wait for it.
     let now = now_utc_secs();
+    // The asked length, as typed, for a route asked of the owner.
+    let until_raw = until.clone();
     let checked = match more.is_empty() {
         true => Some((parse_grant_verb(&verb)?, grant_until(until.as_deref(), now)?)),
         false => None,
@@ -315,6 +317,16 @@ pub(crate) async fn grant_cmd(
     if preview {
         return crate::rules_cmd::print_preview(&ps, &me, &objects, &crate::rules_cmd::grant_sentence(&grant), json_out);
     }
+    // A route for this device on another router, asked where no owner key
+    // is held: the owner is asked instead (a signed request), never a dead end.
+    if let (GrantVerb::Route(p), Grantee::Device(who), Target::Device(router)) = (&grant.verb, &grant.from, &grant.target) {
+        let path = route_ask_path(*who == me && *router != me, owner_proof_here(&config_dir, &ps), crate::policy::interactive_allowed() && !json_out, yes);
+        if path != AskPath::NotAsked {
+            let (p, router) = (*p, *router);
+            drop(ps);
+            return ask_owner_for_route(path, router, p, until_raw.as_deref(), json_out).await;
+        }
+    }
     let device_layer = is_device_layer(&grant.target, &me);
     let queued_enrols = queued_enrolments(&config_dir)?;
     attach_intro(&mut grant, ps.store(), ps.local_state(), me, device_layer, &queued_enrols, now)?;
@@ -372,6 +384,158 @@ fn grant_screen(grant: &Grant, text: &str, device_layer: bool) -> Vec<String> {
         say.push("  This is not this device's own access, so it needs owner proof.".into());
     }
     say
+}
+
+/// What `grant <this device> route:<cidr> --on <router>` does on a device
+/// that holds no owner key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskPath {
+    /// Not that case: the grant goes on as typed.
+    NotAsked,
+    /// File the ask (`--yes`).
+    File,
+    /// A person at the terminal: offer to ask the owner.
+    Offer,
+    /// No one to ask: refuse (exit 4) with how to ask.
+    Refuse,
+}
+
+/// Whether this device can give owner proof now: an owner key held here
+/// (the device key or Touch ID), or a phone that can receive the ask.
+fn owner_proof_here(dir: &std::path::Path, ps: &PersistentAccessStore) -> bool {
+    filament_peerloop::owner_authority::owner_authority_in(dir, Some(ps)).holds_authority_here() || crate::phone_ask::phone_can_receive(dir)
+}
+
+/// [`owner_proof_here`] for this config dir, read now; false without a store.
+pub(crate) fn owner_proof_here_now() -> bool {
+    let dir = crate::settings::config_dir();
+    // A look writes nothing: no store, nothing opened (a fresh directory
+    // stays empty).
+    PersistentAccessStore::has_files(&dir) && PersistentAccessStore::open_shared(&dir).is_ok_and(|ps| owner_proof_here(&dir, &ps))
+}
+
+/// [`AskPath`] for a grant: `route_for_me` (a route grant for this device on
+/// another device), `owner_here` (this device can give owner proof: a key here or a phone),
+/// `person` (a terminal, no `--json`), `yes`. Pure.
+pub(crate) fn route_ask_path(route_for_me: bool, owner_here: bool, person: bool, yes: bool) -> AskPath {
+    match (route_for_me && !owner_here, yes, person) {
+        (false, _, _) => AskPath::NotAsked,
+        (true, true, _) => AskPath::File,
+        (true, false, true) => AskPath::Offer,
+        (true, false, false) => AskPath::Refuse,
+    }
+}
+
+/// What the ask is, in the words `tunlion requests` uses. Pure.
+pub(crate) fn route_ask_words(me: &str, router: &str, cidr: &str) -> String {
+    if tunlion_lan::iface::parse_net(cidr).is_some_and(|(_, len)| len == 0) {
+        format!("{me} asks to use {router} as exit node")
+    } else {
+        format!("{me} asks to use {router}'s network {cidr}")
+    }
+}
+
+/// The refusal without a person or `--yes`: what this device cannot do, and
+/// the two ways to ask. Pure.
+pub(crate) fn route_ask_refusal(command: &str) -> String {
+    format!(
+        "this device cannot give owner proof (no owner key here, no phone to ask), so it cannot sign a route grant; ask the owner instead: run `{command}` at a terminal, or add --yes to file the ask (it waits in `tunlion requests` on the owner's devices)"
+    )
+}
+
+/// Ask the owner for a route through `router` (a signed request,
+/// `signed_requests::file_route_ask`), or say how. `until` is the asked
+/// length when it is one (`7d`), else the request's default.
+pub(crate) async fn ask_owner_for_route(path: AskPath, router: DeviceKey, prefix: tunlion_objects::Prefix, until: Option<&str>, json_out: bool) -> Result<()> {
+    let cidr = format!("{}/{}", prefix.addr(), prefix.len());
+    let router_name = label(&router);
+    let words = route_ask_words(&crate::display_name(), &router_name, &cidr);
+    match path {
+        AskPath::NotAsked => return Ok(()),
+        AskPath::Refuse => {
+            let command = format!("tunlion grant {} route:{cidr} --on {router_name}", crate::display_name());
+            return Err(err(ExitKind::Denied, route_ask_refusal(&command)));
+        }
+        AskPath::Offer => {
+            ui::say("  This device cannot give owner proof (no owner key here, no phone to ask), so it cannot sign this grant.");
+            if !confirm_yes_no(&format!("  Ask the owner: {words}? [Y/n]: "), true)? {
+                return Err(crate::cancelled());
+            }
+        }
+        AskPath::File => {}
+    }
+    let wants = until.filter(|u| crate::api_types::valid_length(u));
+    let id = crate::signed_requests::short_id(&crate::signed_requests::file_route_ask(router, prefix, wants).await?);
+    if json_out {
+        ui::json_out(&json!({ "ok": true, "verb": "grant", "asked": true, "request": id, "sentence": words }));
+    } else {
+        ui::say(&format!("{} asked the owner: {words} (request {id})", ui::glyph_ok()));
+        ui::say("  It waits in `tunlion requests` on the owner's devices; the route starts once it is approved.");
+    }
+    Ok(())
+}
+
+/// Whether the `exit-node` value names a router this device holds no
+/// counting exit grant through (`rows`: the grants here). `granted`,
+/// `none` and empty name none. Pure.
+pub(crate) fn exit_node_ungranted(value: &str, rows: &[GrantRow], me: &DeviceKey, router: &DeviceKey) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("granted") {
+        return false;
+    }
+    !rows.iter().any(|r| {
+        r.counts()
+            && r.grant.from == Grantee::Device(*me)
+            && r.grant.target == Target::Device(*router)
+            && matches!(&r.grant.verb, GrantVerb::Route(p) if p.len() == 0)
+    })
+}
+
+/// `set exit-node <router>` with no exit grant through it: the same ask as
+/// `grant <this device> route:0.0.0.0/0 --on <router>` where no owner key is
+/// held (offered at a terminal, filed with --yes); with the owner key here,
+/// the grant to sign. The setting is stored either way: it takes effect
+/// once the grant counts.
+pub(crate) async fn exit_node_ask(value: &str, yes: bool, json_out: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Ok(());
+    }
+    let (Ok(me), Ok(ps)) = (self_dev(), PersistentAccessStore::open_shared(&config_dir)) else { return Ok(()) };
+    let Ok(router) = resolve_device(value.trim(), ps.store()) else { return Ok(()) };
+    if router == me || !exit_node_ungranted(value, &grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs()), &me, &router) {
+        return Ok(());
+    }
+    let owner_here = owner_proof_here(&config_dir, &ps);
+    drop(ps);
+    let command = format!("tunlion grant {} route:0.0.0.0/0 --on {}", crate::display_name(), label(&router));
+    let path = route_ask_path(true, owner_here, crate::policy::interactive_allowed() && !json_out, yes);
+    match path {
+        AskPath::NotAsked => {
+            ui::say(&format!("  No exit grant names {} for this device yet: {command}", label(&router)));
+            Ok(())
+        }
+        AskPath::Refuse => {
+            ui::say(&format!("  No exit grant names {} for this device yet. {}", label(&router), capitalized(&route_ask_refusal(&command))));
+            Ok(())
+        }
+        _ => {
+            let GrantVerb::Route(exit) = parse_grant_verb("route:0.0.0.0/0")? else { return Ok(()) };
+            match ask_owner_for_route(path, router, exit, None, json_out).await {
+                // Declined: the setting stays as set, nothing is asked.
+                Err(e) if e.to_string() == "cancelled" => {
+                    ui::say("  Not asked. The setting is kept; it takes effect once an exit grant through it counts.");
+                    Ok(())
+                }
+                r => r,
+            }
+        }
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// The live exit grants `new` replaces: when `new` is an exit route for one
@@ -901,6 +1065,50 @@ mod tests {
         assert_eq!(shown.len(), 1, "one row counts");
         assert!(shown[0].counts());
         assert_eq!(visible_grants(&rows, true).len(), 4, "-v shows every row");
+    }
+
+    /// A route grant for this device on another router, where no owner key
+    /// is held, asks the owner: filed with --yes, offered at a terminal,
+    /// refused (exit 4, with how) otherwise. Anything else is the grant as
+    /// typed.
+    #[test]
+    fn a_route_for_this_device_without_an_owner_key_asks_the_owner() {
+        for person in [false, true] {
+            for yes in [false, true] {
+                assert_eq!(route_ask_path(false, false, person, yes), AskPath::NotAsked, "not a route for me");
+                assert_eq!(route_ask_path(true, true, person, yes), AskPath::NotAsked, "the owner key is here");
+            }
+        }
+        assert_eq!(route_ask_path(true, false, false, true), AskPath::File);
+        assert_eq!(route_ask_path(true, false, true, true), AskPath::File);
+        assert_eq!(route_ask_path(true, false, true, false), AskPath::Offer);
+        assert_eq!(route_ask_path(true, false, false, false), AskPath::Refuse);
+        assert_eq!(route_ask_words("phone", "studio", "192.168.1.0/24"), "phone asks to use studio's network 192.168.1.0/24");
+        assert_eq!(route_ask_words("phone", "studio", "0.0.0.0/0"), "phone asks to use studio as exit node");
+        let why = route_ask_refusal("tunlion grant phone route:0.0.0.0/0 --on studio");
+        assert!(why.contains("--yes") && why.contains("tunlion requests") && !why.contains('\u{2014}'), "{why}");
+    }
+
+    /// `set exit-node <router>` asks only for a router this device holds
+    /// no counting exit grant through.
+    #[test]
+    fn an_exit_node_setting_asks_only_without_its_grant() {
+        let (me, studio, nas) = ([1u8; 32], [3u8; 32], [4u8; 32]);
+        let mut held = row(Target::Device(studio), PublicKey::ed25519([9u8; 32]));
+        held.grant.from = Grantee::Device(me);
+        held.grant.verb = parse_grant_verb("route:0.0.0.0/0").unwrap();
+        let rows = vec![held.clone()];
+        assert!(!exit_node_ungranted("studio", &rows, &me, &studio), "held");
+        assert!(exit_node_ungranted("nas", &rows, &me, &nas), "not held");
+        for v in ["none", "granted", " ", "NONE"] {
+            assert!(!exit_node_ungranted(v, &rows, &me, &nas), "{v} names no router");
+        }
+        let mut revoked = held.clone();
+        revoked.revoked = true;
+        assert!(exit_node_ungranted("studio", &[revoked], &me, &studio), "a revoked grant is no grant");
+        let mut lan = held;
+        lan.grant.verb = parse_grant_verb("route:192.168.1.0/24").unwrap();
+        assert!(exit_node_ungranted("studio", &[lan], &me, &studio), "a network grant is not an exit grant");
     }
 
     #[test]

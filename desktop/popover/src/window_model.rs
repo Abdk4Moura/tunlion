@@ -250,6 +250,26 @@ pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
     ExitPick { choices, picked, sub }
 }
 
+/// Whether a Use row on a device page asks the owner instead of opening the
+/// composer: the page is this device's own, and `status --json` says it
+/// cannot give owner proof (`owner_proof_here` false; absent is not known,
+/// and the composer stays). Pure.
+pub fn asks_owner(own_page: bool, status: &Value) -> bool {
+    own_page && status["owner_proof_here"].as_bool() == Some(false)
+}
+
+/// The command that files the ask: the terminal's own, with `--yes` (file
+/// it) and `--json`. Pure.
+pub fn ask_owner_args(me: &str, router: &str, cidr: &str) -> Vec<String> {
+    ["grant", me, &format!("route:{cidr}"), "--on", router, "--yes", "--json"].iter().map(|x| x.to_string()).collect()
+}
+
+/// What was asked, after "Asked the owner": "to use studio's network
+/// 192.168.1.0/24", "to use studio as exit node". Pure.
+pub fn ask_owner_words(router: &str, cidr: &str) -> String {
+    if tunlion_desktop_common::access::is_exit(cidr) { format!("to use {router} as exit node") } else { format!("to use {router}'s network {cidr}") }
+}
+
 /// `devices --json` (`{"data":{"devices":[...]}}`).
 pub fn devices(v: &Value) -> Vec<Device> {
     let list = v.pointer("/data/devices").and_then(Value::as_array);
@@ -2470,6 +2490,21 @@ mod tests {
         );
         assert!(rows("studio").iter().all(|x| x.0 != "studio"), "a router is not offered its own network");
         assert!(use_offers(&[], "nas").is_empty());
+    }
+
+    /// On this device's own page, without owner proof here, a Use row asks
+    /// the owner with the terminal's command (`--yes` files it); anywhere
+    /// else, or when the status does not say, the composer stays.
+    #[test]
+    fn a_use_row_asks_the_owner_only_on_this_device_without_owner_proof() {
+        let none = json!({"owner_proof_here": false});
+        assert!(asks_owner(true, &none));
+        assert!(!asks_owner(false, &none), "another device's page: the owner's composer");
+        assert!(!asks_owner(true, &json!({"owner_proof_here": true})));
+        assert!(!asks_owner(true, &json!({})), "not said: not assumed");
+        assert_eq!(ask_owner_args("phone", "studio", "192.168.1.0/24"), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--yes", "--json"]);
+        assert_eq!(ask_owner_words("studio", "0.0.0.0/0"), "to use studio as exit node");
+        assert_eq!(ask_owner_words("studio", "192.168.1.0/24"), "to use studio's network 192.168.1.0/24");
     }
 
     #[test]
