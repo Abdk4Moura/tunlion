@@ -3,7 +3,7 @@
 # pull (root has the ssh key); everything that reads what was pulled runs as REVIEW_USER.
 set -uo pipefail
 R=${REVIEW_ROOT:-/srv/ui-review}
-REMOTE=${REVIEW_REMOTE:-/work/builder/review-bundles-v2}
+REMOTE=${REVIEW_REMOTE:-/work/builder/review-bundles}
 HOST=${REVIEW_HOST:-build-1}
 USER_=${REVIEW_USER-uireview}
 as=()
@@ -19,7 +19,7 @@ for id in $ids; do
     if ! rsync -a --no-owner --no-group --chmod=D755,F644 "$HOST:$REMOTE/$id/" "$R/incoming/$id/"; then echo "pull of $id failed" >&2; failed=1; continue; fi
     ok=1
     for bundle in "$R/incoming/$id"/*/; do
-        "${as[@]}" env PYTHONPATH="$R/review/core" REVIEW_ODIFF="$R/node_modules/.bin/odiff" python3 -m reviewcore ingest --data "$R/data" "$bundle" || ok=0
+        "${as[@]}" env PYTHONPATH="$R/review/core" REVIEW_ODIFF="$R/bin/node_modules/.bin/odiff" python3 -m reviewcore ingest --data "$R/data" "$bundle" || ok=0
     done
     if [ $ok = 1 ]; then echo "$id" >>"$R/ingested"; else failed=1; fi
     rm -rf "${R:?}/incoming/$id"

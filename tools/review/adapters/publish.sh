@@ -12,7 +12,6 @@ out=${1:?OUT_DIR} crawl=${2:?ANDROID_CRAWL_BUNDLE} cli=${3:?CLI_BINARY} popover=
 here=$(cd "$(dirname "$0")" && pwd)
 sha=$(git -C "$here" rev-parse "${5:-HEAD}^{commit}") || exit 1
 branch=${6:-$(git -C "$here" rev-parse --abbrev-ref HEAD)}
-crawl_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$crawl/meta.json" 2>/dev/null)
 id=$(date -u +%Y%m%d-%H%M)-${sha:0:12}
 part=$out/.$id.part
 rm -rf "$part"; mkdir -p "$part"
@@ -21,11 +20,8 @@ run() { # client, command...
     local client=$1; shift
     "$@" || { failed+=("$client"); rm -rf "${part:?}/$client"; }
 }
-if [ "$crawl_sha" = "$sha" ]; then
-    run android python3 "$here/android/bundle.py" "$part/android" "$crawl"
-else
-    echo "no Android crawl of ${sha:0:12} (got '${crawl_sha:0:12}'): android left out" >&2; failed+=(android)
-fi
+# The adapter refuses a crawl of a commit whose android/ differs from this one's.
+run android python3 "$here/android/bundle.py" "$part/android" "$crawl" --sha "$sha" --branch "$branch"
 run desktop python3 "$here/desktop/bundle.py" "$part/desktop" "$popover" --sha "$sha" --branch "$branch"
 run web python3 "$here/web/bundle.py" "$part/web" --sha "$sha" --branch "$branch"
 run cli python3 "$here/cli/bundle.py" "$part/cli" "$cli" --sha "$sha" --branch "$branch"

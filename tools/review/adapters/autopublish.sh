@@ -6,7 +6,7 @@
 # committed or pushed), so the adapters and the desktop link crawl are the current ones.
 set -uo pipefail
 WORK=${REVIEW_WORK:-/work/builder/agents/review-publish}
-OUT=${REVIEW_OUT:-/work/builder/review-bundles-v2}
+OUT=${REVIEW_OUT:-/work/builder/review-bundles}
 BRANCH=${REVIEW_BRANCH:-work/fresh-mesh}
 TOOL=${REVIEW_TOOL_BRANCH:-work/review-tool}
 MOCKUP=${REVIEW_MOCKUP:-/work/builder/agents/mockup}
@@ -43,10 +43,19 @@ export CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_PROFILE_TEST_OPT_LEVEL=2
 (cd "$src/frontend" && npm ci --silent --no-audit --no-fund) || log "npm ci failed: the browser client will be missing"
 
 # The Android crawl is the mockup lane's; ask for one of this commit if it has none.
-crawl=$(ls -d "$MOCKUP"/bundles/2*-"${sha:0:12}" 2>/dev/null | tail -1)
+# A crawl of any commit with the same android/ is a crawl of this one.
+crawl_of() {
+    local dir of want
+    want=$(git -C "$src" rev-parse "$sha:android")
+    for dir in $(ls -d "$MOCKUP"/bundles/2* | sort -r); do
+        of=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$dir/meta.json" 2>/dev/null) || continue
+        [ "$(git -C "$src" rev-parse -q --verify "$of:android")" != "$want" ] || { echo "$dir"; return; }
+    done
+}
+crawl=$(crawl_of)
 if [ -z "$crawl" ]; then
     "$MOCKUP/regen.sh" "$sha" "$BRANCH" >"$WORK/regen.log" 2>&1 || log "the Android crawl failed ($WORK/regen.log)"
-    crawl=$(ls -d "$MOCKUP"/bundles/2*-"${sha:0:12}" 2>/dev/null | tail -1)
+    crawl=$(crawl_of)
 fi
 
 # The desktop crawl builds inside the adapter, so it needs the desktop target.

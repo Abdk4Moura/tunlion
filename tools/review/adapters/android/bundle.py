@@ -153,6 +153,7 @@ def main():
     p.add_argument("crawl")
     p.add_argument("--update-declared", action="store_true")
     p.add_argument("--branch")
+    p.add_argument("--sha", help="publish under this commit; allowed only if its android/ is the crawled one")
     a = p.parse_args()
     with open(os.path.join(a.crawl, "data", "app.json")) as f:
         app = json.load(f)
@@ -203,7 +204,10 @@ def main():
     for route in re.findall(r"[A-Z][A-Z_]+", enum.split("{", 1)[1]):
         if route not in seen:
             bundle.declare(f"android/route/{route.lower().replace('_', '-')}")
-    info = common.build_info(meta["sha"], a.branch or meta.get("label") or meta.get("ref"))
+    sha = a.sha or meta["sha"]
+    if common.git("rev-parse", f"{sha}:android") != common.git("rev-parse", f"{meta['sha']}:android"):
+        raise SystemExit(f"the crawl is of {meta['sha'][:12]}, whose android/ differs from {sha[:12]}'s")
+    info = common.build_info(sha, a.branch or meta.get("label") or meta.get("ref"))
     bundle.write(info)
 
 

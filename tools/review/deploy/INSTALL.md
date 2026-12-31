@@ -10,7 +10,7 @@ with a copy of `tools/review` from branch `work/review-tool`:
     install -d -o uireview -g uireview -m 750 $R/data
     rsync -a tools/review/ $R/review/
     install -m 644 $R/review/deploy/config.json $R/review/deploy/brand.svg $R/data/
-    npm install --prefix $R odiff-bin@4.5.1            # MIT
+    npm install --prefix $R/bin odiff-bin@4.5.1        # MIT
     python3 -c 'import json,secrets; print(json.dumps({secrets.token_urlsafe(24): {"name": "owner", "owner": True}, secrets.token_urlsafe(24): {"name": "skydive"}}, indent=1))' | install -o uireview -g uireview -m 600 /dev/stdin $R/data/auth.json
     install -m 755 $R/review/deploy/sync.sh /usr/local/sbin/ui-review-sync
     install -m 644 $R/review/deploy/ui-review{,-sync}.service $R/review/deploy/ui-review-sync.timer /etc/systemd/system/
@@ -31,8 +31,8 @@ contract 1 dropped once. Comments, approvals and keys stay.
     rm -rf /srv/ui-review/data/{builds,diff,baseline.json} /srv/ui-review/ingested
     systemctl start ui-review ui-review-sync.timer
 
-Sets made with contract 2 are in `/work/builder/review-bundles-v2`, so a server still on
-contract 1 never pulls them: update `/usr/local/sbin/ui-review-sync` with the rest.
+Update `/usr/local/sbin/ui-review-sync` with the rest: a server still on contract 1 refuses the
+sets now in `/work/builder/review-bundles`.
 
 ## android-mock comments
 
