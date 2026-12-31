@@ -428,6 +428,15 @@ class Markup(Case):
                 self.assertNotRegex(f.read(), r'(data-st(ate)?|value)="\$\{(S\.state|[gs]\.state|st)\}')
 
 
+class Order(Case):
+    def test_the_configured_order_is_the_pages_order(self):
+        self.store.config["clients"] = ["zulu", "app"]
+        build = self.ingest(1, {"home": {}})
+        self.ingest(1, {"home": {}}, client="alpha")
+        self.assertEqual(self.store.clients(), ["zulu", "app", "alpha"])
+        self.assertEqual(list(self.store.view(build)["clients"]), ["app", "alpha"])
+
+
 class Coverage(Case):
     def test_missing_captures_and_absent_clients_fail_the_gate(self):
         self.ingest(1, {"home": {}}, declared=["home", "settings"])

@@ -232,10 +232,9 @@ class Store:
         return found[0]
 
     def clients(self):
-        names = set(self.config["clients"])
-        for b in self.builds():
-            names.update(b["clients"])
-        return sorted(names)
+        """The configured ones in their order (the page opens the first), then any others."""
+        listed = list(self.config["clients"])
+        return listed + sorted({c for b in self.builds() for c in b["clients"]} - set(listed))
 
     def file_of(self, build_id, capture):
         return os.path.join(self.builds_dir, build_id, "files", capture["client"], capture["file"])
