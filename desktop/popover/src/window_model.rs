@@ -1878,18 +1878,15 @@ pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
     Some(argv)
 }
 
-/// Let someone in: what a code lets the person do, in the dialog's order:
-/// (the control's label, the `--allow` value, the verb in a sentence, the
-/// word before the device). Only what a pairing grants (the CLI's
-/// `verb_of_request`: transfer, mount, shell); a service is not one of
-/// them, so the dialog does not offer it.
-pub const INVITE_WHATS: [(&str, &str, &str, &str); 3] = [
-    ("Send files", "transfer", "send files", "to"),
-    ("Folders", "mount", "open folders", "on"),
-    ("Shell", "shell", "open a shell", "on"),
-];
+/// Let someone in, another person: what a code lets them do, in the page's
+/// order, as (the box's label, the `--allow` value, the word in a
+/// sentence). Only what a pairing grants (the CLI's `verb_of_request`:
+/// transfer, mount, shell); a service is not one of them, so it is not
+/// offered. A pairing grants on this device only, so there is no "on which
+/// of your devices" either.
+pub const INVITE_WHATS: [(&str, &str, &str); 3] = [("Send files", "transfer", "files"), ("Open folders", "mount", "folders"), ("Open a shell", "shell", "a shell")];
 
-/// Let someone in: how long their access lasts, as (label, `--expires`).
+/// Another person: how long their access lasts, as (label, `--expires`).
 /// A pairing's access counts from when the code is used (the CLI's
 /// `introduce_paired`).
 pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h"), ("1 day", "24h"), ("1 week", "7d")];
@@ -1898,33 +1895,191 @@ pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h
 /// pairing when `--expires` is not given (`OUTSIDER_PAIR_LIFETIME`).
 pub const INVITE_DEFAULT_LENGTH: usize = 2;
 
-/// The choices as the dialog holds them, each brought into range: a pick
-/// out of range is the first verb and the default length, never nothing.
-fn invite_pick(what: i32, len: i32) -> (&'static (&'static str, &'static str, &'static str, &'static str), &'static (&'static str, &'static str)) {
-    let w = usize::try_from(what).ok().and_then(|i| INVITE_WHATS.get(i)).unwrap_or(&INVITE_WHATS[0]);
+/// Make a join key: how long devices can join with it, as (label,
+/// `--expires`).
+pub const KEY_LENGTHS: [(&str, &str); 4] = [("1 day", "1d"), ("7 days", "7d"), ("30 days", "30d"), ("90 days", "90d")];
+
+/// What a path of Let someone in will do, worded and run from one place:
+/// the preview sentence and the argv the button runs are made together, so
+/// they cannot disagree. `argv` None: nothing to run yet, and `line` says
+/// what is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub line: String,
+    pub argv: Option<Vec<String>>,
+}
+
+fn here_words(here: &str) -> String {
+    if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() }
+}
+
+/// My own new device, someone at it: a pairing code (`add --for device
+/// [--name NAME] --via code --json`). Only a device that holds a live owner
+/// key here (`fleet_here`) makes it one of your devices. Pure.
+pub fn own_plan(name: &str, fleet_here: bool, here: &str) -> Plan {
+    let n = name.trim();
+    let Some(argv) = code_args(0, n) else {
+        return Plan { line: "Use a plain name: letters and numbers, not starting with -.".into(), argv: None };
+    };
+    let called = if n.is_empty() { " under the name it gives itself".to_string() } else { format!(" as {n}") };
+    let line = if fleet_here {
+        format!("Whoever uses this code joins your devices{called}.")
+    } else {
+        format!("Whoever uses this code is paired with {}{called}. Only a device that holds your owner key can make it one of your devices.", here_words(here))
+    };
+    Plan { line: format!("{line} The code works once, for 10 minutes, and only proves someone typed it, not whose device it is."), argv: Some(argv) }
+}
+
+/// My own device, nobody at it: a join key (`join-key create --group G
+/// --expires LEN [--reusable] [--ephemeral] --json`). `temporary`: each
+/// device is removed when it ends; `many`: any number of devices. Pure.
+pub fn key_plan(group: &str, temporary: bool, many: bool, len: i32) -> Plan {
+    let g = group.trim();
+    if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) || g.starts_with('-') {
+        return Plan { line: "Name the group the devices join: one word, such as ci.".into(), argv: None };
+    }
+    let l = usize::try_from(len).ok().and_then(|i| KEY_LENGTHS.get(i)).unwrap_or(&KEY_LENGTHS[2]);
+    let who = if many { "Any number of devices" } else { "One device" };
+    let stay = if temporary { "each is removed when it ends" } else { "each stays until you remove it" };
+    Plan {
+        line: format!("{who} can join group {g} with this key for {}; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.", l.0),
+        argv: Some(crate::bridge::join_key::argv(g, temporary, many, l.1)),
+    }
+}
+
+/// The boxes ticked (bit i: INVITE_WHATS[i]) as words: "files and folders".
+fn invite_words(mask: i32) -> Vec<&'static str> {
+    INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.2).collect()
+}
+
+fn and_list(v: &[&str]) -> String {
+    match v {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What they get, as a clause: "use this Mac for files and folders, for 1
+/// day". Empty when nothing is ticked. Pure.
+pub fn invite_gets(mask: i32, len: i32, here: &str) -> String {
+    let what = invite_words(mask);
+    if what.is_empty() {
+        return String::new();
+    }
     let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
-    (w, l)
+    format!("use {} for {}, for {}", here_words(here), and_list(&what), l.0)
 }
 
-/// Let someone in > Show code: `tunlion add --for person --allow CAP
-/// --expires LEN --via code --json`, the code path that pairs a person with
-/// exactly that access for exactly that long. Pure.
-pub fn invite_args(what: i32, len: i32) -> Vec<String> {
-    let (w, l) = invite_pick(what, len);
-    ["add", "--for", "person", "--allow", w.1, "--expires", l.1, "--via", "code", "--json"].map(String::from).to_vec()
+/// Another person: a pairing code with exactly the access and the length
+/// picked (`add --for person --allow CAPS --expires LEN --via code --json`).
+/// Pure.
+pub fn invite_plan(mask: i32, len: i32, here: &str) -> Plan {
+    let caps: Vec<&str> = INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.1).collect();
+    if caps.is_empty() {
+        return Plan { line: "Pick what they may do.".into(), argv: None };
+    }
+    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
+    Plan {
+        line: format!("Whoever uses this code can {}, counted from when they join. The code works once, for 10 minutes.", invite_gets(mask, len, here)),
+        argv: Some(["add", "--for", "person", "--allow", &caps.join(","), "--expires", l.1, "--via", "code", "--json"].map(String::from).to_vec()),
+    }
 }
 
-/// What they get, as a clause: "send files to this Mac for 1 day". Pure.
-pub fn invite_gets(what: i32, len: i32, here: &str) -> String {
-    let (w, l) = invite_pick(what, len);
-    let here = if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() };
-    format!("{} {} {here} for {}", w.2, w.3, l.0)
+/// One open code, invitation or join key under Let someone in: what it is,
+/// when it ends and what ends it now ("Cancel", "Withdraw", "Revoke").
+/// `key`: "code" (this window's own code), "inv:ID" (`add --withdraw ID`),
+/// "key:KEY_ID" (`join-key revoke KEY_ID`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenItem {
+    pub key: String,
+    pub what: String,
+    pub sub: String,
+    pub action: String,
 }
 
-/// The dialog's sentence under its choices, always whole. Pure.
-pub fn invite_sentence(what: i32, len: i32, here: &str) -> String {
-    format!("Whoever uses this code can {}, counted from when they join. The code works once, for 10 minutes.", invite_gets(what, len, here))
+/// Everything that can still let someone in from here, as the CLI lists it:
+/// the code this window shows (`code`: the code and when it stops working;
+/// a spoken code lives only while its `add` runs, so no other is listed),
+/// the outstanding invitations (`devices --json` `data.invitations`) and
+/// the join keys still open for joins (`join-keys --json`, `open`). Each
+/// with what ends it. Pure.
+pub fn open_items(code: Option<(&str, u64)>, devices: Option<&Value>, keys: Option<&Value>, now: u64) -> Vec<OpenItem> {
+    let mut out = vec![];
+    if let Some((c, until)) = code.filter(|(c, _)| !c.is_empty()) {
+        out.push(OpenItem { key: "code".into(), what: format!("Pairing code {c}"), sub: format!("works until {}", when_words(until, now)), action: "Cancel".into() });
+    }
+    for i in devices.and_then(|d| d.pointer("/data/invitations")).and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = i["id"].as_str().filter(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric())) else { continue };
+        let name = i["name"].as_str().map(safe_text).filter(|n| !n.is_empty());
+        let kind = match i["kind"].as_str() {
+            Some("device") => "a device of yours",
+            Some("runner") => "a runner",
+            _ => "a person",
+        };
+        let left = match (&i["usesLeft"], &i["maxUses"]) {
+            (Value::Number(n), _) => format!(", {n} use{} left", if n.as_u64() == Some(1) { "" } else { "s" }),
+            (_, Value::String(f)) if f == "forever" => ", any number of uses".to_string(),
+            _ => String::new(),
+        };
+        let until = i["expires"].as_u64().map(|t| format!(", until {}", when_words(t, now))).unwrap_or_default();
+        out.push(OpenItem {
+            key: format!("inv:{id}"),
+            what: match name { Some(n) => format!("Invitation file for {n}"), None => format!("Invitation file {id}") },
+            sub: format!("For {kind}{left}{until}"),
+            action: "Withdraw".into(),
+        });
+    }
+    for k in keys.and_then(|k| k["keys"].as_array()).into_iter().flatten() {
+        let Some(id) = k["key_id"].as_str().filter(|x| x.len() == 16 && x.chars().all(|c| c.is_ascii_hexdigit())) else { continue };
+        // Open for joins: the CLI says so (`open`); older rows say only
+        // revoked and expired.
+        let open = k["open"].as_bool().unwrap_or(k["revoked"] != true && k["expired"] != true);
+        if !open {
+            continue;
+        }
+        let groups: Vec<String> = k["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).map(safe_text).filter(|g| !g.is_empty()).collect();
+        let used = k["used"].as_u64().unwrap_or(0);
+        let uses = match k["uses"].as_u64() {
+            Some(n) => format!("{used} of {n} used"),
+            None => format!("{used} used, any number"),
+        };
+        let until = k["expires"].as_u64().map(|t| format!(", until {}", when_words(t, now))).unwrap_or_default();
+        let what = if k["owned"] == true {
+            "Join key for one of your devices".to_string()
+        } else if groups.is_empty() {
+            "Join key".to_string()
+        } else {
+            format!("Join key for {}", groups.join(", "))
+        };
+        out.push(OpenItem { key: format!("key:{id}"), what, sub: format!("{}{until}", crate::upper_first(&uses)), action: "Revoke".into() });
+    }
+    out
 }
+
+/// Withdraw an invitation: `add --withdraw ID --yes --json`. None for an id
+/// that is not one. Pure.
+pub fn withdraw_args(id: &str) -> Option<Vec<String>> {
+    (!id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric())).then(|| ["add", "--withdraw", id, "--yes", "--json"].map(String::from).to_vec())
+}
+
+/// Revoke a join key: `join-key revoke KEY_ID --json`; the CLI asks for the
+/// owner's proof itself. None for an id that is not one. Pure.
+pub fn revoke_key_args(key_id: &str) -> Option<Vec<String>> {
+    (key_id.len() == 16 && key_id.chars().all(|c| c.is_ascii_hexdigit())).then(|| ["join-key", "revoke", key_id, "--json"].map(String::from).to_vec())
+}
+
+/// Which screen is hidden from screenshots and screen sharing: only one
+/// that shows a long-lived secret, a join key (`keyshow`). A pairing code or
+/// a guest code is short lived and is often read out or shown over a screen
+/// share to the person at the other device, so it is never hidden. Pure.
+pub fn capture_protected(sheet: &str) -> bool {
+    sheet == "keyshow"
+}
+
+/// The line a protected screen shows, so the person knows why a capture of
+/// it is blank.
+pub const CAPTURE_LINE: &str = "Hidden from screenshots and screen sharing while the key is shown.";
 
 /// How Let someone in's code ended: [`code_end`]'s line and, once they
 /// are in (tone 1), what they got (`gets`, [`invite_gets`]; "" for Make a
@@ -2970,69 +3125,169 @@ mod tests {
         }
     }
 
-    /// Let someone in: the code it makes carries exactly the access and the
-    /// length picked, on the CLI's pairing path for a person, for every pair
-    /// of choices; a pick out of range falls back to whole choices.
+    /// Let someone in, another person: the code it makes carries exactly
+    /// the access and the length picked, on the CLI's pairing path for a
+    /// person, for every set of boxes and every length; the sentence shown
+    /// is made by the same call, so the two cannot disagree.
     #[test]
-    fn let_someone_in_makes_the_invitation_it_shows() {
-        let tail = |cap: &str, len: &str| ["add", "--for", "person", "--allow", cap, "--expires", len, "--via", "code", "--json"].map(String::from).to_vec();
-        assert_eq!(invite_args(0, 2), tail("transfer", "24h"));
-        assert_eq!(invite_args(1, 0), tail("mount", "1h"));
-        assert_eq!(invite_args(2, 3), tail("shell", "7d"));
-        assert_eq!(invite_args(2, 1), tail("shell", "8h"));
-        for (w, (_, cap, _, _)) in INVITE_WHATS.iter().enumerate() {
-            for (l, (_, len)) in INVITE_LENGTHS.iter().enumerate() {
-                assert_eq!(invite_args(w as i32, l as i32), tail(cap, len));
+    fn another_person_gets_the_invitation_the_page_shows() {
+        let tail = |caps: &str, len: &str| ["add", "--for", "person", "--allow", caps, "--expires", len, "--via", "code", "--json"].map(String::from).to_vec();
+        assert_eq!(invite_plan(1, 2, "This Mac").argv.unwrap(), tail("transfer", "24h"));
+        assert_eq!(invite_plan(2, 0, "This Mac").argv.unwrap(), tail("mount", "1h"));
+        assert_eq!(invite_plan(4, 3, "This Mac").argv.unwrap(), tail("shell", "7d"));
+        assert_eq!(invite_plan(7, 1, "This Mac").argv.unwrap(), tail("transfer,mount,shell", "8h"));
+        for mask in 1..8 {
+            for (l, (label, len)) in INVITE_LENGTHS.iter().enumerate() {
+                let p = invite_plan(mask, l as i32, "This Mac");
+                let argv = p.argv.expect("a plan to run");
+                let caps: Vec<&str> = argv[4].split(',').collect();
+                assert_eq!(argv[6], *len);
+                // Every box ticked is in --allow and in the sentence; no other.
+                for (i, (_, cap, word)) in INVITE_WHATS.iter().enumerate() {
+                    let on = mask & (1 << i) != 0;
+                    assert_eq!(caps.contains(cap), on, "{mask} {cap}");
+                    assert_eq!(p.line.contains(word), on, "{mask} {word}: {}", p.line);
+                }
+                assert!(p.line.contains(&format!(", for {label}, counted from when they join.")), "{}", p.line);
             }
         }
         // Every value is one the CLI's pairing takes: what a pairing grants,
         // and a length its `code_pair_ttl` bounds (1 s to 30 days).
-        for (_, cap, _, _) in INVITE_WHATS {
-            assert!(matches!(cap, "transfer" | "mount" | "shell"), "{cap}");
-        }
         for (_, len) in INVITE_LENGTHS {
             let (n, unit) = len.split_at(len.len() - 1);
             let secs = n.parse::<u64>().unwrap() * match unit { "h" => 3600, "d" => 86_400, _ => panic!("{len}") };
             assert!(secs > 0 && secs <= 30 * 86_400, "{len}");
         }
-        // The default is the CLI's own length for a person's pairing (24 h).
-        assert_eq!(INVITE_LENGTHS[INVITE_DEFAULT_LENGTH], ("1 day", "24h"));
-        assert_eq!(invite_args(-1, 9), tail("transfer", "24h"), "out of range: the first verb and the default length");
+        assert_eq!(INVITE_LENGTHS[INVITE_DEFAULT_LENGTH], ("1 day", "24h"), "the CLI's own length for a person");
+        // Nothing ticked: nothing to run, and the line says so.
+        assert_eq!(invite_plan(0, 2, "This Mac"), Plan { line: "Pick what they may do.".into(), argv: None });
+        assert_eq!(invite_plan(1, 9, "This Mac").argv.unwrap(), tail("transfer", "24h"), "a length out of range is the default");
     }
 
-    /// The sentence under the choices is whole for every pair of choices
-    /// (no "until .", no doubled space, no empty slot), names the access and
-    /// the length picked, and stays whole for a pick out of range.
+    /// Every sentence a path shows is whole: no "until .", no doubled
+    /// space, no empty slot, for every choice.
     #[test]
     fn let_someone_in_says_a_whole_sentence_for_every_choice() {
-        let mut picks: Vec<(i32, i32)> = vec![(-1, -1), (3, 0), (0, 4), (99, 99)];
-        for w in 0..INVITE_WHATS.len() as i32 {
-            for l in 0..INVITE_LENGTHS.len() as i32 {
-                picks.push((w, l));
+        let mut lines = vec![];
+        for here in ["This Mac", "", "work-pc"] {
+            for mask in 0..8 {
+                for l in -1..5 {
+                    lines.push(invite_plan(mask, l, here).line);
+                }
+            }
+            for name in ["", "phone", " lap top", "-x"] {
+                for fleet in [true, false] {
+                    lines.push(own_plan(name, fleet, here).line);
+                }
             }
         }
-        for here in ["This Mac", "", "work-pc"] {
-            for (w, l) in &picks {
-                let s = invite_sentence(*w, *l, here);
-                assert!(!s.contains("  ") && !s.contains(" .") && !s.contains(" ,") && !s.contains("until"), "{s}");
-                assert!(s.starts_with("Whoever uses this code can ") && s.ends_with('.'), "{s}");
-                let (verb, len) = invite_pick(*w, *l);
-                assert!(s.contains(&format!("{} {} ", verb.2, verb.3)) && s.contains(&format!(" for {},", len.0)), "{s}");
+        for g in ["ci", "", "two words"] {
+            for (t, m) in [(true, true), (true, false), (false, true), (false, false)] {
+                for l in -1..5 {
+                    lines.push(key_plan(g, t, m, l).line);
+                }
             }
+        }
+        for s in &lines {
+            assert!(!s.contains("  ") && !s.contains(" .") && !s.contains(" ,") && !s.contains("until ."), "{s}");
+            assert!(s.ends_with('.') && s.chars().next().is_some_and(char::is_uppercase), "{s}");
         }
         assert_eq!(
-            invite_sentence(0, 2, "This Mac"),
-            "Whoever uses this code can send files to this Mac for 1 day, counted from when they join. The code works once, for 10 minutes."
+            invite_plan(3, 2, "This Mac").line,
+            "Whoever uses this code can use this Mac for files and folders, for 1 day, counted from when they join. The code works once, for 10 minutes."
         );
-        assert_eq!(invite_gets(2, 0, "This Mac"), "open a shell on this Mac for 1 hour");
-        assert_eq!(invite_gets(1, 3, ""), "open folders on this device for 1 week");
+        assert_eq!(invite_gets(7, 0, "This Mac"), "use this Mac for files, folders and a shell, for 1 hour");
+        assert_eq!(invite_gets(0, 0, "This Mac"), "");
+    }
+
+    /// My own new device: the code's argv and its sentence from one call;
+    /// a name that is not plain runs nothing.
+    #[test]
+    fn my_own_device_with_someone_at_it_is_a_pairing_code() {
+        let p = own_plan(" phone ", true, "This Mac");
+        assert_eq!(p.argv.unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
+        assert!(p.line.starts_with("Whoever uses this code joins your devices as phone."), "{}", p.line);
+        let p = own_plan("", false, "This Mac");
+        assert_eq!(p.argv.unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
+        assert!(p.line.contains("is paired with this Mac under the name it gives itself. Only a device that holds your owner key"), "{}", p.line);
+        assert_eq!(own_plan("--out=x", true, "This Mac").argv, None);
+    }
+
+    /// My own device, nobody at it: the join key's argv and sentence from
+    /// one call, for every choice; no group, no key.
+    #[test]
+    fn my_own_device_with_nobody_at_it_is_a_join_key() {
+        let p = key_plan(" ci ", true, false, 2);
+        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=ci", "--expires=30d", "--ephemeral", "--json"]);
+        assert_eq!(p.line, "One device can join group ci with this key for 30 days; each is removed when it ends. It can send files, nothing more, unless you grant it. The key is shown once.");
+        let p = key_plan("servers", false, true, 0);
+        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=servers", "--expires=1d", "--reusable", "--json"]);
+        assert!(p.line.starts_with("Any number of devices can join group servers with this key for 1 day; each stays until you remove it."), "{}", p.line);
+        for (i, (label, len)) in KEY_LENGTHS.iter().enumerate() {
+            let p = key_plan("ci", false, false, i as i32);
+            assert!(p.line.contains(&format!(" for {label};")) && p.argv.unwrap().contains(&format!("--expires={len}")));
+        }
+        assert_eq!(key_plan("", false, false, 0).argv, None);
+        assert_eq!(key_plan("a b", false, false, 0).argv, None);
+    }
+
+    /// The open list shows only what the CLI lists and can end: this
+    /// window's code, outstanding invitations, join keys open for joins;
+    /// never a used, revoked or expired key; each with the verb that ends it.
+    #[test]
+    fn open_codes_and_keys_are_the_clis_and_say_what_ends_them() {
+        let now = 1_000_000;
+        let devices = json!({"data": {"invitations": [
+            {"id": "a1b2c3d4e5f6", "name": "dana", "kind": "person", "usesLeft": 1, "maxUses": 1, "expires": now + 3600},
+            {"id": "bad id;rm", "name": "x"},
+            {"id": "ffeeddccbbaa", "name": null, "kind": "runner", "usesLeft": null, "maxUses": "forever", "expires": now + 7200}
+        ]}});
+        let keys = json!({"ok": true, "keys": [
+            {"key_id": "3f9c2a7e5b1d0c84", "groups": ["servers"], "uses": 1, "used": 0, "expires": now + 86_400, "open": true},
+            {"key_id": "8d41b07c2e6f9a13", "groups": ["ci"], "used": 4, "open": true},
+            {"key_id": "1111111111111111", "groups": ["old"], "revoked": true, "open": false},
+            {"key_id": "2222222222222222", "groups": ["gone"], "expired": true}
+        ]});
+        let items = open_items(Some(("brave-otter-1234", now + 600)), Some(&devices), Some(&keys), now);
+        let keys_of: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys_of, ["code", "inv:a1b2c3d4e5f6", "inv:ffeeddccbbaa", "key:3f9c2a7e5b1d0c84", "key:8d41b07c2e6f9a13"]);
+        assert_eq!((items[0].what.as_str(), items[0].action.as_str()), ("Pairing code brave-otter-1234", "Cancel"));
+        assert!(items[0].sub.starts_with("works until "), "{}", items[0].sub);
+        assert_eq!(items[1].what, "Invitation file for dana");
+        assert!(items[1].sub.starts_with("For a person, 1 use left, until "), "{}", items[1].sub);
+        assert_eq!((items[2].what.as_str(), items[2].action.as_str()), ("Invitation file ffeeddccbbaa", "Withdraw"));
+        assert!(items[2].sub.starts_with("For a runner, any number of uses, until "), "{}", items[2].sub);
+        assert_eq!((items[3].what.as_str(), items[3].action.as_str()), ("Join key for servers", "Revoke"));
+        assert!(items[3].sub.starts_with("0 of 1 used, until "), "{}", items[3].sub);
+        assert_eq!(items[4].sub, "4 used, any number");
+        assert!(open_items(None, None, None, now).is_empty());
+        assert_eq!(withdraw_args("a1b2c3d4e5f6").unwrap(), ["add", "--withdraw", "a1b2c3d4e5f6", "--yes", "--json"]);
+        assert_eq!(withdraw_args("-x"), None);
+        assert_eq!(revoke_key_args("3f9c2a7e5b1d0c84").unwrap(), ["join-key", "revoke", "3f9c2a7e5b1d0c84", "--json"]);
+        assert_eq!(revoke_key_args("--yes"), None);
+    }
+
+    /// Only a join key on screen is hidden from captures; a pairing code,
+    /// a guest code, a form or a result never is.
+    #[test]
+    fn only_a_long_lived_secret_is_hidden_from_captures() {
+        assert!(capture_protected("keyshow"));
+        for s in ["", "make", "making", "mcode", "mdone", "sheet", "key", "keymaking", "asks", "join", "joining", "rename"] {
+            assert!(!capture_protected(s), "{s}");
+        }
+    }
+
+    /// Another person's code, once used: the line says what they got; not
+    /// before, and not for a code for a device of mine.
+    #[test]
+    fn a_used_code_says_what_they_got() {
         // Once they are in, the line says what they got; not before, and
         // not for Make a code.
         let paired = json!({"ok": true, "verb": "add", "label": "dana", "outcome": "paired"});
         let (tone, line) = code_end(Some(0), Some(&paired), false, true, "");
         assert_eq!(
-            code_end_gets(tone, line.clone(), &invite_gets(0, 2, "This Mac")),
-            "They used the code. dana is paired with this device. They can send files to this Mac for 1 day."
+            code_end_gets(tone, line.clone(), &invite_gets(1, 2, "This Mac")),
+            "They used the code. dana is paired with this device. They can use this Mac for files, for 1 day."
         );
         assert_eq!(code_end_gets(tone, line.clone(), ""), line);
         let (tone, line) = code_end(None, None, true, true, "");

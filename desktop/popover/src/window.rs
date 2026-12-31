@@ -19,7 +19,7 @@ mod access_ui;
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, HereRule, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, HereRule, OpenRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -151,6 +151,15 @@ pub struct State {
     home: Option<String>,
     /// Make a code's `tunlion add`, while it runs.
     code: Option<CodeJob>,
+    /// The code it showed, and when that code stops working (10 minutes
+    /// after it showed): Let someone in's open list.
+    code_shown: Option<(String, u64)>,
+    /// What the open list reads: `devices --json` `data.invitations` and
+    /// `join-keys --json`, as the CLI gave them.
+    invitations: Value,
+    keys: Option<Value>,
+    /// An open code, invitation or key being ended.
+    open_busy: bool,
     /// Rules and groups (`rules --json`, `groups --json`), the composer and
     /// a membership change waiting for Save.
     access: access_ui::AccessState,
@@ -198,6 +207,8 @@ enum ProofFor {
     Lock(Option<String>),
     /// A join key: its argv, and whether any number of devices may use it.
     Key { argv: Vec<String>, group: String, many: bool },
+    /// Revoke a join key: its argv (`join-key revoke ID --json`) and id.
+    KeyRevoke { argv: Vec<String>, key_id: String },
     /// Freeze or remove a lost device: the CLI's own verb and argv.
     Cut { action: &'static str, argv: Vec<String>, name: String },
 }
@@ -207,6 +218,7 @@ impl ProofFor {
         match self {
             ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
             ProofFor::Key { .. } => "key".into(),
+            ProofFor::KeyRevoke { .. } => "keyrevoke".into(),
             ProofFor::Cut { name, .. } => format!("cut:{name}"),
         }
     }
@@ -282,6 +294,10 @@ impl State {
             preview: None,
             home: home(),
             code: None,
+            code_shown: None,
+            invitations: Value::Null,
+            keys: None,
+            open_busy: false,
             access: Default::default(),
             guard_until: Instant::now(),
         }
@@ -308,7 +324,7 @@ impl State {
     }
 
     fn is_device(&self) -> bool {
-        !matches!(self.sel.as_str(), "requests" | "rules" | "groups" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
+        !matches!(self.sel.as_str(), "letin" | "requests" | "rules" | "groups" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
     /// The device or group on show is gone from the list (removed or revoked
@@ -338,7 +354,7 @@ impl State {
     /// The sidebar's order, for Up and Down: what is shown, folds included
     /// only when open (a filter opens them).
     fn order(&self) -> Vec<String> {
-        let mut o: Vec<String> = ["requests", "rules", "groups", "activity", "this"].map(String::from).to_vec();
+        let mut o: Vec<String> = ["letin", "requests", "rules", "groups", "activity", "this"].map(String::from).to_vec();
         let all = !self.filter.is_empty();
         o.extend(self.sidebar().order(self.off_open || all, self.temp_open || all));
         if self.fleet.here {
@@ -1006,6 +1022,60 @@ fn render(ui: &AppWindow, s: &State) {
     ui.set_me_lock_busy(s.lock_busy.as_ref().is_some_and(Option::is_none));
     render_settings(ui, s);
     access_ui::render(ui, s);
+    render_open(ui, s);
+}
+
+/// Let someone in's open list: this window's code, the invitations and the
+/// join keys still open, each with what ends it (wm::open_items).
+fn render_open(ui: &AppWindow, s: &State) {
+    let devices = serde_json::json!({"data": {"invitations": s.invitations}});
+    let code = s.code_shown.as_ref().map(|(c, t)| (c.as_str(), *t));
+    let items = wm::open_items(code, Some(&devices), s.keys.as_ref(), s.now.max(common::now_secs()));
+    ui.set_open_items(list(items.into_iter().map(|o| OpenRow { key: o.key.into(), what: o.what.into(), sub: o.sub.into(), action: o.action.into() }).collect()));
+    ui.set_open_busy(s.open_busy);
+}
+
+/// End one open code, invitation or key: Cancel the code this window shows,
+/// withdraw an invitation (`add --withdraw ID --yes --json`), or revoke a
+/// join key (`join-key revoke ID --json`, the owner's proof asked by the
+/// CLI or the phone, as making it was).
+fn open_act(c: &Ctx, key: &str) {
+    if c.st.borrow().open_busy {
+        return;
+    }
+    if key == "code" {
+        if let Some(j) = c.st.borrow().code.as_ref() {
+            j.stop();
+        }
+        return;
+    }
+    if let Some(id) = key.strip_prefix("inv:") {
+        let Some(argv) = wm::withdraw_args(id) else { return };
+        c.st.borrow_mut().open_busy = true;
+        c.run(argv, move |c, r| {
+            c.st.borrow_mut().open_busy = false;
+            match r {
+                Some((0, _)) => {
+                    c.say(1, "Invitation withdrawn: nobody can use it now.");
+                    c.load(false, false, false);
+                }
+                Some((_, said)) => c.say(2, format!("Not withdrawn: {}", wm::failure(&said))),
+                None => c.say(2, "Couldn't confirm the withdrawal; tunlion devices lists what is still open."),
+            }
+        });
+        return;
+    }
+    if let Some(id) = key.strip_prefix("key:") {
+        let Some(argv) = wm::revoke_key_args(id) else { return };
+        if c.st.borrow().proof.is_some() {
+            return;
+        }
+        c.st.borrow_mut().open_busy = true;
+        start_proof(c, ProofFor::KeyRevoke { argv, key_id: id.to_string() }, false);
+        if c.st.borrow().proof.is_none() {
+            c.st.borrow_mut().open_busy = false;
+        }
+    }
 }
 
 /// One read of what the window shows (None: that verb did not answer).
@@ -1089,6 +1159,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     match r.devices {
         Some(v) => {
             s.devices = wm::devices(&v);
+            s.invitations = v.pointer("/data/invitations").cloned().unwrap_or(Value::Null);
             // "ended HH:MM" lasts while the device holds nothing here: once
             // it holds something again, a later end is not that one.
             let holding: Vec<String> = s.devices.iter().filter(|d| !d.caps.is_empty()).map(|d| d.name.clone()).collect();
@@ -1142,6 +1213,9 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     }
     if let Some(v) = r.settings {
         s.settings = wm::settings(&v);
+    }
+    if r.owner.is_some() {
+        s.keys = r.keys.clone();
     }
     if let Some(owner) = r.owner {
         let here = s.here.clone();
@@ -1306,6 +1380,16 @@ impl Ctx {
         let Some(ui) = self.ui.upgrade() else { return };
         if self.st.borrow().sel != sel {
             access_ui::left_page(self);
+            // A join key is shown once: leaving the page ends its showing.
+            if self.st.borrow().sel == "letin" && ui.get_sheet() == "keyshow" {
+                ui.set_sheet("key".into());
+            }
+        }
+        // Let someone in always shows a path: the first, unless one is open.
+        if sel == "letin" && !letin_state(&ui.get_sheet()) {
+            ui.set_make_kind(0);
+            ui.set_make_name("".into());
+            ui.set_sheet("make".into());
         }
         {
             let mut s = self.st.borrow_mut();
@@ -1374,21 +1458,52 @@ fn open_sheet(c: &Ctx, sheet: &str, entry: &str) {
     }
 }
 
-/// Open Make a code, for `kind` (0 a device of mine, 1 a person), with an
-/// empty name.
-fn open_make(c: &Ctx, kind: i32) {
-    if let Some(ui) = c.ui.upgrade() {
-        ui.set_make_kind(kind);
-        ui.set_make_name("".into());
+/// The page states of Let someone in, by path: its form first.
+const PATH_FORMS: [&str; 4] = ["make", "key", "sheet", "asks"];
+
+/// Is `sheet` one of Let someone in's page states (not a sheet over the
+/// window)?
+fn letin_state(sheet: &str) -> bool {
+    matches!(sheet, "make" | "making" | "mcode" | "mdone" | "key" | "keymaking" | "keyshow" | "sheet" | "asks")
+}
+
+/// Open Let someone in on `path` (0 my own new device, 1 a join key, 2
+/// another person, 3 asks later), or where it was (None). A code or a key
+/// being made keeps its place: it is not left by picking another path.
+fn open_letin(c: &Ctx, path: Option<i32>) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let busy = c.st.borrow().code.is_some() || matches!(c.st.borrow().proof.as_ref().map(|p| &p.what), Some(ProofFor::Key { .. }));
+    let fleet = c.st.borrow().fleet.here;
+    let form = match path {
+        _ if busy => None,
+        // A join key only where the owner key is (the path is not shown).
+        Some(1) if !fleet => None,
+        Some(p) => usize::try_from(p).ok().and_then(|p| PATH_FORMS.get(p)).copied(),
+        None => None,
+    };
+    if let Some(f) = form {
+        if f == "make" {
+            ui.set_make_kind(0);
+            ui.set_make_name("".into());
+        }
+        if f == "sheet" {
+            ui.set_make_kind(1);
+        }
+        ui.set_menu_open(false);
+        ui.set_sheet(f.into());
     }
-    open_sheet(c, "make", "");
+    if c.st.borrow().sel != "letin" {
+        c.select("letin");
+    }
 }
 
 /// Make a code: run `tunlion add --via code --json` and show the code from
 /// its first line; then wait for its result. The CLI mints the words.
 fn make_code(c: &Ctx, kind: i32, name: String) {
     let Some(ui) = c.ui.upgrade() else { return };
-    let Some(argv) = wm::code_args(kind, &name) else {
+    // My own new device: the argv of the plan whose sentence the page shows.
+    let planned = if kind == 0 { wm::own_plan(&name, c.st.borrow().fleet.here, &c.st.borrow().here).argv } else { wm::code_args(kind, &name) };
+    let Some(argv) = planned else {
         if c.st.borrow().code.is_none() {
             ui.set_make_tone(2);
             ui.set_make_line("Use a plain name: letters and numbers, not starting with -.".into());
@@ -1400,13 +1515,22 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
     run_code(c, argv, name);
 }
 
-/// Let someone in > Show code: the same code, made for a person with the
-/// access and length picked; the sheet says what they get.
-fn invite_code(c: &Ctx, what: i32, len: i32) {
+/// Another person > Show code: the code, made for a person with the access
+/// and length picked (the plan whose sentence the page shows); the page
+/// then says what they get.
+fn invite_code(c: &Ctx, mask: i32, len: i32) {
     let Some(ui) = c.ui.upgrade() else { return };
+    let here = c.st.borrow().here.clone();
+    let Some(argv) = wm::invite_plan(mask, len, &here).argv else { return };
     ui.set_make_kind(1);
-    ui.set_make_gets(wm::invite_gets(what, len, &c.st.borrow().here).into());
-    run_code(c, wm::invite_args(what, len), String::new());
+    ui.set_make_name("".into());
+    ui.set_make_gets(wm::invite_gets(mask, len, &here).into());
+    run_code(c, argv, String::new());
+}
+
+/// Another person's boxes as one mask: 1 files, 2 folders, 4 shell.
+fn invite_mask(ui: &AppWindow) -> i32 {
+    i32::from(ui.get_invite_files()) | i32::from(ui.get_invite_folders()) << 1 | i32::from(ui.get_invite_shell()) << 2
 }
 
 /// Run a code's `tunlion add ... --via code --json` (`argv`) for `name`.
@@ -1488,10 +1612,13 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
             match rx.try_recv() {
                 Ok(CodeMsg::Code(code)) => {
                     shown.set(true);
-                    // The QR waits for Show QR code; the code on screen is
-                    // kept out of screenshots and sharing, like a join key.
+                    // The CLI's code works for 10 minutes from when it shows.
+                    c2.st.borrow_mut().code_shown = Some((code.clone(), common::now_secs() + 600));
+                    render_open(&ui, &c2.st.borrow());
+                    // The QR waits for Show QR code. A pairing code is short
+                    // lived and often read out or shown over a screen
+                    // share: it stays visible to captures (wm::capture_protected).
                     ui.set_code_qr_shown(false);
-                    crate::keep_out_of_captures(ui.window(), true);
                     ui.set_code_qr(qr_image(&wm::code_link(&code)));
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
@@ -1499,6 +1626,8 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
                 Ok(CodeMsg::End { exit, result, cancelled }) => {
                     k.stop();
                     drop(c2.st.borrow_mut().code.take());
+                    c2.st.borrow_mut().code_shown = None;
+                    render_open(&ui, &c2.st.borrow());
                     let (tone, line) = wm::code_end(exit, result.as_ref(), cancelled, shown.get(), &ui.get_make_name());
                     // Let someone in's code: what they got, as the code gave it.
                     let line = wm::code_end_gets(tone, line, &ui.get_make_gets());
@@ -1507,7 +1636,6 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
                     ui.set_sheet_code("".into());
                     ui.set_code_qr(slint::Image::default());
                     ui.set_code_qr_shown(false);
-                    crate::keep_out_of_captures(ui.window(), false);
                     ui.set_sheet("mdone".into());
                     if tone == 1 {
                         c2.load(false, false, false);
@@ -1755,11 +1883,9 @@ fn make_key(c: &Ctx) {
     if group.is_empty() || c.st.borrow().join_key.is_some() {
         return;
     }
-    let lens = ["1d", "7d", "30d", "90d"];
-    let len = lens[(ui.get_key_len().max(0) as usize).min(lens.len() - 1)];
-    let temporary = ui.get_key_kind() == 0;
     let many = ui.get_key_many() == 0;
-    let argv = bridge::join_key::argv(&group, temporary, many, len);
+    // The plan whose sentence the page shows.
+    let Some(argv) = wm::key_plan(&group, ui.get_key_kind() == 0, many, ui.get_key_len()).argv else { return };
     let way = wm::key_way(c.st.borrow().phone_ok, c.st.borrow().fleet.touchid);
     if c.st.borrow().proof.is_some() || way == wm::KeyWay::Refused {
         return;
@@ -1873,8 +1999,7 @@ fn render_key(ui: &AppWindow, s: &State) {
 fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
-        ProofFor::Key { argv, .. } => argv.clone(),
-        ProofFor::Cut { argv, .. } => argv.clone(),
+        ProofFor::Key { argv, .. } | ProofFor::KeyRevoke { argv, .. } | ProofFor::Cut { argv, .. } => argv.clone(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -1991,6 +2116,20 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 _ => {}
             }
         }
+        ProofFor::KeyRevoke { key_id, .. } => {
+            c.st.borrow_mut().open_busy = false;
+            let v = said.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok());
+            match v {
+                Some(v) if v["ok"] == true => {
+                    c.say(1, "Join key revoked: no new device can join with it. Devices it already joined stay until you remove them.");
+                    c.load(false, false, true);
+                }
+                _ if asked => {}
+                Some(v) => c.say(2, format!("Join key {key_id} is still open: {}", common::cli_error(&v).unwrap_or_else(|| "tunlion did not say why.".into()))),
+                None if code == Some(0) => c.load(false, false, true),
+                None => c.say(2, format!("Join key {key_id} is still open: tunlion did not say why.")),
+            }
+        }
         ProofFor::Key { many, .. } => {
             let parsed = bridge::join_key::parse(&said);
             // SAFETY: zero bytes are valid UTF-8. The key's only other copy
@@ -2009,8 +2148,8 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                         s.join_key = Some(k);
                         s.phone_for.clear();
                     }
-                    // Kept out of screenshots and screen sharing while shown.
-                    crate::keep_out_of_captures(ui.window(), true);
+                    // Kept out of screenshots and screen sharing while
+                    // shown: the sheet's change applies wm::capture_protected.
                     ui.set_sheet("keyshow".into());
                 }
                 Err(why) => {
@@ -2042,6 +2181,16 @@ fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
                     format!("Approve in the terminal that opened (tunlion {action} {})", wm::sh_quote(name))
                 };
                 c.say(3, line);
+            } else {
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+            }
+        }
+        ProofFor::KeyRevoke { argv, key_id } => {
+            let tl = common::which_cli::command_exe().display().to_string();
+            let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, key_id, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if spawn_first(&cmds) {
+                c.say(3, "Revoke the join key in the terminal that opened.");
             } else {
                 c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
             }
@@ -2084,7 +2233,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     access_ui::wire(ui, &c);
     ui.set_asks(ModelRc::from(st.borrow().asks.clone()));
     // Let someone in's choices, the CLI's default length picked.
-    ui.set_sheet_whats(list(wm::INVITE_WHATS.iter().map(|w| SharedString::from(w.0)).collect()));
+    ui.set_key_lens(list(wm::KEY_LENGTHS.iter().map(|(l, _)| SharedString::from(*l)).collect()));
     ui.set_sheet_lens(list(wm::INVITE_LENGTHS.iter().map(|(l, _)| Choice { value: (*l).into(), label: (*l).into() }).collect()));
     ui.set_sheet_len(wm::INVITE_DEFAULT_LENGTH as i32);
     {
@@ -2326,7 +2475,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
-                Some(w @ ProofFor::Cut { .. }) => start_proof(&c, w, false),
+                Some(w @ (ProofFor::Cut { .. } | ProofFor::KeyRevoke { .. })) => start_proof(&c, w, false),
                 None => {}
             }
         });
@@ -2391,16 +2540,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if sheet == "" && c.st.borrow().proof.is_none() && c.st.borrow().phone_for == "key" {
                 c.st.borrow_mut().phone_for.clear();
             }
-            if sheet == "" || sheet == "mdone" {
-                if let Some(ui) = c.ui.upgrade() {
+            if let Some(ui) = c.ui.upgrade() {
+                if sheet == "" || sheet == "mdone" {
                     ui.set_code_qr(slint::Image::default());
                     ui.set_code_qr_shown(false);
-                    // The code left the screen: captures may resume, unless
-                    // a join key is still shown (it keeps its own block).
-                    if c.st.borrow().join_key.is_none() {
-                        crate::keep_out_of_captures(ui.window(), false);
-                    }
                 }
+                // Only a long-lived secret on screen is hidden from captures.
+                crate::keep_out_of_captures(ui.window(), wm::capture_protected(&sheet));
+                ui.set_capture_line(if wm::capture_protected(&sheet) { wm::CAPTURE_LINE } else { "" }.into());
             }
         });
     }
@@ -2647,7 +2794,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_connect_device(move || open_make(&c, 0));
+        ui.on_connect_device(move || open_letin(&c, None));
     }
     {
         let c = c.clone();
@@ -2729,10 +2876,27 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         // --expires --via code --json`).
         ui.on_show_code(move || {
             let Some(ui) = c.ui.upgrade() else { return };
-            invite_code(&c, ui.get_sheet_what(), ui.get_sheet_len());
+            invite_code(&c, invite_mask(&ui), ui.get_sheet_len());
         });
     }
-    ui.on_invite_line(|what, len, here| wm::invite_sentence(what, len, &here).into());
+    // Each path's sentence: the plan its button runs.
+    ui.on_invite_line(|mask, len, here| wm::invite_plan(mask, len, &here).line.into());
+    {
+        let c = c.clone();
+        ui.on_own_line(move |name| {
+            let s = c.st.borrow();
+            wm::own_plan(&name, s.fleet.here, &s.here).line.into()
+        });
+    }
+    ui.on_key_line_for(|group, temporary, many, len| wm::key_plan(&group, temporary, many, len).line.into());
+    {
+        let c = c.clone();
+        ui.on_pick_path(move |p| open_letin(&c, Some(p)));
+    }
+    {
+        let c = c.clone();
+        ui.on_open_act(move |key| open_act(&c, &key));
+    }
     {
         let c = c.clone();
         // A code being made ends (the sheet then says "Code cancelled");
@@ -2924,8 +3088,8 @@ pub fn route(r: &str) -> (String, Option<i32>) {
         "activity" | "history" => ("activity".into(), None),
         "rules" | "groups" => (r.to_string(), None),
         "settings" | "fleet" | "this" => (r.to_string(), None),
-        // Make a code (the tray's menu, the popover) is This Mac's sheet.
-        "code" => ("this".into(), None),
+        // Make a code (the tray's menu, the popover) is Let someone in.
+        "code" | "letin" => ("letin".into(), None),
         _ => ("this".into(), None),
     }
 }
@@ -2954,7 +3118,9 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
     if link.as_deref().map(str::trim) == Some("code") {
-        open_make(&c, 0);
+        open_letin(&c, Some(0));
+    } else if st.borrow().sel == "letin" {
+        open_letin(&c, None);
     }
     // Polling: every 5 s while focused, every 30 s when not, none while
     // minimized; the pulse stops when unfocused.
@@ -3068,7 +3234,9 @@ pub const STATES: &[(&str, bool)] = &[
     // The devices view (devices-view-spec, #1089's lockdown).
     ("B/devices", false),
     ("B/devlock", false),
-    ("C/connect", false),
+    ("C/letin", false),
+    ("C/asks", false),
+    ("C/keyopen", true),
     ("C/key", true),
     // No Touch ID owner key here and no phone: the dialog says so.
     ("C/keynone", true),
@@ -3151,13 +3319,11 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/askno", false),
     ("C/sheet", false),
     ("C/shell", false),
+    ("C/nothing", false),
     ("C/code", false),
     ("C/codedone", false),
     ("C/joined", true),
     ("C/ended", true),
-    ("C/remote", true),
-    ("C/rwait", true),
-    ("C/rcode", true),
     ("C/make", false),
     ("C/making", false),
     ("C/mcode", false),
@@ -3445,7 +3611,10 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 }
                 "keyask" | "keydeclined" => {
                     s.phone_for = "key".into();
+                    s.sel = "letin".into();
+                    s.fleet.here = true;
                     drop(s);
+                    ui.set_fleet_here(true);
                     ui.set_sheet(if key == "keyask" { "keymaking" } else { "key" }.into());
                 }
                 "ready" => s.sel = "studio".into(),
@@ -3507,7 +3676,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "askok" => sel(&c, "nas", true),
         "askno" => sel(&c, "jane", false),
         "joined" | "ended" => sel(&c, "kim", false),
-        "remote" | "rwait" | "rcode" => sel(&c, "dvps", true),
         "rename" => sel(&c, "studio", true),
         "folds" => {
             c.st.borrow_mut().off_open = true;
@@ -3636,24 +3804,26 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         _ => {}
     }
-    // Let someone in.
-    let devs: Vec<Choice> = ["This Mac (work-macbook-pro)", "dvps", "studio", "nas"]
-        .iter()
-        .zip(["this", "dvps", "studio", "nas"])
-        .map(|(l, v)| Choice { value: v.into(), label: (*l).into() })
-        .collect();
-    // Only a preview offers other devices (their codes need owner proof).
-    ui.set_sheet_devs(list(if preview { devs } else { devs.into_iter().take(1).collect() }));
+    // Let someone in: its page, on the path each state shows.
     ui.set_sheet_code(v.pointer("/preview/code").and_then(Value::as_str).unwrap_or_default().into());
-    ui.set_sheet_code_until("14:45".into());
-    ui.set_sheet_live(preview);
     if matches!(key, "code" | "mcode") {
         ui.set_code_qr(qr_image(&wm::code_link(&ui.get_sheet_code())));
     }
+    let path = match key {
+        "letin" | "make" | "making" | "mcode" | "mdone" | "cancelled" => Some(0),
+        "key" | "keynone" | "keymaking" | "keyshow" | "keyshown" | "keyopen" => Some(1),
+        "sheet" | "shell" | "code" | "codedone" | "nothing" => Some(2),
+        "asks" => Some(3),
+        _ => None,
+    };
+    if let Some(p) = path {
+        // The page as a click on its path opens it (a join key only where
+        // the owner key is: the fixture's Fleet says so).
+        c.st.borrow_mut().fleet.here = true;
+        ui.set_fleet_here(true);
+        open_letin(&c, Some(p));
+    }
     match key {
-        // Connect a device: the intents, then Make a join key (#1112).
-        "connect" => ui.set_sheet("connect".into()),
-        "key" | "keynone" => ui.set_sheet("key".into()),
         "keymaking" => ui.set_sheet("keymaking".into()),
         "keyshow" | "keyshown" => {
             let k = bridge::join_key::parse(r#"{"ok":true,"key_id":"7d1f3a9c0b2e4d6f","token":"tlk_7d1f3a9c0b2e4d6f_FIXTURE0000000000000000000000","groups":["ci"],"expires":1797000000,"ephemeral":true}"#).map_err(|e| e)?;
@@ -3663,18 +3833,26 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_key_copied(key == "keyshown");
             c.st.borrow_mut().join_key = Some(k);
             ui.set_sheet("keyshow".into());
+            ui.set_capture_line(wm::CAPTURE_LINE.into());
         }
-        "sheet" => ui.set_sheet("sheet".into()),
-        "shell" => {
-            ui.set_sheet("sheet".into());
-            ui.set_sheet_what(2);
+        // Two join keys open, an invitation file and this window's code.
+        "keyopen" => {
+            let mut s = c.st.borrow_mut();
+            s.keys = Some(serde_json::json!({"ok": true, "keys": [
+                {"key_id": "3f9c2a7e5b1d0c84", "groups": ["servers"], "uses": 1, "used": 0, "expires": now + 86_400, "open": true},
+                {"key_id": "8d41b07c2e6f9a13", "groups": ["ci"], "used": 4, "expires": now + 30 * 86_400, "open": true}
+            ]}));
+            s.invitations = serde_json::json!([{"id": "a1b2c3d4e5f6", "name": "dana", "kind": "person", "usesLeft": 1, "maxUses": 1, "expires": now + 3 * 86_400}]);
+            s.code_shown = Some(("brave-otter-ruby-314".into(), now + 540));
         }
-        // Let someone in > Show code: the code, and what it gives.
+        "shell" => ui.set_invite_shell(true),
+        "nothing" => ui.set_invite_files(false),
+        // Another person > Show code: the code, and what it gives.
         "code" | "codedone" => {
             ui.set_make_kind(1);
             ui.set_make_name("".into());
             let here = c.st.borrow().here.clone();
-            ui.set_make_gets(wm::invite_gets(0, wm::INVITE_DEFAULT_LENGTH as i32, &here).into());
+            ui.set_make_gets(wm::invite_gets(1, wm::INVITE_DEFAULT_LENGTH as i32, &here).into());
             if key == "code" {
                 ui.set_sheet("mcode".into());
             } else {
@@ -3685,13 +3863,12 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 ui.set_sheet("mdone".into());
             }
         }
-        // Make a code (`add --via code --json`), live: the form, the CLI
-        // working, the code it printed, and how it ended.
+        // My own new device (`add --for device --via code --json`), live:
+        // the form, the CLI working, the code it printed, and how it ended.
         "make" | "making" | "mcode" | "mdone" | "cancelled" => {
-            ui.set_make_kind(0);
             ui.set_make_name("phone".into());
             match key {
-                "make" => ui.set_sheet("make".into()),
+                "make" => {}
                 "making" => ui.set_sheet("making".into()),
                 "mcode" => ui.set_sheet("mcode".into()),
                 _ => {
@@ -3711,21 +3888,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_entry("studio-mini".into());
             ui.set_sheet("rename".into());
         }
-        "remote" | "rwait" | "rcode" => {
-            ui.set_sheet(match key {
-                "remote" => "sheet",
-                "rwait" => "rwait",
-                _ => "code",
-            }
-            .into());
-            ui.set_sheet_dev(1);
-            ui.set_sheet_what(2);
-            if key == "rcode" {
-                ui.set_sheet_made_by("dvps".into());
-            }
-        }
         _ => {}
     }
+    render_open(ui, &c.st.borrow());
     Ok(st)
 }
 
@@ -3768,7 +3933,7 @@ mod tests {
         assert_eq!(route("asks"), ("requests".to_string(), None));
         assert_eq!(route(""), ("this".to_string(), None));
         assert_eq!(route("ask=x"), ("this".to_string(), None), "a malformed id opens This Mac");
-        assert_eq!(route("code"), ("this".to_string(), None), "Make a code is This Mac's sheet");
+        assert_eq!(route("code"), ("letin".to_string(), None), "Make a code is Let someone in");
     }
 
     fn signed(id: &str, target: &str) -> wm::Signed {

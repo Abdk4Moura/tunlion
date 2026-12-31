@@ -247,28 +247,25 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     assert!(calls.borrow().set.is_empty(), "no `tunlion set` for a window preference");
     assert!(by(&ui, "Fleet", AccessibleRole::Tab).is_some());
 
-    // Let someone in, in a live build: no device picker, no proof button.
+    // Let someone in, in a live build: no device picker (a pairing grants
+    // on this device only).
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "C/sheet", false).unwrap();
     show(&ui);
-    assert!(by(&ui, "On which device", AccessibleRole::Combobox).is_none(), "a picker with nothing else to pick");
-    assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "C/remote", false).is_err(), "C/remote renders only as a preview");
+    assert!(by(&ui, "On which device", AccessibleRole::Combobox).is_none(), "a picker for what a code cannot scope");
+    assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "C/remote", true).is_err(), "no code from another device's window");
 
-    // The code sheet: both chips sit inside the sheet.
-    for state in ["C/code", "C/rcode"] {
-        let ui = pop::AppWindow::new().unwrap();
-        pop::window::fixture(&ui, state, true).unwrap();
-        show(&ui);
-        // Let someone in's own code is the code sheet Make a code shows.
-        let title = if state == "C/code" { "Give them this code" } else { "Let someone in" };
-        let sheet = by(&ui, title, AccessibleRole::Groupbox).expect("the sheet");
-        let right = sheet.absolute_position().x + sheet.size().width;
-        let code = ui.get_sheet_code();
-        for chip in [code.to_string(), format!("tl join {code}")] {
-            let c = by(&ui, &chip, AccessibleRole::Text).unwrap_or_else(|| panic!("{state}: no chip {chip:?}"));
-            let end = c.absolute_position().x + c.size().width;
-            assert!(end <= right - 20.0, "{state}: {chip:?} ends at {end}, past the sheet's right edge {right}");
-        }
+    // The code on Let someone in: the code and the `tl join` chip sit
+    // inside the window.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "C/code", false).unwrap();
+    show(&ui);
+    let right = pop::window::WIDTH;
+    let code = ui.get_sheet_code();
+    for chip in [format!("The code: {code}"), format!("tl join {code}")] {
+        let c = by(&ui, &chip, AccessibleRole::Text).unwrap_or_else(|| panic!("no chip {chip:?}"));
+        let end = c.absolute_position().x + c.size().width;
+        assert!(end <= right - 20.0, "{chip:?} ends at {end}, past the window's right edge {right}");
     }
 
     // C/ended: after End now the page and the sidebar say kim holds nothing.

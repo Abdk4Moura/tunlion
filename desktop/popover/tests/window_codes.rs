@@ -183,44 +183,71 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     // The window's state goes with its last handle (the callbacks hold it).
     until("the add to end", || !alive(&pid));
 
-    // Let someone in > Show code: a code for a person with exactly the
-    // access and length on screen, the CLI's default length first; the
-    // sentence shown is whole, and the sheet says what they get.
+    // Let someone in > Another person: a code for a person with exactly
+    // the access and length on screen, the CLI's default length first; the
+    // sentence shown is whole, and the page says what they got.
     fake.arm("paired");
     let ui = window("C/sheet");
-    ui.set_make_kind(0);
-    assert_eq!((ui.get_sheet_what(), ui.get_sheet_len()), (0, 2));
-    let shown = ui.invoke_invite_line(ui.get_sheet_what(), ui.get_sheet_len(), ui.get_this_lower());
-    assert!(shown.contains("send files to this Mac for 1 day,") && !shown.contains("until"), "{shown}");
+    assert_eq!((ui.get_sel().as_str(), ui.get_sheet().as_str()), ("letin", "sheet"));
+    assert_eq!((ui.get_invite_files(), ui.get_invite_folders(), ui.get_invite_shell(), ui.get_sheet_len()), (true, false, false, 2));
+    let shown = ui.invoke_invite_line(1, ui.get_sheet_len(), ui.get_this_lower());
+    assert!(shown.contains("use this Mac for files, for 1 day,") && !shown.contains("until"), "{shown}");
     let lens: Vec<String> = (0..ui.get_sheet_lens().row_count()).map(|i| ui.get_sheet_lens().row_data(i).unwrap().label.to_string()).collect();
     assert_eq!(lens, ["1 hour", "8 hours", "1 day", "1 week"]);
-    let whats: Vec<String> = (0..ui.get_sheet_whats().row_count()).map(|i| ui.get_sheet_whats().row_data(i).unwrap().to_string()).collect();
-    assert_eq!(whats, ["Send files", "Folders", "Shell"], "only what a code can give");
     ui.invoke_show_code();
     until("the result", || ui.get_sheet() == "mdone");
     assert_eq!(fake.argv(), ["add --for person --allow transfer --expires 24h --via code --json"]);
     assert_eq!(ui.get_make_kind(), 1, "Let someone in made a code for a device of mine");
-    assert_eq!(ui.get_make_line().as_str(), "They used the code. The other device is paired with this device. They can send files to this Mac for 1 day.");
-    // A shell for 1 hour is a shell for 1 hour.
+    assert_eq!(ui.get_make_line().as_str(), "They used the code. The other device is paired with this device. They can use this Mac for files, for 1 day.");
+    // Folders and a shell for 1 hour are folders and a shell for 1 hour;
+    // the code is in the open list while it works, and Cancel there ends it.
     fake.arm("wait");
     let ui = window("C/sheet");
-    ui.set_sheet_what(2);
+    ui.set_invite_files(false);
+    ui.set_invite_folders(true);
+    ui.set_invite_shell(true);
     ui.set_sheet_len(0);
     ui.invoke_show_code();
     until("the code", || ui.get_sheet() == "mcode");
-    assert_eq!(fake.argv(), ["add --for person --allow shell --expires 1h --via code --json"]);
-    assert_eq!(ui.get_make_gets().as_str(), "open a shell on this Mac for 1 hour");
-    ui.invoke_cancel_code();
+    assert_eq!(fake.argv(), ["add --for person --allow mount,shell --expires 1h --via code --json"]);
+    assert_eq!(ui.get_make_gets().as_str(), "use this Mac for folders and a shell, for 1 hour");
+    let open: Vec<String> = (0..ui.get_open_items().row_count()).map(|i| ui.get_open_items().row_data(i).unwrap().key.to_string()).collect();
+    assert_eq!(open.first().map(String::as_str), Some("code"), "{open:?}");
+    // Another path waits while a code is out.
+    ui.invoke_pick_path(0);
+    assert_eq!(ui.get_sheet().as_str(), "mcode");
+    ui.invoke_open_act("code".into());
     until("the cancel", || ui.get_sheet() == "mdone");
     assert_eq!(ui.get_make_line().as_str(), "Code cancelled. Nobody can use it now.");
-    // Connect another device is the plain form again, and says nothing of
-    // an access it does not give.
-    ui.invoke_connect_device();
-    assert_eq!(ui.get_make_kind(), 0);
+    assert!((0..ui.get_open_items().row_count()).all(|i| ui.get_open_items().row_data(i).unwrap().key != "code"), "a cancelled code is not open");
+    // Nothing ticked: nothing runs.
     fake.arm("member");
+    ui.invoke_pick_path(2);
+    ui.set_invite_files(false);
+    ui.set_invite_folders(false);
+    ui.set_invite_shell(false);
+    ui.invoke_show_code();
+    assert_eq!(ui.get_sheet().as_str(), "sheet");
+    assert!(fake.argv().is_empty(), "{:?}", fake.argv());
+    // My own new device is the plain code, and says nothing of an access
+    // it does not give.
+    ui.invoke_pick_path(0);
+    assert_eq!((ui.get_sheet().as_str(), ui.get_make_kind()), ("make", 0));
     ui.invoke_make_code(0, "phone".into());
     until("the result", || ui.get_sheet() == "mdone");
+    assert_eq!(fake.argv(), ["add --for device --name phone --via code --json"]);
     assert_eq!(ui.get_make_line().as_str(), "They used the code. phone is one of your devices now.");
+
+    // An open invitation's Withdraw runs the CLI's own withdraw, by its id;
+    // an id that is not one runs nothing.
+    fake.arm("member");
+    let ui = window("C/letin");
+    ui.invoke_open_act("inv:a1b2c3d4e5f6".into());
+    until("the withdraw", || ui.get_status() != 0);
+    assert_eq!(fake.argv(), ["add --withdraw a1b2c3d4e5f6 --yes --json"]);
+    fake.arm("member");
+    ui.invoke_open_act("inv:-rf x".into());
+    assert!(fake.argv().is_empty(), "{:?}", fake.argv());
 
     // I have a code: only a pairing code runs, after `--`.
     fake.arm("member");

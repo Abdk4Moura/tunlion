@@ -1,6 +1,6 @@
 //! Make a code with no name typed, driven as a person would: the name is
-//! optional, as it is for `tunlion add`. Show code is enabled on an empty
-//! field and runs `add --for device|person --via code --json` with no
+//! optional, as it is for `tunlion add`. Show pairing code is enabled on an
+//! empty field and runs `add --for device --via code --json` with no
 //! `--name`; Enter in the empty field does the same; and the result is said
 //! under the name the CLI saved (the one the device or person gave itself).
 //!
@@ -75,15 +75,15 @@ fn find(ui: &pop::AppWindow, label: &str, role: AccessibleRole) -> Option<Elemen
     ElementHandle::find_by_accessible_label(ui, label).find(|e| e.accessible_role() == Some(role))
 }
 
-/// Make a code, its form open and its name field empty.
-fn make_form(kind: i32) -> pop::AppWindow {
+/// Let someone in > My own new device, its form open and its name field
+/// empty.
+fn make_form() -> pop::AppWindow {
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "A/this", false).unwrap();
     ui.window().set_size(slint::LogicalSize::new(pop::window::WIDTH, 1400.0));
     ui.show().unwrap();
     ui.invoke_connect_device();
     assert_eq!(ui.get_sheet().as_str(), "make");
-    ui.set_make_kind(kind);
     assert_eq!(ui.get_make_name().as_str(), "", "the form opens with an empty name");
     ui
 }
@@ -95,28 +95,28 @@ fn make_a_code_runs_with_no_name_typed() {
 
     // A device of mine, no name: Show code is enabled and a click runs `add`
     // with no --name.
-    let ui = make_form(0);
-    let show = find(&ui, "Show code", AccessibleRole::Button).expect("the Show code button");
-    assert_eq!(show.accessible_enabled(), Some(true), "Show code is disabled until a name is typed");
+    let ui = make_form();
+    let show = find(&ui, "Show pairing code", AccessibleRole::Button).expect("the Show pairing code button");
+    assert_eq!(show.accessible_enabled(), Some(true), "Show pairing code is disabled until a name is typed");
     show.mock_single_click(PointerEventButton::Left);
     until("the result", || ui.get_sheet() == "mdone");
     assert_eq!(adds(&dir), ["add --for device --via code --json"]);
     assert_eq!(ui.get_make_tone(), 1);
     assert_eq!(ui.get_make_line().as_str(), "They used the code. pixel is one of your devices now.");
 
-    // A person, no name: Enter in the empty field makes the code.
-    let ui = make_form(1);
-    find(&ui, "Their name", AccessibleRole::TextInput).expect("the name field").mock_single_click(PointerEventButton::Left);
+    // No name: Enter in the empty field makes the code.
+    let ui = make_form();
+    find(&ui, "What the device is called", AccessibleRole::TextInput).expect("the name field").mock_single_click(PointerEventButton::Left);
     let enter: SharedString = "\n".into();
     ui.window().dispatch_event(WindowEvent::KeyPressed { text: enter.clone() });
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: enter });
     until("the result", || ui.get_sheet() == "mdone");
-    assert_eq!(adds(&dir), ["add --for person --via code --json"]);
+    assert_eq!(adds(&dir), ["add --for device --via code --json"]);
 
     // A name typed still names it.
-    let ui = make_form(0);
+    let ui = make_form();
     ui.set_make_name("phone".into());
-    find(&ui, "Show code", AccessibleRole::Button).unwrap().mock_single_click(PointerEventButton::Left);
+    find(&ui, "Show pairing code", AccessibleRole::Button).unwrap().mock_single_click(PointerEventButton::Left);
     until("the result", || ui.get_sheet() == "mdone");
     assert_eq!(adds(&dir), ["add --for device --name phone --via code --json"]);
     let _ = std::fs::remove_dir_all(&dir);
