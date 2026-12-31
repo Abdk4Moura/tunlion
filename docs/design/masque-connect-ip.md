@@ -1032,3 +1032,18 @@ Not done, stated plainly:
   The copies that ran are the root-owned pinned ones, with the shas recorded in sections 14 and 16;
   the repo copies now have different shas.
 
+### 17.2 Binary size of the CLI with the feature (2026-12-31)
+
+`cargo build --release -p tunlion` (fat LTO, one codegen unit, stripped), same host and flags, feature
+`connect-ip` off then on, Linux x86_64:
+
+| build | bytes |
+|---|---|
+| feature off | 34,039,672 |
+| feature on | 34,495,288 |
+| delta | +455,616 (+1.34 %) |
+
+One build each, no repeat. The desktop bundles the CLI and has a size budget in `desktop-weight`; the
+budget is not changed here, and whether the default desktop build turns the feature on is the owner's
+call (it is off by default in the CLI and in `tunlion-peerloop`).
+
