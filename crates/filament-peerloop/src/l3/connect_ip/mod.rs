@@ -45,8 +45,8 @@ mod boundary {
     /// What a client may reach is asked of the engine in exactly one place.
     #[test]
     fn what_a_client_may_reach_is_asked_in_one_place() {
-        let asks = FILES.iter().filter(|(n, s)| *n != "view.rs" && s.split("#[cfg(test)]").next().unwrap().contains("route_prefix_allowed")).count();
-        assert_eq!(asks, 0, "route_prefix_allowed is asked only in view.rs");
-        assert!(FILES.iter().find(|(n, _)| *n == "view.rs").unwrap().1.contains("route_prefix_allowed"));
+        let asks = FILES.iter().filter(|(n, s)| *n != "view.rs" && s.split("#[cfg(test)]").next().unwrap().contains("route_prefix_rank")).count();
+        assert_eq!(asks, 0, "route_prefix_rank is asked only in view.rs");
+        assert!(FILES.iter().find(|(n, _)| *n == "view.rs").unwrap().1.contains("route_prefix_rank"));
     }
 }

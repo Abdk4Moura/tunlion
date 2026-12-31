@@ -7,14 +7,14 @@ use tunlion_access::{Engine, Prefix};
 use super::capsule;
 
 /// The prefixes `router` serves that `client` holds a route grant for, in the engine's order. The
-/// engine decides each one (`route_prefix_allowed`; an exit's rank is `route_prefix_rank`, which
-/// the receiver checks): this function only asks. A client the engine does not know, a cut or
+/// engine decides each one (`route_prefix_rank`: above 0 means a live owner-signed grant holds
+/// it; the rank itself is what the receiver checks of an exit): this function only asks. A client the engine does not know, a cut or
 /// frozen one, or one outside the mesh gets nothing.
 pub fn reachable(engine: &Engine<'_>, router: &str, client: &str) -> Vec<Prefix> {
     engine
         .route_prefixes_on(router)
         .into_iter()
-        .filter(|p| engine.route_prefix_allowed(router, client, *p))
+        .filter(|p| engine.route_prefix_rank(router, client, *p) > 0)
         .collect()
 }
 

@@ -6213,12 +6213,12 @@ def replay_rows():
         e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
         if e.route_prefix_rank(r["via"], r["subject"], r["prefix"]) != r["rank"]:
             return f"VECTOR differs: route prefix {r['prefix']} via {r['via']} for {r['subject']}"
+        if e.route_prefixes_on(r["via"]) != r["served"]:
+            return f"VECTOR differs: {r['via']} serves {e.route_prefixes_on(r['via'])}, the file says {r['served']}"
     for r in data.get("route_rank", []):
         e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
         if e.route_prefix_rank(r["via"], r["subject"], r["prefix"]) != r["rank"]:
             return f"VECTOR differs: route rank {r['prefix']} via {r['via']} for {r['subject']}"
-        if e.route_prefixes_on(r["via"]) != r["served"]:
-            return f"VECTOR differs: {r['via']} serves {e.route_prefixes_on(r['via'])}, the file says {r['served']}"
     return None
 
 
