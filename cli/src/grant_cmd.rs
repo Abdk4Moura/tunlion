@@ -108,13 +108,53 @@ fn until_text(u: Option<u64>) -> String {
 
 /// "from laptops may open a shell on servers until revoked".
 pub(crate) fn grant_text(g: &Grant) -> String {
-    crate::access_target::shown(&format!(
-        "from {} may {} on {} {}",
+    crate::access_target::shown(&format!("{} {}", grant_lead(g), until_text(g.until)))
+}
+
+/// A grant's words up to its end: "from laptops may open a shell on servers".
+fn grant_lead(g: &Grant) -> String {
+    format!(
+        "from {} may {} on {}{}",
         grantee_text(&g.from),
         verb_text(&g.verb),
-        format!("{}{}", target_text(&g.target), filament_peerloop::owner_words::accounts_words(&g.accounts)),
-        until_text(g.until)
-    ))
+        target_text(&g.target),
+        filament_peerloop::owner_words::accounts_words(&g.accounts)
+    )
+}
+
+/// The one device and verb a grant lets in on THIS device, when it names
+/// exactly that: only then is there one end the engine holds it to.
+fn one_device_here(g: &Grant, me: &DeviceKey) -> Option<(DeviceKey, Verb)> {
+    match (&g.from, &g.verb, &g.target) {
+        (Grantee::Device(d), GrantVerb::Use(v), Target::Device(t)) if t == me => Some((*d, *v)),
+        _ => None,
+    }
+}
+
+/// What a signed grant's confirmation says. A grant to one device on this
+/// device leads with the end that applies
+/// ([`filament_peerloop::consent::access_end_words`]: a grant never outlasts
+/// the device's own access here); any other rule is said as written
+/// ([`grant_text`]). `held`: the engine's answer for that device now. Pure.
+pub(crate) fn granted_text(g: &Grant, me: &DeviceKey, held: Option<Option<u64>>) -> String {
+    match one_device_here(g, me) {
+        // Only the words from the store are capped and cleaned: the end
+        // sentence is this program's own, and a cap must never cut it.
+        Some(_) => format!(
+            "{} {}",
+            crate::access_target::shown(&grant_lead(g)),
+            filament_peerloop::consent::access_end_words(g.until, held).trim_end_matches('.')
+        ),
+        None => grant_text(g),
+    }
+}
+
+/// [`granted_text`] for a grant just written to `ps`.
+fn granted_text_in(ps: &PersistentAccessStore, g: &Grant, me: &DeviceKey) -> String {
+    let held = one_device_here(g, me).and_then(|(d, v)| {
+        filament_peerloop::access_gate::held_until_in(ps, *me, d, filament_peerloop::access_store::convert_verb(v), now_utc_secs())
+    });
+    granted_text(g, me, held)
 }
 
 /// `--on builder,root@device`: the accounts before the first `@`, the target
@@ -335,7 +375,7 @@ pub(crate) async fn grant_cmd(
     let object = Object::Grant(grant.clone());
     if filament_peerloop::owner_plan::signs_as_device(&grant, device_layer, objects.len()) {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
-        report_signed("grant", &text, signed.hash(), "this device", json_out)?;
+        report_signed("grant", &granted_text_in(&ps, &grant, &me), signed.hash(), "this device", json_out)?;
         say_warning(warning, json_out);
         return Ok(());
     }
@@ -363,7 +403,7 @@ pub(crate) async fn grant_cmd(
     )
     .await?
     {
-        report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
+        report_signed("grant", &granted_text_in(&ps, &grant, &me), signed.hash(), "owner proof", json_out)?;
         say_warning(warning, json_out);
     }
     Ok(())
@@ -974,6 +1014,32 @@ mod tests {
 
     use super::*;
     use tunlion_objects::PublicKey;
+
+    /// A grant to one device here leads with the end the engine holds it to
+    /// (the device's own access here), then the grant's own; any other rule
+    /// is said as written.
+    #[test]
+    fn a_grant_to_one_device_here_leads_with_the_end_that_applies() {
+        let _cfg = crate::tests::scratch_config_dir("a_grant_to_one_device_here_leads_with_the_end_that_applies");
+        let (me, dvps) = ([1u8; 32], [2u8; 32]);
+        let g = Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(dvps),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(me),
+            until: None,
+        };
+        let standing = 1_798_819_320; // 2027-01-01 16:02 UTC
+        let t = granted_text(&g, &me, Some(Some(standing)));
+        assert!(t.ends_with("until 2027-01-01 16:02 UTC, when its own access here ends. Your grant itself has no end"), "{t}");
+        assert!(!t.contains("until revoked"), "{t}");
+        assert!(granted_text(&g, &me, Some(None)).ends_with("until you revoke it (NO END)"));
+        let timed = Grant { until: Some(standing - 3600), ..g.clone() };
+        assert!(granted_text(&timed, &me, Some(Some(standing - 3600))).ends_with("until 2027-01-01 15:02 UTC"));
+        let other = Grant { target: Target::Device([3u8; 32]), ..g.clone() };
+        assert_eq!(granted_text(&other, &me, Some(Some(standing))), grant_text(&other), "a rule elsewhere is said as written");
+    }
 
     #[test]
     fn grants_json_names_each_grants_own_end() {

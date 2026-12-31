@@ -1244,6 +1244,14 @@ pub fn held_until_in_dir(
         return None;
     }
     let ps = PersistentAccessStore::open_shared(config_dir).ok()?;
+    held_until_in(&ps, self_key, subject, verb, clock_now)
+}
+
+/// [`held_until_in_dir`] from a store already open: what `subject` holds on
+/// this device for `verb` now, as the engine answers it (the earliest end
+/// applies). `None` when nothing allows it, `Some(None)` with no end. Pure
+/// over the opened store.
+pub fn held_until_in(ps: &PersistentAccessStore, self_key: DeviceKey, subject: DeviceKey, verb: Verb, clock_now: u64) -> Option<Option<u64>> {
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
 }

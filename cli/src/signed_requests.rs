@@ -275,7 +275,7 @@ pub(crate) async fn approve(id: &str, duration: Option<&str>, json: bool, yes: b
     // its own key, or owner proof (a route always, REQ-ROUTER).
     if with == ApproveWith::DeviceKey {
         let signed = crate::owner_sign::sign_as_device(&mut ps, answer).await?;
-        return report("approved", &words, &end, &signed.hash(), json);
+        return report("approved", &words, &end, &approved_end_words(&ps, &row, &me, until), &signed.hash(), json);
     }
     let mut say = vec![format!("Approve: {words}, until {end}?")];
     if row.held.verb.is_exit() {
@@ -287,9 +287,21 @@ pub(crate) async fn approve(id: &str, duration: Option<&str>, json: bool, yes: b
     if let Some(signed) =
         crate::grant_cmd::through_the_ceremony(&mut ps, vec![answer], me, &auth, json, yes, "approve", &words, say, "  Approve it?").await?
     {
-        report("approved", &words, &end, &signed.hash(), json)?;
+        report("approved", &words, &end, &approved_end_words(&ps, &row, &me, until), &signed.hash(), json)?;
     }
     Ok(())
+}
+
+/// How long an approval just written to `ps` lets the asker in
+/// ([`filament_peerloop::consent::access_end_words`]): on this device the
+/// end the engine holds it to leads (a grant never outlasts the asker's own
+/// access here); on another device, the approval's own end.
+fn approved_end_words(ps: &PersistentAccessStore, row: &RequestRow, me: &DeviceKey, until: u64) -> String {
+    let held = match (row.target_is_here, row.held.verb.verb()) {
+        (true, Some(v)) => filament_peerloop::access_gate::held_until_in(ps, *me, row.asker, v, now_utc_secs()),
+        _ => None,
+    };
+    filament_peerloop::consent::access_end_words(Some(until), held)
 }
 
 /// `tunlion requests deny <id>` for a signed request: the asker's own is the
@@ -308,25 +320,28 @@ pub(crate) async fn deny(id: &str, json: bool, yes: bool) -> Result<()> {
     if row.mine || row.decline_with == Some(ApproveWith::DeviceKey) {
         let signed = crate::owner_sign::sign_as_device(&mut ps, answer).await?;
         let what = if row.mine { "withdrawn" } else { "declined" };
-        return report(what, &words, "", &signed.hash(), json);
+        return report(what, &words, "", "", &signed.hash(), json);
     }
     let auth = crate::cli_def::OwnerAuthArgs::default();
     let say = vec![format!("Decline: {words}?")];
     if let Some(signed) =
         crate::grant_cmd::through_the_ceremony(&mut ps, vec![answer], me, &auth, json, yes, "decline", &words, say, "  Decline it?").await?
     {
-        report("declined", &words, "", &signed.hash(), json)?;
+        report("declined", &words, "", "", &signed.hash(), json)?;
     }
     Ok(())
 }
 
-fn report(what: &str, words: &str, end: &str, h: &Hash, json: bool) -> Result<()> {
+/// `end`: the approval's own end, for `--json`; `end_words`: how long it
+/// lasts as a person reads it ([`approved_end_words`]). Both empty for a
+/// decline or a withdraw.
+fn report(what: &str, words: &str, end: &str, end_words: &str, h: &Hash, json: bool) -> Result<()> {
     if json {
         ui::json_out(&serde_json::json!({ "ok": true, "verb": "requests", "action": what, "summary": words, "until": if end.is_empty() { None } else { Some(end) }, "hash": hash_id(h) }));
-    } else if end.is_empty() {
+    } else if end_words.is_empty() {
         ui::say(&format!("{} {what}: {words}", ui::paint(Tone::Ok, ui::glyph_ok())));
     } else {
-        ui::say(&format!("{} {what}: {words}, until {end}", ui::paint(Tone::Ok, ui::glyph_ok())));
+        ui::say(&format!("{} {what}: {words}, {end_words}", ui::paint(Tone::Ok, ui::glyph_ok())));
     }
     Ok(())
 }
