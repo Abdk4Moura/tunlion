@@ -348,6 +348,11 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn reconcile_routes(&self);
     /// Retract every route a link id installed.
     async fn remove_by_pid(&self, pid: &str);
+    /// Start or stop the CONNECT-IP listener to match the `connect-ip` setting. A tunnel without one
+    /// (and any build without the feature) ignores it.
+    fn set_connect_ip(self: Arc<Self>, _on: bool, _config_dir: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Stop this link's datagram pump and drop its registry entry, keeping its
     /// routes and admitted-key binding until a replacement announces.
     async fn end_link_pump(&self, pid: &str);

@@ -39,11 +39,35 @@ impl ClientCertVerifier for AnyEd25519Client {
     }
 }
 
-/// A listener's TLS config and the SHA-256 of its certificate's public key, which a client pins.
-/// The key is fresh and per process: nothing here is an identity.
-pub fn server_config() -> Result<(quinn::ServerConfig, [u8; 32])> {
+/// The listener's key file in the config directory: an Ed25519 key made once, so the pin a client
+/// holds survives a restart. It signs this listener's TLS handshake and is no one's identity.
+pub const KEY_FILE: &str = "connect-ip-tls.pk8";
+
+/// The listener's PKCS#8 key: read from `dir`, or made and written there (owner-only) the first time.
+pub fn load_or_create_key(dir: &std::path::Path) -> Result<Vec<u8>> {
+    let path = dir.join(KEY_FILE);
+    if let Ok(k) = std::fs::read(&path) {
+        return Ok(k);
+    }
+    let der = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).context("listener key")?.serialize_der();
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut f = std::fs::OpenOptions::new();
+    f.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    match f.open(&path) {
+        Ok(mut f) => std::io::Write::write_all(&mut f, &der).with_context(|| format!("write {}", path.display()))?,
+        // Another start made it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return std::fs::read(&path).with_context(|| format!("read {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+    }
+    Ok(der)
+}
+
+/// A listener's TLS config from its key, and the SHA-256 of the key's public half, which a client pins.
+pub fn server_config(pkcs8: &[u8]) -> Result<(quinn::ServerConfig, [u8; 32])> {
     let provider = Arc::new(filament_signal::hybrid_kx::peer_provider());
-    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).context("listener key")?;
+    let kp = rcgen::KeyPair::try_from(pkcs8).context("listener key")?;
     let cert = rcgen::CertificateParams::new(vec!["connect-ip".into()])?.self_signed(&kp).context("listener certificate")?;
     let mut pin = [0u8; 32];
     pin.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &kp.public_key_der()).as_ref());

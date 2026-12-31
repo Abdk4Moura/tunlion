@@ -606,6 +606,9 @@ pub struct L3 {
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     /// Upstream resolvers for forwarded VPN DNS queries.
     upstream_dns: Vec<IpAddr>,
+    /// The CONNECT-IP listener, while the `connect-ip` setting is on.
+    #[cfg(feature = "connect-ip")]
+    connect_ip: std::sync::Mutex<Option<connect_ip::listener::Listener>>,
 }
 
 type ExitRoutePlan = Vec<Vec<String>>;
@@ -822,6 +825,8 @@ impl L3 {
             _gate_refresher: Some(gate_refresher),
             access,
             upstream_dns,
+            #[cfg(feature = "connect-ip")]
+            connect_ip: Default::default(),
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -967,6 +972,24 @@ impl L3 {
             }
         }
         serde_json::json!({ "links": links, "clients": clients, "tun": tun })
+    }
+
+    /// Start or stop the CONNECT-IP listener to match the `connect-ip` setting. Idempotent: it
+    /// does nothing when the listener already is what the setting says.
+    #[cfg(feature = "connect-ip")]
+    pub fn set_connect_ip(self: &Arc<Self>, on: bool, config_dir: &std::path::Path) -> Result<()> {
+        let mut held = self.connect_ip.lock().unwrap_or_else(|p| p.into_inner());
+        match (on, held.is_some()) {
+            (true, false) => {
+                let key = connect_ip::tls::load_or_create_key(config_dir)?;
+                let (tls, _) = connect_ip::tls::server_config(&key)?;
+                let host = Arc::new(connect_ip::host::L3Host(self.clone()));
+                *held = Some(connect_ip::listener::start(host, tls, connect_ip::listener::DEFAULT_PORT)?);
+            }
+            (false, true) => *held = None,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Re-read the host's access inputs and interface addresses now.
@@ -1940,6 +1963,10 @@ impl MeshTunnel for L3 {
     }
     async fn remove_by_pid(&self, pid: &str) {
         L3::remove_by_pid(self, pid).await
+    }
+    #[cfg(feature = "connect-ip")]
+    fn set_connect_ip(self: Arc<Self>, on: bool, config_dir: &std::path::Path) -> anyhow::Result<()> {
+        L3::set_connect_ip(&self, on, config_dir)
     }
     async fn end_link_pump(&self, pid: &str) {
         L3::end_link_pump(self, pid).await
@@ -3076,6 +3103,8 @@ mod tests {
             signaling: Vec::new(),
             next_seq: std::sync::Arc::new(|| 1),
             upstream_dns: Vec::new(),
+            #[cfg(feature = "connect-ip")]
+            connect_ip: Default::default(),
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
                 None,
                 std::sync::Arc::new(super::HostAccess::default),

@@ -218,6 +218,21 @@ pub fn registry() -> &'static [Setting] {
             daemon: true,
             help: "Carry overlay traffic to DIRECT peers over kernel WireGuard instead of QUIC datagrams. Linux only, needs wireguard-tools and CAP_NET_ADMIN; falls back to the QUIC path per peer when unavailable.",
         },
+        // Only a build with the feature has a listener to switch.
+        #[cfg(feature = "connect-ip")]
+        Setting {
+            key: "connect-ip",
+            aliases: &[],
+            store: "connect-ip",
+            kind: Kind::Bool,
+            // OFF by default: it opens a UDP port for standard clients (MASQUE CONNECT-IP, RFC 9484)
+            // that an owner enrolled with `tunlion add --for connect-ip`. Nothing listens until it is on.
+            default: "off",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: true,
+            help: "Serve enrolled MASQUE CONNECT-IP clients (standard VPN clients) on their own UDP port. Off by default; clients are enrolled with `tunlion add --for connect-ip`.",
+        },
         Setting {
             key: "auto-extract",
             aliases: &["extract", "unzip"],

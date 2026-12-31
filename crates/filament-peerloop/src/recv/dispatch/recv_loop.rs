@@ -504,6 +504,7 @@ pub(super) struct Ticks {
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
     pub(super) last_wg_check: Instant,
+    pub(super) last_connect_ip_check: Instant,
     pub(super) last_gossip: Instant,
     pub(super) gossip_cursor: usize,
     /// The transport each link was last sent a fingerprint hello on: one
@@ -701,6 +702,7 @@ impl RecvLoop<'_> {
         self.liveness().await;
         self.sweep().await;
         self.wg_reconcile().await;
+        self.connect_ip_reconcile();
         self.route_reconcile().await;
         self.cert_renewal().await;
         self.note_link_attempts();

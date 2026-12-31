@@ -1448,6 +1448,7 @@ async fn recv_run(
     let last_renewal_check = Instant::now();
     let last_route_reconcile = Instant::now();
     let last_wg_check = Instant::now();
+    let last_connect_ip_check = Instant::now();
     // Owner-only roster push: mint + push the mesh roster on membership change,
     // validity refresh, or a newly-established link.
     let last_gossip = Instant::now();
@@ -1768,6 +1769,7 @@ async fn recv_run(
             last_renewal_check,
             last_route_reconcile,
             last_wg_check,
+            last_connect_ip_check,
             last_gossip,
             gossip_cursor,
             hello_sent,

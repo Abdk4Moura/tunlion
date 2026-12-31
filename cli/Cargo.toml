@@ -27,6 +27,8 @@ default = [
     "dispatch",
     "fleet",
 ]
+# MASQUE CONNECT-IP for enrolled standard clients (RFC 9484). Off by default: it brings the HTTP/3 stack.
+connect-ip = ["filament-peerloop/connect-ip", "mesh"]
 mesh = ["filament-peerloop/mesh", "filament-peerloop/l3", "filament-peerloop/fleet", "dispatch"]
 mount-server = ["filament-peerloop/mount-server", "dispatch"]
 # Inbound local forward serving: dial a peer-requested local socket. Default-on

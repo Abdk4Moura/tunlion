@@ -375,7 +375,7 @@ mod tests {
 
     /// A listener on loopback serving `Fake`, with a client the host enrolled and one it did not.
     fn up() -> (Arc<Fake>, std::net::SocketAddr, quinn::ClientConfig, quinn::ClientConfig) {
-        let (sc, _pin) = super::super::tls::server_config().unwrap();
+        let (sc, _pin) = super::super::tls::server_config(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap().serialize_der()).unwrap();
         let ep = quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap();
         let to = ep.local_addr().unwrap();
         let (cc_in, key_in) = client();

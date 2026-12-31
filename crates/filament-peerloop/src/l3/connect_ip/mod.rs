@@ -8,13 +8,15 @@
 
 pub mod capsule;
 pub mod host;
+pub mod listener;
 pub mod server;
 pub mod tls;
 pub mod view;
 
 #[cfg(test)]
 mod boundary {
-    const FILES: [(&str, &str); 6] = [
+    const FILES: [(&str, &str); 7] = [
+        ("listener.rs", include_str!("listener.rs")),
         ("tls.rs", include_str!("tls.rs")),
         ("host.rs", include_str!("host.rs")),
         ("server.rs", include_str!("server.rs")),
