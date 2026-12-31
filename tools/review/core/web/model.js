@@ -22,7 +22,7 @@ function modelOf(view, client) {
       short: light.short || light.twin || id.split("/").slice(2).join("/") || id.split("/").pop(),
       windows: light.layer || 1, start: light.start || null, twin: light.twin || id.split("/").slice(2).join("/") || id.split("/").pop(),
       sheet: light.sheet || null, scrollBox: light.scrollBox || null, links: light.links || [],
-      status: light.status, approved: Object.values(themes).every(r => r.approved !== false), owner: light.owner, source: light.source,
+      status: light.status, theme: light.theme, unapproved: Object.keys(themes).filter(t => themes[t].approved === false), owner: light.owner, source: light.source,
     });
     // A control repeated in several scroll frames is one link; two controls alike are two.
     const perFrame = new Map(), alike = new Map();

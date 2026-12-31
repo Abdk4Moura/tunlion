@@ -24,7 +24,7 @@ def author_of(tokens, header, claimed):
         holder = tokens.get(header.removeprefix("Bearer ").strip())
         if not holder:
             raise Problem("unknown token", 401)
-        return {"name": holder["name"], "owner": bool(holder.get("owner"))}
+        return {"name": holder["name"], "owner": bool(holder.get("owner")), "token": True}
     name = str(claimed or "").strip()
     if not NAME.match(name):
         raise Problem("say who you are: an author name or a token", 401)
@@ -42,6 +42,7 @@ def within(base, relative):
 
 def make_handler(store, hosts):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30  # a sender that stops mid-request does not keep its thread
         def log_message(self, fmt, *args):
             if self.command != "GET":
                 sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
@@ -155,6 +156,8 @@ def make_handler(store, hosts):
             parts = urlparse(self.path).path.strip("/").split("/")
             method = self.command
             if parts[:2] == ["api", "builds"] and parts[3:] == ["approvals"] and method in ("POST", "DELETE"):
+                if method == "POST" and not data.get("theme"):
+                    raise Problem("say which theme you looked at: an approval covers no other")
                 return self.json(store.approve(parts[2], str(data.get("screen")), author, data.get("theme"),
                                                revoke=method == "DELETE"))
             if parts == ["api", "whoami"] and method == "POST":

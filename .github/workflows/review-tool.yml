@@ -19,5 +19,6 @@ jobs:
           persist-credentials: false
       - run: bash tools/review/core/bin/get-differ.sh
       - run: python3 -m unittest discover -s tools/review/core/tests -v
+      - run: python3 -m unittest discover -s tools/review/adapters -v
       - run: python3 -m unittest discover -s tools/review/adapters/android -v
       - run: python3 -m unittest discover -s tools/review/deploy -v

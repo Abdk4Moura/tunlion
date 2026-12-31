@@ -20,6 +20,7 @@ An agent reads only its own comments:
 and answers with `curl -H 'Content-Type: application/json' -d '{"author":"<you>","text":"..."}'
 http://198.19.146.231:5720/api/comments/<id>/replies`.
 
-A phone screen's id is its state, its route and the crawl's number within that route, so
-rewording the app keeps every id. Missing means a route of the app that no state reached, or a
-phone state with no capture; a screen that stops being captured inside a route shows as removed.
+A phone screen's id is its state and the name the app tags its window with (`screen:<route>/<name>`,
+`screenTag` in `ReviewHook.kt`), so neither rewording nor the crawl's order moves it. Missing means
+a route of the app that no state reached, or a phone state with no capture. A screen that was there
+and is gone fails the release check until its removal is approved.

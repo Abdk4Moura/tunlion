@@ -34,6 +34,10 @@ contract 1 dropped once. Comments, approvals and keys stay.
 Update `/usr/local/sbin/ui-review-sync` with the rest: a server still on contract 1 refuses the
 sets now in `/work/builder/review-bundles`.
 
+Screen ids may change between versions of an adapter. The new sets name the old ids (`formerly`),
+so comments, approvals and baselines move at the first ingest: drop nothing by hand. Screens the
+newest build no longer has show as removed until the owner approves that.
+
 ## android-mock comments
 
     systemctl stop ui-review

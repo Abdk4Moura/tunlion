@@ -18,7 +18,7 @@ import common  # noqa: E402
 from reviewcore.store import Store  # noqa: E402
 
 SIZE = [8, 8]
-OWNER = {"name": "owner", "owner": True}
+OWNER = {"name": "owner", "owner": True, "token": True}
 
 
 def png():

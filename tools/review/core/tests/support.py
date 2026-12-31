@@ -35,7 +35,7 @@ def bundle(directory, number, screens, declared=None, client="app"):
         for i, colour in enumerate(spec.get("frames", []), 1):
             png(os.path.join(directory, f"{name}-{theme}-{i}.png"), colour=colour)
             frames.append({"file": f"{name}-{theme}-{i}.png", "offset": i * 10})
-        out.append({"id": f"{client}/{name}", "client": client, "state": "s", "theme": theme, "size": [40, 30],
+        out.append({"id": f"{client}/{name}", "client": client, "state": spec.get("state", "s"), "theme": theme, "size": [40, 30],
                     "file": file, "owner": spec.get("owner", "lane-a"), "source": "src/x.py:1",
                     **({"frames": frames} if frames else {}),
                     **{k: spec[k] for k in ("anchors", "links", "layer", "formerly") if k in spec}})

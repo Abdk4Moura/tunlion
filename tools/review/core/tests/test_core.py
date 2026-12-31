@@ -11,12 +11,12 @@ import urllib.request
 from unittest import mock
 
 import support
-from reviewcore import differ, images
+from reviewcore import differ, images, store as storage
 from reviewcore.server import make_server
 from reviewcore.store import Problem, Store
 from reviewcore.validate import bundle_errors
 
-OWNER = {"name": "owner", "owner": True}
+OWNER = {"name": "owner", "owner": True, "token": True}
 AGENT = {"name": "agent-1", "owner": False}
 RED, BLUE = (200, 0, 0), (0, 0, 200)
 
@@ -415,6 +415,19 @@ class Removal(Case):
         self.assertIn("at", self.store.comments(third)["comments"][0])
 
 
+class Markup(Case):
+    """Finding 7: the manifest's state goes into the page, so it is a name and nothing else."""
+
+    def test_a_state_that_is_markup_is_refused(self):
+        with self.assertRaises(Problem):
+            self.ingest(1, {"home": {"state": '"><form action=//evil>'}})
+
+    def test_the_page_escapes_it_all_the_same(self):
+        for name in ("app.js", "extra.js"):
+            with open(os.path.join(os.path.dirname(__file__), "..", "web", name)) as f:
+                self.assertNotRegex(f.read(), r'(data-st(ate)?|value)="\$\{(S\.state|[gs]\.state|st)\}')
+
+
 class Coverage(Case):
     def test_missing_captures_and_absent_clients_fail_the_gate(self):
         self.ingest(1, {"home": {}}, declared=["home", "settings"])
@@ -438,7 +451,7 @@ class Http(Case):
         super().setUp()
         self.build = self.ingest(1, {"home": {}})
         with open(self.store.path("auth.json"), "w") as f:
-            json.dump({"secret": {"name": "owner", "owner": True}, "s2": {"name": "skydive"}}, f)
+            json.dump({"secret": {"name": "owner", "owner": True}, "s2": {"name": "teammate"}}, f)
         self.server = make_server(self.store, "127.0.0.1", 0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -467,10 +480,10 @@ class Http(Case):
     def test_every_comment_has_an_author_and_only_the_token_makes_an_owner(self):
         self.assertEqual(self.post()[0], 401)
         self.assertEqual(self.post(author="owner")[0], 401)
-        self.assertEqual(self.post(author="skydive")[0], 401)
+        self.assertEqual(self.post(author="teammate")[0], 401)
         self.assertEqual(self.post(token="wrong")[0], 401)
         self.assertEqual([self.post(author="agent-1")[1][k] for k in ("author", "owner")], ["agent-1", False])
-        self.assertEqual(self.post(token="s2")[1]["author"], "skydive")
+        self.assertEqual(self.post(token="s2")[1]["author"], "teammate")
         self.assertTrue(self.post(token="secret")[1]["owner"])
 
     def test_other_sites_cannot_write_or_rebind(self):
@@ -480,9 +493,45 @@ class Http(Case):
     def test_files_stay_inside_their_folders(self):
         self.assertEqual(self.call(f"/b/{self.build}/app/home-light.png")[0], 200)
         for path in ("/b/../../auth.json", f"/b/{self.build}/../../../auth.json", "/b/%2e%2e/%2e%2e/auth.json", f"/b/{self.build}/app/%2e%2e/%2e%2e/%2e%2e/auth.json",
+                     f"/b/{self.build}/app/%2e%2e/%2e%2e/%2e%2e/%2e%2e/auth.json", "/diff/%2e%2e%2fauth.json",
                      "/crops/..%2fauth.json", "/..%2fdata%2fauth.json", "/auth.json"):
             with self.subTest(path):
                 self.assertEqual(self.call(path)[0], 404)
+
+    def test_an_approval_covers_the_theme_it_names(self):
+        url = f"/api/builds/{self.build}/approvals"
+        header = {"Authorization": "Bearer secret"}
+        self.assertEqual(self.call(url, {"screen": "app/home"}, header)[0], 400)
+        self.assertEqual(self.call(url, {"screen": "app/home", "theme": "light"}, header)[0], 200)
+        self.assertEqual({a["theme"] for a in self.store.approvals()}, {"light"})
+
+    def test_only_those_concerned_resolve_a_comment(self):
+        comment = self.post(token="secret")[1]
+        def resolve(author):
+            return self.call(f"/api/comments/{comment['id']}", {"resolved": True, "author": author}, method="PATCH")[0]
+        self.assertEqual(resolve("passer-by"), 403)
+        self.assertEqual(resolve(comment["ownerTag"]), 200)
+
+    def test_writers_without_a_token_share_a_limit(self):
+        with mock.patch.object(storage, "MAX_OPEN", 2), mock.patch.object(storage, "MAX_REPLIES", 1), \
+                mock.patch.object(storage, "MAX_UNCOUNTED", 1):
+            first = self.post(author="a")[1]
+            self.assertEqual([self.post(author=n)[0] for n in ("b", "c")], [201, 429])
+            self.assertEqual(self.post(token="secret")[0], 201)
+            reply = lambda n: self.call(f"/api/comments/{first['id']}/replies", {"text": "t", "author": n})[0]
+            self.assertEqual([reply("a"), reply("d")], [201, 429])
+            approve = lambda n: self.call(f"/api/builds/{self.build}/approvals",
+                                          {"screen": "app/home", "theme": "light", "author": n})[0]
+            self.assertEqual([approve("a"), approve("e")], [200, 429])
+
+    def test_a_listed_approver_counts_only_with_its_token(self):
+        self.store.config["approvers"].append("alice")
+        url = f"/api/builds/{self.build}/approvals"
+        code, raw = self.call(url, {"screen": "app/home", "theme": "light", "author": "alice"})
+        self.assertEqual((code, json.loads(raw)["counts"]), (200, False))
+
+    def test_a_silent_sender_is_dropped(self):
+        self.assertEqual(self.server.RequestHandlerClass.timeout, 30)
 
     def test_the_gate_and_the_export_over_http(self):
         self.assertTrue(json.loads(self.call(f"/api/builds/{self.build}/check")[1])["ok"])

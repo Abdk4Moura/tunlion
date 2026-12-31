@@ -84,6 +84,7 @@
     },
     "state": {
      "type": "string",
+     "pattern": "^[A-Za-z0-9._-]*$",
      "maxLength": 200
     },
     "theme": {

@@ -47,7 +47,7 @@ function layout() {
   const availH = wrap.clientHeight - 8, availW = wrap.clientWidth - 8;
   let h = Math.min(availH - 22, 900);
   let w = h * S.W / S.H;
-  // A desktop, browser or terminal capture: as wide as fits, and scrolled if it is long.
+  // A capture that is not a phone: as wide as fits, and scrolled if it is long.
   if (!S.data.phone) { w = Math.min(availW - 22, S.W); h = w * S.H / S.W; if (h > availH - 22 && S.H < S.W * 1.2) { h = availH - 22; w = h * S.W / S.H; } }
   wrap.classList.toggle("tall", !S.data.phone && h > availH - 22);
   if (w + 22 > availW) { w = availW - 22; h = w * S.H / S.W; }
@@ -769,7 +769,7 @@ function renderStates() {
   more.hidden = S.data.states.length <= PRIMARY.length;
   $("#state-group").hidden = S.data.states.length < 2;
   more.innerHTML = `<option value="">More states</option>` + S.data.states.filter(s => !PRIMARY.includes(s.state))
-    .map((s, i) => `<option value="${s.state}">${esc(s.label)} (${PRIMARY.length + i + 1})</option>`).join("");
+    .map((s, i) => `<option value="${esc(s.state)}">${esc(s.label)} (${PRIMARY.length + i + 1})</option>`).join("");
 }
 function bind() {
   const more = $("#more-states");
@@ -846,7 +846,7 @@ async function loadBuild(id) {
   S.view = view; S.gate = gate; S.build = view.id; BUILD = view.id;
   $("#brand").textContent = view.title; document.title = view.title + " review";
   const have = [...new Set(view.screens.filter(r => r.url).map(r => r.client))];
-  if (!have.includes(S.client)) S.client = have.includes("android") ? "android" : have[0];
+  if (!have.includes(S.client)) S.client = Object.keys(view.clients).find(c => have.includes(c)) || have[0];
   useClient(S.client);
   renderBuildPicker();
 }
@@ -910,7 +910,7 @@ async function main() {
   const [rest, client] = (location.hash.slice(1) || "").split("~");
   const [hashMain, hashBuild] = rest.split("@");
   const [st, sc, th, fr] = (hashMain || "").split("/");
-  S.client = client || "android";
+  S.client = client || "";
   S.theme = th === "dark" ? "dark" : (th === "light" ? "light" : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   document.documentElement.dataset.theme = S.theme;
   bind();

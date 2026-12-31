@@ -78,8 +78,14 @@ def absence(entry, screen):
 
 
 def counts_toward_release(approvers, author):
-    """Whose approval passes the gate. The name "owner" must be proven by a token."""
-    return author["name"] in approvers and (author["name"] != "owner" or author["owner"])
+    """Whose approval passes the gate: a listed name that a token proves."""
+    return author["name"] in approvers and bool(author.get("token"))
+
+
+def room(author, held, limit, what):
+    """What writers without a token may pile up, all of them together: names are free to invent."""
+    if not author.get("token") and held >= limit:
+        raise Problem(f"too many {what} without a token", 429)
 
 
 def counted_approvals(approvals):
@@ -116,6 +122,9 @@ def renamed_keys(table, renames):
         ident, theme = key.rsplit("|", 1)
         out[f"{renames.get(ident, ident)}|{theme}"] = value
     return out
+
+
+MAX_OPEN, MAX_REPLIES, MAX_UNCOUNTED = 1000, 100, 2000
 
 
 def may_change(author, words):
@@ -422,7 +431,8 @@ class Store:
                     rows.append(row)
             return {"id": build["id"], "sha": build["sha"], "branch": build["branch"], "time": build["time"],
                     "title": self.config["title"],
-                    "clients": {c: e.get("presentation", {}) for c, e in build["clients"].items()},
+                    "clients": {c: build["clients"][c].get("presentation", {})  # the expected ones first
+                                for c in self.clients() if c in build["clients"]},
                     "screens": rows, "absent": absent, "counts": self.counts(rows, absent)}
 
     @staticmethod
@@ -463,6 +473,8 @@ class Store:
                 raise Problem("no capture of that screen in this build", 404)
             counts = counts_toward_release(self.config["approvers"], author)
             approvals = self.approvals()
+            if not revoke:
+                room(author, sum(not a["counts"] for a in approvals), MAX_UNCOUNTED, "approvals")
             for c in captures:
                 same = lambda a: (a["screen"], a["theme"], a["h"]) == (screen, c["theme"], c["h"])
                 if revoke:
@@ -526,6 +538,7 @@ class Store:
                     and inside(rect[0] + rect[2], rect[1] + rect[3]))):
                 raise Problem("the spot is outside the capture")
             db = self.comments_db()
+            room(author, sum(not c["owner"] and not c["resolved"] for c in db["comments"]), MAX_OPEN, "open comments")
             db["seq"] += 1
             c = {"id": uuid.uuid4().hex[:12], "n": max([c["n"] for c in db["comments"]], default=0) + 1,
                  "screen": capture["id"], "theme": capture["theme"], "build": build["id"], "h": capture["h"],
@@ -554,6 +567,10 @@ class Store:
                     raise Problem("no such reply", 404)
             if action in ("edit", "delete") and not may_change(author, target):
                 raise Problem("only its author or the owner can change this", 403)
+            if action == "resolve" and not (may_change(author, c) or author["name"] == c["ownerTag"]):
+                raise Problem("only its author, the screen's owner or the owner can resolve this", 403)
+            if action == "reply":
+                room(author, len(c["replies"]), MAX_REPLIES, "replies")
             text = str((data or {}).get("text") or "").strip()
             if action in ("edit", "reply") and not text:
                 raise Problem("empty text")

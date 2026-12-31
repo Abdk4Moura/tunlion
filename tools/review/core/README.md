@@ -37,7 +37,7 @@ still lists and compares. `DATA/brand.svg` replaces the plain mark.
     python3 -m unittest discover -s tests
 
 `DATA/config.json`: `keep` (builds kept), `clients` (expected every build), `approvers`
-(whose approval passes the check, default `["owner"]`), `threshold` (odiff, default 0).
+(whose approval passes the check, default `["owner"]`; each needs a token in `auth.json`), `threshold` (odiff, default 0).
 `DATA/auth.json`: `{"<token>": {"name": "owner", "owner": true}}`. Without Pillow, raster
 comments get no crop file; without odiff, changes are found by bytes and not highlighted.
 
@@ -49,7 +49,11 @@ comments get no crop file; without odiff, changes are found by bytes and not hig
   the pixels first seen for the client count; screens added later need approval. An unapproved
   change stays unapproved in later builds.
 - The check fails on an unapproved screen, a missing capture or an expected client that sent
-  nothing (`--allow-missing` drops the last two). Removed screens are listed, not failed.
+  nothing (`--allow-missing` drops the last two).
+- A screen that was in an earlier build and is gone is unapproved until an approval of its removal
+  (the same call, naming the removed screen). Every screen ever seen is kept in `known.json`.
+- An approval names one theme: the one the approver looked at.
+- A capture may list `formerly`, the ids it had before: comments, approvals and history move to it.
 - A comment follows its screen id and theme: same pixels keep the spot; an anchored element
   carries the pin with it; otherwise the pin keeps its relative position and is marked stale;
   a screen or element that is gone orphans it, saying which.
@@ -58,12 +62,14 @@ comments get no crop file; without odiff, changes are found by bytes and not hig
 
 JSON. Writes need `Content-Type: application/json` and an author: `Authorization: Bearer
 <token>`, or without a token an `author` field (never the owner, never a token holder's name).
+A comment is resolved by its author, by the screen's `owner` name or by the owner. Writers without
+a token share limits on open comments, replies and approvals that do not count.
 
 | | |
 |---|---|
 | `GET /api/builds`, `GET /api/builds/<id>?base=<id>` | builds with counts; one build's screens, against its previous build or `base` |
 | `GET /api/builds/<id>/check?clients=a,b&allow_missing=1` | the release check |
-| `POST`, `DELETE /api/builds/<id>/approvals` `{screen, theme?}` | approve, revoke |
+| `POST`, `DELETE /api/builds/<id>/approvals` `{screen, theme}` | approve, revoke (`theme` may be left out to revoke all) |
 | `GET /api/comments?build=&owner=` | comments, placed in that build |
 | `GET /api/new?since=<seq>&owner=` | changed since a previous reply's `seq` |
 | `POST /api/comments` `{build, screen, theme, x, y, rect?, text}` | pin, in capture pixels |

@@ -43,8 +43,15 @@ class Boundaries(unittest.TestCase):
                     self.assertIn(name.split(".")[0], allowed, f"{path} imports {name}")
 
     def test_the_core_names_no_product(self):
-        for path in PYTHON + WEB + glob.glob(os.path.join(CORE, "schema", "*")) + glob.glob(os.path.join(CORE, "web", "*")):
-            self.assertNotRegex(read(path).lower(), r"tunlion|filament|adapters", path)
+        files = [p for p in glob.glob(os.path.join(CORE, "**", "*"), recursive=True)
+                 if os.path.isfile(p) and not re.search(r"node_modules|__pycache__|package-lock", p)]
+        self.assertGreater(len(files), len(PYTHON + WEB))
+        # Written in two halves, so that this file does not name them either.
+        words = "|".join(a + b for a, b in (("tun", "lion"), ("fila", "ment"), ("adap", "ters"), ("andr", "oid"),
+                                           ("desk", "top"), ("sky", "dive"), ("do", "vm"), ("build", "-1"), ("198", r"\.19")))
+        for path in files:
+            with open(path, errors="ignore") as f:
+                self.assertNotRegex(f.read().lower(), words, path)
 
     def test_each_decision_is_written_once(self):
         for decision, (module, function, words) in DECISIONS.items():
@@ -60,11 +67,6 @@ class Boundaries(unittest.TestCase):
                             found.append((os.path.basename(path), inside[-1][0] if inside else None))
                 self.assertTrue(found, f"the pattern for {decision!r} matches nothing: update this guard")
                 self.assertEqual(set(found), {(module, function)})
-
-    def test_one_place_says_whether_a_crawl_serves_a_commit(self):
-        found = [os.path.basename(p) for p in glob.glob(os.path.join(CORE, "..", "adapters", "**", "*.*"), recursive=True)
-                 if p.endswith((".py", ".sh")) for line in read(p).splitlines() if re.search(r""":android["'}]""", line)]
-        self.assertEqual(found, ["bundle.py"])
 
     def test_the_page_renders_decisions_and_makes_none(self):
         self.assertTrue(WEB)

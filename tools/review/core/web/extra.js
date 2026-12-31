@@ -100,11 +100,11 @@ function renderFocus() {
   $("#focus-title").textContent = `${screenTitle(me)} (${me.short})`;
   $$("#focus-hops button").forEach(b => b.classList.toggle("on", +b.dataset.h === F.hops));
   $$("#focus-theme button").forEach(b => b.classList.toggle("on", b.dataset.t === F.theme));
-  $("#focus-states").innerHTML = S.data.states.map(g => `<button data-st="${g.state}" class="${F.states.has(g.state) ? "on" : ""}">${esc(g.label)}</button>`).join("");
+  $("#focus-states").innerHTML = S.data.states.map(g => `<button data-st="${esc(g.state)}" class="${F.states.has(g.state) ? "on" : ""}">${esc(g.label)}</button>`).join("");
   // Lists for the current phone state.
   const ix = idx[S.state]; const reach = reachableFromHome(ix);
   const unreachable = ix.screens.filter(s => !reach.has(s.id)); const dead = deadEnds(ix);
-  const chip = s => `<button class="chipbtn" data-state="${S.state}" data-id="${esc(s.id)}">${esc(screenTitle(s))} <small>${esc(s.short)}</small></button>`;
+  const chip = s => `<button class="chipbtn" data-state="${esc(S.state)}" data-id="${esc(s.id)}">${esc(screenTitle(s))} <small>${esc(s.short)}</small></button>`;
   $("#focus-lists").innerHTML = `<div><div class="fhead">Unreachable from Home in ${esc(stateGraph(S.state).label)} <span class="count">${unreachable.length}</span></div>
       <p class="fnote">Only reached from another entry (after a join, an invitation) or not by tapping.</p>${unreachable.map(chip).join("") || '<div class="fnone">None</div>'}</div>
     <div><div class="fhead">Dead ends <span class="count">${dead.length}</span></div><p class="fnote">No tap here opens or changes anything (Back aside).</p>${dead.map(chip).join("") || '<div class="fnone">None</div>'}</div>`;
@@ -152,7 +152,7 @@ function renderSearch() {
   const res = searchScreens($("#focus-search").value);
   const box = $("#focus-results");
   box.hidden = !res.length;
-  box.innerHTML = res.map(([st, s], i) => `<button data-state="${st}" data-id="${esc(s.id)}" class="${i === 0 ? "on" : ""}">${esc(screenTitle(s))} <small>${esc(s.short)}</small></button>`).join("");
+  box.innerHTML = res.map(([st, s], i) => `<button data-state="${esc(st)}" data-id="${esc(s.id)}" class="${i === 0 ? "on" : ""}">${esc(screenTitle(s))} <small>${esc(s.short)}</small></button>`).join("");
   $$("button", box).forEach(b => b.addEventListener("mousedown", e => { e.preventDefault(); pickSearch(b); }));
 }
 function pickSearch(b) { if (!b) return; $("#focus-results").hidden = true; $("#focus-search").value = ""; $("#focus-search").blur(); refocus(b.dataset.state, b.dataset.id); }
@@ -210,9 +210,10 @@ async function showDiffRow(r) {
   $("#diff-view").innerHTML = pane("Before: " + esc(r.before ? r.before.build : D.base), before) + pane("After: " + esc(BUILD), after) +
     `<div class="dpane"><div class="fhead">Difference <span class="count" id="diff-pct"></span></div><canvas id="diff-canvas"></canvas>
       ${after ? `<button class="ghost" id="diff-open">Open this screen</button>` : ""}
-      ${r.unapproved ? `<button class="primary" id="diff-approve">Approve this screen</button>` : ""}</div>`;
+      ${r.approved === false ? `<button class="primary" id="diff-approve">Approve ${esc(r.theme)}</button>`
+        : r.unapproved ? `<p>Another theme of this screen is not approved: switch the theme to see it.</p>` : ""}</div>`;
   if (after) $("#diff-open").addEventListener("click", () => { closeDiff(); jumpAnywhere(r.id); });
-  if (r.unapproved) $("#diff-approve").addEventListener("click", () => approve(r.id));
+  if (r.approved === false) $("#diff-approve").addEventListener("click", () => approve(r.id, r.theme));
   const cv = $("#diff-canvas");
   if (!before || !after) { cv.remove(); $("#diff-pct").textContent = r.status; return; }
   const [A, B] = await Promise.all([img(before), img(after)]);
