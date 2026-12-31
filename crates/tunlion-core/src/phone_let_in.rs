@@ -2,7 +2,8 @@
 //! what its button does. The plans for your own devices are the desktop's
 //! (`cli/src/let_in.rs`); what only the phone words is here. Pure.
 
-use crate::let_in::{self, OwnJoin, KEY_LENGTHS};
+use crate::api_types::length_secs;
+use crate::let_in::{self, OwnJoin, INVITE_DEFAULT_LENGTH, INVITE_LENGTHS, KEY_LENGTHS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum LetInPath {
@@ -30,7 +31,7 @@ pub struct LetInForm {
 pub enum LetInAction {
     /// Make a code on this phone for one of your devices.
     OwnCode,
-    /// Make a code on this phone for a person; 0 seconds is until midnight.
+    /// Make a code on this phone for a person, whose access ends `seconds` on.
     PersonCode { seconds: u64 },
     /// A command for a computer: the phone cannot make this.
     Command { command: String },
@@ -44,16 +45,23 @@ pub struct LetInPlan {
     pub action: Option<LetInAction>,
 }
 
-/// How long a person's code can be used, as (label, seconds; 0 is until midnight).
-const CODE_LENGTHS: [(&str, u64); 4] = [("1 hour", 3_600), ("Today", 0), ("7 days", 604_800), ("30 days", 2_592_000)];
-
 /// The lengths a path offers, as labels.
 #[uniffi::export]
 pub fn let_in_lengths(path: LetInPath) -> Vec<String> {
     match path {
         LetInPath::Nobody => KEY_LENGTHS.iter().map(|(l, _)| l.to_string()).collect(),
-        LetInPath::Person => CODE_LENGTHS.iter().map(|(l, _)| l.to_string()).collect(),
+        LetInPath::Person => INVITE_LENGTHS.iter().map(|(l, _)| l.to_string()).collect(),
         LetInPath::OwnDevice | LetInPath::Later => Vec::new(),
+    }
+}
+
+/// The length a path picks first, an index into [`let_in_lengths`].
+#[uniffi::export]
+pub fn let_in_default_length(path: LetInPath) -> u32 {
+    match path {
+        LetInPath::Nobody => 2,
+        LetInPath::Person => INVITE_DEFAULT_LENGTH as u32,
+        LetInPath::OwnDevice | LetInPath::Later => 0,
     }
 }
 
@@ -99,10 +107,13 @@ pub fn let_in_plan(form: LetInForm) -> LetInPlan {
             "tunlion add --for person",
         ),
         LetInPath::Person => {
-            let (label, seconds) = *CODE_LENGTHS.get(form.length as usize).unwrap_or(&CODE_LENGTHS[0]);
-            let works = if seconds == 0 { "until midnight tonight".to_string() } else { format!("for {label}") };
+            // The shared lengths and words; a phone's code is an invitation, so
+            // the access runs from now and the code lasts as long.
+            let len = if (form.length as usize) < INVITE_LENGTHS.len() { form.length as usize } else { INVITE_DEFAULT_LENGTH };
+            let Some(seconds) = length_secs(INVITE_LENGTHS[len].1) else { return plan("Pick how long.", None) };
+            let gets = let_in::invite_gets(1, len as i32, "this phone");
             plan(
-                format!("Whoever uses this code can send files to this phone, nothing more. The code works {works}."),
+                format!("Whoever uses this code can {gets} from now, nothing more. The code can be used for that long."),
                 Some(LetInAction::PersonCode { seconds }),
             )
         }
@@ -160,12 +171,23 @@ mod tests {
     }
 
     #[test]
-    fn a_persons_code_sends_files_for_the_chosen_time() {
-        let p = let_in_plan(LetInForm { length: 2, ..form(LetInPath::Person) });
-        assert_eq!(p.action, Some(LetInAction::PersonCode { seconds: 604_800 }));
-        assert_eq!(p.line, "Whoever uses this code can send files to this phone, nothing more. The code works for 7 days.");
-        let p = let_in_plan(LetInForm { length: 1, ..form(LetInPath::Person) });
-        assert_eq!(p.line, "Whoever uses this code can send files to this phone, nothing more. The code works until midnight tonight.");
+    fn a_persons_code_offers_the_shared_lengths_and_the_access_ends_when_picked() {
+        assert_eq!(let_in_lengths(LetInPath::Person), INVITE_LENGTHS.map(|(l, _)| l.to_string()));
+        assert_eq!(let_in_default_length(LetInPath::Person) as usize, INVITE_DEFAULT_LENGTH);
+        for (i, (_, expires)) in INVITE_LENGTHS.iter().enumerate() {
+            let p = let_in_plan(LetInForm { length: i as u32, ..form(LetInPath::Person) });
+            let Some(LetInAction::PersonCode { seconds }) = p.action else { panic!("{p:?}") };
+            assert_eq!(Some(seconds), length_secs(expires));
+            // The invitation the phone mints ends then, and access ends with it
+            // (recv/enrollment.rs: access_end = the invitation's end).
+            let request = crate::join_codes::JoinCodeRequest {
+                length_secs: Some(seconds), name: None, capabilities: Vec::new(), reuse: None, confirm_remote_authority: false,
+            };
+            let request = crate::join_codes::policy_request(crate::join_codes::JoinCodeKind::Person, &request, "me".into()).unwrap();
+            assert_eq!(filament_peerloop::invitation::preview_request(&request, 1_000).unwrap().expires, 1_000 + seconds);
+        }
+        let p = let_in_plan(LetInForm { length: 3, ..form(LetInPath::Person) });
+        assert_eq!(p.line, "Whoever uses this code can use this phone for files, for 1 week from now, nothing more. The code can be used for that long.");
         let p = let_in_plan(LetInForm { can_invite: false, ..form(LetInPath::Person) });
         assert_eq!(command(&p), "tunlion add --for person");
     }
@@ -177,7 +199,6 @@ mod tests {
         assert_eq!(p.action, Some(LetInAction::Requests));
         assert!(p.line.starts_with("1 request is waiting."), "{}", p.line);
         assert!(let_in_plan(LetInForm { waiting: 2, ..form(LetInPath::Later) }).line.starts_with("2 requests are waiting."));
-        assert_eq!(let_in_lengths(LetInPath::Person), ["1 hour", "Today", "7 days", "30 days"]);
         assert_eq!(let_in_lengths(LetInPath::Nobody), KEY_LENGTHS.map(|(l, _)| l.to_string()));
     }
 }

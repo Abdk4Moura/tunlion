@@ -632,6 +632,17 @@ pub fn approve_with(verb: Asked, target_is_here: bool, owner_answers: bool) -> O
     min_rank(verb, AnswerFrom::TargetOwner).map(|r| ApproveWith::OwnerProof { min_rank: r.max(1) })
 }
 
+/// How the device reading a request may decline it: its own key when it is the
+/// target, else owner proof of any rank when the target's owner answers for it
+/// here, else `None`. A decline needs no rank and no verb ([`may_approve`]'s
+/// note): only the signer must be the target or its owner.
+pub fn decline_with(target_is_here: bool, owner_answers: bool) -> Option<ApproveWith> {
+    if target_is_here {
+        return Some(ApproveWith::DeviceKey);
+    }
+    owner_answers.then_some(ApproveWith::OwnerProof { min_rank: 1 })
+}
+
 /// What a held request is, from the signed objects held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestState {

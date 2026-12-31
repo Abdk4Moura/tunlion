@@ -126,10 +126,11 @@ internal fun NetworksScreen(core: TunlionCore, status: CoreStatus, busy: Boolean
             list.forEachIndexed { i, n ->
                 if (i > 0) Hairline()
                 val link = linkWords(core, n.router)
-                SettingRow(n.cidr, detail = "Through ${n.router}" + (link?.let { " · $it" } ?: ""), trailing = {
+                SettingRow(n.cidr, detail = n.refusal ?: ("Through ${n.router}" + (link?.let { " · $it" } ?: "")), trailing = {
                     when (n.state) {
                         CoreNetworkState.IN_USE -> Text("Connected", style = TlType.small, color = tl.ok)
                         CoreNetworkState.GRANTED -> Text("Granted", style = TlType.small, color = tl.sub)
+                        CoreNetworkState.REFUSED -> Text("Not installed", style = TlType.small, color = tl.warnText)
                         CoreNetworkState.ASKED -> Text("Asked", style = TlType.small, color = tl.sub)
                         CoreNetworkState.NOT_GRANTED -> QuietLink("Ask owner") {
                             scope.launch {

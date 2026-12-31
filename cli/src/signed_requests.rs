@@ -18,8 +18,8 @@
 //! request's hash (a hex prefix of at least 8 digits).
 
 use anyhow::Result;
-use filament_peerloop::access_store::{approval_order, hash_id, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
-use tunlion_access::requests::{ApproveWith, Asked, CredKind, RequestState, SKEW};
+use filament_peerloop::access_store::{approval_order, hash_id, listed_requests as shown, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
+use tunlion_access::requests::{ApproveWith, Asked, CredKind, RequestState};
 use tunlion_objects::{DeviceKey, Grant, Hash, Object, Prefix};
 use tunlion_owner_proof::OwnerVerifier;
 
@@ -60,24 +60,6 @@ pub(crate) async fn file_route_ask(router: DeviceKey, prefix: Prefix, wants: Opt
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let signed = crate::owner_sign::sign_as_device(&mut ps, route_request(me, router, prefix, wants, now_utc_secs())).await?;
     Ok(signed.hash())
-}
-
-/// The rows `tunlion requests` lists here (the listing rule,
-/// docs/requests-contract.md section 4): every request whose target is this
-/// device or one of the owner's devices (the owner answers from anywhere)
-/// while it is pending; and every request this device asked (`mine`, its
-/// waiting line) until `expires_at + SKEW` in any status, and for as long as
-/// it is accepted. Pure over the rows.
-pub(crate) fn shown(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
-    rows.into_iter()
-        .filter(|r| {
-            if r.mine {
-                matches!(r.state, RequestState::Accepted { .. }) || now <= r.expires_at.saturating_add(SKEW.max(0) as u64)
-            } else {
-                r.state == RequestState::Pending && (r.target_is_here || r.target_owner_enrolled)
-            }
-        })
-        .collect()
 }
 
 /// The listed rows still waiting for an answer: what `approve` and `deny`
@@ -323,7 +305,7 @@ pub(crate) async fn deny(id: &str, json: bool, yes: bool) -> Result<()> {
     let name = |d: &DeviceKey| name_of(d, &me);
     let words = ask_words(&name(&row.asker), &name(&row.target), &row.held.verb);
     let answer = Object::Answer { request: row.hash, scope: None };
-    if row.mine || row.target_is_here {
+    if row.mine || row.decline_with == Some(ApproveWith::DeviceKey) {
         let signed = crate::owner_sign::sign_as_device(&mut ps, answer).await?;
         let what = if row.mine { "withdrawn" } else { "declined" };
         return report(what, &words, "", &signed.hash(), json);
@@ -612,7 +594,7 @@ mod tests {
         if std::env::var_os("TUNLION_BLESS").is_some() {
             std::fs::write(&fixture, &doc).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(&fixture).unwrap_or_default(), doc, "rerun with TUNLION_BLESS=1 to write {}", fixture.display());
+        assert_eq!(tunlion_source_scan::read_to_string(&fixture).unwrap_or_default(), doc, "rerun with TUNLION_BLESS=1 to write {}", fixture.display());
     }
 
     /// A2: who approves comes from the row (`approve_with`), never from the
@@ -621,7 +603,7 @@ mod tests {
     #[test]
     fn no_client_code_here_decides_who_approves() {
         let src = tunlion_source_scan::source!("signed_requests.rs");
-        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let src = tunlion_source_scan::production(&src);
         for l in src.lines().filter(|l| l.contains("target_is_here")) {
             for n in ["is_route", "Asked::Route", "is_exit", "Asked::Use"] {
                 assert!(!l.contains(n), "who approves is decided here again: {l}");
@@ -634,7 +616,7 @@ mod tests {
     #[test]
     fn the_listing_has_one_ago() {
         let src = tunlion_source_scan::source!("signed_requests.rs");
-        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let src = tunlion_source_scan::production(&src);
         assert!(!src.contains("fn ago("), "a second `ago`");
         assert!(src.contains("requests_report::ago("));
     }
@@ -656,7 +638,7 @@ mod tests {
         let exit = rows.iter().find(|r| r.hash == m.exit).expect("the asker's withdrawn ask is listed");
         assert_eq!(exit.state, RequestState::Withdrawn);
         assert!(exit.mine);
-        let expired = exit.expires_at + SKEW as u64 + 1;
+        let expired = exit.expires_at + tunlion_access::requests::SKEW as u64 + 1;
         assert!(phone_rows(&m, expired).iter().all(|r| r.hash != m.exit), "listed past expires_at + SKEW");
         // This device (not the asker) lists another's request only while pending.
         assert!(m.rows(now).iter().all(|r| r.hash != m.exit), "a withdrawn request of another device is listed");

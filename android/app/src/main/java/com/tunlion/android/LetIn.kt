@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.semantics
 import uniffi.tunlion_core.LetInAction
 import uniffi.tunlion_core.LetInForm
 import uniffi.tunlion_core.LetInPath
+import uniffi.tunlion_core.letInDefaultLength
 import uniffi.tunlion_core.letInLengths
 import uniffi.tunlion_core.letInPlan
 
@@ -58,7 +59,7 @@ internal fun LetInPathScreen(core: TunlionCore, path: LetInPath, onCode: (CoreIn
     var group by rememberSaveable { mutableStateOf("") }
     var temporary by rememberSaveable { mutableStateOf(false) }
     var many by rememberSaveable { mutableStateOf(false) }
-    var length by rememberSaveable { mutableIntStateOf(if (path == LetInPath.NOBODY) 2 else 0) }
+    var length by rememberSaveable { mutableIntStateOf(letInDefaultLength(path).toInt()) }
     var waiting by remember { mutableIntStateOf(0) }
     LaunchedEffect(path) { if (path == LetInPath.LATER) waiting = core.phoneRequests().count { it.askerKind != "your device" } }
     val lengths = remember(path) { letInLengths(path).mapIndexed { i, label -> i to label } }

@@ -1138,7 +1138,7 @@ async fn run_redeem(
                                 let self_key = ident.public_key_bytes();
                                 let sign = |m: &[u8]| -> Result<[u8; 64], String> { Ok(ident.sign(m)) };
                                 let verbs: Vec<_> = caps.iter().filter_map(|c| filament_peerloop::access_gate::verb_of_request(c)).collect();
-                                let until = filament_id::now_secs() + 24 * 3600;
+                                let until = filament_id::now_secs() + crate::let_in::PERSON_PAIR_SECS;
                                 filament_peerloop::access_gate::introduce_in(&mut ps, self_key, &sign, pcert.device_pub, until, &verbs)
                                     .map_err(|e| CoreError::Io(format!("record the pairing in the access store: {e}")))?;
                                 expires = until;

@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
     answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
-    approve_with as request_approve_with, one_touch_order, route as request_route, state as request_state,
+    approve_with as request_approve_with, decline_with as request_decline_with, one_touch_order, route as request_route, state as request_state,
     target_ui as request_target_ui, AnswerFrom, ApproveWith, Asked, AskerKind, AtHand, CredKind as AtHandKind, HeldAnswer,
     HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
@@ -2235,6 +2235,9 @@ pub struct RequestRow {
     /// `target_is_here` and `target_owner_enrolled`); `None`: it cannot. The
     /// one answer every client renders: none re-decides it from the verb.
     pub approve_with: Option<ApproveWith>,
+    /// How this device may decline it (`requests::decline_with`, the same
+    /// two facts); `None`: it cannot.
+    pub decline_with: Option<ApproveWith>,
     /// This device signed the request: the asker's side.
     pub mine: bool,
     /// The asker already holds this verb on the target until then
@@ -2294,6 +2297,7 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                     r.target == *local_device,
                     engine.owner_enrolled(&r.held.target),
                 ),
+                decline_with: request_decline_with(r.target == *local_device, engine.owner_enrolled(&r.held.target)),
                 owner_key_here: engine.owner_enrolled(&r.held.target)
                     && owner_key_held_here(store, &engine, local_device),
                 mine: r.held.asker == local_id,
@@ -2324,6 +2328,25 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
         .collect();
     rows.sort_by(|a, b| (a.held.at, a.hash).cmp(&(b.held.at, b.hash)));
     rows
+}
+
+/// The rows `tunlion requests` and the phone list here (the listing rule,
+/// docs/requests-contract.md section 4): every request whose target is this
+/// device or one of the owner's devices (the owner answers from anywhere)
+/// while it is pending; and every request this device asked (`mine`, its
+/// waiting line) until `expires_at + SKEW` in any status, and for as long as
+/// it is accepted. Pure over the rows.
+pub fn listed_requests(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
+    let skew = tunlion_access::requests::SKEW.max(0) as u64;
+    rows.into_iter()
+        .filter(|r| {
+            if r.mine {
+                matches!(r.state, RequestState::Accepted { .. }) || now <= r.expires_at.saturating_add(skew)
+            } else {
+                r.state == RequestState::Pending && (r.target_is_here || r.target_owner_enrolled)
+            }
+        })
+        .collect()
 }
 
 /// The owner credentials at hand on `local_device` that sign an approval of

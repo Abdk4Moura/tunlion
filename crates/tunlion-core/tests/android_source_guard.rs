@@ -116,6 +116,10 @@ const ONE_HOME: &[(&str, &[&str])] = &[
     ("can join group {g} with this key", &["cli/src/let_in.rs"]),
     ("The code works once, for 10 minutes", &["cli/src/let_in.rs"]),
     ("No, keep off", &["crates/tunlion-core/src/phone_net.rs"]),
+    // A person's lengths, the phone's included.
+    ("\"1 week\"", &["cli/src/let_in.rs"]),
+    // Which requests are listed.
+    ("r.target_is_here || r.target_owner_enrolled", &["crates/filament-peerloop/src/access_store.rs"]),
 ];
 
 #[test]
@@ -148,7 +152,7 @@ fn shared_wording_has_one_home() {
 fn the_phone_reads_who_approves_from_the_core() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/phone_net.rs");
     let source = tunlion_source_scan::read(&root);
-    let shipped = source.split("#[cfg(test)]").next().unwrap_or_default();
+    let shipped = tunlion_source_scan::production(&source);
     for l in shipped.lines().filter(|l| !is_comment(l) && l.contains("target_is_here")) {
         for n in ["Asked::Route", "Asked::Use", "is_exit", "is_route"] {
             assert!(!l.contains(n), "who approves is decided again: {l}");

@@ -205,10 +205,11 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     var joined by remember { mutableStateOf<CoreDevice?>(null) }
     var expired by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf<CoreInviteEnd.Asking?>(null) }
-    var length by remember { mutableStateOf(CODE_LENGTHS.firstOrNull { it.second == chosenLength } ?: CODE_LENGTHS[0]) }
+    var length by remember { mutableStateOf(CODE_LENGTHS[0]) }
+    // A length picked on the page before (the core's) is passed as it is; this list is only the one offered here.
     LaunchedEffect(attempt, length) {
         invite = null; failure = null; joined = null; expired = false; asking = null
-        when (val r = core.invite(kind, length.second)) {
+        when (val r = core.invite(kind, chosenLength ?: length.second)) {
             is CoreInviteResult.Made -> {
                 invite = r.invite
                 // One of my devices asks once (its name and key); the answer is the person's, below.

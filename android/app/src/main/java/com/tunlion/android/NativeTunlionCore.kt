@@ -679,7 +679,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 uniffi.tunlion_core.PhoneNetworkState.GRANTED -> CoreNetworkState.GRANTED
                 uniffi.tunlion_core.PhoneNetworkState.ASKED -> CoreNetworkState.ASKED
                 uniffi.tunlion_core.PhoneNetworkState.NOT_GRANTED -> CoreNetworkState.NOT_GRANTED
-            })
+                uniffi.tunlion_core.PhoneNetworkState.REFUSED -> CoreNetworkState.REFUSED
+            }, it.refusal)
         } } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { emptyList() }
     }

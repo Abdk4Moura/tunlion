@@ -7,8 +7,9 @@ use std::path::Path;
 
 use filament_peerloop::access_gate;
 use filament_peerloop::access_store::{
-    grant_rows, hash_id, now_utc_secs, parse_device_id, request_rows, PersistentAccessStore, RequestRow,
+    grant_rows, hash_id, listed_requests, now_utc_secs, parse_device_id, request_rows, PersistentAccessStore, RequestRow,
 };
+use filament_peerloop::mesh::route::{connected_prefixes, decide_route, RouteFacts, RouteRefusal};
 use filament_peerloop::owner_words::{grantee_words, offset_minutes, sentence, Names};
 use filament_peerloop::request_words::{ask_words, exit_consequence, route_request};
 use tunlion_access::requests::{ApproveWith, Asked, RequestState};
@@ -95,10 +96,13 @@ pub enum PhoneNetworkState {
     /// Asked; the owner has not answered.
     Asked,
     NotGranted,
+    /// Granted, and this phone will not install it: `refusal` says why.
+    Refused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PhoneNetwork {
+    pub refusal: Option<String>,
     pub router_key: String,
     pub router: String,
     pub cidr: String,
@@ -142,18 +146,14 @@ pub struct PhoneRouterPage {
 pub(crate) struct Claim {
     pub(crate) key: DeviceKey,
     pub(crate) forwards: bool,
-    pub(crate) networks: Vec<String>,
+    /// (prefix, interface).
+    pub(crate) networks: Vec<(String, String)>,
     pub(crate) installed: Vec<String>,
 }
 
 fn prefix(cidr: &str) -> Option<Prefix> {
     let (address, len) = cidr.trim().split_once('/')?;
     Prefix::new(address.parse().ok()?, len.parse().ok()?)
-}
-
-/// A default route is the exit node, never a network.
-fn is_default_route(cidr: &str) -> bool {
-    cidr.trim().ends_with("/0")
 }
 
 /// The engine's `L3State` reply as the claims it lists. Pure.
@@ -174,7 +174,7 @@ pub(crate) fn claims_from_reply(line: &str) -> Vec<Claim> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|n| n["cidr"].as_str().map(str::to_string))
+                    .filter_map(|n| Some((n["cidr"].as_str()?.to_string(), n["iface"].as_str().unwrap_or("").to_string())))
                     .collect(),
                 installed: texts(&c["installed"]),
             })
@@ -208,11 +208,11 @@ impl Here {
         request_rows(self.ps.store(), &self.me, self.ps.local_state(), self.now)
     }
 
-    /// The waiting asks this phone may answer (`tunlion requests`' list, less its own).
+    /// The waiting asks this phone may answer: `tunlion requests`' list, less its own.
     fn waiting(&self) -> Vec<RequestRow> {
-        self.rows()
+        listed_requests(self.rows(), self.now)
             .into_iter()
-            .filter(|r| r.state == RequestState::Pending && !r.mine && (r.target_is_here || r.target_owner_enrolled))
+            .filter(|r| r.state == RequestState::Pending && !r.mine)
             .collect()
     }
 
@@ -250,18 +250,11 @@ fn chip_ready(dir: &Path) -> Result<bool, CoreError> {
     Ok(owner_key::status(dir)?.state == OwnerKeyState::Ready)
 }
 
-/// Whether this phone answers with its own device key: the core's
-/// `RequestRow::approve_with` (the use of this phone itself; a route is only
-/// ever the owner's, REQ-ROUTER). Never re-decided from the verb here.
-fn own_access(r: &RequestRow) -> bool {
-    r.approve_with == Some(ApproveWith::DeviceKey)
-}
-
-/// Whether this phone can approve `r` now: with its own key, or as the owner
-/// when the chip key (rank 2, so an exit too) is ready. From the core's
-/// `approve_with`.
-fn can_approve(r: &RequestRow, ready: bool) -> bool {
-    match r.approve_with {
+/// Whether this phone can sign an answer the core says takes `with`
+/// (`RequestRow::approve_with` or `decline_with`): its own key always, owner
+/// proof when the chip key (rank 2, so an exit too) is ready.
+fn can_sign(with: Option<ApproveWith>, ready: bool) -> bool {
+    match with {
         Some(ApproveWith::DeviceKey) => true,
         Some(ApproveWith::OwnerProof { .. }) => ready,
         None => false,
@@ -291,7 +284,7 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                     Some(PhoneLength { value, label, sentence })
                 })
                 .collect();
-            let approves = can_approve(&r, ready);
+            let approves = can_sign(r.approve_with, ready);
             Some(PhoneRequest {
                 id: hash_id(&r.hash),
                 kind,
@@ -304,7 +297,7 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                 lengths,
                 default_length: api::accept_window(r.wants.as_deref()),
                 can_approve: approves,
-                can_decline: ready || r.target_is_here,
+                can_decline: can_sign(r.decline_with, ready),
                 cannot_line: (!approves).then(|| NEEDS_KEY.to_string()),
             })
         })
@@ -369,10 +362,8 @@ pub(crate) fn answer_request(
         (None, format!("Decline: {words}"), None)
     };
     let answer = Object::Answer { request: row.hash, scope };
-    // As `tunlion requests`: this device's own access, and a decline of an ask
-    // about it, are its device key's; everything else is owner proof.
-    let device_answers = own_access(&row) || (!approve && row.target_is_here);
-    let signed = if device_answers {
+    let with = if approve { row.approve_with } else { row.decline_with };
+    let signed = if with == Some(ApproveWith::DeviceKey) {
         sign_as_device(dir, here.me, answer)?
     } else {
         if !chip_ready(dir)? {
@@ -414,24 +405,27 @@ fn asked(rows: &[RequestRow], router: &DeviceKey, cidr: &str) -> bool {
     })
 }
 
-pub(crate) fn networks(dir: &Path, claims: &[Claim]) -> Result<Vec<PhoneNetwork>, CoreError> {
+/// What this phone's route decision (`decide_route`, over the networks it is
+/// `connected` to) says of each network its routers offer.
+pub(crate) fn networks(dir: &Path, claims: &[Claim], connected: &[tunlion_access::Prefix]) -> Result<Vec<PhoneNetwork>, CoreError> {
     let here = here(dir)?;
     let rows = here.rows();
     let name = here.name(dir);
     let mut out = Vec::new();
-    for c in claims.iter().filter(|c| c.forwards && c.key != here.me) {
-        for cidr in c.networks.iter().filter(|n| !is_default_route(n)) {
-            let installed = c.installed.iter().any(|i| access_gate::parse_prefix(i) == access_gate::parse_prefix(cidr));
-            let state = if installed {
-                PhoneNetworkState::InUse
-            } else if access_gate::route_rank_in(here.ps.store(), here.ps.local_state(), &here.me, &c.key, cidr, here.now) > 0 {
-                PhoneNetworkState::Granted
-            } else if asked(&rows, &c.key, cidr) {
-                PhoneNetworkState::Asked
-            } else {
-                PhoneNetworkState::NotGranted
+    for c in claims.iter().filter(|c| c.key != here.me) {
+        for offer in api::route_offers(&c.networks, c.forwards).into_iter().filter(|o| !o.exit) {
+            let cidr = offer.cidr;
+            let router = name(&c.key);
+            let installed = c.installed.iter().any(|i| access_gate::parse_prefix(i) == access_gate::parse_prefix(&cidr));
+            let rank = access_gate::route_rank_in(here.ps.store(), here.ps.local_state(), &here.me, &c.key, &cidr, here.now);
+            let (state, refusal) = match decide_route(&cidr, &RouteFacts { rank, connected }) {
+                _ if installed => (PhoneNetworkState::InUse, None),
+                Ok(_) => (PhoneNetworkState::Granted, None),
+                Err(RouteRefusal::NotGranted) if asked(&rows, &c.key, &cidr) => (PhoneNetworkState::Asked, None),
+                Err(RouteRefusal::NotGranted) => (PhoneNetworkState::NotGranted, None),
+                Err(why) => (PhoneNetworkState::Refused, Some(why.words(&cidr, &router))),
             };
-            out.push(PhoneNetwork { router_key: hex::encode(c.key), router: name(&c.key), cidr: cidr.clone(), state });
+            out.push(PhoneNetwork { router_key: hex::encode(c.key), router, cidr, state, refusal });
         }
     }
     out.sort_by(|a, b| (&a.router, &a.cidr).cmp(&(&b.router, &b.cidr)));
@@ -443,9 +437,12 @@ pub(crate) fn router_page(dir: &Path, router_key: &str, claims: &[Claim]) -> Res
     let here = here(dir)?;
     let name = here.name(dir);
     let claim = claims.iter().find(|c| c.key == router);
-    let mut networks: Vec<PhoneRouterNetwork> = claim
-        .map(|c| c.networks.iter().filter(|n| !is_default_route(n)).map(|n| PhoneRouterNetwork { cidr: n.clone(), users: Vec::new() }).collect())
-        .unwrap_or_default();
+    let offers = claim.map(|c| api::route_offers(&c.networks, c.forwards)).unwrap_or_default();
+    let mut networks: Vec<PhoneRouterNetwork> = offers
+        .iter()
+        .filter(|o| !o.exit)
+        .map(|o| PhoneRouterNetwork { cidr: o.cidr.clone(), users: Vec::new() })
+        .collect();
     let mut exit_users: Vec<PhoneRouterUser> = Vec::new();
     for r in grant_rows(here.ps.store(), Some(&here.me), here.ps.local_state(), here.now) {
         let GrantVerb::Route(p) = &r.grant.verb else { continue };
@@ -471,21 +468,14 @@ pub(crate) fn router_page(dir: &Path, router_key: &str, claims: &[Claim]) -> Res
         }
     }
     let router_name = name(&router);
-    let mut choices: Vec<PhoneGrantChoice> = networks
+    let choices = offers
         .iter()
-        .map(|n| PhoneGrantChoice {
-            verb: format!("route:{}", n.cidr),
-            label: format!("Use {router_name}'s network {}", n.cidr),
-            buttons: buttons(false),
+        .map(|o| PhoneGrantChoice {
+            verb: format!("route:{}", o.cidr),
+            label: api::route_offer_words(&router_name, o),
+            buttons: buttons(o.exit),
         })
         .collect();
-    if claim.is_some_and(|c| c.forwards) {
-        choices.push(PhoneGrantChoice {
-            verb: "route:0.0.0.0/0".into(),
-            label: format!("Use {router_name} as exit node"),
-            buttons: buttons(true),
-        });
-    }
     Ok(PhoneRouterPage {
         choices,
         key: router_key.to_string(),
@@ -522,7 +512,7 @@ impl Core {
     }
 
     pub fn phone_networks(&self) -> Result<Vec<PhoneNetwork>, CoreError> {
-        networks(self.config_dir(), &self.claims())
+        networks(self.config_dir(), &self.claims(), &connected_prefixes())
     }
 
     pub fn phone_router_page(&self, router_key: &str) -> Result<PhoneRouterPage, CoreError> {
@@ -591,13 +581,13 @@ mod tests {
             vec![Claim {
                 key: self.studio,
                 forwards: true,
-                networks: vec!["192.168.1.0/24".into(), "10.40.0.0/16".into()],
+                networks: vec![("192.168.1.0/24".into(), "eth0".into()), ("10.40.0.0/16".into(), String::new())],
                 installed: installed.iter().map(|s| s.to_string()).collect(),
             }]
         }
 
         fn state(&self, claims: &[Claim], cidr: &str) -> PhoneNetworkState {
-            networks(self.d(), claims).unwrap().into_iter().find(|n| n.cidr == cidr).unwrap().state
+            networks(self.d(), claims, &[]).unwrap().into_iter().find(|n| n.cidr == cidr).unwrap().state
         }
 
         fn grant(&self, grantee: DeviceKey, cidr: &str) -> OwnerActionRequest {
@@ -626,7 +616,7 @@ mod tests {
         .to_string();
         assert_eq!(
             claims_from_reply(&line),
-            vec![Claim { key: [0x21; 32], forwards: true, networks: vec!["10.0.0.0/8".into()], installed: vec!["10.0.0.0/8".into()] }]
+            vec![Claim { key: [0x21; 32], forwards: true, networks: vec![("10.0.0.0/8".into(), "eth0".into())], installed: vec!["10.0.0.0/8".into()] }]
         );
         assert!(claims_from_reply("not json").is_empty());
     }
@@ -707,7 +697,24 @@ mod tests {
         m.sign(&m.grant(m.me, "192.168.1.0/24"));
         assert_eq!(m.state(&claims, "192.168.1.0/24"), PhoneNetworkState::Granted);
         assert_eq!(m.state(&m.claim(&["192.168.1.0/24"]), "192.168.1.0/24"), PhoneNetworkState::InUse);
-        assert_eq!(networks(m.d(), &claims).unwrap()[0].router, "studio");
+        assert_eq!(networks(m.d(), &claims, &[]).unwrap()[0].router, "studio");
+    }
+
+    #[test]
+    fn a_granted_network_this_phone_is_already_on_says_why_it_is_not_installed() {
+        let m = mesh(true);
+        m.sign(&m.grant(m.me, "192.168.1.0/24"));
+        let on = [access_gate::parse_prefix("192.168.1.0/24").unwrap()];
+        let n = networks(m.d(), &m.claim(&[]), &on).unwrap().into_iter().find(|n| n.cidr == "192.168.1.0/24").unwrap();
+        assert_eq!(n.state, PhoneNetworkState::Refused);
+        assert!(n.refusal.as_deref().unwrap().contains("a network this device is on"), "{:?}", n.refusal);
+    }
+
+    #[test]
+    fn an_ask_about_this_phone_is_declined_with_its_own_key() {
+        assert!(can_sign(tunlion_access::requests::decline_with(true, false), false));
+        assert!(!can_sign(tunlion_access::requests::decline_with(false, true), false));
+        assert!(!can_sign(tunlion_access::requests::decline_with(false, false), true));
     }
 
     #[test]
@@ -742,14 +749,14 @@ mod tests {
     fn default_routes_are_the_exit_choice_never_a_network_to_use() {
         let m = mesh(true);
         let mut claims = m.claim(&[]);
-        claims[0].networks.extend(["0.0.0.0/0".into(), "::/0".into()]);
-        assert!(networks(m.d(), &claims).unwrap().iter().all(|n| !n.cidr.ends_with("/0")));
+        claims[0].networks.extend([("0.0.0.0/0".into(), String::new()), ("::/0".into(), String::new())]);
+        assert!(networks(m.d(), &claims, &[]).unwrap().iter().all(|n| !n.cidr.ends_with("/0")));
         let page = router_page(m.d(), &hex::encode(m.studio), &claims).unwrap();
         assert_eq!(page.networks.len(), 2);
         let choices: Vec<_> = page.choices.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             choices,
-            ["Use studio's network 192.168.1.0/24", "Use studio's network 10.40.0.0/16", "Use studio as exit node"]
+            ["Use studio's network 192.168.1.0/24 (eth0)", "Use studio's network 10.40.0.0/16", "Use studio as exit node"]
         );
         for c in &page.choices {
             let mut req = m.grant(m.laptop, "192.168.1.0/24");

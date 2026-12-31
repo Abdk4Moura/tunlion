@@ -14,9 +14,11 @@ data class CorePhoneRequest(
     val canApprove: Boolean, val canDecline: Boolean, val cannotLine: String?,
 )
 
-enum class CoreNetworkState { IN_USE, GRANTED, ASKED, NOT_GRANTED }
+enum class CoreNetworkState { IN_USE, GRANTED, ASKED, NOT_GRANTED, REFUSED }
 
-data class CorePhoneNetwork(val routerKey: String, val router: String, val cidr: String, val state: CoreNetworkState)
+data class CorePhoneNetwork(val routerKey: String, val router: String, val cidr: String, val state: CoreNetworkState,
+    /** Why this phone will not install it, in the core's words. */
+    val refusal: String? = null)
 
 data class CoreRouterUser(val who: String, val grantId: String)
 
