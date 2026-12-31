@@ -1,0 +1,189 @@
+//! One decision, one function: guards that fail when a second copy appears
+//! in a client (the desktop window, popover and tray, the CLI, the phone's
+//! core).
+//!
+//! - Which name `rules`/`groups --json` call a device the window addresses by
+//!   its key name: only access_ui::rules_name asks the common rule
+//!   (`access::rules_name`); every page goes through it.
+//! - Which tunlion a window or popover runs: only which_cli::command_exe
+//!   reads the tray's choice from state.json.
+//! - Who may approve a request: the core's `approve_with`, carried on the
+//!   row; no client reads `target_is_here` but the places listed here.
+//!
+//! Every file is read whole (recursively, `cli/src/dispatch/` included)
+//! through `tunlion_source_scan`, with only its real test modules cut
+//! (`production`): a test-gated `use` or fn early in a file does not hide
+//! the rest of it.
+
+/// The shipped code under `scopes`: production text (test modules cut, line
+/// numbers kept) of every Rust file that is not a test file.
+fn shipped(scopes: &[&str]) -> Vec<(String, String)> {
+    tunlion_source_scan::workspace_sources(scopes)
+        .into_iter()
+        .filter(|(f, _)| !f.ends_with("_tests.rs") && !f.ends_with("/tests.rs") && !f.contains("/tests/") && !f.contains("/target"))
+        .map(|(f, t)| (f, tunlion_source_scan::production_keeping_lines(&t)))
+        .collect()
+}
+
+/// Every client: the desktop (all of it), the CLI, the phone's core.
+const CLIENTS: &[&str] = &["desktop", "cli/src", "crates/tunlion-core/src"];
+
+fn calls(files: &[(String, String)], needles: &[&str]) -> Vec<String> {
+    let mut hits = vec![];
+    for (f, text) in files {
+        for (i, l) in text.lines().enumerate() {
+            let code = l.split("//").next().unwrap_or_default();
+            if needles.iter().any(|n| code.contains(n)) {
+                hits.push(format!("{f}:{}", i + 1));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn only_rules_name_meets_a_device_row_with_the_rules() {
+    let files = shipped(&["desktop/popover/src"]);
+    let hits = calls(&files, &["ax::rules_name(", "access::rules_name("]);
+    assert_eq!(hits.len(), 1, "one place asks how the rules name a device: {hits:?}");
+    assert!(hits[0].starts_with("desktop/popover/src/access_ui.rs:"), "{hits:?}");
+    // And one asks the other way, which device the rules' name is.
+    let back = calls(&files, &["ax::device_of_rules_name(", "access::device_of_rules_name("]);
+    assert_eq!(back.len(), 1, "one place asks which device a rules name is: {back:?}");
+    assert!(back[0].starts_with("desktop/popover/src/access_ui.rs:"), "{back:?}");
+    // Nothing outside desktop/common walks the rules' device list itself.
+    let all = shipped(&["desktop/popover/src", "desktop/tray/src"]);
+    let walks = calls(&all, &["access.devices.iter()", "access.devices.first(", "access.devices.get("]);
+    assert!(walks.is_empty(), "the rules' devices are met only in access::rules_name / device_of_rules_name: {walks:?}");
+}
+
+#[test]
+fn only_command_exe_reads_the_trays_choice_of_tunlion() {
+    let files = shipped(&["desktop"]);
+    let hits = calls(&files, &["shared.cli"]);
+    assert_eq!(hits.len(), 1, "one place reads which tunlion the tray chose: {hits:?}");
+    assert!(hits[0].starts_with("desktop/common/src/which_cli.rs:"), "{hits:?}");
+}
+
+/// Every client line that reads `target_is_here`, and why it may. Who may
+/// approve a request is the core's (`requests::approve_with`, carried as the
+/// row's `approve_with`); a client that reads `target_is_here` to decide it
+/// again, on one line or over several (`let route = matches!(..); if !route
+/// && r.target_is_here`), is a reader not listed here.
+const TARGET_READERS: &[(&str, &str, &str)] = &[
+    ("cli/src/api_types.rs", "pub target_is_here: bool,", "the row's field"),
+    ("desktop/popover/src/window_model.rs", "pub target_is_here: bool,", "the row's field, as the window keeps it"),
+    ("desktop/popover/src/window_model.rs", "target_is_here: r.target_is_here,", "copied from the CLI's row"),
+    ("desktop/common/src/request_ux.rs", "pub fn on(target: &str, target_is_here: bool, here: &str) -> String {", "display: \"on this device\""),
+    ("desktop/common/src/request_ux.rs", "if target_is_here { here.to_lowercase_first() } else { shown(target) }", "display: \"on this device\""),
+    ("desktop/popover/src/lib.rs", "let on = ux::on(&q.target, q.target_is_here, here);", "display, through ux::on"),
+    ("desktop/tray/src/notice.rs", "let on = if q.target_is_here { HERE.to_lowercase_first() } else { ux::shown(&q.target) };", "display"),
+    ("cli/src/signed_requests.rs", "target_is_here: r.target == *me,", "the CLI builds the row"),
+    ("cli/src/signed_requests.rs", "let held = match (row.target_is_here, row.held.verb.verb()) {", "an approval's end words: the engine's hold, read only on the target"),
+];
+
+/// The client lines that read `target_is_here` and are not listed.
+fn unlisted_target_readers(files: &[(String, String)]) -> Vec<String> {
+    let mut hits = vec![];
+    for (f, text) in files {
+        for (i, l) in text.lines().enumerate() {
+            let code = l.split("//").next().unwrap_or_default().trim();
+            if !code.contains("target_is_here") {
+                continue;
+            }
+            if !TARGET_READERS.iter().any(|(file, line, _)| file == f && *line == code) {
+                hits.push(format!("{f}:{}: {code}", i + 1));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn no_client_decides_who_approves_a_request() {
+    let files = shipped(CLIENTS);
+    let hits = unlisted_target_readers(&files);
+    assert!(hits.is_empty(), "who approves is decided again outside approve_with (or a new reader of target_is_here): {hits:#?}");
+    // Each listed reader is still there: a stale entry would let a copy back
+    // in under its words.
+    for (file, line, why) in TARGET_READERS {
+        let text = &files.iter().find(|(f, _)| f == file).unwrap_or_else(|| panic!("{file} ({why}) is not scanned")).1;
+        assert!(text.lines().any(|l| l.split("//").next().unwrap_or_default().trim() == *line), "{file} no longer has `{line}` ({why}): drop it from TARGET_READERS");
+    }
+    // The card's rule is one function, in the file every client compiles.
+    let defs = calls(&files, &["fn card_here("]);
+    let outside: Vec<_> = defs.iter().filter(|h| !h.starts_with("cli/src/api_types.rs:")).collect();
+    for h in &outside {
+        let (f, line) = h.rsplit_once(':').unwrap();
+        let text = &files.iter().find(|(n, _)| n == f).unwrap().1;
+        let body: String = text.lines().skip(line.parse::<usize>().unwrap()).take(4).collect();
+        assert!(body.contains("api_types::card_here"), "{h} decides the card itself: {body}");
+    }
+}
+
+/// The revert arm: the copies the old line-pair check let through are caught,
+/// wherever they sit in a file (after a test-gated `use`, in dispatch/).
+#[test]
+fn a_reintroduced_approver_copy_is_caught() {
+    // A test-gated `use` early in the file (built in pieces: this file cuts
+    // nothing at the gate itself).
+    let early_gate = ["#[cfg(", "test)]\nuse std::fmt;\n\nfn page() {}\n"].concat();
+    for (f, copy) in [
+        ("desktop/popover/src/model.rs", "    let route = matches!(r.held.verb, Asked::Route(_));\n    if !route && r.target_is_here {\n"),
+        ("cli/src/dispatch/requests_view.rs", "    let device_key = q.target_is_here\n        && q.capability != \"route\";\n"),
+        ("crates/tunlion-core/src/phone_net.rs", "    can_approve: r.target_is_here,\n"),
+    ] {
+        let text = tunlion_source_scan::production_keeping_lines(&format!("{early_gate}fn decide() {{\n{copy}}}\n"));
+        let hits = unlisted_target_readers(&[(f.to_string(), text)]);
+        assert_eq!(hits.len(), 1, "{f}: {copy}");
+    }
+}
+
+/// Which name a printed command calls a device by is the CLI's resolver's
+/// (`devices --json` `commandName`, `device_names::command_name_in`): the
+/// window prints it and decides nothing about it.
+#[test]
+fn the_window_prints_the_clis_command_name() {
+    let files = shipped(&["desktop/popover/src"]);
+    let defs = calls(&files, &["fn command_name("]);
+    assert_eq!(defs.len(), 1, "{defs:?}");
+    let (f, line) = defs[0].rsplit_once(':').unwrap();
+    assert_eq!(f, "desktop/popover/src/window_model.rs");
+    let text = &files.iter().find(|(n, _)| n == f).unwrap().1;
+    let def = text.lines().nth(line.parse::<usize>().unwrap() - 1).unwrap();
+    assert!(def.contains("(&self)"), "it reads the row, never the other rows: {def}");
+    let body: String = text.lines().skip(line.parse::<usize>().unwrap()).take(3).collect();
+    assert!(body.contains("self.command"), "{body}");
+}
+
+/// "A link to an ask pins it on its asker's page" is one function (pin_ask):
+/// the start, a reopen and Details all call it.
+#[test]
+fn one_function_pins_an_ask() {
+    // window.rs's renders states (headless screenshots of fixtures, after
+    // the window's own code) set what they draw directly.
+    let files: Vec<(String, String)> = shipped(&["desktop/popover/src"])
+        .into_iter()
+        .map(|(f, t)| {
+            let cut = if f.ends_with("/window.rs") { t.find("\n#[cfg(feature = \"renders\")]").map_or(t.as_str(), |i| &t[..i]).to_string() } else { t };
+            (f, cut)
+        })
+        .collect();
+    let pins = calls(&files, &["pinned = Some("]);
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    assert!(pins[0].starts_with("desktop/popover/src/window.rs:"), "{pins:?}");
+    let callers = calls(&files, &["pin_ask(&c,", "pin_ask(c,"]);
+    assert_eq!(callers.len(), 3, "the start, a link, Details: {callers:?}");
+}
+
+/// A person's access lengths and the one the CLI gives when none is picked
+/// live in the CLI's let_in.rs (its `OUTSIDER_PAIR_LIFETIME` reads them): no
+/// other client file keeps a copy of either.
+#[test]
+fn the_persons_default_length_is_the_clis() {
+    let files: Vec<(String, String)> = shipped(CLIENTS).into_iter().filter(|(f, _)| f != "cli/src/let_in.rs").collect();
+    let copies = calls(&files, &["const INVITE_LENGTHS", "const INVITE_DEFAULT_LENGTH", "\"24h\")]"]);
+    assert!(copies.is_empty(), "{copies:?}");
+    let cli = tunlion_source_scan::workspace_read("cli/src/pair_cmd.rs");
+    assert!(cli.contains("OUTSIDER_PAIR_LIFETIME: u64 = crate::let_in::PERSON_PAIR_SECS"), "the CLI's default is let_in's");
+}
