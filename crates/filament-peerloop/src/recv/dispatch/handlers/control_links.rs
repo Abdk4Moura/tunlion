@@ -836,19 +836,24 @@ pub(in crate::recv::dispatch) fn gossip_carries_new_state(
     }
 }
 
-/// Whether to send `msg` to `pid`: a fingerprint this end already sent the
-/// link, unasked for, since the peer last said anything is not sent again
-/// (two store changes, or a change and an answered apply, pushed the same
-/// fingerprint twice and spent the peer's rate limit on repeats). Anything
+/// Whether to send `msg` to `pid` on its transport `transport_id`: a
+/// fingerprint this end already sent the link on that transport, unasked
+/// for, since the peer last said anything is not sent again (two store
+/// changes, or a change and an answered apply, pushed the same fingerprint
+/// twice and spent the peer's rate limit on repeats). A new transport of the
+/// same sid is a link the peer has heard nothing on: what went on the old one
+/// may have reached a peer that could not yet take it (gossip is heard only
+/// from a proven key, and a moved link proves again), so it goes. Anything
 /// else goes, and is recorded. `heard_from` clears a link's entry. Pure.
 pub(in crate::recv::dispatch) fn gossip_worth_sending(
-    sent_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    sent_fp: &mut HashMap<String, (u64, tunlion_objects::Hash)>,
     pid: &str,
+    transport_id: u64,
     msg: &Value,
 ) -> bool {
     match crate::access_store::GossipMsg::from_json(msg) {
         Some(crate::access_store::GossipMsg::Fingerprint { fp, want_fp: false, .. }) => {
-            sent_fp.insert(pid.to_string(), fp) != Some(fp)
+            sent_fp.insert(pid.to_string(), (transport_id, fp)) != Some((transport_id, fp))
         }
         _ => true,
     }
@@ -1422,12 +1427,14 @@ mod gossip_owed_tests {
             GossipMsg::Fingerprint { root: [0; 32], fp: [b; 32], count: 1, history_head: None, want_fp }.to_json()
         };
         let mut sent = HashMap::new();
-        assert!(gossip_worth_sending(&mut sent, "p", &fp(1, false)));
-        assert!(!gossip_worth_sending(&mut sent, "p", &fp(1, false)), "a repeat");
-        assert!(gossip_worth_sending(&mut sent, "q", &fp(1, false)), "per link");
-        assert!(gossip_worth_sending(&mut sent, "p", &fp(1, true)), "an ask always goes");
-        assert!(gossip_worth_sending(&mut sent, "p", &fp(2, false)), "a change goes");
+        assert!(gossip_worth_sending(&mut sent, "p", 1, &fp(1, false)));
+        assert!(!gossip_worth_sending(&mut sent, "p", 1, &fp(1, false)), "a repeat");
+        assert!(gossip_worth_sending(&mut sent, "q", 1, &fp(1, false)), "per link");
+        assert!(gossip_worth_sending(&mut sent, "p", 1, &fp(1, true)), "an ask always goes");
+        assert!(gossip_worth_sending(&mut sent, "p", 1, &fp(2, false)), "a change goes");
         sent.remove("p");
-        assert!(gossip_worth_sending(&mut sent, "p", &fp(2, false)), "the peer spoke: again");
+        assert!(gossip_worth_sending(&mut sent, "p", 1, &fp(2, false)), "the peer spoke: again");
+        assert!(gossip_worth_sending(&mut sent, "p", 2, &fp(2, false)), "a new transport of the link: again");
+        assert!(!gossip_worth_sending(&mut sent, "p", 2, &fp(2, false)), "a repeat on it");
     }
 }

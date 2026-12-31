@@ -1582,17 +1582,21 @@ async fn send_authkey_reply(
 
 /// The one way this loop sends control messages it built off the loop. An
 /// access-gossip message is sent only when worth sending (no repeat of an
-/// unasked fingerprint the link has not answered), and each one sent owes the
-/// link a reply past the rate limit.
+/// unasked fingerprint the link has not answered on the transport it goes
+/// on), and each one sent owes the link a reply past the rate limit. A link
+/// with no transport is sent nothing, and nothing is recorded for it.
 fn spawn_send_controls(
     conn: &Conn,
-    gossip_sent_fp: &mut HashMap<String, tunlion_objects::Hash>,
+    gossip_sent_fp: &mut HashMap<String, (u64, tunlion_objects::Hash)>,
     gossip_owed: &mut HashMap<String, u32>,
     messages: Vec<(String, Value)>,
 ) {
     for (pid, msg) in messages {
+        let Some((transport_id, t)) = conn.links.get(&pid).and_then(|l| Some((l.transport_id, l.transport.clone()?))) else {
+            continue;
+        };
         if msg["type"].as_str().is_some_and(|t| t.starts_with("obj-gossip")) {
-            if !crate::recv::dispatch::handlers::gossip_worth_sending(gossip_sent_fp, &pid, &msg) {
+            if !crate::recv::dispatch::handlers::gossip_worth_sending(gossip_sent_fp, &pid, transport_id, &msg) {
                 continue;
             }
             crate::recv::dispatch::handlers::note_gossip_sent(gossip_owed, &pid);
@@ -1600,11 +1604,9 @@ fn spawn_send_controls(
         if let Some(line) = crate::access_store::gossip_trace_line("send", &pid, &msg) {
             conn.log.debug(&line);
         }
-        if let Some(t) = conn.transport_of(&pid) {
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(5), t.send_control(&msg)).await;
-            });
-        }
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), t.send_control(&msg)).await;
+        });
     }
 }
 
@@ -2034,3 +2036,85 @@ pub(in crate::recv::dispatch) fn say_route_news(log: &dyn LogSink, who: &str, ne
     }
 }
 
+
+#[cfg(test)]
+mod gossip_link_instance_tests {
+    use super::*;
+
+    /// A transport that only carries.
+    struct Carrier;
+
+    #[async_trait::async_trait]
+    impl filament_transport::net::Transport for Carrier {
+        async fn send_control(&self, _msg: &Value) -> Result<()> {
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1024
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// fleet-automesh setup, 2026-12-31: the owner sent its fingerprint on
+    /// a member's WebRTC link, and the link moved to direct QUIC under the
+    /// same sid. The member, still proving the new path, dropped what came
+    /// meanwhile (gossip is heard only from a proven key). Once both ends
+    /// were proven, the owner's hello on the new transport carried the same
+    /// fingerprint and was suppressed as a repeat on that sid, the member's
+    /// own unanswered one likewise, and the owner's grants never reached the
+    /// member. A fingerprint not repeated is one not repeated on the same
+    /// link instance (sid and transport): a new transport is a link the peer
+    /// has heard nothing on.
+    #[tokio::test]
+    async fn a_fingerprint_goes_again_on_the_transport_that_replaced_its_links() {
+        let (sio, _far) = filament_signal::Client::loopback().await.expect("loopback client");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
+        let mut conn = Conn::for_command(
+            filament_transport::TransportContext::default(),
+            "http://127.0.0.1:9",
+            sio,
+            tx,
+            "zz-me".to_string(),
+            false,
+            None,
+            false,
+            false,
+            Arc::new(crate::host::NoLog),
+            host.clone(),
+        );
+        let mut link = crate::shell_gate::link_fixture::link(host, Some([0x42u8; 32]), None);
+        link.transport = Some(Arc::new(Carrier));
+        conn.links.insert("sid-b".into(), link);
+        let fp = crate::access_store::GossipMsg::Fingerprint { root: [0; 32], fp: [1; 32], count: 1, history_head: None, want_fp: false }
+            .to_json();
+        let (mut sent_fp, mut owed) = (HashMap::new(), HashMap::new());
+        let sent = |owed: &HashMap<String, u32>| owed.get("sid-b").copied().unwrap_or(0);
+
+        spawn_send_controls(&conn, &mut sent_fp, &mut owed, vec![("sid-b".to_string(), fp.clone())]);
+        assert_eq!(sent(&owed), 1, "premise: the fingerprint went");
+        spawn_send_controls(&conn, &mut sent_fp, &mut owed, vec![("sid-b".to_string(), fp.clone())]);
+        assert_eq!(sent(&owed), 1, "premise: a repeat on the same link is not sent");
+
+        // The link moves to a new transport (a direct upgrade), same sid.
+        let l = conn.links.get_mut("sid-b").expect("link");
+        l.transport = Some(Arc::new(Carrier));
+        l.transport_id = crate::conn::next_transport_id();
+        spawn_send_controls(&conn, &mut sent_fp, &mut owed, vec![("sid-b".to_string(), fp.clone())]);
+        assert_eq!(sent(&owed), 2, "the hello on the new transport was suppressed as a repeat of the old one");
+        spawn_send_controls(&conn, &mut sent_fp, &mut owed, vec![("sid-b".to_string(), fp)]);
+        assert_eq!(sent(&owed), 2, "and is itself not repeated on that transport");
+    }
+}
