@@ -747,25 +747,18 @@ impl Core {
         }
     }
 
-    /// Open the native window on `route` (a deep link). One window: an open
-    /// one is closed and opened again on the new route.
+    /// Open the native window on `route` (a deep link). One window: a live
+    /// one is brought to the front on the new route, never closed (it may
+    /// hold a code in progress, a sheet, a page); none, or one that ended,
+    /// is started.
     fn open_window(&mut self, route: &str) {
         let exe = common::popover_exe();
         if !exe.is_file() {
             log(&format!("no window at {}", exe.display()));
             return;
         }
-        if let Some(mut w) = self.window.take() {
-            let _ = w.kill();
-            let _ = w.wait();
-            clear_code_busy();
-        }
-        let mut c = std::process::Command::new(exe);
-        common::no_window(&mut c);
-        c.args(window_args(route, self.snap.me.as_deref()));
-        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            Ok(child) => self.window = Some(child),
-            Err(e) => log(&format!("could not open the native window: {e}")),
+        if let Err(e) = open_or_focus(&mut self.window, &exe, &window_args(route, self.snap.me.as_deref()), route) {
+            log(&format!("could not open the native window: {e}"));
         }
     }
 
@@ -1111,6 +1104,29 @@ fn clear_code_busy() {
     }
 }
 
+/// The one decision on opening the window: a live window process (in
+/// `slot`) is asked to come to the front on `route`
+/// ([`common::WINDOW_ROUTE_REQUEST`]); none, or one that has ended, is
+/// replaced by a new one started as `exe ARGS`. True when it focused.
+pub fn open_or_focus(slot: &mut Option<Child>, exe: &Path, args: &[String], route: &str) -> std::io::Result<bool> {
+    if let Some(w) = slot.as_mut()
+        && matches!(w.try_wait(), Ok(None))
+    {
+        common::write_atomic(&common::state_file(common::WINDOW_ROUTE_REQUEST), route.as_bytes())?;
+        return Ok(true);
+    }
+    if slot.take().is_some() {
+        clear_code_busy();
+    }
+    // A request left for a window that is gone is not the new one's.
+    let _ = std::fs::remove_file(common::state_file(common::WINDOW_ROUTE_REQUEST));
+    let mut c = std::process::Command::new(exe);
+    common::no_window(&mut c);
+    c.args(args);
+    *slot = Some(c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+    Ok(false)
+}
+
 /// What the tray says when its window process ended: nothing for a window
 /// that closed normally; else that it stopped, and the panic it noted when
 /// there is one. Pure.
@@ -1223,6 +1239,44 @@ mod tests {
             window_ended_line(false, Some("index out of bounds at popover/src/window.rs:1400\n")).unwrap(),
             "It stopped after an error (index out of bounds at popover/src/window.rs:1400). Open it again from the menu."
         );
+    }
+
+    /// Opening the window while it runs brings that same window (the same
+    /// process, with whatever it holds) to the front on the new route; it
+    /// is never killed and started again.
+    #[cfg(unix)]
+    #[test]
+    fn opening_again_focuses_the_live_window_on_the_route() {
+        use super::open_or_focus;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tl-tray-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: this test alone reads the state directory.
+        unsafe { std::env::set_var("TUNLION_DESKTOP_STATE", &dir) };
+        let exe = dir.join("window");
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut slot = None;
+        assert!(!open_or_focus(&mut slot, &exe, &[], "").unwrap(), "none running: started");
+        let first = slot.as_ref().unwrap().id();
+        assert!(open_or_focus(&mut slot, &exe, &[], "device=dovm").unwrap(), "running: focused");
+        assert_eq!(slot.as_mut().unwrap().try_wait().unwrap(), None, "the window still runs");
+        assert_eq!(slot.as_ref().unwrap().id(), first, "the same window, not a new one");
+        let req = tunlion_desktop_common::state_file(tunlion_desktop_common::WINDOW_ROUTE_REQUEST);
+        assert_eq!(std::fs::read_to_string(&req).unwrap(), "device=dovm", "asked to show the route");
+        // One that ended is started again, and an old request is not its.
+        let mut w = slot.take().unwrap();
+        let _ = w.kill();
+        let _ = w.wait();
+        slot = Some(w);
+        assert!(!open_or_focus(&mut slot, &exe, &[], "").unwrap());
+        assert_ne!(slot.as_ref().unwrap().id(), first);
+        assert!(!req.exists());
+        let mut w = slot.take().unwrap();
+        let _ = w.kill();
+        let _ = w.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::{popover_args, ui_dir, view_request};

@@ -16,7 +16,8 @@
 #      Foreground.
 #   2. The login item follows the app: a LaunchAgent left pointing at another
 #      copy is rewritten, on that start, to run this copy's tray helper.
-#   3. `open tunlion.app` again with the window open: still exactly one.
+#   3. `open tunlion.app` again with the window open: still exactly one, and
+#      the same window process (brought to the front, not started again).
 #   4. After the window closes: no Foreground tunlion app, and the tray runs.
 #   5. The instrument: the window run from the tray's helper (the layout
 #      before this check existed) must show as a Foreground app of the
@@ -133,7 +134,11 @@ echo "| login item | $recorded |" >> "$summary"
 # 3. Opened again while the window is open.
 open "$app"
 sleep 5
-echo "== 3. opened again: window pid $(window_pid "$app") (was $wpid)"
+again=$(window_pid "$app")
+echo "== 3. opened again: window pid $again (was $wpid)"
+# The same window comes to the front: never closed and started again (it
+# may hold a code in progress).
+[ -z "$wpid" ] || [ "$again" = "$wpid" ] || bad "3: opening again replaced the window (pid $wpid -> ${again:-none})"
 n=$(foreground | grep -c . || true)
 foreground
 [ "$n" -eq 1 ] || bad "3: $n Foreground tunlion apps after a second open, want exactly 1"

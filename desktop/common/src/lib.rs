@@ -705,6 +705,11 @@ pub const START_REQUEST: &str = "start.request";
 /// one line: `login on|off`. The tray applies it.
 pub const TRAY_SET_REQUEST: &str = "tray-set.request";
 
+/// The tray asks its running window to come to the front, on the deep link
+/// this file holds (one line: `device=studio`, `requests`, `code`, or
+/// empty), instead of closing it and starting another.
+pub const WINDOW_ROUTE_REQUEST: &str = "window-route.request";
+
 /// The installer and the test scripts ask the tray to quit the whole app by
 /// creating this.
 pub const QUIT_REQUEST: &str = "quit.request";

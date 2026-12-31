@@ -3094,6 +3094,45 @@ pub fn route(r: &str) -> (String, Option<i32>) {
     }
 }
 
+/// The window opened again on `link`: to the front, on that page (an ask
+/// pinned on its asker's page, Let someone in for `code`, as at the
+/// start), and as it was for no link. What it holds (a sheet, a code in progress)
+/// stays.
+fn reopen(c: &Ctx, link: &str) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let _ = ui.show();
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|w| {
+            w.set_minimized(false);
+            w.focus_window();
+        });
+    }
+    if link.is_empty() {
+        return;
+    }
+    let (sel, ask) = route(link);
+    // Let someone in (and Make a code): its page as at the start, unless a
+    // code is in progress there, which stays as it is.
+    if sel == "letin" {
+        if c.st.borrow().code.is_some() {
+            c.select("letin");
+        } else {
+            open_letin(c, (link == "code").then_some(0));
+        }
+        return;
+    }
+    c.select(&sel);
+    if let Some(k) = ask {
+        let peer = card_rows(&c.st.borrow()).into_iter().find(|a| a.id == k).map(|a| a.peer.to_string());
+        if let Some(p) = peer.filter(|p| c.st.borrow().device(p).is_some()) {
+            c.select(&p);
+            c.st.borrow_mut().pinned = Some(k);
+            render(&ui, &c.st.borrow());
+        }
+    }
+}
+
 /// Open the window and run until it closes, on `route` (a deep link).
 /// With TUNLION_POPOVER_TIMING set (benchmarks), the first frame and the
 /// first data are timed as for the popover.
@@ -3142,6 +3181,19 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         }
     };
     start_poll(true);
+    // Opened again (the menu, the Dock, a link): the tray asks this window
+    // to come to the front on the route, and never closes it.
+    {
+        let c = c.clone();
+        let t = Rc::new(slint::Timer::default());
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
+            let p = common::state_file(common::WINDOW_ROUTE_REQUEST);
+            let Ok(link) = std::fs::read_to_string(&p) else { return };
+            let _ = std::fs::remove_file(&p);
+            reopen(&c, link.trim());
+        });
+        crate::keep(t);
+    }
     {
         use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
         let (t, painted) = (timing.clone(), std::cell::Cell::new(false));
