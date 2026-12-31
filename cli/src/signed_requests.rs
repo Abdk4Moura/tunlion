@@ -20,6 +20,7 @@
 use anyhow::Result;
 use filament_peerloop::access_store::{approval_order, hash_id, listed_requests as shown, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
 use tunlion_access::requests::{ApproveWith, Asked, CredKind, RequestState};
+use filament_peerloop::request_words::OWNER_APPROVES_ONLY;
 use tunlion_objects::{DeviceKey, Grant, Hash, Object, Prefix};
 use tunlion_owner_proof::OwnerVerifier;
 
@@ -285,7 +286,7 @@ pub(crate) async fn approve(id: &str, duration: Option<&str>, json: bool, yes: b
         return Err(err(ExitKind::Usage, "this device asked it: the owner approves it, here or from any of their devices"));
     }
     let Some(with) = row.approve_with else {
-        return Err(err(ExitKind::Denied, "only the owner approves this, with owner proof: approve it on one of the owner's devices"));
+        return Err(err(ExitKind::Denied, OWNER_APPROVES_ONLY));
     };
     let until = picked_end(duration, row.wants.as_deref(), now, today_end(now)).map_err(|e| err(ExitKind::Usage, e))?;
     let grant = grant_of(&ps, &row.hash)?;

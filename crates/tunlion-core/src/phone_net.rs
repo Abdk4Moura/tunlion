@@ -11,7 +11,7 @@ use filament_peerloop::access_store::{
 };
 use filament_peerloop::mesh::route::{connected_prefixes, decide_route, RouteFacts, RouteRefusal};
 use filament_peerloop::owner_words::{grantee_words, offset_minutes, sentence, Names};
-use filament_peerloop::request_words::{ask_words, exit_consequence, route_request};
+use filament_peerloop::request_words::{ask_words, exit_consequence, route_request, OWNER_APPROVES_ONLY, OWNER_DECLINES_ONLY};
 use tunlion_access::requests::{ApproveWith, Asked, RequestState};
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Object, Prefix, PublicKey, Signed, Target};
 
@@ -253,14 +253,15 @@ fn chip_ready(dir: &Path) -> Result<bool, CoreError> {
     Ok(owner_key::status(dir)?.state == OwnerKeyState::Ready)
 }
 
-/// Whether this phone can sign an answer the core says takes `with`
-/// (`RequestRow::approve_with` or `decline_with`): its own key always, owner
-/// proof when the chip key (rank 2, so an exit too) is ready.
-fn can_sign(with: Option<ApproveWith>, ready: bool) -> bool {
+/// Why this phone may not sign an answer the core says takes `with`
+/// (`RequestRow::approve_with` or `decline_with`), or `None` when it may: its
+/// own key always, owner proof when the chip key (rank 2, so an exit too) is
+/// `ready`, and nothing when the core gives no way.
+fn sign_refusal(with: Option<ApproveWith>, approve: bool, ready: bool) -> Option<&'static str> {
     match with {
-        Some(ApproveWith::DeviceKey) => true,
-        Some(ApproveWith::OwnerProof { .. }) => ready,
-        None => false,
+        Some(ApproveWith::DeviceKey) => None,
+        Some(ApproveWith::OwnerProof { .. }) => (!ready).then_some(NEEDS_KEY),
+        None => Some(if approve { OWNER_APPROVES_ONLY } else { OWNER_DECLINES_ONLY }),
     }
 }
 
@@ -287,7 +288,7 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                     Some(PhoneLength { value, label, sentence })
                 })
                 .collect();
-            let approves = can_sign(r.approve_with, ready);
+            let refused = sign_refusal(r.approve_with, true, ready);
             Some(PhoneRequest {
                 id: hash_id(&r.hash),
                 kind,
@@ -299,9 +300,9 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                 asker_kind: r.asker_kind.word().replace('_', " "),
                 lengths,
                 default_length: api::accept_window(r.wants.as_deref()),
-                can_approve: approves,
-                can_decline: can_sign(r.decline_with, ready),
-                cannot_line: (!approves).then(|| NEEDS_KEY.to_string()),
+                can_approve: refused.is_none(),
+                can_decline: sign_refusal(r.decline_with, false, ready).is_none(),
+                cannot_line: refused.map(str::to_string),
             })
         })
         .collect();
@@ -366,12 +367,13 @@ pub(crate) fn answer_request(
     };
     let answer = Object::Answer { request: row.hash, scope };
     let with = if approve { row.approve_with } else { row.decline_with };
+    // Refused before anything is signed, whichever key would have.
+    if let Some(why) = sign_refusal(with, approve, chip_ready(dir)?) {
+        return Err(CoreError::Refused(why.into()));
+    }
     let signed = if with == Some(ApproveWith::DeviceKey) {
         sign_as_device(dir, here.me, answer)?
     } else {
-        if !chip_ready(dir)? {
-            return Err(CoreError::Refused(NEEDS_KEY.into()));
-        }
         let prompt = OwnerPrompt { title, detail: String::new(), subtitle: String::new() };
         owner_key::sign_owner_object(dir, answer, signer, prompt)?
     };
@@ -714,10 +716,13 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_about_this_phone_is_declined_with_its_own_key() {
-        assert!(can_sign(tunlion_access::requests::decline_with(true, false), false));
-        assert!(!can_sign(tunlion_access::requests::decline_with(false, true), false));
-        assert!(!can_sign(tunlion_access::requests::decline_with(false, false), true));
+    fn an_answer_the_core_gives_no_way_is_refused_for_that_reason_and_never_signed() {
+        use tunlion_access::requests::decline_with;
+        assert_eq!(sign_refusal(None, true, true), Some(OWNER_APPROVES_ONLY));
+        assert_eq!(sign_refusal(None, false, false), Some(OWNER_DECLINES_ONLY));
+        assert_eq!(sign_refusal(decline_with(false, true), false, false), Some(NEEDS_KEY));
+        // An ask about this phone is declined with its own key.
+        assert_eq!(sign_refusal(decline_with(true, false), false, false), None);
     }
 
     #[test]

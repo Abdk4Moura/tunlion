@@ -102,10 +102,10 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
 internal fun ExitNodeRow(
     current: String?,
     refusal: String?,
-    choices: List<String>,
+    choices: List<CoreExitRow>, picked: String,
     refused: List<CoreExitRefusal>,
     busy: Boolean,
-    onChoose: (String?) -> Unit,
+    onChoose: (String) -> Unit,
 ) {
     val tl = LocalTl.current
     var open by rememberSaveable { mutableStateOf(false) }
@@ -122,13 +122,12 @@ internal fun ExitNodeRow(
                 BarButton(Icons.Outlined.Close, "Close exit node choices") { open = false }
             }
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                val options: List<Pair<String?, String>> = listOf(null to "Off") + choices.map { name -> name to name }
-                options.forEach { (value, label) ->
+                choices.forEach { (value, label) ->
                     Row(Modifier.fillMaxWidth().clickable { open = false; onChoose(value) }
                         .padding(horizontal = Sp.s24, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
                         Text(label, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f))
-                        if (value == current) Icon(Icons.Outlined.Check, "Selected", tint = tl.ok, modifier = Modifier.size(20.dp))
+                        if (value == picked) Icon(Icons.Outlined.Check, "Selected", tint = tl.ok, modifier = Modifier.size(20.dp))
                     }
                 }
                 // Devices the core will not route through: shown, not choosable, with the core's reason.
@@ -139,7 +138,7 @@ internal fun ExitNodeRow(
                             Text(device.name, style = TlType.body, color = tl.sub)
                             Text(device.reason, style = TlType.small, color = tl.sub)
                         }
-                        if (device.name == current) Icon(Icons.Outlined.Check, "Selected, not in use", tint = tl.sub, modifier = Modifier.size(20.dp))
+                        if (device.name == picked) Icon(Icons.Outlined.Check, "Selected, not in use", tint = tl.sub, modifier = Modifier.size(20.dp))
                     }
                 }
             }

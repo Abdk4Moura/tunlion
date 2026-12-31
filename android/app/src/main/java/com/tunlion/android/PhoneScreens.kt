@@ -110,7 +110,7 @@ private fun linkWords(core: TunlionCore, name: String): String? {
 
 /** The networks other devices share, and the exit node. This phone shares none of its own. */
 @Composable
-internal fun NetworksScreen(core: TunlionCore, status: CoreStatus, busy: Boolean, onExit: (String?) -> Unit) {
+internal fun NetworksScreen(core: TunlionCore, status: CoreStatus, busy: Boolean, onExit: (String) -> Unit) {
     val tl = LocalTl.current
     val scope = rememberCoroutineScope()
     var networks by remember { mutableStateOf<List<CorePhoneNetwork>?>(null) }
@@ -146,8 +146,9 @@ internal fun NetworksScreen(core: TunlionCore, status: CoreStatus, busy: Boolean
             }
         }
     }
-    ExitNodeRow(status.vpnExitNode, status.vpnExitNodeRefusal, status.vpnExitNodes, status.vpnExitRefused, busy, onExit)
-    if (status.vpnExitNode != null) SecondaryButton("Turn off", enabled = !busy) { onExit(null) }
+    ExitNodeRow(status.vpnExitNode, status.vpnExitNodeRefusal, status.vpnExitRows, status.vpnExitPicked,
+        status.vpnExitRefused, busy, onExit)
+    if (status.vpnExitNode != null) SecondaryButton("Turn off", enabled = !busy) { onExit("none") }
 }
 
 /** A router: what it shares, who may use each, and who sends all traffic through it. */

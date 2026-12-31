@@ -7,7 +7,7 @@ use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Object, Prefix, Targ
 
 #[path = "../../../cli/src/request_words.rs"]
 mod words;
-pub use words::{exit_consequence, exit_warning};
+pub use words::{exit_consequence, exit_warning, OWNER_APPROVES_ONLY, OWNER_DECLINES_ONLY};
 
 /// [`words::ask_words`] for what a signed request asks.
 pub fn ask_words(asker: &str, target: &str, asked: &Asked) -> String {

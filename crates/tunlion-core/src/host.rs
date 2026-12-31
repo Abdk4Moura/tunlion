@@ -405,7 +405,7 @@ impl HostServices for CoreHost {
                 .map_err(|e| e.to_string())?;
             vpn.set_l3(l3.clone());
             // This phone's exit choice, made before the overlay started.
-            l3.set_exit_pref(vpn.exit_node().pref()).await;
+            l3.set_exit_pref(vpn.exit_node()).await;
             Ok(l3 as Arc<dyn MeshTunnel>)
         })
     }

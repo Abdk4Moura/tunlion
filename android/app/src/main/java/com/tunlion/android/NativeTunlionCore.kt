@@ -102,6 +102,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             codeEnrollmentSupported = true,
             vpnExitNode = vpn?.exitNode,
             vpnExitNodes = vpn?.exitNodes ?: emptyList(),
+            vpnExitRows = vpn?.exitRows?.map { CoreExitRow(it.value, it.label) } ?: emptyList(),
+            vpnExitPicked = vpn?.exitPicked.orEmpty(),
             vpnExitNodeRefusal = vpn?.exitNodeRefusal,
             vpnExitRefused = vpn?.exitRefused?.map { CoreExitRefusal(it.name, it.reason) } ?: emptyList(),
             transfers = history.records().takeLast(20).reversed().map {
@@ -145,6 +147,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         exitNode = plan.exitNode,
         exitNodeRefusal = plan.exitNodeRefusal,
         exitNodes = plan.exitNodes,
+        exitRows = plan.exitRows.map { CoreExitRow(it.value, it.label) },
+        exitPicked = plan.exitPicked,
         exitRefused = plan.exitRefused.map { CoreExitRefusal(it.name, it.reason) },
     )
 
@@ -154,10 +158,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         catch (_: CoreException) { null }
     }
 
-    override suspend fun setExitNode(name: String?): CoreResult = guarded {
+    override suspend fun setExitNode(choice: String): CoreResult = guarded {
         withContext(Dispatchers.IO) {
             try {
-                session.vpnSetExitNode(name)
+                session.vpnSetExitNode(choice)
                 if (EngineState.phase.value == EnginePhase.AVAILABLE) {
                     context.startService(Intent(context, AvailabilityService::class.java).setAction("reconfigure"))
                 }

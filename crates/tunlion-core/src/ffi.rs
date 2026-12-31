@@ -508,8 +508,8 @@ impl CoreSession {
     /// Choose an exit node by device name, or clear it with `None`. Returns
     /// the new plan; selecting one adds `0.0.0.0/0` and `::/0`, clearing
     /// removes them.
-    pub fn vpn_set_exit_node(&self, name: Option<String>) -> Result<crate::VpnPlan, CoreError> {
-        self.inner.vpn_set_exit_node(name)
+    pub fn vpn_set_exit_node(&self, choice: String) -> Result<crate::VpnPlan, CoreError> {
+        self.inner.vpn_set_exit_node(choice)
     }
 
     /// Hand the core the descriptor a `VpnService` established plus the

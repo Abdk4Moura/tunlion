@@ -39,3 +39,7 @@ pub fn exit_consequence(asker: &str, router: &str) -> String {
 pub fn exit_warning(asker: &str, router: &str) -> String {
     format!("{}; approving needs a passkey, Touch ID or the recovery phrase", exit_consequence(asker, router))
 }
+
+/// Why a device that the core gives no way to answer may not.
+pub const OWNER_APPROVES_ONLY: &str = "only the owner approves this, with owner proof: approve it on one of the owner's devices";
+pub const OWNER_DECLINES_ONLY: &str = "only the owner declines this, with owner proof: decline it on one of the owner's devices";

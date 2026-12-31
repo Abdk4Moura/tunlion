@@ -20,7 +20,7 @@ class DemoCore : TunlionCore {
     )
     private var running = true
     private var exit: String? = "build-1"
-    override suspend fun setExitNode(name: String?): CoreResult { exit = name; return CoreResult.Success }
+    override suspend fun setExitNode(choice: String): CoreResult { exit = choice.takeUnless { it == "none" }?.let { if (it == "granted") "build-1" else it }; return CoreResult.Success }
     private val demoAsks = DemoAsks()
     override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
     override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
@@ -30,7 +30,10 @@ class DemoCore : TunlionCore {
     override suspend fun ownerFreezeDevice(deviceKey: String): String? = demoAsks.freeze(deviceKey)
     override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, deviceName = "Pixel 6a",
         fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices,
-        vpnExitNode = exit, vpnExitNodes = listOf("build-1", "nas"))
+        vpnExitNode = exit, vpnExitNodes = listOf("build-1", "nas"),
+        vpnExitRows = listOf(CoreExitRow("granted", "Use the granted exit node"), CoreExitRow("build-1", "build-1"),
+            CoreExitRow("nas", "nas"), CoreExitRow("none", "Off")),
+        vpnExitPicked = if (exit == null) "none" else "granted")
     override suspend fun refresh() = status()
     private fun no() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "Demo mode: nothing is sent or changed.")
     override suspend fun prepareIdentity(): String = throw IllegalStateException("demo")

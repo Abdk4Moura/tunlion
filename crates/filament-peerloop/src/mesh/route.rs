@@ -166,9 +166,10 @@ pub struct Exits {
 }
 
 /// Which exit node this device wants (the `exit-node` setting).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExitPref {
     /// Unset: the router an exit grant names is in use.
+    #[default]
     Granted,
     /// `none`: no exit node, whatever is granted.
     Off,
@@ -177,6 +178,15 @@ pub enum ExitPref {
 }
 
 impl ExitPref {
+    /// The value [`ExitPref::parse`] reads back as `self`.
+    pub fn value(&self) -> String {
+        match self {
+            ExitPref::Granted => "granted".into(),
+            ExitPref::Off => "none".into(),
+            ExitPref::Router(r) => r.clone(),
+        }
+    }
+
     /// The setting's value: `granted` (the default), unset or empty is
     /// [`ExitPref::Granted`], `none`
     /// is [`ExitPref::Off`], anything else names a router. Pure.

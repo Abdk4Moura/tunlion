@@ -10,7 +10,7 @@ interface TunlionCore {
     /** The core's VPN interface plan; null until the core has this phone's identity. */
     suspend fun vpnPlan(): CoreVpnPlan? = null
     /** Choose an exit node by device name, or clear it with null. Core decides the routes. */
-    suspend fun setExitNode(name: String?): CoreResult =
+    suspend fun setExitNode(choice: String): CoreResult =
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build has no VPN")
     suspend fun prepareIdentity(): String
     /** A servable name for this phone to start from, from the core. The person may edit it. */
@@ -249,8 +249,13 @@ data class CoreVpnPlan(
     /** Why the chosen exit node carries nothing now; null while it does. */
     val exitNodeRefusal: String?,
     val exitNodes: List<String>,
+    val exitRows: List<CoreExitRow>,
+    val exitPicked: String,
     val exitRefused: List<CoreExitRefusal>,
 )
+
+/** One row of the exit node picker, as the core words and orders it. */
+data class CoreExitRow(val value: String, val label: String)
 
 /** A known device the core will not use as the exit node, and the core's words for why. */
 data class CoreExitRefusal(val name: String, val reason: String)
@@ -284,6 +289,8 @@ data class CoreStatus(
     /** The core's chosen exit node and the devices it offers as choices. */
     val vpnExitNode: String? = null,
     val vpnExitNodes: List<String> = emptyList(),
+    val vpnExitRows: List<CoreExitRow> = emptyList(),
+    val vpnExitPicked: String = "",
     /** Why the chosen exit node carries nothing now (the core's words), and the devices it refuses. */
     val vpnExitNodeRefusal: String? = null,
     val vpnExitRefused: List<CoreExitRefusal> = emptyList(),

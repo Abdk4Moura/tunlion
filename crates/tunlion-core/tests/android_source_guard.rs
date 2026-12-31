@@ -173,7 +173,8 @@ fn the_phone_makes_no_code_for_an_unattended_device() {
         }
         let source = tunlion_source_scan::read(&root.join(&rel));
         for l in source.lines().filter(|l| !is_comment(l)) {
-            for needle in ["CoreInviteKind.JOIN_KEY", "JoinCodeKind.JOIN_KEY", "CODE_LENGTHS"] {
+            let lengths = ["\"Today\"", "\"1 hour\"", "\"8 hours\"", "\"1 day\"", "\"7 days\"", "\"1 week\"", "\"30 days\"", "\"90 days\""];
+            for needle in ["CoreInviteKind.JOIN_KEY", "JoinCodeKind.JOIN_KEY", "CODE_LENGTHS", "untilMidnight"].into_iter().chain(lengths) {
                 assert!(!l.contains(needle), "{rel}: {}", l.trim());
             }
         }

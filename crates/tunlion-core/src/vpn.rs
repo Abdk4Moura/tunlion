@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::{Core, CoreError};
+use filament_peerloop::mesh::route::{exit_choice, ExitPref};
 use filament_peerloop::dns;
 use filament_peerloop::recv::store::{DeviceStore, OverlayKey};
 
@@ -49,8 +50,19 @@ pub struct VpnPlan {
     /// Devices this phone can choose as an exit node: those the owner granted
     /// it as one, whose default route the overlay accepted.
     pub exit_nodes: Vec<String>,
+    /// The picker's rows, and the value of the row picked.
+    pub exit_rows: Vec<VpnExitRow>,
+    pub exit_picked: String,
     /// Every other known device, with why it cannot be the exit node.
     pub exit_refused: Vec<VpnExitRefusal>,
+}
+
+/// One row of the exit node picker: what [`Core::vpn_set_exit_node`] takes,
+/// and its label.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VpnExitRow {
+    pub value: String,
+    pub label: String,
 }
 
 /// A known device that cannot be the exit node, and why, in the words the
@@ -92,64 +104,42 @@ impl ExitRefusal {
 pub(crate) type Installed = Vec<(IpAddr, Vec<(IpAddr, u8)>)>;
 
 /// Per-Core VPN state shared with the engine host.
-/// Which exit node this phone wants.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ExitWanted {
-    /// The granted one (the default).
-    #[default]
-    Granted,
-    /// None: mesh-only.
-    Off,
-    /// One granted router by name.
-    Router(String),
-}
-
-impl ExitWanted {
-    #[cfg(feature = "vpn")]
-    pub(crate) fn pref(&self) -> filament_peerloop::mesh::route::ExitPref {
-        use filament_peerloop::mesh::route::ExitPref;
-        match self {
-            ExitWanted::Granted => ExitPref::Granted,
-            ExitWanted::Off => ExitPref::Off,
-            ExitWanted::Router(r) => ExitPref::Router(r.clone()),
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct VpnState {
-    exit_node: Mutex<ExitWanted>,
+    exit_node: Mutex<ExitPref>,
     upstream_dns: Mutex<Vec<IpAddr>>,
     active: AtomicBool,
     #[cfg(feature = "vpn")]
     l3: Mutex<Option<std::sync::Arc<filament_peerloop::l3::L3>>>,
 }
 
-/// Where the choice is kept: `off`, or `router <name>`. No file is Granted.
+/// Where the choice is kept, as `ExitPref::value` writes it. No file is the
+/// default, the granted one.
 const EXIT_FILE: &str = "exit-node";
 
-impl ExitWanted {
-    fn load_blocking(dir: &Path) -> Self {
-        match std::fs::read_to_string(dir.join(EXIT_FILE)).unwrap_or_default().trim_end() {
-            "off" => ExitWanted::Off,
-            other => other.strip_prefix("router ").map_or(ExitWanted::Granted, |r| ExitWanted::Router(r.to_string())),
-        }
-    }
+fn load_exit_blocking(dir: &Path) -> ExitPref {
+    ExitPref::parse(std::fs::read_to_string(dir.join(EXIT_FILE)).ok().as_deref())
+}
 
-    fn save_blocking(&self, dir: &Path) -> std::io::Result<()> {
-        let text = match self {
-            ExitWanted::Granted => return Ok(()),
-            ExitWanted::Off => "off".to_string(),
-            ExitWanted::Router(r) => format!("router {r}"),
-        };
-        std::fs::write(dir.join(EXIT_FILE), text)
-    }
+fn save_exit_blocking(dir: &Path, wanted: &ExitPref) -> std::io::Result<()> {
+    std::fs::write(dir.join(EXIT_FILE), wanted.value())
+}
+
+/// The picker: the granted exit node (the default), each router by name, Off.
+/// The routers' rows and marks are every client's (`api::exit_choices`).
+fn exit_rows(allowed: &[String], in_use: Option<&str>, wanted: &ExitPref) -> Vec<VpnExitRow> {
+    let row = |value: String, label: String| VpnExitRow { value, label };
+    let mut rows = vec![row(ExitPref::Granted.value(), "Use the granted exit node".into())];
+    let shared = crate::api_types::exit_choices(allowed, in_use, &wanted.value());
+    rows.extend(shared.rows.into_iter().filter(|(v, _)| *v != ExitPref::Off.value()).map(|(v, l)| row(v, l)));
+    rows.push(row(ExitPref::Off.value(), "Off".into()));
+    rows
 }
 
 impl VpnState {
     /// The state with the exit choice this phone kept.
     pub(crate) fn kept(dir: &Path) -> Self {
-        Self { exit_node: Mutex::new(ExitWanted::load_blocking(dir)), ..Self::default() }
+        Self { exit_node: Mutex::new(load_exit_blocking(dir)), ..Self::default() }
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -160,11 +150,11 @@ impl VpnState {
         self.active.store(on, Ordering::Release);
     }
 
-    pub(crate) fn exit_node(&self) -> ExitWanted {
+    pub(crate) fn exit_node(&self) -> ExitPref {
         self.exit_node.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    pub(crate) fn set_exit_node(&self, wanted: ExitWanted) {
+    pub(crate) fn set_exit_node(&self, wanted: ExitPref) {
         *self.exit_node.lock().unwrap_or_else(|p| p.into_inner()) = wanted;
     }
 
@@ -248,6 +238,14 @@ fn split_cidr(cidr: &str) -> Option<VpnPrefix> {
     Some(VpnPrefix { address: address.to_string(), prefix: prefix.parse().ok()? })
 }
 
+/// `Granted` in place of the router it would choose anyway (`exit_choice`).
+fn keep_default(wanted: ExitPref, allowed: &[String]) -> ExitPref {
+    match &wanted {
+        ExitPref::Router(name) if exit_choice(&ExitPref::Granted, allowed).as_ref() == Some(name) => ExitPref::Granted,
+        _ => wanted,
+    }
+}
+
 fn parse_upstream(servers: Vec<String>) -> Result<Vec<IpAddr>, CoreError> {
     servers
         .into_iter()
@@ -288,7 +286,7 @@ pub(crate) fn plan(dir: &Path, state: &VpnState, installed: &Installed, exits: &
     ];
     let wanted = state.exit_node();
     let exit_node = exits.chosen.clone().or(match &wanted {
-        ExitWanted::Router(r) => Some(r.clone()),
+        ExitPref::Router(r) => Some(r.clone()),
         _ => None,
     });
     let (through_exit, exit_node_refusal) = match exit_node.as_deref().map(|n| exit_through(&records, installed, n)) {
@@ -330,7 +328,10 @@ pub(crate) fn plan(dir: &Path, state: &VpnState, installed: &Installed, exits: &
             }
         }
     }
+    let exit_rows = exit_rows(&exit_nodes, exits.chosen.as_deref(), &wanted);
     Ok(VpnPlan {
+        exit_rows,
+        exit_picked: wanted.value(),
         addresses,
         routes,
         dns_server: dns::RESPONDER_V6.to_string(),
@@ -349,19 +350,23 @@ impl Core {
         plan(&self.dir, &self.vpn, &self.installed_routes(), &self.exits_now())
     }
 
-    /// Choose the exit node by device name, or `None` for no exit node. Only
-    /// a device the plan offers can be chosen: one the owner granted as an
-    /// exit node whose default route the overlay accepted.
-    pub fn vpn_set_exit_node(&self, name: Option<String>) -> Result<VpnPlan, CoreError> {
-        if let Some(name) = &name {
-            if !self.exits_now().allowed.contains(name) {
+    /// Choose the exit node: a value of [`VpnPlan::exit_rows`]. Only a router
+    /// the plan offers can be named: one the owner granted as an exit node
+    /// whose default route the overlay accepted. Naming the router the
+    /// default would use keeps the default, so a later grant still applies.
+    pub fn vpn_set_exit_node(&self, choice: String) -> Result<VpnPlan, CoreError> {
+        let mut wanted = ExitPref::parse(Some(&choice));
+        if let ExitPref::Router(name) = &wanted {
+            let allowed = self.exits_now().allowed;
+            if !allowed.contains(name) {
                 let records = device_records(&self.dir)?;
                 let why = exit_through(&records, &self.installed_routes(), name).err().unwrap_or(ExitRefusal::NotAllowed);
                 return Err(CoreError::Usage(format!("'{name}' cannot be the exit node: {}", why.words())));
             }
+            wanted = keep_default(wanted, &allowed);
         }
-        let wanted = name.map_or(ExitWanted::Off, ExitWanted::Router);
-        wanted.save_blocking(&self.dir).map_err(|e| CoreError::Io(format!("could not keep the exit node choice: {e}")))?;
+        save_exit_blocking(&self.dir, &wanted)
+            .map_err(|e| CoreError::Io(format!("could not keep the exit node choice: {e}")))?;
         self.vpn.set_exit_node(wanted);
         self.apply_exit_wanted();
         plan(&self.dir, &self.vpn, &self.installed_routes(), &self.exits_now())
@@ -373,7 +378,7 @@ impl Core {
         #[cfg(feature = "vpn")]
         {
             let (Some(l3), Some(handle)) = (self.vpn.l3(), self.runtime_handle()) else { return };
-            let pref = self.vpn.exit_node().pref();
+            let pref = self.vpn.exit_node();
             std::thread::scope(|scope| {
                 let _ = scope.spawn(move || handle.block_on(l3.set_exit_pref(pref))).join();
             });
@@ -541,7 +546,7 @@ mod tests {
         let records = device_records(dir).unwrap();
         let allowed: Vec<String> =
             known_devices(&records).into_iter().filter(|n| exit_through(&records, installed, n).is_ok()).collect();
-        let chosen = filament_peerloop::mesh::route::exit_choice(&state.exit_node().pref(), &allowed);
+        let chosen = filament_peerloop::mesh::route::exit_choice(&state.exit_node(), &allowed);
         ExitsNow { allowed, chosen }
     }
 
@@ -576,7 +581,7 @@ mod tests {
         assert!(has("0.0.0.0"), "v4 default route added");
         assert!(has("::"), "v6 default route added");
 
-        state.set_exit_node(ExitWanted::Off);
+        state.set_exit_node(ExitPref::Off);
         let off = plan_now(&dir, &state, &installed);
         assert!(!off.routes.iter().any(|r| r.prefix == 0), "none removes both defaults");
         assert_eq!(off.exit_node, None);
@@ -590,10 +595,10 @@ mod tests {
         let dir = temp_dir("exit-off-restart");
         OverlayKey::in_dir(&dir).public_key_bytes().unwrap();
         let core = Core::open(&dir).unwrap();
-        assert_eq!(core.vpn.exit_node(), ExitWanted::Granted, "the default");
-        core.vpn_set_exit_node(None).unwrap();
+        assert_eq!(core.vpn.exit_node(), ExitPref::Granted, "the default");
+        core.vpn_set_exit_node("none".into()).unwrap();
         drop(core);
-        assert_eq!(Core::open(&dir).unwrap().vpn.exit_node(), ExitWanted::Off);
+        assert_eq!(Core::open(&dir).unwrap().vpn.exit_node(), ExitPref::Off);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -613,7 +618,7 @@ mod tests {
             .unwrap();
         let core = Core::open(&dir).unwrap();
         assert!(core.vpn_plan().unwrap().exit_nodes.is_empty(), "an ungranted device is not offered");
-        let chosen = core.vpn_set_exit_node(Some("desk".into()));
+        let chosen = core.vpn_set_exit_node("desk".into());
         assert!(matches!(chosen, Err(CoreError::Usage(_))), "an ungranted device cannot be chosen: {chosen:?}");
         let plan = core.vpn_plan().unwrap();
         assert!(!plan.routes.iter().any(|r| r.prefix == 0), "no default route without an installed exit route");
@@ -641,7 +646,7 @@ mod tests {
             assert!(p.exit_nodes.is_empty(), "rank {rank}: not offered");
             assert_eq!(p.exit_refused.len(), 1);
             assert!(p.exit_refused[0].reason.starts_with("not allowed"), "{:?}", p.exit_refused);
-            state.set_exit_node(ExitWanted::Router("desk".into()));
+            state.set_exit_node(ExitPref::Router("desk".into()));
             let p = plan_now(&dir, &state, &installed);
             assert!(defaults(&p).is_empty(), "rank {rank}: no default route");
             assert!(p.exit_node_refusal.as_deref().unwrap().starts_with("not allowed"));
@@ -662,7 +667,7 @@ mod tests {
         assert_eq!(defaults(&plan_now(&dir, &state, &v4)), vec!["0.0.0.0/0".to_string()]);
 
         // The grant revoked: the decision withdraws the routes, the plan drops them.
-        state.set_exit_node(ExitWanted::Router("desk".into()));
+        state.set_exit_node(ExitPref::Router("desk".into()));
         let revoked = decided(&mut book, &link, 2, &["0.0.0.0/0", "::/0"], 0);
         let off = plan_now(&dir, &state, &revoked);
         assert!(defaults(&off).is_empty(), "a revoke removes both default routes");
@@ -684,12 +689,26 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_offers_the_default_first_and_picking_its_router_keeps_the_default() {
+        let one = vec!["desk".to_string()];
+        let two = vec!["desk".to_string(), "lab".to_string()];
+        let rows = exit_rows(&one, Some("desk"), &ExitPref::Granted);
+        let shown: Vec<(&str, &str)> = rows.iter().map(|r| (r.value.as_str(), r.label.as_str())).collect();
+        assert_eq!(shown, [("granted", "Use the granted exit node"), ("desk", "desk (in use)"), ("none", "Off")]);
+        assert_eq!(keep_default(ExitPref::Router("desk".into()), &one), ExitPref::Granted);
+        assert_eq!(keep_default(ExitPref::Router("desk".into()), &two), ExitPref::Router("desk".into()));
+        for p in [ExitPref::Granted, ExitPref::Off, ExitPref::Router("desk".into())] {
+            assert_eq!(ExitPref::parse(Some(&p.value())), p);
+        }
+    }
+
+    #[test]
     fn choosing_an_unknown_exit_node_is_refused() {
         let dir = temp_dir("unknown-exit");
         OverlayKey::in_dir(&dir).public_key_bytes().unwrap();
         let core = Core::open(&dir).unwrap();
         assert!(matches!(
-            core.vpn_set_exit_node(Some("ghost".into())),
+            core.vpn_set_exit_node("ghost".into()),
             Err(CoreError::Usage(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
