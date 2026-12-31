@@ -1,37 +1,30 @@
-//! A signed request in words, and the `Request` a device signs to ask for a
-//! router's network: one copy for the command line and the phone. Pure.
+//! A signed request's words (`cli/src/request_words.rs`, included here) for
+//! the model's `Asked`, and the `Request` a device signs to ask for a router's
+//! network: one copy for the command line and the phone. Pure.
 
 use tunlion_access::requests::Asked;
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Object, Prefix, Target};
 
-/// What a request asks, in the words every surface uses.
-///
-/// - `phone asks to use studio's network 192.168.1.0/24`
-/// - `phone asks to use studio as exit node`
-/// - `phone asks to open a shell on studio`
+#[path = "../../../cli/src/request_words.rs"]
+mod words;
+pub use words::{exit_consequence, exit_warning};
+
+/// [`words::ask_words`] for what a signed request asks.
 pub fn ask_words(asker: &str, target: &str, asked: &Asked) -> String {
-    match asked {
-        Asked::Route(_) if asked.is_exit() => format!("{asker} asks to use {target} as exit node"),
-        Asked::Route(p) => format!("{asker} asks to use {target}'s network {p}"),
-        Asked::Use(v) => {
-            let what = match v {
-                tunlion_access::Verb::Shell => "open a shell on",
-                tunlion_access::Verb::Folders => "open folders on",
-                tunlion_access::Verb::Files => "send files to",
-            };
-            format!("{asker} asks to {what} {target}")
+    let network;
+    let ask = match asked {
+        Asked::Route(_) if asked.is_exit() => words::Ask::Exit,
+        Asked::Route(p) => {
+            network = p.to_string();
+            words::Ask::Network(&network)
         }
-    }
-}
-
-/// What an exit node does to `asker`'s traffic: the one copy of the sentence.
-pub fn exit_consequence(asker: &str, router: &str) -> String {
-    format!("all of {asker}'s internet traffic would go out through {router}")
-}
-
-/// The line under an exit ask: what approving it does, and what signs it.
-pub fn exit_warning(asker: &str, router: &str) -> String {
-    format!("{}; approving needs a passkey, Touch ID or the recovery phrase", exit_consequence(asker, router))
+        Asked::Use(v) => match v {
+            tunlion_access::Verb::Shell => words::Ask::Shell,
+            tunlion_access::Verb::Folders => words::Ask::Folders,
+            tunlion_access::Verb::Files => words::Ask::Files,
+        },
+    };
+    words::ask_words(asker, target, ask)
 }
 
 /// The `Request` device `me` signs to ask to use `router`'s network for
