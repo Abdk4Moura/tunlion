@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# HISTORICAL: this run used `set accept-routes` and `set advertise-routes`,
+# both removed. Routes are a grant alone now; experiments/routes-by-grant-netns.sh
+# is the end-to-end run of the current design.
 # End-to-end subnet routing between two REAL machines, over the real internet.
 #
 # What this proves that no unit test can: a prefix advertised by one node,

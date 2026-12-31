@@ -120,6 +120,10 @@ tunlion mount my-box /srv/data ./data
 tunlion send video.mp4 --code       # speak the code aloud
 tunlion receive clever-lynx-63      # or open the browser app
 
+# Reach a home network, or use a device as an exit node (one grant, from any device)
+tunlion grant phone                           # pick "Use studio's network ..." or "Use studio as exit node"
+tunlion grant phone route:192.168.1.0/24 --on studio
+
 # Run as an always-on background service
 tunlion up --install
 tunlion restart                    # after replacing the binary: same mode, new pid and version
@@ -127,6 +131,8 @@ tunlion restart                    # after replacing the binary: same mode, new 
 # Guided local tour (nothing leaves your machine)
 tunlion demo
 ```
+
+Routes and exit nodes, with the rules that guard them, are in the [CLI guide](cli/README.md#reach-a-home-network).
 
 Every command that matters to a script supports `--json` and documented exit codes (`tunlion --help`). Install the bundled agent skill with `tunlion skill install`.
 

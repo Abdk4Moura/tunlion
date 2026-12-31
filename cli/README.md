@@ -35,6 +35,82 @@ fleet member. Siblings get inbox transfer by default, not shell. Withdrawing an
 owner grant does not terminate an already-open session; cutting off the device
 and propagating its revocation is a different operation.
 
+## Reach a home network
+
+One of your devices on a network (the router) can carry traffic for the
+whole network, so your phone reaches the NAS or the printer at home without
+installing anything on them. It takes one grant, signed from any device you
+hold owner proof on (your phone, Touch ID or a passkey, the recovery phrase
+last). Nothing is set up on the router.
+
+At a terminal, run `tunlion grant phone` (or `tunlion grant` alone, which
+asks who first) and pick "Use studio's network 192.168.1.0/24 (eth0)". Every
+device that can carry traffic offers each network it is on, by name and
+interface, so you pick from what is there instead of typing prefixes.
+
+The same as one command:
+
+```
+tunlion grant phone route:192.168.1.0/24 --on studio
+```
+
+Once the grant reaches studio, studio carries 192.168.1.0/24 for the phone;
+revoke the grant and it stops. `route-snat` on the router (on by default)
+lets the LAN hosts reply without a route back to your devices.
+
+## Use a device as an exit node
+
+An exit node carries all internet traffic of the device you grant it to,
+not one network.
+
+At a terminal, run `tunlion grant phone` and pick "Use studio as exit
+node". The question defaults to no. The same as one command:
+
+```
+tunlion grant phone route:0.0.0.0/0 --on studio
+```
+
+The grant means in use: the phone sends its internet traffic through studio
+as soon as the grant reaches it. On the phone you can still say otherwise:
+`tunlion set exit-node none` turns it off, `tunlion set exit-node <router>`
+picks among the exit nodes it was granted, and `tunlion set exit-node
+granted` (the default) goes back to the granted one (`tunlion set`,
+Network, `exit-node` shows the choices). `tunlion status` says which exit node is in use. A phone
+has one exit node: granting another replaces the first, in the same owner
+proof.
+
+What holds for both:
+
+- Only the owner can grant a route, from any of their devices. A device
+  saying it is on a network grants nobody anything, and the router cannot
+  grant its own routes.
+- An exit node needs a passkey, Touch ID or the recovery phrase. The owner
+  key in a file cannot sign one.
+- The router carries a network only while it is on it. The grant screen
+  warns before you sign when the router is not on that network, and lists
+  the networks it is on.
+- A shared network that overlaps one the receiving device is on is refused
+  there (it would send that device's own LAN traffic away), and the reason
+  is logged. An exit node is not refused for this: the device's own
+  networks still go direct.
+- Routers are Linux devices with the kernel TUN for now (`l3-mode` auto,
+  with the right `tunlion up` asks for once, or kernel). macOS, Windows and
+  the userspace overlay do not forward, are not offered as routers, and say
+  so in their log if a grant names them.
+- Revoking the grant (`tunlion grants`, then `tunlion revoke <name>`) takes
+  the route away while the link stays up.
+
+## STUN and telemetry
+
+```
+tunlion set stun +stun:stun.example.org:3478     # add a STUN server
+tunlion set stun -- -stun:stun.l.google.com:19302 # remove one
+tunlion set stun none                            # no STUN: the relay carries what has no direct path
+tunlion set stun --unset                         # back to the default list
+tunlion set telemetry on                         # send connection diagnostics (off by default)
+tunlion set telemetry off
+```
+
 ## CLI-specific transfer features
 
 - **Resume across process restarts.** Receivers keep `<name>.part` +

@@ -8,22 +8,45 @@
 > explicitly unsupported. Route ceilings became prefix-scoped in `3c6599f`, so a
 > fleet member cannot widen an invitation into an arbitrary subnet or exit route.
 
-## Current design (2026-12-30): one step on the router, one signed grant
+## Current design (2026-12-31): one grant, signed from anywhere
 
-1. On the router: `tunlion set advertise-routes 192.168.1.0/24` (`route-snat`
-   is on by default, so LAN hosts need no route back).
-2. The owner signs: `tunlion grant phone route:192.168.1.0/24 --on studio`.
+Nothing is done at a device. The owner authorizes a route the way every
+other access is authorized, by presenting owner proof from any device (ask my
+phone, Touch ID or a passkey, the recovery phrase last):
 
-There is no receiver setting. `accept-routes` is removed. A prefix is a claim
-no key proves, and the owner's grant is the proof: it names the device, the
-prefix and the router, which says more than a per-device switch could. Keeping
-the switch as a "never accept" veto would bound nothing, because the owner key
-that could sign a bad route grant already signs every other grant (shell
-included). The guardrails below bound what a grant can do instead.
+    tunlion grant phone route:192.168.1.0/24 --on studio
+    tunlion grant phone route:0.0.0.0/0 --on studio      (exit node, rank 2)
 
-`filament_peerloop::mesh::route::decide_route` is the one decision ("install
-this prefix via this peer?"), with an exhaustive guard test against an
-independent oracle:
+That grant is all it takes. There is no router setting (`advertise-routes`
+is removed) and no receiver setting (`accept-routes` was removed before it).
+`route-snat` stays, on by default.
+
+**The router serves what a grant names it for.** Each device decides, every
+few seconds from its access store and its own interfaces, which prefixes it
+serves: `filament_peerloop::mesh::route::served_prefixes` over the prefixes
+live owner-signed route grants name it the router for
+(`tunlion_access::Engine::route_prefixes_on`). A prefix is served when the
+device can forward (Linux with the kernel TUN) and, unless it is an exit
+route, lies inside a network the device is on. It forwards (and masquerades,
+per `route-snat`) exactly that set, and its signed announce advertises exactly
+that set, sent again on every link when it changes. A revoke, an expiry or a
+move off the network withdraws it the same way.
+
+**Discovery is a fact, not authority.** The same announce carries what the
+device says about itself, signed under its own domain (`filament_overlay::Facts`,
+`filament-l3-facts-v1`): the networks it is on (by the daemon's local-network
+decision, `tunlion_lan::iface::lan_networks`: no container bridge, veth,
+overlay, loopback or link-local) with their interfaces, and whether it can
+forward. `devices --json` shows them (`networks`, `forwards`). The grant pick
+list (`tunlion grant <device>` at a terminal, and the desktop's device page)
+offers "Use <router>'s network <cidr> (<iface>)" per network of each device
+that can forward, and "Use <router> as exit node". The grant review warns,
+before signing, when the router is not on that prefix, cannot forward, or is
+not known here, and lists its networks. None of it changes what installs.
+
+**The receiver is unchanged.** `filament_peerloop::mesh::route::decide_route`
+is the one decision ("install this prefix via this peer?"), with an
+exhaustive guard test against an independent oracle:
 
 - **No grant, no route.** The grant must be signed by an OWNER credential
   (`tunlion_access::Engine::route_prefix_rank`); the router's own device
@@ -45,9 +68,22 @@ independent oracle:
   up: the receiver judges every verified advertisement again when the access
   store's revision or its own networks change (`l3_route_rejudge`).
 
-Proof: `crates/filament-peerloop/src/mesh/route.rs` (decision and guard test),
-`crates/tunlion-access/tests/route_rank.rs`, and the namespace end-to-end run
-(old binary against new, same scenario).
+**An exit grant means in use.** The receiving device's `exit-node` setting
+is its own choice among what it was granted: `granted` (the default), the
+granted exit node is in use; `none`, none; a router's name, that one if granted
+(`mesh::route::exit_choice`). The route table holds the default routes of the
+chosen exit node only (`L3::apply_granted`), so two granted exit nodes never
+leave the pick to whichever announce came last; with two granted and none
+named, none is in use and `status` says so. The grant flow keeps one exit
+grant per device: signing a second revokes the first in the same owner
+proof (`grant_cmd::exit_grants_replaced`). Android's VPN plan follows the
+same choice (`tunlion_core::vpn`).
+
+Proof: `crates/filament-peerloop/src/mesh/route.rs` (the receiver's decision
+and guard test, the router's `served_prefixes`, `exit_choice`),
+`crates/tunlion-access/tests/route_rank.rs` (rank and `route_prefixes_on`),
+`l3::tests::the_table_holds_only_the_chosen_exit_nodes_default_routes`, and
+the namespace end-to-end run (`experiments/routes-by-grant-netns.sh`).
 
 ## What the overlay gives you today, and what it does not
 
