@@ -597,9 +597,19 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
-        if self.window.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
+        if let Some(Ok(Some(st))) = self.window.as_mut().map(Child::try_wait) {
             self.window = None;
             clear_code_busy();
+            // A window that ended on its own with a failure (a panic aborts
+            // it) is said, never gone without a word. One this tray ended (a
+            // new window replacing it) was taken out first and is not here.
+            let p = common::state_file(common::WINDOW_PANIC);
+            let panic = std::fs::read_to_string(&p).ok();
+            let _ = std::fs::remove_file(&p);
+            if let Some(body) = window_ended_line(st.success(), panic.as_deref()) {
+                log(&format!("window ended ({st}): {}", panic.as_deref().unwrap_or("no panic noted")));
+                crate::platform::notify("tunlion's window closed", &body);
+            }
         }
         self.first_run_popover();
         // The native window's requests: start tunlion, and Start at login.
@@ -1101,6 +1111,17 @@ fn clear_code_busy() {
     }
 }
 
+/// What the tray says when its window process ended: nothing for a window
+/// that closed normally; else that it stopped, and the panic it noted when
+/// there is one. Pure.
+pub fn window_ended_line(success: bool, panic: Option<&str>) -> Option<String> {
+    if success {
+        return None;
+    }
+    let why = panic.map(str::trim).filter(|p| !p.is_empty()).map(|p| format!(" ({})", p.chars().take(160).collect::<String>())).unwrap_or_default();
+    Some(format!("It stopped after an error{why}. Open it again from the menu."))
+}
+
 /// Is an answer from a popover this tray started? `launch` is the number
 /// its stdout reader was given (0: none, as for a file or another
 /// program, which have no way in), `last` the newest one started. A
@@ -1189,6 +1210,18 @@ mod tests {
         assert_eq!(
             got,
             vec![("c".into(), Some(true)), ("a".into(), None), ("b".into(), Some(false)), ("d".into(), None)]
+        );
+    }
+
+    #[test]
+    fn a_window_that_failed_is_said_with_its_panic() {
+        use super::window_ended_line;
+        assert_eq!(window_ended_line(true, None), None, "a window closed normally says nothing");
+        assert_eq!(window_ended_line(true, Some("stale")), None);
+        assert_eq!(window_ended_line(false, None).unwrap(), "It stopped after an error. Open it again from the menu.");
+        assert_eq!(
+            window_ended_line(false, Some("index out of bounds at popover/src/window.rs:1400\n")).unwrap(),
+            "It stopped after an error (index out of bounds at popover/src/window.rs:1400). Open it again from the menu."
         );
     }
 

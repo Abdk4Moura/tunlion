@@ -63,6 +63,8 @@ fn main() {
         eprintln!("tunlion-popover: renders are not in this build (the `renders` feature)");
         std::process::exit(2);
     }
+    // A panic ends this process (release: abort); the tray says why.
+    tunlion_desktop_common::note_panics();
     if args.window {
         if let Err(e) = pop::init_backend(false) {
             eprintln!("tunlion-popover: no window backend: {e}");

@@ -769,6 +769,25 @@ pub fn launcher() -> PathBuf {
 /// Present while the window process waits on someone else (a code shown and
 /// not yet entered, or a send in flight). The tray pulses its icon then.
 pub const BUSY: &str = "busy";
+
+/// Where a window or popover process leaves the panic that ended it (its
+/// message and place), for the tray to say. Release builds abort on a panic
+/// (`panic = "abort"`): the window goes at once, and without this note the
+/// only trace is an OS crash report nobody sees.
+pub const WINDOW_PANIC: &str = "window-panic.txt";
+
+/// Note every panic of this process in [`WINDOW_PANIC`] before the default
+/// hook runs (and, in release, the abort). Any thread: a read's worker
+/// panicking ends the window as surely as the UI thread.
+pub fn note_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic".into());
+        let at = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let _ = write_atomic(&state_file(WINDOW_PANIC), format!("{what}{at}").as_bytes());
+        default(info);
+    }));
+}
 /// The pid of the daemon this app started, so a restarted tray still stops
 /// that daemon (and only that one) on Quit.
 pub const OWNED_DAEMON: &str = "owned-daemon.json";
