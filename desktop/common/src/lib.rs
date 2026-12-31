@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 #[allow(dead_code, unused_imports)]
 #[path = "../../../cli/src/api_types.rs"]
 pub mod api_types;
+/// "Let someone in": the preview and the command, shared with the phone.
+#[path = "../../../cli/src/let_in.rs"]
+pub mod let_in;
 /// The one version order, from the one shared file.
 pub mod version_order {
     pub use crate::api_types::Version;

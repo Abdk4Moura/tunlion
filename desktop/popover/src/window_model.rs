@@ -1865,34 +1865,6 @@ pub fn clipboard_commands(os: &str, wayland: bool) -> Vec<(String, Vec<String>)>
     }
 }
 
-/// A name the CLI takes as one plain argument: not empty, not read as a
-/// flag, one line, and short.
-fn plain_name(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 64 && !n.starts_with('-') && !n.chars().any(char::is_control)
-}
-
-/// My own new device: `tunlion add --for device [--name NAME] --via code
-/// --json`. The name is optional, as it is for `add`: with none, the device
-/// is called by the name it gives itself. The CLI mints the words and
-/// prints the code as one event line first (`{"event":"code"}`), then waits
-/// for the other side. None for a name typed that is not plain. A person's
-/// code is [`invite_plan`]'s, with its access and length. Pure.
-pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
-    let name = name.trim();
-    // `kind` stays for let_in.rs to take over (it moves own_plan there);
-    // only 0, a device of mine, is asked now.
-    let who = if kind == 1 { "person" } else { "device" };
-    let mut argv: Vec<String> = ["add", "--for", who].map(String::from).to_vec();
-    if !name.is_empty() {
-        if !plain_name(name) {
-            return None;
-        }
-        argv.extend(["--name".to_string(), name.to_string()]);
-    }
-    argv.extend(["--via", "code", "--json"].map(String::from));
-    Some(argv)
-}
-
 /// Let someone in, another person: what a code lets them do, in the page's
 /// order, as (the box's label, the `--allow` value, the word in a
 /// sentence). Only what a pairing grants (the CLI's `verb_of_request`:
@@ -1910,56 +1882,19 @@ pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h
 /// pairing when `--expires` is not given (`OUTSIDER_PAIR_LIFETIME`).
 pub const INVITE_DEFAULT_LENGTH: usize = 2;
 
-/// Make a join key: how long devices can join with it, as (label,
-/// `--expires`).
-pub const KEY_LENGTHS: [(&str, &str); 4] = [("1 day", "1d"), ("7 days", "7d"), ("30 days", "30d"), ("90 days", "90d")];
-
-/// What a path of Let someone in will do, worded and run from one place:
-/// the preview sentence and the argv the button runs are made together, so
-/// they cannot disagree. `argv` None: nothing to run yet, and `line` says
-/// what is missing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plan {
-    pub line: String,
-    pub argv: Option<Vec<String>>,
-}
+// The plans for your own devices, shared with the phone.
+pub use tunlion_desktop_common::let_in::{code_args, key_plan, plain_name, Plan, KEY_LENGTHS};
+use tunlion_desktop_common::let_in::OwnJoin;
 
 fn here_words(here: &str) -> String {
     if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() }
 }
 
-/// My own new device, someone at it: a pairing code (`add --for device
-/// [--name NAME] --via code --json`). Only a device that holds a live owner
+/// My own new device, someone at it. Only a device that holds a live owner
 /// key here (`fleet_here`) makes it one of your devices. Pure.
 pub fn own_plan(name: &str, fleet_here: bool, here: &str) -> Plan {
-    let n = name.trim();
-    let Some(argv) = code_args(0, n) else {
-        return Plan { line: "Use a plain name: letters and numbers, not starting with -.".into(), argv: None };
-    };
-    let called = if n.is_empty() { " under the name it gives itself".to_string() } else { format!(" as {n}") };
-    let line = if fleet_here {
-        format!("Whoever uses this code joins your devices{called}.")
-    } else {
-        format!("Whoever uses this code is paired with {}{called}. Only a device that holds your owner key can make it one of your devices.", here_words(here))
-    };
-    Plan { line: format!("{line} The code works once, for 10 minutes, and only proves someone typed it, not whose device it is."), argv: Some(argv) }
-}
-
-/// My own device, nobody at it: a join key (`join-key create --group G
-/// --expires LEN [--reusable] [--ephemeral] --json`). `temporary`: each
-/// device is removed when it ends; `many`: any number of devices. Pure.
-pub fn key_plan(group: &str, temporary: bool, many: bool, len: i32) -> Plan {
-    let g = group.trim();
-    if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) || g.starts_with('-') {
-        return Plan { line: "Name the group the devices join: one word, such as ci.".into(), argv: None };
-    }
-    let l = usize::try_from(len).ok().and_then(|i| KEY_LENGTHS.get(i)).unwrap_or(&KEY_LENGTHS[2]);
-    let who = if many { "Any number of devices" } else { "One device" };
-    let stay = if temporary { "each is removed when it ends" } else { "each stays until you remove it" };
-    Plan {
-        line: format!("{who} can join group {g} with this key for {}; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.", l.0),
-        argv: Some(crate::bridge::join_key::argv(g, temporary, many, l.1)),
-    }
+    let join = if fleet_here { OwnJoin::Owner } else { OwnJoin::Paired };
+    tunlion_desktop_common::let_in::own_plan(name, join, &here_words(here))
 }
 
 /// The boxes ticked (bit i: INVITE_WHATS[i]) as words: "files and folders".

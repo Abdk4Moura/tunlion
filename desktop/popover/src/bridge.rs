@@ -205,19 +205,7 @@ pub mod join_key {
         }
     }
 
-    /// `temporary`: each device is removed when it ends (`--ephemeral`).
-    /// `reusable`: any number of devices (else one). `expires`: `30d`.
-    pub fn argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> Vec<String> {
-        let mut a: Vec<String> = vec!["join-key".into(), "create".into(), format!("--group={group}"), format!("--expires={expires}")];
-        if reusable {
-            a.push("--reusable".into());
-        }
-        if temporary {
-            a.push("--ephemeral".into());
-        }
-        a.push("--json".into());
-        a
-    }
+    pub use common::let_in::key_argv as argv;
 
     /// From the CLI's stdout. The key moves out of the parsed JSON into the
     /// JoinKey (no copy); the rest of the JSON holds no secret. Pure.
