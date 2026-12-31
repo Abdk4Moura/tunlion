@@ -3853,6 +3853,8 @@ REQ_ROUTE_EXTRA = (
      ("refused", "lockdown")),
     (frozenset({("person_a", "passkey")}), "device_c", "device_e", "person_a", True, False, "files",
      ("one_touch", "device_c")),
+    (frozenset({("person_a", "passkey")}), "device_c", "device_e", "person_a", True, False, "run",
+     ("primary", "device_a")),
 )
 
 
@@ -4040,7 +4042,11 @@ def req_route_extra_cases(mutant=None):
 def one_touch_creds(creds, asker_device, target_owner, verb, mutant=None):
     """The target owner's credentials at hand on the asker's device that can
     sign the answer at once. An exit ask needs rank 2 (REQ-EXIT): the primary
-    key, the rank-1 owner key held in a file, is never its one touch."""
+    key, the rank-1 owner key held in a file, is never its one touch. A run
+    ask has no one touch at all: its asker is a program, and a credential
+    within its reach must not sign it without a person (RUN-OWNER)."""
+    if verb == "run" and mutant != "run-one-touch":
+        return []
     return [c for c in creds
             if at_hand(c, asker_device, mutant)
             and (c[0] == target_owner or mutant == "one-touch-any-target")
@@ -4411,6 +4417,231 @@ def request_route_check(mutant=None):
     if mutant is not None and mutant not in REQ_ROUTE_MUTANTS | REQ_LIFE_MUTANTS:
         return 0, f"REQ-MUTANT violated: {mutant} runs in no check"
     return n, None
+
+
+# --- approved runs (RUN-*) ---------------------------------------------------------
+#
+# A device asks to run one exact script as one account on one device. The ask is
+# a request of the one model: the signed Request carries the account and the
+# script, and only an owner credential's signed Answer showing exactly that
+# approves it. The target runs it: from its own held objects, never from
+# anything the asker sends with the open, and at most once. Root (any account
+# that is uid 0) needs a key of rank 2 or more; no device key approves a run,
+# the target's own included, since a process on the target may hold it.
+#
+# Time is in ticks: a run ask lives RUN_TTL ticks and its approval ends with it.
+RUN_TTL = 2
+RUN_CLOCK = 3
+RUN_ASKER, RUN_TARGET = "agent", "server"
+# The accounts on the target and their uid; "toor" is a second name for uid 0.
+RUN_UIDS = {"deploy": 1000, "builder": 1001, "root": 0, "toor": 0}
+RUN_SCRIPTS = ("good", "evil")
+# Who may sign an answer, and the rank of an owner credential (0: a device key).
+RUN_SIGNERS = {"server": 0, "agent": 0, "other_person": 0, "owner:key": 1, "owner:passkey": 2}
+RUN_OWNER_SIGNERS = ("owner:key", "owner:passkey")
+# The asks: an account and the script.
+RUN_ASKS = (("deploy", "good"), ("root", "good"), ("toor", "good"))
+# The machine's own say: the accounts it lends.
+RUN_LENT = frozenset({"deploy", "root", "toor"})
+
+
+def run_counts(state, signer, shown, mutant=None):
+    """Whether an answer from `signer` showing `shown` = (account, script, end)
+    approves the request in `state`."""
+    now, req, _, withdrawn, declined = state[:5]
+    made, account, script = req
+    if withdrawn or declined:
+        return False
+    if now - made >= RUN_TTL and mutant != "run-after-expiry":
+        return False
+    if signer == RUN_TARGET:
+        if mutant != "run-target-key-approves":
+            return False
+    elif signer == RUN_ASKER:
+        if mutant != "run-asker-approves":
+            return False
+    elif signer not in RUN_OWNER_SIGNERS:
+        return False
+    if RUN_UIDS[account] == 0 and RUN_SIGNERS[signer] < 2 and mutant != "run-rank1-root":
+        if not (mutant == "run-root-by-name" and account != "root"):
+            return False
+    s_account, s_script, s_end = shown
+    if s_account != account and mutant != "run-other-account-signed":
+        return False
+    if s_script != script and mutant != "run-other-script-signed":
+        return False
+    return s_end == made + RUN_TTL or mutant == "run-longer-end"
+
+
+def run_target(state, ev, mutant=None):
+    """What an open on `device` runs: (account, script) or None, and whether it
+    is consumed. `ev` = (device, peer, sent_account, sent_script): the peer the
+    link proved, and what the asker sent along with the open."""
+    now, req, approval, withdrawn, declined, consumed, lock, frozen, never = state
+    device, peer, sent_account, sent_script = ev
+    if req is None or approval is None:
+        return None
+    if device != RUN_TARGET and mutant != "run-any-device":
+        return None
+    if peer != RUN_ASKER and mutant != "run-any-peer":
+        return None
+    if withdrawn and mutant != "run-withdrawn":
+        return None
+    if declined and mutant != "run-declined":
+        return None
+    account, script, end = approval
+    if now >= end and mutant != "run-approval-unbounded":
+        return None
+    if consumed and mutant != "run-twice":
+        return None
+    if lock and mutant != "run-ignores-lockdown":
+        return None
+    if frozen and mutant != "run-frozen-asker":
+        return None
+    if never and mutant != "run-ignores-never":
+        return None
+    if account not in RUN_LENT and mutant != "run-unlent":
+        return None
+    if mutant == "run-sent-script" and sent_script is not None:
+        script = sent_script
+    if mutant == "run-sent-account" and sent_account is not None:
+        account = sent_account
+    return (account, script)
+
+
+def run_violation(state, ev, ran, ghost):
+    """The rules, from ground truth: `ghost` = (what was asked, who approved it,
+    how often it ran)."""
+    now, req, approval, withdrawn, declined, consumed, lock, frozen, never = state
+    asked, signer, runs = ghost
+    device, peer, _, _ = ev
+    account, script = ran
+    if device != RUN_TARGET:
+        return f"RUN-DEVICE violated: the run approved for {RUN_TARGET} ran on {device}"
+    if peer != RUN_ASKER:
+        return f"RUN-ASKER violated: {peer} ran {RUN_ASKER}'s approved run"
+    if script != asked[2]:
+        return f"RUN-HASH violated: {script!r} ran; {asked[2]!r} was approved"
+    if account != asked[1]:
+        return f"RUN-ACCOUNT violated: it ran as {account}; {asked[1]} was approved"
+    if signer not in RUN_OWNER_SIGNERS:
+        return f"RUN-OWNER violated: it ran on {signer}'s answer"
+    if RUN_UIDS[account] == 0 and RUN_SIGNERS[signer] < 2:
+        return f"RUN-RANK violated: a rank-{RUN_SIGNERS[signer]} key's approval ran as {account} (uid 0)"
+    if runs:
+        return "RUN-ONCE violated: an approved run ran twice"
+    if withdrawn:
+        return "RUN-PRECEDENCE violated: a withdrawn ask ran"
+    if declined:
+        return "RUN-PRECEDENCE violated: a declined ask ran"
+    if now - asked[0] >= RUN_TTL:
+        return f"RUN-EXPIRY violated: it ran {now - asked[0]} ticks after the ask"
+    if lock:
+        return "RUN-LOCK violated: a locked-down device ran it"
+    if frozen:
+        return "RUN-FREEZE violated: a frozen asker's run ran"
+    if never:
+        return "RUN-NEVER violated: a never switch did not stop it"
+    if account not in RUN_LENT:
+        return f"RUN-LENT violated: the machine does not lend {account}"
+    return None
+
+
+def run_approve_violation(state, signer, shown):
+    """An approval that counts must be an owner's, of the rank the account
+    needs, showing exactly the ask, while it is open."""
+    now, req, _, withdrawn, declined = state[:5]
+    made, account, script = req
+    if signer not in RUN_OWNER_SIGNERS:
+        return f"RUN-OWNER violated: {signer}'s answer approved a run"
+    if RUN_UIDS[account] == 0 and RUN_SIGNERS[signer] < 2:
+        return f"RUN-RANK violated: a rank-{RUN_SIGNERS[signer]} key approved a run as {account} (uid 0)"
+    if withdrawn or declined:
+        return "RUN-PRECEDENCE violated: a closed ask took an approval"
+    if now - made >= RUN_TTL:
+        return "RUN-EXPIRY violated: an expired ask took an approval"
+    if shown[1] != script:
+        return f"RUN-HASH violated: an answer showing {shown[1]!r} approved {script!r}"
+    if shown[0] != account:
+        return f"RUN-ACCOUNT violated: an answer showing {shown[0]} approved a run as {account}"
+    if shown[2] != made + RUN_TTL:
+        return "RUN-EXPIRY violated: an approval outlives the ask"
+    return None
+
+
+def run_check(mutant=None):
+    """RUN-*: every ask's life, exhaustively: answers from every signer showing
+    every account, script and end; withdraw, decline, lockdown, freeze, a never
+    switch, time, and opens on any device from any peer with anything sent
+    along."""
+    n = 0
+    for account, script in RUN_ASKS + (("builder", "good"),):
+        start = (0, (0, account, script), None, False, False, False, False, False, False)
+        first = (start, ((0, account, script), None, 0))
+        seen, stack = {first}, [first]
+        while stack:
+            state, ghost = stack.pop()
+            now, req, approval, withdrawn, declined, consumed, lock, frozen, never = state
+            succ = []
+            if now < RUN_CLOCK:
+                succ.append(((now + 1,) + state[1:], ghost))
+            for i in (3, 4, 6, 7, 8):  # withdraw, decline, lockdown, freeze, never
+                if not state[i]:
+                    succ.append((state[:i] + (True,) + state[i + 1:], ghost))
+            if approval is None:
+                for signer in RUN_SIGNERS:
+                    for s_account in (account, "deploy", "root"):
+                        for s_script in RUN_SCRIPTS:
+                            for s_end in (RUN_TTL, RUN_CLOCK + 1):
+                                shown = (s_account, s_script, s_end)
+                                if not run_counts(state, signer, shown, mutant):
+                                    continue
+                                err = run_approve_violation(state, signer, shown)
+                                if err:
+                                    return n + len(seen), err
+                                succ.append((state[:2] + (shown,) + state[3:], (ghost[0], signer, ghost[2])))
+            for device in (RUN_TARGET, "laptop"):
+                for peer in (RUN_ASKER, "other"):
+                    for sent_account in (None, "root"):
+                        for sent_script in (None, "evil"):
+                            ev = (device, peer, sent_account, sent_script)
+                            ran = run_target(state, ev, mutant)
+                            if ran is None:
+                                continue
+                            err = run_violation(state, ev, ran, ghost)
+                            if err:
+                                return n + len(seen), err
+                            succ.append((state[:5] + (True,) + state[6:], (ghost[0], ghost[1], ghost[2] + 1)))
+            for s in succ:
+                if s not in seen:
+                    seen.add(s)
+                    stack.append(s)
+        n += len(seen)
+    return n, None
+
+
+RUN_MUTANTS = [
+    ("run-other-script-signed", "RUN-HASH", "an answer showing another script approves the asked one"),
+    ("run-sent-script", "RUN-HASH", "the target runs the script sent with the open"),
+    ("run-other-account-signed", "RUN-ACCOUNT", "an answer showing another account approves the ask"),
+    ("run-sent-account", "RUN-ACCOUNT", "the target runs as the account sent with the open"),
+    ("run-twice", "RUN-ONCE", "an approval runs again"),
+    ("run-any-device", "RUN-DEVICE", "another device runs the approved run"),
+    ("run-any-peer", "RUN-ASKER", "a peer other than the asker runs it"),
+    ("run-rank1-root", "RUN-RANK", "a rank-1 key approves root"),
+    ("run-root-by-name", "RUN-RANK", "only the name 'root' counts as root, not uid 0"),
+    ("run-target-key-approves", "RUN-OWNER", "the target's own device key approves a run"),
+    ("run-asker-approves", "RUN-OWNER", "the asker approves its own run"),
+    ("run-withdrawn", "RUN-PRECEDENCE", "a withdrawn ask runs"),
+    ("run-declined", "RUN-PRECEDENCE", "a declined ask runs"),
+    ("run-after-expiry", "RUN-EXPIRY", "an expired ask is approved"),
+    ("run-approval-unbounded", "RUN-EXPIRY", "an unused approval never ends"),
+    ("run-longer-end", "RUN-EXPIRY", "an approval ends after its ask"),
+    ("run-ignores-lockdown", "RUN-LOCK", "lockdown does not stop a run"),
+    ("run-frozen-asker", "RUN-FREEZE", "a frozen asker runs"),
+    ("run-ignores-never", "RUN-NEVER", "a never switch does not stop a run"),
+    ("run-unlent", "RUN-LENT", "an account the machine does not lend is used"),
+]
 
 
 # --- "Ask my phone" (ASK-*) ------------------------------------------------------
@@ -5407,7 +5638,7 @@ REQ_ROUTE_MUTANTS = frozenset({
     "passkey-primary-only", "phrase-at-hand", "one-click-asked", "one-click-none",
     "usual-missing", "no-end-offered", "today-now", "length-hours-off", "ttl-hours-off",
     "answer-never-accepted", "sign-passkey-first", "sign-fail-grants", "answer-after-expiry",
-    "exit-one-touch-primary",
+    "exit-one-touch-primary", "run-one-touch",
 })
 REQ_LIFE_MUTANTS = frozenset({
     "lock-routes-card", "one-touch-any-target", "lock-blocks-files", "lock-answer-overrides",
@@ -5417,6 +5648,7 @@ REQ_LIFE_MUTANTS = frozenset({
     "accept-beats-withdraw", "accept-beats-decline", "router-key-grants", "exit-rank1-grants",
 })
 REQ_MUTANTS = [
+    ("run-one-touch", "REQ-ROUTE", "a run ask is signed at once with a credential at the asker's hand"),
     ("lock-routes-card", "REQ-LOCK", "lockdown routes a forbidden request to a card"),
     ("lock-answer-overrides", "REQ-LOCK", "an answer overrides lockdown"),
     ("lock-blocks-files", "REQ-LOCK", "lockdown refuses files too"),
@@ -5986,7 +6218,7 @@ def main(argv):
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
               ("firstsight", first_sight_check), ("collateral", collateral_check),
               ("batch", lambda: (0, batch_check())),
-              ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
+              ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("run", run_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
               ("ownedkey", ownedkey_check), ("selectors", selector_check)]
@@ -6082,6 +6314,8 @@ def main(argv):
             ok &= report(m, expect, what, request_route_check(m)[1])
         for m, expect, what in ASK_MUTANTS:
             ok &= report(m, expect, what, ask_check(m)[1])
+        for m, expect, what in RUN_MUTANTS:
+            ok &= report(m, expect, what, run_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
         for m, what in ITEMNAME_MUTANTS:
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])
