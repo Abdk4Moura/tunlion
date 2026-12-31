@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
@@ -164,9 +165,12 @@ class Limits(Case):
             support.png(new, colour=RED)
             self.assertEqual(differ.compare(old, new)["method"], "bytes")
             run.assert_not_called()
-            made = self.store.add_comment({"build": first, "screen": "app/home", "theme": "light",
-                                           "x": 1, "y": 1, "text": "t"}, OWNER)
+            pillow = mock.MagicMock()  # stands in whether or not Pillow is installed here
+            with mock.patch.dict(sys.modules, {"PIL": pillow}):
+                made = self.store.add_comment({"build": first, "screen": "app/home", "theme": "light",
+                                               "x": 1, "y": 1, "text": "t"}, OWNER)
             self.assertIsNone(made["crop"])
+            pillow.Image.open.assert_not_called()
 
 
 class Diff(Case):
