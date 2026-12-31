@@ -133,7 +133,7 @@ fn shared_wording_has_one_home() {
             .iter()
             .filter(|rel| {
                 let source = tunlion_source_scan::read(&root.join(rel));
-                let shipped = source.split("#[cfg(test)]").next().unwrap_or_default();
+                let shipped = tunlion_source_scan::production(&source);
                 shipped.lines().any(|l| !is_comment(l) && l.contains(sentence))
             })
             .collect();
