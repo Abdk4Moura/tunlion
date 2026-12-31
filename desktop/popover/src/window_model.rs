@@ -68,10 +68,10 @@ pub struct Device {
     /// here. None for a device that is not a key member, or an older CLI.
     pub group_online: Option<u32>,
     pub group_total: Option<u32>,
-    /// The prefixes it serves now (`routes`): the ones an owner grant
-    /// names on it and that it can carry. `0.0.0.0/0` or `::/0` makes it an
-    /// exit node. Empty when the CLI gives none.
-    pub routes: Vec<String>,
+    /// The prefixes it serves now (`routes`, each `{cidr, exit}`): the ones
+    /// an owner grant names on it and that it can carry; an `exit` one makes
+    /// it an exit node. No interface. Empty when the CLI gives none.
+    pub routes: Vec<Network>,
     /// The networks it says it is on (`networks`, from its signed
     /// announce), each with its interface: what a grant could route
     /// through it. Empty when it said none.
@@ -121,6 +121,9 @@ impl OfflineWhy {
 pub struct Network {
     pub cidr: String,
     pub iface: String,
+    /// An exit prefix, as the CLI's JSON says (`exit`, the core's rule):
+    /// never decided here from the text.
+    pub exit: bool,
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -170,13 +173,14 @@ fn is_prefix(r: &str) -> bool {
         && r.split_once('/').is_some_and(|(a, n)| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':') && !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// A row's served prefixes: another device's words, so only text that is a
-/// prefix is kept, each once, in the CLI's order.
-fn routes(v: &Value) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for r in v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim) {
-        if is_prefix(r) && !out.iter().any(|o| o == r) {
-            out.push(r.to_string());
+/// A row's served prefixes (`[{"cidr", "exit"}]`): another device's words,
+/// so only text that is a prefix is kept, each once, in the CLI's order.
+fn routes(v: &Value) -> Vec<Network> {
+    let mut out: Vec<Network> = vec![];
+    for r in v.as_array().into_iter().flatten() {
+        let Some(cidr) = r["cidr"].as_str().map(str::trim) else { continue };
+        if is_prefix(cidr) && !out.iter().any(|o| o.cidr == cidr) {
+            out.push(Network { cidr: cidr.to_string(), iface: String::new(), exit: r["exit"].as_bool() == Some(true) });
         }
     }
     out
@@ -194,19 +198,23 @@ fn networks(v: &Value) -> Vec<Network> {
             continue;
         }
         let iface: String = safe_text(n["iface"].as_str().unwrap_or_default()).chars().take(16).collect();
-        out.push(Network { cidr: cidr.to_string(), iface });
+        out.push(Network { cidr: cidr.to_string(), iface, exit: n["exit"].as_bool() == Some(true) });
     }
     out
 }
 
 /// The prefixes a grant could route through `d`, in the composer's order:
 /// what it serves now, then the networks it is on, then, when it can
-/// forward, the exit (`0.0.0.0/0`). Each once. Pure.
-pub fn composer_routes(d: &Device) -> Vec<String> {
-    let mut out: Vec<String> = d.routes.clone();
+/// forward, the exit (`0.0.0.0/0`). Each once, with the CLI's `exit`. Pure.
+pub fn composer_routes(d: &Device) -> Vec<tunlion_desktop_common::api_types::RouteOffer> {
+    let mut out: Vec<tunlion_desktop_common::api_types::RouteOffer> = d
+        .routes
+        .iter()
+        .map(|r| tunlion_desktop_common::api_types::RouteOffer { cidr: r.cidr.clone(), iface: String::new(), exit: r.exit })
+        .collect();
     for o in offers_of(d) {
-        if !out.contains(&o.cidr) {
-            out.push(o.cidr);
+        if !out.iter().any(|x| x.cidr == o.cidr) {
+            out.push(o);
         }
     }
     out
@@ -214,7 +222,7 @@ pub fn composer_routes(d: &Device) -> Vec<String> {
 
 /// What `d` offers as a router (`api_types::route_offers` of its facts).
 fn offers_of(d: &Device) -> Vec<tunlion_desktop_common::api_types::RouteOffer> {
-    let nets: Vec<(String, String)> = d.networks.iter().map(|n| (n.cidr.clone(), n.iface.clone())).collect();
+    let nets: Vec<(String, String, bool)> = d.networks.iter().map(|n| (n.cidr.clone(), n.iface.clone(), n.exit)).collect();
     tunlion_desktop_common::api_types::route_offers(&nets, d.forwards == Some(true))
 }
 
@@ -299,9 +307,9 @@ pub fn ask_owner_args(me: &str, router: &str, cidr: &str) -> Vec<String> {
 }
 
 /// What was asked, in the words the owner's card shows it with
-/// (`request_ux::signed_title`). Pure.
-pub fn ask_owner_title(me: &str, router: &str, cidr: &str) -> String {
-    ux::signed_title(me, ux::Verb::Route { exit: tunlion_desktop_common::api_types::is_exit_route(cidr) }, router, Some(cidr))
+/// (`request_ux::signed_title`); `exit` is the offer's (the CLI's). Pure.
+pub fn ask_owner_title(me: &str, router: &str, cidr: &str, exit: bool) -> String {
+    ux::signed_title(me, ux::Verb::Route { exit }, router, Some(cidr))
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -2027,7 +2035,7 @@ fn route_rules<'a>(all: &'a [tunlion_desktop_common::access::Rule], router: &'a 
         !r.never
             && r.state == "counts"
             && r.on_matches.iter().any(|d| d == router)
-            && tunlion_desktop_common::access::is_exit(c) == exit
+            && r.exit == exit
             && cidr.is_none_or(|x| x == c)
     })
 }
@@ -2050,8 +2058,9 @@ pub struct RouterNet {
 pub fn router_nets(d: &Device, rules: Option<&[tunlion_desktop_common::access::Rule]>) -> Vec<RouterNet> {
     composer_routes(d)
         .into_iter()
-        .filter(|c| !tunlion_desktop_common::access::is_exit(c))
-        .map(|cidr| {
+        .filter(|o| !o.exit)
+        .map(|o| {
+            let cidr = o.cidr;
             let iface = d.networks.iter().find(|n| n.cidr == cidr).map(|n| n.iface.clone()).unwrap_or_default();
             let Some(all) = rules else {
                 return RouterNet { cidr, iface, state: String::new(), sub: "Who may use it shows here with a newer tunlion.".into(), shared: false };
@@ -2339,12 +2348,13 @@ mod tests {
     #[test]
     fn served_routes_keep_only_prefixes_and_are_empty_without_the_key() {
         let d = devices(&json!({"data": {"devices": [
-            {"name": "studio", "routes": ["192.168.1.0/24", " 0.0.0.0/0", "::/0", "192.168.1.0/24", "fd00::/8", "evil; rm -rf /", "10.0.0.0", "1.2.3.4/abc", 7]},
+            {"name": "studio", "routes": [{"cidr": "192.168.1.0/24"}, {"cidr": " 0.0.0.0/0", "exit": true}, {"cidr": "::/0", "exit": true}, {"cidr": "192.168.1.0/24"}, {"cidr": "fd00::/8"}, {"cidr": "evil; rm -rf /"}, {"cidr": "10.0.0.0"}, {"cidr": "1.2.3.4/abc"}, {"cidr": 7}, "192.168.9.0/24"]},
             {"name": "nas"},
             {"name": "pi", "routes": null}
         ]}}));
-        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().routes.clone();
-        assert_eq!(by("studio"), ["192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::/8"]);
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().routes.iter().map(|r| (r.cidr.clone(), r.exit)).collect::<Vec<_>>();
+        let r = |c: &str, exit: bool| (c.to_string(), exit);
+        assert_eq!(by("studio"), [r("192.168.1.0/24", false), r("0.0.0.0/0", true), r("::/0", true), r("fd00::/8", false)], "exit is the CLI's");
         assert!(by("nas").is_empty() && by("pi").is_empty());
     }
 
@@ -2355,7 +2365,7 @@ mod tests {
                 {"cidr": "192.168.1.0/24", "iface": "eth0"},
                 {"cidr": " 10.20.0.0/16", "iface": "wg\u{202E}0"},
                 {"cidr": "192.168.1.0/24", "iface": "eth1"},
-                {"cidr": "0.0.0.0/0", "iface": "eth0"},
+                {"cidr": "0.0.0.0/0", "iface": "eth0", "exit": true},
                 {"cidr": "evil; rm -rf /", "iface": "eth0"},
                 {"cidr": "fd00::/64"},
                 {"iface": "eth9"},
@@ -2384,19 +2394,20 @@ mod tests {
     #[test]
     fn composer_routes_are_served_then_networks_then_the_exit_when_it_forwards() {
         let d = devices(&json!({"data": {"devices": [
-            {"name": "studio", "forwards": true, "routes": ["192.168.1.0/24"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.0.0.0/8", "iface": "eth1"}]},
+            {"name": "studio", "forwards": true, "routes": [{"cidr": "192.168.1.0/24", "exit": false}], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.0.0.0/8", "iface": "eth1"}]},
             {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]}
         ]}}));
-        assert_eq!(composer_routes(&d.iter().find(|x| x.name == "studio").unwrap().clone()), ["192.168.1.0/24", "10.0.0.0/8", "0.0.0.0/0"]);
+        let studio: Vec<(String, bool)> = composer_routes(&d.iter().find(|x| x.name == "studio").unwrap().clone()).into_iter().map(|o| (o.cidr, o.exit)).collect();
+        assert_eq!(studio, [("192.168.1.0/24".to_string(), false), ("10.0.0.0/8".to_string(), false), ("0.0.0.0/0".to_string(), true)]);
         assert!(composer_routes(&d.iter().find(|x| x.name == "nas").unwrap().clone()).is_empty(), "a device that cannot forward is no router");
     }
 
     #[test]
     fn use_rows_come_from_forwarding_routers_networks_one_per_network_and_an_exit() {
         let d = devices(&json!({"data": {"devices": [
-            {"name": "studio", "forwards": true, "routes": ["10.9.0.0/16"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": ""}]},
+            {"name": "studio", "forwards": true, "routes": [{"cidr": "10.9.0.0/16"}], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": ""}]},
             {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]},
-            {"name": "pi", "routes": ["192.168.3.0/24"]},
+            {"name": "pi", "routes": [{"cidr": "192.168.3.0/24"}]},
             {"name": "gw", "forwards": true}
         ]}}));
         let rows = |shown: &str| use_offers(&d, shown).into_iter().map(|u| (u.router, u.cidr, u.exit, u.words)).collect::<Vec<_>>();
@@ -2426,8 +2437,8 @@ mod tests {
         assert!(!asks_owner(true, &json!({"owner_proof_here": true})));
         assert!(!asks_owner(true, &json!({})), "not said: not assumed");
         assert_eq!(ask_owner_args("phone", "studio", "192.168.1.0/24"), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--yes", "--json"]);
-        assert_eq!(ask_owner_title("phone", "studio", "0.0.0.0/0"), "phone asks to use studio as exit node");
-        assert_eq!(ask_owner_title("phone", "studio", "192.168.1.0/24"), "phone asks to use studio's network 192.168.1.0/24");
+        assert_eq!(ask_owner_title("phone", "studio", "0.0.0.0/0", true), "phone asks to use studio as exit node");
+        assert_eq!(ask_owner_title("phone", "studio", "192.168.1.0/24", false), "phone asks to use studio's network 192.168.1.0/24");
     }
 
     #[test]
@@ -3373,8 +3384,8 @@ mod tests {
             {"name": "r1", "kind": "grant", "verb": "route:192.168.1.0/24", "who": {"type": "group", "name": "laptops"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac", "pixel"], "on_matches": ["studio"], "state": "counts"},
             {"name": "r2", "kind": "never", "verb": "route:10.40.0.0/16", "who": {"type": "all"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
             {"name": "r3", "kind": "grant", "verb": "route:10.40.0.0/16", "who": {"type": "device", "name": "x"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["x"], "on_matches": ["studio"], "state": "queued"},
-            {"name": "r4", "kind": "grant", "verb": "route:0.0.0.0/0", "who": {"type": "device", "name": "mac"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
-            {"name": "r5", "kind": "grant", "verb": "route:0.0.0.0/0", "who": {"type": "group", "name": "ci"}, "on": {"type": "device", "name": "nas"}, "who_matches": ["b1"], "on_matches": ["nas"], "state": "counts"}
+            {"name": "r4", "kind": "grant", "verb": "route:0.0.0.0/0", "exit": true, "who": {"type": "device", "name": "mac"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r5", "kind": "grant", "verb": "route:0.0.0.0/0", "exit": true, "who": {"type": "group", "name": "ci"}, "on": {"type": "device", "name": "nas"}, "who_matches": ["b1"], "on_matches": ["nas"], "state": "counts"}
         ]})).unwrap();
         let studio = d.iter().find(|x| x.name == "studio").unwrap();
         let nets = router_nets(studio, Some(&rules));

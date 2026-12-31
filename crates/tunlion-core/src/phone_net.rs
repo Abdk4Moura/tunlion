@@ -146,8 +146,9 @@ pub struct PhoneRouterPage {
 pub(crate) struct Claim {
     pub(crate) key: DeviceKey,
     pub(crate) forwards: bool,
-    /// (prefix, interface).
-    pub(crate) networks: Vec<(String, String)>,
+    /// (prefix, interface, exit): `exit` is the core's rule as the daemon's
+    /// reply carries it (`access_gate::is_exit_cidr`).
+    pub(crate) networks: Vec<(String, String, bool)>,
     pub(crate) installed: Vec<String>,
 }
 
@@ -174,7 +175,9 @@ pub(crate) fn claims_from_reply(line: &str) -> Vec<Claim> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|n| Some((n["cidr"].as_str()?.to_string(), n["iface"].as_str().unwrap_or("").to_string())))
+                    .filter_map(|n| {
+                        Some((n["cidr"].as_str()?.to_string(), n["iface"].as_str().unwrap_or("").to_string(), n["exit"].as_bool() == Some(true)))
+                    })
                     .collect(),
                 installed: texts(&c["installed"]),
             })
@@ -581,7 +584,7 @@ mod tests {
             vec![Claim {
                 key: self.studio,
                 forwards: true,
-                networks: vec![("192.168.1.0/24".into(), "eth0".into()), ("10.40.0.0/16".into(), String::new())],
+                networks: vec![("192.168.1.0/24".into(), "eth0".into(), false), ("10.40.0.0/16".into(), String::new(), false)],
                 installed: installed.iter().map(|s| s.to_string()).collect(),
             }]
         }
@@ -616,7 +619,7 @@ mod tests {
         .to_string();
         assert_eq!(
             claims_from_reply(&line),
-            vec![Claim { key: [0x21; 32], forwards: true, networks: vec![("10.0.0.0/8".into(), "eth0".into())], installed: vec!["10.0.0.0/8".into()] }]
+            vec![Claim { key: [0x21; 32], forwards: true, networks: vec![("10.0.0.0/8".into(), "eth0".into(), false)], installed: vec!["10.0.0.0/8".into()] }]
         );
         assert!(claims_from_reply("not json").is_empty());
     }
@@ -749,7 +752,7 @@ mod tests {
     fn default_routes_are_the_exit_choice_never_a_network_to_use() {
         let m = mesh(true);
         let mut claims = m.claim(&[]);
-        claims[0].networks.extend([("0.0.0.0/0".into(), String::new()), ("::/0".into(), String::new())]);
+        claims[0].networks.extend([("0.0.0.0/0".into(), String::new(), true), ("::/0".into(), String::new(), true)]);
         assert!(networks(m.d(), &claims, &[]).unwrap().iter().all(|n| !n.cidr.ends_with("/0")));
         let page = router_page(m.d(), &hex::encode(m.studio), &claims).unwrap();
         assert_eq!(page.networks.len(), 2);

@@ -571,7 +571,7 @@ pub(crate) async fn exit_node_ask(value: &str, yes: bool, json_out: bool) -> Res
 /// What a router says about itself, as this device knows it: the networks
 /// it is on and whether it can forward. This device's own now; another's
 /// from its last verified announce (`devices --json`); `None` unknown.
-async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String, String)>, bool)> {
+async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String, String, bool)>, bool)> {
     let l3 = crate::l3_state::current().await;
     if router == me {
         let here = crate::grant_pick::here_router(&l3);
@@ -585,7 +585,7 @@ async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String
 /// The lines a route grant's review adds about its router: unknown facts,
 /// a router that cannot forward, and a network it is not on (with the
 /// networks it is on). An exit route needs only the forwarding. Pure.
-pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String, String)>, bool)>) -> Vec<String> {
+pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String, String, bool)>, bool)>) -> Vec<String> {
     let Some((networks, forwards)) = facts else {
         return vec![format!("  What {router} is on is not known here (it has not linked with this device): check it can reach {cidr}.")];
     };
@@ -593,14 +593,14 @@ pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String,
     if !forwards {
         out.push(format!("  {router} cannot forward for peers (that needs Linux with the kernel TUN), so this route carries nothing there."));
     }
-    let exit = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| p.is_exit());
+    let exit = filament_peerloop::access_gate::is_exit_cidr(cidr);
     let on = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| {
-        let nets: Vec<_> = networks.iter().filter_map(|(c, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
+        let nets: Vec<_> = networks.iter().filter_map(|(c, _, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
         filament_peerloop::mesh::route::on_network(&p, &nets)
     });
     if !exit && !on {
         let list: Vec<String> =
-            networks.iter().map(|(c, i)| if i.is_empty() { c.clone() } else { format!("{c} ({i})") }).collect();
+            networks.iter().map(|(c, i, _)| if i.is_empty() { c.clone() } else { format!("{c} ({i})") }).collect();
         out.push(if list.is_empty() {
             format!("  {router} is not on {cidr}, and on no network it could share.")
         } else {
@@ -1154,7 +1154,7 @@ mod tests {
 
     #[test]
     fn the_review_says_when_the_router_is_not_on_the_network() {
-        let facts = (vec![("192.168.1.0/24".to_string(), "eth0".to_string()), ("10.0.0.0/16".to_string(), String::new())], true);
+        let facts = (vec![("192.168.1.0/24".to_string(), "eth0".to_string(), false), ("10.0.0.0/16".to_string(), String::new(), false)], true);
         assert!(route_notes("192.168.1.0/24", "studio", Some(&facts)).is_empty(), "on it");
         assert!(route_notes("192.168.1.128/25", "studio", Some(&facts)).is_empty(), "inside it");
         assert_eq!(

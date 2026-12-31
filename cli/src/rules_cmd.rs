@@ -149,6 +149,7 @@ fn queued_rows(ps: &PersistentAccessStore, me: &DeviceKey) -> Result<Vec<Value>>
             "name": crate::owner_proof::pending_name(&entry),
             "kind": if kind == Kind::Grant { "grant" } else { "never" },
             "who": who_json(&who),
+            "exit": filament_peerloop::access_contract::verb_exit(&verb),
             "verb": verb,
             "on": on_json(&on),
             "until": until,

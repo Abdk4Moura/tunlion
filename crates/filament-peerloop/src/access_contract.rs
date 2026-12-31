@@ -203,6 +203,13 @@ pub fn change_json(c: &Change, l: &Labels) -> Value {
     json!({"device": (l.device)(&c.device), "on": (l.device)(&c.on), "verb": c.verb})
 }
 
+/// A rule row's `exit`: its verb routes an exit prefix
+/// ([`crate::access_gate::is_exit_cidr`]). Every `rules --json` row carries
+/// it, so a client never reads it from the verb's text.
+pub fn verb_exit(verb: &str) -> bool {
+    verb.strip_prefix("route:").is_some_and(crate::access_gate::is_exit_cidr)
+}
+
 /// One row of `rules --json`.
 pub fn rule_json(r: &RuleRow, signed_by: &str, l: &Labels) -> Value {
     json!({
@@ -210,6 +217,7 @@ pub fn rule_json(r: &RuleRow, signed_by: &str, l: &Labels) -> Value {
         "kind": r.kind.word(),
         "who": who_json(&r.who, l),
         "verb": r.verb,
+        "exit": verb_exit(&r.verb),
         "on": on_json(&r.on, l),
         "until": r.until,
         "who_matches": names(&r.who_matches, l),

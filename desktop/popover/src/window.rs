@@ -3524,7 +3524,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             // stored device records.
             for row in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten() {
                 if row["name"] == "studio" {
-                    row["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
+                    row["routes"] = serde_json::json!([{"cidr": "192.168.1.0/24", "exit": false}, {"cidr": "0.0.0.0/0", "exit": true}]);
                     row["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
                     row["forwards"] = Value::Bool(true);
                 }

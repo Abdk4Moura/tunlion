@@ -94,6 +94,7 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
             "name": name,
             "kind": kind.word(),
             "who": contract::who_json(&who, &l),
+            "exit": contract::verb_exit(&verb),
             "verb": verb,
             "on": contract::on_json(&on, &l),
             "until": until,

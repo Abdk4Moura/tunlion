@@ -105,7 +105,7 @@ impl Fake {
         let mut devices = v["devices"].clone();
         for d in devices.pointer_mut("/data/devices").and_then(serde_json::Value::as_array_mut).unwrap() {
             if d["name"] == "studio" {
-                d["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
+                d["routes"] = serde_json::json!([{"cidr": "192.168.1.0/24", "exit": false}, {"cidr": "0.0.0.0/0", "exit": true}]);
                 d["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
                 d["forwards"] = serde_json::Value::Bool(true);
             }

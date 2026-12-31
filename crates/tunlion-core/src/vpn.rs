@@ -480,9 +480,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn is_default_route(net: IpAddr, len: u8) -> bool {
-        tunlion_access::net::is_exit_len(len) && net.is_unspecified()
-    }
+    use filament_peerloop::l3::exit_route::is_default_route;
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("tunlion-vpn-{label}-{}", std::process::id()));

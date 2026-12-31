@@ -44,9 +44,9 @@ pub(super) struct AccessState {
     /// An index into `verbs()`: the fixed verbs, then `routes`.
     pub verb: usize,
     /// The prefixes this composer offers as `route:CIDR` verbs, after the
-    /// fixed ones: the router's (`wm::composer_routes`), when Share with… or
-    /// Use a network opened it.
-    pub routes: Vec<String>,
+    /// fixed ones, each with the CLI's `exit`: the router's
+    /// (`wm::composer_routes`), when Share with… or Use a network opened it.
+    pub routes: Vec<tunlion_desktop_common::api_types::RouteOffer>,
     pub on: Option<ax::Sel>,
     pub until: usize,
     pub patterning: bool,
@@ -91,7 +91,7 @@ impl AccessState {
         ax::VERBS
             .iter()
             .map(|v| v.to_string())
-            .chain(self.routes.iter().map(|c| ax::route_verb(c)))
+            .chain(self.routes.iter().map(|o| ax::route_verb(&o.cidr)))
             .filter(|v| self.forms.as_ref().is_none_or(|f| f.verb_ok(self.never, v)))
             .collect()
     }
@@ -224,7 +224,7 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
             let a = &mut s.access;
             a.composing = true;
             a.who = Some(ax::Sel::named("device", "pixel"));
-            a.verb = ax::VERBS.len() + routes.iter().position(|c| ax::is_exit(c)).unwrap_or(0);
+            a.verb = ax::VERBS.len() + routes.iter().position(|o| o.exit).unwrap_or(0);
             a.routes = routes;
             a.on = Some(ax::Sel::named("device", "studio"));
             a.effect = (2, String::new());
@@ -236,7 +236,7 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
             let me = s.me.clone();
             let extra = ax::rules(&serde_json::json!({"ok": true, "rules": [
                 {"name": "9a1e", "kind": "grant", "verb": "route:192.168.1.0/24", "who": {"type": "group", "name": "laptops"}, "on": {"type": "device", "name": "studio"}, "who_matches": [me, "pixel"], "on_matches": ["studio"], "state": "counts"},
-                {"name": "9a1f", "kind": "grant", "verb": "route:0.0.0.0/0", "who": {"type": "device", "name": me}, "on": {"type": "device", "name": "studio"}, "who_matches": [me], "on_matches": ["studio"], "state": "counts"}
+                {"name": "9a1f", "kind": "grant", "verb": "route:0.0.0.0/0", "exit": true, "who": {"type": "device", "name": me}, "on": {"type": "device", "name": "studio"}, "who_matches": [me], "on_matches": ["studio"], "state": "counts"}
             ]}))
             .unwrap_or_default();
             if let Some(r) = s.access.rules.as_mut() {
@@ -397,7 +397,8 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     let verb = verbs.get(a.verb).map_or("shell", String::as_str);
     g.set_verb_word(ax::verb_phrase(verb).into());
     g.set_prep(ax::prep(verb).into());
-    g.set_exit_line(a.composing.then(|| ax::exit_line(verb, a.who.as_ref(), a.on.as_ref())).flatten().unwrap_or_default().into());
+    let exit = a.routes.iter().any(|o| o.exit && ax::route_verb(&o.cidr) == verb);
+    g.set_exit_line(a.composing.then(|| ax::exit_line(exit, a.who.as_ref(), a.on.as_ref())).flatten().unwrap_or_default().into());
     g.set_who_word(a.who.as_ref().map(|w| if w.kind == "pattern" && w.name.is_empty() { "a pattern…".to_string() } else { w.word() }).unwrap_or_else(|| "pick who".into()).into());
     g.set_who_picked(a.who.is_some());
     g.set_on_picked(a.on.is_some());
@@ -479,7 +480,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
             })
             .collect();
         let exits = rules_read.map(|all| wm::exit_users(&d, &shown.as_ref().map(wm::Device::shown).unwrap_or_else(|| d.clone()), all)).unwrap_or_default();
-        if shown.as_ref().is_some_and(|x| wm::composer_routes(x).iter().any(|c| ax::is_exit(c))) {
+        if shown.as_ref().is_some_and(|x| wm::composer_routes(x).iter().any(|o| o.exit)) {
             rows.push(RouteRow {
                 cidr: tunlion_desktop_common::api_types::EXIT_ROUTE.into(),
                 words: "Exit node".into(),
@@ -515,7 +516,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
 /// router, and who as given (None: the owner picks, its picker open). The
 /// one composer: its effect before Save, its Confirm, its refusal.
 fn compose_route(c: &Ctx, who: Option<ax::Sel>, router: &str, cidr: &str) {
-    let Some(routes) = c.st.borrow().device(router).map(wm::composer_routes).filter(|r| r.iter().any(|x| x == cidr)) else { return };
+    let Some(routes) = c.st.borrow().device(router).map(wm::composer_routes).filter(|r| r.iter().any(|x| x.cidr == cidr)) else { return };
     c.select("rules");
     {
         let mut s = c.st.borrow_mut();
@@ -523,7 +524,7 @@ fn compose_route(c: &Ctx, who: Option<ax::Sel>, router: &str, cidr: &str) {
         let a = &mut s.access;
         a.close_composer();
         a.composing = true;
-        a.verb = ax::VERBS.len() + routes.iter().position(|x| x == cidr).unwrap_or(0);
+        a.verb = ax::VERBS.len() + routes.iter().position(|x| x.cidr == cidr).unwrap_or(0);
         a.routes = routes;
         a.who = who.clone();
         a.on = Some(ax::Sel::named("device", router));
@@ -1120,7 +1121,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             // Not the owner, on this device's own page: ask the owner with
             // the same command a terminal uses, filed (`--yes`).
             if wm::asks_owner(who == c.st.borrow().me, &c.st.borrow().status) {
-                let words = wm::ask_owner_title(&who, &router, &cidr);
+                let exit = wm::use_offers(&c.st.borrow().devices, &who).iter().any(|u| u.router == router.as_str() && u.cidr == cidr.as_str() && u.exit);
+                let words = wm::ask_owner_title(&who, &router, &cidr, exit);
                 let step = wm::ask_owner_args(&who, &router, &cidr);
                 run_steps(&c, vec![step], move |c, r| {
                     said(c, &r, format!("Asked the owner: {words}. It waits in their requests; the route starts once approved."));
@@ -1224,7 +1226,9 @@ mod tests {
         apply_reads(&mut a, contract("rules"));
         let forms = a.forms.clone().expect("the contract carries forms");
         let groups = a.groups.clone().unwrap_or_default();
-        a.routes = vec!["192.168.1.0/24".into(), "0.0.0.0/0".into()];
+        a.routes = [("192.168.1.0/24", false), ("0.0.0.0/0", true)]
+            .map(|(cidr, exit)| tunlion_desktop_common::api_types::RouteOffer { cidr: cidr.into(), iface: String::new(), exit })
+            .to_vec();
         let mut offered = 0;
         for never in [false, true] {
             a.never = never;

@@ -838,6 +838,13 @@ pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
     norm.parse().ok()
 }
 
+/// The exit rule ([`Prefix::is_exit`]) on a prefix written as text: what the
+/// daemon's and the CLI's JSON carry as `exit` beside each prefix, so no
+/// client decides it from the string. Not a prefix: not an exit.
+pub fn is_exit_cidr(cidr: &str) -> bool {
+    parse_prefix(cidr).is_some_and(|p| p.is_exit())
+}
+
 /// The prefixes live owner grants name this device the router for
 /// ([`tunlion_access::Engine::route_prefixes_on`]): what it may serve, with
 /// its own networks deciding the rest (`mesh::route::served_prefixes`).

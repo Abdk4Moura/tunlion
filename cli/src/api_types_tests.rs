@@ -222,11 +222,12 @@ fn card_lengths_are_the_models() {
 #[test]
 fn route_offers_are_a_forwarding_devices_networks_then_its_exit() {
     use crate::api_types::{route_offer_words, route_offers, RouteOffer};
+    // `exit` is the core's, as the JSON carries it.
     let nets = vec![
-        ("192.168.1.0/24".to_string(), "eth0".to_string()),
-        ("10.0.0.0/16".to_string(), String::new()),
-        ("192.168.1.0/24".to_string(), "eth1".to_string()),
-        ("0.0.0.0/0".to_string(), "eth0".to_string()),
+        ("192.168.1.0/24".to_string(), "eth0".to_string(), false),
+        ("10.0.0.0/16".to_string(), String::new(), false),
+        ("192.168.1.0/24".to_string(), "eth1".to_string(), false),
+        ("0.0.0.0/0".to_string(), "eth0".to_string(), true),
     ];
     assert!(route_offers(&nets, false).is_empty(), "no forwarding, no router");
     let o = route_offers(&nets, true);

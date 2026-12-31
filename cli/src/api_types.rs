@@ -524,12 +524,6 @@ fn pre_number(pre: Option<&str>) -> u64 {
 /// The route a "Use <router> as exit node" choice grants.
 pub const EXIT_ROUTE: &str = "0.0.0.0/0";
 
-/// A default route (`0.0.0.0/0`, `::/0`): an exit node's, not a network a
-/// device sits on. Pure.
-pub fn is_exit_route(cidr: &str) -> bool {
-    matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
-}
-
 /// One way to use a device as a router: a network it is on, or its exit
 /// node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,17 +534,18 @@ pub struct RouteOffer {
 }
 
 /// What a device offers as a router, from what it says about itself
-/// (`networks` as (prefix, interface), `forwards`): nothing unless it can
-/// forward; then each network it is on, each once (a default route is no
-/// network), then its exit node. Pure.
-pub fn route_offers(networks: &[(String, String)], forwards: bool) -> Vec<RouteOffer> {
+/// (`networks` as (prefix, interface, exit), `forwards`): nothing unless it
+/// can forward; then each network it is on, each once (an exit prefix is no
+/// network: its `exit` is the core's rule, carried in the JSON), then its
+/// exit node. Pure.
+pub fn route_offers(networks: &[(String, String, bool)], forwards: bool) -> Vec<RouteOffer> {
     if !forwards {
         return Vec::new();
     }
     let mut out: Vec<RouteOffer> = Vec::new();
-    for (cidr, iface) in networks {
+    for (cidr, iface, exit) in networks {
         let cidr = cidr.trim();
-        if !cidr.is_empty() && !is_exit_route(cidr) && !out.iter().any(|o| o.cidr == cidr) {
+        if !cidr.is_empty() && !exit && !out.iter().any(|o| o.cidr == cidr) {
             out.push(RouteOffer { cidr: cidr.to_string(), iface: iface.trim().to_string(), exit: false });
         }
     }

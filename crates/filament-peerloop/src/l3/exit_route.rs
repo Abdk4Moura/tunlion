@@ -49,8 +49,14 @@ pub const EXIT_TABLE: &str = "51820";
 pub const EXIT_RULE_PRIORITY: &str = "5182";
 
 /// Is this prefix a default route, the thing that cannot go in the main table?
+/// The core's exit rule ([`tunlion_access::Prefix::is_exit`]) on the
+/// installed form. Every installed prefix was normalized on the way in
+/// (`access_gate::parse_prefix`), so a /0 here names the unspecified address;
+/// that is asserted, not decided again.
 pub fn is_default_route(net: IpAddr, len: u8) -> bool {
-    tunlion_access::net::is_exit_len(len) && net.is_unspecified()
+    let exit = tunlion_access::Prefix::new(net, len).is_some_and(|p| p.is_exit());
+    debug_assert!(!exit || net.is_unspecified(), "an installed prefix is normalized: {net}/{len}");
+    exit
 }
 
 /// THE answer to "may this peer be the exit node": the default routes
@@ -63,12 +69,9 @@ pub fn is_default_route(net: IpAddr, len: u8) -> bool {
 /// IPv4 first, each once.
 pub fn exit_defaults(installed: &[(IpAddr, u8)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for want in ["0.0.0.0/0", "::/0"] {
-        let hit = installed.iter().any(|(net, len)| {
-            is_default_route(*net, *len) && net.is_ipv4() == want.starts_with("0.")
-        });
-        if hit {
-            out.push(want.to_string());
+    for v4 in [true, false] {
+        if let Some((net, len)) = installed.iter().find(|(net, len)| is_default_route(*net, *len) && net.is_ipv4() == v4) {
+            out.push(format!("{net}/{len}"));
         }
     }
     out
@@ -236,16 +239,16 @@ mod tests {
         assert!(exit.contains(&"::/0".to_string()));
     }
 
-    /// Exhaustive over every subset of {v4 default, v6 default, a subnet, a
-    /// malformed /0}: the exit node's default routes are exactly the default
-    /// routes installed through it, each family on its own.
+    /// Exhaustive over every subset of {v4 default, v6 default, a subnet,
+    /// half the v4 space}: the exit node's default routes are exactly the
+    /// default routes installed through it, each family on its own.
     #[test]
     fn exit_defaults_are_exactly_the_installed_default_routes() {
         let universe: [(IpAddr, u8); 4] = [
             ("0.0.0.0".parse().unwrap(), 0),
             ("::".parse().unwrap(), 0),
             ("10.9.0.0".parse().unwrap(), 16),
-            ("10.0.0.1".parse().unwrap(), 0),
+            ("0.0.0.0".parse().unwrap(), 1),
         ];
         for mask in 0u32..(1 << universe.len()) {
             let installed: Vec<(IpAddr, u8)> =
@@ -268,8 +271,7 @@ mod tests {
         assert!(is_default_route("0.0.0.0".parse().unwrap(), 0));
         assert!(is_default_route("::".parse().unwrap(), 0));
         assert!(!is_default_route("10.66.0.0".parse().unwrap(), 24));
-        // A /0 that is not the unspecified address is malformed, not a default.
-        assert!(!is_default_route("10.0.0.1".parse().unwrap(), 0));
+        assert!(!is_default_route("0.0.0.0".parse().unwrap(), 1), "half the space is a network, not the exit");
     }
 
     /// Routing the tunnel through the tunnel is the oscillation this exists to
