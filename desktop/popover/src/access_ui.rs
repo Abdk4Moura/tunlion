@@ -275,6 +275,13 @@ fn rows(v: Vec<ax::RuleRow>) -> ModelRc<RuleRow> {
 
 /// The device whose groups and access the page shows: this device on its
 /// own page, else the device on show.
+/// The name `rules`/`groups --json` call a device by, for the device the
+/// window addresses as `addr` (its key name, from `devices --json`): by its
+/// key. This device is `me` in both.
+fn rules_name(s: &State, addr: &str) -> String {
+    s.device(addr).and_then(|d| ax::rules_name(&s.access.devices, &d.key)).unwrap_or(addr).to_string()
+}
+
 fn device_shown(s: &State) -> Option<String> {
     if s.sel == "this" {
         Some(s.me.clone())
@@ -396,13 +403,15 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
 
     // A device's groups and what others can do on it.
     if let Some(d) = device_shown(s) {
-        g.set_dev_name(d.clone().into());
-        let mine = ax::groups_of(&groups, &d);
+        // Drawn by its name; matched in the rules and groups by theirs.
+        let named = rules_name(s, &d);
+        g.set_dev_name(s.device(&d).map_or_else(|| d.clone(), |x| x.shown()).into());
+        let mine = ax::groups_of(&groups, &named);
         g.set_dev_groups(ModelRc::new(VecModel::from(mine.iter().map(|x| SharedString::from(x.as_str())).collect::<Vec<_>>())));
-        g.set_dev_waits(wait_rows(ax::waiting_for_device(&a.waiting, &d)));
-        g.set_join_choices(names(&join_list(a, &d)));
+        g.set_dev_waits(wait_rows(ax::waiting_for_device(&a.waiting, &named)));
+        g.set_join_choices(names(&join_list(a, &named)));
         g.set_others(ModelRc::new(VecModel::from(
-            ax::other_rows(&rules, &d).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
+            ax::other_rows(&rules, &named).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
         )));
         // The prefixes it serves (the `routes` of its devices row), and the
         // networks it could use through the devices that forward.
@@ -570,7 +579,7 @@ fn ask_change(c: &Ctx, m: Move) {
             }
             let now = s.now;
             let rules = s.access.rules.clone().unwrap_or_default();
-            let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &m.device);
+            let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &rules_name(&s, &m.device));
             match v.flatten().map(|v| ax::preview(&v)) {
                 Some(Ok(p)) => {
                     s.access.change_effect = (2, if m.rename.is_empty() { ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now) } else { ax::rename_effect(&p, &m.group, &m.rename) });
@@ -974,7 +983,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             let m = {
                 let s = c.st.borrow();
                 let Some(d) = device_shown(&s) else { return };
-                let Some(g) = join_groups(&s.access, &d).get(i.max(0) as usize).copied() else { return };
+                let Some(g) = join_groups(&s.access, &rules_name(&s, &d)).get(i.max(0) as usize).copied() else { return };
                 Move { rename: String::new(), at: "device", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
             };
             if let Some(ui) = c.ui.upgrade() {
@@ -1027,9 +1036,13 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     {
         let c = c.clone();
         g.on_open_device(move |name| {
-            // A device's page is addressed by its key; a member is named by
-            // the rules' device name, which is the same in a mesh.
-            let key = c.st.borrow().devices.iter().find(|d| d.name == name.as_str()).map(|d| d.name.clone()).unwrap_or_else(|| name.to_string());
+            // A device's page is addressed by its key name; a member is
+            // named by the rules' device name: the two meet at its key.
+            let key = {
+                let s = c.st.borrow();
+                let k = s.access.devices.iter().find(|(n, _)| n == name.as_str()).map(|(_, k)| k.as_str()).unwrap_or_default();
+                s.devices.iter().find(|d| (!k.is_empty() && d.key.eq_ignore_ascii_case(k)) || d.name == name.as_str()).map(|d| d.name.clone()).unwrap_or_else(|| name.to_string())
+            };
             c.select(&key);
         });
     }

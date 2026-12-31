@@ -715,7 +715,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // own view (#964), else `devices --json` membership. Never the join keys
     // it used: a device can leave a group its key named.
     let groups = match s.access.groups.as_deref() {
-        Some(all) => tunlion_desktop_common::access::groups_of(all, &d.name).join(", "),
+        Some(all) => tunlion_desktop_common::access::groups_of(all, tunlion_desktop_common::access::rules_name(&s.access.devices, &d.key).unwrap_or(&d.name)).join(", "),
         None => view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| d.groups.join(", ")),
     };
     ui.set_device(device_item(&d, s.now));
@@ -787,7 +787,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         (2, ux::cant_yet(ux::Verb::Shell { as_root: false }, &d.shown()), String::new())
     } else {
         // A name with hidden characters is never printed as a command.
-        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.name) })
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", wm::command_name(&d, &s.devices)) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -853,7 +853,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
     sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
     // No command to copy for a name with hidden characters.
-    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(&d.name, person) };
+    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(&wm::command_name(&d, &s.devices), person) };
     ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
     // The request pinned on top, from Details: the card itself answers it
     // (the copy-paste command line is gone, owner decision 4).
@@ -2118,7 +2118,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_open_shell(move || {
-            let name = c.st.borrow().sel.clone();
+            // The command the page printed: the name, when it is one.
+            let name = {
+                let s = c.st.borrow();
+                s.device(&s.sel).filter(|d| d.mark.is_none()).map(|d| wm::command_name(d, &s.devices)).unwrap_or_else(|| s.sel.clone())
+            };
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());

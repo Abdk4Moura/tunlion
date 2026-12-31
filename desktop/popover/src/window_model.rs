@@ -76,6 +76,9 @@ pub struct Device {
     /// Whether it says it can forward traffic (`forwards`): None when it
     /// said nothing. Only a device that forwards is offered as a router.
     pub forwards: Option<bool>,
+    /// Its device key (`key`, 64 hex), where the CLI gives it: how this row
+    /// meets the names `rules`/`groups --json` use for the same device.
+    pub key: String,
 }
 
 /// One network a device says it is on: its prefix and the interface it is
@@ -290,6 +293,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 routes: routes(&d["routes"]),
                 networks: networks(&d["networks"]),
                 forwards: d["forwards"].as_bool(),
+                key: d["key"].as_str().filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_ascii_lowercase(),
             })
         })
         .collect();
@@ -1507,6 +1511,17 @@ pub fn set_command(key: &str, value: &str) -> String {
     format!("tunlion set {key} {}", if value.contains(' ') || value.is_empty() { format!("'{value}'") } else { value.to_string() })
 }
 
+/// The name a printed command calls `d` by: its name as drawn when that is
+/// a plain name no other row draws (the CLI resolves a device's name), else
+/// the key name it is addressed by. Pure.
+pub fn command_name(d: &Device, all: &[Device]) -> String {
+    let label = d.label.as_str();
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let plain = d.mark.is_none() && plain_name(label) && label.chars().all(word) && !label.chars().all(|c| c.is_ascii_hexdigit());
+    let unique = all.iter().filter(|x| x.label.eq_ignore_ascii_case(label) || x.name.eq_ignore_ascii_case(label)).count() == 1;
+    if plain && unique { label.to_string() } else { d.name.clone() }
+}
+
 /// The device menu's commands: one per verb (every window action is one
 /// CLI command, design section 1).
 pub fn device_commands(name: &str, person: bool) -> Vec<String> {
@@ -2719,6 +2734,15 @@ mod tests {
     fn the_device_menu_copies_one_command_per_verb() {
         assert_eq!(device_commands("studio", false), ["tunlion shell studio", "tunlion send <file> --to studio", "tunlion mount studio", "tunlion reach studio --json"]);
         assert_eq!(device_commands("jane-thinkpad", true), ["tunlion send <file> --to jane-thinkpad"]);
+        // Commands say a device's name when it is plain and no other row
+        // draws it; else the key name it is addressed by.
+        let dev = |name: &str, label: &str| Device { name: name.into(), label: label.into(), ..Default::default() };
+        let all = [dev("f44b33c3d03b5b42db6a", "dovm"), dev("b7420f516d75bc06e49a", "my mac"), dev("0c4f1a9e2b7d8a3c5e61", "web"), dev("1d4f1a9e2b7d8a3c5e61", "Web")];
+        assert_eq!(command_name(&all[0], &all), "dovm");
+        assert_eq!(command_name(&all[1], &all), "b7420f516d75bc06e49a", "a name with a space is not one word");
+        assert_eq!(command_name(&all[2], &all), "0c4f1a9e2b7d8a3c5e61", "two rows draw it");
+        let marked = Device { mark: Some("x".into()), ..dev("2d4f1a9e2b7d8a3c5e61", "lab") };
+        assert_eq!(command_name(&marked, std::slice::from_ref(&marked)), "2d4f1a9e2b7d8a3c5e61");
         assert_eq!(ask_verb("mount"), "open folders");
         assert_eq!(ask_verb("transfer"), "send files");
     }

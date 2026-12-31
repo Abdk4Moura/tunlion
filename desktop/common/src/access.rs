@@ -608,6 +608,13 @@ pub fn devices(v: &Value) -> Vec<(String, String)> {
     v["devices"].as_array().into_iter().flatten().filter_map(|row| Some((crate::safe_text(row["name"].as_str()?), row["key"].as_str()?.to_string()))).collect()
 }
 
+/// The name `rules` and `groups --json` call the device with `key` by: the
+/// one place the two lists meet (`devices --json` addresses a device by its
+/// key name, these by its label). None for no key, or a device not listed.
+pub fn rules_name<'a>(devices: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    devices.iter().find(|(_, k)| !key.is_empty() && k.eq_ignore_ascii_case(key)).map(|(n, _)| n.as_str())
+}
+
 /// The group changes waiting in `pending list --json`, each once: a create
 /// is its group with the first devices queued into it. Items that are not
 /// group changes are left out.
@@ -864,7 +871,7 @@ pub struct RuleRow {
     /// A never's grants it cuts now, by key, and in words.
     pub cuts: Vec<String>,
     pub cuts_words: String,
-    /// The head of each side's list: "Who", "Pattern web-*", "@all", "@default"; "On" likewise.
+    /// The head of each side's list: "From", "From pattern web-*", "From @all"; "On", "On @default" likewise.
     pub who_head: String,
     pub on_head: String,
     pub signed_by: String,
@@ -872,12 +879,16 @@ pub struct RuleRow {
     pub left: String,
 }
 
-fn head(s: &Sel, plain: &str) -> String {
+/// A side's head, led by the side's word as the rule sentence has it
+/// ("From @all", "On @all"): the two sides of "everyone may open folders on
+/// every device" match the same devices, and unlabelled they read as one
+/// row twice.
+fn head(s: &Sel, side: &str) -> String {
     match s.kind.as_str() {
-        "pattern" => format!("Pattern {}", s.name),
-        "all" => "@all".into(),
-        "default" => "@default".into(),
-        _ => plain.into(),
+        "pattern" => format!("{side} pattern {}", s.name),
+        "all" => format!("{side} @all"),
+        "default" => format!("{side} @default"),
+        _ => side.into(),
     }
 }
 
@@ -964,7 +975,7 @@ pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
         cut_by: r.overridden_by.iter().find(|n| all.iter().any(|x| &x.name == *n)).cloned().unwrap_or_default(),
         cuts: cuts_of(r, all).0,
         cuts_words: cuts_of(r, all).1,
-        who_head: if r.never && r.who.kind == "all" { "@all, including paired people".into() } else { head(&r.who, "Who") },
+        who_head: if r.never && r.who.kind == "all" { "From @all, including paired people".into() } else { head(&r.who, "From") },
         on_head: head(&r.on, "On"),
         signed_by: r.signed_by.clone(),
         left: r.until.filter(|_| !r.never).map(|t| left_words(t, now)).unwrap_or_default(),
@@ -1256,7 +1267,7 @@ mod tests {
         let rows = rule_rows(&r, 1796394900);
         let never = rows.iter().find(|x| x.key == "n1").unwrap();
         assert_eq!((never.who.as_str(), never.middle.as_str(), never.on.as_str()), ("everyone, including paired people", "opens a shell on", "build-1"));
-        assert_eq!(never.who_head, "@all, including paired people");
+        assert_eq!(never.who_head, "From @all, including paired people");
         assert_eq!(sentence(&r[0]), "everyone, including paired people, never opens a shell on build-1");
         assert_eq!(rows.iter().find(|x| x.key == "g1").unwrap().except, "except @all (never)");
     }
@@ -1279,7 +1290,7 @@ mod tests {
         assert_eq!(rows[1].cuts_words, "Cuts: everyone may open a shell on servers, for guest-ipad");
         assert_eq!(rows[1].cuts, [r[0].name.clone()]);
         assert_eq!(rows[0].cut_by, r[1].name);
-        assert_eq!((rows[2].who_head.as_str(), rows[2].on_head.as_str()), ("Pattern web-*", "@default"));
+        assert_eq!((rows[2].who_head.as_str(), rows[2].on_head.as_str()), ("From pattern web-*", "On @default"));
         assert_eq!(rows[3].left, "3 h 25 min left");
         assert_eq!(left_words(1000 + 45 * 60, 1000), "45 min left");
         let j = serde_json::to_value(&rows[0]).unwrap();
