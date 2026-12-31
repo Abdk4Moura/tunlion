@@ -125,7 +125,33 @@ pub(crate) struct VpnState {
     l3: Mutex<Option<std::sync::Arc<filament_peerloop::l3::L3>>>,
 }
 
+/// Where the choice is kept: `off`, or `router <name>`. No file is Granted.
+const EXIT_FILE: &str = "exit-node";
+
+impl ExitWanted {
+    fn load(dir: &Path) -> Self {
+        match std::fs::read_to_string(dir.join(EXIT_FILE)).unwrap_or_default().trim_end() {
+            "off" => ExitWanted::Off,
+            other => other.strip_prefix("router ").map_or(ExitWanted::Granted, |r| ExitWanted::Router(r.to_string())),
+        }
+    }
+
+    fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let text = match self {
+            ExitWanted::Granted => return Ok(()),
+            ExitWanted::Off => "off".to_string(),
+            ExitWanted::Router(r) => format!("router {r}"),
+        };
+        std::fs::write(dir.join(EXIT_FILE), text)
+    }
+}
+
 impl VpnState {
+    /// The state with the exit choice this phone kept.
+    pub(crate) fn kept(dir: &Path) -> Self {
+        Self { exit_node: Mutex::new(ExitWanted::load(dir)), ..Self::default() }
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
@@ -334,7 +360,9 @@ impl Core {
                 return Err(CoreError::Usage(format!("'{name}' cannot be the exit node: {}", why.words())));
             }
         }
-        self.vpn.set_exit_node(name.map_or(ExitWanted::Off, ExitWanted::Router));
+        let wanted = name.map_or(ExitWanted::Off, ExitWanted::Router);
+        wanted.save(&self.dir).map_err(|e| CoreError::Io(format!("could not keep the exit node choice: {e}")))?;
+        self.vpn.set_exit_node(wanted);
         self.apply_exit_wanted();
         plan(&self.dir, &self.vpn, &self.installed_routes(), &self.exits_now())
     }
@@ -555,6 +583,19 @@ mod tests {
         assert!(!off.routes.iter().any(|r| r.prefix == 0), "none removes both defaults");
         assert_eq!(off.exit_node, None);
         assert_eq!(off.exit_nodes, vec!["desk".to_string()], "still offered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turn off is a choice, not a session: a restart keeps it.
+    #[test]
+    fn turning_the_exit_node_off_stays_off_after_a_restart() {
+        let dir = temp_dir("exit-off-restart");
+        OverlayKey::in_dir(&dir).public_key_bytes().unwrap();
+        let core = Core::open(&dir).unwrap();
+        assert_eq!(core.vpn.exit_node(), ExitWanted::Granted, "the default");
+        core.vpn_set_exit_node(None).unwrap();
+        drop(core);
+        assert_eq!(Core::open(&dir).unwrap().vpn.exit_node(), ExitWanted::Off);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
