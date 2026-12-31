@@ -1084,14 +1084,12 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
         }
         Some(RequestsAction::Approve {
             id,
-            allow: _,
+            allow,
             duration,
-        }) if crate::signed_requests::is_signed_id(&id) && crate::signed_requests::find(&crate::signed_requests::rows_here(), &id).is_ok() => {
+        }) if crate::signed_requests::answers_signed(&id, allow.as_deref(), &crate::signed_requests::rows_here())? => {
             crate::signed_requests::approve(&id, duration.as_deref(), crate::exit_codes::json_mode(), yes).await?;
         }
-        Some(RequestsAction::Deny { id })
-            if crate::signed_requests::is_signed_id(&id) && crate::signed_requests::find(&crate::signed_requests::rows_here(), &id).is_ok() =>
-        {
+        Some(RequestsAction::Deny { id }) if crate::signed_requests::answers_signed(&id, None, &crate::signed_requests::rows_here())? => {
             crate::signed_requests::deny(&id, crate::exit_codes::json_mode(), yes).await?;
         }
         Some(RequestsAction::Approve {

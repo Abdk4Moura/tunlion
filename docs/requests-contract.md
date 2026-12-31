@@ -1,7 +1,7 @@
 # Requests: the M2 to M5b contract
 
-The one request model (CONTRACT.md "Requests: one model", `proofs/access_model.py`
-REQ-*) is built in four parallel pieces: M2 (engine and bridge), M3 (CLI), M5
+The signed request model (CONTRACT.md "Requests: two kinds today, one model to
+come", `proofs/access_model.py` REQ-*) is built in four parallel pieces: M2 (engine and bridge), M3 (CLI), M5
 (window, tray, popover) and then M5b (the freeze card). This page fixes what
 they build against, so none waits for another. The model is the spec; where this
 page and the model differ, the model wins and this page is fixed.
@@ -215,7 +215,16 @@ whole. `requests approve|deny <id>`: an argument of 1 to 20 decimal digits is
 the consent store's numeric id; anything else is a signed request id, a hex
 prefix of at least 8 digits that matches one held request. The CLI prints 12
 hex digits, more when those 12 are all decimal digits, until a letter appears
-or there are 21.
+or there are 21. One function picks the kind (`signed_requests::answers_signed`).
+
+**Two kinds behind one verb, for this release.** Only route asks (a network or
+an exit node) are signed requests today. A refused `shell` or `exec` still
+files a consent ask in the target daemon's consent store (`requests.json`,
+`list-pending`, `access_ask.rs`): not a signed object, approved with
+`--allow <cap>` (which must match the ask) and `--for`. `--allow` on a signed
+request is a usage error, never dropped: a signed request grants what it
+asked for. After the release the shell and exec asks move to signed requests
+and the consent store is deleted, so one model and one id form remain.
 
 The card's lengths are one function, `api_types::card_lengths(wants)` (the
 desktop's `length::lengths` is that function): the usual four (1 hour, today, 7

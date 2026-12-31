@@ -1539,7 +1539,7 @@ device's local settings or switches.
   already allowed. Expiry 24 h (1 h for shell) from when that request was
   made; a re-ask replaces it and restarts the clock; rate-limited. Routing,
   the one-touch card, the owner override, lockdown, withdraw and the temporary
-  guest's end are in "Requests: one model" below.
+  guest's end are in "Requests: two kinds today, one model to come" below.
 - A13 **Gossip and history.** Every device passes on every object it accepts.
   Each device's history is a hash chain whose head is gossiped; a rewrite below
   a held head is reported to every device that can confirm owner actions. Only
@@ -1566,12 +1566,36 @@ device's local settings or switches.
   `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
   `self-lapsed-refuses`).
 
-## Requests: one model, routing and the request's life
+## Requests: two kinds today, one model to come
 
-One request model serves the CLI, the window, the popover, the browser and the
-phone; a client differs only in how it waits, and a refusal creates the same
-signed request everywhere: who asks, for what (shell, files, folders, or the
-use of the device's network), which device, how long, and a note.
+Two kinds of request exist in this release. Both are listed by `tunlion
+requests` (and shown in the window and the tray) and answered with `requests
+approve|deny <id>`; the id picks the kind.
+
+- **Signed requests** (`Request` objects, the model this section describes):
+  filed today for the use of another device's network or exit node (route
+  asks, `signed_requests::file_route_ask`). Who asks, for what, which device,
+  how long and a note are signed by the asker and gossiped like every object.
+  The id is the request's hash, a hex prefix of at least 8 digits. Approving
+  grants exactly what was asked; `--for` picks a length the card offers.
+  `--allow` picks nothing here, so `requests approve <id> --allow <cap>` on a
+  signed request is refused with a usage error rather than ignored.
+- **Consent asks** (the target daemon's consent store, `requests.json`,
+  `list-pending`; filed by `cli/src/access_ask.rs` when a refused `shell` or
+  `exec` asks from the menu or with `--request`). They are not signed objects
+  and live only on the target daemon. The id is 1 to 20 decimal digits.
+  `--allow` names the capability granted (it must match the ask; the daemon
+  checks) and `--for` the window. The routing, the one touch and the owner
+  override below do not apply to them.
+
+`requests approve|deny <id>` takes the signed request when the id has a signed
+id's shape and a held signed request matches it, else the consent ask
+(`signed_requests::answers_signed`, the one function that decides it). After
+this release the consent asks move to signed requests and the consent store
+is deleted: then one model serves the CLI, the window, the popover, the browser
+and the phone, a client differs only in how it waits, and a refusal creates
+the same signed request everywhere. Until then the rules below are the signed
+requests'.
 
 - **Routing picks the shortest path to yes; tunlion chooses, never the asker.**
   (a) When the asker can authorize right there, the target owner's primary key

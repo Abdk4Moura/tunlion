@@ -137,6 +137,29 @@ pub(crate) fn is_signed_id(id: &str) -> bool {
     !(1..=20).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Which of the two kinds of request `requests approve/deny <id>` answers
+/// (CONTRACT.md "Requests"): a signed request when `id` has a signed id's
+/// shape and names one of `rows`, else the consent store's numbered ask.
+/// `--allow` picks the capability only for a consent ask; a signed request
+/// grants what it asked for (its length is picked with `--for`), so
+/// `--allow` with one is refused, never dropped. Pure over `rows`.
+pub(crate) fn answers_signed(id: &str, allow: Option<&str>, rows: &[RequestRow]) -> Result<bool> {
+    if !is_signed_id(id) || find(rows, id).is_err() {
+        return Ok(false);
+    }
+    match allow {
+        Some(a) => Err(err(
+            ExitKind::Usage,
+            format!(
+                "--allow {a} applies to a numbered consent ask; {} is a signed request, which grants what it asked for. \
+                 Approve it without --allow (--for picks how long).",
+                crate::access_target::shown(id.trim())
+            ),
+        )),
+        None => Ok(true),
+    }
+}
+
 /// The one held request `id` names: a hex prefix of at least 8 digits that
 /// matches exactly one. Pure over `rows`.
 pub(crate) fn find<'a>(rows: &'a [RequestRow], id: &str) -> Result<&'a RequestRow> {
@@ -658,6 +681,24 @@ mod tests {
         // This device (not the asker) lists another's request only while pending.
         assert!(m.rows(now).iter().all(|r| r.hash != m.exit), "a withdrawn request of another device is listed");
         assert!(m.rows(now).iter().any(|r| r.hash == m.subnet));
+    }
+
+    /// `requests approve <signed id> --allow <cap>` is refused with a usage
+    /// error naming the flag: a signed request grants what it asked for, and
+    /// the flag was silently dropped before (audit 0.9.10 #11). Without the
+    /// flag the signed request answers; a numbered id, or a hex id no held
+    /// request has, goes to the consent store.
+    #[test]
+    fn allow_on_a_signed_request_is_refused_not_dropped() {
+        let m = route_mesh("allow");
+        let rows = m.rows(AT + 60);
+        let id = hash_id(&m.subnet);
+        assert!(answers_signed(&id, None, &rows).unwrap(), "a signed request answers");
+        let e = answers_signed(&id, Some("shell"), &rows).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Usage, "{e}");
+        assert!(e.to_string().contains("--allow shell") && e.to_string().contains("signed request"), "{e}");
+        assert!(!answers_signed("12", Some("shell"), &rows).unwrap(), "a consent ask takes --allow");
+        assert!(!answers_signed("0123abcd", Some("shell"), &rows).unwrap(), "no such signed request: the consent store says so");
     }
 
     /// Ids: 1 to 20 decimal digits are the consent store's; anything else is
