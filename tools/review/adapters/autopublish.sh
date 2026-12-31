@@ -43,15 +43,8 @@ export CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_PROFILE_TEST_OPT_LEVEL=2
 (cd "$src/frontend" && npm ci --silent --no-audit --no-fund) || log "npm ci failed: the browser client will be missing"
 
 # The Android crawl is the mockup lane's; ask for one of this commit if it has none.
-# A crawl of any commit with the same android/ is a crawl of this one.
-crawl_of() {
-    local dir of want
-    want=$(git -C "$src" rev-parse "$sha:android")
-    for dir in $(ls -d "$MOCKUP"/bundles/2* | sort -r); do
-        of=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$dir/meta.json" 2>/dev/null) || continue
-        [ "$(git -C "$src" rev-parse -q --verify "$of:android")" != "$want" ] || { echo "$dir"; return; }
-    done
-}
+# The adapter decides which crawl serves this commit.
+crawl_of() { python3 "$src/tools/review/adapters/android/bundle.py" --find-crawl "$MOCKUP/bundles" "$sha"; }
 crawl=$(crawl_of)
 if [ -z "$crawl" ]; then
     "$MOCKUP/regen.sh" "$sha" "$BRANCH" >"$WORK/regen.log" 2>&1 || log "the Android crawl failed ($WORK/regen.log)"

@@ -7,10 +7,12 @@ declared.txt is the list of screens the phone app should have. A screen's id com
 phone state, the route and the taps that reach it, so it holds from build to build.
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -147,6 +149,26 @@ def links(screen, edges, targets):
     return out
 
 
+def same_app(crawled, sha):
+    """Whether a crawl of one commit is a crawl of the other: their android/ is the same."""
+    trees = []
+    for commit in (crawled, sha):
+        try:
+            trees.append(common.git("rev-parse", "--verify", f"{commit}:android"))
+        except subprocess.CalledProcessError:
+            return False  # a commit this checkout does not have
+    return trees[0] == trees[1]
+
+
+def find_crawl(folder, sha):
+    """The newest crawl under folder that serves sha, or None."""
+    for meta in sorted(glob.glob(os.path.join(folder, "2*", "meta.json")), reverse=True):
+        with open(meta) as f:
+            if same_app(json.load(f)["sha"], sha):
+                return os.path.dirname(meta)
+    return None
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
@@ -205,11 +227,15 @@ def main():
         if route not in seen:
             bundle.declare(f"android/route/{route.lower().replace('_', '-')}")
     sha = a.sha or meta["sha"]
-    if common.git("rev-parse", f"{sha}:android") != common.git("rev-parse", f"{meta['sha']}:android"):
+    if not same_app(meta["sha"], sha):
         raise SystemExit(f"the crawl is of {meta['sha'][:12]}, whose android/ differs from {sha[:12]}'s")
     info = common.build_info(sha, a.branch or meta.get("label") or meta.get("ref"))
     bundle.write(info)
 
 
 if __name__ == "__main__":
-    main()
+    # bundle.py --find-crawl <crawls folder> <sha>: print the crawl to publish for a commit.
+    if sys.argv[1:2] == ["--find-crawl"]:
+        print(find_crawl(*sys.argv[2:4]) or "", end="")
+    else:
+        main()

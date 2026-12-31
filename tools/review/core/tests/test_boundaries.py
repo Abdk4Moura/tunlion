@@ -61,6 +61,11 @@ class Boundaries(unittest.TestCase):
                 self.assertTrue(found, f"the pattern for {decision!r} matches nothing: update this guard")
                 self.assertEqual(set(found), {(module, function)})
 
+    def test_one_place_says_whether_a_crawl_serves_a_commit(self):
+        found = [os.path.basename(p) for p in glob.glob(os.path.join(CORE, "..", "adapters", "**", "*.*"), recursive=True)
+                 if p.endswith((".py", ".sh")) for line in read(p).splitlines() if re.search(r""":android["'}]""", line)]
+        self.assertEqual(found, ["bundle.py"])
+
     def test_the_page_renders_decisions_and_makes_none(self):
         self.assertTrue(WEB)
         for path in WEB:
