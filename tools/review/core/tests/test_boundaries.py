@@ -18,6 +18,8 @@ DECISIONS = {
     "who may rewrite": ("store.py", "may_change", r"""words\[["']owner["']\]|target\[["']owner["']\]"""),
     "where a comment sits": ("anchor.py", "place", r"""["']stale["']: """),
     "who the author is": ("server.py", "author_of", r"""["']Bearer """),
+    "which images a capture has": ("validate.py", "files_of", r"""for \w+ in \w+\.get\("frames", \[\]\)\]$"""),
+    "whether two captures look the same": ("store.py", "diff", r"differ\.compare\("),
 }
 
 

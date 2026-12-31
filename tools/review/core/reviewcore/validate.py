@@ -84,7 +84,7 @@ def bundle_errors(directory):
             errors.append(f"{where}: id must start with its client {s['client']!r}/")
         if s["id"] not in declared:
             errors.append(f"{where}: captured but not declared")
-        for file in files_of(s):
+        for file in files_of(s) + ([s["thumb"]] if "thumb" in s else []):
             path = os.path.realpath(os.path.join(root, file))
             if ".." in file.split("/") or not path.startswith(root + os.sep):
                 errors.append(f"{where}: file leaves the bundle")

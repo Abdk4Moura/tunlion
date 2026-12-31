@@ -205,6 +205,9 @@ class Store:
                         shutil.copyfile(os.path.join(bundle, name), target)
                         with open(target, "rb") as f:
                             hashes.append(hashlib.sha256(f.read()).hexdigest()[:20])
+                    if "thumb" in s:  # a small copy for lists and maps; never compared
+                        os.makedirs(os.path.dirname(os.path.join(files, s["thumb"])), exist_ok=True)
+                        shutil.copyfile(os.path.join(bundle, s["thumb"]), os.path.join(files, s["thumb"]))
                     capture = {**s, "h": hashes[0] if len(hashes) == 1 else
                                hashlib.sha256(" ".join(hashes).encode()).hexdigest()[:20]}
                     screens.append(capture)
@@ -213,10 +216,12 @@ class Store:
                          if (c["id"], c["theme"]) in before and before[(c["id"], c["theme"])]["h"] != c["h"]]
                 if again:
                     old_files = os.path.join(self.builds_dir, previous["id"], "files", client)
+                    # Screens with the same pixels before and after share one comparison.
+                    pairs = {(was["h"], c["h"]): (was, c) for c, was in again}
                     with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-                        results = list(pool.map(lambda p: self.diff(old_files, p[1], files, p[0]), again))
-                    for (capture, was), result in zip(again, results):
-                        if result["same"]:  # same pixels in another encoding are the same capture
+                        results = dict(zip(pairs, pool.map(lambda p: self.diff(old_files, p[0], files, p[1]), pairs.values())))
+                    for capture, was in again:
+                        if results[(was["h"], capture["h"])]["same"]:  # same pixels in another encoding are the same capture
                             capture["h"] = was["h"]
                 build["clients"][client] = {
                     "declared": sorted(d for d in manifest["declared"] if d.split("/")[0] == client),
@@ -301,7 +306,8 @@ class Store:
                 before = previous["clients"][client] if previous else {"screens": [], "declared": []}
                 old = {(c["id"], c["theme"]): c for c in before["screens"]}
                 new = {(c["id"], c["theme"]): c for c in entry["screens"]}
-                for key in sorted(set(old) | set(new) | {(d, "") for d in entry["declared"]}):
+                # Captured screens keep the order the client listed them in.
+                for key in list(new) + sorted((set(old) | {(d, "") for d in entry["declared"]}) - set(new)):
                     ident_, theme = key
                     if not theme:
                         if any(k[0] == ident_ for k in new) or any(k[0] == ident_ for k in old):
@@ -315,6 +321,7 @@ class Store:
                             "unchanged" if was["h"] == c["h"] else "changed")
                         base = f"/b/{build['id']}/{client}/"
                         row = {**c, "status": status, "url": f"{base}{c['file']}?h={c['h']}",
+                               **({"thumbUrl": f"{base}{c['thumb']}?h={c['h']}"} if "thumb" in c else {}),
                                "frames": [{"offset": 0, "url": f"{base}{c['file']}?h={c['h']}"}] + [
                                    {"offset": f["offset"], "url": f"{base}{f['file']}?h={c['h']}"}
                                    for f in c.get("frames", [])],

@@ -10,9 +10,9 @@
 <body>
 <header class="bar">
   <div class="brand">
-    <img class="mark" src="brand.svg" alt="">
-    <span class="word" id="brand">UI</span><span class="sub">review</span>
-    <button class="chip gate" id="gate" title="What changed since the previous build, and what is not approved (D)"></button>
+    <span id="mark"></span>
+    <span class="word" id="brand">UI</span><span class="sub" id="sub">review</span>
+    <span class="chip mono" id="build"></span>
   </div>
   <div class="group">
     <span class="label">Build</span>
@@ -49,7 +49,7 @@
         <div class="screen-name" id="screen-name">Loading</div>
         <div class="screen-meta" id="screen-meta"></div>
       </div>
-      <div class="review" id="review"></div>
+      <div class="review"><button class="chip gate" id="gate" title="What changed since the previous build, and what is not approved (D)"></button><span id="review"></span></div>
     </div>
     <div class="phone-wrap" id="phone-wrap">
       <div class="phone" id="phone">
@@ -81,10 +81,10 @@
           <div class="results" id="focus-results" hidden></div></div>
         <div class="seg" id="focus-hops"><button data-h="1" title="1 hop (1)">1 hop</button><button data-h="2" title="2 hops (2)">2 hops</button></div>
         <div class="seg" id="focus-theme"><button data-t="light">Light</button><button data-t="dark">Dark</button></div>
-        <button class="ghost" id="focus-open" title="Back to the phone (Enter)">Phone</button>
+        <button class="ghost" id="focus-open" title="Back to the screen (Enter)">Screen</button>
         <button class="ghost" id="focus-close">Close <kbd>F</kbd></button>
       </div>
-      <div class="focus-states"><span class="label">Phone states</span><div class="chips" id="focus-states"></div></div>
+      <div class="focus-states"><span class="label" id="states-label">States</span><div class="chips" id="focus-states"></div></div>
       <div class="focus-graph" id="focus-graph"></div>
       <div class="focus-lists" id="focus-lists"></div>
     </div>
@@ -148,7 +148,7 @@
       <dt><kbd>Up</kbd> <kbd>Down</kbd></dt><dd>Scroll the screen (or the mouse wheel)</dd>
       <dt><kbd>Backspace</kbd></dt><dd>Back</dd>
     </dl>
-    <p class="help-note">The screens are captures of the real client code. Clicking follows what it does with that click.</p>
+    <p class="help-note" id="about">The screens are captures of the real client code. Clicking follows what it does with that click.</p>
     <button class="primary" id="help-close">Got it</button>
   </div>
 </div>

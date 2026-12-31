@@ -48,7 +48,7 @@ class Bundle:
             self.declared.append(screen_id)
 
     def add(self, screen_id, theme, size, source_file, state="", source="", anchors=None, title="",
-            frames=(), **extra):
+            frames=(), thumb=None, **extra):
         """frames: (source file, scroll offset) of the views below the first; extra: links and
         the other optional manifest fields."""
         ext = os.path.splitext(source_file)[1]
@@ -61,6 +61,8 @@ class Bundle:
             return name
 
         put(source_file, file)
+        if thumb:
+            extra["thumb"] = put(thumb, f"{stem}.thumb{os.path.splitext(thumb)[1]}")
         more = [{"file": put(path, f"{stem}.{i}{ext}"), "offset": offset} for i, (path, offset) in enumerate(frames, 1)]
         self.screens.append({
             **{k: v for k, v in extra.items() if v not in (None, [], "")}, **({"frames": more} if more else {}),

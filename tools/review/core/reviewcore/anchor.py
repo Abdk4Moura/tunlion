@@ -1,5 +1,7 @@
 """Where a comment sits in a capture other than the one it was made on."""
 
+from .validate import files_of
+
 
 def in_frame(anchors, frame):
     return [a for a in anchors or [] if a.get("frame", 0) == frame]
@@ -39,7 +41,8 @@ def place(comment, capture, missing_reason="the screen is not in this build"):
         frame = next((f for f in frames if any(a["key"] == want["key"] for a in in_frame(capture["anchors"], f))), None)
         same = [a for a in in_frame(capture["anchors"], frame) if a["key"] == want["key"]] if frame is not None else []
         if not same:
-            return orphan(f"the element {want['key'][:80]!r} is no longer on the screen")
+            words = " ".join(want["key"].split(":", 1)[-1].split())[:80]
+            return orphan(f'the element "{words}" is not on its screen in this build')
         box = same[min(want.get("index", 0), len(same) - 1)]["box"]
         nx = box[0] + min(want["dx"], box[2])
         ny = box[1] + min(want["dy"], box[3])
@@ -48,6 +51,6 @@ def place(comment, capture, missing_reason="the screen is not in this build"):
     sx = capture["size"][0] / comment["size"][0]
     sy = capture["size"][1] / comment["size"][1]
     scaled = [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy] if rect else None
-    return {"x": x * sx, "y": y * sy, "rect": scaled, "frame": min(comment.get("frame", 0), len(capture.get("frames", []))),
+    return {"x": x * sx, "y": y * sy, "rect": scaled, "frame": min(comment.get("frame", 0), len(files_of(capture)) - 1),
             "by": "position", "stale": True,
             "note": "the screen changed since this comment: check the spot"}

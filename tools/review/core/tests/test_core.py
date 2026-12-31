@@ -117,6 +117,13 @@ class Flow(Case):
         self.ingest(1, {"home": {"frames": [RED]}})
         self.assertEqual(self.rows(self.ingest(2, {"home": {"frames": [BLUE]}}))["app/home"]["status"], "changed")
 
+    def test_screens_that_change_alike_are_compared_once(self):
+        screens = {f"s{i}": {} for i in range(12)}
+        self.ingest(1, screens)
+        rows = self.rows(self.ingest(2, {name: {"colour": RED} for name in screens}))
+        self.assertEqual({r["status"] for r in rows.values()}, {"changed"})
+        self.assertEqual(len([n for n in os.listdir(self.store.path("diff")) if n.endswith(".json")]), 1)
+
     def test_the_first_build_is_not_all_new(self):
         counts = self.store.view(self.ingest(1, {"home": {}}))["counts"]
         self.assertEqual((counts["new"], counts["first"]), (0, 1))
@@ -153,7 +160,7 @@ class Anchoring(Case):
         self.assertTrue(at["stale"])
         at = self.at(self.ingest(3, {"home": {"anchors": [{"key": "text:Other", "box": [0, 0, 4, 4]}],
                                               "colour": BLUE}}))
-        self.assertIn("no longer on the screen", at["orphan"])
+        self.assertIn("is not on its screen", at["orphan"])
 
     def test_without_anchors_a_changed_screen_is_stale(self):
         first = self.ingest(1, {"home": {}})

@@ -18,10 +18,11 @@ shown as missing. Optional per capture, all in the pixels of `file`:
   `to` is a declared screen id. A box of zeros is a link with no visible control.
 - `frames` `{file, offset}`: the views scrolled further down; `scrollBox`, the part that moves.
 - `start`, `layer` (window depth), `sheet` `{kind, box}`, `twin` (same key, same screen in
-  another state), `stateLabel`, `title`.
+  another state), `stateLabel`, `title`, `short` (the name shown under it), `thumb` (a small copy
+  for the map and lists).
 
 `clients` in the manifest gives presentation hints per client: `label`, `frame: "phone"`,
-`statusBar`, `navBar`, `density`, `states` (their order).
+`statusBar`, `navBar`, `density`, `states` (their order), `subtitle`, `about` (for the help card).
 
 The page draws the flow map, focus view and tap-through from `links`; a client without links
 still lists and compares. `DATA/brand.svg` replaces the plain mark.

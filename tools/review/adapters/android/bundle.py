@@ -52,6 +52,10 @@ def label_of(node):
     return re.sub(r"\s+", " ", str(text)).strip()[:90]
 
 
+def key_words(step):
+    return re.sub(r"\s+", " ", re.sub(r"^(text|desc|tag|role):", "", step.get("key", ""))).strip()[:90]
+
+
 def top_root(nodes):
     return max((n.get("root") or 0 for n in nodes), default=0)
 
@@ -114,7 +118,7 @@ def links(screen, edges, targets):
             if not (n.get("click") or n.get("edit")) or (n.get("root") or 0) != top:
                 continue
             found = [e for e in edges if e["step"].get("key") == n.get("key") and e["step"].get("idx") == n.get("idx")]
-            base = {"box": n["b"], "frame": i, "label": label_of(n)}
+            base = {"box": n["b"], "frame": i, "label": key_words(found[0]["step"]) if found else label_of(n)}
             if not found:
                 out.append({**base, "kind": "none", "note": "This tap was not recorded."})
             for e in found:
@@ -125,12 +129,10 @@ def links(screen, edges, targets):
                     what = f" ({e['external'].replace('android.', '')})" if e.get("external") else ""
                     out.append({**base, "kind": "none", "note": DEAD.get(kind, "Not recorded.") + what})
                 else:
-                    if kind == "close" and target[1]["route"] != screen["route"]:
-                        kind = "nav"
                     link = {**base, "kind": kind, "to": target[0]}
                     if e["step"].get("kind") == "type":
                         link["value"] = str(e["step"].get("value", ""))[:200]
-                    if kind == "nav" and target[1]["route"] == "DEVICE" and screen["route"] != "DEVICE":
+                    if kind in ("nav", "close") and target[1]["route"] == "DEVICE" and screen["route"] != "DEVICE":
                         link["motion"] = "grow"
                     out.append(link)
     # A link whose control the front window does not show cannot be tapped, but it is still a
@@ -140,7 +142,7 @@ def links(screen, edges, targets):
         target = targets.get(e.get("to"))
         if e["kind"] in ("nav", "overlay", "inplace", "close") and target and target[0] not in placed:
             out.append({"box": [0, 0, 0, 0], "kind": e["kind"], "to": target[0],
-                        "label": e["step"].get("key", "").split(":", 1)[-1][:90]})
+                        "label": key_words(e["step"])})
             placed.add(target[0])
     return out
 
@@ -162,7 +164,8 @@ def main():
             declared = f.read().split()
     sources = {}
     labels = {g["state"]: g.get("label", g["state"]) for g in app["states"]}
-    bundle.presentation = {"label": "Android", "frame": "phone", "statusBar": app.get("statusDp", 32),
+    bundle.presentation = {"label": "Android", "subtitle": "Android review", "frame": "phone",
+                           "about": "The screens are the app's own Compose code, rendered off the phone with sample devices. Tapping follows what the app does with that tap.", "statusBar": app.get("statusDp", 32),
                            "navBar": app.get("navDp", 18), "density": app.get("density", 2.625),
                            "states": [s for s in PRIMARY if s in labels] + [s for s in labels if s not in PRIMARY]}
     for group in app["states"]:
@@ -177,14 +180,16 @@ def main():
             bundle.declare(ident)
             found = links(screen, outgoing.get(screen["id"], []), targets)
             extra = {"links": found, "layer": screen.get("windows", 1), "start": screen.get("start"),
-                     "twin": screen_name(screen), "stateLabel": labels[group["state"]],
+                     "twin": screen_name(screen), "stateLabel": labels[group["state"]], "short": screen["id"],
                      "sheet": sheet_of(screen, app["size"]), "scrollBox": scroll_box(screen)}
             for theme, series in (("light", screen.get("frames") or []), ("dark", screen.get("dark") or [])):
                 files = [(os.path.join(a.crawl, f["img"]), f.get("offset", 0)) for f in series
                          if os.path.isfile(os.path.join(a.crawl, f.get("img", "-")))]
                 if files:
+                    thumb = os.path.join(a.crawl, series[0].get("thumb") or "-")
                     bundle.add(ident, theme, app["size"], files[0][0], state=group["state"], source=sources[route],
-                               anchors=anchors(screen["frames"]), title=title_of(screen), frames=files[1:], **extra)
+                               anchors=anchors(screen["frames"]), title=title_of(screen), frames=files[1:],
+                               thumb=thumb if os.path.isfile(thumb) else None, **extra)
     if a.update_declared:
         with open(DECLARED, "w") as f:
             f.write("".join(f"{s}\n" for s in sorted(bundle.declared)))
@@ -198,7 +203,7 @@ def main():
     for route in re.findall(r"[A-Z][A-Z_]+", enum.split("{", 1)[1]):
         if route not in seen:
             bundle.declare(f"android/route/{route.lower().replace('_', '-')}")
-    info = common.build_info(meta["sha"], a.branch or meta.get("ref") or meta.get("label"))
+    info = common.build_info(meta["sha"], a.branch or meta.get("label") or meta.get("ref"))
     bundle.write(info)
 
 

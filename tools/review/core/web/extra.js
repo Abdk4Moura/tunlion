@@ -52,7 +52,7 @@ function card(state, s, label, cls = "", states = null) {
     : esc(stateGraph(state).label);
   return `<div class="fcard ${cls}" data-state="${esc(state)}" data-id="${esc(s.id)}" tabindex="0"${states ? ` title="${esc(states.map(st => stateGraph(st).label).join(", "))}"` : ""}>
     <div class="fimg"><img src="${esc(thumbOf(s, F.theme))}" alt="" decoding="async" width="64" height="142">${n ? `<span class="badge">${n}</span>` : ""}</div>
-    <div class="fcap"><b>${esc(screenTitle(s))}</b><small>${esc(s.twin)} · ${where}</small>${label ? `<span class="tap">${esc(label)}</span>` : ""}</div></div>`;
+    <div class="fcap"><b>${esc(screenTitle(s))}</b><small>${esc(s.short)} · ${where}</small>${label ? `<span class="tap">${esc(label)}</span>` : ""}</div></div>`;
 }
 function renderFocus() {
   if (!S.focus) return;
@@ -91,20 +91,20 @@ function renderFocus() {
   };
   const cols = (F.hops > 1 ? col("2 taps before", inc2, "in2") : "") + col("Leads here", inc1, "in1") +
     `<div class="fcol center"><div class="fhead">This screen</div>${card(S.state, me, "", "me")}
-      <div class="fsame">${same.length} of ${states.length} phone states have it${same.length < states.length ? ": not in " + esc(states.filter(st => !same.some(x => x[0] === st)).map(st => stateGraph(st).label).join(", ")) : ""}</div></div>` +
+      <div class="fsame">${same.length} of ${states.length} ${S.data.phone ? "phone states" : "states"} have it${same.length < states.length ? ": not in " + esc(states.filter(st => !same.some(x => x[0] === st)).map(st => stateGraph(st).label).join(", ")) : ""}</div></div>` +
     col("Leads to", out1, "out1") + (F.hops > 1 ? col("2 taps after", out2, "out2") : "");
   const graph = $("#focus-graph");
   graph.innerHTML = cols + `<svg class="flines"></svg>`;
   // A new focus starts at the top: a scroll position left from the last graph would hide this one.
   graph.scrollTop = 0; graph.scrollLeft = 0;
-  $("#focus-title").textContent = `${screenTitle(me)} (${me.twin})`;
+  $("#focus-title").textContent = `${screenTitle(me)} (${me.short})`;
   $$("#focus-hops button").forEach(b => b.classList.toggle("on", +b.dataset.h === F.hops));
   $$("#focus-theme button").forEach(b => b.classList.toggle("on", b.dataset.t === F.theme));
   $("#focus-states").innerHTML = S.data.states.map(g => `<button data-st="${g.state}" class="${F.states.has(g.state) ? "on" : ""}">${esc(g.label)}</button>`).join("");
   // Lists for the current phone state.
   const ix = idx[S.state]; const reach = reachableFromHome(ix);
   const unreachable = ix.screens.filter(s => !reach.has(s.id)); const dead = deadEnds(ix);
-  const chip = s => `<button class="chipbtn" data-state="${S.state}" data-id="${esc(s.id)}">${esc(screenTitle(s))} <small>${esc(s.twin)}</small></button>`;
+  const chip = s => `<button class="chipbtn" data-state="${S.state}" data-id="${esc(s.id)}">${esc(screenTitle(s))} <small>${esc(s.short)}</small></button>`;
   $("#focus-lists").innerHTML = `<div><div class="fhead">Unreachable from Home in ${esc(stateGraph(S.state).label)} <span class="count">${unreachable.length}</span></div>
       <p class="fnote">Only reached from another entry (after a join, an invitation) or not by tapping.</p>${unreachable.map(chip).join("") || '<div class="fnone">None</div>'}</div>
     <div><div class="fhead">Dead ends <span class="count">${dead.length}</span></div><p class="fnote">No tap here opens or changes anything (Back aside).</p>${dead.map(chip).join("") || '<div class="fnone">None</div>'}</div>`;
@@ -152,7 +152,7 @@ function renderSearch() {
   const res = searchScreens($("#focus-search").value);
   const box = $("#focus-results");
   box.hidden = !res.length;
-  box.innerHTML = res.map(([st, s], i) => `<button data-state="${st}" data-id="${esc(s.id)}" class="${i === 0 ? "on" : ""}">${esc(screenTitle(s))} <small>${esc(s.twin)}</small></button>`).join("");
+  box.innerHTML = res.map(([st, s], i) => `<button data-state="${st}" data-id="${esc(s.id)}" class="${i === 0 ? "on" : ""}">${esc(screenTitle(s))} <small>${esc(s.short)}</small></button>`).join("");
   $$("button", box).forEach(b => b.addEventListener("mousedown", e => { e.preventDefault(); pickSearch(b); }));
 }
 function pickSearch(b) { if (!b) return; $("#focus-results").hidden = true; $("#focus-search").value = ""; $("#focus-search").blur(); refocus(b.dataset.state, b.dataset.id); }

@@ -27,10 +27,14 @@ def main():
         subprocess.run(["node", os.path.join(HERE, "capture.cjs"), tmp], check=True)
         with open(os.path.join(tmp, "captures.json")) as f:
             found = json.load(f)
+        bundle.presentation = {"label": "Browser", "states": ["desktop", "phone"]}
         for screen in found["declared"]:
             bundle.declare(screen)
         for c in found["captures"]:
-            bundle.add(c["id"], c["theme"], c["size"], c["file"], state=c["state"], source=source, anchors=c["anchors"])
+            view, name = c["state"], c["id"].rsplit("/", 1)[1]
+            bundle.add(c["id"], c["theme"], c["size"], c["file"], state=view, source=source, anchors=c["anchors"],
+                       stateLabel=view.capitalize(), links=c["links"], title=name.replace("-", " ").capitalize(),
+                       start="home" if name == "home" else None)
     bundle.write(common.build_info(a.sha, a.branch))
 
 

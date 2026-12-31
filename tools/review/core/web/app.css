@@ -252,10 +252,12 @@ kbd { font: 600 11px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--ru
 .fcol { flex: none; }
 
 /* review additions, in the mockup's variables */
-.brand img.mark { width: 22px; height: 22px; }
+#mark { display: contents; }
+[hidden] { display: none !important; }
 .chip.gate { cursor: pointer; white-space: nowrap; }
 .chip.gate.bad { color: var(--acc); border-color: var(--acc); }
 .review { display: flex; gap: 6px; align-items: center; margin-left: auto; white-space: nowrap; }
+#review { display: contents; }
 .review .st { color: var(--acc); border-color: var(--acc); }
 .review button { padding: 3px 10px; font-size: 13px; }
 .side-foot b { color: var(--acc-text); }
@@ -265,8 +267,14 @@ kbd { font: 600 11px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--ru
 body.plain .sysbar, body.plain .navpill { display: none; }
 body.plain .phone { border-radius: 10px; padding: 6px; }
 body.plain .screen { border-radius: 6px; }
-.thumb.st-changed .img, .thumb.st-new .img { outline: 3px solid var(--acc); }
-body.plain .thumb .img img { object-fit: contain; }
+body.plain .phone::before { display: none; }
+body.plain .thumb, body.plain .thumb .img { width: var(--tw); }
+body.plain .thumb .img { height: var(--th); }
+body.plain .thumb img, body.plain .fimg img { object-fit: contain; object-position: top; }
+body.plain .fimg { width: 112px; height: 70px; }
+body.plain .fcard.me .fimg { width: 208px; height: 130px; }
+.phone-wrap.tall { align-items: flex-start; overflow: auto; }
+body.plain .map-canvas path.everywhere:not(.lit) { opacity: .07; }
 /* The review controls share the bar: the state segment gives way first, so no tool is cut off. */
 .bar .group { min-width: 0; flex: none; }
 .bar #state-group { flex: 0 1 auto; }

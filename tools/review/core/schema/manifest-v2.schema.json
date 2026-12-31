@@ -265,6 +265,15 @@
        }
       }
      }
+    },
+    "short": {
+     "type": "string",
+     "maxLength": 40
+    },
+    "thumb": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._/-]+\\.(png|svg|webp)$",
+     "maxLength": 300
     }
    }
   }

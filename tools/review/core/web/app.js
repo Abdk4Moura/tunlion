@@ -47,7 +47,9 @@ function layout() {
   const availH = wrap.clientHeight - 8, availW = wrap.clientWidth - 8;
   let h = Math.min(availH - 22, 900);
   let w = h * S.W / S.H;
-  if (!S.data.phone) { w = Math.min(availW - 22, S.W); h = w * S.H / S.W; if (h > availH - 22) { h = availH - 22; w = h * S.W / S.H; } }
+  // A desktop, browser or terminal capture: as wide as fits, and scrolled if it is long.
+  if (!S.data.phone) { w = Math.min(availW - 22, S.W); h = w * S.H / S.W; if (h > availH - 22 && S.H < S.W * 1.2) { h = availH - 22; w = h * S.W / S.H; } }
+  wrap.classList.toggle("tall", !S.data.phone && h > availH - 22);
   if (w + 22 > availW) { w = availW - 22; h = w * S.H / S.W; }
   S.scale = w / S.W;
   const screen = $("#screen");
@@ -74,7 +76,7 @@ function render() {
   document.documentElement.dataset.theme = S.theme;
   $("#screen-name").textContent = screenTitle(s);
   const fs = s.frames.length;
-  $("#screen-meta").textContent = `${s.twin} · ${stateGraph(S.state).label} · ${S.theme}` + (fs > 1 ? ` · scroll ${S.frame + 1} of ${fs}` : "");
+  $("#screen-meta").textContent = `${s.short} · ${stateGraph(S.state).label} · ${S.theme}` + (fs > 1 ? ` · scroll ${S.frame + 1} of ${fs}` : "");
   $("#back").disabled = S.history.length === 0;
   $$("#states button").forEach(b => b.classList.toggle("on", b.dataset.state === S.state));
   const more = $("#more-states"); more.value = PRIMARY.includes(S.state) ? "" : S.state; more.classList.toggle("on", !PRIMARY.includes(S.state));
@@ -200,6 +202,8 @@ function sheetRect(screen) {
 
 async function go(toId, kind, node, link = {}) {
   const from = cur(); const to = G.byId[toId];
+  // A tap in a sheet that closes it and opens another page is a navigation.
+  if (kind === "close" && to.route !== from.route) kind = "nav";
   let anim = kind;
   let frame = 0;
   const idx = S.history.findIndex(h => h.screen === toId);
@@ -581,7 +585,7 @@ function cardHtml(c) {
   const replies = (c.replies || []).map(r => `<div class="reply" data-rid="${r.id}"><div class="card-text">${esc(r.text)}</div>
     <div class="card-meta">${who(r)}${ago(r.time)}${r.edited ? " · edited" : ""}</div>
     <div class="acts"><button data-act="redit">Edit</button><button data-act="rdel" class="del">Delete</button></div></div>`).join("");
-  const orphan = isOrphan(c) ? `<div class="orphan-why"><b>Orphaned here.</b> ${esc(c.at.orphan)}. Made on ${esc(c.short || "")}, ${esc(c.screen)}.</div>` +
+  const orphan = isOrphan(c) ? `<div class="orphan-why"><b>Orphaned here.</b> ${esc(c.at.orphan)}. Made on ${esc(c.short || "")}, ${esc(c.screen.split("/").pop())}.</div>` +
     (c.crop ? `<img class="crop" src="/${esc(c.crop)}" alt="">` : "") : "";
   const moved = c.at && !c.at.orphan && !c.at.exact ? ` · re-attached by ${c.at.by}${c.at.stale ? " (screen changed, check the spot)" : ""}` : "";
   return `<div class="card${c.resolved ? " resolved" : ""}${isOrphan(c) ? " orphan" : ""}" data-id="${c.id}">
@@ -675,7 +679,10 @@ function buildMap() {
   g.screens.forEach(s => { if (depth[s.id] == null) depth[s.id] = 1; });
   const cols = {};
   g.screens.forEach(s => (cols[depth[s.id]] = cols[depth[s.id]] || []).push(s));
-  const CW = 220, RH = 330, PAD = 40;
+  // Thumbnails take the client's shape: a phone's, or a window's.
+  const [sw, sh] = g.screens[0].size;
+  const TW = S.data.phone ? 120 : 200, TH = S.data.phone ? 267 : Math.min(267, Math.round(TW * sh / sw)), CW = TW + 100, RH = TH + 63, PAD = 40;
+  canvas.style.setProperty("--tw", TW + "px"); canvas.style.setProperty("--th", TH + "px");
   const pos = {};
   let maxY = 0;
   Object.keys(cols).sort((a, b) => a - b).forEach(d => {
@@ -688,9 +695,8 @@ function buildMap() {
       el.style.left = x + "px"; el.style.top = y + "px";
       const n = S.comments.filter(c => c.screen === s.id && !c.resolved).length;
       const f = frames(s)[0];
-      if (s.status && !["unchanged", "first"].includes(s.status)) el.classList.add("st-" + s.status);
       el.innerHTML = `<div class="img"><img loading="lazy" src="${esc(thumbOf(s))}" alt="">${n ? `<span class="badge">${n}</span>` : ""}</div>
-        <div class="cap">${esc(screenTitle(s))}<small>${esc(s.twin)}${s.frames.length > 1 ? " · scrolls" : ""}</small></div>`;
+        <div class="cap">${esc(screenTitle(s))}<small>${esc(s.short)}${s.frames.length > 1 ? " · scrolls" : ""}</small></div>`;
       el.addEventListener("click", () => { closeMap(); jump(s.id); });
       el.addEventListener("mouseenter", () => litEdges(s.id, true));
       el.addEventListener("mouseleave", () => litEdges(s.id, false));
@@ -701,15 +707,18 @@ function buildMap() {
   canvas.style.width = maxX + "px"; canvas.style.height = maxY + "px";
   const svgNS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNS, "svg"); svg.setAttribute("width", maxX); svg.setAttribute("height", maxY);
-  const seen = new Set();
+  const seen = new Set(), into = {};
+  g.edges.filter(real).forEach(e => { (into[e.to] = into[e.to] || new Set()).add(e.from); });
+  Object.keys(into).forEach(k => { into[k] = into[k].size; });
   g.edges.filter(real).forEach(e => {
     const k = e.from + ">" + e.to; if (seen.has(k) || e.from === e.to) return; seen.add(k);
     const a = pos[e.from], b = pos[e.to]; if (!a || !b) return;
-    let x1 = a[0] + 120, y1 = a[1] + 133, x2 = b[0], y2 = b[1] + 133, dPath;
+    let x1 = a[0] + TW, y1 = a[1] + TH / 2, x2 = b[0], y2 = b[1] + TH / 2, dPath;
     if (b[0] > a[0]) { const mx = (x1 + x2) / 2; dPath = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`; }
-    else { x2 = b[0] + 120; const bend = 70 + Math.abs(y2 - y1) * 0.08; dPath = `M${x1},${y1} C${x1 + bend},${y1} ${x2 + bend},${y2} ${x2},${y2}`; }
+    else { x2 = b[0] + TW; const bend = 70 + Math.abs(y2 - y1) * 0.08; dPath = `M${x1},${y1} C${x1 + bend},${y1} ${x2 + bend},${y2} ${x2},${y2}`; }
     const p = document.createElementNS(svgNS, "path"); p.setAttribute("d", dPath);
-    p.setAttribute("class", e.kind); p.dataset.from = e.from; p.dataset.to = e.to;
+    // Away from a phone, a sidebar makes every screen lead to the same few: draw those faintly.
+    p.setAttribute("class", e.kind + (!S.data.phone && into[e.to] > g.screens.length / 2 ? " everywhere" : "")); p.dataset.from = e.from; p.dataset.to = e.to;
     const id = "ah-" + e.kind;
     p.setAttribute("marker-end", `url(#${id})`);
     svg.appendChild(p);
@@ -791,6 +800,7 @@ function bind() {
   });
   let wheelAcc = 0, wheelLock = 0;
   $("#screen").addEventListener("wheel", e => {
+    if (cur().frames.length < 2) return; // nothing to step through: let the page scroll
     e.preventDefault();
     if (Date.now() < wheelLock) return;
     wheelAcc += e.deltaY;
@@ -847,6 +857,10 @@ function useClient(client) {
   S._idx = null;
   document.body.classList.toggle("plain", !S.data.phone);
   renderStates(); renderClients(); renderGate();
+  $("#sub").textContent = S.data.subtitle;
+  if (S.data.about) $("#about").textContent = S.data.about;
+  $("#states-label").textContent = S.data.phone ? "Phone states" : "States";
+  $("#focus-open").textContent = S.data.phone ? "Phone" : "Screen";
 }
 function curBuild() { return S.builds.find(b => b.id === S.build); }
 function buildWords(b) { return `${b.branch} · ${b.id.slice(0, 9)} · ${ago(b.time)}`; }
@@ -854,6 +868,7 @@ function renderBuildPicker() {
   const sel = $("#build-pick");
   sel.innerHTML = S.builds.map((b, i) => `<option value="${esc(b.id)}">${i === 0 ? "Latest: " : ""}${esc(buildWords(b))}</option>`).join("");
   sel.value = S.build;
+  $("#build").textContent = S.build;
   sel.title = curBuild() ? `${curBuild().sha}\n${curBuild().time}` : "";
 }
 /** Show the screen with this id, or the client's first. */
@@ -899,6 +914,8 @@ async function main() {
   S.theme = th === "dark" ? "dark" : (th === "light" ? "light" : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   document.documentElement.dataset.theme = S.theme;
   bind();
+  // Inline, so the deployment's mark can follow the theme's colours.
+  fetch("brand.svg").then(r => r.text()).then(t => { $("#mark").innerHTML = t; });
   await loadBuild(S.builds.find(b => b.id === hashBuild) ? hashBuild : S.builds[0].id);
   S.frame = Math.max(0, +fr || 0);
   await show(sc ? decodeURIComponent(sc) : null, st);

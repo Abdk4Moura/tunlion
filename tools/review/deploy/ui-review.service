@@ -1,13 +1,21 @@
 [Unit]
-Description=UI review server (tunlion only)
-After=network.target
+Description=UI review server
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-Environment=PYTHONPATH=/root/Projects/ui-review/review/core
-Environment=REVIEW_ODIFF=/root/Projects/ui-review/odiff
-ExecStart=/usr/bin/python3 -m reviewcore serve --data /root/Projects/ui-review/data --host 198.19.146.231 --port 5720
+User=uireview
+Group=uireview
+Environment=PYTHONPATH=/srv/ui-review/review/core
+Environment=REVIEW_ODIFF=/srv/ui-review/node_modules/.bin/odiff
+ExecStart=/usr/bin/python3 -m reviewcore serve --data /srv/ui-review/data --host 198.19.146.231 --port 5720 --name dovm --name localhost
 Restart=always
 RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/ui-review/data
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

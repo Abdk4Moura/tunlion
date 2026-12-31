@@ -113,6 +113,36 @@ def source_of_command(name):
     return ""
 
 
+def links_of(ident, shots):
+    """The help lists lead to each command's help; a flow's step leads to its next."""
+    state, _, themes = shots[ident]
+    _, size, anchors = themes["light"]
+    out = []
+    if ident == "cli/help":
+        for anchor in anchors:
+            word = anchor["key"].removeprefix("line:").split(" ", 1)[0]
+            if f"cli/help/{word}" in shots:
+                out.append({"box": anchor["box"], "kind": "nav", "label": word, "to": f"cli/help/{word}"})
+    steps = [f"cli/{name}" for name, s, _ in FLOWS if s == state and f"cli/{name}" in shots]
+    if ident in steps and steps.index(ident) + 1 < len(steps):
+        after = steps[steps.index(ident) + 1]
+        command = next(args for name, _, args in FLOWS if f"cli/{name}" == after)
+        out.append({"box": [0, 0, *size], "kind": "nav", "label": "Next: tunlion " + shlex.join(command), "to": after})
+    return out
+
+
+def add_screens(bundle, shots):
+    starts = {"cli/help": "home", "cli/fresh/status": "fresh", "cli/owner/status": "owner"}
+    for ident, (state, source, themes) in shots.items():
+        for theme, (path, size, anchors) in themes.items():
+            bundle.add(ident, theme, size, path, state=state, source=source, anchors=anchors,
+                       stateLabel={"fresh": "Fresh install", "owner": "Set up"}[state], links=links_of(ident, shots),
+                       # A command and its help are different screens with one name.
+                       twin=ident.split("/", 1)[1] if ident.startswith("cli/help") else ident.split("/", 2)[-1],
+                       title="tunlion " + ident.split("/", 2)[-1].replace("help/", "help ").replace("-", " "),
+                       start=starts.get(ident))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
@@ -131,6 +161,8 @@ def main():
         return {"HOME": home, "TUNLION_CONFIG_DIR": os.path.join(home, "config"), "PATH": "/usr/bin:/bin",
                 "TERM": "xterm-256color", "TUNLION_SERVER": DEAD_SERVER, "TZ": "UTC", "LANG": "C.UTF-8"}
 
+    shots = {}  # id -> (state, source, {theme: (svg file, size, anchors)})
+
     def shot(screen, state, args, command):
         ident = f"cli/{screen}"
         bundle.declare(ident)
@@ -141,12 +173,14 @@ def main():
             print(f"{ident}: {e}", file=sys.stderr)  # left uncaptured: shows as missing
             return
         lines = [scrub(line, work) for line in ["$ tunlion " + shlex.join(args), *lines]]
+        themes = {}
         for theme in ("light", "dark"):
             svg, size, anchors = ansi.render(lines, theme, COLUMNS)
-            path = os.path.join(work, f"shot-{theme}.svg")
+            path = os.path.join(work, f"shot-{len(shots)}-{theme}.svg")
             with open(path, "w") as f:
                 f.write(svg)
-            bundle.add(ident, theme, size, path, state=state, source=source_of_command(command), anchors=anchors)
+            themes[theme] = (path, size, anchors)
+        shots[ident] = (state, source_of_command(command), themes)
 
     try:
         help_text = subprocess.run([binary, "--help"], capture_output=True, text=True, check=True,
@@ -162,6 +196,8 @@ def main():
             print(f"setup exited {setup.returncode}; owner screens show the result\n{setup.stderr[-800:]}", file=sys.stderr)
         for name, state, args in FLOWS:
             shot(name, state, args, args[0])
+        bundle.presentation = {"label": "CLI", "states": ["fresh", "owner"]}
+        add_screens(bundle, shots)
     finally:
         terminal.close()
         shutil.rmtree(work, ignore_errors=True)

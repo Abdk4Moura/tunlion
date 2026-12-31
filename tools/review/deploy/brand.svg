@@ -1,1 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 21V9a7 7 0 0 1 14 0v12h-4V9a3 3 0 0 0-6 0v12z" fill="#8a857c"/><rect x="10.2" y="13" width="3.6" height="8" fill="#D55C13"/></svg>
+<svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V9a7 7 0 0 1 14 0v12h-4V9a3 3 0 0 0-6 0v12z" fill="currentColor"/><rect x="10.2" y="13" width="3.6" height="8" fill="var(--acc)"/></svg>

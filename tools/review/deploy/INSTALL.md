@@ -1,37 +1,46 @@
 # Install on dovm (coordinator)
 
-Beside android-mock, which stays: see "Not yet at parity" below. As root on dovm, with a
-checkout or copy of `tools/review` from branch `work/review-tool`:
+The server runs as the unprivileged system user `uireview` under systemd hardening; only its
+data folder is writable to it. Root's one job is to copy capture sets from build-1. As root,
+with a copy of `tools/review` from branch `work/review-tool`:
 
-    R=/root/Projects/ui-review
-    mkdir -p $R/review $R/data $R/incoming
+    R=/srv/ui-review
+    useradd --system --home-dir $R --shell /usr/sbin/nologin uireview
+    install -d $R $R/review $R/incoming
+    install -d -o uireview -g uireview -m 750 $R/data
     rsync -a tools/review/ $R/review/
-    cp $R/review/deploy/config.json $R/data/
-    # odiff (MIT): build-1's copy, after running core/bin/get-differ.sh there
-    scp build-1:/var/tmp/review-tool/tree/tools/review/core/bin/node_modules/@odiff/linux-x64/odiff $R/odiff
-    $R/odiff --version
-    umask 077; python3 -c 'import json,secrets; print(json.dumps({secrets.token_urlsafe(24): {"name": "owner", "owner": True}, secrets.token_urlsafe(24): {"name": "skydive"}}, indent=1))' > $R/data/auth.json
-    cp $R/review/deploy/ui-review*.{service,timer} ~/.config/systemd/user/
-    systemctl --user daemon-reload
-    systemctl --user enable --now ui-review.service ui-review-sync.timer
+    install -m 644 $R/review/deploy/config.json $R/review/deploy/brand.svg $R/data/
+    npm install --prefix $R odiff-bin@4.5.1            # MIT
+    python3 -c 'import json,secrets; print(json.dumps({secrets.token_urlsafe(24): {"name": "owner", "owner": True}, secrets.token_urlsafe(24): {"name": "skydive"}}, indent=1))' | install -o uireview -g uireview -m 600 /dev/stdin $R/data/auth.json
+    install -m 755 $R/review/deploy/sync.sh /usr/local/sbin/ui-review-sync
+    install -m 644 $R/review/deploy/ui-review{,-sync}.service $R/review/deploy/ui-review-sync.timer /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now ui-review.service ui-review-sync.timer
     curl -s http://198.19.146.231:5720/api/builds
 
-Hand the owner `http://198.19.146.231:5720/#key=<owner token>` and Skydive its token
+Hand the owner `http://dovm:5720/#key=<owner token>` and Skydive its token
 (`Authorization: Bearer <token>`). `python3-pil` gives comments their crop files.
-To answer to a MagicDNS name too, add `--name <name>` to `ExecStart`.
 
-On build-1, sync pulls `/work/builder/review-bundles/<id>/`, which `adapters/publish.sh` fills.
+## Upgrading
+
+Copy `review/`, `config.json`, `brand.svg`, the sync script and the units again, then restart.
+Moving to capture contract 2 (links between screens) also needs the builds taken in under
+contract 1 dropped once. Comments, approvals and keys stay.
+
+    systemctl stop ui-review-sync.timer ui-review
+    rm -rf /srv/ui-review/data/{builds,diff,baseline.json} /srv/ui-review/ingested
+    systemctl start ui-review ui-review-sync.timer
+
+Sets on build-1 made with contract 1 are refused, and retried, until `publish.sh` prunes them.
 
 ## android-mock comments
 
-    systemctl --user stop ui-review
-    python3 $R/review/adapters/android/migrate.py /root/Projects/android-mock $R/data
-    systemctl --user start ui-review
+    systemctl stop ui-review
+    runuser -u uireview -- env PYTHONPATH=/srv/ui-review/review/core python3 /srv/ui-review/review/adapters/android/migrate.py COPY_OF_ANDROID_MOCK /srv/ui-review/data
+    systemctl start ui-review
 
-Needs one ingested build. Old comments record no author; add `--author owner --owner` only if
-the owner says they are theirs. `owners.json` needs git only for the source lines, not here.
+`COPY_OF_ANDROID_MOCK` is a copy of `/root/Projects/android-mock` that `uireview` can read. Needs
+one ingested build. Old comments record no author; add `--author owner --owner` only if the
+owner says they are theirs.
 
-## Not yet at parity: do not retire android-mock
-
-Tap-through navigation of the phone, the flow map, the focus (what leads here) view, and
-editing a reply from the page (the API has it).
+Retire android-mock only once `PARITY.md` is checked off.

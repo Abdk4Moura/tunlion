@@ -3227,6 +3227,14 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
 pub const FIXTURE: &str = include_str!("../fixtures/window.json");
 
 #[cfg(feature = "renders")]
+impl State {
+    /// The page shown, for the renders' link crawl (tests/review_links.rs).
+    pub fn sel(&self) -> &str {
+        &self.sel
+    }
+}
+
+#[cfg(feature = "renders")]
 /// The states a render can show: the mockup's (window-mock/index.html),
 /// as `SCREEN/STATE`. `true`: it needs `--preview` (its command has not
 /// landed; the fixture's `preview` block draws it).
