@@ -28,15 +28,13 @@ pub fn plain_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && !n.starts_with('-') && !n.chars().any(char::is_control)
 }
 
-/// Make a code: `tunlion add --for device|person [--name NAME] --via code
-/// --json`. `kind` 0 is a device of mine, 1 a person; a window that grants a
-/// person access words that code with its access and length itself. The name
-/// is optional, as it is for `add`: with none, the device is called by the
-/// name it gives itself. None for a name typed that is not plain.
-pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
+/// Make a code for a device of mine: `tunlion add --for device [--name NAME]
+/// --via code --json`. The name is optional, as it is for `add`: with none,
+/// the device is called by the name it gives itself. None for a name typed
+/// that is not plain. A person's code is [`invite_plan`]'s.
+pub fn own_code_args(name: &str) -> Option<Vec<String>> {
     let name = name.trim();
-    let who = if kind == 1 { "person" } else { "device" };
-    let mut argv: Vec<String> = ["add", "--for", who].map(String::from).to_vec();
+    let mut argv: Vec<String> = ["add", "--for", "device"].map(String::from).to_vec();
     if !name.is_empty() {
         if !plain_name(name) {
             return None;
@@ -51,7 +49,7 @@ pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
 /// words ("this Mac").
 pub fn own_plan(name: &str, join: OwnJoin, here: &str) -> Plan {
     let n = name.trim();
-    let Some(argv) = code_args(0, n) else {
+    let Some(argv) = own_code_args(n) else {
         return Plan { line: "Use a plain name: letters and numbers, not starting with -.".into(), argv: None };
     };
     let called = if n.is_empty() { " under the name it gives itself".to_string() } else { format!(" as {n}") };
@@ -98,5 +96,74 @@ pub fn key_plan(group: &str, temporary: bool, many: bool, len: i32) -> Plan {
     Plan {
         line: format!("{who} can join group {g} with this key for {}; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.", l.0),
         argv: Some(key_argv(g, temporary, many, l.1)),
+    }
+}
+
+/// Let someone in, another person: what a code lets them do, in the page's
+/// order, as (the box's label, the `--allow` value, the word in a
+/// sentence). Only what a pairing grants (the CLI's `verb_of_request`:
+/// transfer, mount, shell); a service is not one of them, so it is not
+/// offered. A pairing grants on this device only, so there is no "on which
+/// of your devices" either.
+pub const INVITE_WHATS: [(&str, &str, &str); 3] = [("Send files", "transfer", "files"), ("Open folders", "mount", "folders"), ("Open a shell", "shell", "a shell")];
+
+/// Another person: how long their access lasts, as (label, `--expires`).
+/// A pairing's access counts from when the code is used (the CLI's
+/// `introduce_paired`).
+pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h"), ("1 day", "24h"), ("1 week", "7d")];
+
+/// The length picked first: 1 day, [`PERSON_PAIR_SECS`].
+pub const INVITE_DEFAULT_LENGTH: usize = 2;
+
+/// How long a person's pairing lasts when no length is given: the CLI's own
+/// default for `add --for person`.
+pub const PERSON_PAIR_SECS: u64 = 24 * 3600;
+
+/// The boxes ticked (bit i: INVITE_WHATS[i]) as words: "files and folders".
+fn invite_words(mask: i32) -> Vec<&'static str> {
+    INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.2).collect()
+}
+
+fn and_list(v: &[&str]) -> String {
+    match v {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What they get, as a clause: "use this Mac for files and folders, for 1
+/// day". Empty when nothing is ticked. Pure.
+pub fn invite_gets(mask: i32, len: i32, here: &str) -> String {
+    let what = invite_words(mask);
+    if what.is_empty() {
+        return String::new();
+    }
+    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
+    format!("use {here} for {}, for {}", and_list(&what), l.0)
+}
+
+/// Another person: a pairing code with exactly the access and the length
+/// picked (`add --for person --allow CAPS --expires LEN --via code --json`).
+/// Pure.
+pub fn invite_plan(mask: i32, len: i32, here: &str) -> Plan {
+    let caps: Vec<&str> = INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.1).collect();
+    if caps.is_empty() {
+        return Plan { line: "Pick what they may do.".into(), argv: None };
+    }
+    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
+    Plan {
+        line: format!("Whoever uses this code can {}, counted from when they join. The code works once, for 10 minutes.", invite_gets(mask, len, here)),
+        argv: Some(["add", "--for", "person", "--allow", &caps.join(","), "--expires", l.1, "--via", "code", "--json"].map(String::from).to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_length_picked_first_is_the_clis_default() {
+        assert_eq!(INVITE_LENGTHS[INVITE_DEFAULT_LENGTH].1, format!("{}h", PERSON_PAIR_SECS / 3600));
     }
 }

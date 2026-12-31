@@ -32,6 +32,9 @@ mod auth_keys;
 mod access_target;
 mod owner_sign;
 mod grant_cmd;
+// The windows' "Let someone in" plans; the CLI takes its default length from it.
+#[allow(dead_code)]
+mod let_in;
 mod grant_pick;
 mod rules_cmd;
 mod freeze_cmd;

@@ -115,6 +115,7 @@ const ONE_HOME: &[(&str, &[&str])] = &[
     // request_ux.rs is the desktop's older copy, still to move onto request_words.
     ("internet traffic would go out through", &["cli/src/request_words.rs", "desktop/common/src/request_ux.rs"]),
     ("can join group {g} with this key", &["cli/src/let_in.rs"]),
+    ("The code works once, for 10 minutes", &["cli/src/let_in.rs"]),
     ("No, keep off", &["crates/tunlion-core/src/phone_net.rs"]),
 ];
 

@@ -1865,25 +1865,8 @@ pub fn clipboard_commands(os: &str, wayland: bool) -> Vec<(String, Vec<String>)>
     }
 }
 
-/// Let someone in, another person: what a code lets them do, in the page's
-/// order, as (the box's label, the `--allow` value, the word in a
-/// sentence). Only what a pairing grants (the CLI's `verb_of_request`:
-/// transfer, mount, shell); a service is not one of them, so it is not
-/// offered. A pairing grants on this device only, so there is no "on which
-/// of your devices" either.
-pub const INVITE_WHATS: [(&str, &str, &str); 3] = [("Send files", "transfer", "files"), ("Open folders", "mount", "folders"), ("Open a shell", "shell", "a shell")];
-
-/// Another person: how long their access lasts, as (label, `--expires`).
-/// A pairing's access counts from when the code is used (the CLI's
-/// `introduce_paired`).
-pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h"), ("1 day", "24h"), ("1 week", "7d")];
-
-/// The length picked first: 1 day, the CLI's own length for a person's
-/// pairing when `--expires` is not given (`OUTSIDER_PAIR_LIFETIME`).
-pub const INVITE_DEFAULT_LENGTH: usize = 2;
-
 // The plans for your own devices, shared with the phone.
-pub use tunlion_desktop_common::let_in::{code_args, key_plan, plain_name, Plan, KEY_LENGTHS};
+pub use tunlion_desktop_common::let_in::{key_plan, own_code_args, plain_name, Plan, INVITE_DEFAULT_LENGTH, INVITE_LENGTHS, INVITE_WHATS, KEY_LENGTHS};
 use tunlion_desktop_common::let_in::OwnJoin;
 
 fn here_words(here: &str) -> String {
@@ -1897,43 +1880,14 @@ pub fn own_plan(name: &str, fleet_here: bool, here: &str) -> Plan {
     tunlion_desktop_common::let_in::own_plan(name, join, &here_words(here))
 }
 
-/// The boxes ticked (bit i: INVITE_WHATS[i]) as words: "files and folders".
-fn invite_words(mask: i32) -> Vec<&'static str> {
-    INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.2).collect()
-}
-
-fn and_list(v: &[&str]) -> String {
-    match v {
-        [] => String::new(),
-        [one] => (*one).to_string(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// What they get, as a clause: "use this Mac for files and folders, for 1
-/// day". Empty when nothing is ticked. Pure.
+/// What they get, as a clause; "" when nothing is ticked. Pure.
 pub fn invite_gets(mask: i32, len: i32, here: &str) -> String {
-    let what = invite_words(mask);
-    if what.is_empty() {
-        return String::new();
-    }
-    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
-    format!("use {} for {}, for {}", here_words(here), and_list(&what), l.0)
+    tunlion_desktop_common::let_in::invite_gets(mask, len, &here_words(here))
 }
 
-/// Another person: a pairing code with exactly the access and the length
-/// picked (`add --for person --allow CAPS --expires LEN --via code --json`).
-/// Pure.
+/// Another person: a pairing code with the access and the length picked. Pure.
 pub fn invite_plan(mask: i32, len: i32, here: &str) -> Plan {
-    let caps: Vec<&str> = INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.1).collect();
-    if caps.is_empty() {
-        return Plan { line: "Pick what they may do.".into(), argv: None };
-    }
-    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
-    Plan {
-        line: format!("Whoever uses this code can {}, counted from when they join. The code works once, for 10 minutes.", invite_gets(mask, len, here)),
-        argv: Some(["add", "--for", "person", "--allow", &caps.join(","), "--expires", l.1, "--via", "code", "--json"].map(String::from).to_vec()),
-    }
+    tunlion_desktop_common::let_in::invite_plan(mask, len, &here_words(here))
 }
 
 /// One open code, invitation or join key under Let someone in: what it is,
@@ -3111,15 +3065,15 @@ mod tests {
 
     #[test]
     fn make_a_code_is_one_add_verb_and_the_cli_mints_the_words() {
-        assert_eq!(code_args(0, " phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
-        assert!(code_args(0, "phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
+        assert_eq!(own_code_args(" phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
+        assert!(own_code_args("phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
         // The name is optional (the owner's decision, reversing the required
         // name this test asserted since 6f225aea7): no name, no --name.
-        assert_eq!(code_args(0, "").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
-        assert_eq!(code_args(0, "  ").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
-        assert_eq!(code_args(0, "--out=x"), None, "never read as a flag");
-        assert_eq!(code_args(0, "a\nb"), None);
-        assert_eq!(code_args(0, &"x".repeat(65)), None);
+        assert_eq!(own_code_args("").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
+        assert_eq!(own_code_args("  ").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
+        assert_eq!(own_code_args("--out=x"), None, "never read as a flag");
+        assert_eq!(own_code_args("a\nb"), None);
+        assert_eq!(own_code_args(&"x".repeat(65)), None);
     }
 
     /// "Your devices" opens to the devices it stands for, by name, and the
