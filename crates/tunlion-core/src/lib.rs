@@ -38,7 +38,7 @@ mod phone_net;
 #[path = "../../../cli/src/api_types.rs"]
 mod api_types;
 pub use phone_net::{
-    PhoneLength, PhoneNetwork, PhoneNetworkState, PhoneRequest, PhoneRequestKind, PhoneRouterNetwork, PhoneRouterPage,
+    PhoneLength, PhoneNetwork, PhoneNetworkState, PhoneRequest, PhoneRequestKind, PhoneGrantChoice, PhoneRouterNetwork, PhoneRouterPage,
     PhoneRouterUser,
 };
 pub use owner_action::{

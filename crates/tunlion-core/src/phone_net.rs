@@ -90,8 +90,19 @@ pub struct PhoneRouterNetwork {
     pub users: Vec<PhoneRouterUser>,
 }
 
+/// One thing a grant on this router may give, worded here.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PhoneGrantChoice {
+    /// What the grant's `verb` takes.
+    pub verb: String,
+    pub label: String,
+    /// All internet traffic: the confirm defaults to no.
+    pub exit: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PhoneRouterPage {
+    pub choices: Vec<PhoneGrantChoice>,
     pub key: String,
     pub name: String,
     pub forwards: bool,
@@ -111,6 +122,11 @@ pub(crate) struct Claim {
 fn prefix(cidr: &str) -> Option<Prefix> {
     let (address, len) = cidr.trim().split_once('/')?;
     Prefix::new(address.parse().ok()?, len.parse().ok()?)
+}
+
+/// A default route is the exit node, never a network.
+fn is_default_route(cidr: &str) -> bool {
+    cidr.trim().ends_with("/0")
 }
 
 /// The engine's `L3State` reply as the claims it lists. Pure.
@@ -364,7 +380,7 @@ pub(crate) fn networks(dir: &Path, claims: &[Claim]) -> Result<Vec<PhoneNetwork>
     let name = here.name(dir);
     let mut out = Vec::new();
     for c in claims.iter().filter(|c| c.forwards && c.key != here.me) {
-        for cidr in &c.networks {
+        for cidr in c.networks.iter().filter(|n| !is_default_route(n)) {
             let installed = c.installed.iter().any(|i| access_gate::parse_prefix(i) == access_gate::parse_prefix(cidr));
             let state = if installed {
                 PhoneNetworkState::InUse
@@ -388,7 +404,7 @@ pub(crate) fn router_page(dir: &Path, router_key: &str, claims: &[Claim]) -> Res
     let name = here.name(dir);
     let claim = claims.iter().find(|c| c.key == router);
     let mut networks: Vec<PhoneRouterNetwork> = claim
-        .map(|c| c.networks.iter().map(|n| PhoneRouterNetwork { cidr: n.clone(), users: Vec::new() }).collect())
+        .map(|c| c.networks.iter().filter(|n| !is_default_route(n)).map(|n| PhoneRouterNetwork { cidr: n.clone(), users: Vec::new() }).collect())
         .unwrap_or_default();
     let mut exit_users: Vec<PhoneRouterUser> = Vec::new();
     for r in grant_rows(here.ps.store(), Some(&here.me), here.ps.local_state(), here.now) {
@@ -414,7 +430,24 @@ pub(crate) fn router_page(dir: &Path, router_key: &str, claims: &[Claim]) -> Res
             None => networks.push(PhoneRouterNetwork { cidr, users: vec![user] }),
         }
     }
+    let router_name = name(&router);
+    let mut choices: Vec<PhoneGrantChoice> = networks
+        .iter()
+        .map(|n| PhoneGrantChoice {
+            verb: format!("route:{}", n.cidr),
+            label: format!("Use {router_name}'s network {}", n.cidr),
+            exit: false,
+        })
+        .collect();
+    if claim.is_some_and(|c| c.forwards) {
+        choices.push(PhoneGrantChoice {
+            verb: "route:0.0.0.0/0".into(),
+            label: format!("Use {router_name} as exit node"),
+            exit: true,
+        });
+    }
     Ok(PhoneRouterPage {
+        choices,
         key: router_key.to_string(),
         name: name(&router),
         forwards: claim.is_some_and(|c| c.forwards),
@@ -663,5 +696,25 @@ mod tests {
         assert!(screen.lines.iter().any(|l| l.starts_with("This replaces its exit node now: ")), "{:?}", screen.lines);
         m.sign(&m.grant(m.laptop, "::/0"));
         assert_eq!(router_page(m.d(), &hex::encode(m.studio), &[]).unwrap().exit_users.len(), 1);
+    }
+
+    #[test]
+    fn default_routes_are_the_exit_choice_never_a_network_to_use() {
+        let m = mesh(true);
+        let mut claims = m.claim(&[]);
+        claims[0].networks.extend(["0.0.0.0/0".into(), "::/0".into()]);
+        assert!(networks(m.d(), &claims).unwrap().iter().all(|n| !n.cidr.ends_with("/0")));
+        let page = router_page(m.d(), &hex::encode(m.studio), &claims).unwrap();
+        assert_eq!(page.networks.len(), 2);
+        let choices: Vec<_> = page.choices.iter().map(|c| (c.label.as_str(), c.exit)).collect();
+        assert_eq!(
+            choices,
+            [("Use studio's network 192.168.1.0/24", false), ("Use studio's network 10.40.0.0/16", false), ("Use studio as exit node", true)]
+        );
+        for c in &page.choices {
+            let mut req = m.grant(m.laptop, "192.168.1.0/24");
+            req.verb = Some(c.verb.clone());
+            assert!(crate::owner_action::begin(m.d(), 0, &req).is_ok(), "{}", c.verb);
+        }
     }
 }
