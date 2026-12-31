@@ -952,6 +952,15 @@ fn render_settings(ui: &AppWindow, s: &State) {
             .collect(),
     ));
     ui.set_auto_accept(auto.and_then(|a| auto_choices.iter().position(|c| *c == a.value)).unwrap_or(0) as i32);
+    // The exit node: the routers this device holds an exit route through
+    // (`l3.exits` of `status --json`), and the setting's value.
+    let exit = v(wm::EXIT_NODE);
+    let exits = s.status.pointer("/l3/exits");
+    ui.set_exit_live(exit.is_some() || exits.is_some());
+    let pick = wm::exit_pick(exits, exit.map(|x| x.value.as_str()));
+    ui.set_exit_choices(list(pick.choices.iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()));
+    ui.set_set_exit(pick.picked as i32);
+    ui.set_exit_sub(pick.sub.into());
     // Open a shell in (Q4): a render shows a fixed list, not this machine's.
     let terms = if s.preview.is_some() { wm::terminal_choices(os_key(), |t| t == "Terminal" || t == "gnome-terminal") } else { wm::terminal_choices(os_key(), terminal_here) };
     let picked = if s.preview.is_some() { String::new() } else { common::prefs().terminal.unwrap_or_default() };
@@ -3102,8 +3111,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("R/waiting", true),
     ("R/default", true),
     ("R/device", true),
-    // Subnet routes: studio advertises a LAN and offers itself as an exit
-    // node; its page, and nas's page with Use studio's network.
+    // Subnet routes: studio serves a LAN and is an exit node, and forwards
+    // for the networks it is on; its page, and nas's page with the Use rows.
     ("R/routes", true),
     ("R/useroute", true),
     ("R/routeexit", true),
@@ -3190,8 +3199,17 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             }
         }
         "routes" | "useroute" | "routeexit" => {
-            if let Some(st) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).and_then(|d| d.iter_mut().find(|x| x["name"] == "studio")) {
-                st["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
+            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten() {
+                if d["name"] == "studio" {
+                    d["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
+                    d["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
+                    d["forwards"] = Value::Bool(true);
+                }
+                // On a network, but it cannot forward: not offered.
+                if d["name"] == "dvps" {
+                    d["networks"] = serde_json::json!([{"cidr": "10.0.0.0/24", "iface": "ens3"}]);
+                    d["forwards"] = Value::Bool(false);
+                }
             }
         }
         // First run: no device but this one, nothing waiting, nothing sent.

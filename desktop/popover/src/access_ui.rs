@@ -9,6 +9,7 @@
 //! works out who a rule reaches.
 
 use super::{Ctx, State};
+use crate::window_model as wm;
 use crate::{Access, AppWindow, Choice, MemberRow, OtherRow, RouteRow, RuleRow, UseRow, WaitRow};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -40,7 +41,8 @@ pub(super) struct AccessState {
     /// An index into `verbs()`: the fixed verbs, then `routes`.
     pub verb: usize,
     /// The prefixes this composer offers as `route:CIDR` verbs, after the
-    /// fixed ones: the router's, when Share with… or Use a network opened it.
+    /// fixed ones: the router's (`wm::route_offers`), when Share with… or
+    /// Use a network opened it.
     pub routes: Vec<String>,
     pub on: Option<ax::Sel>,
     pub until: usize,
@@ -197,7 +199,7 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
         }
         // Share with… pressed on studio's exit prefix, pixel picked.
         "routeexit" => {
-            let routes = s.device("studio").map(|d| d.routes.clone()).unwrap_or_default();
+            let routes = s.device("studio").map(wm::route_offers).unwrap_or_default();
             let a = &mut s.access;
             a.composing = true;
             a.who = Some(ax::Sel::named("device", "pixel"));
@@ -402,8 +404,8 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
         g.set_others(ModelRc::new(VecModel::from(
             ax::other_rows(&rules, &d).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
         )));
-        // Its advertised prefixes (the `routes` of its devices row), and the
-        // other devices that advertise some.
+        // The prefixes it serves (the `routes` of its devices row), and the
+        // networks it could use through the devices that forward.
         let mine = s.device(&d).map(|x| x.routes.clone()).unwrap_or_default();
         g.set_dev_routes(ModelRc::new(VecModel::from(
             mine.iter()
@@ -416,10 +418,9 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
                 .collect::<Vec<_>>(),
         )));
         g.set_dev_uses(ModelRc::new(VecModel::from(
-            s.devices
-                .iter()
-                .filter(|x| x.name != d && !x.routes.is_empty())
-                .map(|x| UseRow { router: x.name.clone().into(), words: x.routes.iter().map(|c| if ax::is_exit(c) { "exit node".to_string() } else { c.clone() }).collect::<Vec<_>>().join(", ").into() })
+            wm::use_offers(&s.devices, &d)
+                .into_iter()
+                .map(|u| UseRow { router: u.router.into(), cidr: u.cidr.into(), exit: u.exit, words: u.words.into() })
                 .collect::<Vec<_>>(),
         )));
     } else {
@@ -429,11 +430,11 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
 }
 
 /// Open the composer on the Rules page for a router's prefix: the verb
-/// `route:CIDR` (the router's other prefixes one pick away), where = the
+/// `route:CIDR` (the router's other offers one pick away), where = the
 /// router, and who as given (None: the owner picks, its picker open). The
 /// one composer: its effect before Save, its Confirm, its refusal.
 fn compose_route(c: &Ctx, who: Option<ax::Sel>, router: &str, cidr: &str) {
-    let Some(routes) = c.st.borrow().device(router).map(|d| d.routes.clone()).filter(|r| r.iter().any(|x| x == cidr)) else { return };
+    let Some(routes) = c.st.borrow().device(router).map(wm::route_offers).filter(|r| r.iter().any(|x| x == cidr)) else { return };
     c.select("rules");
     {
         let mut s = c.st.borrow_mut();
@@ -1016,16 +1017,10 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     }
     {
         let c = c.clone();
-        // Use ROUTER's network on another device's page: who is this device;
-        // the router's first network that is not an exit, else its exit.
-        g.on_use_route(move |router| {
-            let (who, cidr) = {
-                let s = c.st.borrow();
-                let Some(d) = device_shown(&s) else { return };
-                let Some(r) = s.device(&router) else { return };
-                let Some(cidr) = r.routes.iter().find(|x| !ax::is_exit(x)).or(r.routes.first()).cloned() else { return };
-                (d, cidr)
-            };
+        // A Use row on another device's page: who is this device, the verb
+        // the row's prefix (a network, or the exit), where the router.
+        g.on_use_route(move |router, cidr| {
+            let Some(who) = device_shown(&c.st.borrow()) else { return };
             compose_route(&c, Some(ax::Sel::named("device", &who)), &router, &cidr);
         });
     }

@@ -1,7 +1,9 @@
-//! Subnet routes on a device's page: a router's advertised prefixes (the
+//! Subnet routes on a device's page: a router's served prefixes (the
 //! `routes` of its `devices --json` row) each say what it can reach, with
-//! "Share with…", and every other device's page offers "Use ROUTER's
-//! network". Both open the one composer, prefilled with the verb
+//! "Share with…", and every other device's page offers, for each device
+//! that forwards, "Use ROUTER's network CIDR (IFACE)" per network it is on
+//! (its `networks`) and "Use ROUTER as exit node". A device that does not
+//! forward is not offered. Both open the one composer, prefilled with the verb
 //! `route:CIDR`, and go through its effect (`--preview --json`) and Save; an
 //! exit prefix (`0.0.0.0/0`, `::/0`) is named as an exit node on the page and
 //! in the composer, and the CLI's refusal to sign one is said in full.
@@ -97,12 +99,19 @@ impl Fake {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let v: serde_json::Value = serde_json::from_str(pop::window::FIXTURE).unwrap();
-        // The devices a read brings back: studio advertises its LAN and
-        // offers itself as an exit node, as the fixture's route states do.
+        // The devices a read brings back: studio serves its LAN and is an
+        // exit node, is on two networks and forwards; dvps is on a network
+        // and does not forward. As the fixture's route states have them.
         let mut devices = v["devices"].clone();
         for d in devices.pointer_mut("/data/devices").and_then(serde_json::Value::as_array_mut).unwrap() {
             if d["name"] == "studio" {
                 d["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
+                d["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
+                d["forwards"] = serde_json::Value::Bool(true);
+            }
+            if d["name"] == "dvps" {
+                d["networks"] = serde_json::json!([{"cidr": "10.0.0.0/24", "iface": "ens3"}]);
+                d["forwards"] = serde_json::Value::Bool(false);
             }
         }
         std::fs::write(dir.join("devices.json"), devices.to_string()).unwrap();
@@ -157,8 +166,9 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     let rows: Vec<_> = g.get_dev_routes().iter().collect();
     let lines: Vec<(&str, bool)> = rows.iter().map(|r| (r.words.as_str(), r.exit)).collect();
     assert_eq!(lines, [("can reach 192.168.1.0/24", false), ("can be an exit node (all internet traffic)", true)]);
-    assert_eq!(g.get_dev_uses().row_count(), 0, "a router is not offered its own network");
-    assert!(buttons(&ui, "Use studio's network").is_empty());
+    assert_eq!(g.get_dev_uses().row_count(), 0, "a router is not offered its own network, and dvps does not forward");
+    assert!(buttons(&ui, "Use studio as exit node").is_empty());
+    assert!(buttons(&ui, "Use dvps as exit node").is_empty());
 
     // Share with… opens the composer (on the Rules page) with the route verb
     // and studio as where, who left for the owner, its picker open.
@@ -196,9 +206,10 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     assert_eq!(g.get_verb_word().as_str(), "send all internet traffic (exit node)");
     assert!(g.get_exit_line().contains("exit node"), "{}", g.get_exit_line());
     assert!(g.get_exit_line().contains("all internet traffic"), "{}", g.get_exit_line());
-    // The route verbs offered are studio's prefixes, after the usual ones.
+    // The route verbs offered are studio's: what it serves, then the other
+    // network it is on, after the usual ones.
     let verbs: Vec<String> = g.get_verb_choices().iter().map(|c| c.label.to_string()).collect();
-    assert_eq!(verbs[verbs.len() - 2..], ["route 192.168.1.0/24".to_string(), "send all internet traffic (exit node)".to_string()]);
+    assert_eq!(verbs[verbs.len() - 3..], ["route 192.168.1.0/24".to_string(), "send all internet traffic (exit node)".to_string(), "route 10.20.0.0/16".to_string()]);
     pick(&ui, 0, "pixel (device)");
     until("the effect", || g.get_effect_state() == 2);
     assert_eq!(changes(&fake.dir), ["grant pixel route:0.0.0.0/0 --on studio --preview --json"]);
@@ -210,23 +221,33 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     assert!(g.get_composing(), "a refused save keeps the sentence");
     assert!(!g.get_said().contains("Saved"));
 
-    // (b) Another device's page: Use studio's network opens the same
-    // composer with who = this device, the route verb and where = studio,
-    // and asks its effect at once (the sentence is whole).
+    // (b) Another device's page: one Use row per network studio is on, and
+    // one for it as an exit node; dvps, on a network but not forwarding, is
+    // not offered. A row opens the same composer with who = this device,
+    // its prefix as the verb and where = studio, and asks its effect at
+    // once (the sentence is whole).
     fake.arm("signed");
     let ui = page("R/useroute");
     let g = ui.global::<pop::Access>();
     assert_eq!(g.get_dev_name().as_str(), "nas");
-    assert_eq!(g.get_dev_routes().row_count(), 0, "nas advertises nothing");
-    let uses: Vec<_> = g.get_dev_uses().iter().collect();
-    assert_eq!(uses.len(), 1, "one action per router");
-    assert_eq!((uses[0].router.as_str(), uses[0].words.as_str()), ("studio", "192.168.1.0/24, exit node"));
-    btn(&ui, "Use studio's network").invoke_accessible_default_action();
+    assert_eq!(g.get_dev_routes().row_count(), 0, "nas serves nothing");
+    let uses: Vec<(String, String, bool, String)> = g.get_dev_uses().iter().map(|u| (u.router.to_string(), u.cidr.to_string(), u.exit, u.words.to_string())).collect();
+    let row = |r: &str, c: &str, e: bool, w: &str| (r.to_string(), c.to_string(), e, w.to_string());
+    assert_eq!(
+        uses,
+        [
+            row("studio", "192.168.1.0/24", false, "Use studio's network 192.168.1.0/24 (eth0)"),
+            row("studio", "10.20.0.0/16", false, "Use studio's network 10.20.0.0/16 (eth1)"),
+            row("studio", "0.0.0.0/0", true, "Use studio as exit node"),
+        ]
+    );
+    assert!(buttons(&ui, "Use dvps as exit node").is_empty(), "a device that does not forward is no router");
+    btn(&ui, "Use studio's network 192.168.1.0/24 (eth0)").invoke_accessible_default_action();
     assert!(g.get_composing());
     assert_eq!(ui.get_sel().as_str(), "rules");
     assert_eq!(g.get_who_word().as_str(), "nas");
     assert_eq!(g.get_on_word().as_str(), "studio");
-    assert_eq!(g.get_verb_word().as_str(), "route 192.168.1.0/24", "the LAN first, never the exit by default");
+    assert_eq!(g.get_verb_word().as_str(), "route 192.168.1.0/24", "the row's network, never the exit by default");
     assert_eq!(g.get_exit_line().as_str(), "");
     until("the effect", || g.get_effect_state() == 2);
     assert_eq!(changes(&fake.dir), ["grant nas route:192.168.1.0/24 --on studio --preview --json"]);
@@ -235,6 +256,23 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     until("the exit effect", || g.get_effect_state() == 2 && changes(&fake.dir).len() == 2);
     assert_eq!(changes(&fake.dir)[1], "grant nas route:0.0.0.0/0 --on studio --preview --json");
     assert!(g.get_exit_line().contains("nas") && g.get_exit_line().contains("studio"), "{}", g.get_exit_line());
+
+    // The second network's row names that network; the exit row the exit.
+    let ui = page("R/useroute");
+    let g = ui.global::<pop::Access>();
+    let _ = std::fs::remove_file(fake.dir.join("argv.log"));
+    btn(&ui, "Use studio's network 10.20.0.0/16 (eth1)").invoke_accessible_default_action();
+    assert_eq!(g.get_verb_word().as_str(), "route 10.20.0.0/16");
+    until("the effect", || g.get_effect_state() == 2);
+    assert_eq!(changes(&fake.dir), ["grant nas route:10.20.0.0/16 --on studio --preview --json"]);
+    let ui = page("R/useroute");
+    let g = ui.global::<pop::Access>();
+    let _ = std::fs::remove_file(fake.dir.join("argv.log"));
+    btn(&ui, "Use studio as exit node").invoke_accessible_default_action();
+    assert_eq!(g.get_verb_word().as_str(), "send all internet traffic (exit node)");
+    assert!(g.get_exit_line().contains("all internet traffic"), "{}", g.get_exit_line());
+    until("the effect", || g.get_effect_state() == 2);
+    assert_eq!(changes(&fake.dir), ["grant nas route:0.0.0.0/0 --on studio --preview --json"]);
 
     // (c) No `routes` key on any row: neither the lines nor the action.
     let ui = page("R/device");

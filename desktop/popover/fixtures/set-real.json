@@ -110,16 +110,16 @@
  },
  {
   "choices": [],
-  "daemon": true,
-  "default": "",
+  "daemon": false,
+  "default": "granted",
   "group": "Network",
-  "help": "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
-  "key": "advertise-routes",
-  "kind": "list",
+  "help": "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",
+  "key": "exit-node",
+  "kind": "text",
   "origin": "default",
   "per_device": false,
   "scope": "global",
-  "value": ""
+  "value": "granted"
  },
  {
   "choices": [],

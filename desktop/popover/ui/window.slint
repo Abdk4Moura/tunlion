@@ -1324,6 +1324,13 @@ export component AppWindow inherits Window {
     in property <bool> auto-accept-live;
     in property <int> auto-accept;
     in property <[Choice]> auto-accept-choices;
+    // The exit node (`exit-node`): None, then the routers whose exit route
+    // this device holds, the one in use marked. Shown once `set --json`
+    // lists the key or `status --json` carries l3.exits.
+    in property <bool> exit-live;
+    in property <int> set-exit;
+    in property <[Choice]> exit-choices;
+    in property <string> exit-sub;
     // The tray's settings: shown only when the tray answers.
     in property <bool> tray-here;
     in property <bool> set-login;
@@ -1478,6 +1485,7 @@ export component AppWindow inherits Window {
 
     property <bool> confirm-reset;
     property <bool> choosing-relay;
+    property <bool> choosing-exit;
     property <bool> choosing-terminal;
     property <bool> choosing-auto;
     property <bool> choosing-dev;
@@ -3128,6 +3136,45 @@ export component AppWindow inherits Window {
                                             chosen(i) => {
                                                 root.choosing-relay = false;
                                                 root.set-value("relay", root.relay-choices[i].value, "", "");
+                                            }
+                                        }
+                                    }
+                                    if root.exit-live: SetRow {
+                                        label: "Exit node";
+                                        sub: root.exit-sub;
+                                        command: root.exit-choices.length > 1 ? "tl set exit-node " + root.exit-choices[root.set-exit].value : "";
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SelectField {
+                                                width: 190px;
+                                                choices: root.exit-choices;
+                                                picked: root.set-exit;
+                                                // Nothing granted: None, and nothing to pick.
+                                                enabled: root.busy-key == "" && root.exit-choices.length > 1;
+                                                spoken: "Exit node";
+                                                open <=> root.choosing-exit;
+                                                pick(i) => {
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.choosing-exit && root.exit-live: HorizontalLayout {
+                                        alignment: end;
+                                        padding-right: 40px;
+                                        SelectList {
+                                            width: 190px;
+                                            choices: root.exit-choices;
+                                            picked: root.set-exit;
+                                            spoken: "Exit node";
+                                            dismissed => {
+                                                root.choosing-exit = false;
+                                            }
+                                            chosen(i) => {
+                                                root.choosing-exit = false;
+                                                root.set-value("exit-node", root.exit-choices[i].value, "", "");
                                             }
                                         }
                                     }

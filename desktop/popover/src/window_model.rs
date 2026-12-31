@@ -65,11 +65,25 @@ pub struct Device {
     /// here. None for a device that is not a key member, or an older CLI.
     pub group_online: Option<u32>,
     pub group_total: Option<u32>,
-    /// The prefixes it advertises (`routes`): for this device its own
-    /// advertise-routes, for a peer what its signed announce carried.
-    /// `0.0.0.0/0` or `::/0` offers it as an exit node. Empty when the CLI
-    /// gives none.
+    /// The prefixes it serves now (`routes`): the ones an owner grant
+    /// names on it and that it can carry. `0.0.0.0/0` or `::/0` makes it an
+    /// exit node. Empty when the CLI gives none.
     pub routes: Vec<String>,
+    /// The networks it says it is on (`networks`, from its signed
+    /// announce), each with its interface: what a grant could route
+    /// through it. Empty when it said none.
+    pub networks: Vec<Network>,
+    /// Whether it says it can forward traffic (`forwards`): None when it
+    /// said nothing. Only a device that forwards is offered as a router.
+    pub forwards: Option<bool>,
+}
+
+/// One network a device says it is on: its prefix and the interface it is
+/// on (`eth0`), the interface empty when not given.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Network {
+    pub cidr: String,
+    pub iface: String,
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -106,19 +120,131 @@ impl Device {
     }
 }
 
-/// A row's advertised prefixes: another device's words, so only text that
-/// is a prefix (digits, hex, `.`, `:`, one `/` and a length) is kept, each
-/// once, in the CLI's order.
+/// Text that is a prefix: digits, hex, `.`, `:`, one `/` and a length.
+fn is_prefix(r: &str) -> bool {
+    r.len() <= 43
+        && r.split_once('/').is_some_and(|(a, n)| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':') && !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A row's served prefixes: another device's words, so only text that is a
+/// prefix is kept, each once, in the CLI's order.
 fn routes(v: &Value) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for r in v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim) {
-        let ok = r.len() <= 43
-            && r.split_once('/').is_some_and(|(a, n)| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':') && !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()));
-        if ok && !out.iter().any(|o| o == r) {
+        if is_prefix(r) && !out.iter().any(|o| o == r) {
             out.push(r.to_string());
         }
     }
     out
+}
+
+/// A row's networks (`[{"cidr", "iface"}]`): another device's words, so a
+/// network is kept only when its cidr is a prefix and not an exit
+/// (`0.0.0.0/0` is no network a device sits on), each cidr once, in the
+/// CLI's order. The interface is made safe to draw and kept short.
+fn networks(v: &Value) -> Vec<Network> {
+    let mut out: Vec<Network> = vec![];
+    for n in v.as_array().into_iter().flatten() {
+        let Some(cidr) = n["cidr"].as_str().map(str::trim) else { continue };
+        if !is_prefix(cidr) || tunlion_desktop_common::access::is_exit(cidr) || out.iter().any(|o| o.cidr == cidr) {
+            continue;
+        }
+        let iface: String = safe_text(n["iface"].as_str().unwrap_or_default()).chars().take(16).collect();
+        out.push(Network { cidr: cidr.to_string(), iface });
+    }
+    out
+}
+
+/// The prefixes a grant could route through `d`, in the composer's order:
+/// what it serves now, then the networks it is on, then, when it can
+/// forward, the exit (`0.0.0.0/0`). Each once. Pure.
+pub fn route_offers(d: &Device) -> Vec<String> {
+    let mut out: Vec<String> = d.routes.clone();
+    let more = d.networks.iter().map(|n| n.cidr.clone()).chain((d.forwards == Some(true)).then(|| EXIT_V4.to_string()));
+    for c in more {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The exit route a "Use ROUTER as exit node" row grants.
+pub const EXIT_V4: &str = "0.0.0.0/0";
+
+/// One "Use ROUTER's network" row on a device's page: the router (its
+/// address), the prefix the grant names, and the row's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UseOffer {
+    pub router: String,
+    pub cidr: String,
+    pub exit: bool,
+    pub words: String,
+}
+
+/// The networks the device on show (`shown`) could use through the others:
+/// for each other device that says it forwards, one row per network it is
+/// on ("Use studio's network 192.168.1.0/24 (eth0)"), then one "Use studio
+/// as exit node". A device that does not forward, or said nothing, is not
+/// offered as a router. In the devices' order. Pure.
+pub fn use_offers(devices: &[Device], shown: &str) -> Vec<UseOffer> {
+    let mut out = vec![];
+    for x in devices.iter().filter(|x| x.name != shown && x.forwards == Some(true)) {
+        let who = x.shown();
+        for n in &x.networks {
+            let at = if n.iface.is_empty() { String::new() } else { format!(" ({})", n.iface) };
+            out.push(UseOffer { router: x.name.clone(), cidr: n.cidr.clone(), exit: false, words: format!("Use {who}'s network {}{at}", n.cidr) });
+        }
+        out.push(UseOffer { router: x.name.clone(), cidr: EXIT_V4.into(), exit: true, words: format!("Use {who} as exit node") });
+    }
+    out
+}
+
+/// The Settings page's exit node picker: its choices (value, label), the
+/// one picked, and the line under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitPick {
+    pub choices: Vec<(String, String)>,
+    pub picked: usize,
+    pub sub: String,
+}
+
+/// The exit node picker, as the CLI's `tunlion set` picker: "None" (writes
+/// `exit-node none`), then each router whose exit route this device holds
+/// (`l3.exits.allowed` of `status --json`), the one in use marked "in use".
+/// The pick is None when the setting is `none`, else the one in use, else
+/// the router the setting names, else None. `exits` is `l3.exits` (None: the CLI gave none);
+/// `setting` the `exit-node` value. Pure.
+pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
+    let mut allowed: Vec<String> = vec![];
+    for a in exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(safe_text) {
+        if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !allowed.contains(&a) {
+            allowed.push(a);
+        }
+    }
+    let in_use = exits.and_then(|e| e["inUse"].as_str()).map(safe_text).filter(|u| allowed.contains(u));
+    // `granted` (the default) is the same as unset: the granted one in use.
+    let setting = setting.map(str::trim).filter(|s| !s.eq_ignore_ascii_case("granted")).unwrap_or_default();
+    let mut choices = vec![("none".to_string(), "None".to_string())];
+    choices.extend(allowed.iter().map(|a| (a.clone(), if in_use.as_ref() == Some(a) { format!("{a} (in use)") } else { a.clone() })));
+    let at = |n: &str| allowed.iter().position(|a| a == n).map_or(0, |i| i + 1);
+    let picked = match &in_use {
+        _ if setting == "none" => 0,
+        Some(u) => at(u),
+        None => at(setting),
+    };
+    let sub = if allowed.is_empty() {
+        "No exit node is granted to this device.".to_string()
+    } else if setting == "none" {
+        "Internet traffic goes out directly, not through an exit node.".to_string()
+    } else if let Some(u) = &in_use {
+        format!("Internet traffic goes out through {u}.")
+    } else if !setting.is_empty() {
+        format!("{setting} is picked but not in use now.")
+    } else {
+        "No exit node is in use now.".to_string()
+    };
+    ExitPick { choices, picked, sub }
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -162,6 +288,8 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 group_online: d["groupOnline"].as_u64().map(|n| n as u32),
                 group_total: d["groupTotal"].as_u64().map(|n| n as u32),
                 routes: routes(&d["routes"]),
+                networks: networks(&d["networks"]),
+                forwards: d["forwards"].as_bool(),
             })
         })
         .collect();
@@ -1305,6 +1433,8 @@ pub fn settings(v: &Value) -> Vec<Setting> {
 /// so and does nothing.
 pub const CURATED: [&str; 4] = ["name", "drop-dir", "auto-extract", "relay"];
 pub const AUTO_ACCEPT: &str = "auto-accept";
+/// The exit node this device uses (`none`, a router, or unset).
+pub const EXIT_NODE: &str = "exit-node";
 
 /// The value of `key`, if `set --json` has it.
 pub fn value_of<'a>(all: &'a [Setting], key: &str) -> Option<&'a Setting> {
@@ -1866,7 +1996,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_routes_keep_only_prefixes_and_are_empty_without_the_key() {
+    fn served_routes_keep_only_prefixes_and_are_empty_without_the_key() {
         let d = devices(&json!({"data": {"devices": [
             {"name": "studio", "routes": ["192.168.1.0/24", " 0.0.0.0/0", "::/0", "192.168.1.0/24", "fd00::/8", "evil; rm -rf /", "10.0.0.0", "1.2.3.4/abc", 7]},
             {"name": "nas"},
@@ -1875,6 +2005,94 @@ mod tests {
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().routes.clone();
         assert_eq!(by("studio"), ["192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::/8"]);
         assert!(by("nas").is_empty() && by("pi").is_empty());
+    }
+
+    #[test]
+    fn networks_and_forwards_read_from_the_announce_and_keep_only_prefixes() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "studio", "forwards": true, "networks": [
+                {"cidr": "192.168.1.0/24", "iface": "eth0"},
+                {"cidr": " 10.20.0.0/16", "iface": "wg\u{202E}0"},
+                {"cidr": "192.168.1.0/24", "iface": "eth1"},
+                {"cidr": "0.0.0.0/0", "iface": "eth0"},
+                {"cidr": "evil; rm -rf /", "iface": "eth0"},
+                {"cidr": "fd00::/64"},
+                {"iface": "eth9"},
+                "192.168.9.0/24"
+            ]},
+            {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]},
+            {"name": "pi"}
+        ]}}));
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
+        let s = by("studio");
+        let nets: Vec<(&str, &str)> = s.networks.iter().map(|n| (n.cidr.as_str(), n.iface.as_str())).collect();
+        assert_eq!(nets, [("192.168.1.0/24", "eth0"), ("10.20.0.0/16", "wg0"), ("fd00::/64", "")], "each cidr once, no exit, no junk; the interface made safe");
+        assert_eq!(s.forwards, Some(true));
+        assert_eq!(by("nas").forwards, Some(false));
+        assert_eq!((by("pi").forwards, by("pi").networks.is_empty()), (None, true), "said nothing: nothing assumed");
+    }
+
+    #[test]
+    fn route_offers_are_served_then_networks_then_the_exit_when_it_forwards() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "studio", "forwards": true, "routes": ["192.168.1.0/24"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.0.0.0/8", "iface": "eth1"}]},
+            {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]}
+        ]}}));
+        assert_eq!(route_offers(&d.iter().find(|x| x.name == "studio").unwrap().clone()), ["192.168.1.0/24", "10.0.0.0/8", "0.0.0.0/0"]);
+        assert_eq!(route_offers(&d.iter().find(|x| x.name == "nas").unwrap().clone()), ["192.168.2.0/24"], "no exit without forwarding");
+    }
+
+    #[test]
+    fn use_rows_come_from_forwarding_routers_networks_one_per_network_and_an_exit() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "studio", "forwards": true, "routes": ["10.9.0.0/16"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": ""}]},
+            {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]},
+            {"name": "pi", "routes": ["192.168.3.0/24"]},
+            {"name": "gw", "forwards": true}
+        ]}}));
+        let rows = |shown: &str| use_offers(&d, shown).into_iter().map(|u| (u.router, u.cidr, u.exit, u.words)).collect::<Vec<_>>();
+        let r = |router: &str, cidr: &str, exit: bool, words: &str| (router.to_string(), cidr.to_string(), exit, words.to_string());
+        assert_eq!(
+            rows("nas"),
+            [
+                r("gw", "0.0.0.0/0", true, "Use gw as exit node"),
+                r("studio", "192.168.1.0/24", false, "Use studio's network 192.168.1.0/24 (eth0)"),
+                r("studio", "10.20.0.0/16", false, "Use studio's network 10.20.0.0/16"),
+                r("studio", "0.0.0.0/0", true, "Use studio as exit node"),
+            ],
+            "nas does not forward and pi said nothing: neither is a router; studio's served 10.9.0.0/16 is not a network it is on"
+        );
+        assert!(rows("studio").iter().all(|x| x.0 != "studio"), "a router is not offered its own network");
+        assert!(use_offers(&[], "nas").is_empty());
+    }
+
+    #[test]
+    fn the_exit_picker_offers_none_and_the_granted_exits_with_the_one_in_use_marked() {
+        let ex = json!({"allowed": ["studio", "dvps", "studio", "", "none"], "inUse": "studio"});
+        let p = exit_pick(Some(&ex), Some(""));
+        let labels: Vec<&str> = p.choices.iter().map(|c| c.1.as_str()).collect();
+        let values: Vec<&str> = p.choices.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(labels, ["None", "studio (in use)", "dvps"]);
+        assert_eq!(values, ["none", "studio", "dvps"], "None writes exit-node none; a router writes its name");
+        assert_eq!((p.picked, p.sub.as_str()), (1, "Internet traffic goes out through studio."));
+        assert_eq!(exit_pick(Some(&ex), Some("granted")), p, "granted, the default, is unset");
+        // The owner chose none: None is picked, the routers still offered.
+        let p = exit_pick(Some(&json!({"allowed": ["studio"], "inUse": null})), Some("none"));
+        assert_eq!((p.picked, p.choices.len(), p.sub.as_str()), (0, 2, "Internet traffic goes out directly, not through an exit node."));
+        // A router named but not in use now (offline): it stays picked.
+        let p = exit_pick(Some(&json!({"allowed": ["studio", "dvps"], "inUse": null})), Some("dvps"));
+        assert_eq!((p.picked, p.sub.as_str()), (2, "dvps is picked but not in use now."));
+        let p = exit_pick(Some(&json!({"allowed": ["studio"]})), Some(""));
+        assert_eq!((p.picked, p.sub.as_str()), (0, "No exit node is in use now."));
+        // In use names a router not allowed: not believed.
+        let p = exit_pick(Some(&json!({"allowed": ["studio"], "inUse": "evil"})), None);
+        assert_eq!(p.picked, 0);
+        // Nothing granted (or no l3 at all): None only, and it says so.
+        for e in [None, Some(json!({"allowed": [], "inUse": null}))] {
+            let p = exit_pick(e.as_ref(), Some(""));
+            assert_eq!(p.choices, [("none".to_string(), "None".to_string())]);
+            assert_eq!((p.picked, p.sub.as_str()), (0, "No exit node is granted to this device."));
+        }
     }
 
     #[test]

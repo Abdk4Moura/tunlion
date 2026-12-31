@@ -53,8 +53,8 @@ export struct OtherRow {
     rule: string,
 }
 
-// A prefix the device on show advertises: "can reach 192.168.1.0/24", or
-// an exit node, and what its Share with… says to a screen reader.
+// A prefix the device on show serves: "can reach 192.168.1.0/24", or an
+// exit node, and what its Share with… says to a screen reader.
 export struct RouteRow {
     cidr: string,
     words: string,
@@ -62,10 +62,14 @@ export struct RouteRow {
     spoken: string,
 }
 
-// Another device that advertises prefixes, offered to the device on show:
-// "Use studio's network", its prefixes in words ("192.168.1.0/24, exit node").
+// A network the device on show could use through another device that
+// forwards: one row per network it is on ("Use studio's network
+// 192.168.1.0/24 (eth0)"), and one for it as an exit node ("Use studio as
+// exit node"). The router and the prefix a grant names.
 export struct UseRow {
     router: string,
+    cidr: string,
+    exit: bool,
     words: string,
 }
 
@@ -227,13 +231,14 @@ export global Access {
     in property <[OtherRow]> others;
     // Moves of this device waiting for owner proof.
     in property <[WaitRow]> dev-waits;
-    // The prefixes it advertises, and the other devices whose networks it
-    // could use. Each opens the composer, prefilled: Share with… a prefix
+    // The prefixes it serves, and the networks it could use through the
+    // other devices that forward. Each opens the composer, prefilled: Share with… a prefix
     // (who left to pick), Use a router's network (who is this device).
     in property <[RouteRow]> dev-routes;
     in property <[UseRow]> dev-uses;
     callback share-route(string);
-    callback use-route(string);
+    // The router, and the prefix.
+    callback use-route(string, string);
     callback join(int);
     callback leave(string);
     // Show a rule on the Rules page, expanded.

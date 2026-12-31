@@ -260,7 +260,7 @@ pub fn prep(verb: &str) -> &'static str {
 /// The verbs the composer offers, in its order.
 pub const VERBS: [&str; 4] = ["shell", "files", "folders", "connect"];
 
-/// A prefix a device advertises that is a default route (`0.0.0.0/0`,
+/// A prefix a device serves that is a default route (`0.0.0.0/0`,
 /// `::/0`): the device offers itself as an exit node for all traffic.
 pub fn is_exit(cidr: &str) -> bool {
     matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
@@ -271,7 +271,7 @@ pub fn route_verb(cidr: &str) -> String {
     format!("route:{}", cidr.trim())
 }
 
-/// An advertised prefix as a device's page says it: "can reach
+/// A served prefix as a device's page says it: "can reach
 /// 192.168.1.0/24", or "can be an exit node (all internet traffic)".
 pub fn reach_line(cidr: &str) -> String {
     if is_exit(cidr) { "can be an exit node (all internet traffic)".into() } else { format!("can reach {}", cidr.trim()) }
