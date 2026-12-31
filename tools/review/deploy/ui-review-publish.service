@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish UI review captures for a new branch head
+
+[Service]
+Type=oneshot
+EnvironmentFile=/work/builder/agents/review-publish/env
+Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/work/builder/agents/review-publish/autopublish.sh
+Nice=10
+TimeoutStartSec=3h

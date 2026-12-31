@@ -3,7 +3,7 @@
 # pull (root has the ssh key); everything that reads what was pulled runs as REVIEW_USER.
 set -uo pipefail
 R=${REVIEW_ROOT:-/srv/ui-review}
-REMOTE=${REVIEW_REMOTE:-/work/builder/review-bundles}
+REMOTE=${REVIEW_REMOTE:-/work/builder/review-bundles-v2}
 HOST=${REVIEW_HOST:-build-1}
 USER_=${REVIEW_USER-uireview}
 as=()

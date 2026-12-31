@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for a new head to publish every ten minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target
