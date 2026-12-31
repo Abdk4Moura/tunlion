@@ -170,6 +170,8 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let dir = crate::settings::config_dir();
     r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
+    // The signed requests (the one request model): route asks among them.
+    r.access_requests = crate::signed_requests::access_requests_here();
     // A request this device can answer as the owner lists the phone first
     // when a phone can receive the ask (10.5).
     for a in r.access_requests.iter_mut().filter(|a| !a.proofs.is_empty()) {

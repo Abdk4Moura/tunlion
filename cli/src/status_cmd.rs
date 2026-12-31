@@ -1006,11 +1006,14 @@ mod deadline_text_tests {
 }
 
 /// CLI handler for `tunlion requests`
-pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
+pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> Result<()> {
     if crate::exit_codes::json_mode() && matches!(action, Some(RequestsAction::Approve { .. })) {
         return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, "--json does not answer a request; approve it without it"));
     }
-    let say_list = |text: String| ui::say(&text);
+    // The signed requests (a route ask among them) list under the consent
+    // asks, read from the access store with no daemon.
+    let signed = crate::signed_requests::render_here();
+    let say_list = |text: String| ui::say(&with_signed(text, &signed));
     match action {
         None | Some(RequestsAction::List { all: false }) => {
             let reply = crate::ctl::try_list_pending().await;
@@ -1022,6 +1025,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                 // the same as "no daemon". Saying "not running" while `status`
                 // shows it up is the contradiction a first-time-user test hit.
                 None => match crate::shell_support::daemon_alive() {
+                    _ if !signed.is_empty() => say_list(fleet_ui::requests::render_empty()),
                     Some(pid) => ui::say(&format!(
                         "  the daemon is running (pid {pid}) but did not answer on its control socket at {}; \
                          check `tunlion up`'s output for why",
@@ -1039,6 +1043,18 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                 ))),
                 None => ui::say("  daemon not running; no request state"),
             }
+        }
+        Some(RequestsAction::Approve {
+            id,
+            allow: _,
+            duration,
+        }) if crate::signed_requests::is_signed_id(&id) && crate::signed_requests::find(&crate::signed_requests::rows_here(), &id).is_ok() => {
+            crate::signed_requests::approve(&id, duration.as_deref(), crate::exit_codes::json_mode(), yes).await?;
+        }
+        Some(RequestsAction::Deny { id })
+            if crate::signed_requests::is_signed_id(&id) && crate::signed_requests::find(&crate::signed_requests::rows_here(), &id).is_ok() =>
+        {
+            crate::signed_requests::deny(&id, crate::exit_codes::json_mode(), yes).await?;
         }
         Some(RequestsAction::Approve {
             id,
@@ -1183,6 +1199,20 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The consent asks' text with the signed requests' lines under it. When no
+/// consent ask waits, the signed ones stand alone under their count. Pure.
+pub(crate) fn with_signed(consent: String, signed: &[String]) -> String {
+    if signed.is_empty() {
+        return consent;
+    }
+    let count = signed.iter().filter(|l| l.starts_with("  ") && !l.starts_with("         ") && !l.trim().is_empty()).count();
+    if consent == fleet_ui::requests::render_empty() {
+        let head = format!("  {} {}", ui::paint(ui::Tone::Bold, &count.to_string()), ui::paint(ui::Tone::Dim, "waiting"));
+        return format!("{head}\n\n{}", signed.join("\n").trim_end());
+    }
+    format!("{}\n\n{}", consent.trim_end(), signed.join("\n").trim_end())
 }
 
 /// A request number from `requests approve|deny <id>`, once the id named no

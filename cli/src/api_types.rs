@@ -179,7 +179,8 @@ pub struct AccessRequest {
     /// The person's name for a person or guest, the device name for your
     /// own device.
     pub asker_name: String,
-    /// What: `files`, `folders` or `shell`.
+    /// What: `files`, `folders` or `shell`; `route` to use the target's
+    /// network (`network`), or `exit` to use the target as exit node.
     pub capability: String,
     /// `asked_at` + the ask's TTL (1 h when it includes a shell, else 24 h).
     pub expires_at: u64,
@@ -199,6 +200,10 @@ pub struct AccessRequest {
     /// This device asked it: the asker's side (the waiting line; Esc, or
     /// `requests deny` here, withdraws it).
     pub mine: bool,
+    /// For a `route` or `exit` ask: the prefix asked through the target
+    /// (`192.168.1.0/24`, `0.0.0.0/0`). Absent for a device verb.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     /// The asker's note, one short line, verbatim.
     pub note: Option<String>,
     /// `touchid_unavailable`, `windows_hello_unavailable` or

@@ -117,6 +117,7 @@ fn access_request() {
         holder_owner_name: None,
         holds_until: None,
         mine: false,
+        network: None,
         note: Some("deploy".into()),
         proof_unavailable: None,
         proofs: vec!["owner_key_file".into(), "passkey".into()],
@@ -152,6 +153,27 @@ fn access_request() {
     let old: RequestsReport = from_str(r#"{"access_requests":[{"id":"e91c0f53a2b4","asker":"dvps","verb":"open a shell","target":"studio","until":null,"note":null,"answer_here":false}],"api_version":1,"asks":[],"devices":{"online":null,"total":0},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
     assert_eq!(old.access_requests[0].target, "studio");
     assert_eq!(old.access_requests[0].status, "");
+}
+
+/// A route ask in `access_requests`: `capability` is `route` (or `exit`), and
+/// `network` names the prefix through the target; a device verb carries none.
+#[test]
+fn a_route_access_request_names_its_network() {
+    let r = AccessRequest {
+        asker_device: "phone".into(),
+        asker_name: "phone".into(),
+        capability: "exit".into(),
+        network: Some("0.0.0.0/0".into()),
+        request_id: "ab".repeat(32),
+        status: "pending".into(),
+        target: "studio".into(),
+        ..Default::default()
+    };
+    let line = to_string(&r).unwrap();
+    assert!(line.contains(r#""mine":false,"network":"0.0.0.0/0","note":null"#), "{line}");
+    assert_eq!(from_str::<AccessRequest>(&line).unwrap(), r);
+    let shell = to_string(&AccessRequest { capability: "shell".into(), ..Default::default() }).unwrap();
+    assert!(!shell.contains("network"), "{shell}");
 }
 
 /// The card's lengths are the model's (`REQ_CARD_LENGTHS` in
