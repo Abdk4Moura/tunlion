@@ -122,6 +122,10 @@ impl Prefix {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// Whether this is an exit (`tunlion_access::net::is_exit_len`).
+    pub fn is_exit(&self) -> bool {
+        tunlion_access::net::is_exit_len(self.len)
+    }
 }
 
 /// What a grant allows. A route grant carries its prefix.

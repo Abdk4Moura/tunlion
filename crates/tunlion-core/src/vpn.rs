@@ -481,7 +481,7 @@ impl Core {
 mod tests {
     use super::*;
     fn is_default_route(net: IpAddr, len: u8) -> bool {
-        len == 0 && net.is_unspecified()
+        tunlion_access::net::is_exit_len(len) && net.is_unspecified()
     }
 
     fn temp_dir(label: &str) -> std::path::PathBuf {

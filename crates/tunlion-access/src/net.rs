@@ -10,10 +10,30 @@ pub struct Prefix {
     pub len: u8,
 }
 
+/// The least owner-credential rank that may make a device use another as its
+/// exit node: a passkey, Touch ID or the recovery phrase, never the rank-1
+/// owner key held in a file (REQ-EXIT). The one threshold: the engine's
+/// answer rule (`requests::min_rank`), the ceremony and the device that
+/// installs the route read it here.
+pub const EXIT_MIN_RANK: u8 = 2;
+
+/// Whether a prefix of length `len` is an exit: the whole of one address
+/// family (`0.0.0.0/0`, `::/0`), every destination routed away. THE exit
+/// rule; [`Prefix::is_exit`] and every crate that holds a prefix in another
+/// type call it.
+pub fn is_exit_len(len: u8) -> bool {
+    len == 0
+}
+
 impl Prefix {
     pub fn new(addr: IpAddr, len: u8) -> Option<Prefix> {
         let max = if addr.is_ipv4() { 32 } else { 128 };
         (len <= max).then_some(Prefix { addr, len })
+    }
+
+    /// An exit ([`is_exit_len`]).
+    pub fn is_exit(&self) -> bool {
+        is_exit_len(self.len)
     }
 
     /// Family-aware: an IPv4 address is never inside an IPv6 prefix.

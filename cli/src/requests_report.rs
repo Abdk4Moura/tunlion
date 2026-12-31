@@ -14,7 +14,7 @@ use crate::api_types as api;
 const SOON_SECS: u64 = 7 * 86400;
 
 /// How long ago, in the words `tunlion requests` uses.
-fn ago(now: u64, then: u64) -> String {
+pub(crate) fn ago(now: u64, then: u64) -> String {
     let s = now.saturating_sub(then);
     if s < 60 {
         format!("{s}s ago")
@@ -170,13 +170,10 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let dir = crate::settings::config_dir();
     r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
-    // The signed requests (the one request model): route asks among them.
-    r.access_requests = crate::signed_requests::access_requests_here();
-    // A request this device can answer as the owner lists the phone first
+    // The signed requests (the one request model): route asks among them. A
+    // request this device approves with owner proof lists the phone first
     // when a phone can receive the ask (10.5).
-    for a in r.access_requests.iter_mut().filter(|a| !a.proofs.is_empty()) {
-        a.proofs = crate::phone_ask::proofs_with_phone(std::mem::take(&mut a.proofs), r.phone_available);
-    }
+    r.access_requests = crate::signed_requests::access_requests_here(r.phone_available);
     crate::ui::json_out(&serde_json::to_value(&r)?);
     Ok(())
 }

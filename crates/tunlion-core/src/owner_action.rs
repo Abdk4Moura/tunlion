@@ -407,7 +407,7 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
             let rows = filament_peerloop::access_store::grant_rows(ps.store(), Some(&me), ps.local_state(), now);
             let replaced: Vec<_> =
                 filament_peerloop::owner_plan::exit_grants_replaced(&rows, &grant).into_iter().cloned().collect();
-            let exit = matches!(&grant.verb, GrantVerb::Route(p) if p.len() == 0);
+            let exit = matches!(&grant.verb, GrantVerb::Route(p) if p.is_exit());
             let object = Object::Grant(grant);
             let old: Vec<Object> = replaced.iter().map(|r| Object::Grant(r.grant.clone())).collect();
             let name = crate::access_rules::namer(dir, &ps, &me, now);

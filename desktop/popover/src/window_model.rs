@@ -33,6 +33,9 @@ pub struct Device {
     /// removed: "U+200B") or another row draws the same name: the row says
     /// so, so look-alike rows stay apart.
     pub mark: Option<String>,
+    /// `commandName`: the name a printed command calls it by, as the CLI's
+    /// resolver decides (empty: the CLI gave none, and `name` is used).
+    pub command: String,
     /// None: not known here (a device known only from the owner's roster).
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
@@ -79,6 +82,37 @@ pub struct Device {
     /// Its device key (`key`, 64 hex), where the CLI gives it: how this row
     /// meets the names `rules`/`groups --json` use for the same device.
     pub key: String,
+    /// `offlineWhy`: the first known failure behind it being offline, as the
+    /// CLI decided it (`devices_view::offline_why`); None: none is known.
+    pub offline_why: Option<OfflineWhy>,
+}
+
+/// Why a device is offline, as the CLI says it (`offlineWhy.kind`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfflineWhy {
+    /// tunlion is not running on this device.
+    NotRunning,
+    /// This device is off the tunlion server, in this signaling state.
+    OffServer(String),
+    /// The device refused its last link with this one: why, and when.
+    Refused { reason: String, at: Option<u64> },
+    /// Its access here is in this state, not active.
+    Access(String),
+}
+
+impl OfflineWhy {
+    /// `offlineWhy` from a `devices --json` row; None for none, or a kind
+    /// this build does not know (it then claims no failure).
+    pub fn of(v: &Value) -> Option<OfflineWhy> {
+        let text = |k: &str| safe_text(v[k].as_str().unwrap_or_default());
+        Some(match v["kind"].as_str()? {
+            "not_running" => OfflineWhy::NotRunning,
+            "off_server" => OfflineWhy::OffServer(text("state")),
+            "refused" => OfflineWhy::Refused { reason: text("reason"), at: v["at"].as_u64().filter(|t| *t > 0) },
+            "access" => OfflineWhy::Access(text("state")),
+            _ => return None,
+        })
+    }
 }
 
 /// One network a device says it is on: its prefix and the interface it is
@@ -117,6 +151,13 @@ pub fn hidden_chars(raw: &str) -> String {
 }
 
 impl Device {
+    /// The name a printed command (`tunlion shell NAME`) calls it by: the
+    /// CLI's `commandName`, else the name it is addressed by. Never decided
+    /// here (the CLI's `device_names::command_name_in`).
+    pub fn command_name(&self) -> &str {
+        if self.command.is_empty() { &self.name } else { &self.command }
+    }
+
     /// The name to draw.
     pub fn shown(&self) -> String {
         if self.label.is_empty() { safe_text(&self.name) } else { self.label.clone() }
@@ -287,6 +328,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 name,
                 label,
                 mark: (!removed.is_empty()).then(|| format!("Its name has hidden characters ({removed}).")),
+                command: d["commandName"].as_str().unwrap_or_default().to_string(),
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
                 route_shown: d["routeShown"].as_str().map(str::to_string),
@@ -307,6 +349,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 networks: networks(&d["networks"]),
                 forwards: d["forwards"].as_bool(),
                 key: d["key"].as_str().filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_ascii_lowercase(),
+                offline_why: OfflineWhy::of(&d["offlineWhy"]),
             })
         })
         .collect();
@@ -815,11 +858,11 @@ pub struct Offline {
     pub next: String,
 }
 
-/// Why `d` is offline, as far as this device knows: the first known
-/// failure, in order (tunlion stopped here, this device off the server, the
-/// link refused, its access here ended), else "not known" with the one
-/// step that tells. `person`: someone else's device. Pure.
-pub fn offline_facts(d: &Device, status: &Value, here: &str, running: bool, person: bool, now: u64) -> Offline {
+/// Why `d` is offline, as far as this device knows: the failure the CLI
+/// named (`offlineWhy`, its first known one, in its order), in words with
+/// its step, else "not known" with the one step that tells. `person`:
+/// someone else's device. Pure.
+pub fn offline_facts(d: &Device, here: &str, person: bool, now: u64) -> Offline {
     let name = d.shown();
     let here_l = if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() };
     let seen = match d.last_seen {
@@ -827,24 +870,26 @@ pub fn offline_facts(d: &Device, status: &Value, here: &str, running: bool, pers
         None => format!("{name} hasn't been seen from {here_l}."),
     };
     let known = |why: String, next: String| Offline { seen: seen.clone(), known: true, why, next };
-    if !running {
-        return known(format!("tunlion isn't running on {here_l}, so it can't reach {name}."), "Start tunlion from its menu bar icon.".into());
-    }
-    if let Some(state) = status.pointer("/signaling/state").and_then(Value::as_str).filter(|s| *s != "connected") {
-        return known(
-            format!("{} is off the tunlion server ({}), so it can't find {name}.", crate::upper_first(&here_l), safe_text(state)),
-            format!("Check {here_l}'s internet connection."),
-        );
-    }
-    let refused = status["refused"].as_array().into_iter().flatten().find(|r| r["name"].as_str().is_some_and(|n| n == d.name || n == name));
-    if let Some(r) = refused {
-        let why = safe_text(r["reason"].as_str().unwrap_or_default()).trim_end_matches('.').to_string();
-        let at = r["at"].as_u64().filter(|t| *t > 0).map(|t| format!(" at {}", local(t, "%H:%M"))).unwrap_or_default();
-        let why = if why.is_empty() { String::new() } else { format!(": {why}") };
-        return known(format!("{} refused its last link with {name}{at}{why}.", crate::upper_first(&here_l)), format!("Update tunlion on {name} and open it."));
-    }
-    if !d.state.is_empty() && d.state != "active" {
-        return known(format!("Its access here is {}, so {here_l} doesn't link to it.", safe_text(&d.state)), String::new());
+    match &d.offline_why {
+        Some(OfflineWhy::NotRunning) => {
+            return known(format!("tunlion isn't running on {here_l}, so it can't reach {name}."), "Start tunlion from its menu bar icon.".into());
+        }
+        Some(OfflineWhy::OffServer(state)) => {
+            return known(
+                format!("{} is off the tunlion server ({state}), so it can't find {name}.", crate::upper_first(&here_l)),
+                format!("Check {here_l}'s internet connection."),
+            );
+        }
+        Some(OfflineWhy::Refused { reason, at }) => {
+            let why = reason.trim_end_matches('.');
+            let at = at.map(|t| format!(" at {}", local(t, "%H:%M"))).unwrap_or_default();
+            let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+            return known(format!("{} refused its last link with {name}{at}{why}.", crate::upper_first(&here_l)), format!("Update tunlion on {name} and open it."));
+        }
+        Some(OfflineWhy::Access(state)) => {
+            return known(format!("Its access here is {state}, so {here_l} doesn't link to it."), String::new());
+        }
+        None => {}
     }
     Offline {
         seen,
@@ -1138,6 +1183,9 @@ pub struct Signed {
     pub target: String,
     /// `target_is_here`: this device is the target.
     pub target_is_here: bool,
+    /// `approve_with`: how this device may approve it (the core's rule);
+    /// `None`: it cannot.
+    pub approve_with: Option<String>,
     /// `target_headless`: the target has no live acceptance UI (null:
     /// unknown, which routes as headless).
     pub target_headless: Option<bool>,
@@ -1194,6 +1242,7 @@ impl Signed {
             network: r.network.clone(),
             target: r.target.clone(),
             target_is_here: r.target_is_here,
+            approve_with: r.approve_with.clone(),
             target_headless: r.target_headless,
             target_lockdown: r.target_lockdown,
             wants: r.wants.clone(),
@@ -1221,23 +1270,18 @@ impl Signed {
         self.status == "pending"
     }
 
-    /// The card this request puts on this device: kind 0 when this device is
-    /// the target (it answers with its device key), kind 2 wherever the
-    /// owner's proofs are at hand. The asker's own requests show the waiting
-    /// line, not a card.
+    /// Whether this request puts a card on this device (`api_types::card_here`
+    /// over the row's `approve_with`). A refused route has no card (spec
+    /// 2.6), and the asker's own requests show the waiting line.
     pub fn card_here(&self) -> bool {
-        // A refused route has no card and no request (spec 2.6), even if a
-        // row still says pending. The use of a network is the owner's to
-        // approve only (REQ-ROUTER): the router's own key is no answer, so
-        // its card needs owner proof at hand even on the router.
-        let answers_here = (self.target_is_here && !self.is_route()) || !self.proofs.is_empty();
-        self.pending() && self.route != ux::Route::Refused && !self.mine && answers_here
+        let wire = tunlion_desktop_common::api_types::card_here;
+        wire(self.pending(), self.route == ux::Route::Refused, self.mine, self.approve_with.as_deref(), &self.proofs)
     }
 
-    /// 0: this device answers for itself. 2: the owner answers with proof
-    /// (always, for the use of a network).
+    /// 0: this device answers with its own key. 2: the owner answers with
+    /// proof (`api_types::card_kind`).
     pub fn kind(&self) -> i32 {
-        if self.target_is_here && !self.is_route() { 0 } else { 2 }
+        tunlion_desktop_common::api_types::card_kind(self.approve_with.as_deref())
     }
 
     /// A request to use the target's network (a subnet, or as exit node).
@@ -1596,17 +1640,6 @@ pub fn unset_args(key: &str, device: &str) -> Vec<String> {
 /// "Copy command" for a curated row: what a terminal would run.
 pub fn set_command(key: &str, value: &str) -> String {
     format!("tunlion set {key} {}", if value.contains(' ') || value.is_empty() { format!("'{value}'") } else { value.to_string() })
-}
-
-/// The name a printed command calls `d` by: its name as drawn when that is
-/// a plain name no other row draws (the CLI resolves a device's name), else
-/// the key name it is addressed by. Pure.
-pub fn command_name(d: &Device, all: &[Device]) -> String {
-    let label = d.label.as_str();
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let plain = d.mark.is_none() && plain_name(label) && label.chars().all(word) && !label.chars().all(|c| c.is_ascii_hexdigit());
-    let unique = all.iter().filter(|x| x.label.eq_ignore_ascii_case(label) || x.name.eq_ignore_ascii_case(label)).count() == 1;
-    if plain && unique { label.to_string() } else { d.name.clone() }
 }
 
 /// The device menu's commands: one per verb (every window action is one
@@ -2597,31 +2630,29 @@ mod tests {
         assert_eq!(here_lines(&all, "This Mac", None, 0)[0].who, "your devices, jane");
     }
 
-    /// A request to use a device's network is the owner's card only: the
-    /// router's own key is no answer (REQ-ROUTER), so on the router it shows
-    /// only with owner proof at hand, as kind 2, titled by the network.
+    /// A request to use a device's network is the owner's card only, read
+    /// from the CLI's own `requests --json` rows (fixtures/real/route-asks.json
+    /// is written by `signed_requests::tests::route_ask_proofs_and_approver_are_the_cores`
+    /// from a real store: the owner's primary, a passkey at hand). The exit
+    /// card shows (kind 2, the passkey's button, never the file key), and
+    /// so does the subnet card, the owner key first.
     #[test]
-    fn a_route_ask_is_the_owners_card_only() {
-        let row = |here: bool, proofs: Vec<&str>, cap: &str, net: &str| {
-            json!({"access_requests": [{"request_id": "ab".repeat(32), "asker_name": "phone", "asker_device": "phone",
-                "asker_kind": "your_device", "capability": cap, "network": net, "target": "studio", "target_is_here": here,
-                "route": "target_person", "proofs": proofs, "status": "pending", "wants": "3d"}]})
-        };
-        // On the router with no owner proof at hand: no card (its own key
-        // is no answer). With Touch ID at hand: the owner's card, kind 2.
-        let q = &signed_requests(&row(true, vec![], "route", "192.168.1.0/24"))[0];
-        assert!(q.is_route() && !q.card_here());
-        let q = &signed_requests(&row(true, vec!["owner_key_touchid"], "route", "192.168.1.0/24"))[0];
-        assert!(q.card_here());
-        assert_eq!(q.kind(), 2);
-        assert_eq!(q.title(), "phone asks to use studio's network 192.168.1.0/24");
-        assert_eq!(q.verb.capability(), "route", "the answer path names the ask's capability");
-        let q = &signed_requests(&row(false, vec!["passkey"], "exit", "0.0.0.0/0"))[0];
-        assert_eq!(q.title(), "phone asks to use studio as exit node");
-        assert_eq!(q.kind(), 2);
-        // A device verb on the router itself stays its own card.
-        let q = &signed_requests(&row(true, vec![], "files", ""))[0];
-        assert!(q.card_here() && q.kind() == 0);
+    fn the_real_route_asks_show_the_owners_card() {
+        let raw = include_str!("../fixtures/real/route-asks.json");
+        let rows = signed_requests(&serde_json::from_str(raw).unwrap());
+        let exit = rows.iter().find(|q| q.network.as_deref() == Some("0.0.0.0/0")).expect("the exit ask");
+        assert!(exit.card_here(), "the exit card shows where a passkey is at hand");
+        assert_eq!(exit.kind(), 2);
+        assert_eq!(exit.title(), "phone asks to use studio as exit node");
+        assert_eq!(proof_of(&exit.proofs), Some(("your passkey".to_string(), false)));
+        let subnet = rows.iter().find(|q| q.network.as_deref() == Some("192.168.1.0/24")).expect("the subnet ask");
+        assert!(subnet.card_here() && subnet.kind() == 2);
+        assert_eq!(subnet.title(), "phone asks to use nas's network 192.168.1.0/24");
+        assert_eq!(proof_of(&subnet.proofs), Some(("the owner key".to_string(), true)));
+        // With nothing at hand here the owner's card does not show; the
+        // core's word alone never opens it.
+        let none = Signed { proofs: vec![], ..exit.clone() };
+        assert!(!none.card_here());
     }
 
     /// The contract's shape (docs/requests-contract.md section 4): the spec's
@@ -2631,20 +2662,20 @@ mod tests {
     fn signed_requests_read_the_contract_shape() {
         let rep = json!({"asks": [], "access_requests": [
             {"request_id": "b20d64a7c1000000000000000000000000000000000000000000000000000000", "asker_name": "jane", "asker_device": "jane-thinkpad", "asker_kind": "person",
-             "capability": "shell", "target": "macbook", "target_is_here": true, "target_headless": null, "target_lockdown": false,
+             "capability": "shell", "target": "macbook", "target_is_here": true, "approve_with": "device_key", "target_headless": null, "target_lockdown": false,
              "wants": "1h", "asked_at": 1000, "expires_at": 4600, "granted_until": null, "answered_on": null, "holds_until": null,
              "note": null, "mine": false, "route": "target_person", "holder_device": "macbook", "holder_is_mine": true,
              "holder_owner_name": null, "holder_online": null, "proofs": [], "proof_unavailable": null, "status": "pending",
              "accept": "1h"},
             {"request_id": "e91c0f5300000000000000000000000000000000000000000000000000000000", "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
-             "capability": "shell", "target": "studio", "target_is_here": false, "target_headless": true,
+             "capability": "shell", "target": "studio", "target_is_here": false, "approve_with": "owner_proof", "target_headless": true,
              "wants": null, "asked_at": 900, "expires_at": 9000, "note": "deploy", "mine": false, "route": "primary",
              "holder_device": "macbook", "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": "pending"},
             {"request_id": "a1100b7c9e000000000000000000000000000000000000000000000000000000", "asker_name": "macbook", "asker_device": "macbook", "asker_kind": "your_device",
              "capability": "folders", "target": "studio", "target_is_here": false, "mine": true, "route": "target_person",
              "holder_device": "studio", "holder_is_mine": true, "status": "pending"},
             {"request_id": "ccc", "asker_name": "jane", "asker_device": "jane", "asker_kind": "person",
-             "capability": "shell", "target": "this", "target_is_here": true, "wants": "1h", "status": "pending",
+             "capability": "shell", "target": "this", "target_is_here": true, "approve_with": "device_key", "wants": "1h", "status": "pending",
              "route": "refused_lockdown", "proofs": [], "mine": false},
             {"request_id": "", "asker_name": "a device"}
         ]});
@@ -2696,6 +2727,7 @@ mod tests {
             network: None,
             target: "studio".into(),
             target_is_here: false,
+            approve_with: None,
             target_headless: None,
             target_lockdown: false,
             wants: Some("1h".into()),
@@ -3050,15 +3082,17 @@ mod tests {
     fn the_device_menu_copies_one_command_per_verb() {
         assert_eq!(device_commands("studio", false), ["tunlion shell studio", "tunlion send <file> --to studio", "tunlion mount studio", "tunlion reach studio --json"]);
         assert_eq!(device_commands("jane-thinkpad", true), ["tunlion send <file> --to jane-thinkpad"]);
-        // Commands say a device's name when it is plain and no other row
-        // draws it; else the key name it is addressed by.
-        let dev = |name: &str, label: &str| Device { name: name.into(), label: label.into(), ..Default::default() };
-        let all = [dev("f44b33c3d03b5b42db6a", "dovm"), dev("b7420f516d75bc06e49a", "my mac"), dev("0c4f1a9e2b7d8a3c5e61", "web"), dev("1d4f1a9e2b7d8a3c5e61", "Web")];
-        assert_eq!(command_name(&all[0], &all), "dovm");
-        assert_eq!(command_name(&all[1], &all), "b7420f516d75bc06e49a", "a name with a space is not one word");
-        assert_eq!(command_name(&all[2], &all), "0c4f1a9e2b7d8a3c5e61", "two rows draw it");
-        let marked = Device { mark: Some("x".into()), ..dev("2d4f1a9e2b7d8a3c5e61", "lab") };
-        assert_eq!(command_name(&marked, std::slice::from_ref(&marked)), "2d4f1a9e2b7d8a3c5e61");
+        // Commands say the name the CLI printed for them (`commandName`),
+        // else the key name the device is addressed by.
+        let rows = devices(&json!({"data": {"devices": [
+            {"name": "dovm", "keyName": "f44b33c3d03b5b42db6a", "commandName": "dovm"},
+            {"name": "web", "keyName": "0c4f1a9e2b7d8a3c5e61", "commandName": "0c4f1a9e2b7d8a3c5e61"},
+            {"name": "lab", "keyName": "2d4f1a9e2b7d8a3c5e61"}
+        ]}}));
+        let cmd = |label: &str| rows.iter().find(|d| d.label == label).unwrap().command_name().to_string();
+        assert_eq!(cmd("dovm"), "dovm");
+        assert_eq!(cmd("web"), "0c4f1a9e2b7d8a3c5e61", "the CLI's word, not the label");
+        assert_eq!(cmd("lab"), "2d4f1a9e2b7d8a3c5e61", "none given: the address");
         assert_eq!(ask_verb("mount"), "open folders");
         assert_eq!(ask_verb("transfer"), "send files");
     }
@@ -3119,37 +3153,36 @@ mod tests {
             }
             devices(&json!({"data": {"devices": [d]}})).remove(0)
         };
-        let ok = json!({"signaling": {"state": "connected", "for_secs": 30}, "refused": []});
         // Never seen, no failure known: says so, and the one step.
-        let f = offline_facts(&dev(json!({})), &ok, "This Mac", true, false, now);
+        let f = offline_facts(&dev(json!({})), "This Mac", false, now);
         assert_eq!(f.seen, "pixel-6a hasn't been seen from this Mac.");
         assert!(!f.known);
         assert_eq!(f.why, "Why is not known: this Mac has had no word from it.");
         assert_eq!(f.next, "Open tunlion on pixel-6a.");
-        let f = offline_facts(&dev(json!({"tier": "PAIRED"})), &ok, "This Mac", true, true, now);
+        let f = offline_facts(&dev(json!({"tier": "PAIRED"})), "This Mac", true, now);
         assert_eq!(f.next, "Ask them to open tunlion on pixel-6a.");
         // Seen: when, in words and how long ago.
-        let f = offline_facts(&dev(json!({"lastSeen": now - 3 * 3600})), &ok, "This Mac", true, false, now);
+        let f = offline_facts(&dev(json!({"lastSeen": now - 3 * 3600})), "This Mac", false, now);
         assert!(f.seen.starts_with("Last seen from this Mac ") && f.seen.ends_with(" (3 hours ago)."), "{}", f.seen);
-        // Known failures, first one wins, each with its step.
-        let f = offline_facts(&dev(json!({})), &ok, "This Mac", false, false, now);
+        // The failure the CLI named (its order, not the window's), with its step.
+        let why = |w: Value| dev(json!({ "offlineWhy": w }));
+        let f = offline_facts(&why(json!({"kind": "not_running"})), "This Mac", false, now);
         assert!(f.known && f.why.starts_with("tunlion isn't running on this Mac"), "{f:?}");
-        let off = json!({"signaling": {"state": "reconnecting", "for_secs": 30}, "refused": [{"name": "pixel-6a", "reason": "x", "at": 5}]});
-        let f = offline_facts(&dev(json!({})), &off, "This Mac", true, false, now);
+        let f = offline_facts(&why(json!({"kind": "off_server", "state": "reconnecting"})), "This Mac", false, now);
         assert!(f.known && f.why == "This Mac is off the tunlion server (reconnecting), so it can't find pixel-6a.", "{f:?}");
         assert_eq!(f.next, "Check this Mac's internet connection.");
-        let refused = json!({"signaling": {"state": "connected"}, "refused": [{"name": "other", "reason": "no"}, {"name": "pixel-6a", "reason": "it did not run the link key exchange", "at": 0}]});
-        let f = offline_facts(&dev(json!({})), &refused, "This Mac", true, false, now);
+        let refused = why(json!({"kind": "refused", "reason": "it did not run the link key exchange", "at": null}));
+        let f = offline_facts(&refused, "This Mac", false, now);
         assert_eq!(f.why, "This Mac refused its last link with pixel-6a: it did not run the link key exchange.");
         assert_eq!(f.next, "Update tunlion on pixel-6a and open it.");
-        let f = offline_facts(&dev(json!({"state": "revoked"})), &ok, "This Mac", true, false, now);
+        let f = offline_facts(&why(json!({"kind": "access", "state": "revoked"})), "This Mac", false, now);
         assert!(f.known && f.why == "Its access here is revoked, so this Mac doesn't link to it." && f.next.is_empty(), "{f:?}");
-        // A status with no signaling word (an older daemon, or none read)
-        // claims no failure.
-        let f = offline_facts(&dev(json!({})), &json!({}), "This Mac", true, false, now);
-        assert!(!f.known, "{f:?}");
+        // A kind this build does not know claims no failure; nor does a
+        // revoked row the CLI named no reason for (the window decides none).
+        assert!(!offline_facts(&why(json!({"kind": "later"})), "This Mac", false, now).known);
+        assert!(!offline_facts(&dev(json!({"state": "revoked"})), "This Mac", false, now).known);
         // Every line is whole.
-        for f in [offline_facts(&dev(json!({})), &ok, "", true, false, now), offline_facts(&dev(json!({})), &refused, "This Mac", true, false, now)] {
+        for f in [offline_facts(&dev(json!({})), "", false, now), offline_facts(&refused, "This Mac", false, now)] {
             for l in [&f.seen, &f.why, &f.next].into_iter().filter(|l| !l.is_empty()) {
                 assert!(l.ends_with('.') && !l.contains("  ") && !l.contains(" ."), "{l}");
             }

@@ -50,7 +50,7 @@ pub const EXIT_RULE_PRIORITY: &str = "5182";
 
 /// Is this prefix a default route, the thing that cannot go in the main table?
 pub fn is_default_route(net: IpAddr, len: u8) -> bool {
-    len == 0 && net.is_unspecified()
+    tunlion_access::net::is_exit_len(len) && net.is_unspecified()
 }
 
 /// THE answer to "may this peer be the exit node": the default routes

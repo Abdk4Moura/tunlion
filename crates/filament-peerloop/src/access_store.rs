@@ -36,8 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
     answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
-    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom, Asked,
-    AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
+    approve_with as request_approve_with, one_touch_order, route as request_route, state as request_state,
+    target_ui as request_target_ui, AnswerFrom, ApproveWith, Asked, AskerKind, AtHand, CredKind as AtHandKind, HeldAnswer,
+    HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
 use tunlion_access::{
     Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
@@ -2230,6 +2231,10 @@ pub struct RequestRow {
     pub target_owner_enrolled: bool,
     /// A live owner-device key of the target's owner is held on this device.
     pub owner_key_here: bool,
+    /// How this device may approve it (`requests::approve_with` over
+    /// `target_is_here` and `target_owner_enrolled`); `None`: it cannot. The
+    /// one answer every client renders: none re-decides it from the verb.
+    pub approve_with: Option<ApproveWith>,
     /// This device signed the request: the asker's side.
     pub mine: bool,
     /// The asker already holds this verb on the target until then
@@ -2284,6 +2289,11 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                 answered_on: answered_on(&state, &signed.origins, local_device),
                 target_is_here: r.target == *local_device,
                 target_owner_enrolled: engine.owner_enrolled(&r.held.target),
+                approve_with: request_approve_with(
+                    r.held.verb,
+                    r.target == *local_device,
+                    engine.owner_enrolled(&r.held.target),
+                ),
                 owner_key_here: engine.owner_enrolled(&r.held.target)
                     && owner_key_held_here(store, &engine, local_device),
                 mine: r.held.asker == local_id,
@@ -2314,6 +2324,41 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
         .collect();
     rows.sort_by(|a, b| (a.held.at, a.hash).cmp(&(b.held.at, b.hash)));
     rows
+}
+
+/// The owner credentials at hand on `local_device` that sign an approval of
+/// `row`, in `requests::one_touch_order`: the owner key held here
+/// (`CredKind::Primary`, from `row.owner_key_here`) first, then each passkey
+/// kind in `passkeys_here` (what the platform offers here: Touch ID, a
+/// security key). Empty unless `row.approve_with` is owner proof; an exit
+/// never takes the rank-1 key. The `proofs` of `requests --json`. Pure.
+pub fn approval_order(row: &RequestRow, local_device: &DeviceKey, passkeys_here: usize) -> Vec<AtHandKind> {
+    if !matches!(row.approve_with, Some(ApproveWith::OwnerProof { .. })) {
+        return Vec::new();
+    }
+    // One person: this mesh's owner, whose credentials these are and who
+    // owns the (owner-enrolled) target.
+    const OWNER: &str = "owner";
+    let mut at_hand: Vec<AtHand> = Vec::new();
+    if row.owner_key_here {
+        at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Primary });
+    }
+    if passkeys_here > 0 {
+        at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Passkey });
+    }
+    let here = device_id(local_device);
+    let primary = row.owner_primary.map(|d| device_id(&d));
+    let order = one_touch_order(&RouteQuery {
+        at_hand: &at_hand,
+        asker: &here,
+        target: &row.held.target,
+        target_owner: OWNER,
+        owner_primary: primary.as_deref(),
+        target_ui: request_target_ui(&row.held.target),
+        lockdown: matches!(row.route, Route::Refused(_)),
+        verb: row.held.verb,
+    });
+    order.into_iter().map(|c| c.kind).collect()
 }
 
 /// This mesh's owner's primary device: the device that holds the live

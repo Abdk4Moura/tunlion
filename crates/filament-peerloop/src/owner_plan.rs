@@ -101,7 +101,7 @@ pub fn needs_rank2(objects: &[Object]) -> bool {
 /// `Answer` approving an exit ask is that grant (REQ-EXIT: the request model
 /// counts it only at rank 2). Pure.
 pub fn needs_rank2_signer(objects: &[Object]) -> bool {
-    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.is_exit());
     objects.iter().any(|o| match o {
         Object::Grant(g) | Object::Answer { scope: Some(g), .. } => exit(g),
         _ => false,
@@ -413,7 +413,7 @@ pub fn exit_grants_replaced<'a>(
     rows: &'a [crate::access_store::GrantRow],
     new: &tunlion_objects::Grant,
 ) -> Vec<&'a crate::access_store::GrantRow> {
-    let is_exit = |g: &tunlion_objects::Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    let is_exit = |g: &tunlion_objects::Grant| matches!(&g.verb, GrantVerb::Route(p) if p.is_exit());
     if !is_exit(new) || !matches!(new.from, tunlion_objects::Grantee::Device(_)) {
         return Vec::new();
     }

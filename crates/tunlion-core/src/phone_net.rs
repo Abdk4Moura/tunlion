@@ -11,7 +11,7 @@ use filament_peerloop::access_store::{
 };
 use filament_peerloop::owner_words::{grantee_words, offset_minutes, sentence, Names};
 use filament_peerloop::request_words::{ask_words, exit_consequence, route_request};
-use tunlion_access::requests::{Asked, RequestState};
+use tunlion_access::requests::{ApproveWith, Asked, RequestState};
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Object, Prefix, PublicKey, Signed, Target};
 
 use crate::owner_key::{self, OwnerPrompt, OwnerSigner};
@@ -250,10 +250,22 @@ fn chip_ready(dir: &Path) -> Result<bool, CoreError> {
     Ok(owner_key::status(dir)?.state == OwnerKeyState::Ready)
 }
 
-/// The use of this phone itself is its own to answer; a route is only ever the
-/// owner's (REQ-ROUTER).
+/// Whether this phone answers with its own device key: the core's
+/// `RequestRow::approve_with` (the use of this phone itself; a route is only
+/// ever the owner's, REQ-ROUTER). Never re-decided from the verb here.
 fn own_access(r: &RequestRow) -> bool {
-    r.target_is_here && !matches!(r.held.verb, Asked::Route(_))
+    r.approve_with == Some(ApproveWith::DeviceKey)
+}
+
+/// Whether this phone can approve `r` now: with its own key, or as the owner
+/// when the chip key (rank 2, so an exit too) is ready. From the core's
+/// `approve_with`.
+fn can_approve(r: &RequestRow, ready: bool) -> bool {
+    match r.approve_with {
+        Some(ApproveWith::DeviceKey) => true,
+        Some(ApproveWith::OwnerProof { .. }) => ready,
+        None => false,
+    }
 }
 
 pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneRequest>, CoreError> {
@@ -279,7 +291,7 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                     Some(PhoneLength { value, label, sentence })
                 })
                 .collect();
-            let own = own_access(&r);
+            let approves = can_approve(&r, ready);
             Some(PhoneRequest {
                 id: hash_id(&r.hash),
                 kind,
@@ -291,9 +303,9 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                 asker_kind: r.asker_kind.word().replace('_', " "),
                 lengths,
                 default_length: api::accept_window(r.wants.as_deref()),
-                can_approve: ready || own,
+                can_approve: approves,
                 can_decline: ready || r.target_is_here,
-                cannot_line: (!ready && !own).then(|| NEEDS_KEY.to_string()),
+                cannot_line: (!approves).then(|| NEEDS_KEY.to_string()),
             })
         })
         .collect();
@@ -448,7 +460,7 @@ pub(crate) fn router_page(dir: &Path, router_key: &str, claims: &[Claim]) -> Res
             }
         };
         let user = PhoneRouterUser { who, grant_id: hash_id(&r.name) };
-        if p.len() == 0 {
+        if p.is_exit() {
             exit_users.push(user);
             continue;
         }

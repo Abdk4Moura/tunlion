@@ -708,7 +708,7 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
             let (Grantee::Device(from), Target::Device(on)) = (&g.from, &g.target) else { return None };
             if let GrantVerb::Route(p) = &g.verb {
                 let (from, on) = (label(from)?, label(on)?);
-                let title = if p.len() == 0 {
+                let title = if p.is_exit() {
                     format!("Send all of {from}'s internet traffic through {on}")
                 } else {
                     format!("Let {from} use {on}'s network {}/{}", p.addr(), p.len())

@@ -18,8 +18,8 @@
 //! request's hash (a hex prefix of at least 8 digits).
 
 use anyhow::Result;
-use filament_peerloop::access_store::{hash_id, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
-use tunlion_access::requests::{Asked, RequestState};
+use filament_peerloop::access_store::{approval_order, hash_id, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
+use tunlion_access::requests::{ApproveWith, Asked, CredKind, RequestState, SKEW};
 use tunlion_objects::{DeviceKey, Grant, Hash, Object, Prefix};
 use tunlion_owner_proof::OwnerVerifier;
 
@@ -62,23 +62,79 @@ pub(crate) async fn file_route_ask(router: DeviceKey, prefix: Prefix, wants: Opt
     Ok(signed.hash())
 }
 
-/// The rows `tunlion requests` shows here, while they wait: every signed
-/// request this device can answer (the target is this device, or one of the
-/// owner's devices: the owner answers from anywhere), and every request this
-/// device asked (its waiting line; `deny` withdraws it). Pure over the rows.
-pub(crate) fn shown(rows: Vec<RequestRow>) -> Vec<RequestRow> {
+/// The rows `tunlion requests` lists here (the listing rule,
+/// docs/requests-contract.md section 4): every request whose target is this
+/// device or one of the owner's devices (the owner answers from anywhere)
+/// while it is pending; and every request this device asked (`mine`, its
+/// waiting line) until `expires_at + SKEW` in any status, and for as long as
+/// it is accepted. Pure over the rows.
+pub(crate) fn shown(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
     rows.into_iter()
-        .filter(|r| r.state == RequestState::Pending && (r.mine || r.target_is_here || r.target_owner_enrolled))
+        .filter(|r| {
+            if r.mine {
+                matches!(r.state, RequestState::Accepted { .. }) || now <= r.expires_at.saturating_add(SKEW.max(0) as u64)
+            } else {
+                r.state == RequestState::Pending && (r.target_is_here || r.target_owner_enrolled)
+            }
+        })
         .collect()
+}
+
+/// The listed rows still waiting for an answer: what `approve` and `deny`
+/// take. Pure.
+fn waiting(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
+    shown(rows, now).into_iter().filter(|r| r.state == RequestState::Pending).collect()
+}
+
+/// This device's signed request rows, now, with the store they came from.
+fn rows_and_store() -> Option<(DeviceKey, std::sync::Arc<PersistentAccessStore>, Vec<RequestRow>)> {
+    let config_dir = crate::settings::config_dir();
+    let (Ok(me), Ok(ps)) = (crate::overlay::overlay_pubkey_bytes(), PersistentAccessStore::open_shared(&config_dir)) else {
+        return None;
+    };
+    let now = now_utc_secs();
+    let rows = shown(request_rows(ps.store(), &me, ps.local_state(), now), now);
+    Some((me, ps, rows))
 }
 
 /// This device's signed request rows, now.
 pub(crate) fn rows_here() -> Vec<RequestRow> {
+    rows_and_store().map(|(_, _, rows)| rows).unwrap_or_default()
+}
+
+/// The passkeys this device can sign with now, as `proofs` words, in the
+/// interactive prompt's order (`owner_proof::prompted_signers`): this Mac's
+/// Touch ID key (`owner_key_touchid`), then a security key
+/// (`passkey`). The owner key held here is the row's own
+/// (`RequestRow::owner_key_here`).
+fn passkeys_here(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<&'static str> {
     let config_dir = crate::settings::config_dir();
-    let (Ok(me), Ok(ps)) = (crate::overlay::overlay_pubkey_bytes(), PersistentAccessStore::open_shared(&config_dir)) else {
-        return Vec::new();
-    };
-    shown(request_rows(ps.store(), &me, ps.local_state(), now_utc_secs()))
+    let mut out = Vec::new();
+    if crate::owner_proof::offered_touchid_key(&config_dir, ps, Some(me), &OwnerVerifier::tunlion()).is_some() {
+        out.push("owner_key_touchid");
+    }
+    let creds = crate::owner_proof::collect_credentials(ps.store(), Some(me), ps.local_state(), now_utc_secs());
+    if !crate::roaming::live_roaming_keys(&creds, None).is_empty() && crate::roaming::available() {
+        out.push("passkey");
+    }
+    out
+}
+
+/// `proofs`: the credentials at hand here that sign an approval of `r`, in
+/// the core's one-touch order (`access_store::approval_order`): `owner_key_file`
+/// for the owner key held here, each of `passkeys` for a passkey; with
+/// `phone` (one of the owner's phones can receive an ask, which it signs at
+/// rank 2), `phone` first wherever owner proof approves it (10.5). Pure.
+pub(crate) fn proofs(r: &RequestRow, me: &DeviceKey, passkeys: &[&str], phone: bool) -> Vec<String> {
+    let here: Vec<String> = approval_order(r, me, passkeys.len())
+        .into_iter()
+        .flat_map(|k| match k {
+            CredKind::Primary => vec!["owner_key_file".to_string()],
+            CredKind::Passkey => passkeys.iter().map(|p| p.to_string()).collect(),
+        })
+        .collect();
+    let owner_proof = matches!(r.approve_with, Some(ApproveWith::OwnerProof { .. }));
+    crate::phone_ask::proofs_with_phone(here, phone && owner_proof)
 }
 
 /// The id `tunlion requests` prints: 12 hex digits, more while they are all
@@ -123,15 +179,6 @@ fn asked_line(r: &RequestRow) -> String {
     }
 }
 
-fn ago(now: u64, at: i64) -> String {
-    let s = now.saturating_sub(at.max(0) as u64);
-    match s {
-        0..=59 => format!("{s}s ago"),
-        60..=3599 => format!("{}m ago", s / 60),
-        _ => format!("{}h ago", s / 3600),
-    }
-}
-
 /// The lines `tunlion requests` prints for the signed requests. Pure.
 pub(crate) fn render(rows: &[RequestRow], now: u64, name: impl Fn(&DeviceKey) -> String) -> Vec<String> {
     let mut lines = Vec::new();
@@ -140,12 +187,17 @@ pub(crate) fn render(rows: &[RequestRow], now: u64, name: impl Fn(&DeviceKey) ->
         let (asker, target) = (name(&r.asker), name(&r.target));
         let words = ask_words(&asker, &target, &r.held.verb);
         lines.push(format!("  {id}   {} {}", ui::paint(Tone::Warn, ui::glyph_extern()), ui::paint(Tone::Warn, &words)));
-        lines.push(format!("         asked {} · {}", ago(now, r.held.at), asked_line(r)));
+        let ago = crate::requests_report::ago(now, r.held.at.max(0) as u64);
+        lines.push(format!("         asked {ago} · {}", asked_line(r)));
         if r.held.verb.is_exit() && !r.mine {
             lines.push(format!("         {} {}", ui::paint(Tone::Warn, ui::glyph_warn()), exit_warning(&asker, &target)));
         }
-        if r.mine {
+        if r.mine && r.state != RequestState::Pending {
+            lines.push(format!("         {}", ui::paint(Tone::Dim, r.state.word())));
+        } else if r.mine {
             lines.push(format!("         {}", ui::paint(Tone::Dim, "waiting for the owner; to withdraw it:")));
+            lines.push(format!("         [ {} ]", ui::paint(Tone::Dim, &format!("tunlion requests deny {id}"))));
+        } else if r.approve_with.is_none() {
             lines.push(format!("         [ {} ]", ui::paint(Tone::Dim, &format!("tunlion requests deny {id}"))));
         } else {
             lines.push(format!(
@@ -222,11 +274,14 @@ pub(crate) async fn approve(id: &str, duration: Option<&str>, json: bool, yes: b
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let now = now_utc_secs();
-    let rows = shown(request_rows(ps.store(), &me, ps.local_state(), now));
+    let rows = waiting(request_rows(ps.store(), &me, ps.local_state(), now), now);
     let row = find(&rows, id)?.clone();
     if row.mine {
         return Err(err(ExitKind::Usage, "this device asked it: the owner approves it, here or from any of their devices"));
     }
+    let Some(with) = row.approve_with else {
+        return Err(err(ExitKind::Denied, "only the owner approves this, with owner proof: approve it on one of the owner's devices"));
+    };
     let until = picked_end(duration, row.wants.as_deref(), now, today_end(now)).map_err(|e| err(ExitKind::Usage, e))?;
     let grant = grant_of(&ps, &row.hash)?;
     let answer = approval(row.hash, &grant, until);
@@ -234,17 +289,16 @@ pub(crate) async fn approve(id: &str, duration: Option<&str>, json: bool, yes: b
     let (asker, target) = (name(&row.asker), name(&row.target));
     let words = ask_words(&asker, &target, &row.held.verb);
     let end = crate::ask_window::end_text(until);
-    let route = matches!(row.held.verb, Asked::Route(_));
-    // A device verb on this device is its own access: its key answers. A
-    // route is never the router's to approve (REQ-ROUTER): owner proof only.
-    if row.target_is_here && !route {
+    // How this device approves is the core's (`RequestRow::approve_with`):
+    // its own key, or owner proof (a route always, REQ-ROUTER).
+    if with == ApproveWith::DeviceKey {
         let signed = crate::owner_sign::sign_as_device(&mut ps, answer).await?;
         return report("approved", &words, &end, &signed.hash(), json);
     }
     let mut say = vec![format!("Approve: {words}, until {end}?")];
     if row.held.verb.is_exit() {
         say.push(format!("  {} {}.", ui::glyph_warn(), exit_warning(&asker, &target)));
-    } else if route {
+    } else if matches!(row.held.verb, Asked::Route(_)) {
         say.push("  The devices that use a route trust only an owner signature, so this needs owner proof.".into());
     }
     let auth = crate::cli_def::OwnerAuthArgs::default();
@@ -263,7 +317,8 @@ pub(crate) async fn deny(id: &str, json: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let rows = shown(request_rows(ps.store(), &me, ps.local_state(), now_utc_secs()));
+    let now = now_utc_secs();
+    let rows = waiting(request_rows(ps.store(), &me, ps.local_state(), now), now);
     let row = find(&rows, id)?.clone();
     let name = |d: &DeviceKey| name_of(d, &me);
     let words = ask_words(&name(&row.asker), &name(&row.target), &row.held.verb);
@@ -295,17 +350,18 @@ fn report(what: &str, words: &str, end: &str, h: &Hash, json: bool) -> Result<()
 }
 
 /// One row as `requests --json` lists it (`api_types::AccessRequest`).
-pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, name: impl Fn(&DeviceKey) -> String) -> api::AccessRequest {
+/// `passkeys` are the passkeys this device can sign with now
+/// ([`passkeys_here`]); `phone`, whether a phone can receive an ask.
+pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, passkeys: &[&str], phone: bool, name: impl Fn(&DeviceKey) -> String) -> api::AccessRequest {
     let (capability, network) = match r.held.verb {
         Asked::Route(p) => (r.held.verb.word().to_string(), Some(p.to_string())),
         Asked::Use(_) => (r.held.verb.word().to_string(), None),
     };
-    // The owner key held in a file is rank 1: never a proof for an exit.
-    let proofs = if r.owner_key_here && !r.held.verb.is_exit() { vec!["owner_key_file".to_string()] } else { Vec::new() };
     let wants = r.wants.clone();
     api::AccessRequest {
         accept: api::accept_window(wants.as_deref()),
         answered_on: r.answered_on.as_ref().map(&name),
+        approve_with: r.approve_with.map(|w| w.word().to_string()),
         as_root: false,
         asked_at: r.held.at.max(0) as u64,
         asker_device: name(&r.asker),
@@ -326,7 +382,7 @@ pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, name: impl Fn(&Devi
         network,
         note: r.note.clone(),
         proof_unavailable: None,
-        proofs,
+        proofs: proofs(r, me, passkeys, phone),
         request_id: hash_id(&r.hash),
         route: r.route.word().to_string(),
         status: r.state.word().to_string(),
@@ -339,9 +395,15 @@ pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, name: impl Fn(&Devi
 }
 
 /// Every signed request row here, as `requests --json` lists them.
-pub(crate) fn access_requests_here() -> Vec<api::AccessRequest> {
-    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return Vec::new() };
-    rows_here().iter().map(|r| access_request(r, &me, |d| name_of(d, &me))).collect()
+pub(crate) fn access_requests_here(phone: bool) -> Vec<api::AccessRequest> {
+    let Some((me, ps, rows)) = rows_and_store() else { return Vec::new() };
+    // Asked of the platform only when some row can take owner proof here.
+    let passkeys = if rows.iter().any(|r| matches!(r.approve_with, Some(ApproveWith::OwnerProof { .. }))) {
+        passkeys_here(&ps, &me)
+    } else {
+        Vec::new()
+    };
+    rows.iter().map(|r| access_request(r, &me, &passkeys, phone, |d| name_of(d, &me))).collect()
 }
 
 #[cfg(test)]
@@ -420,6 +482,185 @@ mod tests {
         assert_eq!(request, [9; 32]);
         assert_eq!(g, Grant { until: Some(7200), ..grant });
         assert!(filament_peerloop::owner_plan::needs_rank2_signer(&[approval([9; 32], &g, 7200)]), "an exit approval is signed at rank 2");
+    }
+
+    /// A mesh with this device (`laptop`, holding the owner key: rank 1),
+    /// an asker (`phone`) and two routers (`nas`, `studio`), all
+    /// owner-enrolled, and the phone's subnet ask to `nas` and exit ask to
+    /// `studio`, signed at `AT`.
+    /// Keys are from fixed seeds, so the rows (and their ids) are the same on
+    /// every run. Returns the store's dir, the store, the three keys, the
+    /// phone's signer and the two requests' hashes.
+    struct RouteMesh {
+        _dir: std::path::PathBuf,
+        ps: PersistentAccessStore,
+        me: DeviceKey,
+        phone: DeviceKey,
+        studio: DeviceKey,
+        nas: DeviceKey,
+        phone_kp: ring::signature::Ed25519KeyPair,
+        subnet: Hash,
+        exit: Hash,
+    }
+
+    const AT: u64 = 1_800_000_000;
+
+    fn route_mesh(tag: &str) -> RouteMesh {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tunlion_objects::{CredKind as ObjCred, Credential, PublicKey, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let key = |seed: u8| {
+            let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+            let pk: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
+            (kp, pk)
+        };
+        let dir = std::env::temp_dir().join(format!("tl-signed-req-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let ppk = sk.public_key();
+        let by_phrase = |o: Object| Signed::sign(o, ppk.clone(), |m| sk.sign(m).to_vec());
+        let (_, me) = key(1);
+        let (phone_kp, phone) = key(2);
+        let (_, studio) = key(3);
+        let (_, owner_key) = key(4);
+        let (_, nas) = key(5);
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&ppk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: ObjCred::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+            Object::Enrol { device: phone, until: None, name: None },
+            Object::Enrol { device: studio, until: None, name: None },
+            Object::Enrol { device: nas, until: None, name: None },
+            Object::CredAdd { cred: Credential { kind: ObjCred::Device, key: PublicKey::ed25519(owner_key), label: "k".into(), held_on: Some(me) } },
+        ] {
+            ps.insert_signed(&by_phrase(o)).unwrap();
+        }
+        ps.record_heard(AT).unwrap();
+        let by_phone = |o: Object| Signed::sign(o, PublicKey::ed25519(phone), |m| phone_kp.sign(m).as_ref().to_vec());
+        // Two routers: a newer ask to the same router supersedes the older.
+        let subnet = by_phone(route_request(phone, nas, p("192.168.1.0/24"), Some("3d"), AT));
+        let exit = by_phone(route_request(phone, studio, p("0.0.0.0/0"), None, AT + 1));
+        ps.insert_signed(&subnet).unwrap();
+        ps.insert_signed(&exit).unwrap();
+        RouteMesh { _dir: dir, ps, me, phone, studio, nas, phone_kp, subnet: subnet.hash(), exit: exit.hash() }
+    }
+
+    impl RouteMesh {
+        fn rows(&self, now: u64) -> Vec<RequestRow> {
+            shown(request_rows(self.ps.store(), &self.me, self.ps.local_state(), now), now)
+        }
+
+        fn name(&self, d: &DeviceKey) -> String {
+            if *d == self.me {
+                "laptop".into()
+            } else if *d == self.phone {
+                "phone".into()
+            } else if *d == self.studio {
+                "studio".into()
+            } else if *d == self.nas {
+                "nas".into()
+            } else {
+                "a device".into()
+            }
+        }
+
+        /// `requests --json`'s `access_requests`, as the CLI builds them.
+        fn listed(&self, now: u64, passkeys: &[&str], phone: bool) -> Vec<api::AccessRequest> {
+            self.rows(now).iter().map(|r| access_request(r, &self.me, passkeys, phone, |d| self.name(d))).collect()
+        }
+    }
+
+    fn by_id<'a>(rows: &'a [api::AccessRequest], h: &Hash) -> &'a api::AccessRequest {
+        rows.iter().find(|r| r.request_id == hash_id(h)).expect("listed")
+    }
+
+    /// A1/A2: `proofs` is the core's one-touch order over what is at hand
+    /// here, and `approve_with` the core's rule: on the owner's primary, a
+    /// subnet ask takes the owner key held here, then the passkey; an exit
+    /// ask never the rank-1 key, so only the passkey (and the phone, which
+    /// signs at rank 2); with no passkey here an exit has no proof here, but
+    /// the phone is still offered. The rows are the real producer's, and the
+    /// desktop reads the same document (`desktop/popover/fixtures/real/route-asks.json`,
+    /// `window_model::tests::the_real_route_asks_show_the_owners_card`).
+    #[test]
+    fn route_ask_proofs_and_approver_are_the_cores() {
+        let m = route_mesh("proofs");
+        let now = AT + 60;
+        let rows = m.listed(now, &["owner_key_touchid", "passkey"], false);
+        let (subnet, exit) = (by_id(&rows, &m.subnet), by_id(&rows, &m.exit));
+        assert_eq!(subnet.capability, "route");
+        assert_eq!(subnet.approve_with.as_deref(), Some("owner_proof"));
+        assert_eq!(subnet.proofs, vec!["owner_key_file", "owner_key_touchid", "passkey"]);
+        assert_eq!(exit.capability, "exit");
+        assert_eq!(exit.approve_with.as_deref(), Some("owner_proof_rank2"));
+        assert_eq!(exit.proofs, vec!["owner_key_touchid", "passkey"], "an exit never takes the rank-1 key");
+
+        let rows = m.listed(now, &[], true);
+        assert_eq!(by_id(&rows, &m.subnet).proofs, vec!["phone", "owner_key_file"]);
+        assert_eq!(by_id(&rows, &m.exit).proofs, vec!["phone"], "the phone signs an exit at rank 2");
+        let rows = m.listed(now, &[], false);
+        assert!(by_id(&rows, &m.exit).proofs.is_empty());
+
+        // The document the desktop test reads: the producer's own output.
+        let rows = m.listed(now, &["passkey"], false);
+        let doc = serde_json::to_string_pretty(&serde_json::json!({ "access_requests": rows })).unwrap() + "\n";
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/popover/fixtures/real/route-asks.json");
+        if std::env::var_os("TUNLION_BLESS").is_some() {
+            std::fs::write(&fixture, &doc).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&fixture).unwrap_or_default(), doc, "rerun with TUNLION_BLESS=1 to write {}", fixture.display());
+    }
+
+    /// A2: who approves comes from the row (`approve_with`), never from the
+    /// verb and `target_is_here` in this file: the router approves a device
+    /// verb on itself with its key, never the use of its network.
+    #[test]
+    fn no_client_code_here_decides_who_approves() {
+        let src = tunlion_source_scan::source!("signed_requests.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        for l in src.lines().filter(|l| l.contains("target_is_here")) {
+            for n in ["is_route", "Asked::Route", "is_exit", "Asked::Use"] {
+                assert!(!l.contains(n), "who approves is decided here again: {l}");
+            }
+        }
+    }
+
+    /// A7: `tunlion requests` says how long ago in one function, the
+    /// consent asks' (`requests_report::ago`); this file keeps no copy.
+    #[test]
+    fn the_listing_has_one_ago() {
+        let src = tunlion_source_scan::source!("signed_requests.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!src.contains("fn ago("), "a second `ago`");
+        assert!(src.contains("requests_report::ago("));
+    }
+
+    /// A4: the listing rule (docs/requests-contract.md section 4). The asker
+    /// keeps its own requests in any status until `expires_at + SKEW`, and an
+    /// accepted one for as long as it is accepted; another's request is
+    /// listed only while pending.
+    #[test]
+    fn the_askers_answered_requests_stay_listed() {
+        use tunlion_objects::{PublicKey, Signed};
+        let mut m = route_mesh("listing");
+        // The phone's own view: it withdraws its exit ask.
+        let withdraw = Signed::sign(Object::Answer { request: m.exit, scope: None }, PublicKey::ed25519(m.phone), |x| m.phone_kp.sign(x).as_ref().to_vec());
+        m.ps.insert_signed(&withdraw).unwrap();
+        let phone_rows = |m: &RouteMesh, now: u64| shown(request_rows(m.ps.store(), &m.phone, m.ps.local_state(), now), now);
+        let now = AT + 60;
+        let rows = phone_rows(&m, now);
+        let exit = rows.iter().find(|r| r.hash == m.exit).expect("the asker's withdrawn ask is listed");
+        assert_eq!(exit.state, RequestState::Withdrawn);
+        assert!(exit.mine);
+        let expired = exit.expires_at + SKEW as u64 + 1;
+        assert!(phone_rows(&m, expired).iter().all(|r| r.hash != m.exit), "listed past expires_at + SKEW");
+        // This device (not the asker) lists another's request only while pending.
+        assert!(m.rows(now).iter().all(|r| r.hash != m.exit), "a withdrawn request of another device is listed");
+        assert!(m.rows(now).iter().any(|r| r.hash == m.subnet));
     }
 
     /// Ids: 1 to 20 decimal digits are the consent store's; anything else is

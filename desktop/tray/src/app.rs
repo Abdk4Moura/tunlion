@@ -586,7 +586,7 @@ impl Core {
         self.snap
             .requests
             .as_ref()
-            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count())
+            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.card_here()).count())
             .unwrap_or(0)
     }
 
@@ -596,20 +596,18 @@ impl Core {
         if self.knock_left > 0 {
             self.knock_left -= 1;
         }
-        self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
-        if let Some(Ok(Some(st))) = self.window.as_mut().map(Child::try_wait) {
-            self.window = None;
-            clear_code_busy();
-            // A window that ended on its own with a failure (a panic aborts
-            // it) is said, never gone without a word. One this tray ended (a
-            // new window replacing it) was taken out first and is not here.
-            let p = common::state_file(common::WINDOW_PANIC);
-            let panic = std::fs::read_to_string(&p).ok();
-            let _ = std::fs::remove_file(&p);
-            if let Some(body) = window_ended_line(st.success(), panic.as_deref()) {
-                log(&format!("window ended ({st}): {}", panic.as_deref().unwrap_or("no panic noted")));
-                crate::platform::notify("tunlion's window closed", &body);
+        // A popover that ended leaves no note behind (its own, by its pid).
+        self.ui.retain_mut(|c| match c.try_wait() {
+            Ok(Some(_)) => {
+                let _ = common::take_panic_note(c.id());
+                false
             }
+            _ => true,
+        });
+        if let Some(Ok(Some(st))) = self.window.as_mut().map(Child::try_wait) {
+            let pid = self.window.take().map_or(0, |w| w.id());
+            clear_code_busy();
+            say_window_ended(pid, st);
         }
         self.first_run_popover();
         // The native window's requests: start tunlion, and Start at login.
@@ -1115,7 +1113,11 @@ pub fn open_or_focus(slot: &mut Option<Child>, exe: &Path, args: &[String], rout
         common::write_atomic(&common::state_file(common::WINDOW_ROUTE_REQUEST), route.as_bytes())?;
         return Ok(true);
     }
-    if slot.take().is_some() {
+    if let Some(mut old) = slot.take() {
+        // Ended before a tick noticed: said here, with its own note.
+        if let Ok(Some(st)) = old.try_wait() {
+            say_window_ended(old.id(), st);
+        }
         clear_code_busy();
     }
     // A request left for a window that is gone is not the new one's.
@@ -1125,6 +1127,18 @@ pub fn open_or_focus(slot: &mut Option<Child>, exe: &Path, args: &[String], rout
     c.args(args);
     *slot = Some(c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
     Ok(false)
+}
+
+/// A window process `pid` that ended on its own with a failure (a panic
+/// aborts it) is said, never gone without a word, with the panic it noted
+/// (its own note, by its pid). One this tray ended (a new window replacing
+/// it) was taken out first and is not here.
+fn say_window_ended(pid: u32, st: std::process::ExitStatus) {
+    let panic = common::take_panic_note(pid);
+    if let Some(body) = window_ended_line(st.success(), panic.as_deref()) {
+        log(&format!("window ended ({st}): {}", panic.as_deref().unwrap_or("no panic noted")));
+        crate::platform::notify("tunlion's window closed", &body);
+    }
 }
 
 /// What the tray says when its window process ended: nothing for a window

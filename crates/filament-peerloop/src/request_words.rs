@@ -31,7 +31,7 @@ pub fn ask_words(asker: &str, target: &str, asked: &Asked) -> String {
 /// `prefix` for `secs` seconds. Its note carries the machine line `ask:route`
 /// (or `ask:exit`) and the asked `--for` token `wants`.
 pub fn route_request(me: DeviceKey, router: DeviceKey, prefix: Prefix, wants: &str, secs: u64, now: u64) -> Object {
-    let word = if prefix.is_empty() { "exit" } else { "route" };
+    let word = if prefix.is_exit() { "exit" } else { "route" };
     Object::Request {
         grant: Grant {
             accounts: None,

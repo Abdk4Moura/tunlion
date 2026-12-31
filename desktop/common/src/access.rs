@@ -657,7 +657,21 @@ pub fn devices(v: &Value) -> Vec<(String, String)> {
 /// one place the two lists meet (`devices --json` addresses a device by its
 /// key name, these by its label). None for no key, or a device not listed.
 pub fn rules_name<'a>(devices: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    devices.iter().find(|(_, k)| !key.is_empty() && k.eq_ignore_ascii_case(key)).map(|(n, _)| n.as_str())
+    devices.iter().find(|(_, k)| same_key(k, key)).map(|(n, _)| n.as_str())
+}
+
+/// The inverse of [`rules_name`]: of `rows` (the window's device rows, each
+/// with its key, `key_of`), the one the rules call `name`. Met at the key
+/// only, never by comparing a row's key name with the rules' label (two
+/// different namings: 8b3d8ed). None when the rules name no such device.
+pub fn device_of_rules_name<'a, D>(rows: &'a [D], key_of: impl Fn(&D) -> &str, devices: &[(String, String)], name: &str) -> Option<&'a D> {
+    let (_, key) = devices.iter().find(|(n, k)| n == name && !k.is_empty())?;
+    rows.iter().find(|d| same_key(key_of(d), key))
+}
+
+/// Two device keys are the same key: hex, in either case.
+fn same_key(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
 /// The group changes waiting in `pending list --json`, each once: a create
@@ -1195,6 +1209,22 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rules' name meets a device row at its key only (any case): a row
+    /// whose key name happens to equal the rules' label is another device.
+    #[test]
+    fn a_rules_name_is_the_device_with_its_key() {
+        let rules = vec![("studio".to_string(), "AB12".to_string()), ("laptop".to_string(), String::new())];
+        // (key name, key)
+        let rows = vec![("studio".to_string(), "ffff".to_string()), ("desk-ab12".to_string(), "ab12".to_string())];
+        fn key(d: &(String, String)) -> &str {
+            &d.1
+        }
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "studio").map(|d| d.0.as_str()), Some("desk-ab12"));
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "laptop"), None, "no key: no device");
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "nobody"), None);
+        assert_eq!(rules_name(&rules, "ab12"), Some("studio"));
+    }
 
     /// A preview's refusal is read from the CLI's real `--json` failure
     /// envelope through `cli_error`, cleaned; with no message, the fallback.

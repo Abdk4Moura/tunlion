@@ -215,7 +215,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         let cards: Vec<&tunlion_desktop_common::api_types::AccessRequest> = r
             .access_requests
             .iter()
-            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .filter(|q| q.card_here())
             .collect();
         if !r.asks.is_empty() || !cards.is_empty() {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards.len())));
@@ -430,6 +430,7 @@ mod tests {
             route: "primary".into(),
             holder_device: Some("laptop".into()),
             holder_is_mine: true,
+            approve_with: Some("owner_proof".into()),
             proofs: vec!["owner_key_file".into()],
             status: "pending".into(),
             ..Default::default()

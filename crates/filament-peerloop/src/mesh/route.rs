@@ -89,11 +89,6 @@ pub struct RouteFacts<'a> {
     pub connected: &'a [Prefix],
 }
 
-/// Is this prefix a default route, the one an exit node offers?
-pub fn is_exit(p: &Prefix) -> bool {
-    p.len == 0
-}
-
 /// Do two prefixes share any address? Family-aware.
 pub fn overlaps(a: &Prefix, b: &Prefix) -> bool {
     a.contains(b.addr) || b.contains(a.addr)
@@ -106,8 +101,8 @@ pub fn decide_route(cidr: &str, facts: &RouteFacts<'_>) -> Result<Prefix, RouteR
     if facts.rank == 0 {
         return Err(RouteRefusal::NotGranted);
     }
-    if is_exit(&p) {
-        if facts.rank < 2 {
+    if p.is_exit() {
+        if facts.rank < tunlion_access::net::EXIT_MIN_RANK {
             return Err(RouteRefusal::ExitBelowRank2 { rank: facts.rank });
         }
         return Ok(p);
@@ -147,7 +142,7 @@ pub fn served_prefixes(granted: &[Prefix], networks: &[Prefix], forwards: bool) 
         return Vec::new();
     }
     let mut out: Vec<String> =
-        granted.iter().filter(|p| is_exit(p) || on_network(p, networks)).map(|p| p.to_string()).collect();
+        granted.iter().filter(|p| p.is_exit() || on_network(p, networks)).map(|p| p.to_string()).collect();
     out.sort();
     out.dedup();
     out

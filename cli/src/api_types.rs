@@ -168,6 +168,12 @@ pub struct AccessRequest {
     pub accept: Option<String>,
     /// The device a counted answer came from, when it was not this one.
     pub answered_on: Option<String>,
+    /// How this device may approve it (`requests::approve_with`, the core's
+    /// rule): `device_key` (it is the target and answers with its own key),
+    /// `owner_proof`, or `owner_proof_rank2` (an exit: a passkey, Touch ID or
+    /// the phrase). Absent: this device cannot approve it. Clients render
+    /// this; none decides it from `capability` or `target_is_here`.
+    pub approve_with: Option<String>,
     /// A root shell. Always false: no signed object carries it yet.
     pub as_root: bool,
     /// When it was made: the request's signed `at`, Unix seconds.
@@ -235,6 +241,34 @@ pub struct AccessRequest {
     /// The asked length as a `--for` word (`3d`, `never`), from `until -
     /// at`: the `wants` that `accept_window` and `card_lengths` take.
     pub wants: Option<String>,
+}
+
+/// Whether a request puts a card on this device: still pending, not refused
+/// (`refused`), not this device's own ask (`mine`, its waiting line), and
+/// approvable here as `approve_with` says: with this device's key, or as the
+/// owner with a proof at hand (`proofs`, the phone among them). The one rule
+/// the window, the popover and the tray read; who may approve is the core's
+/// (`approve_with`), never re-decided from the verb. Pure.
+pub fn card_here(pending: bool, refused: bool, mine: bool, approve_with: Option<&str>, proofs: &[String]) -> bool {
+    let approves = match approve_with {
+        Some("device_key") => true,
+        Some(_) => !proofs.is_empty(),
+        None => false,
+    };
+    pending && !refused && !mine && approves
+}
+
+/// The card's kind for `approve_with`: 0 when this device answers with its
+/// own key, 2 when the owner answers with proof. Pure.
+pub fn card_kind(approve_with: Option<&str>) -> i32 {
+    if approve_with == Some("device_key") { 0 } else { 2 }
+}
+
+impl AccessRequest {
+    /// [`card_here`] for this row.
+    pub fn card_here(&self) -> bool {
+        card_here(self.status == "pending", self.route == "refused_lockdown", self.mine, self.approve_with.as_deref(), &self.proofs)
+    }
 }
 
 /// How many of your own devices this one knows (active, not cut off or

@@ -84,11 +84,10 @@ impl Asked {
         }
     }
 
-    /// An exit: the whole of one address family (`0.0.0.0/0`, `::/0`). Only
-    /// rank-2 owner proof approves one (REQ-EXIT), the same rule as
-    /// `Engine::route_prefix_rank` and `owner_plan::needs_rank2_signer`.
+    /// An exit: a route ask whose prefix is an exit ([`Prefix::is_exit`]).
+    /// Who may approve one is [`min_rank`]'s.
     pub fn is_exit(&self) -> bool {
-        matches!(self, Asked::Route(p) if p.len == 0)
+        matches!(self, Asked::Route(p) if p.is_exit())
     }
 
     /// The model's word: `files`, `folders`, `shell`, `route` or `exit`.
@@ -123,6 +122,18 @@ pub enum CredKind {
     Primary,
     /// A passkey: at hand on any device.
     Passkey,
+}
+
+impl CredKind {
+    /// The rank an answer it signs counts at (`HeldAnswer::rank`): 1 the
+    /// primary-device key (the owner key held in a file), 2 a passkey or
+    /// Touch ID.
+    pub fn rank(self) -> u8 {
+        match self {
+            CredKind::Primary => 1,
+            CredKind::Passkey => 2,
+        }
+    }
 }
 
 /// One credential the asking client holds right now: whose, and which kind.
@@ -255,7 +266,7 @@ fn credential_at_hand(cred: &AtHand, q: &RouteQuery) -> bool {
 fn signs_at_once(cred: &AtHand, q: &RouteQuery) -> bool {
     cred.person == q.target_owner
         && credential_at_hand(cred, q)
-        && !(q.verb.is_exit() && cred.kind == CredKind::Primary)
+        && min_rank(q.verb, AnswerFrom::TargetOwner).is_some_and(|r| cred.kind.rank() >= r)
 }
 
 /// The one touch's signing order (REQ-SIGN): the target owner's
@@ -566,10 +577,59 @@ pub struct HeldAnswer {
 /// an exit only at rank 2 or more, never the rank-1 owner key held in a file
 /// (REQ-EXIT).
 pub fn may_approve(req: &HeldRequest, answer: &HeldAnswer) -> bool {
-    match req.verb {
-        Asked::Use(_) => matches!(answer.from, AnswerFrom::Target | AnswerFrom::TargetOwner),
-        Asked::Route(_) => answer.from == AnswerFrom::TargetOwner && (!req.verb.is_exit() || answer.rank >= 2),
+    min_rank(req.verb, answer.from).is_some_and(|r| answer.rank >= r)
+}
+
+/// THE approval rule: the least rank an answer from `from` needs to approve
+/// an ask for `verb`, or `None` when that signer never approves it. A device
+/// verb: the target's device key (rank 0) or its owner. A route: the owner
+/// only, never the router's own key (REQ-ROUTER); an exit at
+/// [`crate::net::EXIT_MIN_RANK`] or more (REQ-EXIT). [`may_approve`],
+/// [`approve_with`] and the one-touch order all read it.
+pub fn min_rank(verb: Asked, from: AnswerFrom) -> Option<u8> {
+    match (verb, from) {
+        (Asked::Use(_), AnswerFrom::Target | AnswerFrom::TargetOwner) => Some(0),
+        (Asked::Route(p), AnswerFrom::TargetOwner) if p.is_exit() => Some(crate::net::EXIT_MIN_RANK),
+        (Asked::Route(_), AnswerFrom::TargetOwner) => Some(0),
+        _ => None,
     }
+}
+
+/// How a device may approve a request ([`approve_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApproveWith {
+    /// Its own device key: it is the target, and the target's key approves.
+    DeviceKey,
+    /// Owner proof of at least `min_rank` (1: any owner credential; 2: a
+    /// passkey, Touch ID or the phrase).
+    OwnerProof { min_rank: u8 },
+}
+
+impl ApproveWith {
+    /// The `approve_with` of `requests --json`: `device_key`, `owner_proof`
+    /// or `owner_proof_rank2`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            ApproveWith::DeviceKey => "device_key",
+            ApproveWith::OwnerProof { min_rank } if *min_rank >= crate::net::EXIT_MIN_RANK => "owner_proof_rank2",
+            ApproveWith::OwnerProof { .. } => "owner_proof",
+        }
+    }
+}
+
+/// How the device reading the request may approve an ask for `verb`, from
+/// [`min_rank`]: its own key when it is the target (`target_is_here`) and the
+/// target approves; else owner proof when the target's owner answers for it
+/// here (`owner_answers`, an owner-enrolled target); else `None`, it cannot
+/// approve. Every client renders this, never the verb.
+pub fn approve_with(verb: Asked, target_is_here: bool, owner_answers: bool) -> Option<ApproveWith> {
+    if target_is_here && min_rank(verb, AnswerFrom::Target).is_some() {
+        return Some(ApproveWith::DeviceKey);
+    }
+    if !owner_answers {
+        return None;
+    }
+    min_rank(verb, AnswerFrom::TargetOwner).map(|r| ApproveWith::OwnerProof { min_rank: r.max(1) })
 }
 
 /// What a held request is, from the signed objects held.

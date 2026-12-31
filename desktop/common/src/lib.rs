@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 #[allow(dead_code, unused_imports)]
 #[path = "../../../cli/src/api_types.rs"]
 pub mod api_types;
+/// A signed request in words: the one copy the CLI and the phone use too.
+#[path = "../../../cli/src/request_words.rs"]
+pub mod request_words;
 /// "Let someone in": the preview and the command, shared with the phone.
 #[path = "../../../cli/src/let_in.rs"]
 pub mod let_in;
@@ -778,21 +781,33 @@ pub fn launcher() -> PathBuf {
 /// not yet entered, or a send in flight). The tray pulses its icon then.
 pub const BUSY: &str = "busy";
 
-/// Where a window or popover process leaves the panic that ended it (its
-/// message and place), for the tray to say. Release builds abort on a panic
-/// (`panic = "abort"`): the window goes at once, and without this note the
-/// only trace is an OS crash report nobody sees.
-pub const WINDOW_PANIC: &str = "window-panic.txt";
+/// Where the window or popover process `pid` leaves the panic that ended it
+/// (its message and place), for the tray to say. Release builds abort on a
+/// panic (`panic = "abort"`): the window goes at once, and without this note
+/// the only trace is an OS crash report nobody sees. One note per process,
+/// so the tray reads the one its own child left, never another's.
+pub fn panic_note(pid: u32) -> PathBuf {
+    state_file(&format!("window-panic-{pid}.txt"))
+}
 
-/// Note every panic of this process in [`WINDOW_PANIC`] before the default
-/// hook runs (and, in release, the abort). Any thread: a read's worker
-/// panicking ends the window as surely as the UI thread.
+/// Read and remove the panic note process `pid` left ([`panic_note`]).
+pub fn take_panic_note(pid: u32) -> Option<String> {
+    let p = panic_note(pid);
+    let noted = std::fs::read_to_string(&p).ok();
+    let _ = std::fs::remove_file(&p);
+    noted
+}
+
+/// Note every panic of this process in its [`panic_note`] before the
+/// default hook runs (and, in release, the abort). Any thread: a read's
+/// worker panicking ends the window as surely as the UI thread.
 pub fn note_panics() {
     let default = std::panic::take_hook();
+    let note = panic_note(std::process::id());
     std::panic::set_hook(Box::new(move |info| {
         let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic".into());
         let at = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
-        let _ = write_atomic(&state_file(WINDOW_PANIC), format!("{what}{at}").as_bytes());
+        let _ = write_atomic(&note, format!("{what}{at}").as_bytes());
         default(info);
     }));
 }

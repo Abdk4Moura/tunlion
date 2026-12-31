@@ -305,7 +305,7 @@ mod tests {
                     "asker_kind": "your_device", "capability": capability, "target": "build-server",
                     "target_is_here": false, "wants": wants, "asked_at": 900, "expires_at": 9000,
                     "note": null, "mine": false, "route": "primary", "holder_device": "dvps",
-                    "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": status,
+                    "holder_is_mine": true, "approve_with": "owner_proof", "proofs": ["owner_key_touchid"], "status": status,
                     "accept": null
                 }]
             }))
@@ -355,7 +355,7 @@ mod tests {
                     "capability": "shell", "target": "build-server", "target_is_here": false,
                     "wants": "1h", "asked_at": 900, "expires_at": 9000, "note": null,
                     "as_root": root, "mine": mine, "route": "primary",
-                    "holder_device": "dvps", "holder_is_mine": true, "proofs": ["owner_key_touchid"],
+                    "holder_device": "dvps", "holder_is_mine": true, "approve_with": "owner_proof", "proofs": ["owner_key_touchid"],
                     "status": "pending", "accept": null
                 }]
             }))

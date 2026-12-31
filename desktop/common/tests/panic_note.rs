@@ -1,6 +1,7 @@
 //! A panic in a window or popover process, on any thread, is noted for the
 //! tray before the process ends (release builds abort on it): its message
-//! and where it happened, in the state directory's window-panic.txt.
+//! and where it happened, in the state directory's window-panic-<pid>.txt,
+//! the note of that one process.
 //!
 //! One test in its own process: it installs the panic hook.
 
@@ -21,8 +22,14 @@ fn a_panic_on_any_thread_is_noted_for_the_tray() {
     })
     .join();
     assert!(r.is_err());
-    let noted = std::fs::read_to_string(dir.join(common::WINDOW_PANIC)).expect("the panic is noted");
+    // Another process's note (a popover's, a window before this one) is not
+    // this process's, and this one's is read once.
+    let me = std::process::id();
+    assert_eq!(common::take_panic_note(me.wrapping_add(1)), None, "a note keyed by another pid");
+    assert!(common::panic_note(me).starts_with(&dir));
+    let noted = common::take_panic_note(me).expect("the panic is noted under this pid");
     assert!(noted.contains("index out of bounds"), "{noted}");
     assert!(noted.contains("panic_note.rs:"), "where it happened: {noted}");
+    assert_eq!(common::take_panic_note(me), None, "taken: read and removed");
     let _ = std::fs::remove_dir_all(&dir);
 }

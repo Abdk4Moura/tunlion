@@ -1,0 +1,71 @@
+{
+  "access_requests": [
+    {
+      "accept": "3d",
+      "answered_on": null,
+      "approve_with": "owner_proof",
+      "as_root": false,
+      "asked_at": 1800000000,
+      "asker_device": "phone",
+      "asker_kind": "your_device",
+      "asker_name": "phone",
+      "capability": "route",
+      "expires_at": 1800086400,
+      "granted_until": null,
+      "holder_device": "laptop",
+      "holder_is_mine": true,
+      "holder_online": null,
+      "holder_owner_name": null,
+      "holds_until": null,
+      "mine": false,
+      "network": "192.168.1.0/24",
+      "note": null,
+      "proof_unavailable": null,
+      "proofs": [
+        "owner_key_file",
+        "passkey"
+      ],
+      "request_id": "688107df97239da83bf46c9ba53f22bd97e895dea47a01dc2d8090418e0df556",
+      "route": "primary",
+      "status": "pending",
+      "target": "nas",
+      "target_headless": null,
+      "target_is_here": false,
+      "target_lockdown": false,
+      "wants": "3d"
+    },
+    {
+      "accept": "1h",
+      "answered_on": null,
+      "approve_with": "owner_proof_rank2",
+      "as_root": false,
+      "asked_at": 1800000001,
+      "asker_device": "phone",
+      "asker_kind": "your_device",
+      "asker_name": "phone",
+      "capability": "exit",
+      "expires_at": 1800086401,
+      "granted_until": null,
+      "holder_device": "laptop",
+      "holder_is_mine": true,
+      "holder_online": null,
+      "holder_owner_name": null,
+      "holds_until": null,
+      "mine": false,
+      "network": "0.0.0.0/0",
+      "note": null,
+      "proof_unavailable": null,
+      "proofs": [
+        "passkey"
+      ],
+      "request_id": "8152fe22d4128322165cdd45b10f7aa0478352941d30e34cbfc95898cb5d08d9",
+      "route": "primary",
+      "status": "pending",
+      "target": "studio",
+      "target_headless": null,
+      "target_is_here": false,
+      "target_lockdown": false,
+      "wants": "1h"
+    }
+  ]
+}

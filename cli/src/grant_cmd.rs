@@ -481,7 +481,7 @@ pub(crate) fn exit_node_ungranted(value: &str, rows: &[GrantRow], me: &DeviceKey
         r.counts()
             && r.grant.from == Grantee::Device(*me)
             && r.grant.target == Target::Device(*router)
-            && matches!(&r.grant.verb, GrantVerb::Route(p) if p.len() == 0)
+            && matches!(&r.grant.verb, GrantVerb::Route(p) if p.is_exit())
     })
 }
 
@@ -553,7 +553,7 @@ pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String,
     if !forwards {
         out.push(format!("  {router} cannot forward for peers (that needs Linux with the kernel TUN), so this route carries nothing there."));
     }
-    let exit = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| filament_peerloop::mesh::route::is_exit(&p));
+    let exit = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| p.is_exit());
     let on = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| {
         let nets: Vec<_> = networks.iter().filter_map(|(c, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
         filament_peerloop::mesh::route::on_network(&p, &nets)

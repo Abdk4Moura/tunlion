@@ -103,6 +103,7 @@ fn access_request() {
     let r = AccessRequest {
         accept: Some("1h".into()),
         answered_on: None,
+        approve_with: Some("owner_proof".into()),
         as_root: false,
         asked_at: at,
         asker_device: "dvps".into(),
@@ -132,7 +133,7 @@ fn access_request() {
     };
     pin(
         &r,
-        r#"{"accept":"1h","answered_on":null,"as_root":false,"asked_at":1796398500,"asker_device":"dvps","asker_kind":"your_device","asker_name":"dvps","capability":"shell","expires_at":1796402100,"granted_until":null,"holder_device":"studio","holder_is_mine":true,"holder_online":null,"holder_owner_name":null,"holds_until":null,"mine":false,"note":"deploy","proof_unavailable":null,"proofs":["owner_key_file","passkey"],"request_id":"e91c0f53a2b4","route":"target_person","status":"pending","target":"studio","target_headless":null,"target_is_here":false,"target_lockdown":false,"wants":"1h"}"#,
+        r#"{"accept":"1h","answered_on":null,"approve_with":"owner_proof","as_root":false,"asked_at":1796398500,"asker_device":"dvps","asker_kind":"your_device","asker_name":"dvps","capability":"shell","expires_at":1796402100,"granted_until":null,"holder_device":"studio","holder_is_mine":true,"holder_online":null,"holder_owner_name":null,"holds_until":null,"mine":false,"note":"deploy","proof_unavailable":null,"proofs":["owner_key_file","passkey"],"request_id":"e91c0f53a2b4","route":"target_person","status":"pending","target":"studio","target_headless":null,"target_is_here":false,"target_lockdown":false,"wants":"1h"}"#,
     );
     // In the report, first (the keys are alphabetical); absent when empty.
     let rep = RequestsReport {

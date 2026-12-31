@@ -112,8 +112,7 @@ fn android_renders_the_core_and_decides_nothing() {
 /// Each of these sentences has one home; a second copy in any shipped Rust or
 /// Kotlin source fails here.
 const ONE_HOME: &[(&str, &[&str])] = &[
-    // request_ux.rs is the desktop's older copy, still to move onto request_words.
-    ("internet traffic would go out through", &["cli/src/request_words.rs", "desktop/common/src/request_ux.rs"]),
+    ("internet traffic would go out through", &["cli/src/request_words.rs"]),
     ("can join group {g} with this key", &["cli/src/let_in.rs"]),
     ("The code works once, for 10 minutes", &["cli/src/let_in.rs"]),
     ("No, keep off", &["crates/tunlion-core/src/phone_net.rs"]),
@@ -140,4 +139,20 @@ fn shared_wording_has_one_home() {
             .collect();
         assert_eq!(found, *homes, "{sentence}");
     }
+}
+
+/// Who may approve a request is the core's `RequestRow::approve_with`
+/// (`requests::approve_with`, from `may_approve`'s rule): the phone's core
+/// renders it, and never decides it again from the verb and the target.
+#[test]
+fn the_phone_reads_who_approves_from_the_core() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/phone_net.rs");
+    let source = tunlion_source_scan::read(&root);
+    let shipped = source.split("#[cfg(test)]").next().unwrap_or_default();
+    for l in shipped.lines().filter(|l| !is_comment(l) && l.contains("target_is_here")) {
+        for n in ["Asked::Route", "Asked::Use", "is_exit", "is_route"] {
+            assert!(!l.contains(n), "who approves is decided again: {l}");
+        }
+    }
+    assert!(shipped.contains("approve_with"), "the card reads approve_with");
 }

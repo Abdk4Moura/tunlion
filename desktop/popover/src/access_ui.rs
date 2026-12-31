@@ -320,6 +320,12 @@ pub(super) fn rules_name(s: &State, addr: &str) -> String {
     s.device(addr).and_then(|d| ax::rules_name(&s.access.devices, &d.key)).unwrap_or(addr).to_string()
 }
 
+/// The device page (its key name) of the device the rules call `name`
+/// (`access::device_of_rules_name`); None when no row is that device.
+fn device_of_rules_name(s: &State, name: &str) -> Option<String> {
+    ax::device_of_rules_name(&s.devices, |d| d.key.as_str(), &s.access.devices, name).map(|d| d.name.clone())
+}
+
 fn device_shown(s: &State) -> Option<String> {
     if s.sel == "this" {
         Some(s.me.clone())
@@ -1129,11 +1135,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         g.on_open_device(move |name| {
             // A device's page is addressed by its key name; a member is
             // named by the rules' device name: the two meet at its key.
-            let key = {
-                let s = c.st.borrow();
-                let k = s.access.devices.iter().find(|(n, _)| n == name.as_str()).map(|(_, k)| k.as_str()).unwrap_or_default();
-                s.devices.iter().find(|d| (!k.is_empty() && d.key.eq_ignore_ascii_case(k)) || d.name == name.as_str()).map(|d| d.name.clone()).unwrap_or_else(|| name.to_string())
-            };
+            let Some(key) = device_of_rules_name(&c.st.borrow(), &name) else { return };
             c.select(&key);
         });
     }
