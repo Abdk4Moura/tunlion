@@ -342,7 +342,11 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
         unavailable.unwrap_or(ux::PROOF_UNKNOWN)
     };
     let route = q.route;
-    let context = if kind == 2 { ux::context_line(route, &q.target, q.target_headless.unwrap_or(true)) } else { String::new() };
+    let context = match kind {
+        2 if q.is_route() => ux::ROUTE_CONTEXT.to_string(),
+        2 => ux::context_line(route, &q.target, q.target_headless.unwrap_or(true)),
+        _ => String::new(),
+    };
     let holds = q.holds_until.map(|t| ux::holds_line(&q.asker_name, &ux::end_word(t, now))).unwrap_or_default();
     let context = [context, holds].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let lockdown = if q.target_lockdown && q.verb != ux::Verb::Files { ux::lockdown_line(&on) } else { String::new() };
@@ -365,7 +369,7 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
         id: r.key,
         peer: ux::shown(&q.asker_name).into(),
         what: q.verb.what().into(),
-        title: ux::title(&q.asker_name, q.verb).into(),
+        title: q.title().into(),
         sub: ux::sub(&on, q.asker_kind, &ago, q.wants.as_deref()).into(),
         until: ux::until_line(&label, &end).into(),
         asker_note: if q.note.is_empty() { SharedString::default() } else { ux::note_line(&q.note).into() },

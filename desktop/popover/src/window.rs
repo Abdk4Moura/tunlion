@@ -3660,6 +3660,7 @@ mod tests {
             asker_device: "jane".into(),
             asker_kind: ux::Kind::Person,
             verb: ux::Verb::Shell { as_root: false },
+            network: None,
             target: target.into(),
             target_is_here: true,
             target_headless: None,

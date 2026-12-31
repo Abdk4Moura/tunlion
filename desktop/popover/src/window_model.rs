@@ -910,8 +910,11 @@ pub struct Signed {
     pub asker_device: String,
     /// `asker_kind`: `your_device`, `person` or `guest`.
     pub asker_kind: ux::Kind,
-    /// `capability` (`shell`, `folders`, `files`) and `as_root`.
+    /// `capability` (`shell`, `folders`, `files`, `route`, `exit`) and
+    /// `as_root`.
     pub verb: ux::Verb,
+    /// `network`: the prefix a `route` or `exit` ask names.
+    pub network: Option<String>,
     /// `target`: the device it asks about, by name.
     pub target: String,
     /// `target_is_here`: this device is the target.
@@ -969,6 +972,7 @@ impl Signed {
             asker_device: r.asker_device.clone(),
             asker_kind: kind_of(&r.asker_kind),
             verb: capability,
+            network: r.network.clone(),
             target: r.target.clone(),
             target_is_here: r.target_is_here,
             target_headless: r.target_headless,
@@ -1004,13 +1008,27 @@ impl Signed {
     /// line, not a card.
     pub fn card_here(&self) -> bool {
         // A refused route has no card and no request (spec 2.6), even if a
-        // row still says pending.
-        self.pending() && self.route != ux::Route::Refused && !self.mine && (self.target_is_here || !self.proofs.is_empty())
+        // row still says pending. The use of a network is the owner's to
+        // approve only (REQ-ROUTER): the router's own key is no answer, so
+        // its card needs owner proof at hand even on the router.
+        let answers_here = (self.target_is_here && !self.is_route()) || !self.proofs.is_empty();
+        self.pending() && self.route != ux::Route::Refused && !self.mine && answers_here
     }
 
-    /// 0: this device answers for itself. 2: the owner answers with proof.
+    /// 0: this device answers for itself. 2: the owner answers with proof
+    /// (always, for the use of a network).
     pub fn kind(&self) -> i32 {
-        if self.target_is_here { 0 } else { 2 }
+        if self.target_is_here && !self.is_route() { 0 } else { 2 }
+    }
+
+    /// A request to use the target's network (a subnet, or as exit node).
+    pub fn is_route(&self) -> bool {
+        matches!(self.verb, ux::Verb::Route { .. })
+    }
+
+    /// The card's title (`ux::signed_title`).
+    pub fn title(&self) -> String {
+        ux::signed_title(&self.asker_name, self.verb, &self.target, self.network.as_deref())
     }
 }
 
@@ -2030,6 +2048,33 @@ mod tests {
         assert_eq!(here_lines(&all, "This Mac", None, 0)[0].who, "your devices, jane");
     }
 
+    /// A request to use a device's network is the owner's card only: the
+    /// router's own key is no answer (REQ-ROUTER), so on the router it shows
+    /// only with owner proof at hand, as kind 2, titled by the network.
+    #[test]
+    fn a_route_ask_is_the_owners_card_only() {
+        let row = |here: bool, proofs: Vec<&str>, cap: &str, net: &str| {
+            json!({"access_requests": [{"request_id": "ab".repeat(32), "asker_name": "phone", "asker_device": "phone",
+                "asker_kind": "your_device", "capability": cap, "network": net, "target": "studio", "target_is_here": here,
+                "route": "target_person", "proofs": proofs, "status": "pending", "wants": "3d"}]})
+        };
+        // On the router with no owner proof at hand: no card (its own key
+        // is no answer). With Touch ID at hand: the owner's card, kind 2.
+        let q = &signed_requests(&row(true, vec![], "route", "192.168.1.0/24"))[0];
+        assert!(q.is_route() && !q.card_here());
+        let q = &signed_requests(&row(true, vec!["owner_key_touchid"], "route", "192.168.1.0/24"))[0];
+        assert!(q.card_here());
+        assert_eq!(q.kind(), 2);
+        assert_eq!(q.title(), "phone asks to use studio's network 192.168.1.0/24");
+        assert_eq!(q.verb.capability(), "route", "the answer path names the ask's capability");
+        let q = &signed_requests(&row(false, vec!["passkey"], "exit", "0.0.0.0/0"))[0];
+        assert_eq!(q.title(), "phone asks to use studio as exit node");
+        assert_eq!(q.kind(), 2);
+        // A device verb on the router itself stays its own card.
+        let q = &signed_requests(&row(true, vec![], "files", ""))[0];
+        assert!(q.card_here() && q.kind() == 0);
+    }
+
     /// The contract's shape (docs/requests-contract.md section 4): the spec's
     /// field names, the kind 2 card wherever proofs are at hand, and the
     /// answer with the request's own id.
@@ -2099,6 +2144,7 @@ mod tests {
             asker_device: "me".into(),
             asker_kind: ux::Kind::YourDevice,
             verb: ux::Verb::Shell { as_root: false },
+            network: None,
             target: "studio".into(),
             target_is_here: false,
             target_headless: None,

@@ -246,7 +246,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
                     tunlion_desktop_common::request_ux::Verb::any_of(&q.capability)
                 };
                 m.push(Item::Action {
-                    label: tunlion_desktop_common::request_ux::title(&q.asker_name, verb),
+                    label: tunlion_desktop_common::request_ux::signed_title(&q.asker_name, verb, &q.target, q.network.as_deref()),
                     cmd: Cmd::Open(View::Window("asks".into())),
                 });
             }

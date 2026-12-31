@@ -48,6 +48,11 @@ pub enum Verb {
     Shell { as_root: bool },
     Folders,
     Files,
+    /// The use of the target's network: a subnet it reaches (`route`), or
+    /// the target as exit node (`exit`: all internet traffic). Only the
+    /// owner approves one, never the target's own key; an exit only with a
+    /// passkey, Touch ID or the phrase (REQ-ROUTER, REQ-EXIT).
+    Route { exit: bool },
     /// A capability the cards do not know (a newer one, or a malformed
     /// row). It is never named as a shell: it says "connect to a service".
     Service,
@@ -62,6 +67,8 @@ impl Verb {
             "shell" => Some(Verb::Shell { as_root: false }),
             "folders" | "mount" => Some(Verb::Folders),
             "files" | "transfer" => Some(Verb::Files),
+            "route" => Some(Verb::Route { exit: false }),
+            "exit" => Some(Verb::Route { exit: true }),
             _ => None,
         }
     }
@@ -74,16 +81,20 @@ impl Verb {
             Verb::Shell { .. } => "shell",
             Verb::Folders => "mount",
             Verb::Files => "transfer",
+            Verb::Route { exit: false } => "route",
+            Verb::Route { exit: true } => "exit",
             Verb::Service => "",
         }
     }
 
-    /// The wire word (`shell`, `folders`, `files`).
+    /// The wire word (`shell`, `folders`, `files`, `route`, `exit`).
     pub fn wire(self) -> &'static str {
         match self {
             Verb::Shell { .. } => "shell",
             Verb::Folders => "folders",
             Verb::Files => "files",
+            Verb::Route { exit: false } => "route",
+            Verb::Route { exit: true } => "exit",
             Verb::Service => "",
         }
     }
@@ -102,6 +113,8 @@ impl Verb {
             Verb::Shell { as_root: true } => "open a shell as root".into(),
             Verb::Folders => "open folders".into(),
             Verb::Files => "send files".into(),
+            Verb::Route { exit: false } => "use a network".into(),
+            Verb::Route { exit: true } => "use an exit node".into(),
             Verb::Service => "connect to a service".into(),
         }
     }
@@ -113,6 +126,8 @@ impl Verb {
             Verb::Shell { as_root: true } => "a root shell".into(),
             Verb::Folders => "folders".into(),
             Verb::Files => "files".into(),
+            Verb::Route { exit: false } => "a network".into(),
+            Verb::Route { exit: true } => "an exit node".into(),
             Verb::Service => "a service".into(),
         }
     }
@@ -198,6 +213,21 @@ pub fn title(asker: &str, verb: Verb) -> String {
     format!("{} asks to {}", shown(asker), verb.words())
 }
 
+/// A signed request's title: [`title`], or for the use of a network, which
+/// network through which device: `phone asks to use studio's network
+/// 192.168.1.0/24`, `phone asks to use studio as exit node` (the CLI's
+/// `signed_requests::ask_words`).
+pub fn signed_title(asker: &str, verb: Verb, target: &str, network: Option<&str>) -> String {
+    match verb {
+        Verb::Route { exit: true } => format!("{} asks to use {} as exit node", shown(asker), shown(target)),
+        Verb::Route { exit: false } => match network {
+            Some(n) => format!("{} asks to use {}'s network {}", shown(asker), shown(target), shown(n)),
+            None => format!("{} asks to use {}'s network", shown(asker), shown(target)),
+        },
+        _ => title(asker, verb),
+    }
+}
+
 /// `on {on} · {kind_word} · asked {ago}` then ` · {wants}` when present.
 pub fn sub(on: &str, kind: Kind, ago: &str, wants: Option<&str>) -> String {
     let mut s = format!("on {} · {} · asked {ago}", shown(on), kind.word());
@@ -269,6 +299,9 @@ pub fn context_line(route: Route, target: &str, target_headless: bool) -> String
     }
 }
 
+/// kind 2, the use of a network: why the router does not answer it.
+pub const ROUTE_CONTEXT: &str = "Only you, as the owner, approve the use of a device's network.";
+
 /// `{asker} already has this until {holds_end}. Accepting moves the end.`
 pub fn holds_line(asker: &str, holds_end: &str) -> String {
     format!("{} already has this until {holds_end}. Accepting moves the end.", shown(asker))
@@ -279,6 +312,11 @@ pub fn warn(verb: Verb, asker: &str, on: &str, kind: Kind) -> String {
     match verb {
         Verb::Shell { as_root: true } => format!("This shell runs as root: {} can change anything on {}.", shown(asker), shown(on)),
         Verb::Shell { as_root: false } if kind != Kind::YourDevice => format!("A shell lets {} do anything you can on {}.", shown(asker), shown(on)),
+        Verb::Route { exit: true } => format!(
+            "All of {}'s internet traffic would go out through {}. It needs a passkey, Touch ID or the recovery phrase.",
+            shown(asker),
+            shown(on)
+        ),
         _ => String::new(),
     }
 }
@@ -630,6 +668,26 @@ impl CaseFirst for str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request to use a device's network reads as the CLI's list line:
+    /// which network through which device, or which device as exit node,
+    /// and an exit carries the one warning.
+    #[test]
+    fn a_route_card_names_the_network_or_the_exit() {
+        let (route, exit) = (Verb::Route { exit: false }, Verb::Route { exit: true });
+        assert_eq!(Verb::of("route"), Some(route));
+        assert_eq!(Verb::of("exit"), Some(exit));
+        assert_eq!((route.capability(), exit.wire()), ("route", "exit"));
+        assert_eq!(signed_title("phone", route, "studio", Some("192.168.1.0/24")), "phone asks to use studio's network 192.168.1.0/24");
+        assert_eq!(signed_title("phone", exit, "studio", Some("0.0.0.0/0")), "phone asks to use studio as exit node");
+        assert_eq!(signed_title("phone", Verb::Files, "studio", None), title("phone", Verb::Files));
+        assert_eq!(
+            warn(exit, "phone", "studio", Kind::YourDevice),
+            "All of phone's internet traffic would go out through studio. It needs a passkey, Touch ID or the recovery phrase."
+        );
+        assert_eq!(warn(route, "phone", "studio", Kind::YourDevice), "");
+        assert_eq!(route.ttl(), "24 hours");
+    }
 
     #[test]
     fn the_card_lines_are_the_specs_words() {

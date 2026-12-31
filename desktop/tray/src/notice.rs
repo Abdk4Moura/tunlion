@@ -219,7 +219,7 @@ pub fn signed_notice(q: &AccessRequest, now: u64) -> Notice {
         sub.push_str(&w);
     }
     let (label, end) = card_end(q.wants.as_deref(), now);
-    Notice::info(&format!("req-{}", q.request_id), ux::title(&q.asker_name, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
+    Notice::info(&format!("req-{}", q.request_id), ux::signed_title(&q.asker_name, verb, &q.target, q.network.as_deref()), format!("{sub}\n{}", ux::until_line(&label, &end)))
 }
 
 /// The card's first length and its end at `now`.
