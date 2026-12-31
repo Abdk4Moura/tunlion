@@ -28,6 +28,7 @@ mod armed;
 mod ask_window;
 mod access_ask;
 mod approved_run_cmd;
+mod mcp;
 mod authkey;
 mod auth_keys;
 mod access_target;

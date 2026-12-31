@@ -43,6 +43,8 @@ mod real_device_fixtures;
 mod restart_tests;
 #[path = "cli_integration/requests_json_tests.rs"]
 mod requests_json_tests;
+#[path = "cli_integration/mcp_stdio.rs"]
+mod mcp_stdio;
 #[path = "cli_integration/set_contract.rs"]
 mod set_contract;
 #[path = "cli_integration/status_json_tests.rs"]

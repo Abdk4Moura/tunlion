@@ -2287,6 +2287,7 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
         Cmd::Requests { action } => requests_cmd(action, cli.yes).await,
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
+        Cmd::Mcp => crate::mcp::mcp_cmd(server.as_str(), relay).await,
         Cmd::Demo { auto, step, speed, reduced_motion } => {
             crate::demo::demo_cmd(crate::demo::Opts { auto, step, speed, reduced_motion }).await
         }

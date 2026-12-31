@@ -69,6 +69,7 @@ COMMANDS
     doctor                 diagnose a link
   Agents
     skill install          teach your AI agent tunlion (opt-in; writes ~/.claude/skills)
+    mcp                    serve tunlion's tools to an agent over MCP (stdio)
   Learn
     demo                   a guided tour in this terminal, played offline
 
@@ -1266,6 +1267,13 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: SkillAction,
     },
+    /// Serve tunlion's tools to an AI agent over the Model Context Protocol (stdio).
+    ///
+    /// Point the agent's MCP configuration at `tunlion mcp`. Each tool runs one
+    /// tunlion command: list devices and grants, run a command or send files
+    /// where a grant allows it, and ask the owner to approve a script. The
+    /// server cannot approve, grant or revoke.
+    Mcp,
     // ── Learn ───────────────────────────────────────────────────────
     /// A guided tour you follow in this terminal: sample commands, played offline.
     ///

@@ -1611,6 +1611,8 @@ use of the device's network), which device, how long, and a note.
   accepted by it, decided from the set of signed objects in any order. Model:
   REQ-ROUTER and REQ-EXIT (mutants `router-key-grants`, `exit-rank1-grants`,
   `exit-one-touch-primary`).
+- **`tunlion mcp` holds no authority.** Each tool is one `tunlion` command,
+  and none of them approves, grants, revokes or confirms.
 - **An approved run is one script, once.** An agent asks to run an exact script
   as a named account on a named device; the ask carries the script. Only the
   owner approves it, at rank 2 or more for root, and the approval is exactly
