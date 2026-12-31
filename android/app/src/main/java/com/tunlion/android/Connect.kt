@@ -232,20 +232,7 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     if (kind != CoreInviteKind.OWN_DEVICE && chosenLength == null) {
         Text(if (kind == CoreInviteKind.PERSON) ConnectStrings.PERSON_CAN else ConnectStrings.KEY_CAN, style = TlType.body, color = tl.sub)
         // The lengths the desktop offers (length.rs), the first preselected; never "no end".
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(ConnectStrings.LENGTH, Modifier.padding(start = 4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CODE_LENGTHS.forEach { option ->
-                    val on = length == option
-                    Box(Modifier.heightIn(min = 40.dp).clip(Radii.control).background(if (on) tl.ink else tl.surf, Radii.control)
-                        .border(1.dp, if (on) tl.ink else tl.rule, Radii.control)
-                        .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { length = option }
-                        .semantics { selected = on }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                        Text(option.first, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = if (on) tl.inv else tl.ink)
-                    }
-                }
-            }
-        }
+        Choices(ConnectStrings.LENGTH, CODE_LENGTHS.map { it to it.first }, length) { length = it }
     }
     val scope = rememberCoroutineScope()
     AnimatedContent(Triple(joined != null, expired, failure != null), transitionSpec = {
@@ -273,6 +260,9 @@ internal fun InviteScreen(core: TunlionCore, kind: CoreInviteKind, chosenLength:
     }
     if (joined == null) QuietLink(ConnectStrings.CANCEL, Modifier.fillMaxWidth()) { scope.launch { core.endInvite(); onDone() } }
 }
+
+/** How long a code can be used, as (label, seconds; 0 is until midnight). */
+private val CODE_LENGTHS = listOf("1 hour" to 3_600L, "Today" to 0L, "7 days" to 604_800L, "30 days" to 2_592_000L)
 
 /**
  * Why a code could not be made, as one fragment for [ConnectStrings.failed].

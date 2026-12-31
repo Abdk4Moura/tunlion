@@ -652,12 +652,14 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 uniffi.tunlion_core.PhoneRequestKind.NETWORK -> CorePhoneRequestKind.NETWORK
                 uniffi.tunlion_core.PhoneRequestKind.EXIT -> CorePhoneRequestKind.EXIT
                 uniffi.tunlion_core.PhoneRequestKind.ACCESS -> CorePhoneRequestKind.ACCESS
-            }, r.title, r.asker, r.askerKind, r.askedAt.toLong(), r.warning,
+            }, r.title, r.asker, r.askerKind, coreButtons(r.buttons), r.warning,
                 r.lengths.map { CorePhoneLength(it.value, it.label, it.sentence) }, r.defaultLength,
                 r.canApprove, r.canDecline, r.cannotLine)
         } } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { emptyList() }
     }
+
+    private fun coreButtons(b: uniffi.tunlion_core.PhoneButtons) = CoreButtons(b.yes, b.no, b.yesHighlighted)
 
     private suspend fun coreLine(call: () -> String): CoreOwnerActionResult<String> = withContext(Dispatchers.IO) {
         try { CoreOwnerActionResult.Ok(call()) }
@@ -687,7 +689,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             val p = session.phoneRouterPage(routerKey)
             fun users(u: List<uniffi.tunlion_core.PhoneRouterUser>) = u.map { CoreRouterUser(it.who, it.grantId) }
             CoreRouterPage(p.key, p.name, p.forwards, p.networks.map { CoreRouterNetwork(it.cidr, users(it.users)) },
-                users(p.exitUsers), p.choices.map { CoreGrantChoice(it.verb, it.label, it.exit) })
+                users(p.exitUsers), p.choices.map { CoreGrantChoice(it.verb, it.label, coreButtons(it.buttons)) })
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { null }
     }

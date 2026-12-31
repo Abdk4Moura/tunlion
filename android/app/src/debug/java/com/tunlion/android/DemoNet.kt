@@ -2,6 +2,7 @@ package com.tunlion.android
 
 /** Sample requests, networks and one router (build-1), debug builds only. Nothing is signed. */
 class DemoNet(private val keyOf: (String) -> String) {
+    private val grant = CoreButtons("Confirm with fingerprint", "Cancel", true)
     private fun lengths(what: String) = listOf(
         CorePhoneLength("3d", "3 days", "Let $what, for 3 days, until Mon 7 Dec 14:35"),
         CorePhoneLength("1h", "1 hour", "Let $what, for 1 hour, until Fri 4 Dec 15:35"),
@@ -10,9 +11,9 @@ class DemoNet(private val keyOf: (String) -> String) {
 
     var requests = listOf(
         CorePhoneRequest("demo-net", CorePhoneRequestKind.NETWORK, "laptop asks to use build-1's network 192.168.1.0/24",
-            "laptop", "your device", 0, null, lengths("laptop route 192.168.1.0/24 through build-1"), "3d", true, true, null),
+            "laptop", "your device", CoreButtons("Confirm with fingerprint", "Decline", true), null, lengths("laptop route 192.168.1.0/24 through build-1"), "3d", true, true, null),
         CorePhoneRequest("demo-exit", CorePhoneRequestKind.EXIT, "jane-laptop asks to use build-1 as exit node",
-            "jane-laptop", "person", 0, "All of jane-laptop's internet traffic would go out through build-1.",
+            "jane-laptop", "person", CoreButtons("Allow with fingerprint", "No, keep off", false), "All of jane-laptop's internet traffic would go out through build-1.",
             lengths("jane-laptop route 0.0.0.0/0 through build-1"), "3d", true, true, null),
     )
         private set
@@ -47,8 +48,8 @@ class DemoNet(private val keyOf: (String) -> String) {
         listOf(CoreRouterNetwork("192.168.1.0/24", listOf(CoreRouterUser("laptop", "g1"), CoreRouterUser("nas", "g2"))),
             CoreRouterNetwork("10.40.0.0/16", emptyList())),
         listOf(CoreRouterUser("laptop", "g3")),
-        listOf(CoreGrantChoice("route:192.168.1.0/24", "Use build-1's network 192.168.1.0/24", false),
-            CoreGrantChoice("route:10.40.0.0/16", "Use build-1's network 10.40.0.0/16", false),
-            CoreGrantChoice("route:exit", "Use build-1 as exit node", true)),
+        listOf(CoreGrantChoice("route:192.168.1.0/24", "Use build-1's network 192.168.1.0/24", grant),
+            CoreGrantChoice("route:10.40.0.0/16", "Use build-1's network 10.40.0.0/16", grant),
+            CoreGrantChoice("route:exit", "Use build-1 as exit node", CoreButtons("Confirm with fingerprint", "No, keep off", false))),
     )
 }

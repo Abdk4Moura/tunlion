@@ -98,10 +98,7 @@ private fun linkWords(core: TunlionCore, name: String): String? {
     var words by remember(name) { mutableStateOf<String?>(null) }
     LaunchedEffect(name) {
         val p = if (core.canProbe) core.probe(name) else CoreProbe.NoLink
-        words = (p as? CoreProbe.Link)?.let { link ->
-            val way = if (link.relayed) "relayed" else if (link.route == "lan") "local network" else "direct"
-            way + (link.rttMs?.let { " ($it ms)" } ?: "")
-        }
+        words = (p as? CoreProbe.Link)?.let { link -> linkWord(link) + (link.rttMs?.let { " ($it ms)" } ?: "") }
     }
     return words
 }
@@ -143,18 +140,8 @@ internal fun NetworksScreen(core: TunlionCore, status: CoreStatus, busy: Boolean
             }
         }
     }
-    SectionLabel("Exit node")
-    Column(Modifier.fillMaxWidth().panel().padding(16.dp).testTag("exit-card"), verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
-        val current = status.vpnExitNode
-        if (current != null) {
-            Text("Internet traffic goes out through $current.", style = TlType.body, color = tl.ink)
-            status.vpnExitNodeRefusal?.let { Text("Not in use, $it", style = TlType.small, color = tl.warnText) }
-            SecondaryButton("Turn off", enabled = !busy) { onExit(null) }
-        } else {
-            Text("Off. Internet traffic leaves from this phone.", style = TlType.body, color = tl.ink)
-            status.vpnExitNodes.forEach { name -> SecondaryButton("Use $name", enabled = !busy) { onExit(name) } }
-        }
-    }
+    ExitNodeRow(status.vpnExitNode, status.vpnExitNodeRefusal, status.vpnExitNodes, status.vpnExitRefused, busy, onExit)
+    if (status.vpnExitNode != null) SecondaryButton("Turn off", enabled = !busy) { onExit(null) }
 }
 
 /** A router: what it shares, who may use each, and who sends all traffic through it. */
@@ -245,11 +232,12 @@ internal fun GrantScreen(core: TunlionCore, routerKey: String, devices: List<Cor
             } finally { busy = false }
         }
     }
-    if (choice.exit) {
-        PrimaryButton(PhoneStrings.KEEP_OFF, enabled = !busy) { onDone() }
-        SecondaryButton(PhoneStrings.CONFIRM, enabled = !busy, modifier = Modifier.fillMaxWidth().dropObscured()) { confirm() }
+    val buttons = choice.buttons
+    if (buttons.yesHighlighted) {
+        PrimaryButton(buttons.yes, busy, modifier = Modifier.fillMaxWidth().dropObscured()) { confirm() }
+        QuietLink(buttons.no, Modifier.fillMaxWidth()) { onDone() }
     } else {
-        PrimaryButton(PhoneStrings.CONFIRM, busy, modifier = Modifier.fillMaxWidth().dropObscured()) { confirm() }
-        QuietLink("Cancel", Modifier.fillMaxWidth()) { onDone() }
+        PrimaryButton(buttons.no, enabled = !busy) { onDone() }
+        SecondaryButton(buttons.yes, enabled = !busy, modifier = Modifier.fillMaxWidth().dropObscured()) { confirm() }
     }
 }

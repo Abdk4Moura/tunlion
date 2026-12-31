@@ -109,25 +109,34 @@ fn android_renders_the_core_and_decides_nothing() {
     assert!(report.is_empty(), "second sources in the Android app:\n{}", report.join("\n"));
 }
 
-/// The exit node's consequence is one sentence with one home; a second copy
-/// in any shipped Rust or Kotlin source fails here.
+/// Each of these sentences has one home; a second copy in any shipped Rust or
+/// Kotlin source fails here.
+const ONE_HOME: &[(&str, &[&str])] = &[
+    // request_ux.rs is the desktop's older copy, still to move onto request_words.
+    ("internet traffic would go out through", &["crates/filament-peerloop/src/request_words.rs", "desktop/common/src/request_ux.rs"]),
+    ("can join group {g} with this key", &["cli/src/let_in.rs"]),
+    ("No, keep off", &["crates/tunlion-core/src/phone_net.rs"]),
+];
+
 #[test]
-fn the_exit_consequence_is_worded_once() {
+fn shared_wording_has_one_home() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut homes = Vec::new();
-    for (rel, path) in tunlion_source_scan::workspace_files_with(&["crates", "cli/src", "android/app/src/main"], "rs")
+    let scopes = ["crates", "cli/src", "desktop/common/src", "desktop/popover/src", "android/app/src/main"];
+    let files: Vec<String> = tunlion_source_scan::workspace_files_with(&scopes, "rs")
         .into_iter()
         .chain(tunlion_source_scan::workspace_files_with(&["android/app/src/main"], "kt"))
-    {
-        if rel.contains("/tests/") || rel.split('/').any(|c| c == "uniffi" || c == "target") {
-            continue;
-        }
-        let source = tunlion_source_scan::read(root.join(&rel).as_path());
-        let shipped = source.split("#[cfg(test)]").next().unwrap_or_default();
-        if shipped.lines().any(|l| !is_comment(l) && l.contains("internet traffic would go out through")) {
-            homes.push(rel);
-        }
-        let _ = path;
+        .map(|(rel, _)| rel)
+        .filter(|rel| !rel.contains("/tests/") && !rel.split('/').any(|c| c == "uniffi" || c == "target"))
+        .collect();
+    for (sentence, homes) in ONE_HOME {
+        let found: Vec<&String> = files
+            .iter()
+            .filter(|rel| {
+                let source = tunlion_source_scan::read(&root.join(rel));
+                let shipped = source.split("#[cfg(test)]").next().unwrap_or_default();
+                shipped.lines().any(|l| !is_comment(l) && l.contains(sentence))
+            })
+            .collect();
+        assert_eq!(found, *homes, "{sentence}");
     }
-    assert_eq!(homes, ["crates/filament-peerloop/src/request_words.rs"]);
 }

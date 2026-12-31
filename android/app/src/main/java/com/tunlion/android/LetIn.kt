@@ -10,6 +10,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import uniffi.tunlion_core.LetInAction
+import uniffi.tunlion_core.LetInForm
+import uniffi.tunlion_core.LetInPath
+import uniffi.tunlion_core.letInLengths
+import uniffi.tunlion_core.letInPlan
 
 internal object LetInStrings {
     const val TITLE = "Let someone in"
@@ -46,7 +51,7 @@ internal fun LetInScreen(onPath: (LetInPath) -> Unit) {
     }
 }
 
-/** One path: its choices, then the sentence and the button [letInPlan] made together. */
+/** One path: its choices, then the sentence and the button the core made together (`let_in_plan`). */
 @Composable
 internal fun LetInPathScreen(core: TunlionCore, path: LetInPath, onCode: (CoreInviteKind, Long?) -> Unit, onRequests: () -> Unit) {
     val tl = LocalTl.current
@@ -56,27 +61,27 @@ internal fun LetInPathScreen(core: TunlionCore, path: LetInPath, onCode: (CoreIn
     var length by rememberSaveable { mutableIntStateOf(if (path == LetInPath.NOBODY) 2 else 0) }
     var waiting by remember { mutableIntStateOf(0) }
     LaunchedEffect(path) { if (path == LetInPath.LATER) waiting = core.phoneRequests().count { it.askerKind != "your device" } }
+    val lengths = remember(path) { letInLengths(path).mapIndexed { i, label -> i to label } }
     Text(LetInStrings.name(path), style = TlType.title, color = tl.ink, modifier = Modifier.semantics { heading() })
     when (path) {
         LetInPath.NOBODY -> {
             TlField(group, { group = it.take(64) }, "Group the devices join", mono = true, placeholder = "ci")
             Choices("How many devices", listOf(false to "One device", true to "Any number"), many) { many = it }
             Choices("Each device stays", listOf(false to "Until removed", true to "Removed when it ends"), temporary) { temporary = it }
-            Choices("Devices can join for", KEY_LENGTHS.mapIndexed { i, l -> i to l.first }, length) { length = it }
+            Choices("Devices can join for", lengths, length) { length = it }
         }
         LetInPath.PERSON -> {
             SectionLabel("They may")
             Text("Send files to this phone", style = TlType.body, color = tl.ink)
-            Choices("The code works for", CODE_LENGTHS.mapIndexed { i, l -> i to l.first }, length) { length = it }
+            Choices("The code works for", lengths, length) { length = it }
         }
         else -> Unit
     }
-    val plan = letInPlan(LetInForm(path, core.canInvite, group, temporary, many, length, waiting))
+    val plan = letInPlan(LetInForm(path, core.canInvite, group, temporary, many, length.toUInt(), waiting.toUInt()))
     Text(plan.line, style = TlType.body, color = tl.ink, modifier = Modifier.testTag("let-in-preview"))
     when (val action = plan.action) {
-        is LetInAction.Code -> PrimaryButton(if (action.kind == CoreInviteKind.PERSON) LetInStrings.MAKE_GUEST else LetInStrings.MAKE_PAIRING) {
-            onCode(action.kind, action.lengthSecs)
-        }
+        is LetInAction.OwnCode -> PrimaryButton(LetInStrings.MAKE_PAIRING) { onCode(CoreInviteKind.OWN_DEVICE, null) }
+        is LetInAction.PersonCode -> PrimaryButton(LetInStrings.MAKE_GUEST) { onCode(CoreInviteKind.PERSON, action.seconds.toLong()) }
         is LetInAction.Command -> CommandLine(action.command)
         LetInAction.Requests -> PrimaryButton(LetInStrings.REVIEW) { onRequests() }
         null -> Unit

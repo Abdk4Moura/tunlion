@@ -33,10 +33,15 @@ mod owner_ask;
 pub mod owner_key;
 mod owner_action;
 mod access_rules;
+mod phone_let_in;
 mod phone_net;
+#[allow(dead_code)]
+#[path = "../../../cli/src/let_in.rs"]
+mod let_in;
 // The command line's approval lengths, the one file the desktop reads too.
 #[path = "../../../cli/src/api_types.rs"]
 mod api_types;
+pub use phone_let_in::{let_in_lengths, let_in_plan, LetInAction, LetInForm, LetInPath, LetInPlan};
 pub use phone_net::{
     PhoneLength, PhoneNetwork, PhoneNetworkState, PhoneRequest, PhoneRequestKind, PhoneButtons, PhoneGrantChoice, PhoneRouterNetwork, PhoneRouterPage,
     PhoneRouterUser,
