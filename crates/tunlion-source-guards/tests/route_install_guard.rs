@@ -42,6 +42,44 @@ fn only_derive_installs_or_moves_a_host_route() {
     ));
     let body = tunlion_source_scan::body_of(&l3, "pub async fn route_host(", "    }");
     assert!(body.contains(concat!("insert_", "host(")), "the one insert_host is not in L3::route_host");
-    let l3_callers: Vec<_> = callers.iter().filter(|c| c.contains("l3/mod.rs")).collect();
-    assert!(l3_callers.len() <= 1, "L3 calls route_host from more than its trait impl: {l3_callers:?}");
+    if let Err(why) = l3_callers_are_the_named_ones(&l3) {
+        panic!("{why}");
+    }
+}
+
+/// `l3/mod.rs` calls `route_host` from exactly the functions named here, once each at most, and
+/// nowhere else:
+/// - `add_peer`, the test fixture that attaches and routes one link;
+/// - `attach_client`, the one exception to "only derive routes": a CONNECT-IP client's address is
+///   assigned by the server, not derived from a key, so `derive` has nothing to plan it from
+///   (docs/design/masque-connect-ip.md 17.4, approved by the coordinator).
+/// Any other caller, or a second call in either, fails.
+fn l3_callers_are_the_named_ones(l3: &str) -> Result<(), String> {
+    let call = concat!(".route_", "host(");
+    let total = l3.lines().filter(|l| l.split("//").next().unwrap_or("").contains(call)).count();
+    let mut named = 0;
+    for head in ["pub async fn add_peer(", "pub async fn attach_client("] {
+        if !l3.contains(head) {
+            continue;
+        }
+        let n = tunlion_source_scan::body_of(l3, head, "    }").matches(call).count();
+        if n > 1 {
+            return Err(format!("`{head}` calls route_host {n} times"));
+        }
+        named += n;
+    }
+    if total != named {
+        return Err(format!("L3 calls route_host from {} place(s) beyond add_peer and attach_client", total - named));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_third_caller_in_l3_fails_the_guard() {
+    let ok = "    pub async fn add_peer(\n        x\n    ) {\n        self.route_host(a).await;\n    }\n\n    pub async fn attach_client(\n    ) {\n        self.route_host(b).await;\n    }\n";
+    assert!(l3_callers_are_the_named_ones(ok).is_ok());
+    let other = format!("{ok}\n    pub async fn sneaky(&self) {{\n        self.route_host(c).await;\n    }}\n");
+    assert!(l3_callers_are_the_named_ones(&other).is_err(), "a new caller must fail");
+    let twice = ok.replace("self.route_host(b).await;", "self.route_host(b).await;\n        self.route_host(d).await;");
+    assert!(l3_callers_are_the_named_ones(&twice).is_err(), "a second call in attach_client must fail");
 }

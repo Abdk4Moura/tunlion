@@ -1121,4 +1121,13 @@ one caller in `l3/mod.rs` (the test fixture). Everything else on the branch pass
 
 Recommendation: B. The address is assigned by the server, not derived from a key the way a device's is,
 so `derive` has nothing to plan from, and the exception is one named function with its own test
-(`a_connect_ip_client_is_listed_as_a_client_and_never_as_a_device`). Until decided the guard stays red.
+(`a_connect_ip_client_is_listed_as_a_client_and_never_as_a_device`). Decided: B (coordinator, 2026-12-31). `route_install_guard` names `attach_client` by exact function with the
+reason in the guard; a caller anywhere else in `l3/mod.rs`, or a second call in either named function, still
+fails (`a_third_caller_in_l3_fails_the_guard`).
+
+### 17.5 After launch
+
+- Whether a removed client (or device) should be detached synchronously on the store change rather than on
+  the next `Gate::changes` tick (finding 1 in 17.3: until detach its ping to this device's own address
+  passes). No change now.
+- The quiet-host reruns (0 ms, netns, TUN) with this binary, since the product gate costs 618 ns per packet.
