@@ -2081,6 +2081,111 @@ pub fn capture_protected(sheet: &str) -> bool {
 /// it is blank.
 pub const CAPTURE_LINE: &str = "Hidden from screenshots and screen sharing while the key is shown.";
 
+/// The route rules that count now and grant `cidr` (a network, or the
+/// exit `0.0.0.0/0` / `::/0`) through `router`: never-rules, queued and
+/// ended ones grant nothing.
+fn route_rules<'a>(all: &'a [tunlion_desktop_common::access::Rule], router: &'a str, exit: bool, cidr: Option<&'a str>) -> impl Iterator<Item = &'a tunlion_desktop_common::access::Rule> {
+    all.iter().filter(move |r| {
+        let Some(c) = r.verb.strip_prefix("route:") else { return false };
+        !r.never
+            && r.state == "counts"
+            && r.on_matches.iter().any(|d| d == router)
+            && tunlion_desktop_common::access::is_exit(c) == exit
+            && cidr.is_none_or(|x| x == c)
+    })
+}
+
+/// A router's network on its page: the prefix and interface, and who may
+/// use it through the router now ("Shared with 2 devices", "Allowed: a,
+/// b"), from the rules (`rules --json`). Pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterNet {
+    pub cidr: String,
+    pub iface: String,
+    pub state: String,
+    pub sub: String,
+    pub shared: bool,
+}
+
+/// The networks `router` says it is on, each with who the rules let use it
+/// through `router`. Nothing from the rules (no `rules`): who is not known,
+/// and the row says so rather than "Not shared". Pure.
+pub fn router_nets(d: &Device, rules: Option<&[tunlion_desktop_common::access::Rule]>) -> Vec<RouterNet> {
+    route_offers(d)
+        .into_iter()
+        .filter(|c| !tunlion_desktop_common::access::is_exit(c))
+        .map(|cidr| {
+            let iface = d.networks.iter().find(|n| n.cidr == cidr).map(|n| n.iface.clone()).unwrap_or_default();
+            let Some(all) = rules else {
+                return RouterNet { cidr, iface, state: String::new(), sub: "Who may use it shows here with a newer tunlion.".into(), shared: false };
+            };
+            let mut who: Vec<String> = vec![];
+            for r in route_rules(all, &d.name, false, Some(&cidr)) {
+                for w in &r.who_matches {
+                    if !who.contains(w) {
+                        who.push(w.clone());
+                    }
+                }
+            }
+            let (state, sub) = match who.len() {
+                0 => ("Not shared".to_string(), "No device may use this network yet.".to_string()),
+                1 => ("Shared with 1 device".to_string(), format!("Allowed: {}", who[0])),
+                n => (format!("Shared with {n} devices"), format!("Allowed: {}", who.join(", "))),
+            };
+            RouterNet { cidr, iface, state, sub, shared: !who.is_empty() }
+        })
+        .collect()
+}
+
+/// What a "Use ROUTER's network" row says for the device on show
+/// (`shown`): "In use" only where the core says so (this device's exit in
+/// use, `l3.exits.inUse` of `status --json`), "Granted" where a rule lets
+/// it (or, for this device's exit, `l3.exits.allowed`), else "" (the row
+/// offers Use). `me`: this device. Pure.
+pub fn use_state(u: &UseOffer, rules: Option<&[tunlion_desktop_common::access::Rule]>, shown: &str, me: &str, exits: Option<&Value>) -> String {
+    if u.exit && shown == me {
+        let in_use = exits.and_then(|e| e["inUse"].as_str()).is_some_and(|x| x == u.router);
+        let allowed = exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().any(|x| x.as_str() == Some(u.router.as_str()));
+        if in_use && allowed {
+            return "In use".into();
+        }
+        if allowed {
+            return "Granted".into();
+        }
+    }
+    let granted = rules.is_some_and(|all| route_rules(all, &u.router, u.exit, (!u.exit).then_some(u.cidr.as_str())).any(|r| r.who_matches.iter().any(|w| w == shown)));
+    if granted { "Granted".into() } else { String::new() }
+}
+
+/// This device's exit node in use, as the core reports it
+/// (`l3.exits.inUse`, believed only when it is among `allowed`): the
+/// router's name and the line under it. None: no exit node in use. Pure.
+pub fn exit_in_use(exits: Option<&Value>) -> Option<(String, String)> {
+    let e = exits?;
+    let u = e["inUse"].as_str().map(safe_text).filter(|u| !u.is_empty())?;
+    e["allowed"].as_array()?.iter().any(|a| a.as_str() == Some(u.as_str())).then(|| (u.clone(), format!("All internet traffic goes out through {u}.")))
+}
+
+/// One grant of `router` as an exit node: the rule (what Revoke takes), who
+/// it lets send all internet traffic through it, and the words. "Granted":
+/// the router is not told who uses it, so nothing says "in use". Pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitUser {
+    pub rule: String,
+    pub who: String,
+    pub sub: String,
+}
+
+pub fn exit_users(router: &str, shown: &str, rules: &[tunlion_desktop_common::access::Rule]) -> Vec<ExitUser> {
+    route_rules(rules, router, true, None)
+        .map(|r| {
+            let names = if r.who_matches.is_empty() { "no device now".to_string() } else { r.who_matches.join(", ") };
+            let who = if matches!(r.who.kind.as_str(), "device") { names } else { format!("{} ({names})", r.who.word()) };
+            ExitUser { rule: r.name.clone(), who, sub: format!("Granted: may send all internet traffic through {shown}") }
+        })
+        .collect()
+}
+
 /// How Let someone in's code ended: [`code_end`]'s line and, once they
 /// are in (tone 1), what they got (`gets`, [`invite_gets`]; "" for Make a
 /// code, which adds nothing). Pure.
@@ -3275,6 +3380,47 @@ mod tests {
         for s in ["", "make", "making", "mcode", "mdone", "sheet", "key", "keymaking", "asks", "join", "joining", "rename"] {
             assert!(!capture_protected(s), "{s}");
         }
+    }
+
+    /// A router's page: each network it is on with who the rules let use
+    /// it (never a never-rule, a queued or an ended rule, or another
+    /// router's), its exit node grants, and what a Use row says.
+    #[test]
+    fn networks_say_who_may_use_them_from_the_rules() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "studio", "forwards": true, "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.40.0.0/16", "iface": "eth1"}]},
+            {"name": "nas", "forwards": true, "networks": [{"cidr": "192.168.9.0/24", "iface": "en0"}]}
+        ]}}));
+        let rules = tunlion_desktop_common::access::rules(&json!({"ok": true, "rules": [
+            {"name": "r1", "kind": "grant", "verb": "route:192.168.1.0/24", "who": {"type": "group", "name": "laptops"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac", "pixel"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r2", "kind": "never", "verb": "route:10.40.0.0/16", "who": {"type": "all"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r3", "kind": "grant", "verb": "route:10.40.0.0/16", "who": {"type": "device", "name": "x"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["x"], "on_matches": ["studio"], "state": "queued"},
+            {"name": "r4", "kind": "grant", "verb": "route:0.0.0.0/0", "who": {"type": "device", "name": "mac"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r5", "kind": "grant", "verb": "route:0.0.0.0/0", "who": {"type": "group", "name": "ci"}, "on": {"type": "device", "name": "nas"}, "who_matches": ["b1"], "on_matches": ["nas"], "state": "counts"}
+        ]})).unwrap();
+        let studio = d.iter().find(|x| x.name == "studio").unwrap();
+        let nets = router_nets(studio, Some(&rules));
+        assert_eq!((nets[0].state.as_str(), nets[0].sub.as_str(), nets[0].shared), ("Shared with 2 devices", "Allowed: mac, pixel", true));
+        assert_eq!((nets[1].state.as_str(), nets[1].sub.as_str(), nets[1].shared), ("Not shared", "No device may use this network yet.", false));
+        assert_eq!(router_nets(studio, None)[0].state, "", "no rules read: no claim either way");
+        let ex = exit_users("studio", "studio", &rules);
+        assert_eq!(ex, [ExitUser { rule: "r4".into(), who: "mac".into(), sub: "Granted: may send all internet traffic through studio".into() }]);
+        assert_eq!(exit_users("nas", "nas", &rules)[0].who, "ci (b1)");
+        // A Use row: granted by a rule, or this device's exit as the core
+        // reports it; "In use" only from the core.
+        let offers = use_offers(&d, "mac");
+        let at = |router: &str, exit: bool| offers.iter().find(|u| u.router == router && u.exit == exit && (exit || u.cidr == "192.168.1.0/24" || router == "nas")).unwrap().clone();
+        let ex = json!({"allowed": ["studio"], "inUse": "studio"});
+        assert_eq!(use_state(&at("studio", false), Some(&rules), "mac", "mac", None), "Granted");
+        assert_eq!(use_state(&at("nas", false), Some(&rules), "mac", "mac", None), "");
+        assert_eq!(use_state(&at("studio", true), Some(&rules), "mac", "mac", Some(&ex)), "In use");
+        assert_eq!(use_state(&at("studio", true), Some(&rules), "mac", "mac", None), "Granted", "the rule grants it; in use is the core's word only");
+        assert_eq!(use_state(&at("nas", true), Some(&rules), "mac", "mac", Some(&ex)), "");
+        assert_eq!(use_state(&at("studio", true), Some(&rules), "pixel", "mac", Some(&ex)), "", "another device's use is not this one's exits");
+        assert_eq!(exit_in_use(Some(&ex)), Some(("studio".to_string(), "All internet traffic goes out through studio.".to_string())));
+        assert_eq!(exit_in_use(Some(&json!({"allowed": ["nas"], "inUse": "evil"}))), None, "in use is believed only among the allowed");
+        assert_eq!(exit_in_use(Some(&json!({"allowed": ["nas"], "inUse": null}))), None);
+        assert_eq!(exit_in_use(None), None);
     }
 
     /// Another person's code, once used: the line says what they got; not

@@ -721,6 +721,9 @@ fn render_this(ui: &AppWindow, s: &State) {
             .collect(),
     ));
     ui.set_allowed_live(false);
+    let (exit, exit_line) = wm::exit_in_use(s.status.pointer("/l3/exits")).unwrap_or_default();
+    ui.set_here_exit(exit.into());
+    ui.set_here_exit_line(exit_line.into());
     sync(ui.get_here_recent(), wm::recent(&s.status, &s.here, None, 3).iter().map(fact).collect(), |m| ui.set_here_recent(m));
     sync(ui.get_activity(), wm::recent(&s.status, &s.here, None, 20).iter().map(fact).collect(), |m| ui.set_activity(m));
 }
@@ -3398,6 +3401,10 @@ pub const STATES: &[(&str, bool)] = &[
     ("R/routes", true),
     ("R/useroute", true),
     ("R/routeexit", true),
+    // Who may use studio's networks and studio as an exit node, from the
+    // rules, with Revoke; this Mac with studio as its exit node in use.
+    ("R/routegrants", true),
+    ("R/exituse", true),
 ];
 
 #[cfg(feature = "renders")]
@@ -3498,7 +3505,11 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 *d = Value::String("the-render-farm-machine-in-the-basement-rack-three.example.internal".into());
             }
         }
-        "routes" | "useroute" | "routeexit" => {
+        "routes" | "useroute" | "routeexit" | "routegrants" | "exituse" => {
+            if key == "exituse" {
+                status["health"] = "serving".into();
+                status["l3"] = serde_json::json!({"exits": {"allowed": ["studio"], "inUse": "studio"}});
+            }
             for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten() {
                 if d["name"] == "studio" {
                     d["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
@@ -3770,8 +3781,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "groups", false);
             c.st.borrow_mut().access.group = "@default".into();
         }
-        "device" | "routes" => sel(&c, "studio", true),
+        "device" | "routes" | "routegrants" => sel(&c, "studio", true),
         "useroute" => sel(&c, "nas", true),
+        "exituse" => sel(&c, "this", false),
         _ => {}
     }
     if preview {

@@ -10,7 +10,7 @@
 
 use super::{Ctx, State};
 use crate::window_model as wm;
-use crate::{Access, AppWindow, Choice, MemberRow, OtherRow, RouteRow, RuleRow, UseRow, WaitRow};
+use crate::{Access, AppWindow, Choice, ExitRow, MemberRow, OtherRow, RouteRow, RuleRow, UseRow, WaitRow};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::time::Duration;
@@ -214,6 +214,19 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
             a.on = Some(ax::Sel::named("device", "studio"));
             a.effect = (2, String::new());
             a.gains = "pixel gains send all internet traffic (exit node) via studio.".into();
+        }
+        // Route rules on studio: its LAN shared with two devices, its exit
+        // granted to this Mac; and, for exituse, the same seen from here.
+        "routegrants" | "exituse" => {
+            let me = s.me.clone();
+            let extra = ax::rules(&serde_json::json!({"ok": true, "rules": [
+                {"name": "9a1e", "kind": "grant", "verb": "route:192.168.1.0/24", "who": {"type": "group", "name": "laptops"}, "on": {"type": "device", "name": "studio"}, "who_matches": [me, "pixel"], "on_matches": ["studio"], "state": "counts"},
+                {"name": "9a1f", "kind": "grant", "verb": "route:0.0.0.0/0", "who": {"type": "device", "name": me}, "on": {"type": "device", "name": "studio"}, "who_matches": [me], "on_matches": ["studio"], "state": "counts"}
+            ]}))
+            .unwrap_or_default();
+            if let Some(r) = s.access.rules.as_mut() {
+                r.extend(extra);
+            }
         }
         "asked" => {
             let now = s.now;
@@ -419,27 +432,54 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
         g.set_others(ModelRc::new(VecModel::from(
             ax::other_rows(&rules, &named).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
         )));
-        // The prefixes it serves (the `routes` of its devices row), and the
-        // networks it could use through the devices that forward.
-        let mine = s.device(&d).map(|x| x.routes.clone()).unwrap_or_default();
-        g.set_dev_routes(ModelRc::new(VecModel::from(
-            mine.iter()
-                .map(|c| RouteRow {
-                    cidr: c.clone().into(),
-                    words: ax::reach_line(c).into(),
-                    exit: ax::is_exit(c),
-                    spoken: if ax::is_exit(c) { format!("Share {d} as an exit node with…") } else { format!("Share {d}'s {c} with…") }.into(),
-                })
-                .collect::<Vec<_>>(),
-        )));
+        // The networks it is on (what it serves, then what it says it is
+        // on, then its exit when it forwards), each with who the rules let
+        // use it; its exit node grants; and the networks it could use
+        // through the devices that forward, each with its state.
+        let rules_read = a.rules.as_deref();
+        let shown = s.device(&d).cloned();
+        let mut rows: Vec<RouteRow> = shown
+            .as_ref()
+            .map(|x| wm::router_nets(x, rules_read))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| RouteRow {
+                words: if n.iface.is_empty() { n.cidr.clone() } else { format!("{} ({})", n.cidr, n.iface) }.into(),
+                spoken: format!("Grant access to {d}'s {}…", n.cidr).into(),
+                cidr: n.cidr.into(),
+                exit: false,
+                state: n.state.into(),
+                sub: n.sub.into(),
+                shared: n.shared,
+            })
+            .collect();
+        let exits = rules_read.map(|all| wm::exit_users(&d, &shown.as_ref().map(wm::Device::shown).unwrap_or_else(|| d.clone()), all)).unwrap_or_default();
+        if shown.as_ref().is_some_and(|x| wm::route_offers(x).iter().any(|c| ax::is_exit(c))) {
+            rows.push(RouteRow {
+                cidr: wm::EXIT_V4.into(),
+                words: "Exit node".into(),
+                exit: true,
+                spoken: format!("Grant a device {d} as exit node…").into(),
+                state: if rules_read.is_none() { "" } else if exits.is_empty() { "Not granted" } else { "Granted" }.into(),
+                sub: format!("All internet traffic of a device granted it goes out through {d}.").into(),
+                shared: !exits.is_empty(),
+            });
+        }
+        g.set_dev_routes(ModelRc::new(VecModel::from(rows)));
+        g.set_dev_exits(ModelRc::new(VecModel::from(exits.into_iter().map(|x| ExitRow { rule: x.rule.into(), who: x.who.into(), sub: x.sub.into() }).collect::<Vec<_>>())));
+        let l3_exits = s.status.pointer("/l3/exits");
         g.set_dev_uses(ModelRc::new(VecModel::from(
             wm::use_offers(&s.devices, &d)
                 .into_iter()
-                .map(|u| UseRow { router: u.router.into(), cidr: u.cidr.into(), exit: u.exit, words: u.words.into() })
+                .map(|u| {
+                    let state = wm::use_state(&u, rules_read, &d, &s.me, l3_exits);
+                    UseRow { router: u.router.into(), cidr: u.cidr.into(), exit: u.exit, words: u.words.into(), state: state.into() }
+                })
                 .collect::<Vec<_>>(),
         )));
     } else {
         g.set_dev_routes(ModelRc::default());
+        g.set_dev_exits(ModelRc::default());
         g.set_dev_uses(ModelRc::default());
     }
 }

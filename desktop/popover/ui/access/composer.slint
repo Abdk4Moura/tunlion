@@ -757,15 +757,19 @@ export component Composer inherits Rectangle {
                     min-width: 0px;
                     horizontal-stretch: 1;
                 }
+                // An exit node: keeping it off is the default (Return
+                // presses it), turning it on the deliberate second choice.
                 Button {
-                    text: "Cancel";
+                    text: Access.exit-line != "" ? "No, keep off" : "Cancel";
+                    kind: Access.exit-line != "" ? ButtonKind.primary : ButtonKind.secondary;
+                    is-default: Access.exit-line != "";
                     clicked => {
                         Access.compose(false);
                     }
                 }
                 Button {
                     text: "Confirm with " + Words.proof;
-                    kind: ButtonKind.primary;
+                    kind: Access.exit-line != "" ? ButtonKind.secondary : ButtonKind.primary;
                     icon: Icons.touch;
                     enabled: Access.effect-state == 2 && Access.pick-problem == "" && !Access.busy;
                     clicked => {

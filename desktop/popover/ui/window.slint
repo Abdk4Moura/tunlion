@@ -7,11 +7,11 @@
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
 import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard, FocusVisible } from "@tunlion";
-import { Access, RuleRow, OtherRow, MemberRow, WaitRow, RouteRow, UseRow } from "access/model.slint";
+import { Access, RuleRow, OtherRow, MemberRow, WaitRow, RouteRow, UseRow, ExitRow } from "access/model.slint";
 import { RulesPage } from "access/rules.slint";
 import { GroupsPage } from "access/groups.slint";
 import { DeviceAccess } from "access/device.slint";
-export { Access, RuleRow, OtherRow, MemberRow, WaitRow, RouteRow, UseRow }
+export { Access, RuleRow, OtherRow, MemberRow, WaitRow, RouteRow, UseRow, ExitRow }
 
 export struct DeviceItem {
     // What selecting it selects: its name, "this", or a group's `group:...`.
@@ -1475,6 +1475,9 @@ export component AppWindow inherits Window {
 
     // This Mac.
     in property <[HereRow]> here-lines;
+    // The exit node this device uses ("" none), and its line.
+    in property <string> here-exit;
+    in property <string> here-exit-line;
     // The "Who can do what here" line opened, by its cap ("" none).
     in-out property <string> here-open;
     // The Allowed here switches change something (step 4, #964).
@@ -2956,6 +2959,58 @@ export component AppWindow inherits Window {
                                     text: root.me-sub;
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
+                                }
+                                // The exit node this device uses, as the core reports it.
+                                if root.here-exit != "": VerticalLayout {
+                                    padding-top: Space.s12;
+                                    Rectangle {
+                                        border-width: 1px;
+                                        border-color: Theme.warn;
+                                        border-radius: Radius.card;
+                                        accessible-role: AccessibleRole.groupbox;
+                                        accessible-label: "Exit node in use: " + root.here-exit;
+                                        HorizontalLayout {
+                                            padding: Space.s12;
+                                            spacing: Space.s12;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 1px;
+                                                horizontal-stretch: 1;
+                                                HorizontalLayout {
+                                                    spacing: Space.s8;
+                                                    Text {
+                                                        text: "Exit node";
+                                                        font-weight: 600;
+                                                        color: Theme.warn-text;
+                                                    }
+                                                    Text {
+                                                        text: root.here-exit + ", in use";
+                                                        color: Theme.ink;
+                                                    }
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: root.here-exit-line;
+                                                    font-size: TypeSize.small;
+                                                    color: Theme.sub;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Button {
+                                                    text: "Turn off";
+                                                    spoken: "Stop using " + root.here-exit + " as exit node";
+                                                    enabled: root.busy-key != "exit-node";
+                                                    clicked => {
+                                                        root.set-value("exit-node", "none", "", "");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if Access.live: DeviceAccess { }
                                 SectionLabel {

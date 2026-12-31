@@ -3,7 +3,7 @@
 // line with the rule it comes from.
 import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList } from "@tunlion";
 import { Access } from "model.slint";
-import { Hairline, ChangeBox, WaitingLine } from "parts.slint";
+import { Hairline, ChangeBox, WaitingLine, AskFirst } from "parts.slint";
 
 component GroupChip inherits Rectangle {
     in property <string> name;
@@ -154,14 +154,14 @@ export component DeviceAccess inherits VerticalLayout {
     // The prefixes it serves: each one shared by a rule, written in the
     // composer (who is the owner's to pick there).
     if Access.dev-routes.length > 0: SectionLabel {
-        text: "Networks it carries";
-        spoken: "Networks " + Access.dev-name + " carries";
+        text: "Networks " + Access.dev-name + " is on";
+        spoken: "Networks " + Access.dev-name + " is on";
     }
     if Access.dev-routes.length > 0: Hairline { }
     for r in Access.dev-routes: Rectangle {
         min-height: 40px;
         accessible-role: list-item;
-        accessible-label: Access.dev-name + " " + r.words;
+        accessible-label: Access.dev-name + " " + r.words + (r.state != "" ? ". " + r.state + ". " + r.sub : "");
         HorizontalLayout {
             padding-top: Space.s4;
             padding-bottom: Space.s4;
@@ -173,21 +173,43 @@ export component DeviceAccess inherits VerticalLayout {
                 border-radius: 1px;
                 background: Theme.warn;
             }
-            Text {
-                text: r.words;
-                font-weight: 600;
-                color: r.exit ? Theme.warn-text : Theme.ink;
-                vertical-alignment: center;
-                overflow: elide;
-                accessible-role: none;
-            }
-            Rectangle {
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
                 horizontal-stretch: 1;
+                HorizontalLayout {
+                    spacing: Space.s8;
+                    Text {
+                        text: r.words;
+                        font-weight: 600;
+                        color: r.exit ? Theme.warn-text : Theme.ink;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    if r.state != "": Text {
+                        text: r.state;
+                        font-size: TypeSize.small;
+                        color: r.shared ? Theme.ok : Theme.sub;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                if r.sub != "": Text {
+                    text: r.sub;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
             }
             VerticalLayout {
                 alignment: center;
                 Button {
-                    text: "Share with…";
+                    text: r.exit ? "Grant a device…" : "Grant access…";
                     spoken: r.spoken;
                     enabled: !Access.busy;
                     clicked => {
@@ -202,6 +224,55 @@ export component DeviceAccess inherits VerticalLayout {
             background: Theme.rule;
         }
     }
+    // Who may use it as an exit node, each grant with Revoke (asked first).
+    for x in Access.dev-exits: VerticalLayout {
+        Rectangle {
+            min-height: 40px;
+            accessible-role: list-item;
+            accessible-label: x.who + ". " + x.sub;
+            HorizontalLayout {
+                padding-top: Space.s4;
+                padding-bottom: Space.s4;
+                padding-left: Space.s12;
+                spacing: Space.s8;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: x.who;
+                        color: Theme.ink;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: x.sub;
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                        accessible-role: none;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Revoke";
+                        spoken: "Revoke " + x.who + " using " + Access.dev-name + " as exit node";
+                        enabled: !Access.busy;
+                        clicked => {
+                            Access.revoke(x.rule);
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.rule;
+            }
+        }
+        if Access.ask-key == x.rule: AskFirst { }
+    }
     // Networks this one could use through the devices that forward: one
     // row per network, and one per router as an exit node.
     if Access.dev-uses.length > 0: SectionLabel {
@@ -212,7 +283,7 @@ export component DeviceAccess inherits VerticalLayout {
     for u in Access.dev-uses: Rectangle {
         min-height: 40px;
         accessible-role: list-item;
-        accessible-label: u.words;
+        accessible-label: u.words + (u.state != "" ? ". " + u.state : "");
         HorizontalLayout {
             padding-top: Space.s4;
             padding-bottom: Space.s4;
@@ -232,7 +303,14 @@ export component DeviceAccess inherits VerticalLayout {
                 horizontal-stretch: 1;
                 accessible-role: none;
             }
-            VerticalLayout {
+            if u.state != "": Text {
+                text: u.state;
+                font-size: TypeSize.small;
+                color: u.state == "In use" ? Theme.ok : Theme.sub;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            if u.state == "": VerticalLayout {
                 alignment: center;
                 Button {
                     text: "Use…";
