@@ -179,6 +179,14 @@ pub const MAX_MESH_JOIN_BUNDLE_BYTES: usize = 512 * 1024;
 
 // ---- Canonical IDs ---------------------------------------------------------
 
+/// The name the owner gave a CONNECT-IP client when enrolling it (the first enrolment of `key`).
+pub fn client_name(store: &Store, key: &DeviceKey) -> Option<String> {
+    store.items_of_kind(Kind::ClientEnrol).find_map(|(_, o)| match o {
+        Object::ClientEnrol { key: k, name, .. } if k == key => Some(name.clone()),
+        _ => None,
+    })
+}
+
 pub fn device_id(key: &DeviceKey) -> String {
     hex::encode(key)
 }

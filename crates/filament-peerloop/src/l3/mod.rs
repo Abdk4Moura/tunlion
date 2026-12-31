@@ -57,6 +57,8 @@ struct PumpLink {
     name: String,
     transport: Arc<dyn Transport>,
     tun_err: Arc<std::sync::atomic::AtomicU64>,
+    /// A CONNECT-IP client, not a peer device: listed apart ([`PumpLinks::report`]).
+    client: bool,
 }
 
 /// The pump registry, keyed by pid, with the entry lifetime in one owner: an
@@ -86,6 +88,7 @@ impl PumpLinks {
         name: &str,
         transport: Arc<dyn Transport>,
         tun_err: Arc<std::sync::atomic::AtomicU64>,
+        client: bool,
     ) -> u64 {
         let token = self.next.fetch_add(1, Ordering::Relaxed);
         let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -93,7 +96,7 @@ impl PumpLinks {
             pid.to_string(),
             (
                 token,
-                PumpLink { name: name.to_string(), transport, tun_err },
+                PumpLink { name: name.to_string(), transport, tun_err, client },
             ),
         );
         token
@@ -123,10 +126,12 @@ impl PumpLinks {
         map.get(pid).is_some_and(|(_, l)| Arc::ptr_eq(&l.transport, t))
     }
 
-    fn report(&self) -> serde_json::Map<String, serde_json::Value> {
+    /// The links of peer devices (`clients` false) or of CONNECT-IP clients (true). THE one place that
+    /// decides which list a link is in: a client never appears among the devices.
+    fn report(&self, clients: bool) -> serde_json::Map<String, serde_json::Value> {
         let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut links = serde_json::Map::new();
-        for (pid, (_, link)) in map.iter() {
+        for (pid, (_, link)) in map.iter().filter(|(_, (_, l))| l.client == clients) {
             let mut r = link.transport.datagram_report().unwrap_or(serde_json::Value::Null);
             if let Some(o) = r.as_object_mut() {
                 o.insert("pid".into(), pid.clone().into());
@@ -950,7 +955,8 @@ impl L3 {
     /// `tx_dropped` there is packets the host sent into the overlay that the
     /// daemon did not read in time.
     pub fn datagram_report(&self) -> serde_json::Value {
-        let links = self.pump_links.report();
+        let links = self.pump_links.report(false);
+        let clients = self.pump_links.report(true);
         let mut tun = serde_json::Map::new();
         if self.netstack.is_none() {
             for k in ["tx_packets", "tx_dropped", "rx_packets", "rx_dropped"] {
@@ -960,7 +966,7 @@ impl L3 {
                 }
             }
         }
-        serde_json::json!({ "links": links, "tun": tun })
+        serde_json::json!({ "links": links, "clients": clients, "tun": tun })
     }
 
     /// Re-read the host's access inputs and interface addresses now.
@@ -1274,6 +1280,29 @@ impl L3 {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
+        self.attach(pid, petname, peer_ip, peer_ip_v4, device_key, t, false).await;
+    }
+
+    /// Attach a CONNECT-IP client: the same gate, pump and host route as a peer, but it is a client,
+    /// not a device. It has no name in MagicDNS and none in the remembered names, and its link is
+    /// listed under `clients` ([`PumpLinks::report`]), never among the devices.
+    #[cfg(feature = "connect-ip")]
+    pub async fn attach_client(&self, pid: &str, name: &str, key: [u8; 32], assigned: IpAddr, t: Arc<dyn Transport>) {
+        self.attach(pid, name, assigned, None, Some(key), t.clone(), true).await;
+        self.route_host(pid, assigned, None, t).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attach(
+        &self,
+        pid: &str,
+        petname: &str,
+        peer_ip: IpAddr,
+        peer_ip_v4: Option<IpAddr>,
+        device_key: Option<[u8; 32]>,
+        t: Arc<dyn Transport>,
+        client: bool,
+    ) {
         if !t.supports_datagrams() {
             return;
         }
@@ -1298,7 +1327,7 @@ impl L3 {
             return;
         }
         // Record <name> -> v6 addr (+ v4 if dual-stack) and rebuild the zone.
-        if let IpAddr::V6(v6) = peer_ip {
+        if let (IpAddr::V6(v6), false) = (peer_ip, client) {
             let v4 = peer_ip_v4.and_then(|ip| match ip {
                 IpAddr::V4(a) => Some(a),
                 _ => None,
@@ -1325,7 +1354,7 @@ impl L3 {
         // One pump reads a transport: the same transport attached again
         // replaces its pump, a different one leaves the old pump draining.
         let same_transport = self.pump_links.pumping(pid, &t);
-        let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone());
+        let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone(), client);
         let pumps = self.pump_links.clone();
         let handle = tokio::spawn(async move {
             // One timer for the pump's life. A `sleep` inside the select was a
@@ -3579,6 +3608,25 @@ mod tests {
             l3.datagram_report()["links"].get("forgotten").is_none(),
             "remove_by_pid left the pump_links entry behind"
         );
+    }
+
+    /// A CONNECT-IP client is listed under `clients` and never among the devices, has no name in
+    /// the zone, and leaves both lists when it is removed. `PumpLinks::report` is the one place
+    /// that sorts them.
+    #[cfg(feature = "connect-ip")]
+    #[tokio::test]
+    async fn a_connect_ip_client_is_listed_as_a_client_and_never_as_a_device() {
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::93".parse().unwrap();
+        let t: Arc<dyn Transport> = Arc::new(DgramTransport);
+        l3.attach_client("pid-client", "phone", [9; 32], v6, t).await;
+        let r = l3.datagram_report();
+        assert!(r["links"].as_object().unwrap().is_empty(), "a client among the devices: {r}");
+        assert!(r["clients"].get("phone").is_some(), "listed by its enrolled name: {r}");
+        assert_eq!(l3.addr_of("phone").await, None, "a client has no name in the zone");
+        assert!(l3.has_route(v6).await, "its address is routed to its link");
+        l3.remove_by_pid("pid-client").await;
+        assert!(l3.datagram_report()["clients"].as_object().unwrap().is_empty());
     }
 
     #[test]

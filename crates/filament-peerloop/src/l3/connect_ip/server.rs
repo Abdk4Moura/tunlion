@@ -34,6 +34,8 @@ pub trait Host: Send + Sync + 'static {
     fn reach(&self, client: &ClientKey) -> Option<Vec<Prefix>>;
     /// The address this device answers on, advertised to the client as its own.
     fn own_addr(&self) -> IpAddr;
+    /// The name the owner enrolled the client under: what the clients list shows.
+    fn name(&self, client: &ClientKey) -> String;
     /// The address the client is assigned (derived from its key).
     fn assigned(&self, client: &ClientKey) -> IpAddr;
     /// Counts of access facts changing: the session asks `reach` again on each change, and ends when
@@ -41,7 +43,7 @@ pub trait Host: Send + Sync + 'static {
     fn changes(&self) -> watch::Receiver<u64>;
     /// Put the client on the L3 plane as a peer: route its address to `link`, and let the gate
     /// admit its packets (with the client's key as the peer's device key).
-    async fn attach(&self, pid: &str, client: &ClientKey, assigned: IpAddr, link: Arc<dyn Transport>);
+    async fn attach(&self, pid: &str, client: &ClientKey, name: &str, assigned: IpAddr, link: Arc<dyn Transport>);
     /// Take it off again.
     async fn detach(&self, pid: &str);
 }
@@ -196,7 +198,7 @@ async fn session(
         dropped: AtomicU64::new(0),
     });
     let pid = pid_of(&key);
-    host.attach(&pid, &key, assigned, link.clone()).await;
+    host.attach(&pid, &key, &host.name(&key), assigned, link.clone()).await;
 
     // Datagrams from the client: context 0 is an IP packet and goes to the pump, which asks the gate.
     let link2 = link.clone();
@@ -292,13 +294,16 @@ mod tests {
         fn own_addr(&self) -> IpAddr {
             "fd00::1".parse().unwrap()
         }
+        fn name(&self, _: &ClientKey) -> String {
+            "laptop".into()
+        }
         fn assigned(&self, _: &ClientKey) -> IpAddr {
             "fd00::2".parse().unwrap()
         }
         fn changes(&self) -> watch::Receiver<u64> {
             self.tx.subscribe()
         }
-        async fn attach(&self, _: &str, _: &ClientKey, _: IpAddr, link: Arc<dyn Transport>) {
+        async fn attach(&self, _: &str, _: &ClientKey, _: &str, _: IpAddr, link: Arc<dyn Transport>) {
             *self.link.lock().await = Some(link);
             self.attached.notify_one();
         }

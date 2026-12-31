@@ -389,6 +389,17 @@ impl Gate {
         self.changed.send_modify(|n| *n += 1);
     }
 
+    /// The name the owner enrolled this client under, or its key's first bytes when the store has none.
+    #[cfg(feature = "connect-ip")]
+    pub fn client_name(&self, key: &[u8; 32]) -> String {
+        let st = self.lock();
+        st.host
+            .store
+            .as_ref()
+            .and_then(|s| access_store::client_name(s, key))
+            .unwrap_or_else(|| key[..4].iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// Told on every `refresh`.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
