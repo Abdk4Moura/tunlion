@@ -1087,7 +1087,7 @@ which every device link pays too. It was not profiled here.
 Three findings from the change, about the product and the earlier numbers, not the bench:
 
 0. *The earlier "about 2 % of server CPU" for the filter is wrong for the product.* See the correction in
-   section 16. The gate is about a fifth of the 3 µs per packet. Whether it matters for throughput is for
+   14.7. The gate is about a fifth of the 3 µs per packet. Whether it matters for throughput is for
    the repeated netns and TUN runs to say.
 
 1. *A removed client still pings this device until its link is detached.* `filter::check` lets any attached
