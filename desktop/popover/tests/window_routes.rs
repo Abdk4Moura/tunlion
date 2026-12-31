@@ -105,7 +105,7 @@ impl Fake {
         let mut devices = v["devices"].clone();
         for d in devices.pointer_mut("/data/devices").and_then(serde_json::Value::as_array_mut).unwrap() {
             if d["name"] == "studio" {
-                d["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
+                d["routes"] = serde_json::json!([{"cidr": "192.168.1.0/24", "exit": false}, {"cidr": "0.0.0.0/0", "exit": true}]);
                 d["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
                 d["forwards"] = serde_json::Value::Bool(true);
             }
@@ -157,22 +157,22 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     watch_workers();
     let fake = Fake::new();
 
-    // (a) The router's own page: each prefix says what it can reach, with
-    // Share with…; the exit prefix is marked as one.
+    // (a) The router's own page: each network it is on, then its exit
+    // node, each with Grant access…; the exit is marked as one.
     fake.arm("signed");
     let ui = page("R/routes");
     let g = ui.global::<pop::Access>();
     assert_eq!(g.get_dev_name().as_str(), "studio");
     let rows: Vec<_> = g.get_dev_routes().iter().collect();
     let lines: Vec<(&str, bool)> = rows.iter().map(|r| (r.words.as_str(), r.exit)).collect();
-    assert_eq!(lines, [("can reach 192.168.1.0/24", false), ("can be an exit node (all internet traffic)", true)]);
+    assert_eq!(lines, [("192.168.1.0/24 (eth0)", false), ("10.20.0.0/16 (eth1)", false), ("Exit node", true)]);
     assert_eq!(g.get_dev_uses().row_count(), 0, "a router is not offered its own network, and dvps does not forward");
     assert!(buttons(&ui, "Use studio as exit node").is_empty());
     assert!(buttons(&ui, "Use dvps as exit node").is_empty());
 
     // Share with… opens the composer (on the Rules page) with the route verb
     // and studio as where, who left for the owner, its picker open.
-    btn(&ui, "Share studio's 192.168.1.0/24 with…").invoke_accessible_default_action();
+    btn(&ui, "Grant access to studio's 192.168.1.0/24…").invoke_accessible_default_action();
     assert!(g.get_composing());
     assert_eq!(ui.get_sel().as_str(), "rules");
     assert_eq!(g.get_verb_word().as_str(), "route 192.168.1.0/24");
@@ -202,7 +202,7 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     fake.arm("denied");
     let ui = page("R/routes");
     let g = ui.global::<pop::Access>();
-    btn(&ui, "Share studio as an exit node with…").invoke_accessible_default_action();
+    btn(&ui, "Grant a device studio as exit node…").invoke_accessible_default_action();
     assert_eq!(g.get_verb_word().as_str(), "send all internet traffic (exit node)");
     assert!(g.get_exit_line().contains("exit node"), "{}", g.get_exit_line());
     assert!(g.get_exit_line().contains("all internet traffic"), "{}", g.get_exit_line());
@@ -280,6 +280,6 @@ fn a_router_shares_its_prefixes_through_the_one_composer() {
     assert_eq!(g.get_dev_name().as_str(), "studio");
     assert_eq!(g.get_dev_routes().row_count(), 0);
     assert_eq!(g.get_dev_uses().row_count(), 0);
-    assert!(buttons(&ui, "Share studio's 192.168.1.0/24 with…").is_empty());
+    assert!(buttons(&ui, "Grant access to studio's 192.168.1.0/24…").is_empty());
     assert!(ElementHandle::find_by_accessible_label(&ui, "Networks studio carries").next().is_none());
 }

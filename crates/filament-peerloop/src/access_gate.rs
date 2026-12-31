@@ -838,6 +838,13 @@ pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
     norm.parse().ok()
 }
 
+/// The exit rule ([`Prefix::is_exit`]) on a prefix written as text: what the
+/// daemon's and the CLI's JSON carry as `exit` beside each prefix, so no
+/// client decides it from the string. Not a prefix: not an exit.
+pub fn is_exit_cidr(cidr: &str) -> bool {
+    parse_prefix(cidr).is_some_and(|p| p.is_exit())
+}
+
 /// The prefixes live owner grants name this device the router for
 /// ([`tunlion_access::Engine::route_prefixes_on`]): what it may serve, with
 /// its own networks deciding the rest (`mesh::route::served_prefixes`).
@@ -1244,6 +1251,14 @@ pub fn held_until_in_dir(
         return None;
     }
     let ps = PersistentAccessStore::open_shared(config_dir).ok()?;
+    held_until_in(&ps, self_key, subject, verb, clock_now)
+}
+
+/// [`held_until_in_dir`] from a store already open: what `subject` holds on
+/// this device for `verb` now, as the engine answers it (the earliest end
+/// applies). `None` when nothing allows it, `Some(None)` with no end. Pure
+/// over the opened store.
+pub fn held_until_in(ps: &PersistentAccessStore, self_key: DeviceKey, subject: DeviceKey, verb: Verb, clock_now: u64) -> Option<Option<u64>> {
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
 }

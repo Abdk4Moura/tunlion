@@ -36,8 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
     answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
-    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom, Asked,
-    AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
+    approve_with as request_approve_with, decline_with as request_decline_with, one_touch_order, route as request_route, state as request_state,
+    target_ui as request_target_ui, AnswerFrom, ApproveWith, Asked, AskerKind, AtHand, CredKind as AtHandKind, HeldAnswer,
+    HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
 use tunlion_access::{
     Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
@@ -1871,23 +1872,7 @@ pub fn owner_given_names(
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
-        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
-        _ => None,
-    });
-    // A rename the owner confirmed from the pending queue is signed inside a
-    // batch, like an Enrol is.
-    let batched_renames = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
-        Object::Batch { items } => items
-            .iter()
-            .filter_map(|i| match &i.object {
-                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    });
-    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect());
+    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), device_renames(store));
     owned_key_names(&mut names, owned, &removed);
     release_removed_names(&mut names, &removed);
     names
@@ -1921,6 +1906,41 @@ pub fn owned_key_names(names: &mut BTreeMap<DeviceKey, String>, mut owned: Vec<(
             names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(k, v)| (*k, v.clone())).collect();
         names.insert(d, unique_device_name(&taken, &d, &want));
     }
+}
+
+/// Every `Rename` the store holds, (hash, device, name, at): the top-level
+/// ones and those the owner confirmed from the pending queue, signed inside a
+/// batch like an Enrol is. Pure.
+fn device_renames(store: &Store) -> Vec<(Hash, DeviceKey, String, u64)> {
+    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
+        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+        _ => None,
+    });
+    let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    renames.chain(batched).collect()
+}
+
+/// THE `at` of a new `Rename` of `device`: the clock, but past every rename
+/// of it the store holds. [`given_names`] keeps the newest `at` and breaks a
+/// tie by hash, so a rename signed in the same second as one before it would
+/// lose to it half the time, and every device would keep the older name. A
+/// rename the signer has heard of is always older than the one it signs.
+/// Pure.
+pub fn next_rename_at(store: &Store, device: &DeviceKey, clock_now: u64) -> u64 {
+    device_renames(store)
+        .into_iter()
+        .filter(|r| r.1 == *device)
+        .map(|r| r.3.saturating_add(1))
+        .fold(clock_now, u64::max)
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -2211,6 +2231,13 @@ pub struct RequestRow {
     pub target_owner_enrolled: bool,
     /// A live owner-device key of the target's owner is held on this device.
     pub owner_key_here: bool,
+    /// How this device may approve it (`requests::approve_with` over
+    /// `target_is_here` and `target_owner_enrolled`); `None`: it cannot. The
+    /// one answer every client renders: none re-decides it from the verb.
+    pub approve_with: Option<ApproveWith>,
+    /// How this device may decline it (`requests::decline_with`, the same
+    /// two facts); `None`: it cannot.
+    pub decline_with: Option<ApproveWith>,
     /// This device signed the request: the asker's side.
     pub mine: bool,
     /// The asker already holds this verb on the target until then
@@ -2265,6 +2292,12 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                 answered_on: answered_on(&state, &signed.origins, local_device),
                 target_is_here: r.target == *local_device,
                 target_owner_enrolled: engine.owner_enrolled(&r.held.target),
+                approve_with: request_approve_with(
+                    r.held.verb,
+                    r.target == *local_device,
+                    engine.owner_enrolled(&r.held.target),
+                ),
+                decline_with: request_decline_with(r.target == *local_device, engine.owner_enrolled(&r.held.target)),
                 owner_key_here: engine.owner_enrolled(&r.held.target)
                     && owner_key_held_here(store, &engine, local_device),
                 mine: r.held.asker == local_id,
@@ -2295,6 +2328,60 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
         .collect();
     rows.sort_by(|a, b| (a.held.at, a.hash).cmp(&(b.held.at, b.hash)));
     rows
+}
+
+/// The rows `tunlion requests` and the phone list here (the listing rule,
+/// docs/requests-contract.md section 4): every request whose target is this
+/// device or one of the owner's devices (the owner answers from anywhere)
+/// while it is pending; and every request this device asked (`mine`, its
+/// waiting line) until `expires_at + SKEW` in any status, and for as long as
+/// it is accepted. Pure over the rows.
+pub fn listed_requests(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
+    let skew = tunlion_access::requests::SKEW.max(0) as u64;
+    rows.into_iter()
+        .filter(|r| {
+            if r.mine {
+                matches!(r.state, RequestState::Accepted { .. }) || now <= r.expires_at.saturating_add(skew)
+            } else {
+                r.state == RequestState::Pending && (r.target_is_here || r.target_owner_enrolled)
+            }
+        })
+        .collect()
+}
+
+/// The owner credentials at hand on `local_device` that sign an approval of
+/// `row`, in `requests::one_touch_order`: the owner key held here
+/// (`CredKind::Primary`, from `row.owner_key_here`) first, then each passkey
+/// kind in `passkeys_here` (what the platform offers here: Touch ID, a
+/// security key). Empty unless `row.approve_with` is owner proof; an exit
+/// never takes the rank-1 key. The `proofs` of `requests --json`. Pure.
+pub fn approval_order(row: &RequestRow, local_device: &DeviceKey, passkeys_here: usize) -> Vec<AtHandKind> {
+    if !matches!(row.approve_with, Some(ApproveWith::OwnerProof { .. })) {
+        return Vec::new();
+    }
+    // One person: this mesh's owner, whose credentials these are and who
+    // owns the (owner-enrolled) target.
+    const OWNER: &str = "owner";
+    let mut at_hand: Vec<AtHand> = Vec::new();
+    if row.owner_key_here {
+        at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Primary });
+    }
+    if passkeys_here > 0 {
+        at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Passkey });
+    }
+    let here = device_id(local_device);
+    let primary = row.owner_primary.map(|d| device_id(&d));
+    let order = one_touch_order(&RouteQuery {
+        at_hand: &at_hand,
+        asker: &here,
+        target: &row.held.target,
+        target_owner: OWNER,
+        owner_primary: primary.as_deref(),
+        target_ui: request_target_ui(&row.held.target),
+        lockdown: matches!(row.route, Route::Refused(_)),
+        verb: row.held.verb,
+    });
+    order.into_iter().map(|c| c.kind).collect()
 }
 
 /// This mesh's owner's primary device: the device that holds the live
@@ -7251,6 +7338,48 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// A rename signed after another holds on every device, even in the same
+    /// second and whatever order the two hashes fall in. The owner renamed
+    /// dev-c to dev-c-r1 and then to dev-c-r2 within one second; both were
+    /// dated that second and the tie went by hash, so every device, the owner
+    /// included, kept dev-c-r1 (mesh-matrix fuzz, netns/root seed 1061).
+    #[test]
+    fn a_rename_signed_after_another_holds_within_one_second() {
+        let dir = TempDir::new("rename-same-second");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, c) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: srv, until: None, name: Some("srv".into()) },
+            Object::Enrol { device: c, until: None, name: Some("dev-c".into()) },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let rename = |ps: &PersistentAccessStore, want: &str| {
+            crate::owner_plan::rename_object(ps.store(), &BTreeMap::new(), c, want, 100).unwrap()
+        };
+        let at = |o: &Object| match o {
+            Object::Rename { at, .. } => *at,
+            _ => unreachable!("rename_object makes a Rename"),
+        };
+        let first = rename(&ps, "dev-c-r1");
+        ps.insert_signed(&sign_phrase(&phrase, first.clone())).unwrap();
+        let second = rename(&ps, "dev-c-r2");
+        for (h1, h2) in [([1u8; 32], [2u8; 32]), ([2u8; 32], [1u8; 32])] {
+            let renames = vec![(h1, c, "dev-c-r1".to_string(), at(&first)), (h2, c, "dev-c-r2".to_string(), at(&second))];
+            let got = given_names(&[c], Vec::new(), renames);
+            assert_eq!(got.get(&c).map(String::as_str), Some("dev-c-r2"), "the later rename holds, hashes {h1:?} {h2:?}");
+        }
+        ps.insert_signed(&sign_phrase(&phrase, second)).unwrap();
+        let names = owner_given_names(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert_eq!(names.get(&c).map(String::as_str), Some("dev-c-r2"));
     }
 
     /// A passkey signature with a touch alone (no user verification) is
@@ -12325,12 +12454,12 @@ mod tests {
             ps.insert_signed(s).unwrap();
         }
         let now = at + 30;
-        // The asker's engine: whether the router's route grant counts, and
-        // at which owner rank.
+        // The asker's engine: the owner rank behind the router's route
+        // grant (0: it does not count).
         let route_on = |ps: &PersistentAccessStore, router: &DeviceKey, p: AccessPrefix| {
             let b = ps.bridge(Some(&asker), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
             let e = Engine::new(&b.objects, &b.local, &b.world, now as i64);
-            (e.route_prefix_allowed(&device_id(router), &device_id(&asker), p), e.route_prefix_rank(&device_id(router), &device_id(&asker), p))
+            e.route_prefix_rank(&device_id(router), &device_id(&asker), p)
         };
         let subnet = AccessPrefix::new("192.168.1.0".parse().unwrap(), 24).unwrap();
         let everything = AccessPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap();
@@ -12338,8 +12467,8 @@ mod tests {
         assert_eq!(row_of(&rows, subnet_req.hash()).state, RequestState::Pending, "the router's key approved its own network");
         assert_eq!(row_of(&rows, exit_req.hash()).state, RequestState::Pending, "a rank-1 key or the router approved the exit");
         assert_eq!(row_of(&rows, exit_req.hash()).held.verb.word(), "exit");
-        assert_eq!(route_on(&ps, &router, subnet), (false, 0), "an uncounted answer is a grant");
-        assert_eq!(route_on(&ps, &exit, everything), (false, 0), "an uncounted answer is a grant");
+        assert_eq!(route_on(&ps, &router, subnet), 0, "an uncounted answer is a grant");
+        assert_eq!(route_on(&ps, &exit, everything), 0, "an uncounted answer is a grant");
 
         // The rank-1 owner key approves the subnet: the grant counts, at rank 1.
         let subnet_by_rank1 = sign_ed(&key_kp, answer(&subnet_req, &subnet_grant));
@@ -12356,8 +12485,8 @@ mod tests {
             row_of(&rows, exit_req.hash()).state,
             RequestState::Accepted { answer: hash_id(&exit_by_phrase.hash()), until: (at + 3600) as i64 }
         );
-        assert_eq!(route_on(&ps, &router, subnet), (true, 1));
-        assert_eq!(route_on(&ps, &exit, everything), (true, 3));
+        assert_eq!(route_on(&ps, &router, subnet), 1);
+        assert_eq!(route_on(&ps, &exit, everything), 3);
         let named: Vec<Hash> = grant_rows(ps.store(), Some(&asker), ps.local_state(), now).iter().map(|g| g.name).collect();
         for (h, what) in [(by_router.hash(), "the router's own"), (by_exit_key.hash(), "the exit's own"), (exit_by_rank1.hash(), "the rank-1 exit")] {
             assert!(!named.contains(&h), "{what} answer is a grant: {named:?}");

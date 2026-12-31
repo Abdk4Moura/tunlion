@@ -372,7 +372,11 @@ impl RecvLoop<'_> {
                                     "key": hex::encode(c.via),
                                     "advertised": c.advertised,
                                     "installed": c.last.accepted,
-                                    "networks": c.facts.to_json()["networks"],
+                                    // Each network with the core's exit rule
+                                    // on it: clients read `exit`, never the text.
+                                    "networks": c.facts.networks.iter().map(|n| json!({
+                                        "cidr": n.cidr, "iface": n.iface, "exit": crate::access_gate::is_exit_cidr(&n.cidr),
+                                    })).collect::<Vec<_>>(),
                                     "forwards": c.facts.forwards,
                                 })
                             })

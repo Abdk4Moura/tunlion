@@ -28,9 +28,6 @@ pub struct FleetService {
     overlay: OverlayKey,
     announce_seq_path: PathBuf,
     display_name: String,
-    /// The advertised prefixes this instance wants in its fleet hello. The CLI
-    /// adapter resolves its settings/config once; Core supplies its own list.
-    routes: Vec<String>,
 }
 
 impl FleetService {
@@ -39,27 +36,8 @@ impl FleetService {
         overlay: OverlayKey,
         announce_seq_path: impl Into<PathBuf>,
         display_name: impl Into<String>,
-        routes: Vec<String>,
     ) -> Self {
-        Self {
-            store,
-            overlay,
-            announce_seq_path: announce_seq_path.into(),
-            display_name: display_name.into(),
-            routes,
-        }
-    }
-
-    /// A copy of this service with a different explicit route set. The CLI
-    /// adapter calls this with its current config; Core passes its own list.
-    pub fn with_routes(&self, routes: Vec<String>) -> Self {
-        Self {
-            store: self.store.clone(),
-            overlay: self.overlay.clone(),
-            announce_seq_path: self.announce_seq_path.clone(),
-            display_name: self.display_name.clone(),
-            routes,
-        }
+        Self { store, overlay, announce_seq_path: announce_seq_path.into(), display_name: display_name.into() }
     }
 
     pub fn store(&self) -> &DeviceStore {
@@ -68,10 +46,6 @@ impl FleetService {
 
     pub fn announce_seq_path(&self) -> &Path {
         &self.announce_seq_path
-    }
-
-    pub fn routes(&self) -> &[String] {
-        &self.routes
     }
 
     pub fn rv(&self) -> Option<String> {
@@ -118,11 +92,9 @@ impl FleetService {
     pub fn make_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
         let id = self.overlay.identity()?;
         let seq = filament_overlay::announce_seq_for_path(&self.announce_seq_path).next();
-        let announce = if self.routes.is_empty() {
-            id.announce(seq, cb)
-        } else {
-            id.announce_with_routes(seq, cb, self.routes.clone())
-        };
+        // The hello carries the address only: routes ride the overlay's own
+        // announce (`L3::set_served`).
+        let announce = id.announce(seq, cb);
         let cert = local_device_cert(&self.store, &self.overlay, &self.display_name);
         Ok(filament_fleet::build_hello(&announce, cert.as_ref(), name))
     }
@@ -158,7 +130,6 @@ mod tests {
             OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)),
             root.join("overlay.announce-seq"),
             "test-device",
-            Vec::new(),
         )
     }
 
@@ -222,7 +193,6 @@ mod tests {
             OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE)),
             root.join("overlay.announce-seq"),
             "test-device",
-            Vec::new(),
         );
         assert_eq!(service.owner_pub(), Some(dev_pub));
         let _ = std::fs::remove_dir_all(&root);
@@ -248,14 +218,13 @@ mod tests {
             overlay,
             root.join("overlay.announce-seq"),
             "test-device",
-            Vec::new(),
         );
         assert_eq!(service.owner_pub(), Some(user.public_key().as_ref().try_into().unwrap()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn make_hello_binds_the_route_set_to_the_link_channel() {
+    fn make_hello_binds_the_announce_to_the_link_channel() {
         let root = temp("hello");
         let overlay = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         let overlay_pub = overlay.public_key_bytes().unwrap();
@@ -269,24 +238,16 @@ mod tests {
                 "cert": cert.to_json(),
             }))
             .unwrap();
-        let routes = vec!["10.0.0.0/8".to_string(), "fd00::/64".to_string()];
-        let service = FleetService::new(
-            store,
-            overlay,
-            root.join("overlay.announce-seq"),
-            "test-device",
-            routes.clone(),
-        );
+        let service = FleetService::new(store, overlay, root.join("overlay.announce-seq"), "test-device");
         let cb = b"this-link";
         let hello = service.make_hello(cb, "test-device").unwrap();
         assert_eq!(hello["cert"]["devicePub"], hex::encode(overlay_pub));
         let announce = filament_overlay::Announce::from_json(&hello["announce"]).unwrap();
         assert_eq!(announce.pubkey, overlay_pub);
         assert!(announce.verify(cb).is_ok());
-        assert_eq!(announce.verify_routes(cb), routes);
+        assert!(announce.verify_routes(cb).is_empty(), "a hello carries no routes");
         // A capture from this link cannot be replayed onto another.
         assert!(announce.verify(b"another-link").is_err());
-        assert!(announce.verify_routes(b"another-link").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

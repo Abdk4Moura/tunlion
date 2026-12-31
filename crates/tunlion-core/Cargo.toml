@@ -55,6 +55,8 @@ filament-transport = { package = "tunlion-transport", path = "../filament-transp
 filament-signal = { package = "tunlion-signal", path = "../filament-signal", version = "0.1.0" }
 async-trait = "0.1.89"
 serde_json = "1.0.150"
+# The derive the shared cli/src/api_types.rs (lengths) needs.
+serde = { version = "1", features = ["derive"] }
 hex = "0.4"
 anyhow = "1.0.102"
 thiserror = "2.0.21"

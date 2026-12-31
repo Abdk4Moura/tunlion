@@ -37,9 +37,10 @@ The app talks to tunlion only by running the CLI: `status --json`,
 approve|deny`, `set`, `grant`, `revoke`, `add --via code --json`, `join`,
 `devices rename`).
 
-It links no tunlion crate. The one shared source file is
-`cli/src/api_types.rs`, the JSON lines' wire types, which `desktop/common` includes
-by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
+It links no tunlion crate. The shared source files are `cli/src/api_types.rs`
+(the JSON lines' wire types), `cli/src/let_in.rs` (the Let someone in plans) and
+`cli/src/request_words.rs` (a request's words), which `desktop/common` includes by
+`#[path]`. `scripts/check-deps.py` lists them and enforces that boundary in CI.
 
 ### The daemon
 

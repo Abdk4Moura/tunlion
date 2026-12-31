@@ -1308,7 +1308,7 @@ impl RecvLoop<'_> {
         let networks = tunlion_lan::iface::lan_networks(&filament_transport::lan::interfaces());
         let on: Vec<tunlion_access::Prefix> =
             networks.iter().filter_map(|(c, _)| crate::access_gate::parse_prefix(c)).collect();
-        let forwards = cfg!(target_os = "linux") && !l3.is_userspace();
+        let forwards = crate::mesh::route::can_forward(l3.is_userspace());
         let routes = crate::mesh::route::served_prefixes(&granted, &on, forwards);
         if !granted.is_empty() && !forwards && !self.mesh.l3_serve.said_cannot {
             self.mesh.l3_serve.said_cannot = true;

@@ -474,42 +474,16 @@ fn control(s: &Setting, peer: Option<&str>, value: &str) -> Result<Edited> {
     run_checklist(Checklist::new(&saved, offered, ordered, hard))
 }
 
-/// The exit node's rows: each router the daemon installed an exit route
-/// through (the one in use marked), a router the setting names that is not
-/// granted now, then None. Returns (label, value to store) and the row the
-/// current setting points at: its router, None for `none`, the router in use
-/// when unset. Pure.
-pub(crate) fn exit_rows(allowed: &[String], in_use: Option<&str>, value: &str) -> (Vec<(String, String)>, usize) {
-    let mut rows: Vec<(String, String)> = allowed
-        .iter()
-        .map(|r| (if in_use == Some(r.as_str()) { format!("{r} \u{b7} in use") } else { r.clone() }, r.clone()))
-        .collect();
-    let named = value.trim();
-    let named = if named.eq_ignore_ascii_case("granted") { "" } else { named };
-    if !named.is_empty() && !named.eq_ignore_ascii_case("none") && !allowed.iter().any(|r| r == named) {
-        rows.push((format!("{named} \u{b7} not granted as an exit node now"), named.to_string()));
-    }
-    rows.push(("None \u{b7} internet traffic goes direct".to_string(), "none".to_string()));
-    let initial = if named.eq_ignore_ascii_case("none") {
-        rows.len() - 1
-    } else if named.is_empty() {
-        in_use.and_then(|u| rows.iter().position(|(_, v)| v == u)).unwrap_or(rows.len() - 1)
-    } else {
-        rows.iter().position(|(_, v)| v == named).unwrap_or(0)
-    };
-    (rows, initial)
-}
-
 /// The `exit-node` control: the exit nodes the owner granted this device, as
 /// the running daemon holds them, and None.
 async fn exit_control(value: &str) -> Result<Edited> {
     let l3 = crate::l3_state::current().await;
     let allowed: Vec<String> = l3["exits"]["allowed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-    let (rows, initial) = exit_rows(&allowed, l3["exits"]["inUse"].as_str(), value);
-    let labels: Vec<String> = rows.iter().map(|(l, _)| l.clone()).collect();
-    Ok(match codeentry::pick_opts("", &labels, PickOpts { collapse: Some(Collapse::Erase), initial, ..Default::default() })? {
-        Picked::Item(i) if rows[i].1 == value => Edited::Unchanged,
-        Picked::Item(i) => Edited::Value(rows[i].1.clone(), false),
+    let c = crate::api_types::exit_choices(&allowed, l3["exits"]["inUse"].as_str(), value);
+    let labels: Vec<String> = c.rows.iter().map(|(_, l)| l.clone()).collect();
+    Ok(match codeentry::pick_opts("", &labels, PickOpts { collapse: Some(Collapse::Erase), initial: c.picked, ..Default::default() })? {
+        Picked::Item(i) if c.rows[i].0 == value => Edited::Unchanged,
+        Picked::Item(i) => Edited::Value(c.rows[i].0.clone(), false),
         Picked::Interrupted => Edited::Interrupted,
         _ => Edited::Back,
     })
@@ -917,23 +891,6 @@ mod tests {
         let settle = settings::find("gate.settle_ms").unwrap();
         assert_eq!(judge_line(settle, "1500", "2000").0, Tone::Ok);
         assert_eq!(judge_line(settle, "soon", "2000").0, Tone::Warn);
-    }
-
-    #[test]
-    fn the_exit_node_rows_are_the_granted_routers_and_none() {
-        let allowed = vec!["nas".to_string(), "studio".to_string()];
-        let (rows, at) = exit_rows(&allowed, Some("studio"), "");
-        let labels: Vec<&str> = rows.iter().map(|(l, _)| l.as_str()).collect();
-        assert_eq!(labels, vec!["nas", "studio \u{b7} in use", "None \u{b7} internet traffic goes direct"]);
-        assert_eq!(rows[at].1, "studio", "unset points at the router in use");
-        assert_eq!(exit_rows(&allowed, Some("studio"), "granted").1, at, "granted is unset");
-        let (rows, at) = exit_rows(&allowed, None, "none");
-        assert_eq!(rows[at].1, "none");
-        let (rows, at) = exit_rows(&["studio".to_string()], None, "desk");
-        assert_eq!(rows[at].0, "desk \u{b7} not granted as an exit node now", "a named router is kept, said as it is");
-        let (rows, at) = exit_rows(&[], None, "");
-        assert_eq!((rows.len(), at), (1, 0), "nothing granted: only None");
-        assert!(rows.iter().all(|(l, _)| !l.contains('\u{2014}')));
     }
 
     #[test]

@@ -89,11 +89,6 @@ pub struct RouteFacts<'a> {
     pub connected: &'a [Prefix],
 }
 
-/// Is this prefix a default route, the one an exit node offers?
-pub fn is_exit(p: &Prefix) -> bool {
-    p.len == 0
-}
-
 /// Do two prefixes share any address? Family-aware.
 pub fn overlaps(a: &Prefix, b: &Prefix) -> bool {
     a.contains(b.addr) || b.contains(a.addr)
@@ -106,8 +101,8 @@ pub fn decide_route(cidr: &str, facts: &RouteFacts<'_>) -> Result<Prefix, RouteR
     if facts.rank == 0 {
         return Err(RouteRefusal::NotGranted);
     }
-    if is_exit(&p) {
-        if facts.rank < 2 {
+    if p.is_exit() {
+        if facts.rank < tunlion_access::net::EXIT_MIN_RANK {
             return Err(RouteRefusal::ExitBelowRank2 { rank: facts.rank });
         }
         return Ok(p);
@@ -126,6 +121,14 @@ pub fn on_network(p: &Prefix, networks: &[Prefix]) -> bool {
     networks.iter().any(|n| n.len <= p.len && n.contains(p.addr))
 }
 
+/// Can this device forward for peers: Linux, with the kernel TUN (a
+/// userspace overlay has no kernel route to forward from; macOS and Windows
+/// forwarding is not built). The one answer the serve decision, the facts a
+/// device announces and the CLI's own pick list read. Pure.
+pub fn can_forward(userspace: bool) -> bool {
+    cfg!(target_os = "linux") && !userspace
+}
+
 /// THE router's decision: which prefixes this device serves (forwards for
 /// peers, and advertises, so receivers judge them with [`decide_route`]).
 /// `granted`: the prefixes live owner-signed route grants name this device
@@ -139,7 +142,7 @@ pub fn served_prefixes(granted: &[Prefix], networks: &[Prefix], forwards: bool) 
         return Vec::new();
     }
     let mut out: Vec<String> =
-        granted.iter().filter(|p| is_exit(p) || on_network(p, networks)).map(|p| p.to_string()).collect();
+        granted.iter().filter(|p| p.is_exit() || on_network(p, networks)).map(|p| p.to_string()).collect();
     out.sort();
     out.dedup();
     out
@@ -163,9 +166,10 @@ pub struct Exits {
 }
 
 /// Which exit node this device wants (the `exit-node` setting).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExitPref {
     /// Unset: the router an exit grant names is in use.
+    #[default]
     Granted,
     /// `none`: no exit node, whatever is granted.
     Off,
@@ -174,6 +178,15 @@ pub enum ExitPref {
 }
 
 impl ExitPref {
+    /// The value [`ExitPref::parse`] reads back as `self`.
+    pub fn value(&self) -> String {
+        match self {
+            ExitPref::Granted => "granted".into(),
+            ExitPref::Off => "none".into(),
+            ExitPref::Router(r) => r.clone(),
+        }
+    }
+
     /// The setting's value: `granted` (the default), unset or empty is
     /// [`ExitPref::Granted`], `none`
     /// is [`ExitPref::Off`], anything else names a router. Pure.

@@ -441,6 +441,46 @@ class OwnerCredentials(unittest.TestCase):
         self.assertEqual([b["what"] for b in bad], ["reset_says a"])
 
 
+class CredentialNoOtherStoreHolds(unittest.TestCase):
+    """mesh-matrix fuzz, user lane, seed 2180 (8859366a), minimal: setup b,
+    owned_join a, partition a, owner_add a, reset_device a, heal. The model
+    expected b's `owner list` to say 3/3 live (the phrase, b's, and a's left
+    live by the reset); the real mesh said 2/2. The model was wrong: a signed
+    its cred_add while cut off, so a's store was the only one that held it,
+    and the reset wiped that store (key and record both). `owner list` counts
+    the credentials its own store holds (collect_credentials: every Genesis
+    and CredAdd in it), and no link can ever carry a's: b never lists it,
+    live or cut, and the owner has nothing to remove. The same holds for a
+    removal: a credential only the removed device holds never reaches a
+    store that refuses that device's links, so nothing lists it as cut."""
+
+    def run_(self, *steps):
+        s = m.initial(["a", "b", "c"])
+        for name, args in steps:
+            s = m.apply(s, name, args)
+        return s
+
+    CUT = [("setup", {"d": "b"}), ("owned_join", {"d": "a"}), ("partition", {"d": "a"}), ("owner_add", {"d": "a"})]
+
+    def test_a_reset_wipes_a_credential_no_other_store_holds(self):
+        s = self.run_(*self.CUT, ("reset_device", {"d": "a"}), ("heal", {}))
+        self.assertEqual(m.expect(s)["creds"], {"b": "2/2"}, "the phrase and b's")
+        self.assertNotIn(("remove_ghost", {"d": "a"}), m.enabled(s), "no store lists a credential to remove")
+        bad = oracle.compare(s, {"creds": {"b": "2/2"}})
+        self.assertEqual(bad, [])
+
+    def test_a_reset_leaves_a_credential_another_store_holds(self):
+        s = self.run_(*self.CUT, ("heal", {}), ("reset_device", {"d": "a"}))
+        self.assertEqual(m.expect(s)["creds"], {"b": "3/3"}, "b heard a's cred_add before the reset")
+        self.assertIn(("remove_ghost", {"d": "a"}), m.enabled(s))
+
+    def test_a_removal_cuts_no_credential_only_the_removed_device_holds(self):
+        s = self.run_(*self.CUT, ("remove", {"d": "a"}), ("heal", {}))
+        self.assertEqual(m.expect(s)["creds"], {"b": "2/2"}, "b never holds a's cred_add")
+        heard = self.run_(*self.CUT, ("heal", {}), ("remove", {"d": "a"}))
+        self.assertEqual(m.expect(heard)["creds"], {"b": "2/3"}, "b held it, so the removal cuts it")
+
+
 class RenameUnderPartition(unittest.TestCase):
     """fuzz minimal: setup b, group_join c, partition c, rename b. The model
     said c shows b as dev-b-r1 at once; c is cut off from b, which signed the

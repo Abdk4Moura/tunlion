@@ -505,6 +505,13 @@ pub(crate) fn known_devices() -> Vec<Known> {
     with_given_names(known, &given)
 }
 
+/// This device's name in the one device list ([`known_devices`]): the name the
+/// owner signed for it, else the name it goes by here. What another of the
+/// owner's devices lists it under, so a command to run there names it so.
+pub(crate) fn this_device_name() -> String {
+    known_devices().into_iter().find(|k| k.is_self).map_or_else(crate::display_name, |k| k.name)
+}
+
 /// A device the owner named goes by that name everywhere, even where a pairing
 /// record still holds the name it had when it paired: the signed name is the
 /// name, and requests still go under the record's name (`addr`). Pure.
@@ -629,6 +636,30 @@ pub(crate) fn refusal_note(name: &str, refused: Option<&crate::daemon_health::He
 pub(crate) fn daemon_refusal_note(name: &str) -> String {
     let warm = LINKS.get().and_then(|w| w.as_ref());
     refusal_note(name, crate::l2::refusal_of(warm, &DeviceAddr::new(name)).as_ref())
+}
+
+/// The name a printed command (`tunlion shell NAME`) calls the device that
+/// `address` (its key name, the address a request goes under) names: its
+/// listed `label` when that is one plain word and typing it resolves, exactly,
+/// to the same device; else `address`. This resolver decides, so a command a
+/// surface prints (`devices --json` `commandName`) resolves as printed. Pure.
+pub(crate) fn command_name_in(label: &str, address: &str, known: &[Known]) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let plain = !label.is_empty() && !label.starts_with('-') && label.chars().all(word);
+    match (resolve_known(label, known), resolve_known(address, known)) {
+        (Resolution::Exact(a), Resolution::Exact(b) | Resolution::Unique(b)) if plain && a == b => label.to_string(),
+        _ => address.to_string(),
+    }
+}
+
+/// [`command_name_in`] for every `devices --json` row, as `commandName`.
+pub(crate) fn set_command_names(rows: &mut [serde_json::Value], warm: Option<&serde_json::Value>) {
+    let known = known_labelled(warm);
+    for row in rows {
+        let Some(label) = row["name"].as_str().map(str::to_string) else { continue };
+        let address = row["keyName"].as_str().filter(|k| !k.is_empty()).unwrap_or(&label).to_string();
+        row["commandName"] = serde_json::json!(command_name_in(&label, &address, &known));
+    }
 }
 
 /// The one device list, labelled the way the listing labels it.
@@ -1365,6 +1396,30 @@ mod tests {
         let kn = known[0].addr.clone().unwrap();
         assert_eq!(named_for_display(&format!("link to '{kn}' died during exec"), &known), "link to 'laptop' died during exec");
         assert_eq!(named_for_display("nothing to change", &known), "nothing to change");
+    }
+
+    /// B2: a printed command names a device by its label only when this
+    /// resolver takes the label, exactly, to that device; else by its key
+    /// name. Two devices drawn alike, a label with a space, or a label that
+    /// is another device's name all print the key name.
+    #[test]
+    fn a_printed_command_names_what_the_resolver_resolves() {
+        let (a, b, c) = ([0x41; 32], [0x42; 32], [0x43; 32]);
+        let kn = |k: &[u8; 32]| filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name;
+        let known = addressed_by_key(vec![
+            Known { name: "dovm".into(), key: Some(a), addr: None, is_self: false },
+            Known { name: "my mac".into(), key: Some(b), addr: None, is_self: false },
+            Known { name: "pixel".into(), key: Some(c), addr: None, is_self: false },
+        ]);
+        assert_eq!(command_name_in("dovm", &kn(&a), &known), "dovm");
+        assert_eq!(command_name_in("my mac", &kn(&b), &known), kn(&b), "not one word");
+        assert_eq!(command_name_in("pixel", &kn(&a), &known), kn(&a), "the label is another device's name");
+        assert_eq!(command_name_in("DOVM", &kn(&a), &known), kn(&a), "only an exact name");
+        let twice = addressed_by_key(vec![
+            Known { name: "dovm".into(), key: Some(a), addr: None, is_self: false },
+            Known { name: "dovm".into(), key: Some(c), addr: None, is_self: false },
+        ]);
+        assert_eq!(command_name_in("dovm", &kn(&a), &twice), kn(&a), "two devices go by it");
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub fn ssh_proxy_command(
 /// forward, pty, exec, sync) receives THIS map: one SID namespace and one
 /// close/ack path per link, never a private mux.
 #[cfg(test)]
-mod peer_sid_tests;
+pub(crate) mod peer_sid_tests;
 
 pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 

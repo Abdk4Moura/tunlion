@@ -135,11 +135,6 @@ fn host_kernel_rights() -> KernelRights {
     KernelRights::Unavailable
 }
 
-/// The host's platform for callers that make the same decision with injected rights.
-pub const fn host_platform() -> OverlayPlatform {
-    OverlayPlatform::host()
-}
-
 /// Machine-readable health of this node's L3 packet endpoint.
 ///
 /// `state` is deliberately limited to three words so a script can gate on it:

@@ -434,6 +434,10 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 // never mints.
                 "identity": identity,
                 "role": role,
+                // This device can give owner proof now (an owner key here, or
+                // a phone to ask): without it a route for this device is
+                // asked of the owner (`grant` files the request).
+                "owner_proof_here": crate::grant_cmd::owner_proof_here_now(),
                 // This device's key (`key`, 64 hex) and the name others
                 // address it by when no petname is given (`keyName`), or
                 // null when the key cannot be read.
@@ -1080,14 +1084,12 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
         }
         Some(RequestsAction::Approve {
             id,
-            allow: _,
+            allow,
             duration,
-        }) if crate::signed_requests::is_signed_id(&id) && crate::signed_requests::find(&crate::signed_requests::rows_here(), &id).is_ok() => {
+        }) if crate::signed_requests::answers_signed(&id, allow.as_deref(), &crate::signed_requests::rows_here())? => {
             crate::signed_requests::approve(&id, duration.as_deref(), crate::exit_codes::json_mode(), yes).await?;
         }
-        Some(RequestsAction::Deny { id })
-            if crate::signed_requests::is_signed_id(&id) && crate::signed_requests::find(&crate::signed_requests::rows_here(), &id).is_ok() =>
-        {
+        Some(RequestsAction::Deny { id }) if crate::signed_requests::answers_signed(&id, None, &crate::signed_requests::rows_here())? => {
             crate::signed_requests::deny(&id, crate::exit_codes::json_mode(), yes).await?;
         }
         Some(RequestsAction::Approve {
@@ -1126,7 +1128,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
                 filament_peerloop::consent::Ask::For(s) => Some(now.saturating_add(s)),
                 filament_peerloop::consent::Ask::NoEnd => None,
             };
-            let why_window = window_reason(duration.is_some(), asked, window);
+            let why_window = (duration.is_some(), asked, window);
             // A revoked, forgotten or expired device cannot be let in by a
             // grant: the gate refuses it first. Approving used to exit 0 with
             // "ok ... can act as you" while every open was still refused.
@@ -1163,21 +1165,9 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
                     };
                     match (peer, cap, granted) {
                         (Some(peer), Some(cap), Some(granted_expires)) => {
-                            let expiry = match granted_expires {
-                                Some(t) => format_approval_expiry(t),
-                                None => "you revoke it (NO END)".to_string(),
-                            };
-                            ui::say(&format!(
-                                "{} {}",
-                                fleet_ui::requests::render_approve_success(&crate::device_names::DeviceAddr::new(peer), cap, &expiry),
-                                ui::paint(ui::Tone::Dim, &format!("({why_window})"))
-                            ));
-                            // The earliest end applies: an invitation's
-                            // deadline or an owner grant's end before this
-                            // one ends the access sooner. Say so.
                             let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
-                            if let Some(line) = clamped_line(&crate::device_names::DeviceAddr::new(peer), granted_expires, held) {
-                                ui::say(&format!("  {line}"));
+                            for line in approve_said(&crate::device_names::DeviceAddr::new(peer), cap, granted_expires, held, why_window) {
+                                ui::say(&line);
                             }
                         }
                         // The daemon said ok but the reply does not say what
@@ -1306,37 +1296,45 @@ pub(crate) fn approve_window(
     }
 }
 
-/// The line after an approval whose end an EARLIER end clamps (the
-/// earliest-end rule: the device's invitation deadline, or the end of the
-/// grant that backs the record), or None when the approval's own end holds.
-/// `granted`: the approval's end (None: no end); `held`: the end the gates
-/// now hold the capability to ([`crate::device_caps::existing_cap_end`]).
-/// Pure.
-pub(crate) fn clamped_line(peer: &crate::device_names::DeviceAddr, granted: Option<u64>, held: Option<Option<u64>>) -> Option<String> {
-    let Some(Some(t)) = held else { return None };
-    if granted.is_some_and(|g| g <= t) {
-        return None;
-    }
-    Some(format!(
-        "It ends earlier, at {}: {peer}'s access here ends then, and the earliest end applies.",
-        format_approval_expiry(t),
-        peer = peer.shown()
-    ))
+/// What a successful `requests approve` says: one sentence that leads with
+/// the end that applies, then the grant's own end when that differs
+/// ([`filament_peerloop::consent::access_end_words`]), then which window was
+/// picked and why. `granted`: the approval's end (None: no end); `held`: the
+/// engine's answer for the device now ([`crate::access_held_until`]). Pure.
+pub(crate) fn approve_said(
+    peer: &crate::device_names::DeviceAddr,
+    cap: &str,
+    granted: Option<u64>,
+    held: Option<Option<u64>>,
+    (typed, asked, window): (bool, Option<filament_peerloop::consent::Ask>, filament_peerloop::consent::Ask),
+) -> Vec<String> {
+    let clamped = filament_peerloop::consent::effective_end(granted, held) != granted;
+    vec![format!(
+        "{} {}",
+        fleet_ui::requests::render_approve_success(peer, cap, &filament_peerloop::consent::access_end_words(granted, held)),
+        ui::paint(ui::Tone::Dim, &format!("({})", window_reason(typed, asked, window, clamped)))
+    )]
 }
 
-/// The parenthetical after a successful approve: which window, and why. Pure.
+/// The parenthetical after a successful approve: which window, and why.
+/// `clamped`: an earlier end applies, and the sentence before it already
+/// named the grant's own window, so only the why is left. Pure.
 pub(crate) fn window_reason(
     typed: bool,
     asked: Option<filament_peerloop::consent::Ask>,
     window: filament_peerloop::consent::Ask,
+    clamped: bool,
 ) -> String {
-    let w = crate::ask_window::short(window);
-    if typed {
-        format!("{w}, as you chose with --for")
+    let why = if typed {
+        "as you chose with --for"
     } else if asked.is_some() {
-        format!("{w}, the window it asked for; --for changes it")
+        "the window it asked for; --for changes it"
     } else {
-        format!("{w}, the default; --for changes it")
+        "the default; --for changes it"
+    };
+    match clamped {
+        true => why.to_string(),
+        false => format!("{}, {why}", crate::ask_window::short(window)),
     }
 }
 
@@ -1779,16 +1777,61 @@ mod approve_window_tests {
         assert_eq!(approve_window(None, Some(Ask::For(3 * 86400)), NOW, false), Ok(ApprovePlan::Grant(Ask::For(3 * 86400))));
     }
 
+    /// What `requests approve` printed, plain, one string per line.
+    fn said(granted: Option<u64>, held: Option<Option<u64>>, window: Ask) -> Vec<String> {
+        let peer = crate::device_names::DeviceAddr::new("fancy-hummingbird");
+        super::approve_said(&peer, "shell", granted, held, (true, None, window))
+            .iter()
+            .map(|l| crate::ui::strip_ansi(l))
+            .collect()
+    }
+
+    /// The owner's case: `--for never` to a temporary device whose own
+    /// access here ends on 2027-01-01 16:02 UTC. The line used to say "until
+    /// you revoke it (NO END)" and then contradict itself on the next line.
     #[test]
-    fn an_end_clamped_by_an_earlier_one_says_so() {
-        use super::clamped_line;
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 3600), Some(Some(NOW + 3600))), None);
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 3600), Some(Some(NOW + 7200))), None);
-        let l = clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
-        assert!(l.contains("ends earlier") && l.contains("dvps's access here ends then"), "{l}");
-        assert!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), None, Some(None)), None);
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 60), None), None);
+    fn a_no_end_grant_to_a_temporary_device_leads_with_its_real_end() {
+        let standing = 1_798_819_320; // 2027-01-01 16:02 UTC
+        let l = said(None, Some(Some(standing)), Ask::NoEnd);
+        assert_eq!(l.len(), 1, "one sentence, no second line that contradicts it: {l:?}");
+        assert!(
+            l[0].contains(
+                "fancy-hummingbird can act as you through a shell (OWNER-EQUIVALENT) until 2027-01-01 16:02 UTC, \
+                 when its own access here ends. Your grant itself has no end."
+            ),
+            "{l:?}"
+        );
+        assert!(!l[0].contains("NO END") && !l[0].contains("revoke"), "{l:?}");
+        assert!(l[0].ends_with("(as you chose with --for)"), "{l:?}");
+    }
+
+    #[test]
+    fn a_timed_grant_shorter_than_the_standing_says_its_own_end() {
+        let end = NOW + 3600;
+        let l = said(Some(end), Some(Some(end)), Ask::For(3600));
+        assert_eq!(l.len(), 1, "{l:?}");
+        let at = crate::format_approval_expiry(end);
+        assert!(l[0].contains(&format!("can act as you through a shell (OWNER-EQUIVALENT) until {at}. (1h, as you chose with --for)")), "{l:?}");
+        assert!(!l[0].contains("grant itself"), "{l:?}");
+    }
+
+    #[test]
+    fn a_timed_grant_longer_than_the_standing_leads_with_the_standing() {
+        let (end, standing) = (NOW + 7 * 86400, NOW + 3600);
+        let l = said(Some(end), Some(Some(standing)), Ask::For(7 * 86400));
+        assert_eq!(l.len(), 1, "{l:?}");
+        let (at, own) = (crate::format_approval_expiry(standing), crate::format_approval_expiry(end));
+        assert!(
+            l[0].contains(&format!("until {at}, when its own access here ends. Your grant itself ends at {own}. (as you chose with --for)")),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn a_no_end_grant_with_no_standing_end_says_no_end() {
+        let l = said(None, Some(None), Ask::NoEnd);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert!(l[0].contains("can act as you through a shell (OWNER-EQUIVALENT) until you revoke it (NO END). (no end, as you chose with --for)"), "{l:?}");
     }
 
     /// #881: the CLI's bare approve and every other surface read ONE rule
@@ -1834,8 +1877,9 @@ mod approve_window_tests {
 
     #[test]
     fn the_success_line_says_which_window_and_why() {
-        assert_eq!(window_reason(false, None, Ask::For(3600)), "1h, the default; --for changes it");
-        assert_eq!(window_reason(false, Some(Ask::For(86400)), Ask::For(86400)), "1d, the window it asked for; --for changes it");
-        assert_eq!(window_reason(true, Some(Ask::For(86400)), Ask::For(7200)), "2h, as you chose with --for");
+        assert_eq!(window_reason(false, None, Ask::For(3600), false), "1h, the default; --for changes it");
+        assert_eq!(window_reason(false, Some(Ask::For(86400)), Ask::For(86400), false), "1d, the window it asked for; --for changes it");
+        assert_eq!(window_reason(true, Some(Ask::For(86400)), Ask::For(7200), false), "2h, as you chose with --for");
+        assert_eq!(window_reason(true, None, Ask::NoEnd, true), "as you chose with --for", "the sentence already named it");
     }
 }

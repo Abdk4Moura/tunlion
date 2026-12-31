@@ -44,6 +44,16 @@ that can forward, and "Use <router> as exit node". The grant review warns,
 before signing, when the router is not on that prefix, cannot forward, or is
 not known here, and lists its networks. None of it changes what installs.
 
+**Without owner proof, the device asks.** On a device that cannot give
+owner proof (no owner key held there, no phone to ask), `tunlion grant
+<this device> route:<cidr> --on <router>` files a signed request instead
+(`signed_requests::file_route_ask`; offered at a terminal, filed with `--yes`,
+refused with exit 4 and how to ask otherwise), and `set exit-node <router>`
+offers the same ask when no exit grant through it is held. The owner answers
+in `tunlion requests` from any device, through the same ceremony (an exit
+only at rank 2). The desktop's Use row on this device's own page says "Ask
+owner" then and runs the same command.
+
 **The receiver is unchanged.** `filament_peerloop::mesh::route::decide_route`
 is the one decision ("install this prefix via this peer?"), with an
 exhaustive guard test against an independent oracle:

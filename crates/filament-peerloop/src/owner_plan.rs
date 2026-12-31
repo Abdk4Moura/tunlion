@@ -101,7 +101,7 @@ pub fn needs_rank2(objects: &[Object]) -> bool {
 /// `Answer` approving an exit ask is that grant (REQ-EXIT: the request model
 /// counts it only at rank 2). Pure.
 pub fn needs_rank2_signer(objects: &[Object]) -> bool {
-    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.is_exit());
     objects.iter().any(|o| match o {
         Object::Grant(g) | Object::Answer { scope: Some(g), .. } => exit(g),
         _ => false,
@@ -141,15 +141,18 @@ pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet
 
 
 /// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
-/// every other device's name. None when no usable name is left. Pure over `taken`.
+/// every other device's name, dated after every rename of the device `store`
+/// holds ([`crate::access_store::next_rename_at`]). None when no usable name
+/// is left. Pure over `store` and `taken`.
 pub fn rename_object(
+    store: &Store,
     taken: &BTreeMap<[u8; 32], String>,
     device: [u8; 32],
     want: &str,
-    at: u64,
+    clock_now: u64,
 ) -> Option<Object> {
     let name = crate::access_store::unique_device_name(taken, &device, &crate::device_name::label(want)?);
-    Some(Object::Rename { device, name, at })
+    Some(Object::Rename { device, name, at: crate::access_store::next_rename_at(store, &device, clock_now) })
 }
 
 /// One item of a removal screen.
@@ -401,6 +404,23 @@ pub fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow,
 /// done: a second would change nothing and leave a redundant record. Pure.
 pub fn revoke_refusal(r: &GrantRow) -> Option<String> {
     r.revoked.then(|| format!("grant {} is already revoked; nothing was signed", &hash_id(&r.name)[..12]))
+}
+
+/// The live exit grants `new` replaces: when `new` is an exit route for one
+/// device, every other counting exit grant for that device (a device has one
+/// exit node). Pure.
+pub fn exit_grants_replaced<'a>(
+    rows: &'a [crate::access_store::GrantRow],
+    new: &tunlion_objects::Grant,
+) -> Vec<&'a crate::access_store::GrantRow> {
+    let is_exit = |g: &tunlion_objects::Grant| matches!(&g.verb, GrantVerb::Route(p) if p.is_exit());
+    if !is_exit(new) || !matches!(new.from, tunlion_objects::Grantee::Device(_)) {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|r| r.counts() && is_exit(&r.grant) && r.grant.from == new.from)
+        .filter(|r| !(r.grant.target == new.target && r.grant.verb == new.verb))
+        .collect()
 }
 
 #[cfg(test)]

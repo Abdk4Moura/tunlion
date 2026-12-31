@@ -164,7 +164,7 @@ pub enum PrincipalKind {
 mod tests {
     use super::*;
 
-    /// Route containment is the access engine's (`Engine::route_prefix_allowed`
+    /// Route containment is the access engine's (`Engine::route_prefix_rank`
     /// and the ROUTEPREFIX vectors); this crate only normalizes a prefix.
     #[test]
     fn a_prefix_normalizes_to_its_network() {

@@ -145,7 +145,7 @@ impl Tracker {
         let cards: Vec<&AccessRequest> = r
             .access_requests
             .iter()
-            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .filter(|q| q.card_here())
             .collect();
         let live: BTreeSet<String> = cards.iter().map(|q| q.request_id.clone()).collect();
         self.seen_signed.retain(|id| live.contains(id));
@@ -397,7 +397,7 @@ mod tests {
                 "target_is_here": false, "target_headless": true, "wants": "1h",
                 "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
                 "holder_device": "me", "holder_is_mine": true,
-                "proofs": ["owner_key_touchid"], "status": status, "accept": "1h"
+                "approve_with": "owner_proof", "proofs": ["owner_key_touchid"], "status": status, "accept": "1h"
             });
             if status != "pending" {
                 v["answered_on"] = serde_json::json!("build-server");
@@ -425,7 +425,7 @@ mod tests {
                 "asker_kind": "person", "capability": "shell", "target": "build-server",
                 "target_is_here": false, "wants": "1h", "asked_at": 900, "expires_at": 9000,
                 "mine": false, "route": "primary", "holder_device": "me", "holder_is_mine": true,
-                "proofs": ["owner_key_touchid"], "status": "pending"
+                "approve_with": "owner_proof", "proofs": ["owner_key_touchid"], "status": "pending"
             }))
             .unwrap()
         };
@@ -451,7 +451,7 @@ mod tests {
                 "target": "build\u{200b}server", "target_is_here": false, "wants": "1h",
                 "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
                 "holder_device": "me", "holder_is_mine": true,
-                "proofs": ["owner_key_touchid"], "status": "pending"
+                "approve_with": "owner_proof", "proofs": ["owner_key_touchid"], "status": "pending"
             }))
             .unwrap(),
         ];

@@ -33,6 +33,19 @@ mod owner_ask;
 pub mod owner_key;
 mod owner_action;
 mod access_rules;
+mod phone_let_in;
+mod phone_net;
+#[allow(dead_code)]
+#[path = "../../../cli/src/let_in.rs"]
+mod let_in;
+// The command line's approval lengths, the one file the desktop reads too.
+#[path = "../../../cli/src/api_types.rs"]
+mod api_types;
+pub use phone_let_in::{let_in_lengths, let_in_plan, LetInAction, LetInForm, LetInPath, LetInPlan};
+pub use phone_net::{
+    PhoneLength, PhoneNetwork, PhoneNetworkState, PhoneRequest, PhoneRequestKind, PhoneButtons, PhoneGrantChoice, PhoneRouterNetwork, PhoneRouterPage,
+    PhoneRouterUser,
+};
 pub use owner_action::{
     OwnerActionDone, OwnerActionItem, OwnerGrant, OwnerActionKind, OwnerActionRequest, OwnerActionScreen,
 };
@@ -798,6 +811,7 @@ impl Core {
         let dir = config_dir.as_ref().to_path_buf();
         secret_write::create_private_dir_all(&dir).map_err(io_err)?;
         set_private_dir(&dir)?;
+        let vpn = Arc::new(vpn::VpnState::kept(&dir));
         Ok(Core {
             access_observer: Mutex::new(None),
             dir,
@@ -810,7 +824,7 @@ impl Core {
             redeems: join_codes::Redeems::default(),
             owner_joins: owner_join::OwnerJoins::default(),
             control: ControlSlot::default(),
-            vpn: Arc::new(vpn::VpnState::default()),
+            vpn,
         })
     }
 

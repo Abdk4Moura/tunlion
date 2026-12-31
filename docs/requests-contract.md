@@ -1,7 +1,7 @@
 # Requests: the M2 to M5b contract
 
-The one request model (CONTRACT.md "Requests: one model", `proofs/access_model.py`
-REQ-*) is built in four parallel pieces: M2 (engine and bridge), M3 (CLI), M5
+The signed request model (CONTRACT.md "Requests: two kinds today, one model to
+come", `proofs/access_model.py` REQ-*) is built in four parallel pieces: M2 (engine and bridge), M3 (CLI), M5
 (window, tray, popover) and then M5b (the freeze card). This page fixes what
 they build against, so none waits for another. The model is the spec; where this
 page and the model differ, the model wins and this page is fixed.
@@ -189,7 +189,8 @@ it). Where each comes from:
 | `target_lockdown` | `requests::lockdown` |
 | `holder_owner_name` | the holder's owner's name when someone else's and known, else null |
 | `holder_online` | null until a liveness signal exists |
-| `proofs`, `proof_unavailable` | the credentials at hand here for the target's owner, in `one_touch_order`: the CLI knows `owner_key_file` (a live owner key held here); `owner_key_touchid`, `owner_key_windows_hello` and `passkey` are filled in by the desktop (M5) where it can use them |
+| `approve_with` | `RequestRow.approve_with`, from `requests::approve_with` (the rule `may_approve` reads, `requests::min_rank`): `device_key`, `owner_proof` or `owner_proof_rank2`; absent when this device cannot approve. Every client renders it (`api_types::card_here`, `card_kind`; the phone's `can_approve`); none decides it from `capability` or `target_is_here` |
+| `proofs`, `proof_unavailable` | the credentials at hand here for the target's owner, in `one_touch_order` (`access_store::approval_order`): `owner_key_file` (a live owner key held here), `owner_key_touchid` (this Mac's Touch ID key), `passkey` (a security key); `phone` first wherever owner proof approves it and a phone can receive the ask. An exit never lists `owner_key_file` |
 | `as_root` | always false: no signed object carries it (section 6) |
 
 **Names.** A device or person with no name here is `a device` (a person:
@@ -214,7 +215,16 @@ whole. `requests approve|deny <id>`: an argument of 1 to 20 decimal digits is
 the consent store's numeric id; anything else is a signed request id, a hex
 prefix of at least 8 digits that matches one held request. The CLI prints 12
 hex digits, more when those 12 are all decimal digits, until a letter appears
-or there are 21.
+or there are 21. One function picks the kind (`signed_requests::answers_signed`).
+
+**Two kinds behind one verb, for this release.** Only route asks (a network or
+an exit node) are signed requests today. A refused `shell` or `exec` still
+files a consent ask in the target daemon's consent store (`requests.json`,
+`list-pending`, `access_ask.rs`): not a signed object, approved with
+`--allow <cap>` (which must match the ask) and `--for`. `--allow` on a signed
+request is a usage error, never dropped: a signed request grants what it
+asked for. After the release the shell and exec asks move to signed requests
+and the consent store is deleted, so one model and one id form remain.
 
 The card's lengths are one function, `api_types::card_lengths(wants)` (the
 desktop's `length::lengths` is that function): the usual four (1 hour, today, 7
@@ -370,9 +380,12 @@ vectors cover the two words too (13,440 rows).
   fills `access_requests`, with `capability` `route` or `exit` and `network`.
   `signed_requests::file_route_ask(router, prefix, wants)` files an ask (the
   asker's device key signs the `Request`).
-- **Desktop.** The card reads the row as the CLI does (`ux::signed_title`), is
-  always kind 2 (owner proof) for a route, and shows on the router only with
-  owner proof at hand; an exit carries the one warning.
+- **Desktop.** The card reads the row as the CLI does (its words are
+  `cli/src/request_words.rs`, through `ux::signed_title`), shows where
+  `api_types::card_here` says (its `approve_with` and `proofs`), and is kind 2
+  unless `approve_with` is `device_key`, so always for a route; an exit carries
+  the one warning. `window_model::tests::the_real_route_asks_show_the_owners_card`
+  reads the CLI's own output (fixtures/real/route-asks.json).
 - **Open.** The asker's entry point (a refused `tunlion grant <me>
   route:<cidr> --on <router>` on a device without owner proof, and `set
   exit-node <router>` with no grant) lives in files owned by another lane and

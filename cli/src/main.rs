@@ -32,6 +32,9 @@ mod auth_keys;
 mod access_target;
 mod owner_sign;
 mod grant_cmd;
+// The windows' "Let someone in" plans; the CLI takes its default length from it.
+#[allow(dead_code)]
+mod let_in;
 mod grant_pick;
 mod rules_cmd;
 mod freeze_cmd;
@@ -86,8 +89,6 @@ mod forward_view;
 mod proxy_state;
 mod mount;
 mod mount_proto;
-#[cfg(feature = "mount-server")]
-mod mount_recv;
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "mount-macos")))]
 mod mount_fuse;
 #[cfg(all(target_os = "windows", feature = "mount-windows"))]

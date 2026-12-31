@@ -164,6 +164,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "device_key",
     "as_root": false,
     "asked_at": 1796394840,
     "asker_device": "studio",
@@ -193,6 +194,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "device_key",
     "as_root": false,
     "asked_at": 1796394780,
     "asker_device": "jane",
@@ -222,6 +224,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "owner_proof",
     "as_root": false,
     "asked_at": 1796394360,
     "asker_device": "dvps",
@@ -253,6 +256,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "owner_proof",
     "as_root": false,
     "asked_at": 1796394810,
     "asker_device": "studio",
@@ -284,6 +288,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": null,
     "as_root": false,
     "asked_at": 1796394870,
     "asker_device": "work-macbook-pro",
@@ -313,6 +318,7 @@
    {
     "accept": null,
     "answered_on": "nas",
+    "approve_with": null,
     "as_root": false,
     "asked_at": 1796394300,
     "asker_device": "work-macbook-pro",
@@ -342,6 +348,7 @@
    {
     "accept": null,
     "answered_on": "jane",
+    "approve_with": null,
     "as_root": false,
     "asked_at": 1796394000,
     "asker_device": "work-macbook-pro",
@@ -371,6 +378,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "owner_proof",
     "as_root": false,
     "asked_at": 1796394780,
     "asker_device": "studio",
@@ -402,6 +410,7 @@
    {
     "accept": "1h",
     "answered_on": null,
+    "approve_with": "owner_proof_rank2",
     "as_root": false,
     "asked_at": 1796390000,
     "asker_device": "pixel",
@@ -609,7 +618,7 @@
   },
   {
    "choices": [],
-   "daemon": false,
+   "daemon": true,
    "default": "granted",
    "group": "Network",
    "help": "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",

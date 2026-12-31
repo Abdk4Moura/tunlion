@@ -184,7 +184,7 @@ pub fn registry() -> &'static [Setting] {
             default: "granted",
             scope: ScopeKind::GlobalOnly,
             env: None,
-            daemon: false,
+            daemon: true,
             help: "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",
         },
         Setting {
@@ -1459,6 +1459,10 @@ pub async fn run_set(
             }
             if !dry_run {
                 lockdown_outside_note(s.key, &last, color);
+            }
+            // An exit node this device holds no grant for: ask the owner.
+            if !dry_run && s.key == "exit-node" {
+                crate::grant_cmd::exit_node_ask(&last, yes, json_out).await?;
             }
             // Enabling the L3 overlay needs the kernel-TUN right for a
             // non-root daemon; grant it now (one sudo prompt) and the resolved

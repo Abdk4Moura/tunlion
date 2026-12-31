@@ -278,7 +278,7 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/l2.rs", "pub async fn dial_cmd("),
     ("cli/src/l2.rs", "pub(crate) async fn bring_up_to_known("),
     ("cli/src/l2.rs", "pub async fn establish_probe_within("),
-    ("cli/src/status_cmd.rs", "pub(crate) fn clamped_line("),
+    ("cli/src/status_cmd.rs", "pub(crate) fn approve_said("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through

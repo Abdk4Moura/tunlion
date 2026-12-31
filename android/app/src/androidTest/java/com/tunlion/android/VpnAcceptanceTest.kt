@@ -98,7 +98,7 @@ class VpnAcceptanceTest {
                         command == "exit_off" -> {
                             val before = VpnLifecycle.generation.value
                             val result = runBlocking {
-                                val r = core.setExitNode(null)
+                                val r = core.setExitNode("none")
                                 withTimeout(20_000) { VpnLifecycle.generation.first { it > before } }
                                 r
                             }

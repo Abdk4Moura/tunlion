@@ -721,6 +721,9 @@ fn render_this(ui: &AppWindow, s: &State) {
             .collect(),
     ));
     ui.set_allowed_live(false);
+    let (exit, exit_line) = wm::exit_in_use(s.status.pointer("/l3/exits")).unwrap_or_default();
+    ui.set_here_exit(exit.into());
+    ui.set_here_exit_line(exit_line.into());
     sync(ui.get_here_recent(), wm::recent(&s.status, &s.here, None, 3).iter().map(fact).collect(), |m| ui.set_here_recent(m));
     sync(ui.get_activity(), wm::recent(&s.status, &s.here, None, 20).iter().map(fact).collect(), |m| ui.set_activity(m));
 }
@@ -736,7 +739,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // own view (#964), else `devices --json` membership. Never the join keys
     // it used: a device can leave a group its key named.
     let groups = match s.access.groups.as_deref() {
-        Some(all) => tunlion_desktop_common::access::groups_of(all, tunlion_desktop_common::access::rules_name(&s.access.devices, &d.key).unwrap_or(&d.name)).join(", "),
+        Some(all) => tunlion_desktop_common::access::groups_of(all, &access_ui::rules_name(s, &d.name)).join(", "),
         None => view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| d.groups.join(", ")),
     };
     ui.set_device(device_item(&d, s.now));
@@ -808,7 +811,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         (2, ux::cant_yet(ux::Verb::Shell { as_root: false }, &d.shown()), String::new())
     } else {
         // A name with hidden characters is never printed as a command.
-        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", wm::command_name(&d, &s.devices)) })
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.command_name()) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -859,7 +862,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     let paused = view.is_some_and(|v| v["outsiders_paused"].as_bool() == Some(true));
     // Offline: when it was last seen, why if a failure is known, and one
     // step to take.
-    let offline = off.then(|| wm::offline_facts(&d, &s.status, &s.here, s.running, person, s.now));
+    let offline = off.then(|| wm::offline_facts(&d, &s.here, person, s.now));
     ui.set_offline_why(offline.as_ref().map(|f| f.why.clone()).unwrap_or_default().into());
     ui.set_offline_known(offline.as_ref().is_some_and(|f| f.known));
     ui.set_offline_next(offline.as_ref().map(|f| f.next.clone()).unwrap_or_default().into());
@@ -882,7 +885,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
     sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
     // No command to copy for a name with hidden characters.
-    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(&wm::command_name(&d, &s.devices), person) };
+    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(d.command_name(), person) };
     ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
     // The request pinned on top, from Details: the card itself answers it
     // (the copy-paste command line is gone, owner decision 4).
@@ -1501,9 +1504,13 @@ fn open_letin(c: &Ctx, path: Option<i32>) {
 /// its first line; then wait for its result. The CLI mints the words.
 fn make_code(c: &Ctx, kind: i32, name: String) {
     let Some(ui) = c.ui.upgrade() else { return };
-    // My own new device: the argv of the plan whose sentence the page shows.
-    let planned = if kind == 0 { wm::own_plan(&name, c.st.borrow().fleet.here, &c.st.borrow().here).argv } else { wm::code_args(kind, &name) };
-    let Some(argv) = planned else {
+    // My own new device only: a person's code is Another person's plan
+    // (invite_code), with its access and length; there is no second way.
+    if kind != 0 {
+        return;
+    }
+    // The argv of the plan whose sentence the page shows.
+    let Some(argv) = wm::own_plan(&name, c.st.borrow().fleet.here, &c.st.borrow().here).argv else {
         if c.st.borrow().code.is_none() {
             ui.set_make_tone(2);
             ui.set_make_line("Use a plain name: letters and numbers, not starting with -.".into());
@@ -2305,17 +2312,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_ask_details(move |key| {
-            let peer = card_rows(&c.st.borrow()).into_iter().find(|a| a.id == key).map(|a| a.peer.to_string());
-            if let Some(p) = peer.filter(|p| c.st.borrow().device(p).is_some()) {
-                c.select(&p);
-                c.st.borrow_mut().pinned = Some(key);
-                c.st.borrow_mut().focus = Some(key);
-                if let Some(ui) = c.ui.upgrade() {
-                    render(&ui, &c.st.borrow());
-                }
-            }
-        });
+        ui.on_ask_details(move |key| pin_ask(&c, key));
     }
     {
         let c = c.clone();
@@ -2327,7 +2324,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             // The command the page printed: the name, when it is one.
             let name = {
                 let s = c.st.borrow();
-                s.device(&s.sel).filter(|d| d.mark.is_none()).map(|d| wm::command_name(d, &s.devices)).unwrap_or_else(|| s.sel.clone())
+                s.device(&s.sel).filter(|d| d.mark.is_none()).map(|d| d.command_name().to_string()).unwrap_or_else(|| s.sel.clone())
             };
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
@@ -3094,6 +3091,62 @@ pub fn route(r: &str) -> (String, Option<i32>) {
     }
 }
 
+/// The window opened again on `link`: to the front, on that page (an ask
+/// pinned on its asker's page, Let someone in for `code`, as at the
+/// start), and as it was for no link. What it holds (a sheet, a code in progress)
+/// stays.
+fn reopen(c: &Ctx, link: &str) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let _ = ui.show();
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|w| {
+            w.set_minimized(false);
+            w.focus_window();
+        });
+    }
+    if link.is_empty() {
+        return;
+    }
+    show_link(c, link);
+}
+
+/// What a link opens: its page; Let someone in for `code` and `letin` (as
+/// at the start, unless a code is in progress there, which stays as it is);
+/// an ask pinned on its asker's page ([`pin_ask`]). The one place for every
+/// way a link arrives (the start, a reopen).
+fn show_link(c: &Ctx, link: &str) {
+    let (sel, ask) = route(link);
+    if sel == "letin" {
+        if c.st.borrow().code.is_some() {
+            c.select("letin");
+        } else {
+            open_letin(c, (link == "code").then_some(0));
+        }
+        return;
+    }
+    c.select(&sel);
+    if let Some(k) = ask {
+        pin_ask(c, k);
+    }
+}
+
+/// A link to an ask (or its Details) pins it on its asker's page, the card
+/// in focus. Nothing when the asker has no page here.
+fn pin_ask(c: &Ctx, key: i32) {
+    let peer = card_rows(&c.st.borrow()).into_iter().find(|a| a.id == key).map(|a| a.peer.to_string());
+    let Some(p) = peer.filter(|p| c.st.borrow().device(p).is_some()) else { return };
+    c.select(&p);
+    {
+        let mut s = c.st.borrow_mut();
+        s.pinned = Some(key);
+        s.focus = Some(key);
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        render(&ui, &c.st.borrow());
+    }
+}
+
 /// Open the window and run until it closes, on `route` (a deep link).
 /// With TUNLION_POPOVER_TIMING set (benchmarks), the first frame and the
 /// first data are timed as for the popover.
@@ -3102,7 +3155,8 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     let ui = AppWindow::new()?;
     let timing = Rc::new(crate::Timing::new(std::env::var("TUNLION_POPOVER_T0_NS").ok().and_then(|s| s.parse().ok()), started));
     let st = Rc::new(RefCell::new(State::new(me.clone().unwrap_or_else(|| "this device".into()), common::now_secs())));
-    let (sel, ask) = route(link.as_deref().unwrap_or(""));
+    let link = link.as_deref().map(str::trim).unwrap_or_default().to_string();
+    let (sel, ask) = route(&link);
     {
         let mut s = st.borrow_mut();
         s.sel = sel;
@@ -3117,10 +3171,9 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
-    if link.as_deref().map(str::trim) == Some("code") {
-        open_letin(&c, Some(0));
-    } else if st.borrow().sel == "letin" {
-        open_letin(&c, None);
+    // Let someone in opens at once; an ask is pinned once the data is read.
+    if st.borrow().sel == "letin" {
+        show_link(&c, &link);
     }
     // Polling: every 5 s while focused, every 30 s when not, none while
     // minimized; the pulse stops when unfocused.
@@ -3142,6 +3195,19 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         }
     };
     start_poll(true);
+    // Opened again (the menu, the Dock, a link): the tray asks this window
+    // to come to the front on the route, and never closes it.
+    {
+        let c = c.clone();
+        let t = Rc::new(slint::Timer::default());
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
+            let p = common::state_file(common::WINDOW_ROUTE_REQUEST);
+            let Ok(link) = std::fs::read_to_string(&p) else { return };
+            let _ = std::fs::remove_file(&p);
+            reopen(&c, link.trim());
+        });
+        crate::keep(t);
+    }
     {
         use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
         let (t, painted) = (timing.clone(), std::cell::Cell::new(false));
@@ -3204,12 +3270,8 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
                 }
                 t.data();
                 // A link to an ask pins it on its asker's page.
-                let peer = st2.borrow().focus.and_then(|k| card_rows(&st2.borrow()).into_iter().find(|a| a.id == k)).map(|a| a.peer.to_string());
-                if let Some(p) = peer.filter(|p| st2.borrow().device(p).is_some()) {
-                    let k = st2.borrow().focus;
-                    c.select(&p);
-                    st2.borrow_mut().pinned = k;
-                    render(&ui, &st2.borrow());
+                if let Some(k) = st2.borrow().focus {
+                    pin_ask(&c, k);
                 }
                 c.load(false, false, false);
             },
@@ -3354,6 +3416,10 @@ pub const STATES: &[(&str, bool)] = &[
     ("R/routes", true),
     ("R/useroute", true),
     ("R/routeexit", true),
+    // Who may use studio's networks and studio as an exit node, from the
+    // rules, with Revoke; this Mac with studio as its exit node in use.
+    ("R/routegrants", true),
+    ("R/exituse", true),
 ];
 
 #[cfg(feature = "renders")]
@@ -3440,7 +3506,10 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         // never seen from here and nothing known (pixel-6a on the owner's Mac).
         "offlinewhy" => {
             status["health"] = "serving".into();
-            status["refused"] = serde_json::json!([{"name": "old-laptop", "reason": "it did not run the link key exchange", "at": now - 3 * 86_400}]);
+            // The CLI names the failure on the row (`offlineWhy`).
+            if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).and_then(|d| d.iter_mut().find(|x| x["name"] == "old-laptop")) {
+                d["offlineWhy"] = serde_json::json!({"kind": "refused", "reason": "it did not run the link key exchange", "at": now - 3 * 86_400});
+            }
         }
         "offlinenever" => {
             status["health"] = "serving".into();
@@ -3454,17 +3523,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 *d = Value::String("the-render-farm-machine-in-the-basement-rack-three.example.internal".into());
             }
         }
-        "routes" | "useroute" | "routeexit" => {
-            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten() {
-                if d["name"] == "studio" {
-                    d["routes"] = serde_json::json!(["192.168.1.0/24", "0.0.0.0/0"]);
-                    d["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
-                    d["forwards"] = Value::Bool(true);
+        "routes" | "useroute" | "routeexit" | "routegrants" | "exituse" => {
+            if key == "exituse" {
+                status["health"] = "serving".into();
+                status["l3"] = serde_json::json!({"exits": {"allowed": ["studio"], "inUse": "studio"}});
+            }
+            // `devices --json` rows (a listing, with its public `name`), not
+            // stored device records.
+            for row in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten() {
+                if row["name"] == "studio" {
+                    row["routes"] = serde_json::json!([{"cidr": "192.168.1.0/24", "exit": false}, {"cidr": "0.0.0.0/0", "exit": true}]);
+                    row["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
+                    row["forwards"] = Value::Bool(true);
                 }
                 // On a network, but it cannot forward: not offered.
-                if d["name"] == "dvps" {
-                    d["networks"] = serde_json::json!([{"cidr": "10.0.0.0/24", "iface": "ens3"}]);
-                    d["forwards"] = Value::Bool(false);
+                if row["name"] == "dvps" {
+                    row["networks"] = serde_json::json!([{"cidr": "10.0.0.0/24", "iface": "ens3"}]);
+                    row["forwards"] = Value::Bool(false);
                 }
             }
         }
@@ -3726,8 +3801,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "groups", false);
             c.st.borrow_mut().access.group = "@default".into();
         }
-        "device" | "routes" => sel(&c, "studio", true),
+        "device" | "routes" | "routegrants" => sel(&c, "studio", true),
         "useroute" => sel(&c, "nas", true),
+        "exituse" => sel(&c, "this", false),
         _ => {}
     }
     if preview {
@@ -3954,6 +4030,7 @@ mod tests {
             network: None,
             target: target.into(),
             target_is_here: true,
+            approve_with: Some("device_key".into()),
             target_headless: None,
             target_lockdown: false,
             wants: None,
@@ -4014,6 +4091,7 @@ mod tests {
         let mut k = SIGNED_KEYS;
         let mut owner = signed(&rid("aa"), "build-server");
         owner.target_is_here = false;
+        owner.approve_with = Some("owner_proof".into());
         owner.proofs = vec!["owner_key_touchid".into()];
         owner.route = ux::Route::Primary;
         merge_signed(&mut s.signed, &[owner], &mut k, 0);

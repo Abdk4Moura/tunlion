@@ -168,6 +168,12 @@ pub struct AccessRequest {
     pub accept: Option<String>,
     /// The device a counted answer came from, when it was not this one.
     pub answered_on: Option<String>,
+    /// How this device may approve it (`requests::approve_with`, the core's
+    /// rule): `device_key` (it is the target and answers with its own key),
+    /// `owner_proof`, or `owner_proof_rank2` (an exit: a passkey, Touch ID or
+    /// the phrase). Absent: this device cannot approve it. Clients render
+    /// this; none decides it from `capability` or `target_is_here`.
+    pub approve_with: Option<String>,
     /// A root shell. Always false: no signed object carries it yet.
     pub as_root: bool,
     /// When it was made: the request's signed `at`, Unix seconds.
@@ -235,6 +241,34 @@ pub struct AccessRequest {
     /// The asked length as a `--for` word (`3d`, `never`), from `until -
     /// at`: the `wants` that `accept_window` and `card_lengths` take.
     pub wants: Option<String>,
+}
+
+/// Whether a request puts a card on this device: still pending, not refused
+/// (`refused`), not this device's own ask (`mine`, its waiting line), and
+/// approvable here as `approve_with` says: with this device's key, or as the
+/// owner with a proof at hand (`proofs`, the phone among them). The one rule
+/// the window, the popover and the tray read; who may approve is the core's
+/// (`approve_with`), never re-decided from the verb. Pure.
+pub fn card_here(pending: bool, refused: bool, mine: bool, approve_with: Option<&str>, proofs: &[String]) -> bool {
+    let approves = match approve_with {
+        Some("device_key") => true,
+        Some(_) => !proofs.is_empty(),
+        None => false,
+    };
+    pending && !refused && !mine && approves
+}
+
+/// The card's kind for `approve_with`: 0 when this device answers with its
+/// own key, 2 when the owner answers with proof. Pure.
+pub fn card_kind(approve_with: Option<&str>) -> i32 {
+    if approve_with == Some("device_key") { 0 } else { 2 }
+}
+
+impl AccessRequest {
+    /// [`card_here`] for this row.
+    pub fn card_here(&self) -> bool {
+        card_here(self.status == "pending", self.route == "refused_lockdown", self.mine, self.approve_with.as_deref(), &self.proofs)
+    }
 }
 
 /// How many of your own devices this one knows (active, not cut off or
@@ -477,4 +511,93 @@ impl Version {
 
 fn pre_number(pre: Option<&str>) -> u64 {
     pre.and_then(|p| p.rsplit('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+// --------------------------------------------------- routes and exit nodes --
+//
+// What every client offers for subnet routes and exit nodes, from what the
+// CLI's JSON says (`devices --json` rows' `networks` and `forwards`, and
+// `l3.exits` of `status --json`): the CLI's `grant` pick list and `set`
+// menu, and the window's device page and Settings, render these and decide
+// nothing of their own.
+
+/// The route a "Use <router> as exit node" choice grants.
+pub const EXIT_ROUTE: &str = "0.0.0.0/0";
+
+/// One way to use a device as a router: a network it is on, or its exit
+/// node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteOffer {
+    pub cidr: String,
+    pub iface: String,
+    pub exit: bool,
+}
+
+/// What a device offers as a router, from what it says about itself
+/// (`networks` as (prefix, interface, exit), `forwards`): nothing unless it
+/// can forward; then each network it is on, each once (an exit prefix is no
+/// network: its `exit` is the core's rule, carried in the JSON), then its
+/// exit node. Pure.
+pub fn route_offers(networks: &[(String, String, bool)], forwards: bool) -> Vec<RouteOffer> {
+    if !forwards {
+        return Vec::new();
+    }
+    let mut out: Vec<RouteOffer> = Vec::new();
+    for (cidr, iface, exit) in networks {
+        let cidr = cidr.trim();
+        if !cidr.is_empty() && !exit && !out.iter().any(|o| o.cidr == cidr) {
+            out.push(RouteOffer { cidr: cidr.to_string(), iface: iface.trim().to_string(), exit: false });
+        }
+    }
+    out.push(RouteOffer { cidr: EXIT_ROUTE.to_string(), iface: String::new(), exit: true });
+    out
+}
+
+/// An offer in words: "Use studio's network 192.168.1.0/24 (eth0)", "Use
+/// studio as exit node". Pure.
+pub fn route_offer_words(router: &str, o: &RouteOffer) -> String {
+    match (o.exit, o.iface.is_empty()) {
+        (true, _) => format!("Use {router} as exit node"),
+        (false, true) => format!("Use {router}'s network {}", o.cidr),
+        (false, false) => format!("Use {router}'s network {} ({})", o.cidr, o.iface),
+    }
+}
+
+/// The exit node picker: (value `set exit-node` stores, label) per row, and
+/// the row the setting points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitChoices {
+    pub rows: Vec<(String, String)>,
+    pub picked: usize,
+}
+
+/// The exit node picker every client shows: None, then each router whose
+/// exit route this device holds (`allowed`), the one in use marked, then a
+/// router the setting names that is not granted now. The setting
+/// (`granted`, the default, or empty: the one in use; `none`; a router)
+/// points at its row. Pure.
+pub fn exit_choices(allowed: &[String], in_use: Option<&str>, setting: &str) -> ExitChoices {
+    let mut routers: Vec<&str> = Vec::new();
+    for a in allowed.iter().map(|a| a.trim()) {
+        if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !a.eq_ignore_ascii_case("granted") && !routers.contains(&a) {
+            routers.push(a);
+        }
+    }
+    let in_use = in_use.filter(|u| routers.contains(u));
+    let mut rows = vec![("none".to_string(), "None".to_string())];
+    rows.extend(routers.iter().map(|r| (r.to_string(), if in_use == Some(*r) { format!("{r} (in use)") } else { r.to_string() })));
+    let named = setting.trim();
+    let unset = named.is_empty() || named.eq_ignore_ascii_case("granted");
+    if !unset && !named.eq_ignore_ascii_case("none") && !routers.contains(&named) {
+        rows.push((named.to_string(), format!("{named} (not granted now)")));
+    }
+    let at = |v: &str| rows.iter().position(|(x, _)| x == v);
+    let picked = if named.eq_ignore_ascii_case("none") {
+        0
+    } else if unset {
+        in_use.and_then(at).unwrap_or(0)
+    } else {
+        at(named).unwrap_or(0)
+    };
+    ExitChoices { rows, picked }
 }

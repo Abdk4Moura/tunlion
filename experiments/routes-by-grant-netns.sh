@@ -139,7 +139,7 @@ http.server.HTTPServer(('0.0.0.0', $2), H).serve_forever()
 serve rbg-lan 18080 LAN_OK
 serve rbg-inet 18090 INET_OK
 sleep 1
-ip netns exec rbg-rtr curl -s --max-time 3 "$LAN_URL" | grep -q LAN_OK || die "the LAN host does not answer the router"
+grep -q LAN_OK <<<"$(ip netns exec rbg-rtr curl -s --max-time 3 "$LAN_URL")" || die "the LAN host does not answer the router"
 
 # Signaling fixture on the bridge.
 (cd "$REPO/backend" && exec env PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
@@ -189,10 +189,10 @@ until_true() {  # seconds command...
   return 1
 }
 rcv_get() { ip netns exec rbg-rcv curl -s --max-time 3 "$1" 2>/dev/null; }
-lan_ok()   { rcv_get "$LAN_URL" | grep -q "LAN_OK"; }
+lan_ok()   { grep -q "LAN_OK" <<<"$(rcv_get "$LAN_URL")"; }
 lan_gone() { ! lan_ok; }
-inet_ok()  { rcv_get "$INET_URL" | grep -q "INET_OK 198.51.100.2"; }
-inet_gone() { ! rcv_get "$INET_URL" | grep -q INET_OK; }
+inet_ok()  { grep -q "INET_OK 198.51.100.2" <<<"$(rcv_get "$INET_URL")"; }
+inet_gone() { ! grep -q INET_OK <<<"$(rcv_get "$INET_URL")"; }
 confirm() { T ownr pending confirm --phrase-file - --yes <"$W/ownr.rec.txt" >>"$W/owner-proof.log" 2>&1; }
 queued()  { local rc=0; T ownr "$@" >>"$W/owner-proof.log" 2>&1 || rc=$?; [ "$rc" = 17 ]; }
 rtr_says() { grep -q "$1" "$W/up-rtr.log"; }
@@ -248,7 +248,7 @@ until_true 60 lan_gone && ok "the receiver cannot reach the LAN after the revoke
 say "4. exit node by grant"
 inet_gone && ok "negative control: no exit grant, 198.51.100.20 unreachable" || bad "the internet host was reachable before an exit grant"
 rc=0; T ownr grant rcv route:0.0.0.0/0 --on rtr --primary-device --yes >"$W/rank1.log" 2>&1 || rc=$?
-if [ "$rc" != 0 ] && [ "$rc" != 17 ] && T ownr pending --json 2>/dev/null | grep -q '"count": *0'; then
+if [ "$rc" != 0 ] && [ "$rc" != 17 ] && grep -q '"count": *0' <<<"$(T ownr pending --json 2>/dev/null)"; then
   ok "an exit grant with the rank-1 owner key is refused, nothing signed or queued (exit $rc)"
 else
   bad "an exit grant with the rank-1 owner key was signed or queued (exit $rc, see $W/rank1.log)"

@@ -33,6 +33,9 @@ pub struct Device {
     /// removed: "U+200B") or another row draws the same name: the row says
     /// so, so look-alike rows stay apart.
     pub mark: Option<String>,
+    /// `commandName`: the name a printed command calls it by, as the CLI's
+    /// resolver decides (empty: the CLI gave none, and `name` is used).
+    pub command: String,
     /// None: not known here (a device known only from the owner's roster).
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
@@ -65,10 +68,10 @@ pub struct Device {
     /// here. None for a device that is not a key member, or an older CLI.
     pub group_online: Option<u32>,
     pub group_total: Option<u32>,
-    /// The prefixes it serves now (`routes`): the ones an owner grant
-    /// names on it and that it can carry. `0.0.0.0/0` or `::/0` makes it an
-    /// exit node. Empty when the CLI gives none.
-    pub routes: Vec<String>,
+    /// The prefixes it serves now (`routes`, each `{cidr, exit}`): the ones
+    /// an owner grant names on it and that it can carry; an `exit` one makes
+    /// it an exit node. No interface. Empty when the CLI gives none.
+    pub routes: Vec<Network>,
     /// The networks it says it is on (`networks`, from its signed
     /// announce), each with its interface: what a grant could route
     /// through it. Empty when it said none.
@@ -79,6 +82,37 @@ pub struct Device {
     /// Its device key (`key`, 64 hex), where the CLI gives it: how this row
     /// meets the names `rules`/`groups --json` use for the same device.
     pub key: String,
+    /// `offlineWhy`: the first known failure behind it being offline, as the
+    /// CLI decided it (`devices_view::offline_why`); None: none is known.
+    pub offline_why: Option<OfflineWhy>,
+}
+
+/// Why a device is offline, as the CLI says it (`offlineWhy.kind`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfflineWhy {
+    /// tunlion is not running on this device.
+    NotRunning,
+    /// This device is off the tunlion server, in this signaling state.
+    OffServer(String),
+    /// The device refused its last link with this one: why, and when.
+    Refused { reason: String, at: Option<u64> },
+    /// Its access here is in this state, not active.
+    Access(String),
+}
+
+impl OfflineWhy {
+    /// `offlineWhy` from a `devices --json` row; None for none, or a kind
+    /// this build does not know (it then claims no failure).
+    pub fn of(v: &Value) -> Option<OfflineWhy> {
+        let text = |k: &str| safe_text(v[k].as_str().unwrap_or_default());
+        Some(match v["kind"].as_str()? {
+            "not_running" => OfflineWhy::NotRunning,
+            "off_server" => OfflineWhy::OffServer(text("state")),
+            "refused" => OfflineWhy::Refused { reason: text("reason"), at: v["at"].as_u64().filter(|t| *t > 0) },
+            "access" => OfflineWhy::Access(text("state")),
+            _ => return None,
+        })
+    }
 }
 
 /// One network a device says it is on: its prefix and the interface it is
@@ -87,6 +121,9 @@ pub struct Device {
 pub struct Network {
     pub cidr: String,
     pub iface: String,
+    /// An exit prefix, as the CLI's JSON says (`exit`, the core's rule):
+    /// never decided here from the text.
+    pub exit: bool,
 }
 
 /// Text another device chose (its name, its mesh name, its groups), made
@@ -117,6 +154,13 @@ pub fn hidden_chars(raw: &str) -> String {
 }
 
 impl Device {
+    /// The name a printed command (`tunlion shell NAME`) calls it by: the
+    /// CLI's `commandName`, else the name it is addressed by. Never decided
+    /// here (the CLI's `device_names::command_name_in`).
+    pub fn command_name(&self) -> &str {
+        if self.command.is_empty() { &self.name } else { &self.command }
+    }
+
     /// The name to draw.
     pub fn shown(&self) -> String {
         if self.label.is_empty() { safe_text(&self.name) } else { self.label.clone() }
@@ -129,51 +173,58 @@ fn is_prefix(r: &str) -> bool {
         && r.split_once('/').is_some_and(|(a, n)| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':') && !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// A row's served prefixes: another device's words, so only text that is a
-/// prefix is kept, each once, in the CLI's order.
-fn routes(v: &Value) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for r in v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim) {
-        if is_prefix(r) && !out.iter().any(|o| o == r) {
-            out.push(r.to_string());
+/// A row's served prefixes (`[{"cidr", "exit"}]`): another device's words,
+/// so only text that is a prefix is kept, each once, in the CLI's order.
+fn routes(v: &Value) -> Vec<Network> {
+    let mut out: Vec<Network> = vec![];
+    for r in v.as_array().into_iter().flatten() {
+        let Some(cidr) = r["cidr"].as_str().map(str::trim) else { continue };
+        if is_prefix(cidr) && !out.iter().any(|o| o.cidr == cidr) {
+            out.push(Network { cidr: cidr.to_string(), iface: String::new(), exit: r["exit"].as_bool() == Some(true) });
         }
     }
     out
 }
 
 /// A row's networks (`[{"cidr", "iface"}]`): another device's words, so a
-/// network is kept only when its cidr is a prefix and not an exit
-/// (`0.0.0.0/0` is no network a device sits on), each cidr once, in the
-/// CLI's order. The interface is made safe to draw and kept short.
+/// network is kept only when its cidr is a prefix, in the CLI's order. The
+/// interface is made safe to draw and kept short. What is offered of them is
+/// `api_types::route_offers`.
 fn networks(v: &Value) -> Vec<Network> {
     let mut out: Vec<Network> = vec![];
     for n in v.as_array().into_iter().flatten() {
         let Some(cidr) = n["cidr"].as_str().map(str::trim) else { continue };
-        if !is_prefix(cidr) || tunlion_desktop_common::access::is_exit(cidr) || out.iter().any(|o| o.cidr == cidr) {
+        if !is_prefix(cidr) {
             continue;
         }
         let iface: String = safe_text(n["iface"].as_str().unwrap_or_default()).chars().take(16).collect();
-        out.push(Network { cidr: cidr.to_string(), iface });
+        out.push(Network { cidr: cidr.to_string(), iface, exit: n["exit"].as_bool() == Some(true) });
     }
     out
 }
 
 /// The prefixes a grant could route through `d`, in the composer's order:
 /// what it serves now, then the networks it is on, then, when it can
-/// forward, the exit (`0.0.0.0/0`). Each once. Pure.
-pub fn route_offers(d: &Device) -> Vec<String> {
-    let mut out: Vec<String> = d.routes.clone();
-    let more = d.networks.iter().map(|n| n.cidr.clone()).chain((d.forwards == Some(true)).then(|| EXIT_V4.to_string()));
-    for c in more {
-        if !out.contains(&c) {
-            out.push(c);
+/// forward, the exit (`0.0.0.0/0`). Each once, with the CLI's `exit`. Pure.
+pub fn composer_routes(d: &Device) -> Vec<tunlion_desktop_common::api_types::RouteOffer> {
+    let mut out: Vec<tunlion_desktop_common::api_types::RouteOffer> = d
+        .routes
+        .iter()
+        .map(|r| tunlion_desktop_common::api_types::RouteOffer { cidr: r.cidr.clone(), iface: String::new(), exit: r.exit })
+        .collect();
+    for o in offers_of(d) {
+        if !out.iter().any(|x| x.cidr == o.cidr) {
+            out.push(o);
         }
     }
     out
 }
 
-/// The exit route a "Use ROUTER as exit node" row grants.
-pub const EXIT_V4: &str = "0.0.0.0/0";
+/// What `d` offers as a router (`api_types::route_offers` of its facts).
+fn offers_of(d: &Device) -> Vec<tunlion_desktop_common::api_types::RouteOffer> {
+    let nets: Vec<(String, String, bool)> = d.networks.iter().map(|n| (n.cidr.clone(), n.iface.clone(), n.exit)).collect();
+    tunlion_desktop_common::api_types::route_offers(&nets, d.forwards == Some(true))
+}
 
 /// One "Use ROUTER's network" row on a device's page: the router (its
 /// address), the prefix the grant names, and the row's words.
@@ -192,13 +243,12 @@ pub struct UseOffer {
 /// offered as a router. In the devices' order. Pure.
 pub fn use_offers(devices: &[Device], shown: &str) -> Vec<UseOffer> {
     let mut out = vec![];
-    for x in devices.iter().filter(|x| x.name != shown && x.forwards == Some(true)) {
+    for x in devices.iter().filter(|x| x.name != shown) {
         let who = x.shown();
-        for n in &x.networks {
-            let at = if n.iface.is_empty() { String::new() } else { format!(" ({})", n.iface) };
-            out.push(UseOffer { router: x.name.clone(), cidr: n.cidr.clone(), exit: false, words: format!("Use {who}'s network {}{at}", n.cidr) });
+        for o in offers_of(x) {
+            let words = tunlion_desktop_common::api_types::route_offer_words(&who, &o);
+            out.push(UseOffer { router: x.name.clone(), cidr: o.cidr, exit: o.exit, words });
         }
-        out.push(UseOffer { router: x.name.clone(), cidr: EXIT_V4.into(), exit: true, words: format!("Use {who} as exit node") });
     }
     out
 }
@@ -219,35 +269,47 @@ pub struct ExitPick {
 /// the router the setting names, else None. `exits` is `l3.exits` (None: the CLI gave none);
 /// `setting` the `exit-node` value. Pure.
 pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
-    let mut allowed: Vec<String> = vec![];
-    for a in exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(safe_text) {
-        if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !allowed.contains(&a) {
-            allowed.push(a);
-        }
-    }
-    let in_use = exits.and_then(|e| e["inUse"].as_str()).map(safe_text).filter(|u| allowed.contains(u));
-    // `granted` (the default) is the same as unset: the granted one in use.
-    let setting = setting.map(str::trim).filter(|s| !s.eq_ignore_ascii_case("granted")).unwrap_or_default();
-    let mut choices = vec![("none".to_string(), "None".to_string())];
-    choices.extend(allowed.iter().map(|a| (a.clone(), if in_use.as_ref() == Some(a) { format!("{a} (in use)") } else { a.clone() })));
-    let at = |n: &str| allowed.iter().position(|a| a == n).map_or(0, |i| i + 1);
-    let picked = match &in_use {
-        _ if setting == "none" => 0,
-        Some(u) => at(u),
-        None => at(setting),
-    };
-    let sub = if allowed.is_empty() {
+    let allowed: Vec<String> = exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(safe_text).collect();
+    let in_use = exits.and_then(|e| e["inUse"].as_str()).map(safe_text);
+    let setting = setting.map(safe_text).unwrap_or_default();
+    let c = tunlion_desktop_common::api_types::exit_choices(&allowed, in_use.as_deref(), &setting);
+    let in_use = in_use.filter(|u| c.rows.iter().skip(1).any(|(v, _)| v == u) && allowed.contains(u));
+    let none = setting.eq_ignore_ascii_case("none");
+    let named = !(setting.is_empty() || none || setting.eq_ignore_ascii_case("granted"));
+    // The line under the picker says what holds now; the choices are the
+    // one picker every client shows.
+    let sub = if c.rows.len() == 1 && !named {
         "No exit node is granted to this device.".to_string()
-    } else if setting == "none" {
+    } else if none {
         "Internet traffic goes out directly, not through an exit node.".to_string()
     } else if let Some(u) = &in_use {
         format!("Internet traffic goes out through {u}.")
-    } else if !setting.is_empty() {
+    } else if named {
         format!("{setting} is picked but not in use now.")
     } else {
         "No exit node is in use now.".to_string()
     };
-    ExitPick { choices, picked, sub }
+    ExitPick { choices: c.rows, picked: c.picked, sub }
+}
+
+/// Whether a Use row on a device page asks the owner instead of opening the
+/// composer: the page is this device's own, and `status --json` says it
+/// cannot give owner proof (`owner_proof_here` false; absent is not known,
+/// and the composer stays). Pure.
+pub fn asks_owner(own_page: bool, status: &Value) -> bool {
+    own_page && status["owner_proof_here"].as_bool() == Some(false)
+}
+
+/// The command that files the ask: the terminal's own, with `--yes` (file
+/// it) and `--json`. Pure.
+pub fn ask_owner_args(me: &str, router: &str, cidr: &str) -> Vec<String> {
+    ["grant", me, &format!("route:{cidr}"), "--on", router, "--yes", "--json"].iter().map(|x| x.to_string()).collect()
+}
+
+/// What was asked, in the words the owner's card shows it with
+/// (`request_ux::signed_title`); `exit` is the offer's (the CLI's). Pure.
+pub fn ask_owner_title(me: &str, router: &str, cidr: &str, exit: bool) -> String {
+    ux::signed_title(me, ux::Verb::Route { exit }, router, Some(cidr))
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -274,6 +336,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 name,
                 label,
                 mark: (!removed.is_empty()).then(|| format!("Its name has hidden characters ({removed}).")),
+                command: d["commandName"].as_str().unwrap_or_default().to_string(),
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
                 route_shown: d["routeShown"].as_str().map(str::to_string),
@@ -294,6 +357,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 networks: networks(&d["networks"]),
                 forwards: d["forwards"].as_bool(),
                 key: d["key"].as_str().filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_ascii_lowercase(),
+                offline_why: OfflineWhy::of(&d["offlineWhy"]),
             })
         })
         .collect();
@@ -802,11 +866,11 @@ pub struct Offline {
     pub next: String,
 }
 
-/// Why `d` is offline, as far as this device knows: the first known
-/// failure, in order (tunlion stopped here, this device off the server, the
-/// link refused, its access here ended), else "not known" with the one
-/// step that tells. `person`: someone else's device. Pure.
-pub fn offline_facts(d: &Device, status: &Value, here: &str, running: bool, person: bool, now: u64) -> Offline {
+/// Why `d` is offline, as far as this device knows: the failure the CLI
+/// named (`offlineWhy`, its first known one, in its order), in words with
+/// its step, else "not known" with the one step that tells. `person`:
+/// someone else's device. Pure.
+pub fn offline_facts(d: &Device, here: &str, person: bool, now: u64) -> Offline {
     let name = d.shown();
     let here_l = if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() };
     let seen = match d.last_seen {
@@ -814,24 +878,26 @@ pub fn offline_facts(d: &Device, status: &Value, here: &str, running: bool, pers
         None => format!("{name} hasn't been seen from {here_l}."),
     };
     let known = |why: String, next: String| Offline { seen: seen.clone(), known: true, why, next };
-    if !running {
-        return known(format!("tunlion isn't running on {here_l}, so it can't reach {name}."), "Start tunlion from its menu bar icon.".into());
-    }
-    if let Some(state) = status.pointer("/signaling/state").and_then(Value::as_str).filter(|s| *s != "connected") {
-        return known(
-            format!("{} is off the tunlion server ({}), so it can't find {name}.", crate::upper_first(&here_l), safe_text(state)),
-            format!("Check {here_l}'s internet connection."),
-        );
-    }
-    let refused = status["refused"].as_array().into_iter().flatten().find(|r| r["name"].as_str().is_some_and(|n| n == d.name || n == name));
-    if let Some(r) = refused {
-        let why = safe_text(r["reason"].as_str().unwrap_or_default()).trim_end_matches('.').to_string();
-        let at = r["at"].as_u64().filter(|t| *t > 0).map(|t| format!(" at {}", local(t, "%H:%M"))).unwrap_or_default();
-        let why = if why.is_empty() { String::new() } else { format!(": {why}") };
-        return known(format!("{} refused its last link with {name}{at}{why}.", crate::upper_first(&here_l)), format!("Update tunlion on {name} and open it."));
-    }
-    if !d.state.is_empty() && d.state != "active" {
-        return known(format!("Its access here is {}, so {here_l} doesn't link to it.", safe_text(&d.state)), String::new());
+    match &d.offline_why {
+        Some(OfflineWhy::NotRunning) => {
+            return known(format!("tunlion isn't running on {here_l}, so it can't reach {name}."), "Start tunlion from its menu bar icon.".into());
+        }
+        Some(OfflineWhy::OffServer(state)) => {
+            return known(
+                format!("{} is off the tunlion server ({state}), so it can't find {name}.", crate::upper_first(&here_l)),
+                format!("Check {here_l}'s internet connection."),
+            );
+        }
+        Some(OfflineWhy::Refused { reason, at }) => {
+            let why = reason.trim_end_matches('.');
+            let at = at.map(|t| format!(" at {}", local(t, "%H:%M"))).unwrap_or_default();
+            let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+            return known(format!("{} refused its last link with {name}{at}{why}.", crate::upper_first(&here_l)), format!("Update tunlion on {name} and open it."));
+        }
+        Some(OfflineWhy::Access(state)) => {
+            return known(format!("Its access here is {state}, so {here_l} doesn't link to it."), String::new());
+        }
+        None => {}
     }
     Offline {
         seen,
@@ -1125,6 +1191,9 @@ pub struct Signed {
     pub target: String,
     /// `target_is_here`: this device is the target.
     pub target_is_here: bool,
+    /// `approve_with`: how this device may approve it (the core's rule);
+    /// `None`: it cannot.
+    pub approve_with: Option<String>,
     /// `target_headless`: the target has no live acceptance UI (null:
     /// unknown, which routes as headless).
     pub target_headless: Option<bool>,
@@ -1181,6 +1250,7 @@ impl Signed {
             network: r.network.clone(),
             target: r.target.clone(),
             target_is_here: r.target_is_here,
+            approve_with: r.approve_with.clone(),
             target_headless: r.target_headless,
             target_lockdown: r.target_lockdown,
             wants: r.wants.clone(),
@@ -1208,23 +1278,18 @@ impl Signed {
         self.status == "pending"
     }
 
-    /// The card this request puts on this device: kind 0 when this device is
-    /// the target (it answers with its device key), kind 2 wherever the
-    /// owner's proofs are at hand. The asker's own requests show the waiting
-    /// line, not a card.
+    /// Whether this request puts a card on this device (`api_types::card_here`
+    /// over the row's `approve_with`). A refused route has no card (spec
+    /// 2.6), and the asker's own requests show the waiting line.
     pub fn card_here(&self) -> bool {
-        // A refused route has no card and no request (spec 2.6), even if a
-        // row still says pending. The use of a network is the owner's to
-        // approve only (REQ-ROUTER): the router's own key is no answer, so
-        // its card needs owner proof at hand even on the router.
-        let answers_here = (self.target_is_here && !self.is_route()) || !self.proofs.is_empty();
-        self.pending() && self.route != ux::Route::Refused && !self.mine && answers_here
+        let wire = tunlion_desktop_common::api_types::card_here;
+        wire(self.pending(), self.route == ux::Route::Refused, self.mine, self.approve_with.as_deref(), &self.proofs)
     }
 
-    /// 0: this device answers for itself. 2: the owner answers with proof
-    /// (always, for the use of a network).
+    /// 0: this device answers with its own key. 2: the owner answers with
+    /// proof (`api_types::card_kind`).
     pub fn kind(&self) -> i32 {
-        if self.target_is_here && !self.is_route() { 0 } else { 2 }
+        tunlion_desktop_common::api_types::card_kind(self.approve_with.as_deref())
     }
 
     /// A request to use the target's network (a subnet, or as exit node).
@@ -1585,17 +1650,6 @@ pub fn set_command(key: &str, value: &str) -> String {
     format!("tunlion set {key} {}", if value.contains(' ') || value.is_empty() { format!("'{value}'") } else { value.to_string() })
 }
 
-/// The name a printed command calls `d` by: its name as drawn when that is
-/// a plain name no other row draws (the CLI resolves a device's name), else
-/// the key name it is addressed by. Pure.
-pub fn command_name(d: &Device, all: &[Device]) -> String {
-    let label = d.label.as_str();
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let plain = d.mark.is_none() && plain_name(label) && label.chars().all(word) && !label.chars().all(|c| c.is_ascii_hexdigit());
-    let unique = all.iter().filter(|x| x.label.eq_ignore_ascii_case(label) || x.name.eq_ignore_ascii_case(label)).count() == 1;
-    if plain && unique { label.to_string() } else { d.name.clone() }
-}
-
 /// The device menu's commands: one per verb (every window action is one
 /// CLI command, design section 1).
 pub fn device_commands(name: &str, person: bool) -> Vec<String> {
@@ -1852,138 +1906,29 @@ pub fn clipboard_commands(os: &str, wayland: bool) -> Vec<(String, Vec<String>)>
     }
 }
 
-/// A name the CLI takes as one plain argument: not empty, not read as a
-/// flag, one line, and short.
-fn plain_name(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 64 && !n.starts_with('-') && !n.chars().any(char::is_control)
-}
-
-/// Make a code: `tunlion add --for device|person [--name NAME] --via code
-/// --json`. `kind` 0 is a device of mine, 1 a person. The name is optional,
-/// as it is for `add`: with none, the device or person is called by the name
-/// it gives itself. The CLI mints the words and prints the code as one event
-/// line first (`{"event":"code"}`), then waits for the other side. None for
-/// a name typed that is not plain. Pure.
-pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
-    let name = name.trim();
-    let who = if kind == 1 { "person" } else { "device" };
-    let mut argv: Vec<String> = ["add", "--for", who].map(String::from).to_vec();
-    if !name.is_empty() {
-        if !plain_name(name) {
-            return None;
-        }
-        argv.extend(["--name".to_string(), name.to_string()]);
-    }
-    argv.extend(["--via", "code", "--json"].map(String::from));
-    Some(argv)
-}
-
-/// Let someone in, another person: what a code lets them do, in the page's
-/// order, as (the box's label, the `--allow` value, the word in a
-/// sentence). Only what a pairing grants (the CLI's `verb_of_request`:
-/// transfer, mount, shell); a service is not one of them, so it is not
-/// offered. A pairing grants on this device only, so there is no "on which
-/// of your devices" either.
-pub const INVITE_WHATS: [(&str, &str, &str); 3] = [("Send files", "transfer", "files"), ("Open folders", "mount", "folders"), ("Open a shell", "shell", "a shell")];
-
-/// Another person: how long their access lasts, as (label, `--expires`).
-/// A pairing's access counts from when the code is used (the CLI's
-/// `introduce_paired`).
-pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h"), ("1 day", "24h"), ("1 week", "7d")];
-
-/// The length picked first: 1 day, the CLI's own length for a person's
-/// pairing when `--expires` is not given (`OUTSIDER_PAIR_LIFETIME`).
-pub const INVITE_DEFAULT_LENGTH: usize = 2;
-
-/// Make a join key: how long devices can join with it, as (label,
-/// `--expires`).
-pub const KEY_LENGTHS: [(&str, &str); 4] = [("1 day", "1d"), ("7 days", "7d"), ("30 days", "30d"), ("90 days", "90d")];
-
-/// What a path of Let someone in will do, worded and run from one place:
-/// the preview sentence and the argv the button runs are made together, so
-/// they cannot disagree. `argv` None: nothing to run yet, and `line` says
-/// what is missing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plan {
-    pub line: String,
-    pub argv: Option<Vec<String>>,
-}
+// The plans for your own devices, shared with the phone.
+pub use tunlion_desktop_common::let_in::{key_plan, own_code_args, plain_name, Plan, INVITE_DEFAULT_LENGTH, INVITE_LENGTHS, INVITE_WHATS, KEY_LENGTHS};
+use tunlion_desktop_common::let_in::OwnJoin;
 
 fn here_words(here: &str) -> String {
     if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() }
 }
 
-/// My own new device, someone at it: a pairing code (`add --for device
-/// [--name NAME] --via code --json`). Only a device that holds a live owner
+/// My own new device, someone at it. Only a device that holds a live owner
 /// key here (`fleet_here`) makes it one of your devices. Pure.
 pub fn own_plan(name: &str, fleet_here: bool, here: &str) -> Plan {
-    let n = name.trim();
-    let Some(argv) = code_args(0, n) else {
-        return Plan { line: "Use a plain name: letters and numbers, not starting with -.".into(), argv: None };
-    };
-    let called = if n.is_empty() { " under the name it gives itself".to_string() } else { format!(" as {n}") };
-    let line = if fleet_here {
-        format!("Whoever uses this code joins your devices{called}.")
-    } else {
-        format!("Whoever uses this code is paired with {}{called}. Only a device that holds your owner key can make it one of your devices.", here_words(here))
-    };
-    Plan { line: format!("{line} The code works once, for 10 minutes, and only proves someone typed it, not whose device it is."), argv: Some(argv) }
+    let join = if fleet_here { OwnJoin::Owner } else { OwnJoin::Paired };
+    tunlion_desktop_common::let_in::own_plan(name, join, &here_words(here))
 }
 
-/// My own device, nobody at it: a join key (`join-key create --group G
-/// --expires LEN [--reusable] [--ephemeral] --json`). `temporary`: each
-/// device is removed when it ends; `many`: any number of devices. Pure.
-pub fn key_plan(group: &str, temporary: bool, many: bool, len: i32) -> Plan {
-    let g = group.trim();
-    if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) || g.starts_with('-') {
-        return Plan { line: "Name the group the devices join: one word, such as ci.".into(), argv: None };
-    }
-    let l = usize::try_from(len).ok().and_then(|i| KEY_LENGTHS.get(i)).unwrap_or(&KEY_LENGTHS[2]);
-    let who = if many { "Any number of devices" } else { "One device" };
-    let stay = if temporary { "each is removed when it ends" } else { "each stays until you remove it" };
-    Plan {
-        line: format!("{who} can join group {g} with this key for {}; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.", l.0),
-        argv: Some(crate::bridge::join_key::argv(g, temporary, many, l.1)),
-    }
-}
-
-/// The boxes ticked (bit i: INVITE_WHATS[i]) as words: "files and folders".
-fn invite_words(mask: i32) -> Vec<&'static str> {
-    INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.2).collect()
-}
-
-fn and_list(v: &[&str]) -> String {
-    match v {
-        [] => String::new(),
-        [one] => (*one).to_string(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// What they get, as a clause: "use this Mac for files and folders, for 1
-/// day". Empty when nothing is ticked. Pure.
+/// What they get, as a clause; "" when nothing is ticked. Pure.
 pub fn invite_gets(mask: i32, len: i32, here: &str) -> String {
-    let what = invite_words(mask);
-    if what.is_empty() {
-        return String::new();
-    }
-    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
-    format!("use {} for {}, for {}", here_words(here), and_list(&what), l.0)
+    tunlion_desktop_common::let_in::invite_gets(mask, len, &here_words(here))
 }
 
-/// Another person: a pairing code with exactly the access and the length
-/// picked (`add --for person --allow CAPS --expires LEN --via code --json`).
-/// Pure.
+/// Another person: a pairing code with the access and the length picked. Pure.
 pub fn invite_plan(mask: i32, len: i32, here: &str) -> Plan {
-    let caps: Vec<&str> = INVITE_WHATS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.1).collect();
-    if caps.is_empty() {
-        return Plan { line: "Pick what they may do.".into(), argv: None };
-    }
-    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
-    Plan {
-        line: format!("Whoever uses this code can {}, counted from when they join. The code works once, for 10 minutes.", invite_gets(mask, len, here)),
-        argv: Some(["add", "--for", "person", "--allow", &caps.join(","), "--expires", l.1, "--via", "code", "--json"].map(String::from).to_vec()),
-    }
+    tunlion_desktop_common::let_in::invite_plan(mask, len, &here_words(here))
 }
 
 /// One open code, invitation or join key under Let someone in: what it is,
@@ -2080,6 +2025,112 @@ pub fn capture_protected(sheet: &str) -> bool {
 /// The line a protected screen shows, so the person knows why a capture of
 /// it is blank.
 pub const CAPTURE_LINE: &str = "Hidden from screenshots and screen sharing while the key is shown.";
+
+/// The route rules that count now and grant `cidr` (a network, or the
+/// exit `0.0.0.0/0` / `::/0`) through `router`: never-rules, queued and
+/// ended ones grant nothing.
+fn route_rules<'a>(all: &'a [tunlion_desktop_common::access::Rule], router: &'a str, exit: bool, cidr: Option<&'a str>) -> impl Iterator<Item = &'a tunlion_desktop_common::access::Rule> {
+    all.iter().filter(move |r| {
+        let Some(c) = r.verb.strip_prefix("route:") else { return false };
+        !r.never
+            && r.state == "counts"
+            && r.on_matches.iter().any(|d| d == router)
+            && r.exit == exit
+            && cidr.is_none_or(|x| x == c)
+    })
+}
+
+/// A router's network on its page: the prefix and interface, and who may
+/// use it through the router now ("Shared with 2 devices", "Allowed: a,
+/// b"), from the rules (`rules --json`). Pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterNet {
+    pub cidr: String,
+    pub iface: String,
+    pub state: String,
+    pub sub: String,
+    pub shared: bool,
+}
+
+/// The networks `router` says it is on, each with who the rules let use it
+/// through `router`. Nothing from the rules (no `rules`): who is not known,
+/// and the row says so rather than "Not shared". Pure.
+pub fn router_nets(d: &Device, rules: Option<&[tunlion_desktop_common::access::Rule]>) -> Vec<RouterNet> {
+    composer_routes(d)
+        .into_iter()
+        .filter(|o| !o.exit)
+        .map(|o| {
+            let cidr = o.cidr;
+            let iface = d.networks.iter().find(|n| n.cidr == cidr).map(|n| n.iface.clone()).unwrap_or_default();
+            let Some(all) = rules else {
+                return RouterNet { cidr, iface, state: String::new(), sub: "Who may use it shows here with a newer tunlion.".into(), shared: false };
+            };
+            let mut who: Vec<String> = vec![];
+            for r in route_rules(all, &d.name, false, Some(&cidr)) {
+                for w in &r.who_matches {
+                    if !who.contains(w) {
+                        who.push(w.clone());
+                    }
+                }
+            }
+            let (state, sub) = match who.len() {
+                0 => ("Not shared".to_string(), "No device may use this network yet.".to_string()),
+                1 => ("Shared with 1 device".to_string(), format!("Allowed: {}", who[0])),
+                n => (format!("Shared with {n} devices"), format!("Allowed: {}", who.join(", "))),
+            };
+            RouterNet { cidr, iface, state, sub, shared: !who.is_empty() }
+        })
+        .collect()
+}
+
+/// What a "Use ROUTER's network" row says for the device on show
+/// (`shown`): "In use" only where the core says so (this device's exit in
+/// use, `l3.exits.inUse` of `status --json`), "Granted" where a rule lets
+/// it (or, for this device's exit, `l3.exits.allowed`), else "" (the row
+/// offers Use). `me`: this device. Pure.
+pub fn use_state(u: &UseOffer, rules: Option<&[tunlion_desktop_common::access::Rule]>, shown: &str, me: &str, exits: Option<&Value>) -> String {
+    if u.exit && shown == me {
+        let in_use = exits.and_then(|e| e["inUse"].as_str()).is_some_and(|x| x == u.router);
+        let allowed = exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().any(|x| x.as_str() == Some(u.router.as_str()));
+        if in_use && allowed {
+            return "In use".into();
+        }
+        if allowed {
+            return "Granted".into();
+        }
+    }
+    let granted = rules.is_some_and(|all| route_rules(all, &u.router, u.exit, (!u.exit).then_some(u.cidr.as_str())).any(|r| r.who_matches.iter().any(|w| w == shown)));
+    if granted { "Granted".into() } else { String::new() }
+}
+
+/// This device's exit node in use, as the core reports it
+/// (`l3.exits.inUse`, believed only when it is among `allowed`): the
+/// router's name and the line under it. None: no exit node in use. Pure.
+pub fn exit_in_use(exits: Option<&Value>) -> Option<(String, String)> {
+    let e = exits?;
+    let u = e["inUse"].as_str().map(safe_text).filter(|u| !u.is_empty())?;
+    e["allowed"].as_array()?.iter().any(|a| a.as_str() == Some(u.as_str())).then(|| (u.clone(), format!("All internet traffic goes out through {u}.")))
+}
+
+/// One grant of `router` as an exit node: the rule (what Revoke takes), who
+/// it lets send all internet traffic through it, and the words. "Granted":
+/// the router is not told who uses it, so nothing says "in use". Pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitUser {
+    pub rule: String,
+    pub who: String,
+    pub sub: String,
+}
+
+pub fn exit_users(router: &str, shown: &str, rules: &[tunlion_desktop_common::access::Rule]) -> Vec<ExitUser> {
+    route_rules(rules, router, true, None)
+        .map(|r| {
+            let names = if r.who_matches.is_empty() { "no device now".to_string() } else { r.who_matches.join(", ") };
+            let who = if matches!(r.who.kind.as_str(), "device") { names } else { format!("{} ({names})", r.who.word()) };
+            ExitUser { rule: r.name.clone(), who, sub: format!("Granted: may send all internet traffic through {shown}") }
+        })
+        .collect()
+}
 
 /// How Let someone in's code ended: [`code_end`]'s line and, once they
 /// are in (tone 1), what they got (`gets`, [`invite_gets`]; "" for Make a
@@ -2297,12 +2348,13 @@ mod tests {
     #[test]
     fn served_routes_keep_only_prefixes_and_are_empty_without_the_key() {
         let d = devices(&json!({"data": {"devices": [
-            {"name": "studio", "routes": ["192.168.1.0/24", " 0.0.0.0/0", "::/0", "192.168.1.0/24", "fd00::/8", "evil; rm -rf /", "10.0.0.0", "1.2.3.4/abc", 7]},
+            {"name": "studio", "routes": [{"cidr": "192.168.1.0/24"}, {"cidr": " 0.0.0.0/0", "exit": true}, {"cidr": "::/0", "exit": true}, {"cidr": "192.168.1.0/24"}, {"cidr": "fd00::/8"}, {"cidr": "evil; rm -rf /"}, {"cidr": "10.0.0.0"}, {"cidr": "1.2.3.4/abc"}, {"cidr": 7}, "192.168.9.0/24"]},
             {"name": "nas"},
             {"name": "pi", "routes": null}
         ]}}));
-        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().routes.clone();
-        assert_eq!(by("studio"), ["192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::/8"]);
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().routes.iter().map(|r| (r.cidr.clone(), r.exit)).collect::<Vec<_>>();
+        let r = |c: &str, exit: bool| (c.to_string(), exit);
+        assert_eq!(by("studio"), [r("192.168.1.0/24", false), r("0.0.0.0/0", true), r("::/0", true), r("fd00::/8", false)], "exit is the CLI's");
         assert!(by("nas").is_empty() && by("pi").is_empty());
     }
 
@@ -2313,7 +2365,7 @@ mod tests {
                 {"cidr": "192.168.1.0/24", "iface": "eth0"},
                 {"cidr": " 10.20.0.0/16", "iface": "wg\u{202E}0"},
                 {"cidr": "192.168.1.0/24", "iface": "eth1"},
-                {"cidr": "0.0.0.0/0", "iface": "eth0"},
+                {"cidr": "0.0.0.0/0", "iface": "eth0", "exit": true},
                 {"cidr": "evil; rm -rf /", "iface": "eth0"},
                 {"cidr": "fd00::/64"},
                 {"iface": "eth9"},
@@ -2325,28 +2377,37 @@ mod tests {
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
         let s = by("studio");
         let nets: Vec<(&str, &str)> = s.networks.iter().map(|n| (n.cidr.as_str(), n.iface.as_str())).collect();
-        assert_eq!(nets, [("192.168.1.0/24", "eth0"), ("10.20.0.0/16", "wg0"), ("fd00::/64", "")], "each cidr once, no exit, no junk; the interface made safe");
+        assert_eq!(
+            nets,
+            [("192.168.1.0/24", "eth0"), ("10.20.0.0/16", "wg0"), ("192.168.1.0/24", "eth1"), ("0.0.0.0/0", "eth0"), ("fd00::/64", "")],
+            "prefixes only, no junk; the interface made safe"
+        );
+        // What is offered of them is one decision (`api_types::route_offers`):
+        // each network once, the exit node once, last.
+        let offered: Vec<String> = offers_of(&s).into_iter().map(|o| o.cidr).collect();
+        assert_eq!(offered, ["192.168.1.0/24", "10.20.0.0/16", "fd00::/64", "0.0.0.0/0"]);
         assert_eq!(s.forwards, Some(true));
         assert_eq!(by("nas").forwards, Some(false));
         assert_eq!((by("pi").forwards, by("pi").networks.is_empty()), (None, true), "said nothing: nothing assumed");
     }
 
     #[test]
-    fn route_offers_are_served_then_networks_then_the_exit_when_it_forwards() {
+    fn composer_routes_are_served_then_networks_then_the_exit_when_it_forwards() {
         let d = devices(&json!({"data": {"devices": [
-            {"name": "studio", "forwards": true, "routes": ["192.168.1.0/24"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.0.0.0/8", "iface": "eth1"}]},
+            {"name": "studio", "forwards": true, "routes": [{"cidr": "192.168.1.0/24", "exit": false}], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.0.0.0/8", "iface": "eth1"}]},
             {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]}
         ]}}));
-        assert_eq!(route_offers(&d.iter().find(|x| x.name == "studio").unwrap().clone()), ["192.168.1.0/24", "10.0.0.0/8", "0.0.0.0/0"]);
-        assert_eq!(route_offers(&d.iter().find(|x| x.name == "nas").unwrap().clone()), ["192.168.2.0/24"], "no exit without forwarding");
+        let studio: Vec<(String, bool)> = composer_routes(&d.iter().find(|x| x.name == "studio").unwrap().clone()).into_iter().map(|o| (o.cidr, o.exit)).collect();
+        assert_eq!(studio, [("192.168.1.0/24".to_string(), false), ("10.0.0.0/8".to_string(), false), ("0.0.0.0/0".to_string(), true)]);
+        assert!(composer_routes(&d.iter().find(|x| x.name == "nas").unwrap().clone()).is_empty(), "a device that cannot forward is no router");
     }
 
     #[test]
     fn use_rows_come_from_forwarding_routers_networks_one_per_network_and_an_exit() {
         let d = devices(&json!({"data": {"devices": [
-            {"name": "studio", "forwards": true, "routes": ["10.9.0.0/16"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": ""}]},
+            {"name": "studio", "forwards": true, "routes": [{"cidr": "10.9.0.0/16"}], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": ""}]},
             {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]},
-            {"name": "pi", "routes": ["192.168.3.0/24"]},
+            {"name": "pi", "routes": [{"cidr": "192.168.3.0/24"}]},
             {"name": "gw", "forwards": true}
         ]}}));
         let rows = |shown: &str| use_offers(&d, shown).into_iter().map(|u| (u.router, u.cidr, u.exit, u.words)).collect::<Vec<_>>();
@@ -2363,6 +2424,21 @@ mod tests {
         );
         assert!(rows("studio").iter().all(|x| x.0 != "studio"), "a router is not offered its own network");
         assert!(use_offers(&[], "nas").is_empty());
+    }
+
+    /// On this device's own page, without owner proof here, a Use row asks
+    /// the owner with the terminal's command (`--yes` files it); anywhere
+    /// else, or when the status does not say, the composer stays.
+    #[test]
+    fn a_use_row_asks_the_owner_only_on_this_device_without_owner_proof() {
+        let none = json!({"owner_proof_here": false});
+        assert!(asks_owner(true, &none));
+        assert!(!asks_owner(false, &none), "another device's page: the owner's composer");
+        assert!(!asks_owner(true, &json!({"owner_proof_here": true})));
+        assert!(!asks_owner(true, &json!({})), "not said: not assumed");
+        assert_eq!(ask_owner_args("phone", "studio", "192.168.1.0/24"), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--yes", "--json"]);
+        assert_eq!(ask_owner_title("phone", "studio", "0.0.0.0/0", true), "phone asks to use studio as exit node");
+        assert_eq!(ask_owner_title("phone", "studio", "192.168.1.0/24", false), "phone asks to use studio's network 192.168.1.0/24");
     }
 
     #[test]
@@ -2565,31 +2641,29 @@ mod tests {
         assert_eq!(here_lines(&all, "This Mac", None, 0)[0].who, "your devices, jane");
     }
 
-    /// A request to use a device's network is the owner's card only: the
-    /// router's own key is no answer (REQ-ROUTER), so on the router it shows
-    /// only with owner proof at hand, as kind 2, titled by the network.
+    /// A request to use a device's network is the owner's card only, read
+    /// from the CLI's own `requests --json` rows (fixtures/real/route-asks.json
+    /// is written by `signed_requests::tests::route_ask_proofs_and_approver_are_the_cores`
+    /// from a real store: the owner's primary, a passkey at hand). The exit
+    /// card shows (kind 2, the passkey's button, never the file key), and
+    /// so does the subnet card, the owner key first.
     #[test]
-    fn a_route_ask_is_the_owners_card_only() {
-        let row = |here: bool, proofs: Vec<&str>, cap: &str, net: &str| {
-            json!({"access_requests": [{"request_id": "ab".repeat(32), "asker_name": "phone", "asker_device": "phone",
-                "asker_kind": "your_device", "capability": cap, "network": net, "target": "studio", "target_is_here": here,
-                "route": "target_person", "proofs": proofs, "status": "pending", "wants": "3d"}]})
-        };
-        // On the router with no owner proof at hand: no card (its own key
-        // is no answer). With Touch ID at hand: the owner's card, kind 2.
-        let q = &signed_requests(&row(true, vec![], "route", "192.168.1.0/24"))[0];
-        assert!(q.is_route() && !q.card_here());
-        let q = &signed_requests(&row(true, vec!["owner_key_touchid"], "route", "192.168.1.0/24"))[0];
-        assert!(q.card_here());
-        assert_eq!(q.kind(), 2);
-        assert_eq!(q.title(), "phone asks to use studio's network 192.168.1.0/24");
-        assert_eq!(q.verb.capability(), "route", "the answer path names the ask's capability");
-        let q = &signed_requests(&row(false, vec!["passkey"], "exit", "0.0.0.0/0"))[0];
-        assert_eq!(q.title(), "phone asks to use studio as exit node");
-        assert_eq!(q.kind(), 2);
-        // A device verb on the router itself stays its own card.
-        let q = &signed_requests(&row(true, vec![], "files", ""))[0];
-        assert!(q.card_here() && q.kind() == 0);
+    fn the_real_route_asks_show_the_owners_card() {
+        let raw = include_str!("../fixtures/real/route-asks.json");
+        let rows = signed_requests(&serde_json::from_str(raw).unwrap());
+        let exit = rows.iter().find(|q| q.network.as_deref() == Some("0.0.0.0/0")).expect("the exit ask");
+        assert!(exit.card_here(), "the exit card shows where a passkey is at hand");
+        assert_eq!(exit.kind(), 2);
+        assert_eq!(exit.title(), "phone asks to use studio as exit node");
+        assert_eq!(proof_of(&exit.proofs), Some(("your passkey".to_string(), false)));
+        let subnet = rows.iter().find(|q| q.network.as_deref() == Some("192.168.1.0/24")).expect("the subnet ask");
+        assert!(subnet.card_here() && subnet.kind() == 2);
+        assert_eq!(subnet.title(), "phone asks to use nas's network 192.168.1.0/24");
+        assert_eq!(proof_of(&subnet.proofs), Some(("the owner key".to_string(), true)));
+        // With nothing at hand here the owner's card does not show; the
+        // core's word alone never opens it.
+        let none = Signed { proofs: vec![], ..exit.clone() };
+        assert!(!none.card_here());
     }
 
     /// The contract's shape (docs/requests-contract.md section 4): the spec's
@@ -2599,20 +2673,20 @@ mod tests {
     fn signed_requests_read_the_contract_shape() {
         let rep = json!({"asks": [], "access_requests": [
             {"request_id": "b20d64a7c1000000000000000000000000000000000000000000000000000000", "asker_name": "jane", "asker_device": "jane-thinkpad", "asker_kind": "person",
-             "capability": "shell", "target": "macbook", "target_is_here": true, "target_headless": null, "target_lockdown": false,
+             "capability": "shell", "target": "macbook", "target_is_here": true, "approve_with": "device_key", "target_headless": null, "target_lockdown": false,
              "wants": "1h", "asked_at": 1000, "expires_at": 4600, "granted_until": null, "answered_on": null, "holds_until": null,
              "note": null, "mine": false, "route": "target_person", "holder_device": "macbook", "holder_is_mine": true,
              "holder_owner_name": null, "holder_online": null, "proofs": [], "proof_unavailable": null, "status": "pending",
              "accept": "1h"},
             {"request_id": "e91c0f5300000000000000000000000000000000000000000000000000000000", "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
-             "capability": "shell", "target": "studio", "target_is_here": false, "target_headless": true,
+             "capability": "shell", "target": "studio", "target_is_here": false, "approve_with": "owner_proof", "target_headless": true,
              "wants": null, "asked_at": 900, "expires_at": 9000, "note": "deploy", "mine": false, "route": "primary",
              "holder_device": "macbook", "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": "pending"},
             {"request_id": "a1100b7c9e000000000000000000000000000000000000000000000000000000", "asker_name": "macbook", "asker_device": "macbook", "asker_kind": "your_device",
              "capability": "folders", "target": "studio", "target_is_here": false, "mine": true, "route": "target_person",
              "holder_device": "studio", "holder_is_mine": true, "status": "pending"},
             {"request_id": "ccc", "asker_name": "jane", "asker_device": "jane", "asker_kind": "person",
-             "capability": "shell", "target": "this", "target_is_here": true, "wants": "1h", "status": "pending",
+             "capability": "shell", "target": "this", "target_is_here": true, "approve_with": "device_key", "wants": "1h", "status": "pending",
              "route": "refused_lockdown", "proofs": [], "mine": false},
             {"request_id": "", "asker_name": "a device"}
         ]});
@@ -2664,6 +2738,7 @@ mod tests {
             network: None,
             target: "studio".into(),
             target_is_here: false,
+            approve_with: None,
             target_headless: None,
             target_lockdown: false,
             wants: Some("1h".into()),
@@ -3018,31 +3093,32 @@ mod tests {
     fn the_device_menu_copies_one_command_per_verb() {
         assert_eq!(device_commands("studio", false), ["tunlion shell studio", "tunlion send <file> --to studio", "tunlion mount studio", "tunlion reach studio --json"]);
         assert_eq!(device_commands("jane-thinkpad", true), ["tunlion send <file> --to jane-thinkpad"]);
-        // Commands say a device's name when it is plain and no other row
-        // draws it; else the key name it is addressed by.
-        let dev = |name: &str, label: &str| Device { name: name.into(), label: label.into(), ..Default::default() };
-        let all = [dev("f44b33c3d03b5b42db6a", "dovm"), dev("b7420f516d75bc06e49a", "my mac"), dev("0c4f1a9e2b7d8a3c5e61", "web"), dev("1d4f1a9e2b7d8a3c5e61", "Web")];
-        assert_eq!(command_name(&all[0], &all), "dovm");
-        assert_eq!(command_name(&all[1], &all), "b7420f516d75bc06e49a", "a name with a space is not one word");
-        assert_eq!(command_name(&all[2], &all), "0c4f1a9e2b7d8a3c5e61", "two rows draw it");
-        let marked = Device { mark: Some("x".into()), ..dev("2d4f1a9e2b7d8a3c5e61", "lab") };
-        assert_eq!(command_name(&marked, std::slice::from_ref(&marked)), "2d4f1a9e2b7d8a3c5e61");
+        // Commands say the name the CLI printed for them (`commandName`),
+        // else the key name the device is addressed by.
+        let rows = devices(&json!({"data": {"devices": [
+            {"name": "dovm", "keyName": "f44b33c3d03b5b42db6a", "commandName": "dovm"},
+            {"name": "web", "keyName": "0c4f1a9e2b7d8a3c5e61", "commandName": "0c4f1a9e2b7d8a3c5e61"},
+            {"name": "lab", "keyName": "2d4f1a9e2b7d8a3c5e61"}
+        ]}}));
+        let cmd = |label: &str| rows.iter().find(|d| d.label == label).unwrap().command_name().to_string();
+        assert_eq!(cmd("dovm"), "dovm");
+        assert_eq!(cmd("web"), "0c4f1a9e2b7d8a3c5e61", "the CLI's word, not the label");
+        assert_eq!(cmd("lab"), "2d4f1a9e2b7d8a3c5e61", "none given: the address");
         assert_eq!(ask_verb("mount"), "open folders");
         assert_eq!(ask_verb("transfer"), "send files");
     }
 
     #[test]
     fn make_a_code_is_one_add_verb_and_the_cli_mints_the_words() {
-        assert_eq!(code_args(0, " phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
-        assert_eq!(code_args(1, "dana").unwrap()[2], "person");
-        assert!(code_args(0, "phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
+        assert_eq!(own_code_args(" phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
+        assert!(own_code_args("phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
         // The name is optional (the owner's decision, reversing the required
         // name this test asserted since 6f225aea7): no name, no --name.
-        assert_eq!(code_args(0, "").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
-        assert_eq!(code_args(1, "  ").unwrap(), ["add", "--for", "person", "--via", "code", "--json"]);
-        assert_eq!(code_args(0, "--out=x"), None, "never read as a flag");
-        assert_eq!(code_args(1, "a\nb"), None);
-        assert_eq!(code_args(1, &"x".repeat(65)), None);
+        assert_eq!(own_code_args("").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
+        assert_eq!(own_code_args("  ").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
+        assert_eq!(own_code_args("--out=x"), None, "never read as a flag");
+        assert_eq!(own_code_args("a\nb"), None);
+        assert_eq!(own_code_args(&"x".repeat(65)), None);
     }
 
     /// "Your devices" opens to the devices it stands for, by name, and the
@@ -3088,37 +3164,36 @@ mod tests {
             }
             devices(&json!({"data": {"devices": [d]}})).remove(0)
         };
-        let ok = json!({"signaling": {"state": "connected", "for_secs": 30}, "refused": []});
         // Never seen, no failure known: says so, and the one step.
-        let f = offline_facts(&dev(json!({})), &ok, "This Mac", true, false, now);
+        let f = offline_facts(&dev(json!({})), "This Mac", false, now);
         assert_eq!(f.seen, "pixel-6a hasn't been seen from this Mac.");
         assert!(!f.known);
         assert_eq!(f.why, "Why is not known: this Mac has had no word from it.");
         assert_eq!(f.next, "Open tunlion on pixel-6a.");
-        let f = offline_facts(&dev(json!({"tier": "PAIRED"})), &ok, "This Mac", true, true, now);
+        let f = offline_facts(&dev(json!({"tier": "PAIRED"})), "This Mac", true, now);
         assert_eq!(f.next, "Ask them to open tunlion on pixel-6a.");
         // Seen: when, in words and how long ago.
-        let f = offline_facts(&dev(json!({"lastSeen": now - 3 * 3600})), &ok, "This Mac", true, false, now);
+        let f = offline_facts(&dev(json!({"lastSeen": now - 3 * 3600})), "This Mac", false, now);
         assert!(f.seen.starts_with("Last seen from this Mac ") && f.seen.ends_with(" (3 hours ago)."), "{}", f.seen);
-        // Known failures, first one wins, each with its step.
-        let f = offline_facts(&dev(json!({})), &ok, "This Mac", false, false, now);
+        // The failure the CLI named (its order, not the window's), with its step.
+        let why = |w: Value| dev(json!({ "offlineWhy": w }));
+        let f = offline_facts(&why(json!({"kind": "not_running"})), "This Mac", false, now);
         assert!(f.known && f.why.starts_with("tunlion isn't running on this Mac"), "{f:?}");
-        let off = json!({"signaling": {"state": "reconnecting", "for_secs": 30}, "refused": [{"name": "pixel-6a", "reason": "x", "at": 5}]});
-        let f = offline_facts(&dev(json!({})), &off, "This Mac", true, false, now);
+        let f = offline_facts(&why(json!({"kind": "off_server", "state": "reconnecting"})), "This Mac", false, now);
         assert!(f.known && f.why == "This Mac is off the tunlion server (reconnecting), so it can't find pixel-6a.", "{f:?}");
         assert_eq!(f.next, "Check this Mac's internet connection.");
-        let refused = json!({"signaling": {"state": "connected"}, "refused": [{"name": "other", "reason": "no"}, {"name": "pixel-6a", "reason": "it did not run the link key exchange", "at": 0}]});
-        let f = offline_facts(&dev(json!({})), &refused, "This Mac", true, false, now);
+        let refused = why(json!({"kind": "refused", "reason": "it did not run the link key exchange", "at": null}));
+        let f = offline_facts(&refused, "This Mac", false, now);
         assert_eq!(f.why, "This Mac refused its last link with pixel-6a: it did not run the link key exchange.");
         assert_eq!(f.next, "Update tunlion on pixel-6a and open it.");
-        let f = offline_facts(&dev(json!({"state": "revoked"})), &ok, "This Mac", true, false, now);
+        let f = offline_facts(&why(json!({"kind": "access", "state": "revoked"})), "This Mac", false, now);
         assert!(f.known && f.why == "Its access here is revoked, so this Mac doesn't link to it." && f.next.is_empty(), "{f:?}");
-        // A status with no signaling word (an older daemon, or none read)
-        // claims no failure.
-        let f = offline_facts(&dev(json!({})), &json!({}), "This Mac", true, false, now);
-        assert!(!f.known, "{f:?}");
+        // A kind this build does not know claims no failure; nor does a
+        // revoked row the CLI named no reason for (the window decides none).
+        assert!(!offline_facts(&why(json!({"kind": "later"})), "This Mac", false, now).known);
+        assert!(!offline_facts(&dev(json!({"state": "revoked"})), "This Mac", false, now).known);
         // Every line is whole.
-        for f in [offline_facts(&dev(json!({})), &ok, "", true, false, now), offline_facts(&dev(json!({})), &refused, "This Mac", true, false, now)] {
+        for f in [offline_facts(&dev(json!({})), "", false, now), offline_facts(&refused, "This Mac", false, now)] {
             for l in [&f.seen, &f.why, &f.next].into_iter().filter(|l| !l.is_empty()) {
                 assert!(l.ends_with('.') && !l.contains("  ") && !l.contains(" ."), "{l}");
             }
@@ -3267,6 +3342,25 @@ mod tests {
         assert_eq!(revoke_key_args("--yes"), None);
     }
 
+    /// One place decides each: the invitation's sentence and argv are
+    /// worded only here (the Slint page asks the plans through callbacks),
+    /// and the window hides itself from captures only through
+    /// [`capture_protected`]. A second copy fails this.
+    #[test]
+    fn let_someone_in_decides_in_one_place() {
+        let slint = include_str!("../ui/window.slint");
+        for twin in ["Whoever uses this code", "can join group", "When codes come to this window"] {
+            assert!(!slint.contains(twin), "window.slint words `{twin}` itself");
+        }
+        let window = include_str!("window.rs");
+        let production = window.split("#[cfg(test)]").next().unwrap();
+        let calls: Vec<&str> = production.match_indices("keep_out_of_captures(").map(|(i, _)| &production[i..i + 80.min(production.len() - i)]).collect();
+        assert!(!calls.is_empty());
+        for c in calls {
+            assert!(c.contains("capture_protected") || c.contains("false)"), "a capture block decided outside capture_protected: {c}");
+        }
+    }
+
     /// Only a join key on screen is hidden from captures; a pairing code,
     /// a guest code, a form or a result never is.
     #[test]
@@ -3275,6 +3369,47 @@ mod tests {
         for s in ["", "make", "making", "mcode", "mdone", "sheet", "key", "keymaking", "asks", "join", "joining", "rename"] {
             assert!(!capture_protected(s), "{s}");
         }
+    }
+
+    /// A router's page: each network it is on with who the rules let use
+    /// it (never a never-rule, a queued or an ended rule, or another
+    /// router's), its exit node grants, and what a Use row says.
+    #[test]
+    fn networks_say_who_may_use_them_from_the_rules() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "studio", "forwards": true, "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.40.0.0/16", "iface": "eth1"}]},
+            {"name": "nas", "forwards": true, "networks": [{"cidr": "192.168.9.0/24", "iface": "en0"}]}
+        ]}}));
+        let rules = tunlion_desktop_common::access::rules(&json!({"ok": true, "rules": [
+            {"name": "r1", "kind": "grant", "verb": "route:192.168.1.0/24", "who": {"type": "group", "name": "laptops"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac", "pixel"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r2", "kind": "never", "verb": "route:10.40.0.0/16", "who": {"type": "all"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r3", "kind": "grant", "verb": "route:10.40.0.0/16", "who": {"type": "device", "name": "x"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["x"], "on_matches": ["studio"], "state": "queued"},
+            {"name": "r4", "kind": "grant", "verb": "route:0.0.0.0/0", "exit": true, "who": {"type": "device", "name": "mac"}, "on": {"type": "device", "name": "studio"}, "who_matches": ["mac"], "on_matches": ["studio"], "state": "counts"},
+            {"name": "r5", "kind": "grant", "verb": "route:0.0.0.0/0", "exit": true, "who": {"type": "group", "name": "ci"}, "on": {"type": "device", "name": "nas"}, "who_matches": ["b1"], "on_matches": ["nas"], "state": "counts"}
+        ]})).unwrap();
+        let studio = d.iter().find(|x| x.name == "studio").unwrap();
+        let nets = router_nets(studio, Some(&rules));
+        assert_eq!((nets[0].state.as_str(), nets[0].sub.as_str(), nets[0].shared), ("Shared with 2 devices", "Allowed: mac, pixel", true));
+        assert_eq!((nets[1].state.as_str(), nets[1].sub.as_str(), nets[1].shared), ("Not shared", "No device may use this network yet.", false));
+        assert_eq!(router_nets(studio, None)[0].state, "", "no rules read: no claim either way");
+        let ex = exit_users("studio", "studio", &rules);
+        assert_eq!(ex, [ExitUser { rule: "r4".into(), who: "mac".into(), sub: "Granted: may send all internet traffic through studio".into() }]);
+        assert_eq!(exit_users("nas", "nas", &rules)[0].who, "ci (b1)");
+        // A Use row: granted by a rule, or this device's exit as the core
+        // reports it; "In use" only from the core.
+        let offers = use_offers(&d, "mac");
+        let at = |router: &str, exit: bool| offers.iter().find(|u| u.router == router && u.exit == exit && (exit || u.cidr == "192.168.1.0/24" || router == "nas")).unwrap().clone();
+        let ex = json!({"allowed": ["studio"], "inUse": "studio"});
+        assert_eq!(use_state(&at("studio", false), Some(&rules), "mac", "mac", None), "Granted");
+        assert_eq!(use_state(&at("nas", false), Some(&rules), "mac", "mac", None), "");
+        assert_eq!(use_state(&at("studio", true), Some(&rules), "mac", "mac", Some(&ex)), "In use");
+        assert_eq!(use_state(&at("studio", true), Some(&rules), "mac", "mac", None), "Granted", "the rule grants it; in use is the core's word only");
+        assert_eq!(use_state(&at("nas", true), Some(&rules), "mac", "mac", Some(&ex)), "");
+        assert_eq!(use_state(&at("studio", true), Some(&rules), "pixel", "mac", Some(&ex)), "", "another device's use is not this one's exits");
+        assert_eq!(exit_in_use(Some(&ex)), Some(("studio".to_string(), "All internet traffic goes out through studio.".to_string())));
+        assert_eq!(exit_in_use(Some(&json!({"allowed": ["nas"], "inUse": "evil"}))), None, "in use is believed only among the allowed");
+        assert_eq!(exit_in_use(Some(&json!({"allowed": ["nas"], "inUse": null}))), None);
+        assert_eq!(exit_in_use(None), None);
     }
 
     /// Another person's code, once used: the line says what they got; not

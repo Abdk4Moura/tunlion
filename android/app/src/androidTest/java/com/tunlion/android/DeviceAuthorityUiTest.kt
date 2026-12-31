@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import kotlinx.coroutines.runBlocking
+import uniffi.tunlion_core.LetInPath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -222,9 +223,9 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("Connect a device or share access").performClick()
         compose.onNodeWithTag("why-no-code").assertDoesNotExist()
         compose.onNodeWithText(ConnectStrings.SHOW).performScrollTo().assertIsEnabled().performClick()
-        compose.onNodeWithText(ConnectStrings.WHOSE).assertExists()
-        compose.onNodeWithText(ConnectStrings.THEIRS).performClick()
-        compose.onNodeWithText(ConnectStrings.UNTIL).assertExists()
+        compose.onNodeWithText(LetInStrings.name(LetInPath.PERSON)).performClick()
+        compose.onNodeWithTag("let-in-preview").assertExists()
+        compose.onNodeWithText(LetInStrings.MAKE_GUEST).assertExists()
     }
 
     /** Every way in to join this phone lands on the one field, never anything older. */
@@ -435,7 +436,8 @@ class DeviceAuthorityUiTest {
                 CoreSentFile("sent.txt", true, "sent.1.txt"),
                 CoreSentFile("lost.txt", false, null),
             ))))
-        compose.onAllNodesWithText("Files")[0].performClick()
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Receive something").performClick()
         compose.onNodeWithText("LAST SEND RESULT").performScrollTo().assertExists()
         compose.onNodeWithText("Code transfer").performScrollTo().assertExists()
         compose.onNodeWithText("Receiver acknowledged delivery · stored as sent.1.txt").performScrollTo().assertExists()

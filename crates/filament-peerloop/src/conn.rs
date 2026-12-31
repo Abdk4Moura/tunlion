@@ -721,6 +721,21 @@ impl Link {
         !same
     }
 
+    /// Start this link's identity over, as a link adopted in place does
+    /// (`conn::direct`): an identity proof is bound to the link it was made
+    /// on, so whatever this one proved before is dropped and the key is
+    /// inferred and proved again. The one place outside the identity proofs
+    /// that clears the claimed key.
+    pub fn restart_identity(&mut self) {
+        self.identity_device_pub = None;
+        self.announced_device_pub = None;
+        self.identity_user_pub = None;
+        self.identity_binding = BindingStrength::None;
+        self.identity_proven_fps = None;
+        self.identity_state = IdentityState::Pending;
+        self.identity_cert_expires = None;
+    }
+
     /// The device key the identity machine holds for this link, whether or not
     /// it is proven on this link. NOT an authenticated key: a decision asks
     /// `access_gate::peer_device_key`, a teardown sweep `link_named_keys`. Use

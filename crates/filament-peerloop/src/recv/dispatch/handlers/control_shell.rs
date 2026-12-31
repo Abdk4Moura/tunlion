@@ -789,22 +789,25 @@ impl RecvLoop<'_> {
         v: Value,
     ) -> Result<Step> {
         let RecvLoop {
+            ref host,
             ref mut ports,
             ref mut cleanup,
             ref mut conn,
             ref mut l2_muxes,
+            ref mut parked_opens,
             ..
         } = *self;
         let conn = &mut **conn;
-        // The endpoint returns the serving task so a future driver
-        // can join it; binding and dropping it here is today's
-        // detached behaviour, unchanged.
-        if let Some(task) = crate::mount::handle_mount_open(
+        let share_root = ports.daemon.fleet_share_root();
+        if let Some(task) = crate::recv::servers::open_mount(
+            &ports,
+            host.as_ref(),
             &mut *conn,
             &pid,
             &v,
             &mut *l2_muxes,
-            &ports.daemon.fleet_share_root(),
+            &share_root,
+            &mut *parked_opens,
         )
         .await
         {

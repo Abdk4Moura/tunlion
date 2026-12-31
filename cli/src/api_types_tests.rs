@@ -103,6 +103,7 @@ fn access_request() {
     let r = AccessRequest {
         accept: Some("1h".into()),
         answered_on: None,
+        approve_with: Some("owner_proof".into()),
         as_root: false,
         asked_at: at,
         asker_device: "dvps".into(),
@@ -132,7 +133,7 @@ fn access_request() {
     };
     pin(
         &r,
-        r#"{"accept":"1h","answered_on":null,"as_root":false,"asked_at":1796398500,"asker_device":"dvps","asker_kind":"your_device","asker_name":"dvps","capability":"shell","expires_at":1796402100,"granted_until":null,"holder_device":"studio","holder_is_mine":true,"holder_online":null,"holder_owner_name":null,"holds_until":null,"mine":false,"note":"deploy","proof_unavailable":null,"proofs":["owner_key_file","passkey"],"request_id":"e91c0f53a2b4","route":"target_person","status":"pending","target":"studio","target_headless":null,"target_is_here":false,"target_lockdown":false,"wants":"1h"}"#,
+        r#"{"accept":"1h","answered_on":null,"approve_with":"owner_proof","as_root":false,"asked_at":1796398500,"asker_device":"dvps","asker_kind":"your_device","asker_name":"dvps","capability":"shell","expires_at":1796402100,"granted_until":null,"holder_device":"studio","holder_is_mine":true,"holder_online":null,"holder_owner_name":null,"holds_until":null,"mine":false,"note":"deploy","proof_unavailable":null,"proofs":["owner_key_file","passkey"],"request_id":"e91c0f53a2b4","route":"target_person","status":"pending","target":"studio","target_headless":null,"target_is_here":false,"target_lockdown":false,"wants":"1h"}"#,
     );
     // In the report, first (the keys are alphabetical); absent when empty.
     let rep = RequestsReport {
@@ -213,4 +214,51 @@ fn card_lengths_are_the_models() {
     }
     assert_eq!(card_lengths(Some("45d"))[0].1, "45 days (asked)");
     assert_eq!(card_lengths(Some("3d"))[0].1, "3 days");
+}
+
+/// A router offers nothing unless it can forward; then each network once
+/// (a default route is none), then its exit node; in the same words on
+/// every client.
+#[test]
+fn route_offers_are_a_forwarding_devices_networks_then_its_exit() {
+    use crate::api_types::{route_offer_words, route_offers, RouteOffer};
+    // `exit` is the core's, as the JSON carries it.
+    let nets = vec![
+        ("192.168.1.0/24".to_string(), "eth0".to_string(), false),
+        ("10.0.0.0/16".to_string(), String::new(), false),
+        ("192.168.1.0/24".to_string(), "eth1".to_string(), false),
+        ("0.0.0.0/0".to_string(), "eth0".to_string(), true),
+    ];
+    assert!(route_offers(&nets, false).is_empty(), "no forwarding, no router");
+    let o = route_offers(&nets, true);
+    assert_eq!(
+        o,
+        vec![
+            RouteOffer { cidr: "192.168.1.0/24".into(), iface: "eth0".into(), exit: false },
+            RouteOffer { cidr: "10.0.0.0/16".into(), iface: String::new(), exit: false },
+            RouteOffer { cidr: "0.0.0.0/0".into(), iface: String::new(), exit: true },
+        ]
+    );
+    let words: Vec<String> = o.iter().map(|x| route_offer_words("studio", x)).collect();
+    assert_eq!(words, ["Use studio's network 192.168.1.0/24 (eth0)", "Use studio's network 10.0.0.0/16", "Use studio as exit node"]);
+    assert_eq!(route_offers(&[], true).len(), 1, "on no network: the exit node only");
+}
+
+/// None, the granted routers (the one in use marked), a named router not
+/// granted now; the setting points at its row.
+#[test]
+fn the_exit_choices_are_none_the_granted_routers_and_what_the_setting_names() {
+    use crate::api_types::exit_choices;
+    let allowed = vec!["studio".to_string(), "nas".to_string(), "studio".to_string(), String::new()];
+    let c = exit_choices(&allowed, Some("studio"), "granted");
+    let labels: Vec<&str> = c.rows.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(labels, ["None", "studio (in use)", "nas"]);
+    assert_eq!(c.rows[c.picked].0, "studio", "granted points at the one in use");
+    assert_eq!(exit_choices(&allowed, Some("studio"), "").picked, c.picked, "unset is granted");
+    assert_eq!(exit_choices(&allowed, Some("studio"), "none").picked, 0);
+    assert_eq!(exit_choices(&allowed, None, "nas").rows[2].0, "nas");
+    assert_eq!(exit_choices(&allowed, None, "nas").picked, 2);
+    let d = exit_choices(&["studio".to_string()], None, "desk");
+    assert_eq!((d.rows[d.picked].0.as_str(), d.rows[d.picked].1.as_str()), ("desk", "desk (not granted now)"));
+    assert_eq!(exit_choices(&[], Some("evil"), "").rows, vec![("none".to_string(), "None".to_string())], "in use must be granted");
 }

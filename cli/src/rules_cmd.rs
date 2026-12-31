@@ -149,6 +149,7 @@ fn queued_rows(ps: &PersistentAccessStore, me: &DeviceKey) -> Result<Vec<Value>>
             "name": crate::owner_proof::pending_name(&entry),
             "kind": if kind == Kind::Grant { "grant" } else { "never" },
             "who": who_json(&who),
+            "exit": filament_peerloop::access_contract::verb_exit(&verb),
             "verb": verb,
             "on": on_json(&on),
             "until": until,
@@ -197,7 +198,8 @@ pub(crate) fn rules_cmd(json_out: bool) -> Result<()> {
         let top = filament_peerloop::access_contract::with_allowances(&mut all, &rows, &allowances, &|pk| signed_by(&ps, pk), &labels());
         all.extend(queued);
         // The CLI's clock beside the rows, as the core gives it: clients word ends against it.
-        ui::json_out(&json!({ "ok": true, "now": now, "rules": all, "allowances": top }));
+        // What a rule form may offer: the checks `grant` and `never` run.
+        ui::json_out(&json!({ "ok": true, "now": now, "rules": all, "allowances": top, "forms": crate::access_target::rule_forms() }));
         return Ok(());
     }
     if rows.is_empty() && queued.is_empty() {

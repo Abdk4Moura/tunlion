@@ -43,7 +43,7 @@ esac
 
 fn row(name: &str, key: &str, online: Option<bool>) -> serde_json::Value {
     serde_json::json!({
-        "name": name, "key": key, "keyName": &key[..20], "tier": "FLEET", "online": online,
+        "name": name, "key": key, "keyName": &key[..20], "commandName": name, "tier": "FLEET", "online": online,
         "caps": ["transfer", "mount", "shell"], "capEnds": {}, "accessUntil": null, "state": "active",
         "address": "fdf1:1af7:c30d:26be:737e:da01:5ba5:80e5", "mesh": format!("{name}.tnmsebgvl2"),
         "membership": {"by": "owner"}, "lastSeen": null, "route": null, "routeShown": null, "lockdown": null,

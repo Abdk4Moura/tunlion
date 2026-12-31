@@ -122,6 +122,10 @@ impl Prefix {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// Whether this is an exit (`tunlion_access::net::is_exit_len`).
+    pub fn is_exit(&self) -> bool {
+        tunlion_access::net::is_exit_len(self.len)
+    }
 }
 
 /// What a grant allows. A route grant carries its prefix.
@@ -274,7 +278,9 @@ pub enum Object {
     /// On the wire `name` is absent when `None`.
     Enrol { device: DeviceKey, until: Option<Time>, name: Option<String> },
     /// The owner renames `device`. The newest `at` holds over the name its
-    /// `Enrol` gave (ties by hash).
+    /// `Enrol` gave (ties by hash); a signer dates it past every rename of the
+    /// device it holds, so a tie is only between renames neither signer had
+    /// heard of.
     Rename { device: DeviceKey, name: String, at: Time },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },

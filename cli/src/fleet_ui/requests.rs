@@ -162,15 +162,17 @@ pub fn render_approve_guard(request_id: u64, cap: &str) -> String {
     )
 }
 
-/// Render the approve success message.
-pub fn render_approve_success(peer_name: &crate::device_names::DeviceAddr, cap: &str, expiry: &str) -> String {
+/// Render the approve success message. `end_words`: how long it lasts, from
+/// [`filament_peerloop::consent::access_end_words`] ("until ...", ending
+/// with a full stop).
+pub fn render_approve_success(peer_name: &crate::device_names::DeviceAddr, cap: &str, end_words: &str) -> String {
     let label = if cap == "shell" {
         "act as you through a shell (OWNER-EQUIVALENT)"
     } else {
         cap
     };
     format!(
-        "{ok} {peer_name} can {label} until {expiry}.",
+        "{ok} {peer_name} can {label} {end_words}",
         ok = ui::paint(Tone::Ok, ui::glyph_ok()), peer_name = peer_name.shown())
 }
 
@@ -302,10 +304,10 @@ mod tests {
 
     #[test]
     fn approve_success() {
-        let s = render_approve_success(&crate::device_names::DeviceAddr::new("carol"), "send files", "15:12 (1h)");
+        let s = render_approve_success(&crate::device_names::DeviceAddr::new("carol"), "send files", "until 15:12.");
         assert!(s.contains("carol"), "must show peer name");
         assert!(s.contains("send files"), "must show capability");
-        assert!(s.contains("15:12 (1h)"), "must show the granted expiry");
+        assert!(s.contains("can send files until 15:12."), "must show the end: {s}");
     }
 
     #[test]

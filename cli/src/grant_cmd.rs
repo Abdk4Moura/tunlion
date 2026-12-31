@@ -108,13 +108,53 @@ fn until_text(u: Option<u64>) -> String {
 
 /// "from laptops may open a shell on servers until revoked".
 pub(crate) fn grant_text(g: &Grant) -> String {
-    crate::access_target::shown(&format!(
-        "from {} may {} on {} {}",
+    crate::access_target::shown(&format!("{} {}", grant_lead(g), until_text(g.until)))
+}
+
+/// A grant's words up to its end: "from laptops may open a shell on servers".
+fn grant_lead(g: &Grant) -> String {
+    format!(
+        "from {} may {} on {}{}",
         grantee_text(&g.from),
         verb_text(&g.verb),
-        format!("{}{}", target_text(&g.target), filament_peerloop::owner_words::accounts_words(&g.accounts)),
-        until_text(g.until)
-    ))
+        target_text(&g.target),
+        filament_peerloop::owner_words::accounts_words(&g.accounts)
+    )
+}
+
+/// The one device and verb a grant lets in on THIS device, when it names
+/// exactly that: only then is there one end the engine holds it to.
+fn one_device_here(g: &Grant, me: &DeviceKey) -> Option<(DeviceKey, Verb)> {
+    match (&g.from, &g.verb, &g.target) {
+        (Grantee::Device(d), GrantVerb::Use(v), Target::Device(t)) if t == me => Some((*d, *v)),
+        _ => None,
+    }
+}
+
+/// What a signed grant's confirmation says. A grant to one device on this
+/// device leads with the end that applies
+/// ([`filament_peerloop::consent::access_end_words`]: a grant never outlasts
+/// the device's own access here); any other rule is said as written
+/// ([`grant_text`]). `held`: the engine's answer for that device now. Pure.
+pub(crate) fn granted_text(g: &Grant, me: &DeviceKey, held: Option<Option<u64>>) -> String {
+    match one_device_here(g, me) {
+        // Only the words from the store are capped and cleaned: the end
+        // sentence is this program's own, and a cap must never cut it.
+        Some(_) => format!(
+            "{} {}",
+            crate::access_target::shown(&grant_lead(g)),
+            filament_peerloop::consent::access_end_words(g.until, held).trim_end_matches('.')
+        ),
+        None => grant_text(g),
+    }
+}
+
+/// [`granted_text`] for a grant just written to `ps`.
+fn granted_text_in(ps: &PersistentAccessStore, g: &Grant, me: &DeviceKey) -> String {
+    let held = one_device_here(g, me).and_then(|(d, v)| {
+        filament_peerloop::access_gate::held_until_in(ps, *me, d, filament_peerloop::access_store::convert_verb(v), now_utc_secs())
+    });
+    granted_text(g, me, held)
 }
 
 /// `--on builder,root@device`: the accounts before the first `@`, the target
@@ -256,6 +296,8 @@ pub(crate) async fn grant_cmd(
     // end is a usage error (exit 2) on any device. Only words a shell made of
     // an unquoted `*` need the store to tell apart, so they wait for it.
     let now = now_utc_secs();
+    // The asked length, as typed, for a route asked of the owner.
+    let until_raw = until.clone();
     let checked = match more.is_empty() {
         true => Some((parse_grant_verb(&verb)?, grant_until(until.as_deref(), now)?)),
         false => None,
@@ -310,10 +352,20 @@ pub(crate) async fn grant_cmd(
     // A device has one exit node: an exit grant replaces the one it holds,
     // revoked in the same owner proof, never added beside it.
     let replaced: Vec<GrantRow> =
-        exit_grants_replaced(&grant_rows(ps.store(), Some(&me), ps.local_state(), now), &grant).into_iter().cloned().collect();
+        filament_peerloop::owner_plan::exit_grants_replaced(&grant_rows(ps.store(), Some(&me), ps.local_state(), now), &grant).into_iter().cloned().collect();
     objects.extend(replaced.iter().map(|r| Object::Revoke { grant: r.name }));
     if preview {
         return crate::rules_cmd::print_preview(&ps, &me, &objects, &crate::rules_cmd::grant_sentence(&grant), json_out);
+    }
+    // A route for this device on another router, asked where no owner key
+    // is held: the owner is asked instead (a signed request), never a dead end.
+    if let (GrantVerb::Route(p), Grantee::Device(who), Target::Device(router)) = (&grant.verb, &grant.from, &grant.target) {
+        let path = route_ask_path(*who == me && *router != me, owner_proof_here(&config_dir, &ps), crate::policy::interactive_allowed() && !json_out, yes);
+        if path != AskPath::NotAsked {
+            let (p, router) = (*p, *router);
+            drop(ps);
+            return ask_owner_for_route(path, router, p, until_raw.as_deref(), json_out).await;
+        }
     }
     let device_layer = is_device_layer(&grant.target, &me);
     let queued_enrols = queued_enrolments(&config_dir)?;
@@ -323,7 +375,7 @@ pub(crate) async fn grant_cmd(
     let object = Object::Grant(grant.clone());
     if filament_peerloop::owner_plan::signs_as_device(&grant, device_layer, objects.len()) {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
-        report_signed("grant", &text, signed.hash(), "this device", json_out)?;
+        report_signed("grant", &granted_text_in(&ps, &grant, &me), signed.hash(), "this device", json_out)?;
         say_warning(warning, json_out);
         return Ok(());
     }
@@ -351,7 +403,7 @@ pub(crate) async fn grant_cmd(
     )
     .await?
     {
-        report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
+        report_signed("grant", &granted_text_in(&ps, &grant, &me), signed.hash(), "owner proof", json_out)?;
         say_warning(warning, json_out);
     }
     Ok(())
@@ -374,23 +426,152 @@ fn grant_screen(grant: &Grant, text: &str, device_layer: bool) -> Vec<String> {
     say
 }
 
-/// The live exit grants `new` replaces: when `new` is an exit route for one
-/// device, every other counting exit grant for that device. Pure.
-pub(crate) fn exit_grants_replaced<'a>(rows: &'a [GrantRow], new: &Grant) -> Vec<&'a GrantRow> {
-    let is_exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
-    if !is_exit(new) || !matches!(new.from, Grantee::Device(_)) {
-        return Vec::new();
-    }
-    rows.iter()
-        .filter(|r| r.counts() && is_exit(&r.grant) && r.grant.from == new.from)
-        .filter(|r| !(r.grant.target == new.target && r.grant.verb == new.verb))
-        .collect()
+/// What `grant <this device> route:<cidr> --on <router>` does on a device
+/// that holds no owner key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskPath {
+    /// Not that case: the grant goes on as typed.
+    NotAsked,
+    /// File the ask (`--yes`).
+    File,
+    /// A person at the terminal: offer to ask the owner.
+    Offer,
+    /// No one to ask: refuse (exit 4) with how to ask.
+    Refuse,
 }
+
+/// Whether this device can give owner proof now: an owner key held here
+/// (the device key or Touch ID), or a phone that can receive the ask.
+fn owner_proof_here(dir: &std::path::Path, ps: &PersistentAccessStore) -> bool {
+    filament_peerloop::owner_authority::owner_authority_in(dir, Some(ps)).holds_authority_here() || crate::phone_ask::phone_can_receive(dir)
+}
+
+/// [`owner_proof_here`] for this config dir, read now; false without a store.
+pub(crate) fn owner_proof_here_now() -> bool {
+    let dir = crate::settings::config_dir();
+    // A look writes nothing: no store, nothing opened (a fresh directory
+    // stays empty).
+    PersistentAccessStore::has_files(&dir) && PersistentAccessStore::open_shared(&dir).is_ok_and(|ps| owner_proof_here(&dir, &ps))
+}
+
+/// [`AskPath`] for a grant: `route_for_me` (a route grant for this device on
+/// another device), `owner_here` (this device can give owner proof: a key here or a phone),
+/// `person` (a terminal, no `--json`), `yes`. Pure.
+pub(crate) fn route_ask_path(route_for_me: bool, owner_here: bool, person: bool, yes: bool) -> AskPath {
+    match (route_for_me && !owner_here, yes, person) {
+        (false, _, _) => AskPath::NotAsked,
+        (true, true, _) => AskPath::File,
+        (true, false, true) => AskPath::Offer,
+        (true, false, false) => AskPath::Refuse,
+    }
+}
+
+/// The refusal without a person or `--yes`: what this device cannot do, and
+/// the two ways to ask. Pure.
+pub(crate) fn route_ask_refusal(command: &str) -> String {
+    format!(
+        "this device cannot give owner proof (no owner key here, no phone to ask), so it cannot sign a route grant; ask the owner instead: run `{command}` at a terminal, or add --yes to file the ask (it waits in `tunlion requests` on the owner's devices)"
+    )
+}
+
+/// Ask the owner for a route through `router` (a signed request,
+/// `signed_requests::file_route_ask`), or say how. `until` is the asked
+/// length when it is one (`7d`), else the request's default.
+pub(crate) async fn ask_owner_for_route(path: AskPath, router: DeviceKey, prefix: tunlion_objects::Prefix, until: Option<&str>, json_out: bool) -> Result<()> {
+    let cidr = format!("{}/{}", prefix.addr(), prefix.len());
+    let router_name = label(&router);
+    // The ask in the words `tunlion requests` shows it with.
+    let words = filament_peerloop::access_gate::parse_prefix(&cidr)
+        .map(|p| crate::signed_requests::ask_words(&crate::display_name(), &router_name, &tunlion_access::requests::Asked::Route(p)))
+        .unwrap_or_default();
+    match path {
+        AskPath::NotAsked => return Ok(()),
+        AskPath::Refuse => {
+            let command = format!("tunlion grant {} route:{cidr} --on {router_name}", crate::display_name());
+            return Err(err(ExitKind::Denied, route_ask_refusal(&command)));
+        }
+        AskPath::Offer => {
+            ui::say("  This device cannot give owner proof (no owner key here, no phone to ask), so it cannot sign this grant.");
+            if !confirm_yes_no(&format!("  Ask the owner: {words}? [Y/n]: "), true)? {
+                return Err(crate::cancelled());
+            }
+        }
+        AskPath::File => {}
+    }
+    let wants = until.filter(|u| crate::api_types::valid_length(u));
+    let id = crate::signed_requests::short_id(&crate::signed_requests::file_route_ask(router, prefix, wants).await?);
+    if json_out {
+        ui::json_out(&json!({ "ok": true, "verb": "grant", "asked": true, "request": id, "sentence": words }));
+    } else {
+        ui::say(&format!("{} asked the owner: {words} (request {id})", ui::glyph_ok()));
+        ui::say("  It waits in `tunlion requests` on the owner's devices; the route starts once it is approved.");
+    }
+    Ok(())
+}
+
+/// Whether the `exit-node` value names a router this device holds no
+/// counting exit grant through (`rows`: the grants here). `granted`,
+/// `none` and empty name none. Pure.
+pub(crate) fn exit_node_ungranted(value: &str, rows: &[GrantRow], me: &DeviceKey, router: &DeviceKey) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("granted") {
+        return false;
+    }
+    !rows.iter().any(|r| {
+        r.counts()
+            && r.grant.from == Grantee::Device(*me)
+            && r.grant.target == Target::Device(*router)
+            && matches!(&r.grant.verb, GrantVerb::Route(p) if p.is_exit())
+    })
+}
+
+/// `set exit-node <router>` with no exit grant through it: the same ask as
+/// `grant <this device> route:0.0.0.0/0 --on <router>` where no owner key is
+/// held (offered at a terminal, filed with --yes); with the owner key here,
+/// the grant to sign. The setting is stored either way: it takes effect
+/// once the grant counts.
+pub(crate) async fn exit_node_ask(value: &str, yes: bool, json_out: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Ok(());
+    }
+    let (Ok(me), Ok(ps)) = (self_dev(), PersistentAccessStore::open_shared(&config_dir)) else { return Ok(()) };
+    let Ok(router) = resolve_device(value.trim(), ps.store()) else { return Ok(()) };
+    if router == me || !exit_node_ungranted(value, &grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs()), &me, &router) {
+        return Ok(());
+    }
+    let owner_here = owner_proof_here(&config_dir, &ps);
+    drop(ps);
+    let command = format!("tunlion grant {} route:0.0.0.0/0 --on {}", crate::display_name(), label(&router));
+    let path = route_ask_path(true, owner_here, crate::policy::interactive_allowed() && !json_out, yes);
+    match path {
+        AskPath::NotAsked => {
+            ui::say(&format!("  No exit grant names {} for this device yet: {command}", label(&router)));
+            Ok(())
+        }
+        AskPath::Refuse => {
+            ui::say(&format!("  No exit grant names {} for this device yet. {}", label(&router), crate::grant_pick::capitalized(&route_ask_refusal(&command))));
+            Ok(())
+        }
+        _ => {
+            let GrantVerb::Route(exit) = parse_grant_verb("route:0.0.0.0/0")? else { return Ok(()) };
+            match ask_owner_for_route(path, router, exit, None, json_out).await {
+                // Declined: the setting stays as set, nothing is asked.
+                Err(e) if e.to_string() == "cancelled" => {
+                    ui::say("  Not asked. The setting is kept; it takes effect once an exit grant through it counts.");
+                    Ok(())
+                }
+                r => r,
+            }
+        }
+    }
+}
+
 
 /// What a router says about itself, as this device knows it: the networks
 /// it is on and whether it can forward. This device's own now; another's
 /// from its last verified announce (`devices --json`); `None` unknown.
-async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String, String)>, bool)> {
+async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String, String, bool)>, bool)> {
     let l3 = crate::l3_state::current().await;
     if router == me {
         let here = crate::grant_pick::here_router(&l3);
@@ -404,7 +585,7 @@ async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String
 /// The lines a route grant's review adds about its router: unknown facts,
 /// a router that cannot forward, and a network it is not on (with the
 /// networks it is on). An exit route needs only the forwarding. Pure.
-pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String, String)>, bool)>) -> Vec<String> {
+pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String, String, bool)>, bool)>) -> Vec<String> {
     let Some((networks, forwards)) = facts else {
         return vec![format!("  What {router} is on is not known here (it has not linked with this device): check it can reach {cidr}.")];
     };
@@ -412,14 +593,14 @@ pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String,
     if !forwards {
         out.push(format!("  {router} cannot forward for peers (that needs Linux with the kernel TUN), so this route carries nothing there."));
     }
-    let exit = tunlion_lan::iface::parse_net(cidr).is_some_and(|(_, len)| len == 0);
+    let exit = filament_peerloop::access_gate::is_exit_cidr(cidr);
     let on = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| {
-        let nets: Vec<_> = networks.iter().filter_map(|(c, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
+        let nets: Vec<_> = networks.iter().filter_map(|(c, _, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
         filament_peerloop::mesh::route::on_network(&p, &nets)
     });
     if !exit && !on {
         let list: Vec<String> =
-            networks.iter().map(|(c, i)| if i.is_empty() { c.clone() } else { format!("{c} ({i})") }).collect();
+            networks.iter().map(|(c, i, _)| if i.is_empty() { c.clone() } else { format!("{c} ({i})") }).collect();
         out.push(if list.is_empty() {
             format!("  {router} is not on {cidr}, and on no network it could share.")
         } else {
@@ -740,8 +921,8 @@ pub(crate) async fn never_cmd(
     let who = crate::access_target::parse_who(&who, ps.store(), &words)?;
     let on = crate::access_target::parse_on(on.as_deref(), me, ps.store(), &words)?;
     let mut objects = words.makes.take();
-    if matches!(on, Target::Service(..) | Target::ServiceGroup(_)) {
-        bail_usage!("a never is on devices (a device, a group, @all, @default or a pattern), not on a service");
+    if let Some(why) = crate::access_target::never_on_refusal(&on) {
+        bail_usage!("{why}");
     }
     let object = Object::Never { who: who.clone(), verb: v, on: on.clone() };
     let text = crate::rules_cmd::rule_sentence(crate::rules_cmd::Kind::Never, &who, name, &on);
@@ -834,6 +1015,32 @@ mod tests {
     use super::*;
     use tunlion_objects::PublicKey;
 
+    /// A grant to one device here leads with the end the engine holds it to
+    /// (the device's own access here), then the grant's own; any other rule
+    /// is said as written.
+    #[test]
+    fn a_grant_to_one_device_here_leads_with_the_end_that_applies() {
+        let _cfg = crate::tests::scratch_config_dir("a_grant_to_one_device_here_leads_with_the_end_that_applies");
+        let (me, dvps) = ([1u8; 32], [2u8; 32]);
+        let g = Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(dvps),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(me),
+            until: None,
+        };
+        let standing = 1_798_819_320; // 2027-01-01 16:02 UTC
+        let t = granted_text(&g, &me, Some(Some(standing)));
+        assert!(t.ends_with("until 2027-01-01 16:02 UTC, when its own access here ends. Your grant itself has no end"), "{t}");
+        assert!(!t.contains("until revoked"), "{t}");
+        assert!(granted_text(&g, &me, Some(None)).ends_with("until you revoke it (NO END)"));
+        let timed = Grant { until: Some(standing - 3600), ..g.clone() };
+        assert!(granted_text(&timed, &me, Some(Some(standing - 3600))).ends_with("until 2027-01-01 15:02 UTC"));
+        let other = Grant { target: Target::Device([3u8; 32]), ..g.clone() };
+        assert_eq!(granted_text(&other, &me, Some(Some(standing))), grant_text(&other), "a rule elsewhere is said as written");
+    }
+
     #[test]
     fn grants_json_names_each_grants_own_end() {
         let _cfg = crate::tests::scratch_config_dir("grants_json_names_each_grants_own_end");
@@ -903,9 +1110,51 @@ mod tests {
         assert_eq!(visible_grants(&rows, true).len(), 4, "-v shows every row");
     }
 
+    /// A route grant for this device on another router, where no owner key
+    /// is held, asks the owner: filed with --yes, offered at a terminal,
+    /// refused (exit 4, with how) otherwise. Anything else is the grant as
+    /// typed.
+    #[test]
+    fn a_route_for_this_device_without_an_owner_key_asks_the_owner() {
+        for person in [false, true] {
+            for yes in [false, true] {
+                assert_eq!(route_ask_path(false, false, person, yes), AskPath::NotAsked, "not a route for me");
+                assert_eq!(route_ask_path(true, true, person, yes), AskPath::NotAsked, "the owner key is here");
+            }
+        }
+        assert_eq!(route_ask_path(true, false, false, true), AskPath::File);
+        assert_eq!(route_ask_path(true, false, true, true), AskPath::File);
+        assert_eq!(route_ask_path(true, false, true, false), AskPath::Offer);
+        assert_eq!(route_ask_path(true, false, false, false), AskPath::Refuse);
+        let why = route_ask_refusal("tunlion grant phone route:0.0.0.0/0 --on studio");
+        assert!(why.contains("--yes") && why.contains("tunlion requests") && !why.contains('\u{2014}'), "{why}");
+    }
+
+    /// `set exit-node <router>` asks only for a router this device holds
+    /// no counting exit grant through.
+    #[test]
+    fn an_exit_node_setting_asks_only_without_its_grant() {
+        let (me, studio, nas) = ([1u8; 32], [3u8; 32], [4u8; 32]);
+        let mut held = row(Target::Device(studio), PublicKey::ed25519([9u8; 32]));
+        held.grant.from = Grantee::Device(me);
+        held.grant.verb = parse_grant_verb("route:0.0.0.0/0").unwrap();
+        let rows = vec![held.clone()];
+        assert!(!exit_node_ungranted("studio", &rows, &me, &studio), "held");
+        assert!(exit_node_ungranted("nas", &rows, &me, &nas), "not held");
+        for v in ["none", "granted", " ", "NONE"] {
+            assert!(!exit_node_ungranted(v, &rows, &me, &nas), "{v} names no router");
+        }
+        let mut revoked = held.clone();
+        revoked.revoked = true;
+        assert!(exit_node_ungranted("studio", &[revoked], &me, &studio), "a revoked grant is no grant");
+        let mut lan = held;
+        lan.grant.verb = parse_grant_verb("route:192.168.1.0/24").unwrap();
+        assert!(exit_node_ungranted("studio", &[lan], &me, &studio), "a network grant is not an exit grant");
+    }
+
     #[test]
     fn the_review_says_when_the_router_is_not_on_the_network() {
-        let facts = (vec![("192.168.1.0/24".to_string(), "eth0".to_string()), ("10.0.0.0/16".to_string(), String::new())], true);
+        let facts = (vec![("192.168.1.0/24".to_string(), "eth0".to_string(), false), ("10.0.0.0/16".to_string(), String::new(), false)], true);
         assert!(route_notes("192.168.1.0/24", "studio", Some(&facts)).is_empty(), "on it");
         assert!(route_notes("192.168.1.128/25", "studio", Some(&facts)).is_empty(), "inside it");
         assert_eq!(
@@ -944,10 +1193,10 @@ mod tests {
         gone.revoked = true;
         let rows = vec![old, v6, lan, other, gone];
         let new = route("0.0.0.0/0", phone, nas).grant;
-        let replaced: Vec<String> = exit_grants_replaced(&rows, &new).iter().map(|r| format!("{:?}", r.grant.verb)).collect();
+        let replaced: Vec<String> = filament_peerloop::owner_plan::exit_grants_replaced(&rows, &new).iter().map(|r| format!("{:?}", r.grant.verb)).collect();
         assert_eq!(replaced.len(), 2, "the phone's two exit grants via studio: {replaced:?}");
-        assert!(exit_grants_replaced(&rows, &rows[2].grant).is_empty(), "a network grant replaces nothing");
-        assert!(exit_grants_replaced(&rows, &rows[0].grant).iter().all(|r| r.grant.target != rows[0].grant.target || r.grant.verb != rows[0].grant.verb), "the same grant again is not replaced by itself");
+        assert!(filament_peerloop::owner_plan::exit_grants_replaced(&rows, &rows[2].grant).is_empty(), "a network grant replaces nothing");
+        assert!(filament_peerloop::owner_plan::exit_grants_replaced(&rows, &rows[0].grant).iter().all(|r| r.grant.target != rows[0].grant.target || r.grant.verb != rows[0].grant.verb), "the same grant again is not replaced by itself");
     }
 
     fn row(target: Target, signer: PublicKey) -> GrantRow {

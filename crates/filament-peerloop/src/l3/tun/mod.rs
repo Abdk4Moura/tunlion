@@ -69,7 +69,7 @@ pub enum WintunFailure {
 }
 
 pub use crate::mesh::{
-    host_overlay_mode, host_platform, overlay_mode, KernelRights, OverlayPlatform, OverlayPreference,
+    host_overlay_mode, overlay_mode, KernelRights, OverlayPlatform, OverlayPreference,
 };
 
 /// Marker in the load error: neither trusted location has a wintun.dll.

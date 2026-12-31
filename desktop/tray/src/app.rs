@@ -586,7 +586,7 @@ impl Core {
         self.snap
             .requests
             .as_ref()
-            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count())
+            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.card_here()).count())
             .unwrap_or(0)
     }
 
@@ -596,20 +596,18 @@ impl Core {
         if self.knock_left > 0 {
             self.knock_left -= 1;
         }
-        self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
-        if let Some(Ok(Some(st))) = self.window.as_mut().map(Child::try_wait) {
-            self.window = None;
-            clear_code_busy();
-            // A window that ended on its own with a failure (a panic aborts
-            // it) is said, never gone without a word. One this tray ended (a
-            // new window replacing it) was taken out first and is not here.
-            let p = common::state_file(common::WINDOW_PANIC);
-            let panic = std::fs::read_to_string(&p).ok();
-            let _ = std::fs::remove_file(&p);
-            if let Some(body) = window_ended_line(st.success(), panic.as_deref()) {
-                log(&format!("window ended ({st}): {}", panic.as_deref().unwrap_or("no panic noted")));
-                crate::platform::notify("tunlion's window closed", &body);
+        // A popover that ended leaves no note behind (its own, by its pid).
+        self.ui.retain_mut(|c| match c.try_wait() {
+            Ok(Some(_)) => {
+                let _ = common::take_panic_note(c.id());
+                false
             }
+            _ => true,
+        });
+        if let Some(Ok(Some(st))) = self.window.as_mut().map(Child::try_wait) {
+            let pid = self.window.take().map_or(0, |w| w.id());
+            clear_code_busy();
+            say_window_ended(pid, st);
         }
         self.first_run_popover();
         // The native window's requests: start tunlion, and Start at login.
@@ -747,25 +745,18 @@ impl Core {
         }
     }
 
-    /// Open the native window on `route` (a deep link). One window: an open
-    /// one is closed and opened again on the new route.
+    /// Open the native window on `route` (a deep link). One window: a live
+    /// one is brought to the front on the new route, never closed (it may
+    /// hold a code in progress, a sheet, a page); none, or one that ended,
+    /// is started.
     fn open_window(&mut self, route: &str) {
         let exe = common::popover_exe();
         if !exe.is_file() {
             log(&format!("no window at {}", exe.display()));
             return;
         }
-        if let Some(mut w) = self.window.take() {
-            let _ = w.kill();
-            let _ = w.wait();
-            clear_code_busy();
-        }
-        let mut c = std::process::Command::new(exe);
-        common::no_window(&mut c);
-        c.args(window_args(route, self.snap.me.as_deref()));
-        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            Ok(child) => self.window = Some(child),
-            Err(e) => log(&format!("could not open the native window: {e}")),
+        if let Err(e) = open_or_focus(&mut self.window, &exe, &window_args(route, self.snap.me.as_deref()), route) {
+            log(&format!("could not open the native window: {e}"));
         }
     }
 
@@ -1111,6 +1102,45 @@ fn clear_code_busy() {
     }
 }
 
+/// The one decision on opening the window: a live window process (in
+/// `slot`) is asked to come to the front on `route`
+/// ([`common::WINDOW_ROUTE_REQUEST`]); none, or one that has ended, is
+/// replaced by a new one started as `exe ARGS`. True when it focused.
+pub fn open_or_focus(slot: &mut Option<Child>, exe: &Path, args: &[String], route: &str) -> std::io::Result<bool> {
+    if let Some(w) = slot.as_mut()
+        && matches!(w.try_wait(), Ok(None))
+    {
+        common::write_atomic(&common::state_file(common::WINDOW_ROUTE_REQUEST), route.as_bytes())?;
+        return Ok(true);
+    }
+    if let Some(mut old) = slot.take() {
+        // Ended before a tick noticed: said here, with its own note.
+        if let Ok(Some(st)) = old.try_wait() {
+            say_window_ended(old.id(), st);
+        }
+        clear_code_busy();
+    }
+    // A request left for a window that is gone is not the new one's.
+    let _ = std::fs::remove_file(common::state_file(common::WINDOW_ROUTE_REQUEST));
+    let mut c = std::process::Command::new(exe);
+    common::no_window(&mut c);
+    c.args(args);
+    *slot = Some(c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+    Ok(false)
+}
+
+/// A window process `pid` that ended on its own with a failure (a panic
+/// aborts it) is said, never gone without a word, with the panic it noted
+/// (its own note, by its pid). One this tray ended (a new window replacing
+/// it) was taken out first and is not here.
+fn say_window_ended(pid: u32, st: std::process::ExitStatus) {
+    let panic = common::take_panic_note(pid);
+    if let Some(body) = window_ended_line(st.success(), panic.as_deref()) {
+        log(&format!("window ended ({st}): {}", panic.as_deref().unwrap_or("no panic noted")));
+        crate::platform::notify("tunlion's window closed", &body);
+    }
+}
+
 /// What the tray says when its window process ended: nothing for a window
 /// that closed normally; else that it stopped, and the panic it noted when
 /// there is one. Pure.
@@ -1223,6 +1253,61 @@ mod tests {
             window_ended_line(false, Some("index out of bounds at popover/src/window.rs:1400\n")).unwrap(),
             "It stopped after an error (index out of bounds at popover/src/window.rs:1400). Open it again from the menu."
         );
+    }
+
+    /// One decision opens the window: open_or_focus. No other path starts a
+    /// window process (`--window`) or replaces the one running.
+    #[test]
+    fn only_open_or_focus_starts_the_window() {
+        let mut prod = String::new();
+        for (name, text) in [("app.rs", include_str!("app.rs")), ("main.rs", include_str!("main.rs")), ("native.rs", include_str!("native.rs")), ("linux.rs", include_str!("linux.rs"))] {
+            let cut = text.find("#[cfg(test)]\nmod tests").map_or(text, |i| &text[..i]);
+            prod.push_str(&format!("// {name}\n{cut}"));
+        }
+        let code: Vec<&str> = prod.lines().map(|l| l.split("//").next().unwrap_or_default()).collect();
+        let count = |n: &str| code.iter().filter(|l| l.contains(n)).count();
+        assert_eq!(count("open_or_focus("), 2, "its definition and the one caller, open_window");
+        assert_eq!(count("window_args("), 2, "its definition and open_window");
+        assert_eq!(count("\"--window\""), 1, "only window_args names the window");
+        assert_eq!(count("self.window = Some"), 0, "the window slot is filled by open_or_focus only");
+    }
+
+    /// Opening the window while it runs brings that same window (the same
+    /// process, with whatever it holds) to the front on the new route; it
+    /// is never killed and started again.
+    #[cfg(unix)]
+    #[test]
+    fn opening_again_focuses_the_live_window_on_the_route() {
+        use super::open_or_focus;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tl-tray-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: this test alone reads the state directory.
+        unsafe { std::env::set_var("TUNLION_DESKTOP_STATE", &dir) };
+        let exe = dir.join("window");
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut slot = None;
+        assert!(!open_or_focus(&mut slot, &exe, &[], "").unwrap(), "none running: started");
+        let first = slot.as_ref().unwrap().id();
+        assert!(open_or_focus(&mut slot, &exe, &[], "device=dovm").unwrap(), "running: focused");
+        assert_eq!(slot.as_mut().unwrap().try_wait().unwrap(), None, "the window still runs");
+        assert_eq!(slot.as_ref().unwrap().id(), first, "the same window, not a new one");
+        let req = tunlion_desktop_common::state_file(tunlion_desktop_common::WINDOW_ROUTE_REQUEST);
+        assert_eq!(std::fs::read_to_string(&req).unwrap(), "device=dovm", "asked to show the route");
+        // One that ended is started again, and an old request is not its.
+        let mut w = slot.take().unwrap();
+        let _ = w.kill();
+        let _ = w.wait();
+        slot = Some(w);
+        assert!(!open_or_focus(&mut slot, &exe, &[], "").unwrap());
+        assert_ne!(slot.as_ref().unwrap().id(), first);
+        assert!(!req.exists());
+        let mut w = slot.take().unwrap();
+        let _ = w.kill();
+        let _ = w.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::{popover_args, ui_dir, view_request};

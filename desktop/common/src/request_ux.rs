@@ -215,15 +215,14 @@ pub fn title(asker: &str, verb: Verb) -> String {
 
 /// A signed request's title: [`title`], or for the use of a network, which
 /// network through which device: `phone asks to use studio's network
-/// 192.168.1.0/24`, `phone asks to use studio as exit node` (the CLI's
-/// `signed_requests::ask_words`).
+/// 192.168.1.0/24`, `phone asks to use studio as exit node`. The words are
+/// `request_words::ask_words`, the one copy every surface uses.
 pub fn signed_title(asker: &str, verb: Verb, target: &str, network: Option<&str>) -> String {
+    use crate::request_words::{ask_words, Ask};
+    let network = network.map(shown);
     match verb {
-        Verb::Route { exit: true } => format!("{} asks to use {} as exit node", shown(asker), shown(target)),
-        Verb::Route { exit: false } => match network {
-            Some(n) => format!("{} asks to use {}'s network {}", shown(asker), shown(target), shown(n)),
-            None => format!("{} asks to use {}'s network", shown(asker), shown(target)),
-        },
+        Verb::Route { exit: true } => ask_words(&shown(asker), &shown(target), Ask::Exit),
+        Verb::Route { exit: false } => ask_words(&shown(asker), &shown(target), Ask::Network(network.as_deref().unwrap_or_default())).trim_end().to_string(),
         _ => title(asker, verb),
     }
 }
@@ -312,11 +311,7 @@ pub fn warn(verb: Verb, asker: &str, on: &str, kind: Kind) -> String {
     match verb {
         Verb::Shell { as_root: true } => format!("This shell runs as root: {} can change anything on {}.", shown(asker), shown(on)),
         Verb::Shell { as_root: false } if kind != Kind::YourDevice => format!("A shell lets {} do anything you can on {}.", shown(asker), shown(on)),
-        Verb::Route { exit: true } => format!(
-            "All of {}'s internet traffic would go out through {}. It needs a passkey, Touch ID or the recovery phrase.",
-            shown(asker),
-            shown(on)
-        ),
+        Verb::Route { exit: true } => format!("{}.", crate::request_words::exit_warning(&shown(asker), &shown(on)).to_uppercase_first()),
         _ => String::new(),
     }
 }
@@ -683,7 +678,7 @@ mod tests {
         assert_eq!(signed_title("phone", Verb::Files, "studio", None), title("phone", Verb::Files));
         assert_eq!(
             warn(exit, "phone", "studio", Kind::YourDevice),
-            "All of phone's internet traffic would go out through studio. It needs a passkey, Touch ID or the recovery phrase."
+            "All of phone's internet traffic would go out through studio; approving needs a passkey, Touch ID or the recovery phrase."
         );
         assert_eq!(warn(route, "phone", "studio", Kind::YourDevice), "");
         assert_eq!(route.ttl(), "24 hours");

@@ -1,8 +1,8 @@
 //! The window's read runs its `tunlion` processes at once: the Requests page
 //! has its data after the slowest read, not after the sum of nine. The fake
-//! CLI's `devices` and `requests` each wait (bounded) for the other to have
-//! started: run one after the other, the first one waits out its bound and
-//! says so; run together, they meet.
+//! CLI's `devices` and `requests` meet on a FIFO (each blocks, bounded,
+//! until the other opens it): run one after the other, each waits out its
+//! bound and says so; run together, they meet.
 //!
 //! One test in its own process: the testing platform is installed once.
 #![cfg(unix)]
@@ -14,19 +14,14 @@ use tunlion_popover as pop;
 
 const FAKE: &str = r#"#!/bin/sh
 d="$FAKE_DIR"
+# A rendezvous on a FIFO: opening it to write blocks until a reader opens it,
+# and the other way round. Bounded by timeout.
 meet() {
-  : > "$d/started-$1"
-  i=0
-  while [ ! -e "$d/started-$2" ]; do
-    i=$((i + 1))
-    [ "$i" -gt 60 ] && { echo "$1 waited" >> "$d/meet.log"; return; }
-    sleep 0.05
-  done
-  echo "$1 met" >> "$d/meet.log"
+  if timeout 3 sh -c "$2" ; then echo "$1 met" >> "$d/meet.log"; else echo "$1 waited" >> "$d/meet.log"; fi
 }
 case "$1 $2" in
-  "devices --json") meet devices requests; cat "$d/devices.json" ;;
-  "requests --json") meet requests devices; cat "$d/requests.json" ;;
+  "devices --json") meet devices ': > "$FAKE_DIR/meet"'; cat "$d/devices.json" ;;
+  "requests --json") meet requests 'cat "$FAKE_DIR/meet" > /dev/null'; cat "$d/requests.json" ;;
   "status --json") cat "$d/status.json" ;;
   *) exit 2 ;;
 esac
@@ -42,6 +37,7 @@ fn the_reads_run_at_once() {
     for (f, k) in [("devices.json", "devices"), ("requests.json", "requests"), ("status.json", "status")] {
         std::fs::write(dir.join(f), v[k].to_string()).unwrap();
     }
+    assert!(std::process::Command::new("mkfifo").arg(dir.join("meet")).status().unwrap().success());
     let exe = dir.join("tunlion");
     std::fs::write(&exe, FAKE).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();

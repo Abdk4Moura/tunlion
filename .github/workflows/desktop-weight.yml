@@ -19,6 +19,7 @@ on:
     paths:
       - "desktop/**"
       - "cli/src/api_types.rs"
+      - "cli/src/let_in.rs"
       - ".github/workflows/desktop-weight.yml"
       - ".github/workflows/desktop-release.yml"
   push:
@@ -26,6 +27,7 @@ on:
     paths:
       - "desktop/**"
       - "cli/src/api_types.rs"
+      - "cli/src/let_in.rs"
   workflow_dispatch:
 
     inputs:

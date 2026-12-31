@@ -106,6 +106,9 @@ pub struct Rule {
     pub signed_by: String,
     /// counts, queued, ended, revoked.
     pub state: String,
+    /// Its verb routes an exit prefix: the CLI's `exit` (the core's rule),
+    /// never read here from the verb's text.
+    pub exit: bool,
 }
 
 fn names(v: &Value) -> Vec<String> {
@@ -135,10 +138,62 @@ pub fn rules(v: &Value) -> Option<Vec<Rule>> {
                     sentence: crate::clean_line(row["sentence"].as_str().unwrap_or_default()),
                     signed_by: row["signed_by"].as_str().unwrap_or_default().to_string(),
                     state: row["state"].as_str().unwrap_or("counts").to_string(),
+                    exit: row["exit"].as_bool() == Some(true),
                 })
             })
             .collect(),
     )
+}
+
+/// What the rule form may offer, as the CLI says it (`rules --json`
+/// `forms`, from the checks `grant` and `never` run): for a grant, each
+/// verb (`route` for any `route:CIDR`) with the kinds of `on` it takes; for
+/// a never, its verbs and the kinds of `on`. Nothing is decided here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Forms {
+    pub grant: Vec<(String, Vec<String>)>,
+    pub never_verbs: Vec<String>,
+    pub never_on: Vec<String>,
+}
+
+impl Forms {
+    /// May the form offer `verb` (`never`: in a never)?
+    pub fn verb_ok(&self, never: bool, verb: &str) -> bool {
+        if never { self.never_verbs.iter().any(|v| v == verb) } else { self.grant.iter().any(|(v, _)| v == Self::key(verb)) }
+    }
+
+    /// May it offer `on` (a side of `kind`, in the words of a rule side's
+    /// `type`) with `verb`?
+    pub fn on_ok(&self, never: bool, verb: &str, kind: &str) -> bool {
+        if never {
+            return self.never_on.iter().any(|k| k == kind);
+        }
+        self.grant.iter().find(|(v, _)| v == Self::key(verb)).is_some_and(|(_, on)| on.iter().any(|k| k == kind))
+    }
+
+    fn key(verb: &str) -> &str {
+        if verb.starts_with("route:") { "route" } else { verb }
+    }
+}
+
+/// `rules --json` `forms`. None: the CLI gave none.
+pub fn forms(v: &Value) -> Option<Forms> {
+    let f = v.get("forms")?;
+    let list = |x: &Value| x.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    Some(Forms {
+        grant: f["grant"].as_object()?.iter().map(|(k, on)| (k.clone(), list(on))).collect(),
+        never_verbs: list(&f["never"]["verbs"]),
+        never_on: list(&f["never"]["on"]),
+    })
+}
+
+/// The kind of `on` a picked side is, in the words of a rule side's
+/// `type`: a group of services is `service_group`.
+pub fn on_kind(sel: &Sel, groups: &[Group]) -> String {
+    if sel.kind == "group" && groups.iter().any(|g| g.name == sel.name && g.kind == "services") {
+        return "service_group".into();
+    }
+    sel.kind.clone()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,27 +315,16 @@ pub fn prep(verb: &str) -> &'static str {
 /// The verbs the composer offers, in its order.
 pub const VERBS: [&str; 4] = ["shell", "files", "folders", "connect"];
 
-/// A prefix a device serves that is a default route (`0.0.0.0/0`,
-/// `::/0`): the device offers itself as an exit node for all traffic.
-pub fn is_exit(cidr: &str) -> bool {
-    matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
-}
-
 /// The grant verb that lets a device use a prefix: `route:192.168.1.0/24`.
 pub fn route_verb(cidr: &str) -> String {
     format!("route:{}", cidr.trim())
 }
 
-/// A served prefix as a device's page says it: "can reach
-/// 192.168.1.0/24", or "can be an exit node (all internet traffic)".
-pub fn reach_line(cidr: &str) -> String {
-    if is_exit(cidr) { "can be an exit node (all internet traffic)".into() } else { format!("can reach {}", cidr.trim()) }
-}
-
-/// The composer's confirmation for a sentence whose verb is an exit route,
-/// naming what it gives; None for any other verb.
-pub fn exit_line(verb: &str, who: Option<&Sel>, on: Option<&Sel>) -> Option<String> {
-    if !verb.strip_prefix("route:").is_some_and(is_exit) {
+/// The composer's confirmation for a sentence whose verb is an exit route
+/// (`exit`: the CLI's word on the prefix), naming what it gives; None for any
+/// other verb.
+pub fn exit_line(exit: bool, who: Option<&Sel>, on: Option<&Sel>) -> Option<String> {
+    if !exit {
         return None;
     }
     let who = who.filter(|w| !w.name.is_empty() || w.kind != "pattern").map_or_else(|| "who you pick".to_string(), Sel::word);
@@ -612,7 +656,21 @@ pub fn devices(v: &Value) -> Vec<(String, String)> {
 /// one place the two lists meet (`devices --json` addresses a device by its
 /// key name, these by its label). None for no key, or a device not listed.
 pub fn rules_name<'a>(devices: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    devices.iter().find(|(_, k)| !key.is_empty() && k.eq_ignore_ascii_case(key)).map(|(n, _)| n.as_str())
+    devices.iter().find(|(_, k)| same_key(k, key)).map(|(n, _)| n.as_str())
+}
+
+/// The inverse of [`rules_name`]: of `rows` (the window's device rows, each
+/// with its key, `key_of`), the one the rules call `name`. Met at the key
+/// only, never by comparing a row's key name with the rules' label (two
+/// different namings: 8b3d8ed). None when the rules name no such device.
+pub fn device_of_rules_name<'a, D>(rows: &'a [D], key_of: impl Fn(&D) -> &str, devices: &[(String, String)], name: &str) -> Option<&'a D> {
+    let (_, key) = devices.iter().find(|(n, k)| n == name && !k.is_empty())?;
+    rows.iter().find(|d| same_key(key_of(d), key))
+}
+
+/// Two device keys are the same key: hex, in either case.
+fn same_key(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
 /// The group changes waiting in `pending list --json`, each once: a create
@@ -1151,6 +1209,22 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 mod tests {
     use super::*;
 
+    /// The rules' name meets a device row at its key only (any case): a row
+    /// whose key name happens to equal the rules' label is another device.
+    #[test]
+    fn a_rules_name_is_the_device_with_its_key() {
+        let rules = vec![("studio".to_string(), "AB12".to_string()), ("laptop".to_string(), String::new())];
+        // (key name, key)
+        let rows = vec![("studio".to_string(), "ffff".to_string()), ("desk-ab12".to_string(), "ab12".to_string())];
+        fn key(d: &(String, String)) -> &str {
+            &d.1
+        }
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "studio").map(|d| d.0.as_str()), Some("desk-ab12"));
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "laptop"), None, "no key: no device");
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "nobody"), None);
+        assert_eq!(rules_name(&rules, "ab12"), Some("studio"));
+    }
+
     /// A preview's refusal is read from the CLI's real `--json` failure
     /// envelope through `cli_error`, cleaned; with no message, the fallback.
     #[test]
@@ -1338,19 +1412,14 @@ mod tests {
         let phone = Sel::named("device", "phone");
         let studio = Sel::named("device", "studio");
         for cidr in ["0.0.0.0/0", "::/0"] {
-            assert!(is_exit(cidr));
-            assert_eq!(reach_line(cidr), "can be an exit node (all internet traffic)");
             let v = route_verb(cidr);
             assert_eq!((verb_phrase(&v), prep(&v)), ("send all internet traffic (exit node)".to_string(), "via"));
             let d = Draft { never: false, who: phone.clone(), verb: v.clone(), on: studio.clone(), until: None };
             assert_eq!(d.sentence(), "phone may send all internet traffic (exit node) via studio");
-            assert_eq!(exit_line(&v, Some(&phone), Some(&studio)).as_deref(), Some("This makes studio an exit node: all internet traffic from phone goes out through it, not just one network."));
-            assert!(exit_line(&v, None, Some(&studio)).unwrap().contains("from who you pick"));
+            assert_eq!(exit_line(true, Some(&phone), Some(&studio)).as_deref(), Some("This makes studio an exit node: all internet traffic from phone goes out through it, not just one network."));
+            assert!(exit_line(true, None, Some(&studio)).unwrap().contains("from who you pick"));
         }
-        assert!(!is_exit("192.168.1.0/24") && !is_exit("10.0.0.0/8"));
-        assert_eq!(reach_line("192.168.1.0/24"), "can reach 192.168.1.0/24");
-        assert_eq!(exit_line("route:192.168.1.0/24", Some(&phone), Some(&studio)), None);
-        assert_eq!(exit_line("shell", Some(&phone), Some(&studio)), None);
+        assert_eq!(exit_line(false, Some(&phone), Some(&studio)), None);
         let d = Draft { never: false, who: phone, verb: route_verb("192.168.1.0/24"), on: studio, until: None };
         assert_eq!(draft_args(&d, true), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--preview", "--json"]);
         assert_eq!(d.sentence(), "phone may route 192.168.1.0/24 via studio");

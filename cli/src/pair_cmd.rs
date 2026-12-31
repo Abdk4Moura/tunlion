@@ -391,7 +391,7 @@ pub(crate) fn says_one_of_your_devices(outcome: &EnrolOutcome, certified_or_join
 /// pair is short (design section 12: a browser holds no long-lived
 /// membership), and an outsider's pair ends by default (section 3, rule 4).
 pub(crate) const BROWSER_PAIR_LIFETIME: u64 = 24 * 3600;
-pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = 24 * 3600;
+pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = crate::let_in::PERSON_PAIR_SECS;
 
 /// Record a pairing by code in this device's access store: a `Pair` for
 /// `subject` and a grant for each capability in `allowed` that names one,

@@ -139,7 +139,7 @@ pub(crate) fn refusal_from(
     peer: &crate::device_names::DeviceAddr,
     key: Option<&[u8; 32]>,
 ) -> Option<Held> {
-    let r = warm?["refused"].as_array()?.iter().find(|r| refusal_is_from(r, peer, key))?;
+    let r = refused_entry(warm, peer, key)?;
     let claimed = r["by"].as_str() == Some("claimed");
     Some(Held { claimed, refused: filament_peerloop::refusal::Refused {
         reason: r["reason"].as_str()?.to_string(),
@@ -147,6 +147,12 @@ pub(crate) fn refusal_from(
         as_name: None,
         rule: r["rule"].as_str().map(str::to_string),
     } })
+}
+
+/// The `list-warm` entry of the refusal `peer` gave this device
+/// ([`refusal_is_from`]). Pure.
+pub(crate) fn refused_entry<'a>(warm: Option<&'a Value>, peer: &crate::device_names::DeviceAddr, key: Option<&[u8; 32]>) -> Option<&'a Value> {
+    warm?["refused"].as_array()?.iter().find(|r| refusal_is_from(r, peer, key))
 }
 
 /// Is the held refusal `r` (a `list-warm` entry) one that the device a verb

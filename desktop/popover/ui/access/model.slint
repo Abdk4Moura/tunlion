@@ -60,6 +60,19 @@ export struct RouteRow {
     words: string,
     exit: bool,
     spoken: string,
+    // Who may use it through this device, from the rules: "Shared with 2
+    // devices" and "Allowed: a, b", or "Not shared".
+    state: string,
+    sub: string,
+    shared: bool,
+}
+
+// One grant of the device on show as an exit node: the rule (Revoke takes
+// it), who, and the line.
+export struct ExitRow {
+    rule: string,
+    who: string,
+    sub: string,
 }
 
 // A network the device on show could use through another device that
@@ -71,6 +84,8 @@ export struct UseRow {
     cidr: string,
     exit: bool,
     words: string,
+    // "In use" (the core says so), "Granted", or "" (Use… is offered).
+    state: string,
 }
 
 // A group change waiting for owner proof: its key (what Confirm and
@@ -236,7 +251,11 @@ export global Access {
     // (who left to pick), Use a router's network (who is this device).
     in property <[RouteRow]> dev-routes;
     in property <[UseRow]> dev-uses;
+    in property <[ExitRow]> dev-exits;
     callback share-route(string);
+    // This device's own page, and it cannot give owner proof: a Use row
+    // asks the owner (a signed request) instead of opening the composer.
+    in property <bool> ask-owner;
     // The router, and the prefix.
     callback use-route(string, string);
     callback join(int);

@@ -234,8 +234,8 @@ def r_remove(s, d):
     # Its grants stay in the stores: a device that has not heard of the removal
     # still honours them; one that has refuses the removed device first (_why).
     g = s.grants
-    # The credential held on the device is cut with it.
-    cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY else 0)
+    # The credential held on the device is cut with it, where a store holds it.
+    cut = s.cut_creds + (1 if s.d(d).hist == PRIMARY and cred_recorded_elsewhere(s, d) else 0)
     # The removal is the remover's own until a live link carries it (spread).
     return replace(s.with_dev(d, replace(s.d(d), hist=REVOKED, was=s.d(d).hist, by=by)), grants=g, cut_creds=cut,
                    knows=s.knows | {(by, ("out", d))})
@@ -297,14 +297,25 @@ def r_reset_device(s, d):
     met = frozenset(p for p in s.met if d not in p)
     was = s.d(d)
     keeps = was.hist not in (GROUP, REVOKED)
-    # The credential the mesh still lists: one held by an owner-key device. A
-    # removal cut it, heard or not.
-    cred = was.hist == PRIMARY
+    # The credential the mesh still lists: one held by an owner-key device
+    # whose cred_add another store holds. A removal cut it, heard or not.
+    cred = was.hist == PRIMARY and cred_recorded_elsewhere(s, d)
     return replace(s.with_dev(d, replace(was, hist=FRESH, name="", reset_clean=True, renames=0,
                                          held=was.held | ({was.name} if keeps else set()),
                                          held_creds=was.held_creds | ({was.name} if cred else set()),
                                          reset_cred=holds_credential_here(s, d))),
                    grants=g, knows=knows, met=met)
+
+
+def cred_recorded_elsewhere(s: State, d) -> bool:
+    """Whether a store other than d's holds d's owner credential (its
+    cred_add). One d added while cut off is in d's store alone until a link
+    carries it. A reset wipes that store, key and record; a removal has every
+    store that heard it refuse d's links. Either way no link ever carries the
+    record, and `owner list` counts only the credentials its own store holds
+    (cli owner_proof::collect_credentials: every Genesis and CredAdd), so the
+    credential is listed nowhere, neither live nor cut. Pure."""
+    return any(v != d and f == cred_fact(d) for v, f in s.knows)
 
 
 def holds_credential_here(s: State, d) -> bool:

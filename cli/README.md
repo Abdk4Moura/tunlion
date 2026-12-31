@@ -54,6 +54,14 @@ The same as one command:
 tunlion grant phone route:192.168.1.0/24 --on studio
 ```
 
+On a device that cannot give owner proof (no owner key on it, no phone to
+ask), the same command asks the owner instead: at a terminal it offers to
+file the ask, and `--yes` files it without asking (without either it stops,
+exit 4, and says so). The ask waits in `tunlion requests` on the owner's
+devices; `tunlion requests approve <id>` there signs the grant. `tunlion set
+exit-node <router>` offers the same ask when no exit grant through that
+router is held.
+
 Once the grant reaches studio, studio carries 192.168.1.0/24 for the phone;
 revoke the grant and it stops. `route-snat` on the router (on by default)
 lets the LAN hosts reply without a route back to your devices.

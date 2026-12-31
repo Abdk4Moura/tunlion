@@ -2562,13 +2562,7 @@ impl Conn {
                 // resolved, so a stale one would outlive the route that proved
                 // it). The key is inferred again from the record, and proved
                 // again on this link.
-                existing.identity_device_pub = None;
-                existing.announced_device_pub = None;
-                existing.identity_user_pub = None;
-                existing.identity_binding = BindingStrength::None;
-                existing.identity_proven_fps = None;
-                existing.identity_state = IdentityState::Pending;
-                existing.identity_cert_expires = None;
+                existing.restart_identity();
             }
             if fleet {
                 // A FLEET direct is keyed by the secret the whole fleet shares:
@@ -2583,13 +2577,7 @@ impl Conn {
                 existing.trusted = false;
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
-                existing.identity_device_pub = None;
-                existing.announced_device_pub = None;
-                existing.identity_user_pub = None;
-                existing.identity_binding = BindingStrength::None;
-                existing.identity_proven_fps = None;
-                existing.identity_state = IdentityState::Pending;
-                existing.identity_cert_expires = None;
+                existing.restart_identity();
             }
             if let Some(n) = &lan_pair_name {
                 // Re-resolve from the record as a fresh pair link would, so a

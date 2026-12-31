@@ -220,11 +220,14 @@ pub fn name_held(name: &str, holder: &str, given: Option<&str>) -> String {
     format!("{name} is held by another device of this mesh, so the new device is listed as {listed}; `tunlion remove {holder}` frees the name")
 }
 
-/// Said by a reset on a device that held an owner credential of its own: the
-/// credential stays listed in the mesh until another owner device removes this
-/// one, and the command to run there.
-pub fn reset_credential_stays_listed(own_name: &str) -> String {
-    format!("this device's owner credential stays listed until another owner device removes this device; run `tunlion remove {own_name}` there")
+/// Said by a reset on a device that held an owner credential of its own. The
+/// credential is listed only by the stores that hold its record, and this
+/// device cannot know whether its record reached any other (a credential
+/// added while cut off reached none, and the reset wiped the one store that
+/// held it): so the line says only what is true either way, the condition
+/// and the command that retires it, with the device's mesh name. Pure.
+pub fn reset_credential_stays_listed(mesh_name: &str) -> String {
+    format!("if another of your devices already has this device's owner credential, it stays listed there; remove it from one of them with `tunlion remove {mesh_name}`")
 }
 
 #[cfg(test)]
@@ -239,9 +242,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_names_the_command_that_retires_the_credential_it_leaves_listed() {
-        let w = reset_credential_stays_listed("pop-os");
-        assert!(w.contains("`tunlion remove pop-os`") && w.contains("another owner device"), "{w}");
+    fn a_reset_says_the_credential_stays_listed_only_where_its_record_reached() {
+        let w = reset_credential_stays_listed("dev-a");
+        assert!(w.starts_with("if another of your devices already has this device's owner credential, it stays listed there"), "{w}");
+        assert!(w.ends_with("remove it from one of them with `tunlion remove dev-a`"), "{w}");
+        assert!(!w.contains("stays listed until"), "no unconditional claim about other stores: {w}");
     }
 
     #[test]

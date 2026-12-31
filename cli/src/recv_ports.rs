@@ -75,7 +75,6 @@ fn fleet_service() -> FleetService {
         ),
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),
-        Vec::new(),
     );
     // Built before the receive loop starts; every hello in it then takes its
     // sequence from memory.

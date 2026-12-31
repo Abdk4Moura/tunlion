@@ -28,8 +28,9 @@ pub(crate) struct Router {
     pub name: String,
     /// This device: the grant's target is the default one, so no `--on`.
     pub here: bool,
-    /// (prefix, interface) per network.
-    pub networks: Vec<(String, String)>,
+    /// (prefix, interface, exit) per network: `exit` is the core's rule
+    /// (`access_gate::is_exit_cidr`), as the JSON carries it.
+    pub networks: Vec<(String, String, bool)>,
     pub forwards: bool,
 }
 
@@ -41,7 +42,7 @@ pub(crate) struct Choice {
     pub on: Option<String>,
 }
 
-fn capitalized(s: &str) -> String {
+pub(crate) fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
@@ -57,12 +58,14 @@ pub(crate) fn who_names(rows: &[Value]) -> Vec<String> {
     out
 }
 
-/// A row's or the l3 report's `networks` ([{cidr, iface}]). Pure.
-pub(crate) fn networks_of(v: &Value) -> Vec<(String, String)> {
+/// A row's or the l3 report's `networks` ([{cidr, iface, exit}]). Pure.
+pub(crate) fn networks_of(v: &Value) -> Vec<(String, String, bool)> {
     v.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|n| Some((n["cidr"].as_str()?.to_string(), n["iface"].as_str().unwrap_or("").to_string())))
+        .filter_map(|n| {
+            Some((n["cidr"].as_str()?.to_string(), n["iface"].as_str().unwrap_or("").to_string(), n["exit"].as_bool() == Some(true)))
+        })
         .collect()
 }
 
@@ -102,22 +105,16 @@ pub(crate) fn choices(who: &str, on: Option<&str>, routers: &[Router]) -> Vec<Ch
             on: on.map(str::to_string),
         })
         .collect();
-    for r in routers.iter().filter(|r| r.forwards && r.name != who) {
+    for r in routers.iter().filter(|r| r.name != who) {
         let target = match on {
             Some(o) if o == r.name => Some(o.to_string()),
             Some(_) => continue,
             None if r.here => None,
             None => Some(r.name.clone()),
         };
-        for (cidr, iface) in &r.networks {
-            let label = if iface.is_empty() {
-                format!("Use {}'s network {cidr}", r.name)
-            } else {
-                format!("Use {}'s network {cidr} ({iface})", r.name)
-            };
-            out.push(Choice { label, verb: format!("route:{cidr}"), on: target.clone() });
+        for o in crate::api_types::route_offers(&r.networks, r.forwards) {
+            out.push(Choice { label: crate::api_types::route_offer_words(&r.name, &o), verb: format!("route:{}", o.cidr), on: target.clone() });
         }
-        out.push(Choice { label: format!("Use {} as exit node", r.name), verb: "route:0.0.0.0/0".into(), on: target.clone() });
     }
     out
 }
@@ -128,8 +125,15 @@ pub(crate) fn here_router(l3: &Value) -> Router {
     Router {
         name: crate::display_name(),
         here: true,
-        networks: tunlion_lan::iface::lan_networks(&filament_transport::lan::interfaces()),
-        forwards: cfg!(target_os = "linux") && l3["mode"].as_str() == Some("kernel"),
+        networks: tunlion_lan::iface::lan_networks(&filament_transport::lan::interfaces())
+            .into_iter()
+            .map(|(cidr, iface)| {
+                let exit = filament_peerloop::access_gate::is_exit_cidr(&cidr);
+                (cidr, iface, exit)
+            })
+            .collect(),
+        // Not reported (no daemon) reads as the userspace overlay: no.
+        forwards: filament_peerloop::mesh::route::can_forward(l3["mode"].as_str() != Some("kernel")),
     }
 }
 
@@ -167,7 +171,7 @@ mod tests {
         Router {
             name: "studio".into(),
             here: false,
-            networks: vec![("192.168.1.0/24".into(), "eth0".into()), ("10.0.0.0/16".into(), "wlan0".into())],
+            networks: vec![("192.168.1.0/24".into(), "eth0".into(), false), ("10.0.0.0/16".into(), "wlan0".into(), false)],
             forwards: true,
         }
     }
@@ -198,7 +202,7 @@ mod tests {
 
     #[test]
     fn a_device_that_cannot_forward_is_no_router() {
-        let mac = Router { name: "mac".into(), here: false, networks: vec![("192.168.1.0/24".into(), "en0".into())], forwards: false };
+        let mac = Router { name: "mac".into(), here: false, networks: vec![("192.168.1.0/24".into(), "en0".into(), false)], forwards: false };
         let list = choices("phone", None, &[mac]);
         assert!(list.iter().all(|c| !c.verb.starts_with("route:")), "{:?}", verbs(&list));
         // Forwarding but on no network: only the exit node.
@@ -210,7 +214,7 @@ mod tests {
 
     #[test]
     fn this_device_as_router_takes_no_on_and_a_router_is_not_its_own_route() {
-        let here = Router { name: "studio".into(), here: true, networks: vec![("10.9.0.0/16".into(), "eth0".into())], forwards: true };
+        let here = Router { name: "studio".into(), here: true, networks: vec![("10.9.0.0/16".into(), "eth0".into(), false)], forwards: true };
         let list = choices("phone", None, &[here.clone()]);
         assert!(list.iter().filter(|c| c.verb.starts_with("route:")).all(|c| c.on.is_none()), "{:?}", verbs(&list));
         let own = choices("studio", None, &[here]);
@@ -219,7 +223,7 @@ mod tests {
 
     #[test]
     fn on_keeps_only_that_routers_rows_and_names_the_place() {
-        let nas = Router { name: "nas".into(), here: false, networks: vec![("10.0.0.0/24".into(), "eth0".into())], forwards: true };
+        let nas = Router { name: "nas".into(), here: false, networks: vec![("10.0.0.0/24".into(), "eth0".into(), false)], forwards: true };
         let list = choices("phone", Some("nas"), &[studio(), nas]);
         assert_eq!(list[0].label, "Open a shell on nas");
         assert_eq!(list[0].on.as_deref(), Some("nas"));
@@ -242,8 +246,8 @@ mod tests {
             got,
             vec![
                 here,
-                Router { name: "studio".into(), here: false, networks: vec![("192.168.1.0/24".into(), "eth0".into())], forwards: true },
-                Router { name: "mac".into(), here: false, networks: vec![("192.168.1.0/24".into(), "en0".into())], forwards: false },
+                Router { name: "studio".into(), here: false, networks: vec![("192.168.1.0/24".into(), "eth0".into(), false)], forwards: true },
+                Router { name: "mac".into(), here: false, networks: vec![("192.168.1.0/24".into(), "en0".into(), false)], forwards: false },
             ]
         );
     }
