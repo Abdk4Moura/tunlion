@@ -5237,6 +5237,11 @@ pub struct HeldRefusal {
     /// rule's id, from the link-revoked frame): what the apps link the
     /// refusal to.
     pub rule: Option<String>,
+    /// The generation of the link the refusal came on, when it came on one.
+    /// That link never answers its own refusal ([`refusal_is_current`]): a
+    /// peer closes it only once the refusal is acknowledged, so it is still
+    /// held, proven and answering when the refusal is recorded.
+    pub link_gen: Option<u32>,
 }
 
 /// Which device a refusal belongs to, as [`Conn::refusal_owner`] decides it.
@@ -5282,6 +5287,7 @@ impl HeldRefusal {
             dialed: false,
             claimed: None,
             rule: None,
+            link_gen: link.map(|l| l.generation),
         }
     }
 
@@ -5307,6 +5313,9 @@ pub struct ProvenPeer {
     pub name: String,
     pub key: Option<String>,
     pub install: Option<String>,
+    /// The link's generation: the link a refusal came on is not a link from
+    /// that device made since ([`HeldRefusal::link_gen`]).
+    pub generation: Option<u32>,
 }
 
 /// Is the refusal held under `name` still this device's refusal: no proven
@@ -5321,10 +5330,13 @@ pub struct ProvenPeer {
 /// this device's access (revoked, frozen, removed), and a link that proves
 /// keys says nothing about that: the revoked device re-links, proven, and the
 /// peer cuts it again. Such a refusal goes only with a link under its own
-/// name, as it always has. Pure.
+/// name, as it always has.
+///
+/// The link the refusal came on answers nothing: it is the peer's last word
+/// on it, and it closes once acknowledged. Pure.
 pub fn refusal_is_current(name: &str, held: &HeldRefusal, linked: &[ProvenPeer]) -> bool {
     let answered_by_proof = held.code.is_none();
-    !linked.iter().any(|p| {
+    !linked.iter().filter(|p| held.link_gen.is_none() || p.generation != held.link_gen).any(|p| {
         p.name == name
             || (answered_by_proof
                 && ((held.key.is_some() && held.key == p.key)
@@ -5445,7 +5457,7 @@ mod refused_record_tests {
         record_refusal(&mut m, format!("{old} (unverified)"), HeldRefusal::on(None, Some(old), why.into(), 316, None));
         let other = "cli-r-aed0e5fe-11aa";
         record_refusal(&mut m, format!("{other} (unverified)"), HeldRefusal::on(None, Some(other), why.into(), 316, None));
-        let dovm = ProvenPeer { name: "dovm".into(), key: Some("ab".repeat(32)), install: Some("023dbbdc".into()) };
+        let dovm = ProvenPeer { name: "dovm".into(), key: Some("ab".repeat(32)), install: Some("023dbbdc".into()), generation: None };
         let shown: Vec<&String> = m.iter().filter(|(n, h)| refusal_is_current(n, h, std::slice::from_ref(&dovm))).map(|(n, _)| n).collect();
         assert_eq!(shown, [&format!("{other} (unverified)")], "dovm linked again: only build-1's refusal is current");
         supersede_refusals(&mut m, std::slice::from_ref(&dovm));
@@ -5457,8 +5469,8 @@ mod refused_record_tests {
         let mut k = SimHashMap::default();
         let held = HeldRefusal { key: Some("cd".repeat(32)), ..HeldRefusal::on(None, None, "device revoked".into(), 9, None) };
         record_refusal(&mut k, "phone".into(), held);
-        let renamed = ProvenPeer { name: "phone-2".into(), key: Some("cd".repeat(32)), install: None };
-        let stranger = ProvenPeer { name: "laptop".into(), key: Some("ef".repeat(32)), install: None };
+        let renamed = ProvenPeer { name: "phone-2".into(), key: Some("cd".repeat(32)), install: None, generation: None };
+        let stranger = ProvenPeer { name: "laptop".into(), key: Some("ef".repeat(32)), install: None, generation: None };
         supersede_refusals(&mut k, &[stranger]);
         assert_eq!(k.len(), 1, "another device's link supersedes nothing");
         supersede_refusals(&mut k, &[renamed]);
@@ -5479,11 +5491,11 @@ mod refused_record_tests {
         }
         .owned_by(RefusalOwner::Claimed("alpha".into()));
         record_refusal(&mut m, "lan-1 (unverified)".into(), revoked);
-        let relinked = ProvenPeer { name: "alpha".into(), key: Some("cd".repeat(32)), install: Some("0a0a0a0a".into()) };
+        let relinked = ProvenPeer { name: "alpha".into(), key: Some("cd".repeat(32)), install: Some("0a0a0a0a".into()), generation: None };
         supersede_refusals(&mut m, std::slice::from_ref(&relinked));
         assert_eq!(m.len(), 1, "a proven re-link dropped the revocation");
         // A link under the refusal's own name still clears it, as before.
-        let named = ProvenPeer { name: "lan-1 (unverified)".into(), key: None, install: None };
+        let named = ProvenPeer { name: "lan-1 (unverified)".into(), key: None, install: None, generation: None };
         supersede_refusals(&mut m, &[named]);
         assert!(m.is_empty());
     }

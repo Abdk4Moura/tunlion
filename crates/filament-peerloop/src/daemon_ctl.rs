@@ -388,6 +388,7 @@ pub fn proven_peer(conn: &Conn, pid: &str, link: &crate::conn::Link) -> Option<c
         name,
         key: key.map(hex::encode),
         install: link.uid.as_deref().and_then(crate::conn::install_of_uid).map(str::to_string),
+        generation: Some(link.generation),
     })
 }
 
@@ -1345,7 +1346,7 @@ mod refused_tests {
             key: key.map(str::to_string),
             ..crate::conn::HeldRefusal::on(None, None, why.to_string(), at, code)
         };
-        let linked = |name: &str| [crate::conn::ProvenPeer { name: name.into(), key: None, install: None }];
+        let linked = |name: &str| [crate::conn::ProvenPeer { name: name.into(), key: None, install: None, generation: None }];
         refused.insert("old-laptop".to_string(), held("the other device did not run it", 7, None, None));
         refused.insert(
             "phone".to_string(),

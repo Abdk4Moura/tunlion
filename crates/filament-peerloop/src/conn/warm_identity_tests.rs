@@ -13335,10 +13335,64 @@ async fn a_refusal_before_proof_belongs_to_the_record_dialed_or_the_name_claimed
     assert_eq!(listed[1]["by"], "dialed");
     // The device that claimed the name links proven under it, from another
     // install too: the claim is answered, the refusal is gone.
-    let proven = crate::conn::ProvenPeer { name: "dev-c".into(), key: Some("ab".repeat(32)), install: Some("99999999".into()) };
+    let proven = crate::conn::ProvenPeer { name: "dev-c".into(), key: Some("ab".repeat(32)), install: Some("99999999".into()), generation: None };
     assert!(!crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&proven)));
-    let other = crate::conn::ProvenPeer { name: "dev-b".into(), key: Some("cd".repeat(32)), install: None };
+    let other = crate::conn::ProvenPeer { name: "dev-b".into(), key: Some("cd".repeat(32)), install: None, generation: None };
     assert!(crate::conn::refusal_is_current("cli-r-0c0c0c0c-1 (unverified)", &claimed, std::slice::from_ref(&other)));
+}
+
+/// A peer that cuts this device sends its refusal on the link and closes that
+/// link only once the refusal is acknowledged, so the refusal is held while
+/// the link that carried it is still up and proven. A loop pass in that gap
+/// (the cut notice the same frame carried, applied on the store lane, wakes
+/// it) ran the supersede sweep, which read that very link as the peer linking
+/// again and dropped the refusal: the forward that rode the link then saw only
+/// "no answer" and kept running (l2-revoke gate C). The link a refusal came
+/// on never answers it; a link built after it does.
+#[tokio::test]
+async fn a_refusal_is_not_superseded_by_the_link_that_carried_it() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let t = FlapQuic::healthy();
+    conn.links.insert("sid-alpha".into(), direct_link("sid-alpha", "alpha", "alpha", t.clone()));
+    let tid = conn.links["sid-alpha"].transport_id;
+    *t.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-alpha", tid, t.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-alpha", tid, t.as_ref(), true, 0);
+    assert!(conn.link_answers("sid-alpha"), "premise: the link that carries the refusal is up");
+    assert_eq!(crate::daemon_ctl::proven_peers(&conn).len(), 1, "premise: and proven");
+
+    // What `on_link_revoked` holds for the link-revoked frame.
+    let link = conn.link("sid-alpha");
+    let name = crate::conn::refused_name(link.unwrap(), "sid-alpha");
+    let held = crate::conn::HeldRefusal::on(link, None, "device revoked".into(), 10, Some(crate::refusal::Code::CertRevoked))
+        .owned_by(conn.refusal_owner("sid-alpha", None));
+    conn.hold_refusal(name, held);
+
+    // A loop pass before the peer's close lands.
+    conn.drop_superseded_refusals();
+    let listed = conn.refused_json();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "the link that carried the refusal dropped it: {listed}");
+    assert_eq!(listed[0]["name"], "alpha");
+    assert_eq!(listed[0]["code"], "cert-revoked");
+
+    // The peer closes the link: the refusal is what this device holds of it.
+    conn.links.remove("sid-alpha");
+    conn.drop_superseded_refusals();
+    assert_eq!(conn.refused_json()[0]["code"], "cert-revoked", "held once the link is gone");
+
+    // The peer takes the device back: a link built after the refusal, under
+    // its name, supersedes it as before.
+    let t2 = FlapQuic::healthy();
+    let mut again = direct_link("sid-alpha", "alpha", "alpha", t2.clone());
+    again.generation = 9;
+    conn.links.insert("sid-alpha".into(), again);
+    let tid2 = conn.links["sid-alpha"].transport_id;
+    *t2.ack_stamp.lock().unwrap() = Some(0);
+    conn.heartbeat.observe("sid-alpha", tid2, t2.as_ref(), true, 0);
+    conn.heartbeat.observe("sid-alpha", tid2, t2.as_ref(), true, 0);
+    assert!(conn.link_answers("sid-alpha"), "premise: the new link is up");
+    conn.drop_superseded_refusals();
+    assert_eq!(conn.refused_json().as_array().map(Vec::len), Some(0), "a link built after the refusal supersedes it");
 }
 
 /// A WebRTC offer arriving on a direct link that holds no WebRTC peer is the
