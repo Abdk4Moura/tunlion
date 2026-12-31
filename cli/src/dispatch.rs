@@ -2167,7 +2167,16 @@ pub(crate) async fn async_main() -> Result<()> {
                 .await
         }
         Cmd::Grant { from, verb, more, on, until, preview, auth } => {
-            crate::grant_cmd::grant_cmd(from, verb, more, on, until, preview, auth, ui_caps.json || cli.json, cli.yes).await
+            let json = ui_caps.json || cli.json;
+            let (from, verb, on) = match (from, verb) {
+                (Some(from), Some(verb)) => (from, verb, on),
+                (from, _) if ui_caps.interactive && !json => match crate::grant_pick::pick(from, on).await? {
+                    Some(words) => words,
+                    None => return Err(crate::cancelled()),
+                },
+                _ => crate::cli_def::grant_words_missing(std::env::args_os()).exit(),
+            };
+            crate::grant_cmd::grant_cmd(from, verb, more, on, until, preview, auth, json, cli.yes).await
         }
         Cmd::Rules => crate::rules_cmd::rules_cmd(ui_caps.json || cli.json),
         Cmd::Groups => crate::rules_cmd::groups_cmd(ui_caps.json || cli.json),

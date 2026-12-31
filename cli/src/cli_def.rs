@@ -931,14 +931,17 @@ pub(crate) enum Cmd {
     ///   tunlion grant '*' shell --on servers --preview
     ///   tunlion grant phone route:192.168.1.0/24 --on studio
     ///   tunlion grant mesh:<id> connect --on studio/jellyfin --until 2026-12-31
+    ///   tunlion grant phone                           at a terminal: pick what
     Grant {
         /// Who: a device, a group (group:<name> for one with no members
         /// yet), @all or '*', @default, a pattern, or mesh:<id>
         #[arg(value_name = "WHO")]
-        from: String,
-        /// files, folders, shell, connect, or route:<cidr>
+        from: Option<String>,
+        /// files, folders, shell, connect, or route:<cidr>. Left out at a
+        /// terminal, a list offers them, with each network another device
+        /// carries and each exit node.
         #[arg(value_name = "VERB")]
-        verb: String,
+        verb: Option<String>,
         /// Words a shell made of an unquoted '*' (refused with what to type)
         #[arg(hide = true, value_name = "MORE")]
         more: Vec<String>,
@@ -1400,6 +1403,27 @@ pub(crate) enum DevicesAction {
     Vouch { a: String, b: String },
 }
 
+/// `grant` with its WHO or VERB missing and no person at the terminal: the
+/// usage error clap gives when both are required, for this command line
+/// (`argv`, the program name first). At a terminal the words are picked
+/// instead (`grant_pick`).
+pub(crate) fn grant_words_missing<I, T>(argv: I) -> clap::Error
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::CommandFactory;
+    // Explicit places: changing an argument moves it last, and the
+    // positionals are ordered by where they sit.
+    let mut strict = Cli::command().mut_subcommand("grant", |g| {
+        g.mut_arg("from", |a| a.required(true).index(1)).mut_arg("verb", |a| a.required(true).index(2)).mut_arg("more", |a| a.index(3))
+    });
+    match strict.try_get_matches_from_mut(argv) {
+        Err(e) => e,
+        Ok(_) => strict.error(clap::error::ErrorKind::MissingRequiredArgument, "grant takes <WHO> and <VERB>"),
+    }
+}
+
 /// Shared owner-proof authentication flags for `owner` and `pending confirm`.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct OwnerAuthArgs {
@@ -1708,13 +1732,22 @@ mod tests {
     fn grant_names_from_verb_and_target() {
         match parse(&["grant", "group:laptops", "shell", "--on", "group:servers", "--until", "7d"]).unwrap().cmd {
             Some(crate::Cmd::Grant { from, verb, on, until, .. }) => {
-                assert_eq!((from.as_str(), verb.as_str()), ("group:laptops", "shell"));
+                assert_eq!((from.as_deref(), verb.as_deref()), (Some("group:laptops"), Some("shell")));
                 assert_eq!(on.as_deref(), Some("group:servers"));
                 assert_eq!(until.as_deref(), Some("7d"));
             }
             _ => unreachable!(),
         }
-        assert!(parse(&["grant", "laptop"]).is_err(), "a grant needs a verb");
+        // A missing word is the terminal's list; anywhere else, the same
+        // usage error clap gave when both words were required.
+        assert!(matches!(parse(&["grant", "laptop"]).unwrap().cmd, Some(crate::Cmd::Grant { verb: None, .. })));
+        for words in [&["grant", "laptop"][..], &["grant"][..], &["grant", "--on", "studio"][..]] {
+            let argv: Vec<&str> = std::iter::once("tunlion").chain(words.iter().copied()).collect();
+            let e = super::grant_words_missing(argv);
+            assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{words:?}");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("<VERB>"), "{e}");
+        }
         assert!(parse(&["grant", "--tag", "ci", "shell"]).is_err());
         assert!(parse(&["grant", "laptop", "shell", "--for", "7d"]).is_err());
         assert!(parse(&["revoke", "laptop", "shell"]).is_err(), "revoke takes one grant name");

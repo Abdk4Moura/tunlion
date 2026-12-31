@@ -307,6 +307,11 @@ pub(crate) async fn grant_cmd(
     // A group this rule names for the first time is made with it.
     let mut objects = words.makes.take();
     objects.push(Object::Grant(grant.clone()));
+    // A device has one exit node: an exit grant replaces the one it holds,
+    // revoked in the same owner proof, never added beside it.
+    let replaced: Vec<GrantRow> =
+        exit_grants_replaced(&grant_rows(ps.store(), Some(&me), ps.local_state(), now), &grant).into_iter().cloned().collect();
+    objects.extend(replaced.iter().map(|r| Object::Revoke { grant: r.name }));
     if preview {
         return crate::rules_cmd::print_preview(&ps, &me, &objects, &crate::rules_cmd::grant_sentence(&grant), json_out);
     }
@@ -331,7 +336,17 @@ pub(crate) async fn grant_cmd(
         yes,
         "grant",
         &text,
-        grant_screen(&grant, &text, device_layer),
+        {
+            let mut say = grant_screen(&grant, &text, device_layer);
+            say.extend(replaced.iter().map(|r| {
+                format!("  This replaces its exit node now: {} (revoked with this grant).", grant_text(&r.grant))
+            }));
+            if let (GrantVerb::Route(p), Target::Device(router)) = (&grant.verb, &grant.target) {
+                let facts = router_facts(router, &me).await;
+                say.extend(route_notes(&format!("{}/{}", p.addr(), p.len()), &label(router), facts.as_ref()));
+            }
+            say
+        },
         "  Sign it now?",
     )
     .await?
@@ -357,6 +372,61 @@ fn grant_screen(grant: &Grant, text: &str, device_layer: bool) -> Vec<String> {
         say.push("  This is not this device's own access, so it needs owner proof.".into());
     }
     say
+}
+
+/// The live exit grants `new` replaces: when `new` is an exit route for one
+/// device, every other counting exit grant for that device. Pure.
+pub(crate) fn exit_grants_replaced<'a>(rows: &'a [GrantRow], new: &Grant) -> Vec<&'a GrantRow> {
+    let is_exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    if !is_exit(new) || !matches!(new.from, Grantee::Device(_)) {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|r| r.counts() && is_exit(&r.grant) && r.grant.from == new.from)
+        .filter(|r| !(r.grant.target == new.target && r.grant.verb == new.verb))
+        .collect()
+}
+
+/// What a router says about itself, as this device knows it: the networks
+/// it is on and whether it can forward. This device's own now; another's
+/// from its last verified announce (`devices --json`); `None` unknown.
+async fn router_facts(router: &DeviceKey, me: &DeviceKey) -> Option<(Vec<(String, String)>, bool)> {
+    let l3 = crate::l3_state::current().await;
+    if router == me {
+        let here = crate::grant_pick::here_router(&l3);
+        return Some((here.networks, here.forwards));
+    }
+    let key = hex::encode(router);
+    let claim = l3["routes"].as_array()?.iter().find(|c| c["key"].as_str() == Some(key.as_str()))?;
+    Some((crate::grant_pick::networks_of(&claim["networks"]), claim["forwards"].as_bool() == Some(true)))
+}
+
+/// The lines a route grant's review adds about its router: unknown facts,
+/// a router that cannot forward, and a network it is not on (with the
+/// networks it is on). An exit route needs only the forwarding. Pure.
+pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String, String)>, bool)>) -> Vec<String> {
+    let Some((networks, forwards)) = facts else {
+        return vec![format!("  What {router} is on is not known here (it has not linked with this device): check it can reach {cidr}.")];
+    };
+    let mut out = Vec::new();
+    if !forwards {
+        out.push(format!("  {router} cannot forward for peers (that needs Linux with the kernel TUN), so this route carries nothing there."));
+    }
+    let exit = tunlion_lan::iface::parse_net(cidr).is_some_and(|(_, len)| len == 0);
+    let on = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| {
+        let nets: Vec<_> = networks.iter().filter_map(|(c, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
+        filament_peerloop::mesh::route::on_network(&p, &nets)
+    });
+    if !exit && !on {
+        let list: Vec<String> =
+            networks.iter().map(|(c, i)| if i.is_empty() { c.clone() } else { format!("{c} ({i})") }).collect();
+        out.push(if list.is_empty() {
+            format!("  {router} is not on {cidr}, and on no network it could share.")
+        } else {
+            format!("  {router} is not on {cidr}. It is on {}.", list.join(", "))
+        });
+    }
+    out
 }
 
 /// The devices whose enrolment waits in `pending` (a grant queued with it
@@ -833,6 +903,53 @@ mod tests {
         assert_eq!(visible_grants(&rows, true).len(), 4, "-v shows every row");
     }
 
+    #[test]
+    fn the_review_says_when_the_router_is_not_on_the_network() {
+        let facts = (vec![("192.168.1.0/24".to_string(), "eth0".to_string()), ("10.0.0.0/16".to_string(), String::new())], true);
+        assert!(route_notes("192.168.1.0/24", "studio", Some(&facts)).is_empty(), "on it");
+        assert!(route_notes("192.168.1.128/25", "studio", Some(&facts)).is_empty(), "inside it");
+        assert_eq!(
+            route_notes("172.16.0.0/12", "studio", Some(&facts)),
+            vec!["  studio is not on 172.16.0.0/12. It is on 192.168.1.0/24 (eth0), 10.0.0.0/16."]
+        );
+        assert!(route_notes("0.0.0.0/0", "studio", Some(&facts)).is_empty(), "an exit route needs no network");
+        let cannot = (facts.0.clone(), false);
+        assert_eq!(route_notes("0.0.0.0/0", "mac", Some(&cannot)).len(), 1);
+        assert!(route_notes("0.0.0.0/0", "mac", Some(&cannot))[0].contains("cannot forward"));
+        assert_eq!(route_notes("10.1.0.0/16", "vps", Some(&(vec![], true))), vec!["  vps is not on 10.1.0.0/16, and on no network it could share."]);
+        assert!(route_notes("10.1.0.0/16", "nas", None)[0].contains("not known here"));
+        for l in route_notes("172.16.0.0/12", "studio", Some(&facts)) {
+            assert!(!l.contains('\u{2014}'));
+        }
+    }
+
+    /// One exit node per device: a new exit grant replaces every other
+    /// counting exit grant for that device, and nothing else.
+    #[test]
+    fn an_exit_grant_replaces_the_devices_exit_grant() {
+        let me = [1u8; 32];
+        let phone = [2u8; 32];
+        let (studio, nas) = ([3u8; 32], [4u8; 32]);
+        let route = |cidr: &str, who: [u8; 32], on: [u8; 32]| -> GrantRow {
+            let mut r = row(Target::Device(on), PublicKey::ed25519(me));
+            r.grant.from = Grantee::Device(who);
+            r.grant.verb = parse_grant_verb(&format!("route:{cidr}")).unwrap();
+            r
+        };
+        let old = route("0.0.0.0/0", phone, studio);
+        let v6 = route("::/0", phone, studio);
+        let lan = route("192.168.1.0/24", phone, studio);
+        let other = route("0.0.0.0/0", [9u8; 32], studio);
+        let mut gone = route("0.0.0.0/0", phone, nas);
+        gone.revoked = true;
+        let rows = vec![old, v6, lan, other, gone];
+        let new = route("0.0.0.0/0", phone, nas).grant;
+        let replaced: Vec<String> = exit_grants_replaced(&rows, &new).iter().map(|r| format!("{:?}", r.grant.verb)).collect();
+        assert_eq!(replaced.len(), 2, "the phone's two exit grants via studio: {replaced:?}");
+        assert!(exit_grants_replaced(&rows, &rows[2].grant).is_empty(), "a network grant replaces nothing");
+        assert!(exit_grants_replaced(&rows, &rows[0].grant).iter().all(|r| r.grant.target != rows[0].grant.target || r.grant.verb != rows[0].grant.verb), "the same grant again is not replaced by itself");
+    }
+
     fn row(target: Target, signer: PublicKey) -> GrantRow {
         GrantRow {
             name: [0xab; 32],
@@ -907,8 +1024,8 @@ mod tests {
             };
             let mut g = Grant { accounts: None,
                 intro: None,
-                from: parse_grantee(&from, ps.store()).unwrap(),
-                verb: parse_grant_verb(&verb).unwrap(),
+                from: parse_grantee(from.as_deref().unwrap(), ps.store()).unwrap(),
+                verb: parse_grant_verb(verb.as_deref().unwrap()).unwrap(),
                 target: parse_target(on.as_deref(), me, ps.store()).unwrap(),
                 until: grant_until(until.as_deref(), now).unwrap(),
             };
@@ -1005,8 +1122,8 @@ mod tests {
         };
         let mut g = Grant { accounts: None,
             intro: None,
-            from: parse_grantee(&from, ps.store()).unwrap(),
-            verb: parse_grant_verb(&verb).unwrap(),
+            from: parse_grantee(from.as_deref().unwrap(), ps.store()).unwrap(),
+            verb: parse_grant_verb(verb.as_deref().unwrap()).unwrap(),
             target: parse_target(on.as_deref(), me, ps.store()).expect("the printed target names something here"),
             until: grant_until(until.as_deref(), now).unwrap(),
         };
