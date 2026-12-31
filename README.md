@@ -200,6 +200,10 @@ To work on the code, open the repo in GitHub Codespaces (badge above) or in a VS
 
 **How this is built:** The project owner designs the architecture, threat model, and specifications; code is written with AI agents under the owner's review, and the formal models (`proofs/`), unit tests, and two-machine integration gates (`cli/tests/`) are public in this repository.
 
+## Privacy
+
+There are no accounts. [PRIVACY.md](PRIVACY.md) says what the signaling server and relays see, what is kept and for how long, and how to run your own servers.
+
 ## License
 
 - **MIT License** ([LICENSE](LICENSE)): CLI (`cli/`), shared Rust crates (`crates/`, `pake/`), browser UI (`frontend/`), desktop app (`desktop/`), Android bindings (`android/`), and install/packaging scripts.

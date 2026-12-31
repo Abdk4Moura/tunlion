@@ -165,7 +165,8 @@ DNS resolvers, plus Cloudflare (1.1.1.1) and Quad9 (9.9.9.9) if those drop
 the query, to check the name is not a real top-level domain. Connection
 diagnostics (timings and failure reasons, no names or contents) are sent to
 the signaling server only if you opt in (`tunlion set telemetry on`; setup
-asks, default no).
+asks, default no). [PRIVACY.md](../PRIVACY.md) says what the hosted
+servers see and keep.
 
 ## Build from source
 
