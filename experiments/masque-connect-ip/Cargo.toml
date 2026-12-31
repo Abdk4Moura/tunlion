@@ -16,6 +16,7 @@ libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["m
 zeroize = "1.8"
 x509-parser = "0.16"
 tokio = { version = "1", features = ["full"] }
+libc = "0.2"
 bytes = "1"
 futures-util = "0.3"
 http = "1"

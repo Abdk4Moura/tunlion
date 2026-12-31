@@ -7,6 +7,7 @@ mod capsule;
 mod gate;
 #[path = "/var/tmp/masque/tree/crates/filament-signal/src/hybrid_kx.rs"]
 mod hybrid_kx;
+mod tun;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,9 @@ struct State {
     own: Own,
     own_addr: IpAddr,
     start: Instant,
+    /// The TUN of `serve-tun`: accepted packets are written to it, and what it reads goes to the session.
+    tun: Option<Arc<tun::Tun>>,
+    tun_out: Mutex<Option<mpsc::Sender<Bytes>>>,
 }
 
 impl State {
@@ -52,7 +56,9 @@ impl State {
         c.bump(k);
         let total = c.0.values().sum();
         drop(c);
-        self.changed.send_replace(total);
+        if self.changed.receiver_count() > 0 {
+            self.changed.send_replace(total); // only a `wait` command is listening; no waker per packet otherwise
+        }
     }
     /// Tell every session of `key` its current routes, or close it when the key
     /// is no longer enrolled. Called after any rule change.
@@ -240,12 +246,26 @@ async fn session(st: Arc<State>, key: Key, mut stream: Stream, mut reader: Rd, m
         anyhow::Ok(())
     };
     let st2 = st.clone();
+    let (ttx, mut trx) = mpsc::channel::<Bytes>(8192);
+    if st.tun.is_some() {
+        *st.tun_out.lock().unwrap() = Some(ttx.clone());
+    }
     let (dtx, mut drx) = mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
     *st.drain.lock().unwrap() = Some(dtx);
     let dg = async move {
+        let _hold = ttx; // keeps the channel open when there is no TUN
         loop {
             let d = tokio::select! {
                 biased;
+                Some(p) = trx.recv() => {
+                    let mut out = Vec::with_capacity(p.len() + 1);
+                    out.push(0u8);
+                    out.extend_from_slice(&p);
+                    if sender.send_datagram(Bytes::from(out)).is_err() {
+                        st2.bump("tun_send_err");
+                    }
+                    continue;
+                }
                 Some(ack) = drx.recv() => {
                     // no more than what already arrived: poll once, hand over what is queued
                     while let Some(Ok(d)) = futures_util::FutureExt::now_or_never(reader.read_datagram()) {
@@ -293,6 +313,12 @@ fn handle<B: Buf>(st2: &State, key: &Key, assigned: IpAddr, sid: h3::quic::Strea
             st2.bump("delivered");
             if pkt.len() >= 64 && pkt[0] >> 4 == 6 && pkt[6] == 17 {
                 st2.flood.lock().unwrap().note(u64::from_be_bytes(pkt[48..56].try_into().unwrap()), u64::from_be_bytes(pkt[56..64].try_into().unwrap()), pkt.len());
+            }
+            if let Some(t) = &st2.tun {
+                if !t.write(pkt) {
+                    st2.bump("tun_write_drop");
+                }
+                return;
             }
             if let Some(r) = gate::echo_reply(pkt) {
                 let mut out = vec![0u8];
@@ -403,7 +429,7 @@ async fn command(st: &Arc<State>, line: &str) -> Result<String> {
 
 /// `masque-bench serve <addr>`: the listener for the benchmark namespace.
 async fn serve_main(addr: &str) -> Result<()> {
-    let (st, ep, _ctl) = start("hybrid-only", addr.parse()?).await?;
+    let (st, ep, _ctl) = start("hybrid-only", addr.parse()?, None).await?;
     println!("ready");
     while let Some(inc) = ep.accept().await {
         let st = st.clone();
@@ -416,7 +442,40 @@ async fn serve_main(addr: &str) -> Result<()> {
     Ok(())
 }
 
-async fn start(kx: &str, bind: SocketAddr) -> Result<(Arc<State>, quinn::Endpoint, tokio::net::TcpListener)> {
+/// The TCP-through-the-tunnel server: one TUN, the serving side of CONNECT-IP.
+/// Prints `ready own=<overlay address>` when listening. The script gives the TUN that address.
+async fn serve_tun(addr: &str, ifname: &str) -> Result<()> {
+    bench::set_tun_mtu();
+    let tun = Arc::new(tun::Tun::open(ifname)?);
+    let (st, ep, _ctl) = start("hybrid-only", addr.parse()?, Some(tun.clone())).await?;
+    println!("ready own={}", st.own_addr);
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok(p) = tun.read().await else { break };
+            let tx = st2.tun_out.lock().unwrap().clone();
+            match tx {
+                Some(tx) => {
+                    if tx.try_send(Bytes::from(p)).is_err() {
+                        st2.bump("tun_queue_full");
+                    }
+                }
+                None => st2.bump("tun_no_session"),
+            }
+        }
+    });
+    while let Some(inc) = ep.accept().await {
+        let st = st.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve(inc, st).await {
+                eprintln!("connection ended: {e:#}");
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn start(kx: &str, bind: SocketAddr, tun: Option<Arc<tun::Tun>>) -> Result<(Arc<State>, quinn::Endpoint, tokio::net::TcpListener)> {
     let (tls, server_key, _spki) = tls_config(kx)?;
     let qsc = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(qsc));
@@ -437,6 +496,8 @@ async fn start(kx: &str, bind: SocketAddr) -> Result<(Arc<State>, quinn::Endpoin
         own: Own { addrs: vec![own_addr], overlays: vec![filament_overlay::prefix_cidr().parse().map_err(|_| anyhow!("prefix"))?], relayed: vec![] },
         own_addr,
         start: Instant::now(),
+        tun,
+        tun_out: Mutex::default(),
     });
     Ok((st, ep, ctl))
 }
@@ -448,6 +509,8 @@ async fn main() -> Result<()> {
     match argv.first().map(String::as_str) {
         Some("run") if argv.len() == 6 => return bench::run(&argv[1], &argv[2], &argv[3], argv[4].parse()?, &argv[5]).await,
         Some("serve") if argv.len() == 2 => return serve_main(&argv[1]).await,
+        Some("serve-tun") if argv.len() == 3 => return serve_tun(&argv[1], &argv[2]).await,
+        Some("tun-client") if argv.len() == 3 => return bench::tun_client(&argv[1], &argv[2]).await,
         _ => {}
     }
     let mut args = std::env::args().skip(1);
@@ -457,7 +520,7 @@ async fn main() -> Result<()> {
             other => return Err(anyhow!("unknown argument {other}")),
         }
     }
-    let (st, ep, ctl) = start(&kx, SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let (st, ep, ctl) = start(&kx, SocketAddr::from(([127, 0, 0, 1], 0)), None).await?;
     let own_addr = st.own_addr;
     let spki = SPKI.lock().unwrap().clone();
     println!("ready quic={} ctl={} spki_sha256={} own={} kx={}", ep.local_addr()?, ctl.local_addr()?, spki, own_addr, kx);

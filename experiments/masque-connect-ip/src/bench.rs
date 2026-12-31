@@ -80,6 +80,14 @@ pub fn udp_errors() -> (u64, u64, u64) {
     (get("InErrors"), get("RcvbufErrors"), get("SndbufErrors"))
 }
 
+static TUN_MTU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The TUN run: the first datagram may be a full 1280-byte IPv6 packet, so the path MTU the
+/// connection starts with must already hold it (the veth is 1500).
+pub fn set_tun_mtu() {
+    TUN_MTU.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn transport() -> Arc<quinn::TransportConfig> {
     // The values of direct_transport_config (filament-transport handshake.rs):
     // CUBIC, 16 MiB stream window, 32 MiB connection window, 1 MiB datagram buffers.
@@ -90,6 +98,9 @@ pub fn transport() -> Arc<quinn::TransportConfig> {
     tc.send_window(16 * 1024 * 1024);
     tc.datagram_receive_buffer_size(Some(1024 * 1024));
     tc.datagram_send_buffer_size(1024 * 1024);
+    if TUN_MTU.load(std::sync::atomic::Ordering::Relaxed) {
+        tc.initial_mtu(1400);
+    }
     Arc::new(tc)
 }
 
@@ -433,12 +444,17 @@ async fn finish_flood(c: &Client, ctl: &quinn::Connection, data: &quinn::Connect
 
 /// A CONNECT-IP session on a fresh connection: (client, control conn, data conn, datagram header, src, dst).
 async fn cip_open(server: &str) -> Result<(Client, quinn::Connection, quinn::Connection, Vec<u8>, [u8; 16], [u8; 16])> {
+    cip_open_port(server, 9).await
+}
+
+/// As [`cip_open`], with the one port the client is granted on the serving device.
+async fn cip_open_port(server: &str, port: u16) -> Result<(Client, quinn::Connection, quinn::Connection, Vec<u8>, [u8; 16], [u8; 16])> {
     let (c, ctl) = fresh(server).await?;
     let hexkey = hex(&c.pubkey);
     let own: std::net::Ipv6Addr = c.ctl(&ctl, "own").await?.trim().parse()?;
     let assigned = filament_overlay::addr_from_pubkey(&c.pubkey);
     c.ctl(&ctl, &format!("client add {hexkey}")).await?;
-    c.ctl(&ctl, &format!("grant {hexkey} port 9")).await?;
+    c.ctl(&ctl, &format!("grant {hexkey} port {port}")).await?;
     let conn = c.connect("h3").await?;
     let (mut driver, mut send_req): (h3::client::Connection<Conn, Bytes>, _) =
         h3::client::builder().enable_extended_connect(true).enable_datagram(true).build(h3_quinn::Connection::new(conn.clone())).await?;
@@ -625,4 +641,49 @@ mod tests {
         assert!(f.unique <= 10);
         assert_eq!(f.dup, 10);
     }
+}
+
+/// The client end of the TCP-through-the-tunnel run. Opens one CONNECT-IP session granted TCP
+/// port 5201, prints `assigned=<addr> own=<addr>`, waits for a line on stdin (the script has by then
+/// given the TUN its address and route), then carries packets between the TUN and the session until
+/// it is killed.
+pub async fn tun_client(server: &str, ifname: &str) -> Result<()> {
+    set_tun_mtu();
+    let tun = Arc::new(crate::tun::Tun::open(ifname)?);
+    let (_c, _ctl, conn, hdr, src, dst) = cip_open_port(server, 5201).await?;
+    println!("assigned={} own={}", std::net::Ipv6Addr::from(src), std::net::Ipv6Addr::from(dst));
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await?;
+    let up = {
+        let (tun, conn, hdr) = (tun.clone(), conn.clone(), hdr.clone());
+        tokio::spawn(async move {
+            let mut too_big = 0u64;
+            loop {
+                let p = tun.read().await?;
+                let mut d = Vec::with_capacity(hdr.len() + p.len());
+                d.extend_from_slice(&hdr);
+                d.extend_from_slice(&p);
+                match conn.send_datagram_wait(Bytes::from(d)).await {
+                    Ok(()) => {}
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        too_big += 1;
+                        eprintln!("datagram too large for the path: {too_big} so far");
+                    }
+                    Err(e) => return Err::<(), anyhow::Error>(e.into()),
+                }
+            }
+        })
+    };
+    let down = tokio::spawn(async move {
+        loop {
+            let d = conn.read_datagram().await?;
+            if d.len() > hdr.len() && d[..hdr.len()] == hdr[..] {
+                tun.write(&d[hdr.len()..]);
+            }
+        }
+        #[allow(unreachable_code)]
+        anyhow::Ok(())
+    });
+    tokio::select! { r = up => r??, r = down => r?? }
+    Ok(())
 }

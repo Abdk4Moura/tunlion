@@ -702,3 +702,39 @@ now has, read from the tree, and what it changes here:
    one touch. Section 9 follows the first. For an exit the second governs, so
    section 9 and the section 3 setup ceremony should say that the primary-device
    key does not approve an exit for a client.
+
+## 16. TCP through the tunnel (written, not run)
+
+The owner asked for the TCP figure. `experiments/masque-connect-ip/root/run-tun.sh`
+(sha256 `7610bb7bd8f685767374881cc05a05ffa3a9aeb3446c4bda49c8e0fe0bf9dfb4`) does it; I have not run it and cannot, because it needs root
+for namespaces and TUN devices. It is for the owner to review and run.
+
+- **Method.** Two namespaces joined by a veth pair, 0 ms and 20 ms RTT. Per RTT,
+  3 runs each of `iperf3` TCP over the bare veth (the ceiling) and over IPv6
+  through one TUN per side and a fresh CONNECT-IP session per run. 13 s with
+  the first 3 s omitted, one direction. Output: `iperf-<direct|tunnel>-<rtt>-<n>.json`
+  and `net-*.txt` (qdisc and interface counters before and after).
+- **What root does.** Namespaces, veth, netem, and two persistent TUN devices
+  per tunnel run owned by builder (so builder opens them unprivileged); the
+  addresses and routes on them. Everything that carries traffic runs as
+  builder. Files in the output directory are written by builder. Pinned inputs:
+  the script checks the sha256 of `masque-tun` (`2a68da01d3935fbf2f9134e6d2d3cc5f7e81d17cc508402c51c8c148a7748e28`) and of
+  `/usr/bin/iperf3` first and refuses on a mismatch. Teardown runs on any exit.
+- **ufw.** I was asked to add and remove an accept rule. I did not: the
+  traffic stays inside the two namespaces, so the host's INPUT chain does not
+  see it, and the earlier namespace run needed no rule. If ufw does drop it,
+  the first connect fails and the script stops with a message; the owner can
+  say whether to add a rule then.
+- **The bridge is untested.** `masque-tun serve-tun` and `tun-client` are the
+  prototype's session code with a TUN instead of the echo, about 150 lines
+  (`src/tun.rs`, and `bench.rs`/`main.rs`). I could only check that they
+  compile, that all 22 unit tests and the 17 loopback checks still pass, and
+  that `serve-tun` reaches the TUNSETIFF call (it fails with EPERM for a device
+  that does not exist). Whether a packet crosses the TUN is not known until
+  the script runs. Expect that the first run may need a fix.
+- **Also changed.** `State::bump` no longer notifies a `watch` when nothing is
+  waiting (the profile's 8 % in 14.7). The earlier measurements ran without
+  that change.
+- **Not measured.** TCP over bare quinn datagrams, for lack of a bridge for the
+  bare mode; the ceiling here is the veth, not quinn. Packets are carried one
+  per datagram at MTU 1280.
