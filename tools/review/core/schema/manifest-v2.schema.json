@@ -117,6 +117,7 @@
      "maxLength": 300
     },
     "formerly": {
+     "description": "Ids this screen had before, same client. At ingest, comments, approvals, the baseline and history move to the new id, unless the bundle still captures or declares the old one.",
      "type": "array",
      "maxItems": 8,
      "items": {

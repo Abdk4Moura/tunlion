@@ -10,8 +10,11 @@ A directory with PNG, SVG or WebP captures and `manifest.json`
 (`schema/manifest-v2.schema.json`): the build (`sha`, `branch`, `time`), one entry per capture
 (`id` like `client/area/screen`, `client`, `state`, `theme`, `size`, `file`, `owner`, `source`),
 and `declared`, every screen id the client should have. A declared screen with no capture is
-shown as missing. Optional per capture, all in the pixels of `file`:
+shown as missing. Optional per capture, all in the pixels of `file` where they are places:
 
+- `formerly` `[id]` (at most 8, same client): ids the screen had before. At ingest, comments,
+  approvals, the baseline and history move to the new id. An old id that the bundle still
+  captures or declares is left alone.
 - `anchors` `{key, box, frame?}`: elements, so a comment follows one when it moves.
 - `links` `{box, kind, label, to?, note?, value?, frame?, motion?}`: what each control does.
   `kind` is `nav`, `overlay`, `inplace`, `close`, `back`, or `none` (with `note` saying why).
@@ -23,6 +26,11 @@ shown as missing. Optional per capture, all in the pixels of `file`:
 
 `clients` in the manifest gives presentation hints per client: `label`, `frame: "phone"`,
 `statusBar`, `navBar`, `density`, `states` (their order), `subtitle`, `about` (for the help card).
+
+`DATA/known.json` remembers every screen ever seen (`{client: {"id|theme": {since, state, owner,
+title, source, size}}}`), which is how a screen that goes is still asked about builds later. A
+store without it starts from each client's newest build. It outlives pruned builds, as
+`comments.json`, `approvals.json` and `baseline.json` do.
 
 The page draws the flow map, focus view and tap-through from `links`; a client without links
 still lists and compares. `DATA/brand.svg` replaces the plain mark.
