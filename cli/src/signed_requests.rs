@@ -19,6 +19,7 @@
 
 use anyhow::Result;
 use filament_peerloop::access_store::{hash_id, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
+use filament_peerloop::owner_words::{run_warning, script_digest_words, script_lines};
 use tunlion_access::requests::{Asked, RequestState};
 use tunlion_objects::{DeviceKey, Grant, Hash, Object, Prefix};
 use tunlion_owner_proof::OwnerVerifier;
@@ -38,7 +39,17 @@ fn name_of(d: &DeviceKey, me: &DeviceKey) -> String {
     crate::access_target::petname_of(d).unwrap_or_else(|| "a device".into())
 }
 
-pub(crate) use filament_peerloop::request_words::{ask_words, exit_warning};
+pub(crate) use filament_peerloop::request_words::{ask_words, exit_warning, row_words};
+
+/// What an approver reads under a run ask: the digest, the whole script and,
+/// for root, what that means. Pure.
+fn run_detail(r: &RequestRow, target: &str) -> Vec<String> {
+    let Some((account, script)) = &r.run else { return Vec::new() };
+    let mut out = vec![script_digest_words(script)];
+    out.extend(script_lines(script));
+    out.push(run_warning(account, target));
+    out
+}
 
 /// The `Request` a device signs to ask to use `router`'s network for
 /// `prefix`, asked for `wants` (a `--for` word; `None` asks for 1 hour).
@@ -70,6 +81,18 @@ pub(crate) fn shown(rows: Vec<RequestRow>) -> Vec<RequestRow> {
     rows.into_iter()
         .filter(|r| r.state == RequestState::Pending && (r.mine || r.target_is_here || r.target_owner_enrolled))
         .collect()
+}
+
+/// What `deny` can answer: the rows shown, and an approved run whose approval
+/// has not ended (a decline or withdraw beats the approval, so it stops a run
+/// that has not started). Pure.
+fn deniable(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
+    let (approved, rest): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|r| r.run.is_some() && matches!(r.state, RequestState::Accepted { until, .. } if until > now as i64));
+    let mut out = shown(rest);
+    out.extend(approved.into_iter().filter(|r| r.mine || r.target_is_here || r.target_owner_enrolled));
+    out
 }
 
 /// This device's signed request rows, now.
@@ -138,9 +161,15 @@ pub(crate) fn render(rows: &[RequestRow], now: u64, name: impl Fn(&DeviceKey) ->
     for r in rows {
         let id = short_id(&r.hash);
         let (asker, target) = (name(&r.asker), name(&r.target));
-        let words = ask_words(&asker, &target, &r.held.verb);
+        let words = row_words(&asker, &target, r);
         lines.push(format!("  {id}   {} {}", ui::paint(Tone::Warn, ui::glyph_extern()), ui::paint(Tone::Warn, &words)));
-        lines.push(format!("         asked {} · {}", ago(now, r.held.at), asked_line(r)));
+        match r.run {
+            Some(_) => {
+                lines.push(format!("         asked {} · runs once", ago(now, r.held.at)));
+                lines.extend(run_detail(r, &target).iter().map(|l| format!("         {l}")));
+            }
+            None => lines.push(format!("         asked {} · {}", ago(now, r.held.at), asked_line(r))),
+        }
         if r.held.verb.is_exit() && !r.mine {
             lines.push(format!("         {} {}", ui::paint(Tone::Warn, ui::glyph_warn()), exit_warning(&asker, &target)));
         }
@@ -202,6 +231,17 @@ pub(crate) fn picked_end(duration: Option<&str>, wants: Option<&str>, now: u64, 
     }
 }
 
+/// The end an approval of `row` signs. A run is approved as asked or not at
+/// all, so there is no other end to pick (and a surface that cannot show the
+/// script, which always passes `--for`, approves none). Pure.
+fn approval_end(row: &RequestRow, grant: &Grant, duration: Option<&str>, now: u64, midnight: u64) -> Result<u64, String> {
+    match (&row.run, duration, grant.until) {
+        (Some(_), None, Some(asked)) => Ok(asked),
+        (Some(_), ..) => Err("a script is approved to run once, before its ask ends: drop --for".into()),
+        (None, ..) => picked_end(duration, row.wants.as_deref(), now, midnight),
+    }
+}
+
 /// The `Answer` an approval signs: the request's own grant, with the picked
 /// end. Pure.
 pub(crate) fn approval(request: Hash, grant: &Grant, until: u64) -> Object {
@@ -227,21 +267,26 @@ pub(crate) async fn approve(id: &str, duration: Option<&str>, json: bool, yes: b
     if row.mine {
         return Err(err(ExitKind::Usage, "this device asked it: the owner approves it, here or from any of their devices"));
     }
-    let until = picked_end(duration, row.wants.as_deref(), now, today_end(now)).map_err(|e| err(ExitKind::Usage, e))?;
     let grant = grant_of(&ps, &row.hash)?;
+    let until = approval_end(&row, &grant, duration, now, today_end(now)).map_err(|e| err(ExitKind::Usage, e))?;
     let answer = approval(row.hash, &grant, until);
     let name = |d: &DeviceKey| name_of(d, &me);
     let (asker, target) = (name(&row.asker), name(&row.target));
-    let words = ask_words(&asker, &target, &row.held.verb);
+    let words = row_words(&asker, &target, &row);
     let end = crate::ask_window::end_text(until);
     let route = matches!(row.held.verb, Asked::Route(_));
     // A device verb on this device is its own access: its key answers. A
-    // route is never the router's to approve (REQ-ROUTER): owner proof only.
-    if row.target_is_here && !route {
+    // route is never the router's to approve (REQ-ROUTER), nor a run the
+    // target's (RUN-OWNER): owner proof only.
+    if row.target_is_here && matches!(row.held.verb, Asked::Use(_)) {
         let signed = crate::owner_sign::sign_as_device(&mut ps, answer).await?;
         return report("approved", &words, &end, &signed.hash(), json);
     }
-    let mut say = vec![format!("Approve: {words}, until {end}?")];
+    let mut say = vec![match row.run {
+        Some(_) => format!("Approve: {words}, once, before {end}?"),
+        None => format!("Approve: {words}, until {end}?"),
+    }];
+    say.extend(run_detail(&row, &target).into_iter().map(|l| format!("  {l}")));
     if row.held.verb.is_exit() {
         say.push(format!("  {} {}.", ui::glyph_warn(), exit_warning(&asker, &target)));
     } else if route {
@@ -263,10 +308,11 @@ pub(crate) async fn deny(id: &str, json: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let rows = shown(request_rows(ps.store(), &me, ps.local_state(), now_utc_secs()));
+    let now = now_utc_secs();
+    let rows = deniable(request_rows(ps.store(), &me, ps.local_state(), now), now);
     let row = find(&rows, id)?.clone();
     let name = |d: &DeviceKey| name_of(d, &me);
-    let words = ask_words(&name(&row.asker), &name(&row.target), &row.held.verb);
+    let words = row_words(&name(&row.asker), &name(&row.target), &row);
     let answer = Object::Answer { request: row.hash, scope: None };
     if row.mine || row.target_is_here {
         let signed = crate::owner_sign::sign_as_device(&mut ps, answer).await?;
@@ -298,15 +344,20 @@ fn report(what: &str, words: &str, end: &str, h: &Hash, json: bool) -> Result<()
 pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, name: impl Fn(&DeviceKey) -> String) -> api::AccessRequest {
     let (capability, network) = match r.held.verb {
         Asked::Route(p) => (r.held.verb.word().to_string(), Some(p.to_string())),
-        Asked::Use(_) => (r.held.verb.word().to_string(), None),
+        Asked::Use(_) | Asked::Run { .. } => (r.held.verb.word().to_string(), None),
     };
+    let run = r.run.as_ref();
     // The owner key held in a file is rank 1: never a proof for an exit.
-    let proofs = if r.owner_key_here && !r.held.verb.is_exit() { vec!["owner_key_file".to_string()] } else { Vec::new() };
+    let needs_rank2 = r.held.verb.is_exit() || matches!(r.held.verb, Asked::Run { root: true, .. });
+    let proofs = if r.owner_key_here && !needs_rank2 { vec!["owner_key_file".to_string()] } else { Vec::new() };
     let wants = r.wants.clone();
     api::AccessRequest {
         accept: api::accept_window(wants.as_deref()),
         answered_on: r.answered_on.as_ref().map(&name),
-        as_root: false,
+        as_root: matches!(r.held.verb, Asked::Run { root: true, .. }),
+        account: run.map(|(account, _)| account.clone()),
+        script: run.map(|(_, script)| script.clone()),
+        script_sha256: run.map(|(_, script)| hex::encode(tunlion_objects::script_sha256(script))),
         asked_at: r.held.at.max(0) as u64,
         asker_device: name(&r.asker),
         asker_kind: r.asker_kind.word().to_string(),
@@ -420,6 +471,86 @@ mod tests {
         assert_eq!(request, [9; 32]);
         assert_eq!(g, Grant { until: Some(7200), ..grant });
         assert!(filament_peerloop::owner_plan::needs_rank2_signer(&[approval([9; 32], &g, 7200)]), "an exit approval is signed at rank 2");
+    }
+
+    fn run_row(account: &str, state: RequestState) -> (RequestRow, Grant) {
+        let grant = Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device([1; 32]),
+            verb: GrantVerb::Run { account: account.into(), script: "apt-get update\nid\n".into() },
+            target: Target::Device([2; 32]),
+            until: Some(4600),
+        };
+        let row = RequestRow {
+            approver_rank: 0,
+            run: Some((account.into(), "apt-get update\nid\n".into())),
+            hash: [0xab; 32],
+            asker: [1; 32],
+            target: [2; 32],
+            note: None,
+            wants: None,
+            held: tunlion_access::requests::HeldRequest {
+                id: "ab".repeat(32),
+                asker: "a".into(),
+                target: "t".into(),
+                verb: Asked::Run { digest: [3; 32], root: account == "root" },
+                at: 1000,
+                until: Some(4600),
+                note: None,
+            },
+            state,
+            expires_at: 4600,
+            asker_kind: tunlion_access::requests::AskerKind::YourDevice,
+            owner_primary: None,
+            route: tunlion_access::requests::Route::Primary("t".into()),
+            holder: None,
+            holder_is_mine: false,
+            target_is_here: false,
+            target_owner_enrolled: true,
+            owner_key_here: true,
+            mine: false,
+            holds_until: None,
+            answered_on: None,
+        };
+        (row, grant)
+    }
+
+    /// The approver reads the whole script, its digest and what root means;
+    /// `--json` carries the same, and offers no rank-1 proof for root.
+    #[test]
+    fn a_run_is_listed_with_the_whole_script() {
+        let (row, _) = run_row("root", RequestState::Pending);
+        let name = |d: &DeviceKey| if d[0] == 1 { "agent".to_string() } else { "vps".to_string() };
+        let text = crate::ui::strip_ansi(&render(std::slice::from_ref(&row), 1000, name).join("\n"));
+        for part in ["agent asks to run a script as root on vps", "| apt-get update", "| id", "it runs as root", &script_digest_words("apt-get update\nid\n")] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let json = access_request(&row, &[9; 32], name);
+        assert_eq!((json.capability.as_str(), json.as_root, json.account.as_deref()), ("run", true, Some("root")));
+        assert_eq!(json.script.as_deref(), Some("apt-get update\nid\n"));
+        assert!(json.proofs.is_empty(), "the owner key in a file never approves root");
+        assert!(!json.fits_a_card(), "a surface without the script offers no approval");
+        let (user, _) = run_row("deploy", RequestState::Pending);
+        let json = access_request(&user, &[9; 32], name);
+        assert!(!json.as_root && json.proofs == ["owner_key_file"]);
+    }
+
+    /// No end is picked for a run, a root run is signed at rank 2, and an
+    /// approved one can still be declined until its end.
+    #[test]
+    fn a_run_is_approved_as_asked_and_can_be_stopped() {
+        let (row, grant) = run_row("root", RequestState::Pending);
+        assert_eq!(approval_end(&row, &grant, None, 1000, 0), Ok(4600));
+        assert!(approval_end(&row, &grant, Some("1h"), 1000, 0).is_err());
+        assert!(filament_peerloop::owner_plan::needs_rank2_signer(&[approval(row.hash, &grant, 4600)]));
+        let (_, user) = run_row("deploy", RequestState::Pending);
+        assert!(!filament_peerloop::owner_plan::needs_rank2_signer(&[approval(row.hash, &user, 4600)]));
+        let accepted = RequestState::Accepted { answer: String::new(), until: 4600 };
+        let (row, _) = run_row("root", accepted);
+        assert_eq!(deniable(vec![row.clone()], 2000).len(), 1);
+        assert!(deniable(vec![row.clone()], 4600).is_empty());
+        assert!(shown(vec![row]).is_empty(), "approved: no longer waiting");
     }
 
     /// Ids: 1 to 20 decimal digits are the consent store's; anything else is

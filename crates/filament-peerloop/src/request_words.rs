@@ -5,6 +5,8 @@
 use tunlion_access::requests::Asked;
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Object, Prefix, Target};
 
+use crate::access_store::RequestRow;
+
 #[path = "../../../cli/src/request_words.rs"]
 mod words;
 pub use words::{exit_consequence, exit_warning};
@@ -23,8 +25,22 @@ pub fn ask_words(asker: &str, target: &str, asked: &Asked) -> String {
             tunlion_access::Verb::Folders => words::Ask::Folders,
             tunlion_access::Verb::Files => words::Ask::Files,
         },
+        Asked::Run { .. } => words::Ask::Run(None),
     };
     words::ask_words(asker, target, ask)
+}
+
+/// What a run ask asks, account and all.
+pub fn run_words(asker: &str, account: &str, target: &str) -> String {
+    words::ask_words(asker, target, words::Ask::Run(Some(account)))
+}
+
+/// [`ask_words`] for a held row: a run names its account.
+pub fn row_words(asker: &str, target: &str, row: &RequestRow) -> String {
+    match &row.run {
+        Some((account, _)) => run_words(asker, account, target),
+        None => ask_words(asker, target, &row.held.verb),
+    }
 }
 
 /// The `Request` device `me` signs to ask to use `router`'s network for

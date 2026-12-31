@@ -18,7 +18,7 @@ pub mod link;
 use std::path::Path;
 
 use tunlion_access::Engine;
-use tunlion_objects::{Alg, AskPayload, CredKind, DeviceKey, Hash, Kind, Object, PublicKey, Signed, Store};
+use tunlion_objects::{Alg, AskPayload, CredKind, DeviceKey, GrantVerb, Grantee, Hash, Kind, Object, PublicKey, Signed, Store};
 
 use crate::access_store::{bridge_store, cred_id, device_id, effective_now, BridgeOutput, LocalState};
 
@@ -127,9 +127,16 @@ fn object_offered(o: &Object, asker: &DeviceKey) -> bool {
         // D8: only a key held on the asker, and never a phrase or a key held
         // elsewhere (those need the phrase).
         Object::CredAdd { cred } => cred.kind != CredKind::Phrase && cred.held_on.as_ref() == Some(asker),
+        // One run, asked by the asker itself. No other answer goes to a
+        // phone this way.
+        Object::Answer { scope: Some(g), .. } => {
+            matches!(g.verb, GrantVerb::Run { .. }) && g.from == Grantee::Device(*asker)
+        }
         // A rank-2 freeze is lifted only by the phrase; a lower one by rank 2.
         Object::Unfreeze { .. } => false,
-        Object::Batch { items } => items.iter().all(|i| object_offered(&i.object, asker)),
+        Object::Batch { items } => {
+            items.iter().all(|i| !matches!(i.object, Object::Answer { .. }) && object_offered(&i.object, asker))
+        }
         _ => false,
     }
 }

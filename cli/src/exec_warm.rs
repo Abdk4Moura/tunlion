@@ -149,6 +149,9 @@ mod imp {
         if let Some(account) = crate::login_target::requested() {
             req["as"] = json!(account);
         }
+        if let Some(run) = &opts.run {
+            req["run"] = json!(run);
+        }
         if let Some(cwd) = &opts.cwd {
             req["cwd"] = json!(cwd.to_string_lossy());
         }
@@ -392,7 +395,7 @@ mod imp {
         use serde_json::json;
 
         fn opts() -> ExecOpts {
-            ExecOpts { argv: vec!["true".into()], tty: false, cwd: None, env: vec![], ask: None }
+            ExecOpts { argv: vec!["true".into()], tty: false, cwd: None, env: vec![], ask: None, run: None }
         }
 
         /// The daemon's typed end reaches the CLI with its cause; the CLI does
@@ -466,7 +469,7 @@ mod imp {
         }
 
         fn true_opts() -> crate::exec_send::ExecOpts {
-            crate::exec_send::ExecOpts { argv: vec!["true".to_string()], tty: false, cwd: None, env: Vec::new(), ask: None }
+            crate::exec_send::ExecOpts { argv: vec!["true".to_string()], tty: false, cwd: None, env: Vec::new(), ask: None, run: None }
         }
 
         /// A link in flight (its key or its caps not here yet): the daemon holds
@@ -573,6 +576,7 @@ mod tests {
             cwd: None,
             env: Vec::new(),
             ask: None,
+            run: None,
         };
         let mut never: crate::exec_send::Interrupted =
             Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());

@@ -168,8 +168,16 @@ pub struct AccessRequest {
     pub accept: Option<String>,
     /// The device a counted answer came from, when it was not this one.
     pub answered_on: Option<String>,
-    /// A root shell. Always false: no signed object carries it yet.
+    /// A script asked to run as root. No shell ask carries it.
     pub as_root: bool,
+    /// For a `run` ask: the account, the whole script as signed and its
+    /// SHA-256. Absent for every other ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
     /// When it was made: the request's signed `at`, Unix seconds.
     pub asked_at: u64,
     /// The asking device's name here.
@@ -179,7 +187,8 @@ pub struct AccessRequest {
     /// The person's name for a person or guest, the device name for your
     /// own device.
     pub asker_name: String,
-    /// What: `files`, `folders` or `shell`; `route` to use the target's
+    /// What: `files`, `folders` or `shell`; `run` to run one script once
+    /// (`account`, `script`); `route` to use the target's
     /// network (`network`), or `exit` to use the target as exit node.
     pub capability: String,
     /// `asked_at` + the ask's TTL (1 h when it includes a shell, else 24 h).
@@ -235,6 +244,15 @@ pub struct AccessRequest {
     /// The asked length as a `--for` word (`3d`, `never`), from `until -
     /// at`: the `wants` that `accept_window` and `card_lengths` take.
     pub wants: Option<String>,
+}
+
+impl AccessRequest {
+    /// Whether a surface that shows an ask as a card (who, what, how long)
+    /// may offer it. A run is read whole before it is approved, so only a
+    /// surface that shows its script may.
+    pub fn fits_a_card(&self) -> bool {
+        self.capability != "run"
+    }
 }
 
 /// How many of your own devices this one knows (active, not cut off or

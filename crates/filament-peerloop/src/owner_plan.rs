@@ -101,9 +101,13 @@ pub fn needs_rank2(objects: &[Object]) -> bool {
 /// `Answer` approving an exit ask is that grant (REQ-EXIT: the request model
 /// counts it only at rank 2). Pure.
 pub fn needs_rank2_signer(objects: &[Object]) -> bool {
-    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    let needs = |g: &Grant| match &g.verb {
+        GrantVerb::Route(p) => p.len() == 0,
+        GrantVerb::Run { account, .. } => account == "root",
+        _ => false,
+    };
     objects.iter().any(|o| match o {
-        Object::Grant(g) | Object::Answer { scope: Some(g), .. } => exit(g),
+        Object::Grant(g) | Object::Answer { scope: Some(g), .. } => needs(g),
         _ => false,
     })
 }

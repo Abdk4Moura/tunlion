@@ -280,10 +280,7 @@ pub(crate) fn login_for(
     who: &str,
 ) -> Result<Login, Refusal> {
     let (daemon, daemon_is_root) = (&daemon.0, daemon.1);
-    let lent: Vec<String> = shell_user
-        .as_deref()
-        .map(|s| s.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
-        .unwrap_or_default();
+    let lent = lend_setting(shell_user);
     let lend = Lend { daemon, daemon_is_root, accounts: &lent };
     login_account::resolve(&lend, &gate.cover, requested).map_err(|r| Refusal::account(&r, who, gate.device.clone()))
 }
@@ -295,6 +292,7 @@ pub async fn admit_exec_open(
     v: &Value,
     cfg: &ShellAdmissionConfig,
     shell_user: &Option<String>,
+    uid_of: &(dyn Fn(&str) -> Option<u32> + Send + Sync),
 ) -> ShellAdmission<ExecOpen> {
     // The live arm denies an exec-open when serving is off BEFORE the handler,
     // but a PARKED open is re-driven straight here, bypassing that guard. Apply
@@ -331,6 +329,9 @@ pub async fn admit_exec_open(
     note_inbound_sid(t.as_ref(), sid, "exec-open");
     note_inbound_sid(t.as_ref(), plan.err_sid, "exec-open stderr");
     crate::test_hooks::latmark("exec admit-start");
+    if let Some(request) = plan.run {
+        return admit_run(conn, pid, t, sid, plan, request, shell_user, uid_of).await;
+    }
     let gate = shell_gate(conn, pid);
     crate::test_hooks::latmark("exec admit-decided");
     if !gate.allowed() {
@@ -363,6 +364,92 @@ pub async fn admit_exec_open(
         until: gate.verdict.until,
         plan,
     }
+}
+
+/// A run's refusal as sent: coded, so the asker reads it as a refusal, but
+/// for the one that only asks to try again. Pure.
+pub(crate) fn run_refusal(why: String) -> crate::refusal::Refused {
+    let mut refused = crate::refusal::Refused::coded(why, crate::refusal::Code::Run);
+    if refused.reason.ends_with("retry") {
+        refused.code = None;
+    }
+    refused
+}
+
+/// An open for an approved run: no shell gate and no grant, the run's own
+/// decision ([`crate::approved_run::admit`]). The command is this device's
+/// copy of the approved script under `/bin/sh`.
+#[allow(clippy::too_many_arguments)]
+async fn admit_run(
+    conn: &mut Conn,
+    pid: &str,
+    t: Arc<dyn Transport>,
+    sid: u32,
+    mut plan: ExecOpen,
+    request: tunlion_objects::Hash,
+    shell_user: &Option<String>,
+    uid_of: &(dyn Fn(&str) -> Option<u32> + Send + Sync),
+) -> ShellAdmission<ExecOpen> {
+    let peer = conn.authenticated_device_key(pid);
+    let decided = run_decision(conn, peer, &request, shell_user, uid_of);
+    let (run, peer) = match decided {
+        Ok(ok) => ok,
+        Err(why) => {
+            conn.log.say(&format!("l2: run refused: {why}"));
+            let _ = t.send_control(&run_refusal(why).close_frame(sid)).await;
+            return ShellAdmission::Ignored;
+        }
+    };
+    conn.log.say(&format!("login: {} runs an approved script as {}", hex::encode(peer), run.login.account));
+    let login = Login { account: run.login.account.clone(), switch: run.login.switch };
+    plan.argv = vec!["/bin/sh".into(), "-c".into(), run.script.clone()];
+    plan.approved = Some((run, peer));
+    ShellAdmission::Admitted {
+        login,
+        transport: t,
+        sid,
+        device: conn.link_peer_name(pid),
+        device_pub: Some(peer),
+        // The approval's end is the latest start, not a limit on the run.
+        until: None,
+        plan,
+    }
+}
+
+fn run_decision(
+    conn: &Conn,
+    peer: Option<[u8; 32]>,
+    request: &tunlion_objects::Hash,
+    shell_user: &Option<String>,
+    uid_of: &(dyn Fn(&str) -> Option<u32> + Send + Sync),
+) -> Result<(crate::approved_run::Approved, [u8; 32]), String> {
+    if cfg!(windows) {
+        return Err("approved runs are not supported on Windows".into());
+    }
+    // The initiator retries a link whose identity is still being proven.
+    let peer = peer.ok_or("identity settling, retry")?;
+    let me = conn.host.device_pubkey_bytes().ok_or("this device has no identity")?;
+    let store = crate::access_store::PersistentAccessStore::open_shared(&conn.host.config_dir())
+        .map_err(|_| "the access store could not be read, retry".to_string())?;
+    let (daemon, daemon_is_root) = conn.host.daemon_account();
+    let lent = lend_setting(shell_user);
+    let name = conn.host.machine_label();
+    let uid = |a: &str| uid_of(a);
+    let machine = crate::approved_run::Machine {
+        name: &name,
+        lend: Lend { daemon: &daemon, daemon_is_root, accounts: &lent },
+        uid_of: &uid,
+    };
+    let run = crate::approved_run::admit(store.store(), store.local_state(), &me, &peer, request, &machine, conn.host.now_secs())?;
+    Ok((run, peer))
+}
+
+/// The accounts the `shell-user` setting names, comma separated.
+fn lend_setting(shell_user: &Option<String>) -> Vec<String> {
+    shell_user
+        .as_deref()
+        .map(|s| s.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
+        .unwrap_or_default()
 }
 
 /// The PTY session id for an open from `scope` (the verified device, else the

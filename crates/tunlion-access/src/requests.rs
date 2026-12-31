@@ -67,6 +67,11 @@ pub fn ttl(verb: Verb) -> Time {
 pub enum Asked {
     Use(Verb),
     Route(Prefix),
+    /// Run one exact script as one account on the target, once (the model's
+    /// RUN-*). `digest` binds the account and the script's bytes together, so
+    /// equality of two asks is equality of both; `root` says the account is
+    /// named `root`.
+    Run { digest: [u8; 32], root: bool },
 }
 
 impl From<Verb> for Asked {
@@ -80,7 +85,7 @@ impl Asked {
     pub fn verb(&self) -> Option<Verb> {
         match self {
             Asked::Use(v) => Some(*v),
-            Asked::Route(_) => None,
+            Asked::Route(_) | Asked::Run { .. } => None,
         }
     }
 
@@ -99,6 +104,7 @@ impl Asked {
             Asked::Use(Verb::Shell) => "shell",
             Asked::Route(_) if self.is_exit() => "exit",
             Asked::Route(_) => "route",
+            Asked::Run { .. } => "run",
         }
     }
 
@@ -108,6 +114,7 @@ impl Asked {
         match self {
             Asked::Use(v) => ttl(*v),
             Asked::Route(_) => TTL,
+            Asked::Run { .. } => SHELL_TTL,
         }
     }
 }
@@ -253,7 +260,10 @@ fn credential_at_hand(cred: &AtHand, q: &RouteQuery) -> bool {
 /// counts at. The primary-device key is the rank-1 owner key, so it is never
 /// an exit ask's one touch (REQ-EXIT).
 fn signs_at_once(cred: &AtHand, q: &RouteQuery) -> bool {
-    cred.person == q.target_owner
+    // A run's asker is a program: a credential within its reach never signs
+    // without a person (RUN-OWNER).
+    !matches!(q.verb, Asked::Run { .. })
+        && cred.person == q.target_owner
         && credential_at_hand(cred, q)
         && !(q.verb.is_exit() && cred.kind == CredKind::Primary)
 }
@@ -413,10 +423,10 @@ fn note_list(note: &str) -> Option<&str> {
     Some(rest.split([' ', '\n', '\r']).next().unwrap_or(""))
 }
 
-/// A valid machine list: a device verb list ([`ask_verbs`]), or `route` or
-/// `exit` alone (a route ask is one request; its TTL is its own).
+/// A valid machine list: a device verb list ([`ask_verbs`]), or `route`,
+/// `exit` or `run` alone (each is one request; its TTL is its own).
 fn list_ok(list: &str) -> bool {
-    list == "route" || list == "exit" || parse_verb_list(list).is_some()
+    list == "route" || list == "exit" || list == "run" || parse_verb_list(list).is_some()
 }
 
 /// A comma-separated verb list with no empty or repeated field.
@@ -559,16 +569,30 @@ pub struct HeldAnswer {
     pub scope: Option<Scope>,
 }
 
+/// The least owner-key rank that approves a run: 2 for root (a passkey, Touch
+/// ID or the phrase; never the owner key held in a file), 1 otherwise. The
+/// target asks it again with the account's uid, which a name does not give.
+pub fn run_rank(root: bool) -> u8 {
+    if root {
+        2
+    } else {
+        1
+    }
+}
+
 /// Whether `answer`'s signer may APPROVE `req` (a decline needs only
 /// [`AnswerFrom::Target`] or [`AnswerFrom::TargetOwner`]). A device verb: the
 /// target or its owner. A route: the owner only, never the router's own
 /// device key, whose claim about what it reaches proves nothing (REQ-ROUTER);
 /// an exit only at rank 2 or more, never the rank-1 owner key held in a file
-/// (REQ-EXIT).
+/// (REQ-EXIT). A run: the owner only, never a device key, the target's own
+/// included, since a program on the target may hold it (RUN-OWNER), at
+/// [`run_rank`] (RUN-RANK).
 pub fn may_approve(req: &HeldRequest, answer: &HeldAnswer) -> bool {
     match req.verb {
         Asked::Use(_) => matches!(answer.from, AnswerFrom::Target | AnswerFrom::TargetOwner),
         Asked::Route(_) => answer.from == AnswerFrom::TargetOwner && (!req.verb.is_exit() || answer.rank >= 2),
+        Asked::Run { root, .. } => answer.from == AnswerFrom::TargetOwner && answer.rank >= run_rank(root),
     }
 }
 
@@ -651,12 +675,13 @@ fn card_end_fits(req: &HeldRequest, requests: &[HeldRequest], until: Time) -> bo
 /// the same asker, target and verb, and an end one of the card's offered
 /// lengths gives ([`card_end_fits`]), no later than [`card_max_end`].
 pub fn scope_fits(req: &HeldRequest, requests: &[HeldRequest], scope: &Scope) -> bool {
-    scope.from == req.asker
-        && scope.target == req.target
-        && scope.verb == req.verb
-        && scope
-            .until
-            .is_some_and(|until| until <= card_max_end(req, requests) && card_end_fits(req, requests, until))
+    let end_fits = |until| match req.verb {
+        // A run has no length to pick: the end is the asked one, within the
+        // time the ask lives (RUN-EXPIRY).
+        Asked::Run { .. } => req.until == Some(until) && until <= expires_at(req, requests),
+        _ => until <= card_max_end(req, requests) && card_end_fits(req, requests, until),
+    };
+    scope.from == req.asker && scope.target == req.target && scope.verb == req.verb && scope.until.is_some_and(end_fits)
 }
 
 /// Who signed an answer to `req` ([`AnswerFrom`]), from the engine's view of

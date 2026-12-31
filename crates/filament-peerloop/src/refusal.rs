@@ -168,6 +168,10 @@ pub enum Code {
     /// The acceptor is in lockdown: it refuses everything but files, whatever
     /// this device holds. Only someone at that device turns it off.
     Lockdown,
+    /// An approved run that may not start: not approved, ended, already run,
+    /// or an account or rank it does not fit. The reason says which; nothing
+    /// on the asking device lifts it but a new ask.
+    Run,
     /// The peer presented a certificate not signed by this device's current
     /// registry owner authority (stale/legacy cert); re-enrol it.
     StaleCert,
@@ -279,6 +283,7 @@ impl Code {
             Code::Expired => "expired",
             Code::MembershipEnded => "membership-ended",
             Code::Lockdown => "lockdown",
+            Code::Run => "run",
             Code::StaleCert => "stale-cert",
             Code::Busy => "busy",
         }
@@ -299,6 +304,7 @@ impl Code {
             "expired" => Code::Expired,
             "membership-ended" => Code::MembershipEnded,
             "lockdown" => Code::Lockdown,
+            "run" => Code::Run,
             "stale-cert" => Code::StaleCert,
             "busy" => Code::Busy,
             _ => return None,
@@ -435,6 +441,7 @@ impl Refusal {
             Code::UserDropUnavailable => USER_DROP_REASON.to_string(),
             // Worded by `Refusal::account`.
             Code::Account => "that account is not available here".to_string(),
+            Code::Run => "this run may not start".to_string(),
             Code::Unrecognized => UNRECOGNIZED_REASON.to_string(),
             // Without the time; `Refusal::expired` names it.
             Code::Expired => format!(
@@ -680,7 +687,7 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 14] = [
+    const ALL: [Code; 15] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -694,6 +701,7 @@ mod tests {
         Code::Expired,
         Code::MembershipEnded,
         Code::Lockdown,
+        Code::Run,
         Code::StaleCert,
     ];
 

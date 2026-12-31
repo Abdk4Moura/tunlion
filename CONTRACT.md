@@ -1611,6 +1611,15 @@ use of the device's network), which device, how long, and a note.
   accepted by it, decided from the set of signed objects in any order. Model:
   REQ-ROUTER and REQ-EXIT (mutants `router-key-grants`, `exit-rank1-grants`,
   `exit-one-touch-primary`).
+- **An approved run is one script, once.** An agent asks to run an exact script
+  as a named account on a named device; the ask carries the script. Only the
+  owner approves it, at rank 2 or more for root, and the approval is exactly
+  the ask. The target runs those bytes as that account for that asker, at most
+  once, before the ask's hour ends, and records it; a decline or withdraw
+  before it starts stops it. It grants no shell and needs none, but a removed
+  or frozen asker, a never, lockdown and serving off refuse it, and only an
+  account the device lends is used. Model: RUN-*;
+  docs/requests-contract.md section 9.
 - **Lockdown** is the target's own state and is checked before any route. For a
   request it refuses the request verbs that are not files: shell and folders get
   no card, while files are allowed, and an answer made meanwhile is recorded and

@@ -338,6 +338,28 @@ impl Words<'_, '_> {
             Object::Exception { device, subject, verb, until: Some(until) } => {
                 self.let_line(subject, *verb, device, *until)?
             }
+            // One run asked by the asking device itself: the whole script as
+            // signed, so what is read is what runs (RUN-HASH).
+            Object::Answer { scope: Some(g), .. } => {
+                let (Grantee::Device(who), GrantVerb::Run { account, script }, Target::Device(on), Some(until)) =
+                    (&g.from, &g.verb, &g.target, g.until)
+                else {
+                    return Err(NotShown::Unsupported);
+                };
+                if *who != self.asker {
+                    return Err(NotShown::Unsupported);
+                }
+                let (g, t) = (self.name(who), self.name(on));
+                let end = format!("Once, before {}", self.end(until)?);
+                let mut detail = vec![end.clone(), crate::owner_words::script_digest_words(script)];
+                detail.extend(crate::owner_words::script_lines(script));
+                Shown {
+                    title: format!("Let {g} run a script as {account} on {t}"),
+                    detail,
+                    warn: Some(cap(&crate::owner_words::run_warning(account, &t))),
+                    scope: Some(end),
+                }
+            }
             Object::Freeze { device } => {
                 let d = self.name(device);
                 plain(format!("Freeze {d}"), self.final_lines(&d))
@@ -414,8 +436,9 @@ impl Words<'_, '_> {
         let mut detail = Vec::with_capacity(items.len());
         let mut warns: Vec<String> = Vec::new();
         for item in items {
-            // A batch never holds credentials or another batch.
-            if matches!(item.object, Object::CredAdd { .. } | Object::Batch { .. }) {
+            // A batch never holds credentials, another batch, or a run (read
+            // and approved alone).
+            if matches!(item.object, Object::CredAdd { .. } | Object::Batch { .. } | Object::Answer { .. }) {
                 return Err(NotShown::Unsupported);
             }
             let s = self.one(&item.object)?;
@@ -535,6 +558,35 @@ mod tests {
     fn asker_line(ev: &AskEvent, r: &[AskReceiver], n: u8, e: u64, off: i32, i: bool) -> AskerLine {
         let l = super::asker_line(ev, r, n, e, off, i);
         AskerLine { main: bare(&l.main), second: l.second.as_deref().map(bare) }
+    }
+
+    /// A run's card: the asker, account, device, digest and every line of
+    /// the script; only for the asker's own run, and never inside a batch.
+    #[test]
+    fn a_run_card_shows_the_whole_script_and_only_the_askers_own() {
+        let run = |from: DeviceKey, account: &str| Object::Answer {
+            request: [7; 32],
+            scope: Some(tunlion_objects::Grant {
+                accounts: None,
+                intro: None,
+                from: Grantee::Device(from),
+                verb: GrantVerb::Run { account: account.into(), script: "apt-get update\nrm -rf /tmp/x\n".into() },
+                target: Target::Device([2; 32]),
+                until: Some(u64::from(u32::MAX)),
+            }),
+        };
+        let asked = ask(run([1; 32], "root"));
+        let asker = asked.signer.device_key().expect("a device asked");
+        let shown = card(&ask(run(asker, "root"))).expect("a card");
+        assert!(shown.title.ends_with("run a script as root on a device (02020202)") || shown.title.contains("run a script as root on"), "{}", shown.title);
+        assert_eq!(shown.detail[1], crate::owner_words::script_digest_words("apt-get update\nrm -rf /tmp/x\n"));
+        assert_eq!(shown.detail[2..], ["| apt-get update".to_string(), "| rm -rf /tmp/x".to_string()]);
+        assert!(shown.warn.as_deref().is_some_and(|w| w.contains("it runs as root")), "{:?}", shown.warn);
+        assert_eq!(card(&ask(run([9; 32], "root"))), Err(NotShown::Unsupported), "another device's run");
+        let batch = Object::Batch { items: vec![BatchItem { queued_by: asker, object: run(asker, "root") }] };
+        assert_eq!(card(&ask(batch.clone())), Err(NotShown::Unsupported));
+        let offered = |o: Object| crate::owner_ask::payload_offered(&AskPayload::Object(Box::new(o)), &asker);
+        assert!(offered(run(asker, "root")) && !offered(run([9; 32], "root")) && !offered(batch));
     }
 
     #[test]

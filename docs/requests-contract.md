@@ -379,3 +379,47 @@ vectors cover the two words too (13,440 rows).
   calls `file_route_ask`; the desktop's "Ask owner" runs the same command. The
   Android app has no request card yet (`TunlionCore.ownerRequests` is an
   unimplemented stub), so a route card there needs that surface first.
+
+## 9. Run asks: one script, one account, one device, once
+
+An agent asks to run an exact script as a named account (root included) on a
+named device; the owner approves; the target runs those bytes once. The model
+is `proofs/access_model.py` (RUN-*, each invariant with a mutant).
+
+- **The request.** `Request { grant, at, note }` with
+  `Grant { from: Device(asker), verb: Run { account, script }, target: Device(t), until: at + 1h }`,
+  note `ask:run`. `Run` is never a standing grant: the object decoder refuses it
+  in a `Grant` or a batch, and the bridge never turns its `Answer` into one.
+  The script is printable ASCII, tabs and newlines, at most 16 KiB
+  (`run_script_ok`), so what is read is what runs.
+- **The engine.** `Asked::Run { digest, root }`, the digest over account and
+  script (`run_digest`). It lives 1 hour. Only the target's owner approves it,
+  at rank 2 or more for root (`run_rank`); the target's own key and the asker's
+  key never do, and it is never one-touched. The answer is exactly the asked
+  grant: same script, account, devices and end. A decline or withdraw beats an
+  approval.
+- **The target** (`approved_run::admit`). The exec open carries only
+  `run: <request id>`; script and account are read from the target's own store.
+  It starts only for the asker, while the approval has not ended (no clock
+  slack), with the asker not frozen, removed or under a never, as an account
+  the daemon lends, at the rank the account's uid needs (uid 0 is root by any
+  name). It claims the run on disk before spawning (`approved_run::claim`), so
+  a restart or a second open never runs it again; a failed claim starts
+  nothing. The device's history records `run <sha12> as <account>`. Output goes
+  to the asker and is not stored. Windows targets refuse.
+- **Who sees it.** A run's `Request` and `Answer` carry the script. They go to
+  the owner's devices, and to a key-joined device only when it is the asker or
+  the target (`key_record_visible`).
+- **CLI.** `tunlion exec <account>@<device> --request < script.sh` files the
+  ask, waits and runs; the same command resumes the same ask. `tunlion
+  requests` shows the whole script and its SHA-256; `approve` takes no `--for`;
+  `deny` also stops an approved run that has not started. `requests --json`
+  rows have `capability: "run"`, `account`, `script`, `script_sha256` and
+  `as_root`.
+- **Phone.** The asking device, when it is one of the owner's, sends the
+  approving `Answer` to the owner's phone as an owner ask (section 7), with no
+  person at its terminal. The card shows the device, the account, the digest
+  and every line of the script. A phone is asked only about the asking
+  device's own run. A decline there withdraws the request.
+- **Desktop.** Run asks are not offered as cards (`AccessRequest::fits_a_card`)
+  until the desktop shows the script.

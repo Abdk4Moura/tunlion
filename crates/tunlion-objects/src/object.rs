@@ -124,12 +124,40 @@ impl Prefix {
     }
 }
 
+/// The SHA-256 of a run ask's script: what the card shows and the record names.
+pub fn script_sha256(script: &str) -> Hash {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(script.as_bytes()).into()
+}
+
+/// One digest of the account and the script together (an account name holds no
+/// NUL, so the two cannot run into each other): equal asks, equal digests.
+pub fn run_digest(account: &str, script: &str) -> Hash {
+    use sha2::{Digest, Sha256};
+    Sha256::new().chain_update(account.as_bytes()).chain_update([0]).chain_update(script.as_bytes()).finalize().into()
+}
+
 /// What a grant allows. A route grant carries its prefix.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GrantVerb {
     Use(Verb),
     Connect,
     Route(Prefix),
+    /// Run exactly `script` as `account`, once. Only a request and its answer
+    /// carry it: it is never a standing grant.
+    Run { account: String, script: String },
+}
+
+/// The longest script a run ask carries, in bytes.
+pub const MAX_RUN_SCRIPT: usize = 16 * 1024;
+
+/// May `script` be asked to run? What an approval card shows must be what
+/// runs, so only printable ASCII, spaces, tabs and newlines: no control byte
+/// that redraws a terminal, no invisible, reordering or look-alike character.
+pub fn run_script_ok(script: &str) -> bool {
+    !script.trim().is_empty()
+        && script.len() <= MAX_RUN_SCRIPT
+        && script.bytes().all(|b| matches!(b, b'\n' | b'\t' | 0x20..=0x7e))
 }
 
 /// Who a rule is about (a grant's `from`, a never's `who`): a selector,
@@ -574,7 +602,11 @@ impl Object {
     pub fn from_body(kind: Kind, v: &Value) -> Result<Object, Refusal> {
         if kind == Kind::Grant {
             // A grant's body is the grant map itself.
-            return grant_with(v, true).map(Object::Grant);
+            let g = grant_with(v, true)?;
+            if matches!(g.verb, GrantVerb::Run { .. }) {
+                return Err(Refusal::Malformed);
+            }
+            return Ok(Object::Grant(g));
         }
         let mut f = Fields::new(v)?;
         let o = match kind {
@@ -696,7 +728,7 @@ impl Object {
             Kind::Left => Object::Left { device: arr(f.req("device")?)?, at: get_uint(f.req("at")?)? },
             Kind::Batch => Object::Batch { items: batch_items(f.req("items")?)? },
             Kind::Request => Object::Request {
-                grant: grant(f.req("grant")?)?,
+                grant: run_names_devices(grant(f.req("grant")?)?)?,
                 at: get_uint(f.req("at")?)?,
                 note: f.opt("note", get_text)?,
             },
@@ -797,6 +829,7 @@ fn grant_value(g: &Grant) -> Value {
     let verb = match &g.verb {
         GrantVerb::Use(v) => vec![text(v.name())],
         GrantVerb::Connect => vec![text("connect")],
+        GrantVerb::Run { account, script } => vec![text("run"), text(account), text(script)],
         GrantVerb::Route(p) => {
             let addr = match p.addr {
                 IpAddr::V4(a) => a.octets().to_vec(),
@@ -977,6 +1010,13 @@ fn grant(v: &Value) -> Result<Grant, Refusal> {
     grant_with(v, false)
 }
 
+/// A run ask is by one device, on one device, with an end.
+fn run_names_devices(g: Grant) -> Result<Grant, Refusal> {
+    let run = matches!(g.verb, GrantVerb::Run { .. });
+    let named = matches!((&g.from, &g.target, g.until), (Grantee::Device(_), Target::Device(_), Some(_)));
+    (!run || named).then_some(g).ok_or(Refusal::Malformed)
+}
+
 /// A selector's `[kind, name]`. A pattern that is not one ([`pattern_ok`]) is
 /// malformed.
 fn grantee_of(v: &Value) -> Result<Grantee, Refusal> {
@@ -1021,6 +1061,11 @@ fn grant_with(v: &Value, with_intro: bool) -> Result<Grant, Refusal> {
                 };
                 let len = u8::try_from(*len).map_err(|_| Refusal::Malformed)?;
                 GrantVerb::Route(Prefix::new(addr, len).ok_or(Refusal::Malformed)?)
+            }
+            [Value::Text(t), Value::Text(account), Value::Text(script)]
+                if t == "run" && account_name_ok(account) && run_script_ok(script) =>
+            {
+                GrantVerb::Run { account: account.clone(), script: script.clone() }
             }
             _ => return Err(Refusal::Malformed),
         },
@@ -1208,6 +1253,42 @@ mod tests {
         }
         for ok in ["builder", "root", "svc_1", "a.b-c", "user$"] {
             assert!(account_name_ok(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_script_shows_as_it_runs_or_is_not_asked() {
+        for ok in ["id", "#!/bin/sh\nset -e\n\tapt-get install -y jq\n"] {
+            assert!(run_script_ok(ok), "{ok:?}");
+        }
+        let long = "x".repeat(MAX_RUN_SCRIPT + 1);
+        for bad in ["", "  \n", "a\rb", "a\x1b[2Kb", "a\0b", "echo \u{202e}", "rm\u{200b}", "c\u{430}t", long.as_str()] {
+            assert!(!run_script_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_is_asked_and_answered_but_never_granted() {
+        let run = |from, until| Grant {
+            accounts: None,
+            intro: None,
+            from,
+            verb: GrantVerb::Run { account: "root".into(), script: "id\n".into() },
+            target: Target::Device([2; 32]),
+            until,
+        };
+        let device = run(Grantee::Device([1; 32]), Some(9));
+        for o in [
+            Object::Request { grant: device.clone(), at: 1, note: None },
+            Object::Answer { request: [3; 32], scope: Some(device.clone()) },
+        ] {
+            assert_eq!(Object::from_body(o.kind(), &o.body()), Ok(o));
+        }
+        let standing = Object::Grant(device);
+        assert!(Object::from_body(Kind::Grant, &standing.body()).is_err(), "no standing run grant");
+        for open in [run(Grantee::All, Some(9)), run(Grantee::Device([1; 32]), None)] {
+            let o = Object::Request { grant: open, at: 1, note: None };
+            assert!(Object::from_body(Kind::Request, &o.body()).is_err(), "a run ask names both devices and an end");
         }
     }
 

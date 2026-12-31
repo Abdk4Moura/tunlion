@@ -4671,10 +4671,12 @@ ASK_DEVICES = ("phone", "tablet", "pc", "old_phone", "mac")
 # What an ask may carry, with the least rank that may sign it; None: a phone
 # cannot show it (no card), so it never signs it. "cred_add_here" is a key
 # held on the asking device (owner decision D8); any other key needs the
-# phrase, as do removing a key and lifting a rank-2 freeze.
+# phrase, as do removing a key and lifting a rank-2 freeze. "run" approves one
+# run asked by the asking device itself; a device never asks the phone to
+# approve another's run ("run_for_other").
 ASK_PAYLOADS = {"enrol": 2, "freeze": 2, "remove": 2, "grant": 2, "exception": 2, "authkey": 2,
                 "batch": 2, "lockdown_off": 2, "cred_add_here": 2, "cred_add_other": 3, "cred_rm": 3,
-                "unfreeze_rank2": 3, "meshname": None}
+                "unfreeze_rank2": 3, "meshname": None, "run": 2, "run_for_other": None}
 # What the phone's store names each device (its own names, never the asker's).
 ASK_NAMES = {"mac": "Mac", "lost_mac": "old Mac", "ana_laptop": "a device", "guest": "a device"}
 
@@ -4699,7 +4701,7 @@ def ask_routes(payload, mutant=None):
     """ASK-RANK: whether the asker offers the phone at all for `payload`."""
     need = ASK_PAYLOADS[payload]
     if need is None:
-        return False
+        return payload == "run_for_other" and mutant == "run-for-another"
     return need <= 2 or mutant == "phone-signs-phrase-only"
 
 
@@ -4971,6 +4973,7 @@ def ask_check(mutant=None):
 
 
 ASK_MUTANTS = [
+    ("run-for-another", "ASK-RANK", "a device asks the phone to approve another device's run"),
     ("sign-other-object", "ASK-BIND", "the phone signs an object other than the asked one"),
     ("card-from-ask-text", "ASK-SHOWN", "the card shows the asker's words, not the object's own card"),
     ("phone-signs-phrase-only", "ASK-RANK", "a phrase-only object routes to the phone and is signed"),

@@ -325,6 +325,24 @@ pub struct ExecOpen {
     /// when it announces one: the pumps then wait for its grants. None for an
     /// initiator that predates flow control, which is served unpaced.
     pub window: Option<u64>,
+    /// An open for an approved run: the request's hash. Such an open carries
+    /// no command, directory, environment or tty; this device reads what to
+    /// run from its own copy of the request.
+    pub run: Option<tunlion_objects::Hash>,
+    /// Set at admission for a run: what is claimed, once, before the spawn.
+    pub approved: Option<(crate::approved_run::Approved, tunlion_objects::DeviceKey)>,
+}
+
+/// Turn an `exec-open` into one for the approved run `request` (its hash,
+/// hex): the command, directory, environment, tty and account an ordinary
+/// open carries are removed, and the request id is all it names.
+pub fn name_run(open: &mut Value, request: &str) {
+    if let Some(open) = open.as_object_mut() {
+        for key in ["argv", "cwd", "env", "tty", "ask", "as"] {
+            open.remove(key);
+        }
+        open.insert("run".into(), request.into());
+    }
 }
 
 /// Parse and validate an `exec-open` frame. Returns None (caller ignores the
@@ -334,8 +352,22 @@ pub struct ExecOpen {
 /// individually (an odd entry must not kill an otherwise good open); a
 /// missing/invalid cwd or tty falls back to the default.
 pub fn parse_exec_open(v: &Value) -> Option<ExecOpen> {
-    let arr = v.get("argv")?.as_array()?;
-    if arr.is_empty() || arr.len() > MAX_ARGV {
+    let run = match v.get("run") {
+        None => None,
+        Some(id) => {
+            // Nothing of the initiator's reaches an approved run.
+            if ["argv", "cwd", "env", "tty"].iter().any(|k| v.get(k).is_some()) {
+                return None;
+            }
+            Some(crate::access_store::parse_hash_id(id.as_str()?)?)
+        }
+    };
+    let empty = Vec::new();
+    let arr = match run {
+        Some(_) => &empty,
+        None => v.get("argv")?.as_array()?,
+    };
+    if (arr.is_empty() && run.is_none()) || arr.len() > MAX_ARGV {
         return None;
     }
     let mut argv = Vec::with_capacity(arr.len());
@@ -397,6 +429,8 @@ pub fn parse_exec_open(v: &Value) -> Option<ExecOpen> {
         err_sid,
         alive_ms,
         window,
+        run,
+        approved: None,
     })
 }
 
@@ -404,6 +438,27 @@ pub fn parse_exec_open(v: &Value) -> Option<ExecOpen> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// An open for a run names the request and nothing else of the
+    /// initiator's (RUN-HASH, RUN-ACCOUNT).
+    #[test]
+    fn an_open_for_a_run_carries_no_command_of_its_own() {
+        let id = "ab".repeat(32);
+        let full = json!({"type": "exec-open", "sid": 1, "err_sid": 2147483649u64,
+            "argv": ["id"], "cwd": "/", "env": ["A=b"], "tty": false, "as": "root"});
+        let mut open = full.clone();
+        name_run(&mut open, &id);
+        let parsed = parse_exec_open(&open).expect("parses");
+        assert!(parsed.argv.is_empty() && parsed.env.is_empty() && parsed.cwd.is_none());
+        assert_eq!(parsed.run, Some([0xab; 32]));
+        for key in ["argv", "cwd", "env", "tty"] {
+            let mut smuggled = open.clone();
+            smuggled[key] = full[key].clone();
+            assert!(parse_exec_open(&smuggled).is_none(), "{key}");
+        }
+        open["run"] = json!("zz");
+        assert!(parse_exec_open(&open).is_none(), "not a request id");
+    }
 
     #[test]
     fn parse_keeps_argv_exact() {

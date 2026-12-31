@@ -86,6 +86,8 @@ pub enum ReqKind {
         ask: Option<crate::consent::Ask>,
         /// The account asked for (`account@device`); the acceptor decides.
         account: Option<String>,
+        /// The approved run this exec is for (its request's hash, hex).
+        run: Option<String>,
         /// When the daemon stops holding this request for a link that is
         /// still in flight (set by the daemon the first time it holds it; a
         /// client never sends it).

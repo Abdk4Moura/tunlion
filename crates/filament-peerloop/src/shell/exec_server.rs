@@ -329,6 +329,47 @@ fn ends_soon(now: u64, ends: Option<u64>) -> Option<u64> {
     ends.filter(|t| *t > now && *t - now <= crate::consent::WARN_BEFORE_END_SECS)
 }
 
+/// Claim an approved run and put it in the signed history, off the async
+/// threads (both write to disk).
+async fn take_run(
+    host: &Arc<dyn HostServices>,
+    run: &crate::approved_run::Approved,
+    asker: [u8; 32],
+) -> Result<crate::approved_run::Record, String> {
+    let dir = host.config_dir();
+    let now = host.now_secs();
+    let (host, run) = (host.clone(), run.clone());
+    let failed = |e: String| format!("the run could not be recorded, so it was not started: {e}");
+    let written = crate::sim_rt::run_blocking(move || {
+        let record = crate::approved_run::claim_blocking(&dir, &run, &asker, now)?;
+        record_history(&host, &dir, &crate::approved_run::history_line(&run), asker, now).map_err(|e| failed(e.to_string()))?;
+        Ok(record)
+    })
+    .await;
+    written.unwrap_or_else(|e| Err(failed(e.to_string())))
+}
+
+/// The run in this device's signed history, under the asker's key.
+fn record_history(
+    host: &Arc<dyn HostServices>,
+    dir: &std::path::Path,
+    line: &str,
+    asker: [u8; 32],
+    now: u64,
+) -> anyhow::Result<()> {
+    let me = host.device_pubkey_bytes().ok_or_else(|| anyhow::anyhow!("no identity"))?;
+    let mut ps = crate::access_store::PersistentAccessStore::open(dir)?;
+    let mut unsigned = None;
+    ps.append_history(&me, now, asker, line, "allowed", |m| match host.device_sign_bytes(m) {
+        Ok(sig) => sig.to_vec(),
+        Err(e) => {
+            unsigned = Some(e);
+            Vec::new()
+        }
+    })?;
+    unsigned.map_or(Ok(()), |e| Err(anyhow::anyhow!("signing failed: {e}")))
+}
+
 /// Serve one accepted exec open: spawn argv[] directly (NO shell, NO login
 /// shell -- that path does not exist here), pump stdout and stderr to their
 /// separate stream channels, feed stdin from the registered pipe, and on child
@@ -357,6 +398,18 @@ pub async fn serve_exec(
     // spawn itself, which waits for the child's exec): on a blocking thread,
     // never a runtime worker. A disk whose journal is behind held a worker
     // here for 323 ms on a CI runner, and every task that worker owed waited.
+    // An approved run is taken before anything is spawned, and only once.
+    let mut record = match req.approved.as_ref() {
+        None => None,
+        Some((run, asker)) => match take_run(&host, run, *asker).await {
+            Ok(record) => Some(record),
+            Err(why) => {
+                log.say(&format!("l2: run refused: {why}"));
+                let _ = t.send_control(&crate::shell::admit::run_refusal(why).close_frame(sid)).await;
+                return;
+            }
+        },
+    };
     let prepared = {
         let process = process.clone();
         let argv = req.argv.clone();
@@ -499,6 +552,9 @@ pub async fn serve_exec(
                 if let Ok(exit) = status {
                     if let Some(code) = exit.wire_code() {
                         close["status"] = json!(code);
+                        if let Some(r) = record.as_mut() {
+                            r.status = Some(code);
+                        }
                     }
                 }
                 if let Err(e) = t.send_control(&close).await {
@@ -865,6 +921,7 @@ pub async fn handle_exec_open(
         v,
         &ShellAdmissionConfig { serving },
         shell_user,
+        &|account| process.user_context(Some(account)).ok().and_then(|c| c.uid),
     )
     .await;
     let (login, t, sid, device, device_pub, until, req) = match admission {
@@ -970,7 +1027,10 @@ pub async fn handle_exec_open(
     let dev_name = device;
     let idev = device_pub;
     let authz = ExecSessionAuthz {
-        terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid)),
+        terminal_scope: Some(match req.run {
+            Some(_) => crate::shell_gate::TerminalSessionScope::capture_run(conn, pid),
+            None => crate::shell_gate::TerminalSessionScope::capture(conn, pid),
+        }),
         dev_name,
         idev,
         ends: until,
@@ -1269,6 +1329,8 @@ mod tests {
 
     fn request() -> ExecOpen {
         ExecOpen {
+            run: None,
+            approved: None,
             argv: vec!["echo".into(), "my dir/with spaces".into(), "*.log".into()],
             cwd: Some(std::env::temp_dir()),
             env: vec![

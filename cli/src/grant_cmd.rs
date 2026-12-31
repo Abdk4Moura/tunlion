@@ -52,6 +52,7 @@ fn verb_text(v: &GrantVerb) -> String {
         GrantVerb::Use(v) => filament_peerloop::owner_words::verb_action(v).into(),
         GrantVerb::Connect => "connect".into(),
         GrantVerb::Route(p) => format!("route {}/{}", p.addr(), p.len()),
+        GrantVerb::Run { account, .. } => format!("run a script as {account}"),
     }
 }
 

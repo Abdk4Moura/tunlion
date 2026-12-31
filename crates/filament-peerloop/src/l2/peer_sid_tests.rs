@@ -170,7 +170,7 @@ async fn exec_open_in_our_half_is_accepted_as_before() {
     };
     let before = counted();
     for (sid, err_sid) in [(ours(3), theirs(4)), (theirs(3), ours(4)), (theirs(3), theirs(4))] {
-        let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg, &None).await;
+        let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg, &None, &|_| None).await;
         assert!(matches!(v, ShellAdmission::Denied(_)), "sid {sid:#x} err_sid {err_sid:#x}");
     }
     assert!(counted() >= before + 2, "both our-half sids are counted");

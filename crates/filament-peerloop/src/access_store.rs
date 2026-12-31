@@ -1078,7 +1078,7 @@ fn convert_prefix(p: Prefix) -> Option<AccessPrefix> {
 /// route through the target (`tunlion_access::requests::Asked`). An answer
 /// carrying one grants only while its request is accepted by it.
 fn request_model_verb(v: &GrantVerb) -> bool {
-    matches!(v, GrantVerb::Use(_) | GrantVerb::Route(_))
+    matches!(v, GrantVerb::Use(_) | GrantVerb::Route(_) | GrantVerb::Run { .. })
 }
 
 /// A request's or an answer's grant verb as the model's [`Asked`]; `None` for
@@ -1088,6 +1088,9 @@ fn asked_of(v: &GrantVerb) -> Option<Asked> {
         GrantVerb::Use(verb) => Some(Asked::Use(convert_verb(*verb))),
         GrantVerb::Route(p) => Some(Asked::Route(convert_prefix(*p)?)),
         GrantVerb::Connect => None,
+        GrantVerb::Run { account, script } => {
+            Some(Asked::Run { digest: tunlion_objects::run_digest(account, script), root: account == "root" })
+        }
     }
 }
 
@@ -1133,6 +1136,9 @@ fn convert_grant(store: &Store, g: &Grant, signer: AccessSigner, creds: &BTreeSe
         GrantVerb::Use(v) => AccessGrantVerb::Use(convert_verb(v)),
         GrantVerb::Connect => AccessGrantVerb::Connect,
         GrantVerb::Route(p) => AccessGrantVerb::Route(convert_prefix(p)?),
+        // An approved run is one run of one script (`approved_run`), never an
+        // access grant: the engine reads nothing from it.
+        GrantVerb::Run { .. } => return None,
     };
     Some(AccessGrant {
         accounts: g.accounts.as_ref().map(convert_accounts),
@@ -2162,7 +2168,8 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
             // connect answer is not a request-model ask and stays.
             Object::Answer { request, scope: Some(g), .. }
                 if store.get(request).is_some_and(|r| matches!(&r.object, Object::Request { .. }))
-                    && (!request_model_verb(&g.verb) || accepted.contains(h)) =>
+                    && (!request_model_verb(&g.verb) || accepted.contains(h))
+                    && !matches!(g.verb, GrantVerb::Run { .. }) =>
             {
                 named.insert(*h, (g.clone(), s.signer.clone()));
             }
@@ -2193,6 +2200,11 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
 /// (docs/requests-contract.md). The CLI only reads these and adds names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
+    /// The owner key's rank behind the accept the state names (0 when there is
+    /// none, or a device key accepted).
+    pub approver_rank: u8,
+    /// A run ask's account and script, as signed.
+    pub run: Option<(String, String)>,
     /// The request's hash: its id everywhere.
     pub hash: Hash,
     pub asker: DeviceKey,
@@ -2297,6 +2309,13 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                     .map(|t| t.max(0) as u64),
                 asker_kind: asker_kind(store, &engine, &r.held.asker, &r.held.target),
                 expires_at: request_expires_at(&r.held, &requests).max(0) as u64,
+                approver_rank: match &state {
+                    RequestState::Accepted { answer, .. } => {
+                        signed.answers.iter().find(|a| a.id == *answer).map_or(0, |a| a.rank)
+                    }
+                    _ => 0,
+                },
+                run: r.run,
                 state,
                 route,
                 owner_primary,
@@ -2354,6 +2373,7 @@ fn owner_primary_of(store: &Store, engine: &Engine) -> Option<DeviceKey> {
 
 /// One held signed `Request`, with the parts [`RequestRow`] exposes.
 struct HeldRequestObject {
+    run: Option<(String, String)>,
     hash: Hash,
     asker: DeviceKey,
     target: DeviceKey,
@@ -2397,6 +2417,10 @@ fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
             let Target::Device(target) = &grant.target else { return None };
             let verb = asked_of(&grant.verb)?;
             Some(HeldRequestObject {
+                run: match &grant.verb {
+                    GrantVerb::Run { account, script } => Some((account.clone(), script.clone())),
+                    _ => None,
+                },
                 hash: *h,
                 asker,
                 target: *target,
@@ -3048,6 +3072,13 @@ fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> 
 /// [`object_visible_to_key_joined`] for one object, alone or a batch item.
 fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey) -> bool {
     match o {
+        // A run ask and its approval hold a script: the owner's devices and
+        // the two devices it names see them, no other member.
+        Object::Request { grant: g, .. } | Object::Answer { scope: Some(g), .. }
+            if matches!(g.verb, GrantVerb::Run { .. }) =>
+        {
+            grant_involves_peer(g, peer)
+        }
         Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, groups, .. } => {
             redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
@@ -7061,7 +7092,7 @@ mod servable_name_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -7232,10 +7263,10 @@ mod tests {
         assert_eq!(objects_verified_in_process() - verified, 0, "an unchanged store was verified again");
     }
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let n: u64 = {
                 let mut b = [0u8; 8];
                 getrandom::getrandom(&mut b).unwrap();
@@ -7253,7 +7284,7 @@ mod tests {
         }
     }
 
-    fn gen_ed25519() -> (Ed25519KeyPair, [u8; 32]) {
+    pub(crate) fn gen_ed25519() -> (Ed25519KeyPair, [u8; 32]) {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -7261,12 +7292,12 @@ mod tests {
         (kp, pub_bytes)
     }
 
-    fn sign_ed(kp: &Ed25519KeyPair, obj: Object) -> Signed {
+    pub(crate) fn sign_ed(kp: &Ed25519KeyPair, obj: Object) -> Signed {
         let pk = PublicKey::ed25519(kp.public_key().as_ref().try_into().unwrap());
         Signed::sign(obj, pk, |m| kp.sign(m).as_ref().to_vec())
     }
 
-    fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {
+    pub(crate) fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
@@ -12205,7 +12236,7 @@ mod tests {
 
     /// A phrase-genesis mesh with `devices` enrolled and a mesh window, no
     /// grants: the request model's fixtures.
-    fn request_mesh(dir: &TempDir, devices: &[DeviceKey]) -> (PersistentAccessStore, RecoveryPhrase) {
+    pub(crate) fn request_mesh(dir: &TempDir, devices: &[DeviceKey]) -> (PersistentAccessStore, RecoveryPhrase) {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
@@ -12563,6 +12594,46 @@ mod tests {
     /// the signed objects: the state, the ask's expiry, the asker's kind, the
     /// owner's primary, the route and its holder, whose card it is, and where
     /// a counted answer came from.
+    fn run_grant(asker: DeviceKey, target: DeviceKey, account: &str, until: u64) -> Grant {
+        Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(asker),
+            verb: GrantVerb::Run { account: account.into(), script: "id\n".into() },
+            target: Target::Device(target),
+            until: Some(until),
+        }
+    }
+
+    /// An approved run is one run, never access: it makes no grant, and no
+    /// member but the owner's devices, the asker and the target sees its script.
+    #[test]
+    fn an_approved_run_grants_nothing_and_stays_with_the_devices_it_names() {
+        let dir = TempDir::new("run-gate");
+        let (asker_kp, asker) = gen_ed25519();
+        let (_, target) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (mut ps, phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let grant = run_grant(asker, target, "root", at + 3600);
+        let req = sign_ed(&asker_kp, Object::Request { grant: grant.clone(), at, note: Some("ask:run".into()) });
+        ps.insert_signed(&req).unwrap();
+        let answer = sign_phrase(&phrase, Object::Answer { request: req.hash(), scope: Some(grant.clone()) });
+        ps.insert_signed(&answer).unwrap();
+
+        let rows = request_rows(ps.store(), &target, ps.local_state(), at + 1);
+        assert!(matches!(row_of(&rows, req.hash()).state, RequestState::Accepted { .. }), "{rows:?}");
+        assert!(grant_rows(ps.store(), Some(&target), ps.local_state(), at + 1).is_empty(), "no grant is listed");
+        assert!(resolve_grant(ps.store(), &answer.hash(), &credential_keys(ps.store())).is_none(), "nor converted");
+
+        for s in [&req, &answer] {
+            assert!(key_record_visible(ps.store(), &s.object, &asker));
+            assert!(key_record_visible(ps.store(), &s.object, &target));
+            assert!(!key_record_visible(ps.store(), &s.object, &other), "a key-joined bystander");
+            assert!(!object_visible_to_outsider(ps.store(), s, &other));
+        }
+    }
+
     #[test]
     fn request_rows_carry_the_route_inputs() {
         let dir = TempDir::new("row-inputs");

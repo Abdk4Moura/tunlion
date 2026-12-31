@@ -79,6 +79,7 @@ pub struct TerminalSessionScope {
     name: Option<String>,
     device: Option<[u8; 32]>,
     cache: SharedAccessStore,
+    run: bool,
 }
 
 impl TerminalSessionScope {
@@ -88,6 +89,20 @@ impl TerminalSessionScope {
             name: conn.link_peer_name(pid),
             device: conn.authenticated_device_key(pid),
             cache: conn.access_cache().clone(),
+            run: false,
+        }
+    }
+
+    /// The scope of an approved run: it holds no shell grant, so what ends it
+    /// is what bars the run itself ([`crate::approved_run::standing_allows`]).
+    pub fn capture_run(conn: &Conn, pid: &str) -> Self {
+        Self { run: true, ..Self::capture(conn, pid) }
+    }
+
+    fn bars(&self, v: &Verdict) -> bool {
+        match self.run {
+            true => !crate::approved_run::standing_allows(v.reason),
+            false => !v.allowed,
         }
     }
 
@@ -100,7 +115,7 @@ impl TerminalSessionScope {
     /// again (`decide_for_recheck`).
     pub fn withdrawn(&self, host: &dyn HostServices) -> bool {
         access_gate::decide_for_recheck(host, &self.cache, self.device, &access_gate::use_ask(Verb::Shell))
-            .is_some_and(|v| !v.allowed)
+            .is_some_and(|v| self.bars(&v))
     }
 
     /// Asked on a blocking thread (the store wait must not hold an async
@@ -111,7 +126,7 @@ impl TerminalSessionScope {
         let me = self.clone();
         crate::sim_rt::run_blocking(move || {
             let v = access_gate::decide_for_recheck(host.as_ref(), &me.cache, me.device, &access_gate::use_ask(Verb::Shell))?;
-            (!v.allowed).then(|| Refusal::from_verdict(v, "shell", me.name.clone()))
+            me.bars(&v).then(|| Refusal::from_verdict(v, "shell", me.name.clone()))
         })
         .await
         .ok()

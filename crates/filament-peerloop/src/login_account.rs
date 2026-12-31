@@ -28,7 +28,7 @@ pub struct Lend<'a> {
 }
 
 /// The account a shell opens as.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Login {
     pub account: String,
     /// Whether the daemon must switch to it (`runuser`): false when it is the

@@ -64,6 +64,7 @@ pub mod access_session;
 pub mod access_gate;
 pub mod device_verdict;
 pub mod access_store;
+pub mod approved_run;
 pub mod rules_view;
 pub mod access_contract;
 pub mod authkey_access;

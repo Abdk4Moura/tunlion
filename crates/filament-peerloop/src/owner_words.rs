@@ -171,7 +171,7 @@ pub fn devices_in(o: &Object) -> Vec<DeviceKey> {
             out.push(*device);
             out.push(*subject);
         }
-        Object::Grant(g) => {
+        Object::Grant(g) | Object::Answer { scope: Some(g), .. } => {
             if let Grantee::Device(d) = &g.from {
                 out.push(*d);
             }
@@ -265,7 +265,28 @@ pub fn grant_verb_name(v: &tunlion_objects::GrantVerb) -> String {
         GrantVerb::Use(Verb::Shell) => "shell".into(),
         GrantVerb::Connect => "connect".into(),
         GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
+        GrantVerb::Run { account, .. } => format!("run:{account}"),
     }
+}
+
+/// What approving a run does, for the line that warns. Pure.
+pub fn run_warning(account: &str, target: &str) -> String {
+    if account == "root" {
+        format!("it runs as root: it can change anything on {target}")
+    } else {
+        format!("it runs as {account}, with all that account can do on {target}")
+    }
+}
+
+/// The script as an approver reads it: every line, marked so that nothing in
+/// it reads as a line of the surface around it. Pure.
+pub fn script_lines(script: &str) -> Vec<String> {
+    script.lines().map(|l| format!("| {l}")).collect()
+}
+
+/// The script's SHA-256 as shown. Pure.
+pub fn script_digest_words(script: &str) -> String {
+    format!("SHA-256 {}", hex::encode(tunlion_objects::script_sha256(script)))
 }
 
 /// One pending change as a sentence. Kinds without a sentence of their own
@@ -291,11 +312,27 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
         Object::Exception { device, subject, verb, until: u } => {
             format!("Let {} {} {}, {}", d(subject), verb_words(verb), d(device), until(*u))
         }
+        // An approval of one run reads with everything that will run.
+        Object::Answer { scope: Some(Grant { from, verb: GrantVerb::Run { account, script }, target: on, until: end, .. }), .. } => {
+            let on = target(on);
+            let mut lines = vec![
+                shown(&format!("{}, once, before {}", crate::request_words::run_words(&grantee(from), account, &on), until(*end))),
+                script_digest_words(script),
+            ];
+            // Never clipped: the script is plain text (`run_script_ok`), and
+            // what is confirmed is all of it.
+            lines.extend(script_lines(script));
+            lines.push(shown(&run_warning(account, &on)));
+            return lines.join("\n      ");
+        }
         Object::Grant(g) => {
             let what = match &g.verb {
                 GrantVerb::Use(v) => format!("{} {}{}", verb_words(v), target(&g.target), accounts_words(&g.accounts)),
                 GrantVerb::Connect => format!("connect to {}", target(&g.target)),
                 GrantVerb::Route(p) => format!("route {}/{} through {}", p.addr(), p.len(), target(&g.target)),
+                GrantVerb::Run { account, script } => {
+                    format!("run the script {} as {account} on {} once", script_digest_words(script), target(&g.target))
+                }
             };
             format!("Let {} {what}, {}", grantee(&g.from), until(g.until))
         }
@@ -369,6 +406,7 @@ pub fn describe_object_raw(obj: &Object) -> String {
             GrantVerb::Use(Verb::Shell) => "shell".to_string(),
             GrantVerb::Connect => "connect".to_string(),
             GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
+            GrantVerb::Run { account, script } => format!("run {} as {account}", script_digest_words(script)),
         }
     };
     let fmt_until = |u: Option<u64>| -> String {
@@ -473,3 +511,32 @@ pub fn cred_kind_name(k: CredKind) -> &'static str {
     }
 }
 
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    /// Confirming a queued run approval shows what will run: every line of the
+    /// script, not only its digest.
+    #[test]
+    fn a_queued_run_approval_reads_with_the_whole_script() {
+        let last = "x".repeat(600);
+        let script = &format!("apt-get update\nrm -rf /tmp/x\n{last}\n");
+        let answer = Object::Answer {
+            request: [7; 32],
+            scope: Some(Grant {
+                accounts: None,
+                intro: None,
+                from: Grantee::Device([1; 32]),
+                verb: GrantVerb::Run { account: "root".into(), script: script.into() },
+                target: Target::Device([2; 32]),
+                until: Some(4600),
+            }),
+        };
+        let names = Names::for_objects([&answer], |d| Some(if d[0] == 1 { "agent" } else { "vps" }.to_string()));
+        let text = sentence(&answer, &names, 1000, &FixedOffset::east_opt(0).expect("utc"));
+        for part in ["run a script as root on vps", &script_digest_words(script), "| apt-get update", "| rm -rf /tmp/x", &format!("\n      | {last}\n"), "it runs as root", "agent asks"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+}

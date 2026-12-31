@@ -206,6 +206,7 @@ on:
       - 'cli/tests/shell-hangup-gates.sh'
       - 'cli/tests/exec-gates.sh'
       - 'cli/tests/login-accounts-gates.sh'
+      - 'cli/tests/approved-run-gates.sh'
       - 'cli/tests/sync-gates.sh'
       - 'cli/tests/fleet-cert-gates.sh'
       - 'cli/tests/forward-refusal-gates.sh'
@@ -586,6 +587,10 @@ jobs:
             # nobody, one login line), R3 (read socket serves devices, no
             # other op). The runner has root or passwordless sudo.
             [cli/tests/login-accounts-gates.sh]=11
+            # 10: the ask waits, the script is shown, no other end, runs once
+            # approved, not twice, a queued approval shows the script and then
+            # runs, a decline, root needs rank 2, an unlent account.
+            [cli/tests/approved-run-gates.sh]=10
             [cli/tests/sync-gates.sh]=18
             # 26 gate slots: 23 (FORGET-REFUSED, from #385, is the 23rd) plus one
             # `exercised` verdict per impostor variant (I1-I3). This was 24 while gateRECON existed, but RECON read
@@ -707,6 +712,7 @@ jobs:
               SHARD_GATES=(
                 cli/tests/exec-gates.sh
                 cli/tests/login-accounts-gates.sh
+                cli/tests/approved-run-gates.sh
                 cli/tests/sync-gates.sh
                 cli/tests/fleet-cert-gates.sh
                 cli/tests/pty-revoke-gates.sh

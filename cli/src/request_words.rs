@@ -12,6 +12,8 @@ pub enum Ask<'a> {
     Shell,
     Folders,
     Files,
+    /// One script, once, as this account (`None`: the account is not at hand).
+    Run(Option<&'a str>),
 }
 
 /// What a request asks, in the words every surface uses.
@@ -26,6 +28,8 @@ pub fn ask_words(asker: &str, target: &str, ask: Ask) -> String {
         Ask::Shell => "open a shell on",
         Ask::Folders => "open folders on",
         Ask::Files => "send files to",
+        Ask::Run(Some(account)) => return format!("{asker} asks to run a script as {account} on {target}"),
+        Ask::Run(None) => "run a script on",
     };
     format!("{asker} asks to {what} {target}")
 }

@@ -586,7 +586,7 @@ impl Core {
         self.snap
             .requests
             .as_ref()
-            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count())
+            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.fits_a_card() && q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count())
             .unwrap_or(0)
     }
 

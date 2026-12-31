@@ -721,6 +721,8 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
                 GrantVerb::Use(tunlion_objects::Verb::Shell) => "use a shell on",
                 GrantVerb::Connect => "connect to",
                 GrantVerb::Route(_) => unreachable!("a route is titled above"),
+                // Never a standing grant (the object decoder refuses it).
+                GrantVerb::Run { .. } => return None,
             };
             Some(OwnerPrompt {
                 title: format!("Let {} {what} {}", label(from)?, label(on)?),

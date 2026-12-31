@@ -467,7 +467,8 @@ mod imp {
                                 .map(|x| x.as_str().map(str::to_string))
                                 .collect::<Option<Vec<String>>>()
                         }) else { return };
-                        if argv.is_empty() || argv.len() > 4096 {
+                        let run = v["run"].as_str().filter(|r| r.len() == 64).map(str::to_string);
+                        if (argv.is_empty() && run.is_none()) || argv.len() > 4096 {
                             return;
                         }
                         let cwd = v["cwd"]
@@ -490,7 +491,7 @@ mod imp {
                         let tty = v["tty"].as_bool().unwrap_or(false);
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
                         let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
-                        ReqKind::Exec { peer, argv, cwd, env, tty, ask, account, hold_until: None }
+                        ReqKind::Exec { peer, argv, cwd, env, tty, ask, account, run, hold_until: None }
                     }
                     Some("send-link") => {
                         // Bounded like exec: a local 0600 socket, but a list

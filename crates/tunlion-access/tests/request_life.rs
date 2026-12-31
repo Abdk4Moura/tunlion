@@ -557,3 +557,75 @@ fn a_route_ask_lives_a_day_and_its_note_reads_as_any_asks() {
     let newer = route_req("r2", "192.168.1.0/24", T + 60);
     assert_eq!(state(&r, &[r.clone(), newer], &[], T + 120), RequestState::Superseded { by: "r2".into() });
 }
+
+// --- approved runs (the model's RUN-*) ----------------------------------------
+
+fn run_req(root: bool) -> HeldRequest {
+    let mut r = req("run", Verb::Shell, T);
+    r.verb = Asked::Run { digest: [7; 32], root };
+    r.note = Some("ask:run".into());
+    r
+}
+
+fn run_answer(r: &HeldRequest, from: AnswerFrom, rank: u8, verb: Asked, until: i64) -> HeldAnswer {
+    let scope = Scope { from: "asker".into(), target: "target".into(), verb, until: Some(until) };
+    HeldAnswer { id: "a".into(), request: r.id.clone(), from, rank, scope: Some(scope) }
+}
+
+fn run_counts(r: &HeldRequest, a: HeldAnswer) -> bool {
+    matches!(state(r, std::slice::from_ref(r), &[a], T), RequestState::Accepted { .. })
+}
+
+#[test]
+fn only_an_owner_approves_a_run_and_root_needs_rank_2() {
+    for root in [false, true] {
+        let r = run_req(root);
+        let end = r.until.unwrap();
+        // RUN-OWNER: no device key, the target's own included.
+        assert!(!run_counts(&r, run_answer(&r, AnswerFrom::Target, 0, r.verb, end)));
+        assert!(!run_counts(&r, run_answer(&r, AnswerFrom::Asker, 0, r.verb, end)));
+        assert!(run_counts(&r, run_answer(&r, AnswerFrom::TargetOwner, 2, r.verb, end)));
+        // RUN-RANK.
+        assert_eq!(run_counts(&r, run_answer(&r, AnswerFrom::TargetOwner, 1, r.verb, end)), !root);
+    }
+}
+
+#[test]
+fn a_run_approval_is_exactly_the_ask() {
+    let r = run_req(false);
+    let end = r.until.unwrap();
+    let owner = |verb, until| run_answer(&r, AnswerFrom::TargetOwner, 2, verb, until);
+    assert!(run_counts(&r, owner(r.verb, end)));
+    // Another script or account is another digest (RUN-HASH, RUN-ACCOUNT).
+    assert!(!run_counts(&r, owner(Asked::Run { digest: [8; 32], root: false }, end)));
+    // RUN-EXPIRY: no length is picked, the end is the asked one.
+    assert!(!run_counts(&r, owner(r.verb, end - 1)));
+    assert!(!run_counts(&r, owner(r.verb, end + 1)));
+    // An ask that wants more than the hour a run ask lives is never approved.
+    let mut long = run_req(false);
+    long.until = Some(T + 2 * H);
+    assert!(!run_counts(&long, run_answer(&long, AnswerFrom::TargetOwner, 2, long.verb, T + 2 * H)));
+    assert_eq!(expires_at(&r, std::slice::from_ref(&r)), T + H);
+    assert_eq!(state(&r, std::slice::from_ref(&r), &[], T + H + SKEW), RequestState::Expired);
+}
+
+#[test]
+fn a_run_ask_is_never_one_touched() {
+    let at_hand = [
+        AtHand { person: "me".into(), kind: CredKind::Primary },
+        AtHand { person: "me".into(), kind: CredKind::Passkey },
+    ];
+    let q = RouteQuery {
+        at_hand: &at_hand,
+        asker: "mac",
+        target: "server",
+        target_owner: "me",
+        owner_primary: Some("mac"),
+        target_ui: TargetUi::Unknown,
+        lockdown: false,
+        verb: run_req(false).verb,
+    };
+    assert_eq!(route(&q), Route::Primary("mac".into()));
+    assert!(one_touch_order(&q).is_empty());
+    assert_eq!(route(&RouteQuery { lockdown: true, ..q }), Route::Refused(Refusal::Lockdown));
+}

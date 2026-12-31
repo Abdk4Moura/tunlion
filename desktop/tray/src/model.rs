@@ -215,7 +215,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         let cards: Vec<&tunlion_desktop_common::api_types::AccessRequest> = r
             .access_requests
             .iter()
-            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .filter(|q| q.fits_a_card() && q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
             .collect();
         if !r.asks.is_empty() || !cards.is_empty() {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards.len())));

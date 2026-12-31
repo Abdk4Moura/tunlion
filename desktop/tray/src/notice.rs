@@ -145,7 +145,7 @@ impl Tracker {
         let cards: Vec<&AccessRequest> = r
             .access_requests
             .iter()
-            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .filter(|q| q.fits_a_card() && q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
             .collect();
         let live: BTreeSet<String> = cards.iter().map(|q| q.request_id.clone()).collect();
         self.seen_signed.retain(|id| live.contains(id));

@@ -73,6 +73,7 @@ pub async fn handle_warm_exec(
         tty,
         ask,
         account,
+        run,
         hold_until: _,
     } = req.kind.clone()
     else {
@@ -109,7 +110,7 @@ pub async fn handle_warm_exec(
         // link (identity proven, heartbeat answering when chosen). The
         // exec-open itself is the operation's own confirmation, final
         // under the no-replay rule as before.
-        run_warm_exec(mux, t, board, pid, peer, argv, cwd, env, tty, ask, account, tx, log, req).await;
+        run_warm_exec(mux, t, board, pid, peer, argv, cwd, env, tty, ask, account, run, tx, log, req).await;
     });
 }
 
@@ -127,6 +128,7 @@ async fn run_warm_exec(
     tty: bool,
     ask: Option<crate::consent::Ask>,
     account: Option<String>,
+    run: Option<String>,
     tx: mpsc::UnboundedSender<filament_transport::net::Ev>,
     log: Arc<dyn crate::host::LogSink>,
     req: control::Req,
@@ -182,6 +184,9 @@ async fn run_warm_exec(
     }
     if let Some(account) = account {
         open["as"] = json!(account);
+    }
+    if let Some(run) = run {
+        crate::shell::exec::name_run(&mut open, &run);
     }
     // ATTEMPTED, NOT NECESSARILY SENT. `send_control` has no "nothing left the
     // box" guarantee: its bounded select can expire after the write was queued

@@ -40,6 +40,9 @@ pub(crate) struct ExecOpts {
     /// Ask for access if refused (`--request`, the ask menu). Rides the
     /// open as `ask`; without it a refusal files nothing on the peer.
     pub(crate) ask: Option<filament_peerloop::consent::Ask>,
+    /// Run the approved run with this request id in place of a command
+    /// (`approved_run`): the target reads what to run from its own store.
+    pub(crate) run: Option<String>,
 }
 
 /// Bounded fd0 reader: the pty shared reader's shape (`spawn_stdin_reader`)
@@ -424,6 +427,9 @@ async fn exec_once(
         }
         if let Some(account) = crate::login_target::requested() {
             f["as"] = json!(account);
+        }
+        if let Some(run) = &opts.run {
+            filament_peerloop::shell::exec::name_run(&mut f, run);
         }
         f
     };
@@ -845,6 +851,7 @@ mod tests {
             cwd: Some(PathBuf::from("/tmp")),
             env: vec![("K".to_string(), "V".to_string())],
             ask: None,
+            run: None,
         };
         assert_eq!(opts.argv, vec!["a b".to_string()]);
         assert!(!opts.tty);

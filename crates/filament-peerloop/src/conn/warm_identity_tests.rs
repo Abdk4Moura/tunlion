@@ -787,7 +787,7 @@ async fn a_held_exec_waits_for_the_build_and_hears_why_it_ended() {
     let mut client = tunlion_client::ControlStream::connect(&path).await.unwrap();
     let sock = listener.accept().await.unwrap();
     let req = Req {
-        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, run: None, hold_until: None },
         sock,
     };
     let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
@@ -841,7 +841,7 @@ async fn a_warm_exec_for_a_link_in_flight_is_held_until_it_is_ready() {
     let _client = tunlion_client::ControlStream::connect(&path).await.unwrap();
     let sock = listener.accept().await.unwrap();
     let req = Req {
-        kind: ReqKind::Exec { peer: kn, argv: vec![], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        kind: ReqKind::Exec { peer: kn, argv: vec![], cwd: None, env: vec![], tty: false, ask: None, account: None, run: None, hold_until: None },
         sock,
     };
     conn.hold_request(req);
@@ -888,7 +888,7 @@ async fn the_daemon_holds_a_warm_exec_for_a_link_in_flight_and_answers_when_the_
     let mut client = tunlion_client::ControlStream::connect(&path).await.unwrap();
     let sock = listener.accept().await.unwrap();
     let exec = |sock, hold_until| Req {
-        kind: ReqKind::Exec { peer: kn.clone(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until },
+        kind: ReqKind::Exec { peer: kn.clone(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, run: None, hold_until },
         sock,
     };
     let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();
@@ -969,7 +969,7 @@ async fn exec_and_shell_wait_for_a_connecting_replacement_link() {
     let ptys = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
     let exec = Req {
-        kind: ReqKind::Exec { peer: "studio".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        kind: ReqKind::Exec { peer: "studio".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, run: None, hold_until: None },
         sock: sock1,
     };
     crate::l2::warm_exec::handle_warm_exec(&conn, &mut muxes, &tx, exec).await;
@@ -12823,7 +12823,7 @@ async fn a_warm_exec_on_a_path_replaced_in_place_keeps_it_draining_and_moves() {
     let _client = tunlion_client::ControlStream::connect(&sock_path).await.unwrap();
     let sock = listener.accept().await.unwrap();
     let req = Req {
-        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        kind: ReqKind::Exec { peer: "test-b".into(), argv: vec!["true".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, run: None, hold_until: None },
         sock,
     };
     let (tx, _evrx) = tokio::sync::mpsc::unbounded_channel();

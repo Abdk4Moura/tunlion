@@ -212,7 +212,9 @@ impl Here {
     fn waiting(&self) -> Vec<RequestRow> {
         self.rows()
             .into_iter()
-            .filter(|r| r.state == RequestState::Pending && !r.mine && (r.target_is_here || r.target_owner_enrolled))
+            // Never a run: it is approved on the card that shows its whole
+            // script (ask my phone), and this screen shows none.
+            .filter(|r| r.run.is_none() && r.state == RequestState::Pending && !r.mine && (r.target_is_here || r.target_owner_enrolled))
             .collect()
     }
 
@@ -270,6 +272,7 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                 Asked::Route(_) if r.held.verb.is_exit() => PhoneRequestKind::Exit,
                 Asked::Route(_) => PhoneRequestKind::Network,
                 Asked::Use(_) => PhoneRequestKind::Access,
+                Asked::Run { .. } => return None,
             };
             let lengths = api::card_lengths(r.wants.as_deref())
                 .into_iter()
@@ -575,6 +578,25 @@ mod tests {
             PersistentAccessStore::open(self.d()).unwrap().insert_signed(&signed).unwrap();
         }
 
+        /// The laptop asks to run a script as root on studio.
+        fn laptop_asks_a_run(&self) {
+            let now = now_utc_secs();
+            let o = Object::Request {
+                grant: Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(self.laptop),
+                    verb: GrantVerb::Run { account: "root".into(), script: "id\n".into() },
+                    target: Target::Device(self.studio),
+                    until: Some(now + 3600),
+                },
+                at: now,
+                note: Some("ask:run".into()),
+            };
+            let signed = Signed::sign(o, PublicKey::ed25519(self.laptop), |m| self.laptop_key.sign(m).unwrap().to_vec());
+            PersistentAccessStore::open(self.d()).unwrap().insert_signed(&signed).unwrap();
+        }
+
         fn claim(&self, installed: &[&str]) -> Vec<Claim> {
             vec![Claim {
                 key: self.studio,
@@ -603,6 +625,17 @@ mod tests {
         fn sign(&self, req: &OwnerActionRequest) {
             crate::owner_action::answer(self.d(), 0, req, &[], true, &self.chip).unwrap();
         }
+    }
+
+    /// This screen shows no script, so it neither lists a run nor answers one.
+    #[test]
+    fn a_run_is_not_offered_or_answered_here() {
+        let m = mesh(true);
+        m.laptop_asks_a_run();
+        let held = request_rows(PersistentAccessStore::open(m.d()).unwrap().store(), &m.me, &Default::default(), now_utc_secs());
+        assert_eq!(held.len(), 1, "the ask is held");
+        assert!(requests(m.d(), 0).unwrap().is_empty());
+        assert!(answer_request(m.d(), 0, &hash_id(&held[0].hash), true, None, &m.chip).is_err());
     }
 
     #[test]

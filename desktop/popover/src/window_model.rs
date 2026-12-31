@@ -1300,14 +1300,14 @@ pub fn signed_requests(report: &Value) -> Vec<Signed> {
         .into_iter()
         .flatten()
         .filter_map(|r| serde_json::from_value(r.clone()).ok())
-        .filter(|r: &tunlion_desktop_common::api_types::AccessRequest| !r.request_id.is_empty())
+        .filter(|r: &tunlion_desktop_common::api_types::AccessRequest| !r.request_id.is_empty() && r.fits_a_card())
         .map(|r: tunlion_desktop_common::api_types::AccessRequest| Signed::of(&r))
         .collect()
 }
 
 /// The signed requests in a parsed report.
 pub fn signed_requests_report(report: &tunlion_desktop_common::api_types::RequestsReport) -> Vec<Signed> {
-    report.access_requests.iter().filter(|r| !r.request_id.is_empty()).map(Signed::of).collect()
+    report.access_requests.iter().filter(|r| !r.request_id.is_empty() && r.fits_a_card()).map(Signed::of).collect()
 }
 
 /// The argv that files a fresh ask for access: `shell <target> --request

@@ -1948,6 +1948,17 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             };
             require_known_device(&peer)?;
+            // `--request` with no command and a script on stdin: ask the owner
+            // to approve one run of that script (no shell grant is used).
+            if argv.is_empty() && request && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                if shell || tty || cwd.is_some() || !env.is_empty() || for_.is_some() {
+                    crate::bail_usage!("an approved run is the script alone: drop --shell, --tty, --cwd, --env and --for");
+                }
+                return match crate::approved_run_cmd::run(server.as_str(), &peer, relay).await? {
+                    0 => Ok(()),
+                    code => Err(crate::exit_codes::exit_with(code)),
+                };
+            }
             // Same ceiling pre-check as a shell: exec rides the shell grant,
             // so a device whose invitation ceiling excludes shell can never
             // serve one. Say so before opening anything, like #219 did.
@@ -1978,6 +1989,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 cwd,
                 env: pairs,
                 ask: None,
+                run: None,
             };
             // The remote status becomes our own exit code (backup.rs precedent).
             // Refusals and link failures bail with the reason instead; one an
