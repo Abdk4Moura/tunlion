@@ -18,7 +18,6 @@ use crate::recv::ports::{test_support, RecvEnv, RecvPorts, RecvStore};
 use crate::shell_gate::link_fixture::{conn_with, link, StoreHost, PID};
 use anyhow::Result;
 use async_trait::async_trait;
-use filament_cap::capability::{BindingStrength, IdentityState};
 use filament_id::DeviceCert;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -121,9 +120,8 @@ impl Rig {
         let mut l = link(host.clone(), Some(self.peer), None);
         l.transport = Some(t);
         if !proven {
-            l.identity_device_pub = None;
-            l.identity_binding = BindingStrength::None;
-            l.identity_state = IdentityState::Pending;
+            // Moved in place: its identity starts over, as an adoption does.
+            l.restart_identity();
             l.verified_name = None;
         }
         let generation = l.generation;
