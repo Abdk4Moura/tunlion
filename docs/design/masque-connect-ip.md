@@ -1047,3 +1047,28 @@ One build each, no repeat. The desktop bundles the CLI and has a size budget in 
 budget is not changed here, and whether the default desktop build turns the feature on is the owner's
 call (it is off by default in the CLI and in `tunlion-peerloop`).
 
+### 17.3 Plan: the bench calls the engine (coordinator decision, 2026-12-31)
+
+The prototype's `gate.rs` holds a second copy of "what may this client reach": `Rules`/`ClientRules`
+(routes, ports, test-only lies), `advertised`, `inbound` and `Verdict`. The product answers the same
+questions in `Gate::client_reach` and `Gate::inbound`. The bench will use them, so there is one
+decision and the prototype stops being a second one.
+
+- A fixture (`experiments/.../fixture.rs`) builds a real `tunlion_objects::Store`: a phrase owner
+  (`Genesis`), the serving device's `Enrol`, one `ClientEnrol` per client and the `Grant`s the control
+  commands ask for (`grant <key> route <cidr>` / `port <n>` become `Grant` objects, `revoke` the matching
+  `Revoke`, `client del` a `Remove`), each signed by the phrase and inserted with the Ed25519 verifier.
+- The server holds a `filament_peerloop::l3::gate::Gate` with that store (`HostAccess`), registers each
+  session with `peer_up` (the client key as the peer's device key and its derived address) and calls
+  `Gate::inbound` for every packet and `Gate::client_reach` plus `view::ranges` for the advertisement.
+- Deleted from the prototype: `Rules`, `ClientRules` (except the test-only `lies`, which stay in the
+  bench as extra advertised ranges after `reachable`: they exist to prove the filter does not trust the
+  advertisement and are not a decision), `advertised`, `prefix_range`, `inbound`, `Verdict`.
+  Kept: `echo_reply` and the counters.
+- The prototype crate depends on `tunlion-peerloop` with `connect-ip` and `l3`, which is a much larger
+  build than today; its `Cargo.lock` follows the workspace's.
+- Proof it is the same decision: the loopback check (17 cases) and the Go-client run give the same
+  counters as before; the case "advertised but not granted" stays refused through `Gate::inbound`.
+
+Not started: no builds or runs on build-1 until 20:45 UTC (release CI), by the coordinator's request.
+
