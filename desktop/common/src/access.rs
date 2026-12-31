@@ -203,7 +203,7 @@ pub struct Preview {
 
 /// The CLI's own sentence for a refusal, or a plain one.
 pub fn refusal(v: &Value) -> String {
-    v.pointer("/error/message").and_then(Value::as_str).map(crate::clean_line).unwrap_or_else(|| "tunlion could not work out the effect.".into())
+    crate::cli_error(v).unwrap_or_else(|| "tunlion could not work out the effect.".into())
 }
 
 /// `... --preview --json`: the effect, or why there is none.
@@ -1139,6 +1139,16 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview's refusal is read from the CLI's real `--json` failure
+    /// envelope through `cli_error`, cleaned; with no message, the fallback.
+    #[test]
+    fn a_preview_refusal_reads_the_cli_failure_envelope() {
+        let env: Value = serde_json::from_str(r#"{"ok":false,"verb":"grant","error":{"code":"usage","exit":2,"message":"no device named \u202ephone"}}"#).unwrap();
+        assert_eq!(preview(&env), Err("no device named phone".into()));
+        let bare: Value = serde_json::from_str(r#"{"ok":false,"verb":"grant","error":{"code":"usage","exit":2}}"#).unwrap();
+        assert_eq!(refusal(&bare), "tunlion could not work out the effect.");
+    }
 
     const RULES: &str = include_str!("../access-contract/rules.json");
     const GROUPS: &str = include_str!("../access-contract/groups.json");

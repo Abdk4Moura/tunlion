@@ -140,9 +140,7 @@ pub fn outcome(exit: Option<i32>, out: &str) -> Outcome {
         (Some(v), _) if v["queued"].as_bool() == Some(true) => Outcome::Queued,
         (_, QUEUED_EXIT) => Outcome::Queued,
         (Some(v), 0) if v["ok"].as_bool() == Some(true) => Outcome::Signed,
-        (Some(v), _) => Outcome::Refused(
-            v.pointer("/error/message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("tunlion said no (exit {code}).")),
-        ),
+        (Some(v), _) => Outcome::Refused(crate::cli_error(v).unwrap_or_else(|| format!("tunlion said no (exit {code})."))),
         (None, _) => {
             let said = out.trim();
             Outcome::Refused(if said.is_empty() { format!("tunlion said no (exit {code}).") } else { said.to_string() })
@@ -157,6 +155,17 @@ pub const QUEUED_LINE: &str = "Waiting for your primary device to confirm. Nothi
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A refusal is read from the CLI's real `--json` failure envelope
+    /// (`exit_codes::json_error`) through `cli_error`: the message, cleaned,
+    /// and the exit fallback when it carries none.
+    #[test]
+    fn a_refusal_reads_the_cli_failure_envelope() {
+        let env = r#"{"ok":false,"verb":"grant","error":{"code":"denied","exit":4,"message":"phone is not a member of your mesh\u001b[31m"}}"#;
+        assert_eq!(outcome(Some(4), env), Outcome::Refused("phone is not a member of your mesh[31m".into()));
+        let none = r#"{"ok":false,"verb":"grant","error":{"code":"denied","exit":4,"message":""}}"#;
+        assert_eq!(outcome(Some(4), none), Outcome::Refused("tunlion said no (exit 4).".into()));
+    }
 
     fn rows() -> Vec<Grant> {
         parse(&json!({"ok": true, "grants": [
