@@ -740,8 +740,8 @@ pub(crate) async fn never_cmd(
     let who = crate::access_target::parse_who(&who, ps.store(), &words)?;
     let on = crate::access_target::parse_on(on.as_deref(), me, ps.store(), &words)?;
     let mut objects = words.makes.take();
-    if matches!(on, Target::Service(..) | Target::ServiceGroup(_)) {
-        bail_usage!("a never is on devices (a device, a group, @all, @default or a pattern), not on a service");
+    if let Some(why) = crate::access_target::never_on_refusal(&on) {
+        bail_usage!("{why}");
     }
     let object = Object::Never { who: who.clone(), verb: v, on: on.clone() };
     let text = crate::rules_cmd::rule_sentence(crate::rules_cmd::Kind::Never, &who, name, &on);

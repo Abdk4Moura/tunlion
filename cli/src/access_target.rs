@@ -522,6 +522,46 @@ pub(crate) fn kind_refusal(verb: &tunlion_objects::GrantVerb, on: &Target) -> Op
     }
 }
 
+/// A never is on devices, not on a service: `None` when `on` may carry
+/// one, else the sentence. Pure.
+pub(crate) fn never_on_refusal(on: &Target) -> Option<String> {
+    matches!(on, Target::Service(..) | Target::ServiceGroup(_))
+        .then(|| "a never is on devices (a device, a group, @all, @default or a pattern), not on a service".to_string())
+}
+
+/// The kinds of `on` a rule form names, in the words `rules --json` gives a
+/// side's `type`, each with a target of that kind.
+fn on_kinds() -> Vec<(&'static str, Target)> {
+    vec![
+        ("device", Target::Device([0; 32])),
+        ("all", Target::All),
+        ("default", Target::Default),
+        ("group", Target::Group([0; 16])),
+        ("pattern", Target::Pattern("x*".into())),
+        ("service", Target::Service([0; 32], "s".into())),
+        ("service_group", Target::ServiceGroup([0; 16])),
+    ]
+}
+
+/// What a rule form may offer, from the same checks `grant` and `never`
+/// run, so a client never offers a sentence the CLI refuses: for a grant,
+/// each verb (`route` for any `route:CIDR`) with the kinds of `on` it takes
+/// ([`kind_refusal`]); for a never, the verbs it takes (`parse_use_verb`)
+/// and the kinds of `on` ([`never_on_refusal`]). For `rules --json`
+/// (`forms`). Pure.
+pub(crate) fn rule_forms() -> serde_json::Value {
+    let kinds = on_kinds();
+    let mut grant = serde_json::Map::new();
+    for (key, word) in [("shell", "shell"), ("files", "files"), ("folders", "folders"), ("connect", "connect"), ("route", "route:10.0.0.0/8")] {
+        let Ok(verb) = crate::owner_proof::parse_grant_verb(word) else { continue };
+        let on: Vec<&str> = kinds.iter().filter(|(_, t)| kind_refusal(&verb, t).is_none()).map(|(k, _)| *k).collect();
+        grant.insert(key.into(), serde_json::json!(on));
+    }
+    let never_verbs: Vec<&str> = ["shell", "files", "folders", "connect"].into_iter().filter(|v| crate::owner_proof::parse_use_verb(v).is_ok()).collect();
+    let never_on: Vec<&str> = kinds.iter().filter(|(_, t)| never_on_refusal(t).is_none()).map(|(k, _)| *k).collect();
+    serde_json::json!({ "grant": grant, "never": { "verbs": never_verbs, "on": never_on } })
+}
+
 /// Who a grant is from, as [`parse_who`] reads it.
 pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {
     parse_who(input, store, &Words::of(store))
@@ -577,6 +617,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// The form's choices are the CLI's own checks: every combination
+    /// `rule_forms` offers passes them, every other is refused.
+    #[test]
+    fn the_rule_form_offers_exactly_what_grant_and_never_accept() {
+        let f = rule_forms();
+        for (key, word) in [("shell", "shell"), ("files", "files"), ("folders", "folders"), ("connect", "connect"), ("route", "route:192.168.1.0/24")] {
+            let verb = crate::owner_proof::parse_grant_verb(word).unwrap();
+            for (kind, t) in on_kinds() {
+                let offered = f["grant"][key].as_array().unwrap().iter().any(|k| k == kind);
+                assert_eq!(offered, kind_refusal(&verb, &t).is_none(), "grant {word} on {kind}");
+            }
+        }
+        for v in ["shell", "files", "folders", "connect", "route:10.0.0.0/8"] {
+            let offered = f["never"]["verbs"].as_array().unwrap().iter().any(|x| x == v);
+            assert_eq!(offered, crate::owner_proof::parse_use_verb(v).is_ok(), "never {v}");
+        }
+        for (kind, t) in on_kinds() {
+            let offered = f["never"]["on"].as_array().unwrap().iter().any(|k| k == kind);
+            assert_eq!(offered, never_on_refusal(&t).is_none(), "never on {kind}");
+        }
+        // The two the form offered and the CLI refused (QA sweep).
+        assert!(!f["grant"]["connect"].as_array().unwrap().iter().any(|k| k == "all" || k == "default"));
+        assert!(!f["never"]["verbs"].as_array().unwrap().iter().any(|v| v == "connect"));
+    }
 
     /// One name means one device for every verb: what `exec` takes for a name
     /// (case and dashes forgiven), `freeze` and `remove` take too.

@@ -34,6 +34,9 @@ pub(super) struct Move {
 pub(super) struct AccessState {
     /// None: the CLI has no `rules`/`groups` (or did not answer).
     pub rules: Option<Vec<ax::Rule>>,
+    /// What the form may offer, as the CLI says (`rules --json` `forms`):
+    /// None offers every choice.
+    pub forms: Option<ax::Forms>,
     pub groups: Option<Vec<ax::Group>>,
     pub composing: bool,
     pub never: bool,
@@ -85,7 +88,12 @@ pub(super) struct AccessState {
 impl AccessState {
     /// The verbs the composer offers now, in its order.
     fn verbs(&self) -> Vec<String> {
-        ax::VERBS.iter().map(|v| v.to_string()).chain(self.routes.iter().map(|c| ax::route_verb(c))).collect()
+        ax::VERBS
+            .iter()
+            .map(|v| v.to_string())
+            .chain(self.routes.iter().map(|c| ax::route_verb(c)))
+            .filter(|v| self.forms.as_ref().is_none_or(|f| f.verb_ok(self.never, v)))
+            .collect()
     }
 
     fn known(&self) -> Vec<String> {
@@ -100,7 +108,14 @@ impl AccessState {
     }
 
     fn on_list(&self, slot: i32) -> Vec<ax::Sel> {
-        let all = ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), false);
+        let groups = self.groups.as_deref().unwrap_or_default();
+        let verb = self.verbs().get(self.verb).cloned().unwrap_or_default();
+        // Only where the CLI takes this verb (a service takes connect, a
+        // never is on devices).
+        let all: Vec<ax::Sel> = ax::sel_choices(groups, &self.known(), false)
+            .into_iter()
+            .filter(|o| self.forms.as_ref().is_none_or(|f| f.on_ok(self.never, &verb, &ax::on_kind(o, groups))))
+            .collect();
         if slot == 3 { ax::narrow(&all, &self.query) } else { all }
     }
 
@@ -237,9 +252,13 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
     }
 }
 
-pub(super) fn apply(s: &mut State, (rules, groups, pending): Reads) {
-    let a = &mut s.access;
+pub(super) fn apply(s: &mut State, reads: Reads) {
+    apply_reads(&mut s.access, reads);
+}
+
+fn apply_reads(a: &mut AccessState, (rules, groups, pending): Reads) {
     a.rules = rules.as_ref().and_then(ax::rules);
+    a.forms = rules.as_ref().and_then(ax::forms);
     a.groups = groups.as_ref().and_then(ax::groups);
     a.devices = groups.as_ref().map(ax::devices).unwrap_or_default();
     a.waiting = pending.as_ref().map(|p| ax::waiting(p, a.groups.as_deref().unwrap_or_default(), &a.devices)).unwrap_or_default();
@@ -755,10 +774,25 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                             a.who = Some(if a.patterning { ax::Sel::named("pattern", a.pattern.trim()) } else { w });
                         }
                     }
-                    1 => a.never = i == 1,
-                    2 => a.verb = i.min(a.verbs().len() - 1),
+                    1 => {
+                        // The verb stays when the new kind of rule takes it.
+                        let was = a.verbs().get(a.verb).cloned();
+                        a.never = i == 1;
+                        a.verb = was.and_then(|w| a.verbs().iter().position(|v| *v == w)).unwrap_or(0);
+                    }
+                    2 => a.verb = i.min(a.verbs().len().saturating_sub(1)),
                     3 => a.on = a.on_list(3).get(i).cloned(),
                     _ => a.until = i.min(ax::UNTILS.len() - 1),
+                }
+                // A side the new verb or kind of rule cannot take is picked
+                // again.
+                let verb = a.verbs().get(a.verb).cloned().unwrap_or_default();
+                let groups = a.groups.clone().unwrap_or_default();
+                if (slot == 1 || slot == 2)
+                    && let (Some(f), Some(o)) = (a.forms.as_ref(), a.on.as_ref())
+                    && !f.on_ok(a.never, &verb, &ax::on_kind(o, &groups))
+                {
+                    a.on = None;
                 }
                 a.query.clear();
                 a.refusal.clear();
@@ -1160,5 +1194,41 @@ fn ask_create(c: &Ctx) {
             c.st.borrow_mut().access.change = None;
             redraw(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The form offers only what the CLI takes, as `rules --json` `forms`
+    /// says it (the contract's recording of the CLI's output): over every
+    /// verb, kind of rule and side, each combination offered is one the
+    /// forms allow, and the two the CLI always refused are not offered.
+    #[test]
+    fn the_rule_form_offers_only_what_the_cli_takes() {
+        let mut a = AccessState::default();
+        apply_reads(&mut a, contract("rules"));
+        let forms = a.forms.clone().expect("the contract carries forms");
+        let groups = a.groups.clone().unwrap_or_default();
+        a.routes = vec!["192.168.1.0/24".into(), "0.0.0.0/0".into()];
+        let mut offered = 0;
+        for never in [false, true] {
+            a.never = never;
+            for (i, verb) in a.verbs().into_iter().enumerate() {
+                assert!(forms.verb_ok(never, &verb), "never={never} {verb}");
+                a.verb = i;
+                for on in a.on_list(-1) {
+                    assert!(forms.on_ok(never, &verb, &ax::on_kind(&on, &groups)), "never={never} {verb} on {on:?}");
+                    offered += 1;
+                }
+            }
+        }
+        assert!(offered > 10, "{offered}");
+        a.never = true;
+        assert!(!a.verbs().iter().any(|v| v == "connect"), "never connect is refused by the CLI");
+        a.never = false;
+        a.verb = a.verbs().iter().position(|v| v == "connect").unwrap();
+        assert!(a.on_list(-1).iter().all(|o| o.kind != "all" && o.kind != "default"), "connect on @all/@default is refused by the CLI");
     }
 }

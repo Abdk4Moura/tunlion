@@ -144,5 +144,57 @@
    "signed_by": "work-macbook-pro",
    "state": "queued"
   }
- ]
+ ],
+ "forms": {
+  "grant": {
+   "shell": [
+    "device",
+    "all",
+    "default",
+    "group",
+    "pattern"
+   ],
+   "files": [
+    "device",
+    "all",
+    "default",
+    "group",
+    "pattern"
+   ],
+   "folders": [
+    "device",
+    "all",
+    "default",
+    "group",
+    "pattern"
+   ],
+   "connect": [
+    "device",
+    "service",
+    "service_group"
+   ],
+   "route": [
+    "device",
+    "all",
+    "default",
+    "group",
+    "pattern",
+    "service"
+   ]
+  },
+  "never": {
+   "verbs": [
+    "shell",
+    "files",
+    "folders"
+   ],
+   "on": [
+    "device",
+    "all",
+    "default",
+    "group",
+    "pattern"
+   ]
+  }
+ }
 }

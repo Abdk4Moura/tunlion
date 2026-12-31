@@ -141,6 +141,57 @@ pub fn rules(v: &Value) -> Option<Vec<Rule>> {
     )
 }
 
+/// What the rule form may offer, as the CLI says it (`rules --json`
+/// `forms`, from the checks `grant` and `never` run): for a grant, each
+/// verb (`route` for any `route:CIDR`) with the kinds of `on` it takes; for
+/// a never, its verbs and the kinds of `on`. Nothing is decided here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Forms {
+    pub grant: Vec<(String, Vec<String>)>,
+    pub never_verbs: Vec<String>,
+    pub never_on: Vec<String>,
+}
+
+impl Forms {
+    /// May the form offer `verb` (`never`: in a never)?
+    pub fn verb_ok(&self, never: bool, verb: &str) -> bool {
+        if never { self.never_verbs.iter().any(|v| v == verb) } else { self.grant.iter().any(|(v, _)| v == Self::key(verb)) }
+    }
+
+    /// May it offer `on` (a side of `kind`, in the words of a rule side's
+    /// `type`) with `verb`?
+    pub fn on_ok(&self, never: bool, verb: &str, kind: &str) -> bool {
+        if never {
+            return self.never_on.iter().any(|k| k == kind);
+        }
+        self.grant.iter().find(|(v, _)| v == Self::key(verb)).is_some_and(|(_, on)| on.iter().any(|k| k == kind))
+    }
+
+    fn key(verb: &str) -> &str {
+        if verb.starts_with("route:") { "route" } else { verb }
+    }
+}
+
+/// `rules --json` `forms`. None: the CLI gave none.
+pub fn forms(v: &Value) -> Option<Forms> {
+    let f = v.get("forms")?;
+    let list = |x: &Value| x.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    Some(Forms {
+        grant: f["grant"].as_object()?.iter().map(|(k, on)| (k.clone(), list(on))).collect(),
+        never_verbs: list(&f["never"]["verbs"]),
+        never_on: list(&f["never"]["on"]),
+    })
+}
+
+/// The kind of `on` a picked side is, in the words of a rule side's
+/// `type`: a group of services is `service_group`.
+pub fn on_kind(sel: &Sel, groups: &[Group]) -> String {
+    if sel.kind == "group" && groups.iter().any(|g| g.name == sel.name && g.kind == "services") {
+        return "service_group".into();
+    }
+    sel.kind.clone()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     /// Its stable id (32 hex); "" for @default and @all.
