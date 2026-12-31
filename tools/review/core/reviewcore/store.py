@@ -18,7 +18,7 @@ import time
 import uuid
 from datetime import datetime
 
-from . import anchor, differ
+from . import anchor, differ, images
 from .validate import bundle_errors, files_of
 
 DEFAULTS = {"keep": 20, "clients": [], "approvers": ["owner"], "threshold": 0.0, "title": "UI review"}
@@ -515,6 +515,8 @@ class Store:
         try:
             from PIL import Image, ImageDraw
         except ImportError:
+            return None
+        if not images.within_limits(images.dimensions(image)):
             return None
         im = Image.open(image).convert("RGB")
         draw = ImageDraw.Draw(im)

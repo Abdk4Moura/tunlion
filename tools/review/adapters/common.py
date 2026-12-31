@@ -8,6 +8,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "core"))
+from reviewcore import images  # noqa: E402
 from reviewcore.validate import bundle_errors  # noqa: E402
 
 
@@ -79,9 +80,3 @@ class Bundle:
             raise SystemExit("invalid bundle:\n" + "\n".join(errors[:30]))
         missing = len(set(self.declared) - {s["id"] for s in self.screens})
         print(f"{self.client}: {len(self.screens)} captures, {len(self.declared)} declared, {missing} missing -> {self.out}")
-
-
-def png_size(path):
-    with open(path, "rb") as f:
-        head = f.read(24)
-    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")

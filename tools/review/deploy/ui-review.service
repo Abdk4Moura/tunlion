@@ -12,6 +12,7 @@ ExecStart=/usr/bin/python3 -m reviewcore serve --data /srv/ui-review/data --host
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
+MemoryMax=1500M
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

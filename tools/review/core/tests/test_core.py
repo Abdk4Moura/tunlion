@@ -1,14 +1,16 @@
 import json
 import os
+import pathlib
 import shutil
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 import support
-from reviewcore import differ
+from reviewcore import differ, images
 from reviewcore.server import make_server
 from reviewcore.store import Problem, Store
 from reviewcore.validate import bundle_errors
@@ -74,6 +76,97 @@ class Validator(Case):
         with self.assertRaises(Problem):
             self.store.ingest(directory)
         self.assertEqual(self.store.builds(), [])
+
+
+class Limits(Case):
+    """Finding 1 and 2: only regular files, within size and pixel limits, are ever opened."""
+
+    def errors(self, change):
+        directory = self.make(1, {"home": {}})
+        change(directory)
+        return "\n".join(bundle_errors(directory))
+
+    def replace(self, name, make):
+        def change(directory):
+            path = os.path.join(directory, name)
+            if os.path.lexists(path):
+                os.remove(path)
+            make(path)
+        return change
+
+    def test_links_and_fifos_are_refused_without_being_opened(self):
+        outside = os.path.join(self.tmp, "outside.png")
+        support.png(outside)
+        cases = {
+            "manifest linked to a device": self.replace("manifest.json", lambda p: os.symlink("/dev/null", p)),
+            "manifest is a fifo": self.replace("manifest.json", os.mkfifo),
+            "capture linked outside": self.replace("home-light.png", lambda p: os.symlink(outside, p)),
+            "capture is a fifo": self.replace("home-light.png", os.mkfifo),
+            "a stray link": self.replace("extra", lambda p: os.symlink(outside, p)),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                found = []
+                # A check that opened a FIFO would block for ever: give it a moment only.
+                thread = threading.Thread(target=lambda: found.append(self.errors(change)), daemon=True)
+                thread.start()
+                thread.join(5)
+                self.assertFalse(thread.is_alive(), "blocked opening it")
+                self.assertIn("not a regular file", found[0])
+                shutil.rmtree(os.path.join(self.tmp, "bundle1"))
+
+    def test_a_link_inside_the_bundle_is_refused_too(self):
+        def change(directory):
+            os.rename(os.path.join(directory, "home-light.png"), os.path.join(directory, "real.png"))
+            os.symlink("real.png", os.path.join(directory, "home-light.png"))
+        self.assertIn("not a regular file", self.errors(change))
+
+    def test_sizes_are_capped(self):
+        with mock.patch.object(images, "MAX_FILE", 50):
+            self.assertIn("too large", self.errors(lambda d: None))
+        with mock.patch.object(images, "MAX_BUNDLE", 300):
+            self.assertIn("bundle is too large", self.errors(lambda d: None))
+        with mock.patch.object(images, "MAX_MANIFEST", 50):
+            self.assertIn("manifest.json: too large", self.errors(lambda d: None))
+
+    def test_the_header_must_match_the_manifest_and_the_pixel_cap(self):
+        huge = self.replace("home-light.png", lambda p: pathlib.Path(p).write_bytes(
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (60000).to_bytes(4, "big") * 2 + b"\x08\x02\0\0\0"))
+        self.assertIn("is not an image within", self.errors(huge))
+        shutil.rmtree(os.path.join(self.tmp, "bundle1"))
+        self.assertIn("the manifest says", self.errors(
+            self.replace("home-light.png", lambda p: support.png(p, width=41))))
+
+    def test_headers_of_every_capture_format(self):
+        def size(name, data):
+            path = os.path.join(self.tmp, name)
+            with open(path, "wb") as f:
+                f.write(data)
+            return images.dimensions(path)
+        riff = lambda *chunks: b"RIFF" + (4 + sum(map(len, chunks))).to_bytes(4, "little") + b"WEBP" + b"".join(chunks)
+        chunk = lambda kind, body: kind + len(body).to_bytes(4, "little") + body + b"\0" * (len(body) & 1)
+        lossless = lambda w, h: chunk(b"VP8L", b"\x2f" + ((w - 1) | (h - 1) << 14).to_bytes(4, "little"))
+        canvas = lambda w, h, flags=0: chunk(b"VP8X", bytes([flags, 0, 0, 0]) + (w - 1).to_bytes(3, "little")
+                                             + (h - 1).to_bytes(3, "little"))
+        self.assertEqual(size("a.webp", riff(lossless(40, 30))), (40, 30))
+        self.assertEqual(size("b.webp", riff(canvas(40, 30), lossless(40, 30))), (40, 30))
+        self.assertIsNone(size("c.webp", riff(canvas(4, 3), lossless(9000, 9000))))  # a small canvas over a big image
+        self.assertIsNone(size("d.webp", riff(canvas(40, 30, flags=2), lossless(40, 30))))
+        self.assertEqual(size("a.svg", b'<?xml version="1.0"?><svg xmlns="x" width="40" height="30">'), (40, 30))
+        self.assertEqual(size("b.svg", b'<svg viewBox="0 0 40 30">'), (40, 30))
+        self.assertIsNone(size("e.png", b"GIF89a"))
+
+    def test_nothing_over_the_cap_is_decoded(self):
+        first = self.ingest(1, {"home": {}})
+        with mock.patch.object(images, "MAX_PIXELS", 100), mock.patch.object(differ.subprocess, "run") as run:
+            old = os.path.join(self.tmp, "bundle1", "home-light.png")
+            new = os.path.join(self.tmp, "other.png")
+            support.png(new, colour=RED)
+            self.assertEqual(differ.compare(old, new)["method"], "bytes")
+            run.assert_not_called()
+            made = self.store.add_comment({"build": first, "screen": "app/home", "theme": "light",
+                                           "x": 1, "y": 1, "text": "t"}, OWNER)
+            self.assertIsNone(made["crop"])
 
 
 class Diff(Case):

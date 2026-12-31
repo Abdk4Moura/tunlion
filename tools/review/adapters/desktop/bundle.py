@@ -17,6 +17,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import common  # noqa: E402
+from reviewcore import images  # noqa: E402
 
 
 def crawl(tmp):
@@ -102,7 +103,7 @@ def main():
                 for theme in ("light", "dark"):
                     path = os.path.join(folder, f"{name}-{theme}.png")
                     if os.path.isfile(path) and os.path.getsize(path):
-                        bundle.add(screen, theme, common.png_size(path), path, state=kind, source=source,
+                        bundle.add(screen, theme, images.dimensions(path), path, state=kind, source=source,
                                    anchors=anchors, title=title_of(state, found.get("page", "")) if kind == "window" else f"Popover: {state.split('/')[-1]}",
                                    stateLabel=kind.capitalize(), links=window_links(found.get("links", []), ids),
                                    start="home" if screen == "desktop/window/A-pop" else None)

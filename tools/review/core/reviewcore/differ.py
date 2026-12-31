@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 
+from . import images
+
 RASTER = (".png", ".webp")
 
 
@@ -25,7 +27,8 @@ def compare(before, after, out=None, threshold=0.0):
             return {"same": True, "pixels": 0, "percent": 0.0, "image": False, "method": "bytes"}
     tool = find_odiff()
     raster = before.endswith(RASTER) and after.endswith(RASTER)
-    if not (tool and raster):
+    # Captures taken in before the limits existed are not decoded either.
+    if not (tool and raster and all(images.within_limits(images.dimensions(p)) for p in (before, after))):
         return {"same": False, "pixels": None, "percent": None, "image": False, "method": "bytes"}
     args = [tool, before, after] + ([out] if out else []) + [
         f"--threshold={threshold}", "--parsable-stdout", "--fail-on-layout"]

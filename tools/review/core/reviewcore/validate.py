@@ -3,6 +3,8 @@ import json
 import os
 import re
 
+from . import images
+
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "schema", "manifest-v2.schema.json")
 TYPES = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float)}
 
@@ -62,6 +64,9 @@ def files_of(capture):
 def bundle_errors(directory):
     """Every problem with the bundle in `directory`; empty means it can be ingested."""
     try:
+        errors = images.tree_errors(directory)  # before anything is opened
+        if errors:
+            return errors
         with open(os.path.join(directory, "manifest.json")) as f:
             manifest = json.load(f)
     except (OSError, ValueError) as e:
@@ -88,8 +93,15 @@ def bundle_errors(directory):
             path = os.path.realpath(os.path.join(root, file))
             if ".." in file.split("/") or not path.startswith(root + os.sep):
                 errors.append(f"{where}: file leaves the bundle")
-            elif not os.path.isfile(path) or os.path.getsize(path) == 0:
+                continue
+            if not os.path.isfile(path) or os.path.getsize(path) == 0:
                 errors.append(f"{where}: file {file} is missing or empty")
+                continue
+            size = images.dimensions(path)
+            if not images.within_limits(size):
+                errors.append(f"{where}: file {file} is not an image within {images.MAX_PIXELS} pixels")
+            elif file != s.get("thumb") and list(size) != s["size"]:
+                errors.append(f"{where}: file {file} is {size[0]}x{size[1]}, the manifest says {s['size']}")
         for link in s.get("links", []):
             if "to" in link and link["to"] not in declared:
                 errors.append(f"{where}: link {link['label'][:40]!r} leads to undeclared {link['to']!r}")
