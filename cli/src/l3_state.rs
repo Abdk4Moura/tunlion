@@ -13,8 +13,7 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-use filament_peerloop::l3::tun::{KernelRights, OverlayPlatform, OverlayPreference};
-use filament_peerloop::mesh::{L3Mode, L3Status};
+use filament_peerloop::mesh::L3Status;
 
 /// How long a `ready` file record stays trustworthy without a refresh. The
 /// daemon rewrites it about once a second while its endpoint is live.
@@ -167,18 +166,16 @@ pub fn userspace_note(macos: bool) -> String {
     )
 }
 
-/// The doctor's overlay row: the mode word from the one overlay-mode decision,
-/// plus the userspace explanation or the kernel v4 problem. Pure.
-pub(crate) fn doctor_overlay_row(
-    platform: OverlayPlatform,
-    rights: KernelRights,
-    preference: OverlayPreference,
-    state: &Value,
-) -> (crate::ui::Tone, &'static str, Vec<String>) {
-    let mode = filament_peerloop::l3::tun::overlay_mode(platform, rights, preference);
-    let word = match mode {
-        L3Mode::Userspace => "USERSPACE",
-        L3Mode::Kernel | L3Mode::Auto => "KERNEL",
+/// The doctor's overlay row: the running daemon's mode as `status` reads it
+/// ([`current`]), plus why it is not live, or the same notes `status` and
+/// `addr` print for a live endpoint. This process's own rights never enter it:
+/// the doctor runs as the plain user while the daemon may hold the capability
+/// (a system service with AmbientCapabilities). Pure.
+pub(crate) fn doctor_overlay_row(state: &Value) -> (crate::ui::Tone, &'static str, Vec<String>) {
+    let word = match state["mode"].as_str() {
+        Some("kernel") => "KERNEL",
+        Some("userspace") => "USERSPACE",
+        _ => "DOWN",
     };
     if !is_ready(state) {
         let reason = state["reason"].as_str().unwrap_or("no live overlay endpoint");
@@ -189,21 +186,9 @@ pub(crate) fn doctor_overlay_row(
         };
         return (crate::ui::Tone::Warn, word, vec![note]);
     }
-    match mode {
-        L3Mode::Userspace => (
-            crate::ui::Tone::Warn,
-            word,
-            vec![userspace_note(platform == OverlayPlatform::Macos)],
-        ),
-        L3Mode::Kernel | L3Mode::Auto => (
-            crate::ui::Tone::Ok,
-            word,
-            native_notes(state)
-                .into_iter()
-                .filter(|n| n.starts_with("native IPv4"))
-                .collect(),
-        ),
-    }
+    let notes = native_notes(state);
+    let tone = if notes.is_empty() { crate::ui::Tone::Ok } else { crate::ui::Tone::Warn };
+    (tone, word, notes)
 }
 
 /// Warnings for a READY endpoint that still is not what a person expects from
@@ -390,28 +375,47 @@ mod tests {
         );
     }
 
-    /// Doctor reports KERNEL or USERSPACE from the same decision function for
-    /// every platform and rights combination, and a refused overlay row still
-    /// prints that word with `refused: <reason>`.
+    /// Incident: a Linux daemon running as a system service with
+    /// AmbientCapabilities=cap_net_admin is in kernel mode, while the doctor
+    /// runs as the plain user without the capability. The row reports the
+    /// daemon's mode, not this process's rights.
     #[test]
-    fn doctor_overlay_row_reports_the_mode_decision() {
-        use filament_peerloop::l3::tun::{overlay_mode, KernelRights::*, OverlayPlatform::*, OverlayPreference::Auto};
+    fn doctor_overlay_row_reports_a_kernel_daemon_as_kernel_whatever_this_process_holds() {
         let kernel = serde_json::to_value(L3Status::ready("kernel")).unwrap();
-        for platform in [Linux, Macos, Windows, Android, Other] {
-            for rights in [Present, Missing, Unavailable] {
-                let expected = if overlay_mode(platform, rights, Auto) == L3Mode::Kernel { "KERNEL" } else { "USERSPACE" };
-                let (_, word, notes) = doctor_overlay_row(platform, rights, Auto, &kernel);
-                assert_eq!(word, expected, "{platform:?} {rights:?}");
-                if expected == "USERSPACE" {
-                    assert_eq!(notes.len(), 1);
-                    assert!(notes[0].contains("tunlion up --install"), "{notes:?}");
-                }
-            }
-        }
+        let (tone, word, notes) = doctor_overlay_row(&kernel);
+        assert_eq!(word, "KERNEL");
+        assert_eq!(tone, crate::ui::Tone::Ok);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The row's word is the daemon state's mode, and its notes are the ones
+    /// `status` and `addr` print for the same state; a refused or starting
+    /// overlay says why.
+    #[test]
+    fn doctor_overlay_row_reads_the_daemon_state() {
+        let user = serde_json::to_value(L3Status::ready("userspace")).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(&user);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "USERSPACE"));
+        assert_eq!(notes, native_notes(&user));
+        assert!(notes[0].contains("tunlion up --install"), "{notes:?}");
+
+        let v4 = serde_json::to_value(L3Status::ready("kernel").with_v4_problem(Some("no v4 on tunlion0".into()))).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(&v4);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "KERNEL"));
+        assert_eq!(notes, native_notes(&v4));
+
+        let starting = serde_json::to_value(L3Status::starting("kernel")).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(&starting);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "KERNEL"));
+        assert!(notes[0].starts_with("starting: "), "{notes:?}");
+
         let refused = serde_json::to_value(L3Status::down("none", "the network helper refused: utun6 holds the address")).unwrap();
-        let (tone, word, notes) = doctor_overlay_row(Macos, Present, Auto, &refused);
-        assert_eq!(tone, crate::ui::Tone::Warn);
-        assert_eq!(word, "KERNEL", "the row still follows overlay_mode");
+        let (tone, word, notes) = doctor_overlay_row(&refused);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "DOWN"));
         assert_eq!(notes, vec!["refused: the network helper refused: utun6 holds the address".to_string()]);
+
+        let (_, word, notes) = doctor_overlay_row(&no_daemon());
+        assert_eq!(word, "DOWN");
+        assert!(notes[0].contains("no running tunlion daemon"), "{notes:?}");
     }
 }

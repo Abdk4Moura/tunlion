@@ -2605,6 +2605,36 @@ fn printed_hints_parse_as_typed() {
     );
 }
 
+/// Kernel or userspace is decided once, by the daemon for itself
+/// (`host_overlay_mode` in the engine), and every CLI surface reads it back
+/// from the daemon's L3 state (`l3_state::current`). The doctor once decided
+/// it again from its own process's rights and called a capable system
+/// service's kernel overlay USERSPACE. Only `up` may look at this process's
+/// rights, before it starts a daemon (`tun::prepare_overlay`).
+#[test]
+fn the_cli_never_decides_the_overlay_mode_from_its_own_rights() {
+    const RIGHTS_BEFORE_A_DAEMON: &str = "src/tun/mod.rs";
+    let mut bad = Vec::new();
+    let mut scanned = 0usize;
+    for (rel, text) in product_sources() {
+        scanned += 1;
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let decides = code.contains("overlay_mode(");
+            let reads_rights = code.contains("kernel_rights(") && rel != RIGHTS_BEFORE_A_DAEMON;
+            if decides || reads_rights {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(scanned >= 50, "the walk found only {scanned} files");
+    assert!(
+        bad.is_empty(),
+        "the overlay mode comes from the daemon's L3 state (l3_state::current), not this process:\n{}",
+        bad.join("\n")
+    );
+}
+
 #[test]
 fn product_text_has_no_em_dash() {
     // House style for everything a user reads: no em dash. The installers are
