@@ -703,11 +703,10 @@ now has, read from the tree, and what it changes here:
    section 9 and the section 3 setup ceremony should say that the primary-device
    key does not approve an exit for a client.
 
-## 16. TCP through the tunnel (written, not run)
+## 16. TCP through the tunnel
 
 The owner asked for the TCP figure. `experiments/masque-connect-ip/root/run-tun.sh`
-(sha256 `7610bb7bd8f685767374881cc05a05ffa3a9aeb3446c4bda49c8e0fe0bf9dfb4`) does it; I have not run it and cannot, because it needs root
-for namespaces and TUN devices. It is for the owner to review and run.
+(sha256 `7610bb7bd8f685767374881cc05a05ffa3a9aeb3446c4bda49c8e0fe0bf9dfb4`) did it; the owner's session ran a root-owned pinned copy. Results: `results/tcp-tunnel-run1/`.
 
 - **Method.** Two namespaces joined by a veth pair, 0 ms and 20 ms RTT. Per RTT,
   3 runs each of `iperf3` TCP over the bare veth (the ceiling) and over IPv6
@@ -725,7 +724,7 @@ for namespaces and TUN devices. It is for the owner to review and run.
   see it, and the earlier namespace run needed no rule. If ufw does drop it,
   the first connect fails and the script stops with a message; the owner can
   say whether to add a rule then.
-- **The bridge is untested.** `masque-tun serve-tun` and `tun-client` are the
+- **The bridge (as first written).** `masque-tun serve-tun` and `tun-client` are the
   prototype's session code with a TUN instead of the echo, about 150 lines
   (`src/tun.rs`, and `bench.rs`/`main.rs`). I could only check that they
   compile, that all 22 unit tests and the 17 loopback checks still pass, and
@@ -738,3 +737,77 @@ for namespaces and TUN devices. It is for the owner to review and run.
 - **Not measured.** TCP over bare quinn datagrams, for lack of a bridge for the
   bare mode; the ceiling here is the veth, not quinn. Packets are carried one
   per datagram at MTU 1280.
+
+### 16.1 Results of the first run (2026-12-31), 3 runs per cell
+
+Receiver Mbit/s, sender retransmits:
+
+| | direct (veth) | through the tunnel |
+|---|---|---|
+| 0 ms | 28506, 20942, 26718 (retr 0, 8, 2) | 871, 1077, 588 (retr 842, 1138, 310) |
+| 20 ms | 1408, 1608, 1588 (retr 0) | 249, 193, 116 (retr 17, 32, 109) |
+
+The bridge carried packets on its first run. The tunnel gives 2 to 4 % of the
+direct figure at 0 ms and 7 to 17 % at 20 ms. **The direct column is not a
+ceiling for the tunnel.** The veth takes 64 KB segments from TCP segmentation
+offload (28 Gbit/s on one host), while a TUN here has no offload: one packet per
+TUN read, MSS 1208 on MTU 1280. The fair reference is the datagram goodput of
+14.4, at 1000 bytes per packet: about 2600 Mbit/s, or 330 thousand packets per
+second. The tunnel run carried 1.0 to 1.8 million packets in 13 s, about 80 to
+140 thousand per second, so a third or less of that packet rate, with
+retransmissions.
+
+Where the packets go, from the interface counters before and after each run
+(`net-tunnel-*`). TUN "TX" is what the host stack sent into the device, "RX"
+what the bridge wrote into it.
+
+| run | client TUN TX | server TUN RX | difference | share | server TUN TX = client TUN RX |
+|---|---|---|---|---|---|
+| 0 ms 1 | 1,377,533 | 1,376,528 | 1,005 | 0.073 % | equal |
+| 0 ms 2 | 1,777,855 | 1,776,341 | 1,514 | 0.085 % | equal |
+| 0 ms 3 | 1,041,502 | 1,041,006 | 496 | 0.048 % | equal |
+| 20 ms 1 | 413,586 | 413,366 | 220 | 0.053 % | equal |
+| 20 ms 2 | 313,565 | 313,217 | 348 | 0.11 % | equal |
+| 20 ms 3 | 255,066 | 254,876 | 190 | 0.074 % | equal |
+
+- **What the counters show.** The packets that go missing are the data
+  packets from the client to the server, 0.05 to 0.11 % of them, between the
+  client TUN and the server TUN. The acknowledgement direction lost none in
+  any run. The veth ends, and the netem queue at 20 ms, recorded no errors and
+  no drops in every run. So the loss is inside the bridge, quinn and bridge
+  path, and not on the wire.
+- **One more place.** In 20 ms run 3 the client TUN device itself dropped 820
+  packets (its 500-packet queue overflowed because the bridge reader was
+  behind). No other run shows a TUN drop. Those packets are not in the TX count
+  above.
+- **What this run cannot say.** Which of the stages lost the packets. The
+  script recorded interface counters only. It did not record the server's UDP
+  receive-buffer errors, its quinn datagram queue, the bridge's own counters
+  (`tun_queue_full`, `tun_write_drop`) or any CPU profile, so I cannot say
+  whether the tunnel is limited by packet loss, by per-packet cost in the
+  single reader and writer, or both. A loss of 0.05 to 0.1 % is enough to cut a
+  loss-based TCP's window repeatedly, but I have not shown that it is what
+  holds the rate at 600 to 1000 Mbit/s. At 20 ms the retransmits (17, 32, 109)
+  are far fewer than the missing packets (220, 348, 190), which I do not explain;
+  packets in flight when iperf3 stops would account for part.
+- **Cautions.** One host, three runs per cell, the same shared machine as
+  before; the 0 ms runs vary by a factor of two between runs of one cell
+  (588 to 1077).
+
+### 16.2 The instrumented rerun, prepared
+
+`experiments/masque-connect-ip/root/run-tun2.sh` (sha256 `9af81a2916a14e7efb846dd1ebaaef587ec38fb1ab4e67658eeb6ff6e83f130b`, pinned
+binary `masque-tun2` sha256 `a79cac5e4847d1ee0194f4779d545de848e837a2ad8bbc860df1daaedb697205`) adds what 16.1 lacks. It is not run.
+
+- each bridge writes `stats-*.json` when told to stop: TUN reads, datagrams
+  too large, datagrams written to the TUN and dropped doing so, the server's
+  `tun_queue_full`, `tun_write_drop` and filter drops, the connection's lost
+  packets, congestion events and datagram frame counts, and the UDP, IP and
+  interface counters of its namespace (InErrors, RcvbufErrors, InDiscards,
+  and the rest named in 14.6);
+- `/proc/net/softnet_stat` in every `net-*` file;
+- a `perf record` of both bridge processes in the 0 ms run 2, report by
+  command, library and symbol, so the cost per packet in each bridge is seen.
+
+The same rules as the other scripts: pinned inputs, builder writes every
+output file, no sysctl, teardown on any exit.

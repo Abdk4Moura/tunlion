@@ -444,11 +444,22 @@ async fn serve_main(addr: &str) -> Result<()> {
 
 /// The TCP-through-the-tunnel server: one TUN, the serving side of CONNECT-IP.
 /// Prints `ready own=<overlay address>` when listening. The script gives the TUN that address.
-async fn serve_tun(addr: &str, ifname: &str) -> Result<()> {
+async fn serve_tun(addr: &str, ifname: &str, stats_file: &str) -> Result<()> {
     bench::set_tun_mtu();
     let tun = Arc::new(tun::Tun::open(ifname)?);
     let (st, ep, _ctl) = start("hybrid-only", addr.parse()?, Some(tun.clone())).await?;
     println!("ready own={}", st.own_addr);
+    // a line on stdin ("stop") writes this run's counters to the stats file and ends the process
+    let (st3, file, ns0) = (st.clone(), stats_file.to_string(), bench::ns_start());
+    tokio::spawn(async move {
+        let mut line = String::new();
+        let _ = tokio::io::AsyncBufReadExt::read_line(&mut BufReader::new(tokio::io::stdin()), &mut line).await;
+        let counters: Vec<String> = st3.counters.lock().unwrap().0.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+        let conn = st3.last_conn.lock().unwrap().clone().map(|c| bench::conn_json(&c)).unwrap_or_else(|| "null".into());
+        let json = format!("{{\"side\":\"server\",\"counters\":{{{}}},\"conn\":{conn},\"ns\":{}}}\n", counters.join(","), bench::ns_since_json(&ns0));
+        let _ = std::fs::write(&file, json);
+        std::process::exit(0);
+    });
     let st2 = st.clone();
     tokio::spawn(async move {
         loop {
@@ -509,8 +520,8 @@ async fn main() -> Result<()> {
     match argv.first().map(String::as_str) {
         Some("run") if argv.len() == 6 => return bench::run(&argv[1], &argv[2], &argv[3], argv[4].parse()?, &argv[5]).await,
         Some("serve") if argv.len() == 2 => return serve_main(&argv[1]).await,
-        Some("serve-tun") if argv.len() == 3 => return serve_tun(&argv[1], &argv[2]).await,
-        Some("tun-client") if argv.len() == 3 => return bench::tun_client(&argv[1], &argv[2]).await,
+        Some("serve-tun") if argv.len() == 4 => return serve_tun(&argv[1], &argv[2], &argv[3]).await,
+        Some("tun-client") if argv.len() == 4 => return bench::tun_client(&argv[1], &argv[2], &argv[3]).await,
         _ => {}
     }
     let mut args = std::env::args().skip(1);

@@ -1,0 +1,22 @@
+# masque-a mq-a
+qdisc netem 8093: root refcnt 21 limit 200000 delay 10ms
+ Sent 1011540 bytes 15321 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+2: mq-a@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc netem state UP mode DEFAULT group default qlen 1000
+    link/ether e6:2a:73:6c:ed:bb brd ff:ff:ff:ff:ff:ff link-netns masque-b
+    RX:    bytes packets errors dropped  missed   mcast           
+    163493961329 3785870      0       0       0       0 
+    TX:    bytes packets errors dropped carrier collsns           
+       193829323 1592378      0       0       0       0 
+# masque-b mq-b
+qdisc netem 8094: root refcnt 21 limit 200000 delay 10ms
+ Sent 2915708519 bytes 1926491 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+2: mq-b@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc netem state UP mode DEFAULT group default qlen 1000
+    link/ether 22:fc:30:f9:16:3c brd ff:ff:ff:ff:ff:ff link-netns masque-a
+    RX:    bytes packets errors dropped  missed   mcast           
+       193829455 1592380      0       0       0       0 
+    TX:    bytes packets errors dropped carrier collsns           
+    163493961329 3785870      0       0       0       0 
+# mqs in masque-a
+# mqc in masque-b

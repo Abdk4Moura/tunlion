@@ -647,43 +647,85 @@ mod tests {
 /// port 5201, prints `assigned=<addr> own=<addr>`, waits for a line on stdin (the script has by then
 /// given the TUN its address and route), then carries packets between the TUN and the session until
 /// it is killed.
-pub async fn tun_client(server: &str, ifname: &str) -> Result<()> {
+pub async fn tun_client(server: &str, ifname: &str, stats_file: &str) -> Result<()> {
     set_tun_mtu();
     let tun = Arc::new(crate::tun::Tun::open(ifname)?);
     let (_c, _ctl, conn, hdr, src, dst) = cip_open_port(server, 5201).await?;
     println!("assigned={} own={}", std::net::Ipv6Addr::from(src), std::net::Ipv6Addr::from(dst));
     let mut line = String::new();
     tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await?;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let n_up = Arc::new(AtomicU64::new(0));
+    let n_too_big = Arc::new(AtomicU64::new(0));
+    let n_down = Arc::new(AtomicU64::new(0));
+    let n_down_bad = Arc::new(AtomicU64::new(0));
+    let n_down_drop = Arc::new(AtomicU64::new(0));
+    let ns0 = ns_start();
     let up = {
-        let (tun, conn, hdr) = (tun.clone(), conn.clone(), hdr.clone());
+        let (tun, conn, hdr, n_up, n_too_big) = (tun.clone(), conn.clone(), hdr.clone(), n_up.clone(), n_too_big.clone());
         tokio::spawn(async move {
-            let mut too_big = 0u64;
             loop {
                 let p = tun.read().await?;
+                n_up.fetch_add(1, Relaxed);
                 let mut d = Vec::with_capacity(hdr.len() + p.len());
                 d.extend_from_slice(&hdr);
                 d.extend_from_slice(&p);
                 match conn.send_datagram_wait(Bytes::from(d)).await {
                     Ok(()) => {}
                     Err(quinn::SendDatagramError::TooLarge) => {
-                        too_big += 1;
-                        eprintln!("datagram too large for the path: {too_big} so far");
+                        n_too_big.fetch_add(1, Relaxed);
                     }
                     Err(e) => return Err::<(), anyhow::Error>(e.into()),
                 }
             }
         })
     };
+    let conn2 = conn.clone();
+    let (d_down, d_bad, d_drop) = (n_down.clone(), n_down_bad.clone(), n_down_drop.clone());
     let down = tokio::spawn(async move {
         loop {
             let d = conn.read_datagram().await?;
             if d.len() > hdr.len() && d[..hdr.len()] == hdr[..] {
-                tun.write(&d[hdr.len()..]);
+                d_down.fetch_add(1, Relaxed);
+                if !tun.write(&d[hdr.len()..]) {
+                    d_drop.fetch_add(1, Relaxed);
+                }
+            } else {
+                d_bad.fetch_add(1, Relaxed);
             }
         }
         #[allow(unreachable_code)]
         anyhow::Ok(())
     });
-    tokio::select! { r = up => r??, r = down => r?? }
+    // the script writes "stop" when iperf3 is done: the counters of this run, then exit
+    let stop = tokio::spawn(async move {
+        let mut line = String::new();
+        let mut r = tokio::io::BufReader::new(tokio::io::stdin());
+        let _ = tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line).await;
+    });
+    tokio::select! { r = up => r??, r = down => r??, _ = stop => {} }
+    let json = format!(
+        "{{\"side\":\"client\",\"tun_read_sent\":{},\"datagram_too_large\":{},\"datagrams_to_tun\":{},\"datagrams_unframed\":{},\"tun_write_dropped\":{},\"conn\":{},\"ns\":{}}}\n",
+        n_up.load(Relaxed), n_too_big.load(Relaxed), n_down.load(Relaxed), n_down_bad.load(Relaxed), n_down_drop.load(Relaxed), conn_json(&conn2), ns_since_json(&ns0)
+    );
+    std::fs::write(stats_file, json)?;
     Ok(())
+}
+
+/// One connection's transport counters, as JSON, for the TUN run's stats file.
+pub fn conn_json(c: &quinn::Connection) -> String {
+    let s = c.stats();
+    format!(
+        "{{\"lost_packets\":{},\"congestion_events\":{},\"cwnd\":{},\"rtt_ms\":{:.2},\"udp_tx_datagrams\":{},\"udp_tx_ios\":{},\"udp_rx_datagrams\":{},\"udp_rx_ios\":{},\"frame_tx_datagram\":{},\"frame_rx_datagram\":{}}}",
+        s.path.lost_packets, s.path.congestion_events, s.path.cwnd, s.path.rtt.as_secs_f64() * 1e3,
+        s.udp_tx.datagrams, s.udp_tx.ios, s.udp_rx.datagrams, s.udp_rx.ios, s.frame_tx.datagram, s.frame_rx.datagram
+    )
+}
+
+pub fn ns_since_json(start: &std::collections::BTreeMap<String, u64>) -> String {
+    ns_delta_json(&ns_counters(), start)
+}
+
+pub fn ns_start() -> std::collections::BTreeMap<String, u64> {
+    ns_counters()
 }

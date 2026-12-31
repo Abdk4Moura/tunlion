@@ -1,0 +1,34 @@
+# masque-a mq-a
+qdisc noqueue 0: root refcnt 2 
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+2: mq-a@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000
+    link/ether e6:2a:73:6c:ed:bb brd ff:ff:ff:ff:ff:ff link-netns masque-b
+    RX:    bytes packets errors dropped  missed   mcast           
+    159330411508 3615914      0       0       0       0 
+    TX:    bytes packets errors dropped carrier collsns           
+       178069346 1535796      0       0       0       0 
+# masque-b mq-b
+qdisc noqueue 0: root refcnt 2 
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+2: mq-b@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000
+    link/ether 22:fc:30:f9:16:3c brd ff:ff:ff:ff:ff:ff link-netns masque-a
+    RX:    bytes packets errors dropped  missed   mcast           
+       178069346 1535796      0       0       0       0 
+    TX:    bytes packets errors dropped carrier collsns           
+    159330411508 3615914      0       0       0       0 
+# mqs in masque-a
+4: mqs: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1280 qdisc fq_codel state UP mode DEFAULT group default qlen 500
+    link/none 
+    RX:  bytes packets errors dropped  missed   mcast           
+    2273695287 1776341      0       0       0       0 
+    TX:  bytes packets errors dropped carrier collsns           
+      43260923  600511      0       0       0       0 
+# mqc in masque-b
+4: mqc: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1280 qdisc fq_codel state UP mode DEFAULT group default qlen 500
+    link/none 
+    RX:  bytes packets errors dropped  missed   mcast           
+      43260875  600510      0       0       0       0 
+    TX:  bytes packets errors dropped carrier collsns           
+    2275630791 1777856      0       0       0       0 
