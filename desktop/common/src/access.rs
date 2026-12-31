@@ -271,12 +271,6 @@ pub fn route_verb(cidr: &str) -> String {
     format!("route:{}", cidr.trim())
 }
 
-/// A served prefix as a device's page says it: "can reach
-/// 192.168.1.0/24", or "can be an exit node (all internet traffic)".
-pub fn reach_line(cidr: &str) -> String {
-    if is_exit(cidr) { "can be an exit node (all internet traffic)".into() } else { format!("can reach {}", cidr.trim()) }
-}
-
 /// The composer's confirmation for a sentence whose verb is an exit route,
 /// naming what it gives; None for any other verb.
 pub fn exit_line(verb: &str, who: Option<&Sel>, on: Option<&Sel>) -> Option<String> {
@@ -1339,7 +1333,6 @@ mod tests {
         let studio = Sel::named("device", "studio");
         for cidr in ["0.0.0.0/0", "::/0"] {
             assert!(is_exit(cidr));
-            assert_eq!(reach_line(cidr), "can be an exit node (all internet traffic)");
             let v = route_verb(cidr);
             assert_eq!((verb_phrase(&v), prep(&v)), ("send all internet traffic (exit node)".to_string(), "via"));
             let d = Draft { never: false, who: phone.clone(), verb: v.clone(), on: studio.clone(), until: None };
@@ -1348,7 +1341,6 @@ mod tests {
             assert!(exit_line(&v, None, Some(&studio)).unwrap().contains("from who you pick"));
         }
         assert!(!is_exit("192.168.1.0/24") && !is_exit("10.0.0.0/8"));
-        assert_eq!(reach_line("192.168.1.0/24"), "can reach 192.168.1.0/24");
         assert_eq!(exit_line("route:192.168.1.0/24", Some(&phone), Some(&studio)), None);
         assert_eq!(exit_line("shell", Some(&phone), Some(&studio)), None);
         let d = Draft { never: false, who: phone, verb: route_verb("192.168.1.0/24"), on: studio, until: None };

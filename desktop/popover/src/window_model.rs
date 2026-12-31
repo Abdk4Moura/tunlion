@@ -1858,14 +1858,16 @@ fn plain_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && !n.starts_with('-') && !n.chars().any(char::is_control)
 }
 
-/// Make a code: `tunlion add --for device|person [--name NAME] --via code
-/// --json`. `kind` 0 is a device of mine, 1 a person. The name is optional,
-/// as it is for `add`: with none, the device or person is called by the name
-/// it gives itself. The CLI mints the words and prints the code as one event
-/// line first (`{"event":"code"}`), then waits for the other side. None for
-/// a name typed that is not plain. Pure.
+/// My own new device: `tunlion add --for device [--name NAME] --via code
+/// --json`. The name is optional, as it is for `add`: with none, the device
+/// is called by the name it gives itself. The CLI mints the words and
+/// prints the code as one event line first (`{"event":"code"}`), then waits
+/// for the other side. None for a name typed that is not plain. A person's
+/// code is [`invite_plan`]'s, with its access and length. Pure.
 pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
     let name = name.trim();
+    // `kind` stays for let_in.rs to take over (it moves own_plan there);
+    // only 0, a device of mine, is asked now.
     let who = if kind == 1 { "person" } else { "device" };
     let mut argv: Vec<String> = ["add", "--for", who].map(String::from).to_vec();
     if !name.is_empty() {
@@ -3139,15 +3141,14 @@ mod tests {
     #[test]
     fn make_a_code_is_one_add_verb_and_the_cli_mints_the_words() {
         assert_eq!(code_args(0, " phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
-        assert_eq!(code_args(1, "dana").unwrap()[2], "person");
         assert!(code_args(0, "phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
         // The name is optional (the owner's decision, reversing the required
         // name this test asserted since 6f225aea7): no name, no --name.
         assert_eq!(code_args(0, "").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
-        assert_eq!(code_args(1, "  ").unwrap(), ["add", "--for", "person", "--via", "code", "--json"]);
+        assert_eq!(code_args(0, "  ").unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
         assert_eq!(code_args(0, "--out=x"), None, "never read as a flag");
-        assert_eq!(code_args(1, "a\nb"), None);
-        assert_eq!(code_args(1, &"x".repeat(65)), None);
+        assert_eq!(code_args(0, "a\nb"), None);
+        assert_eq!(code_args(0, &"x".repeat(65)), None);
     }
 
     /// "Your devices" opens to the devices it stands for, by name, and the
@@ -3370,6 +3371,25 @@ mod tests {
         assert_eq!(withdraw_args("-x"), None);
         assert_eq!(revoke_key_args("3f9c2a7e5b1d0c84").unwrap(), ["join-key", "revoke", "3f9c2a7e5b1d0c84", "--json"]);
         assert_eq!(revoke_key_args("--yes"), None);
+    }
+
+    /// One place decides each: the invitation's sentence and argv are
+    /// worded only here (the Slint page asks the plans through callbacks),
+    /// and the window hides itself from captures only through
+    /// [`capture_protected`]. A second copy fails this.
+    #[test]
+    fn let_someone_in_decides_in_one_place() {
+        let slint = include_str!("../ui/window.slint");
+        for twin in ["Whoever uses this code", "can join group", "When codes come to this window"] {
+            assert!(!slint.contains(twin), "window.slint words `{twin}` itself");
+        }
+        let window = include_str!("window.rs");
+        let production = window.split("#[cfg(test)]").next().unwrap();
+        let calls: Vec<&str> = production.match_indices("keep_out_of_captures(").map(|(i, _)| &production[i..i + 80.min(production.len() - i)]).collect();
+        assert!(!calls.is_empty());
+        for c in calls {
+            assert!(c.contains("capture_protected") || c.contains("false)"), "a capture block decided outside capture_protected: {c}");
+        }
     }
 
     /// Only a join key on screen is hidden from captures; a pairing code,

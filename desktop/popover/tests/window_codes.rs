@@ -144,9 +144,13 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     let ui = made(&fake, "unconfirmed", 0);
     assert_eq!(ui.get_make_tone(), 2, "an unconfirmed certificate is not done");
 
-    let ui = made(&fake, "paired", 1);
-    assert_eq!(fake.argv(), ["add --for person --name phone --via code --json"]);
-    assert!(ui.get_make_line().contains("phone is paired with this device"), "{}", ui.get_make_line());
+    // A person's code without the access and length picked is not made:
+    // Another person is the one way to a person's code.
+    fake.arm("paired");
+    let ui = window("A/this");
+    ui.invoke_make_code(1, "phone".into());
+    assert!(fake.argv().is_empty(), "{:?}", fake.argv());
+    assert_ne!(ui.get_sheet().as_str(), "making");
 
     // Exit 0 with no result line claims nothing.
     let ui = made(&fake, "silent", 0);

@@ -1504,9 +1504,13 @@ fn open_letin(c: &Ctx, path: Option<i32>) {
 /// its first line; then wait for its result. The CLI mints the words.
 fn make_code(c: &Ctx, kind: i32, name: String) {
     let Some(ui) = c.ui.upgrade() else { return };
-    // My own new device: the argv of the plan whose sentence the page shows.
-    let planned = if kind == 0 { wm::own_plan(&name, c.st.borrow().fleet.here, &c.st.borrow().here).argv } else { wm::code_args(kind, &name) };
-    let Some(argv) = planned else {
+    // My own new device only: a person's code is Another person's plan
+    // (invite_code), with its access and length; there is no second way.
+    if kind != 0 {
+        return;
+    }
+    // The argv of the plan whose sentence the page shows.
+    let Some(argv) = wm::own_plan(&name, c.st.borrow().fleet.here, &c.st.borrow().here).argv else {
         if c.st.borrow().code.is_none() {
             ui.set_make_tone(2);
             ui.set_make_line("Use a plain name: letters and numbers, not starting with -.".into());
