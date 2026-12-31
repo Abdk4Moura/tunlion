@@ -553,6 +553,8 @@ which is gone from the timed part.
 
 ### 14.6 Where the 20 ms loss goes
 
+**Corrected in 16.4: the reading below, that the receive buffer is 10 to 17 % of the loss and the rest is unlocated, was a unit error. The kernel counter counts send batches, not datagrams. The receive buffer accounts for nearly all of the loss.**
+
 What each run lets me say:
 
 | 20 ms | lost (quinn's count) | server UDP RcvbufErrors | share |
@@ -633,9 +635,9 @@ it.
    hybrid-only rule, for quic-go.
 3. Item 5 (Go) is done and verified.
 4. New: whether to raise the receive buffer (`rmem_max`, or
-   `SO_RCVBUFFORCE` in the daemon). The measurements put it at 10 to 17 % of
-   the loss at 20 ms, so it is not the main fix (14.6); where the other 85 %
-   goes is open, with three named counters to read.
+   `SO_RCVBUFFORCE` in the daemon). Answered by 16.4: the receive buffer is
+   where nearly all the datagram loss happens on this rig, so it is the main
+   lever; there is no other 85 %. Not yet tested with a larger buffer.
 5. New: the measurements above are datagram goodput, not TCP through a tunnel.
    If the owner wants the TCP figure, it needs a TUN, so root or a host that
    allows user namespaces.
@@ -931,3 +933,82 @@ Not built, and why:
    used.
 3. **The server side of the prototype reading `ClientEnrol`** instead of the
    test control line.
+
+### 16.4 Correction: the receive buffer accounts for nearly all of the loss
+
+Sections 14.6 and 16.3 said the server's UDP receive buffer
+(`RcvbufErrors`) explains 10 to 20 % of the lost datagrams and that the other
+80 to 90 % is at a point no counter covers. That was wrong, and the fault is
+in how I read the counter, not in the kernel.
+
+**Evidence 1: the kernel drop trace agrees with the counter.** The trace in
+`results/droptrace/` (system-wide `skb:kfree_skb`, only while the client
+runs, 10 s flood runs) has these `SOCKET_RCVBUFF` drops at
+`udp_queue_rcv_one_skb`: 2523 (0 ms CONNECT-IP), 3198 (0 ms quinn), 454 (20 ms
+CONNECT-IP), 123 (20 ms quinn). The server's namespace `RcvbufErrors` for the
+same four runs is 2523, 3198, 454 and 123, exactly. So the counter does not
+undercount the events. (The peer compared the 2523 of the 0 ms run with the
+3161 lost of the 20 ms run; the 0 ms run lost 21,489.) The other drop reasons
+in the trace (`QUEUE_PURGE`, `unix_stream_connect`, `ip6_rcv_core`,
+`NETFILTER_DROP`, `ip_rcv_finish_core`, other `NOT_SPECIFIED`) do not scale
+with the test: they are 60 to 585 per run in no pattern between modes or
+RTTs, so they are the host's. No drop with a UDP receive-path location other
+than the receive buffer appears.
+
+**Evidence 2: one event is one send batch.** The sender uses UDP
+segmentation offload: one send call carries 5 to 9.5 datagrams. If the kernel
+drops the whole batch when the buffer is full, one counter increment stands for
+the whole batch:
+
+| run | lost datagrams | RcvbufErrors | lost per event | datagrams per send call |
+|---|---|---|---|---|
+| 0 ms CONNECT-IP | 21,489 | 2,523 | 8.5 | 9.5 |
+| 0 ms quinn | 27,690 | 3,198 | 8.7 | 9.5 |
+| 20 ms CONNECT-IP | 3,161 | 454 | 7.0 | 6.2 |
+| 20 ms quinn | 442 | 123 | 3.6 | 5.9 |
+
+The share the counter seemed to explain, 10 to 17 % in every earlier set, is
+about one over the batch size (1/9.5 = 10.5 %), and the larger shares (20 %,
+35 %, 57 %) came in runs with smaller batches.
+
+**Evidence 3: the test that could have refuted it.** Loopback, same binary,
+sender with segmentation offload off (one datagram per send call), 10 s flood:
+
+| | Mbit/s | datagrams missing | quinn lost | RcvbufErrors | share |
+|---|---|---|---|---|---|
+| CONNECT-IP, offload on | 1444 | 94,902 | 93,197 | 9,637 | 10 % |
+| CONNECT-IP, offload off | 769 | 31,642 | 31,642 | 31,795 | 100 % |
+| quinn, offload on | 1960 | 129,073 | 129,010 | 13,104 | 10 % |
+| quinn, offload off | 772 | 16,453 | 16,453 | 16,560 | 101 % |
+
+With one datagram per call the counter equals the loss. With batches it is a
+tenth of it. (Files in `results/gso-off-loopback/`; one run each, on a shared
+host.) The 0 ms and 20 ms namespace runs show the same ratio, so the veth
+adds no loss of its own.
+
+**So:** nearly all datagram loss on this rig is the receiver's UDP socket
+buffer overflowing, in whole send batches. Not located by this: whether the
+batch is dropped as one skb in the kernel's receive path or in some other way
+that counts once; the counters say one event per batch, nothing more. The
+earlier statements here that 80 to 90 % goes through an unnamed point, and the
+recommendation to hold the receive-buffer question until it is found, are
+withdrawn. A residual of about 5 % is not the buffer: 0 ms CONNECT-IP missed
+22,705 datagrams against 21,489 lost, probably quinn's own 1 MiB datagram
+queue (14.7).
+
+**Not yet tested:** that a larger receive buffer removes the loss. That needs
+`rmem_max` or `SO_RCVBUFFORCE`, which is a privileged change; and a smaller
+send batch (offload off) cuts the rate by a half on loopback, so it is not a
+remedy. Two cheaper remedies that need no privilege and no proof from me are
+untried: a receive loop that drains the socket faster (the single reader
+spends its time in decryption), and pacing the sender.
+
+**Pinned-bench rerun (`results/pinned-rerun/`)**, same method, rustls 0.23.46,
+medians of 3: 0 ms quinn stream 2893, quinn datagrams 1837, CONNECT-IP 1497
+Mbit/s; 20 ms stream 203, quinn datagrams 193, CONNECT-IP 218. The 0 ms
+CONNECT-IP figure is 18 % under bare datagrams, which contradicts 14.7. I do
+not take it as a finding: this rerun ran while I was building and running a
+Python model on the same host (niced, but the host has few cores), and the
+earlier set ran quiet. The 0 ms comparison needs a rerun on a quiet host before
+14.7 is kept or changed; until then 14.7 stands as the quieter measurement and
+this one is a caution.

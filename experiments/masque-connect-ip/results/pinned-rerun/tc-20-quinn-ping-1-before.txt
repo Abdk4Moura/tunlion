@@ -1,0 +1,8 @@
+# masque-a mq-a
+qdisc netem 8097: root refcnt 21 limit 200000 delay 10ms
+ Sent 6107317 bytes 72462 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+# masque-b mq-b
+qdisc netem 8098: root refcnt 21 limit 200000 delay 10ms
+ Sent 1688768349 bytes 1340092 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0

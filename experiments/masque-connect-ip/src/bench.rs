@@ -98,6 +98,11 @@ pub fn transport() -> Arc<quinn::TransportConfig> {
     tc.send_window(16 * 1024 * 1024);
     tc.datagram_receive_buffer_size(Some(1024 * 1024));
     tc.datagram_send_buffer_size(1024 * 1024);
+    // An experiment switch, not a product setting: one datagram per send call, to see whether the kernel's
+    // drop counters count datagrams or send batches.
+    if std::env::var_os("MASQUE_NO_GSO").is_some() {
+        tc.enable_segmentation_offload(false);
+    }
     if TUN_MTU.load(std::sync::atomic::Ordering::Relaxed) {
         tc.initial_mtu(1400);
     }
