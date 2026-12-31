@@ -21,7 +21,7 @@ set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 2; }
 
 BIN=/var/tmp/masque/bin/masque-bench-pinned
-BIN_SHA=$SHA
+BIN_SHA=a79cac5e4847d1ee0194f4779d545de848e837a2ad8bbc860df1daaedb697205
 OUT=/var/tmp/masque/out-droptrace
 A=masque-a
 B=masque-b
