@@ -835,6 +835,7 @@
  ],
  "owner": {
   "ok": true,
+  "touchid_offered": true,
   "credentials": [
    {
     "kind": "device",

@@ -1371,6 +1371,12 @@ export component AppWindow inherits Window {
     in property <string> key-line;
     in property <bool> key-copied;
     in property <string> key-error;
+    // What Make key will ask on this device, said before the click (the
+    // CLI's rule: the phone, then this device's Touch ID key). With
+    // `key-can-make` false nothing can be asked: the line says why and how
+    // to get a Touch ID key, and the button is off.
+    in property <string> key-way: "Making it asks for Touch ID.";
+    in property <bool> key-can-make: true;
     // The code as a QR code (the link Copy link copies).
     in property <image> code-qr;
     // The QR shows only once the person asks for it (Show QR code): a code
@@ -3658,10 +3664,16 @@ export component AppWindow inherits Window {
                                 text: (root.key-kind == 0
                                     ? "Each device that uses it joins group " + self.g + " only, and is removed when it ends."
                                     : "Each device that uses it joins group " + self.g + " only, and stays until you remove it.")
-                                    + " It can send files, nothing more, unless you grant it. The key is a secret: it is shown once. Making it asks for " + root.proof + ".";
+                                    + " It can send files, nothing more, unless you grant it. The key is a secret: it is shown once."
+                                    + (root.key-can-make ? " " + root.key-way : "");
                                 color: Theme.ink;
                                 wrap: word-wrap;
                             }
+                        }
+                        if !root.key-can-make && root.key-error != root.key-way: Text {
+                            text: root.key-way;
+                            color: Theme.warn-text;
+                            wrap: word-wrap;
                         }
                         if root.key-error != "": Text {
                             text: root.key-error;
@@ -4466,8 +4478,8 @@ export component AppWindow inherits Window {
                             text: root.phone-ok ? "Ask your phone" : "Make key";
                             icon: Icons.touch;
                             kind: ButtonKind.primary;
-                            enabled: root.key-group != "";
-                            spoken: "Make the join key, with " + root.proof;
+                            enabled: root.key-group != "" && root.key-can-make;
+                            spoken: root.key-can-make ? "Make the join key. " + root.key-way : "Make the join key, not available here";
                             clicked => {
                                 root.make-key();
                             }

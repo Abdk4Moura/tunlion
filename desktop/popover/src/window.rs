@@ -110,6 +110,9 @@ pub struct State {
     /// phone can be asked here.
     asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
     phone_ok: bool,
+    /// A Mac: `owner add --passkey` makes a Touch ID key here (the renders
+    /// draw a Mac on any OS).
+    mac: bool,
     /// Where the asking row shows ("lock:NAME", "lock:" for this device,
     /// "key").
     phone_for: String,
@@ -257,6 +260,7 @@ impl State {
             last_proof: None,
             asks_mine: vec![],
             phone_ok: false,
+            mac: cfg!(target_os = "macos"),
             phone_for: String::new(),
             phone_ask: None,
             asks_reading: false,
@@ -1694,7 +1698,8 @@ fn make_key(c: &Ctx) {
     let temporary = ui.get_key_kind() == 0;
     let many = ui.get_key_many() == 0;
     let argv = bridge::join_key::argv(&group, temporary, many, len);
-    if c.st.borrow().proof.is_some() {
+    let way = wm::key_way(c.st.borrow().phone_ok, c.st.borrow().fleet.touchid);
+    if c.st.borrow().proof.is_some() || way == wm::KeyWay::Refused {
         return;
     }
     ui.set_key_error("".into());
@@ -1757,6 +1762,7 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
 /// can start one, and its number must never pass for this one's).
 fn render_phone(ui: &AppWindow, s: &State) {
     ui.set_phone_ok(s.phone_ok);
+    render_key(ui, s);
     let row = (!s.phone_for.is_empty()).then(|| bridge::owner_ask::mine(&s.asks_mine, s.phone_ask.as_ref())).flatten();
     let Some(r) = row else {
         ui.set_phone_for("".into());
@@ -1789,6 +1795,14 @@ fn render_phone(ui: &AppWindow, s: &State) {
     }
     ways.push(ProofWay { key: "terminal".into(), label: "Recovery phrase".into(), sub: "In a terminal, where you type it.".into() });
     ui.set_phone_ways(list(ways));
+}
+
+/// Make a join key's line and button, before the click: what this device
+/// will ask, by the CLI's rule (wm::key_way); with nothing to ask, no button.
+fn render_key(ui: &AppWindow, s: &State) {
+    let way = wm::key_way(s.phone_ok, s.fleet.touchid);
+    ui.set_key_way(wm::key_way_line(way, s.mac).into());
+    ui.set_key_can_make(way != wm::KeyWay::Refused);
 }
 
 /// Run an owner action that may ask the phone (D9: `--json`, no proof): the
@@ -1915,7 +1929,7 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 _ => {}
             }
         }
-        ProofFor::Key { group, many, .. } => {
+        ProofFor::Key { many, .. } => {
             let parsed = bridge::join_key::parse(&said);
             // SAFETY: zero bytes are valid UTF-8. The key's only other copy
             // is the JoinKey it moved into.
@@ -1938,7 +1952,8 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                     ui.set_sheet("keyshow".into());
                 }
                 Err(why) => {
-                    ui.set_key_error(if asked { String::new() } else { wm::key_error(&why, &group) }.into());
+                    let mac = c.st.borrow().mac;
+                    ui.set_key_error(if asked { String::new() } else { wm::key_error(&why, mac) }.into());
                     ui.set_sheet("key".into());
                 }
             }
@@ -2985,6 +3000,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/devlock", false),
     ("C/connect", false),
     ("C/key", true),
+    // No Touch ID owner key here and no phone: the dialog says so.
+    ("C/keynone", true),
     ("C/keymaking", true),
     ("C/keyshow", true),
     ("C/keyshown", true),
@@ -3399,6 +3416,12 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             c.st.borrow_mut().check.insert("nas".into(), wm::reach_result("nas", v.pointer("/reach/relay"), REACH_SECS));
             ui.set_addrs_open(true);
         }
+        "keynone" => {
+            let mut s = c.st.borrow_mut();
+            s.fleet.touchid = false;
+            s.phone_ok = false;
+            s.mac = true;
+        }
         "lock" => sel(&c, "studio", true),
         "lockwait" => {
             sel(&c, "studio", true);
@@ -3523,7 +3546,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     match key {
         // Connect a device: the intents, then Make a join key (#1112).
         "connect" => ui.set_sheet("connect".into()),
-        "key" => ui.set_sheet("key".into()),
+        "key" | "keynone" => ui.set_sheet("key".into()),
         "keymaking" => ui.set_sheet("keymaking".into()),
         "keyshow" | "keyshown" => {
             let k = bridge::join_key::parse(r#"{"ok":true,"key_id":"7d1f3a9c0b2e4d6f","token":"tlk_7d1f3a9c0b2e4d6f_FIXTURE0000000000000000000000","groups":["ci"],"expires":1797000000,"ephemeral":true}"#).map_err(|e| e)?;

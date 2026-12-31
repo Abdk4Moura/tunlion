@@ -3264,6 +3264,10 @@ pub(crate) async fn owner_cmd(
                     "history_full": ls.history_full,
                     "last_heard": ls.last_heard,
                     "tamper_alerts": ls.tamper_alerts.len(),
+                    // The Touch ID key a run without a terminal signs with
+                    // here (join-key create --json): the app says before the
+                    // click whether its Make a join key can.
+                    "touchid_offered": offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &OwnerVerifier::tunlion()).is_some(),
                     "credentials": creds.iter().map(|c| json!({
                         "kind": cred_kind_name(c.kind),
                         "rank": c.rank,

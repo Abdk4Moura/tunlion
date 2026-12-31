@@ -680,16 +680,69 @@ pub fn code_link(code: &str) -> String {
     format!("https://tunlion.autumated.com/#code={code}")
 }
 
-/// Why a join key was not made, in words, with the way forward (C4: a
-/// command only where the window cannot offer it, and never a key). Pure.
-pub fn key_error(said: &str, group: &str) -> String {
+/// How Make a join key gets the owner's OK on this device: the CLI's own
+/// rule for `join-key create --json` (auth_keys, no terminal). The owner's
+/// phone first when one can receive the ask (`requests --json`
+/// `phone_available`), then this device's Touch ID owner key (`owner list
+/// --json` `touchid_offered`, the CLI's `offered_touchid_key`); with neither
+/// the CLI refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyWay {
+    /// The phone; `touchid`: Touch ID here as well.
+    Phone { touchid: bool },
+    TouchId,
+    /// Neither: the CLI would refuse, so the window offers no button.
+    Refused,
+}
+
+/// Pure.
+pub fn key_way(phone: bool, touchid: bool) -> KeyWay {
+    match (phone, touchid) {
+        (true, touchid) => KeyWay::Phone { touchid },
+        (false, true) => KeyWay::TouchId,
+        (false, false) => KeyWay::Refused,
+    }
+}
+
+/// The dialog's sentence for `way`, said before the click. `mac`: a Touch ID
+/// key can be added on this device (`owner add --passkey` makes one on a
+/// Mac). Pure.
+pub fn key_way_line(way: KeyWay, mac: bool) -> &'static str {
+    match way {
+        KeyWay::Phone { touchid: true } => "Making it asks your phone, or Touch ID here.",
+        KeyWay::Phone { touchid: false } => "Making it asks your phone.",
+        KeyWay::TouchId => "Making it asks for Touch ID.",
+        KeyWay::Refused if mac => {
+            "This Mac has no Touch ID owner key, so it can't make a join key. Add one in Terminal: tunlion owner add --passkey (one touch and your recovery phrase)."
+        }
+        KeyWay::Refused => "A join key is made here only with your phone's OK, and no phone can be asked now. Make it in a terminal: tunlion join-key create",
+    }
+}
+
+/// Why a join key was not made, in one sentence: the CLI's reason (C4: a
+/// command only where the window cannot offer it, and never a key). `mac`
+/// as for [`key_way_line`]. Pure.
+pub fn key_error(said: &str, mac: bool) -> String {
     let l = said.to_lowercase();
     if l.contains("cancel") {
-        "Not made: the prompt was cancelled. Nothing was created.".into()
-    } else if l.contains("only with touch id") {
-        format!("Touch ID isn't set up for your owner key here, so the key is made at a terminal: tunlion join-key create --group {}", sh_quote(group))
+        return "Not made: the prompt was cancelled. Nothing was created.".into();
+    }
+    if l.contains("only with touch id") {
+        // The CLI found no Touch ID key here: the same words as before the click.
+        return key_way_line(KeyWay::Refused, mac).into();
+    }
+    // The CLI's reason, without its own "refused:" or a repeat of the lead.
+    let mut why = said_line(said);
+    for lead in ["refused: ", "no join key was made: ", "no join key was made"] {
+        if why.get(..lead.len()).is_some_and(|h| h.eq_ignore_ascii_case(lead)) {
+            why = why[lead.len()..].trim_start().to_string();
+        }
+    }
+    let why = why.trim_end_matches(['.', ' ']);
+    if why.is_empty() {
+        "No join key was made.".into()
     } else {
-        format!("No join key was made: {}", said_line(said))
+        format!("No join key was made: {why}.")
     }
 }
 
@@ -1094,6 +1147,9 @@ pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Fleet {
     pub here: bool,
+    /// The CLI offers this device's Touch ID owner key (`owner list --json`
+    /// `touchid_offered`): what a join key is made with here.
+    pub touchid: bool,
     pub lines: Vec<(String, String, String)>,
 }
 
@@ -1168,7 +1224,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     if !groups.is_empty() {
         lines.push(("Groups".into(), groups.len().to_string(), groups.join(", ")));
     }
-    Fleet { here: true, lines }
+    Fleet { here: true, touchid: owner.is_some_and(|o| o["touchid_offered"] == true), lines }
 }
 
 /// One setting from `set --json`.
@@ -1612,7 +1668,7 @@ pub fn code_line(line: &str) -> CodeLine {
 pub fn failure(said: &str) -> String {
     said.lines()
         .rev()
-        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string)))
+        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().and_then(|v| tunlion_desktop_common::cli_error(&v)))
         .unwrap_or_else(|| said_line(said))
 }
 
@@ -1639,7 +1695,7 @@ pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, show
             _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
         };
     }
-    let why = result.and_then(|r| r.pointer("/error/message")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| "tunlion stopped without saying why.".into());
+    let why = result.and_then(tunlion_desktop_common::cli_error).unwrap_or_else(|| "tunlion stopped without saying why.".into());
     (2, if shown { format!("The code ended: {why}") } else { format!("No code was made: {why}") })
 }
 
@@ -2224,6 +2280,45 @@ mod tests {
         let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});
         assert!(!fleet(Some(&cut), None, None, "x").here);
         assert!(!fleet(None, None, None, "x").here, "no owner store");
+    }
+
+    /// The dialog says what will happen here before the click, by the CLI's
+    /// rule: the phone first, then this device's Touch ID key, else no key
+    /// can be made and no button is offered.
+    #[test]
+    fn the_join_key_dialog_says_what_this_device_will_ask() {
+        let mut owner = json!({"credentials": [{"kind": "device", "label": "macbook", "here": true, "live": true}]});
+        assert!(!fleet(Some(&owner), None, None, "This Mac").touchid, "no Touch ID key named: none is claimed");
+        owner["touchid_offered"] = json!(true);
+        assert!(fleet(Some(&owner), None, None, "This Mac").touchid);
+
+        assert_eq!(key_way(false, true), KeyWay::TouchId);
+        assert_eq!(key_way_line(key_way(false, true), true), "Making it asks for Touch ID.");
+        assert_eq!(key_way(true, false), KeyWay::Phone { touchid: false });
+        assert_eq!(key_way_line(key_way(true, false), true), "Making it asks your phone.");
+        assert_eq!(key_way_line(key_way(true, true), true), "Making it asks your phone, or Touch ID here.");
+        assert_eq!(key_way(false, false), KeyWay::Refused);
+        let none = key_way_line(KeyWay::Refused, true);
+        assert!(none.starts_with("This Mac has no Touch ID owner key") && none.contains("tunlion owner add --passkey"), "{none}");
+        assert!(!none.contains("Making it asks"), "{none}");
+        let elsewhere = key_way_line(KeyWay::Refused, false);
+        assert!(elsewhere.contains("no phone can be asked") && elsewhere.contains("tunlion join-key create"), "{elsewhere}");
+    }
+
+    /// A failure is one sentence with the CLI's reason in it, never the lead
+    /// twice or the CLI's own "refused:".
+    #[test]
+    fn a_join_key_failure_is_one_sentence_with_the_clis_reason() {
+        let refused = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion join-key create` at its terminal, or pass --phrase-file -";
+        assert_eq!(key_error(refused, true), key_way_line(KeyWay::Refused, true));
+        let served = key_error("refused: a join key is made only by someone at this device, never from a remote session", true);
+        assert_eq!(served, "No join key was made: a join key is made only by someone at this device, never from a remote session.");
+        assert_eq!(key_error("refused: no join key was made: the sensor failed", true), "No join key was made: the sensor failed.");
+        assert_eq!(key_error("Touch ID: cancelled", true), "Not made: the prompt was cancelled. Nothing was created.");
+        for e in [served, key_error("tunlion stopped without saying why", false)] {
+            assert_eq!(e.to_lowercase().matches("no join key was made").count(), 1, "{e}");
+            assert!(!e.contains("refused:"), "{e}");
+        }
     }
 
     fn settings_json() -> Value {

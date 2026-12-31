@@ -55,6 +55,15 @@ pub fn clean_line(raw: &str) -> String {
     cleaned.trim().to_string()
 }
 
+/// Why a CLI command said no: the `--json` failure envelope's
+/// `error.message` (`{"ok":false,"verb":..,"error":{code,exit,message}}`,
+/// the CLI's `exit_codes::json_error`), cleaned as [`clean_line`]. None when
+/// the document carries no message. Every reading of a CLI refusal goes
+/// through this one. Pure.
+pub fn cli_error(v: &serde_json::Value) -> Option<String> {
+    v.pointer("/error/message").and_then(serde_json::Value::as_str).map(clean_line).filter(|m| !m.is_empty())
+}
+
 /// A CLI sentence made fit to draw: any run of 16 or more hex digits (a whole
 /// device key, as `pending --json` summaries carry them, or the 20-digit key
 /// name a key-joined device is listed under) becomes the short, labelled form
@@ -82,6 +91,22 @@ pub fn plain_keys(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod cli_error_tests {
+    use super::cli_error;
+    use serde_json::json;
+
+    #[test]
+    fn a_refusal_is_the_envelopes_message() {
+        let m = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion join-key create` at its terminal, or pass --phrase-file -";
+        let v = json!({"ok": false, "verb": "join-key", "error": {"code": "denied", "exit": 4, "message": m}});
+        assert_eq!(cli_error(&v).as_deref(), Some(m));
+        assert_eq!(cli_error(&json!({"ok": false, "error": {"message": " a\u{202E}b\n"}})).as_deref(), Some("ab"));
+        assert_eq!(cli_error(&json!({"ok": false, "error": "flat"})), None, "only the envelope's message");
+        assert_eq!(cli_error(&json!({"ok": false, "error": {"message": " "}})), None);
+    }
 }
 
 #[cfg(test)]

@@ -155,12 +155,7 @@ pub mod cut {
         if said.to_lowercase().contains("cancel") {
             return Outcome::Cancelled;
         }
-        let why = v
-            .as_ref()
-            .and_then(|v| v.pointer("/error/message"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::window_model::failure(&said));
+        let why = v.as_ref().and_then(common::cli_error).unwrap_or_else(|| crate::window_model::failure(&said));
         if why.trim().is_empty() {
             Outcome::Unknown
         } else {
@@ -245,7 +240,8 @@ pub mod join_key {
                 unsafe { t.as_mut_vec().fill(0) };
                 Err("no join key was made".into())
             }
-            _ => Err(v["error"].as_str().or_else(|| v["message"].as_str()).unwrap_or("no join key was made").to_string()),
+            // The CLI's reason, from its failure envelope.
+            _ => Err(common::cli_error(&v).unwrap_or_else(|| "tunlion stopped without saying why".into())),
         }
     }
 
@@ -574,8 +570,11 @@ mod tests {
         assert_eq!((k.key_id.as_str(), k.temporary), ("0011223344556677", true));
         let shown = format!("{k:?}");
         assert!(!shown.contains("tlk_") && !shown.contains("SECRET"), "{shown}");
-        let e = join_key::parse(r#"{"ok":false,"error":"refused: without a terminal, a join key is made only with Touch ID"}"#).unwrap_err();
-        assert!(e.contains("only with Touch ID"));
+        // The CLI's own failure envelope (exit_codes::json_error), as the
+        // owner's Mac printed it: the reason is its message, whole.
+        let refused = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion join-key create` at its terminal, or pass --phrase-file -";
+        let out = json!({"ok": false, "verb": "join-key", "error": {"code": "denied", "exit": 4, "message": refused}}).to_string();
+        assert_eq!(join_key::parse(&format!("warning: x\n{out}")).unwrap_err(), refused);
         let report = json!({"owner_asks": [
             {"ask_id": "a1", "number": 42, "phones": ["phone"], "state": "seen", "reason": null, "line": "phone is showing it. Choose 42 on your phone. Esc for other ways.", "line_ui": "phone is showing it. Choose 42 on your phone.", "second_line": null, "second_line_ui": null, "expires_at": 1600},
             {"ask_id": "a0", "number": 17, "phones": ["phone"], "state": "withdrawn", "reason": null, "line_ui": "Withdrawn. Nothing was signed.", "expires_at": 900}
