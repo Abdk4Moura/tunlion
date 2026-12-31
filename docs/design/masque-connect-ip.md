@@ -896,119 +896,75 @@ wait in a future script gets one.
 
 ## 17. ClientEnrol: what is built and what is not (2026-12-31)
 
-Built, on this branch only, in the wire format layer:
+**Built on this branch (model first, then the engine).**
 
-- `Object::ClientEnrol { key, until, name }` in `tunlion-objects`, kind
-  `client_enrol`, signed by owner proof (`SignedBy::Owner`, so the store takes
-  it only from a held credential). Its body names the key `key`, never
-  `device`, and a device-enrolment body does not decode as a client one nor the
-  reverse (unit test). It refers to its key as `Ref::Device`, so `Remove` and
-  `Freeze` of that key reach it with no new rule.
-- The independent Python encoder (`proofs/object_vectors.py`) and its golden
-  file know the kind: two accepted vectors (no end; with an end, signed by a
-  rank-1 key) and one refusal (a device key cannot enrol a client:
-  `unknown-signer`). The Rust replay passes with the counts raised to 56
-  objects and 41 refusals; `--check` passes.
-- The engine bridge (`access_store::convert_object`) maps it to nothing, on
-  purpose. Mapping it to `Enrol` would make a client a member of every
-  `Grantee::All` / `Default` / group rule ("all devices"), which is the
-  opposite of the explicit scope the design wants. So today a stored
-  `ClientEnrol` has no effect: a client key signs no device object the engine
-  honours, and it has no grants.
-- `cargo check --workspace --tests` is clean and the objects, source-guard and
-  vector tests pass. The stale `Genesis` comment is fixed.
+- *Wire format.* `Object::ClientEnrol { key, until, name }` in `tunlion-objects`
+  (kind `client_enrol`, owner proof, key named `key`, refers to its key as
+  `Ref::Device` so `Remove` and `Freeze` reach it). In the independent Python
+  encoder and its golden vectors: two accepted objects, one refusal.
+- *Model* (`proofs/access_model.py`): `client_until`, `subject_until`, the one
+  `shares_mesh` decision extended to a client, a `decide` guard (a client is
+  asked connect and route only), and `route_prefix_rank`. `client_check` states
+  seven properties (CLIENT-IN, -EXIT, -ALL, -VERB, -SIGN, -TARGET, -END) and
+  six mutants, each caught: client in all/group, client signs a device
+  object, an exit to a client below rank 2, files for a client, a client as the
+  router, a grant outliving the enrolment. The vectors file has 13 new
+  decision rows, 5 selector rows and 15 route-rank rows; the old rows are
+  byte-identical. The fast tier of the model passes.
+- *Engine* (`tunlion-access`): `Object::ClientEnrol`, `Engine::client_until`
+  (the only reader of the object, pinned by a guard test), `subject_until`,
+  the `shares_mesh` clause, the `decide` guard (reason `NoGrant`, no new
+  reason), and the "ended" test. The engine replays all the new rows. A guard
+  test fails if a selector learns about clients.
+- *Bridge* (`filament-peerloop::access_store::convert_object`): a stored
+  `ClientEnrol` reaches the engine as `AccessObject::ClientEnrol`; a unit test
+  pins it.
 
-Not built, and why:
+A client is thereby: a subject for a connect or route grant that names it, at
+the rank of the owner credential that signed the grant (an exit's rank is the
+signer's and the receiver demands 2); in no all, group, default, pattern or
+mesh selector; never a router; refused files, folders and shell even under a
+grant that names it; ended by expiry, `Remove` or `Freeze`; and its own
+signature proves nothing.
 
-1. **The engine principal.** `route_prefix_rank` and the connect decisions
-   need the client to count as a device for the two ends of one grant while
-   `All`, `Default`, groups and patterns do not include it. That is a change
-   to the engine and to `proofs/access_model.py` and its vectors, which model
-   it; I did not change the model by myself.
-2. **`add <name> --for connect-ip` and the serve setting.** Without 1 an
-   enrolled client would get nothing, so shipping the CLI first would give an
-   enrolment that does nothing. The surface is as section 12 item 4 says: no
-   new verb, a flag value and a setting following the `wireguard` precedent
-   (`cli/src/wg.rs`, `cli/src/settings.rs`), which I read and have not yet
-   used.
-3. **The server side of the prototype reading `ClientEnrol`** instead of the
-   test control line.
+**Decision map** (one function per decision):
 
-### 16.4 Correction: the receive buffer accounts for nearly all of the loss
+| decision | the one function | guarded by |
+|---|---|---|
+| who counts as inside the mesh | `Engine::shares_mesh` / `Engine.shares_mesh` (model) | `CLIENT-IN`, `CLIENT-TARGET`, vector rows |
+| when a client's enrolment ends | `Engine::client_until` | `CLIENT-END`, `only_client_until_reads_the_client_enrolment` |
+| how long a grant to a client lasts | `Engine::subject_until` via `grant_end` | `CLIENT-END` (mutant `client-expiry-ignored`) |
+| what a client may be asked | the guard in `Engine::decide` | `CLIENT-VERB` (mutant `client-uses-files`) |
+| clients are in no selector | `Membership::members` (unchanged) | `CLIENT-ALL`, `no_selector_reads_a_client`, selector rows |
+| exit route rank | `Engine::route_prefix_rank` (unchanged rule) | `CLIENT-EXIT` rows (mutant `client-exit-below-rank2`) |
+| a client's signature counts for nothing | `signer_may` (unchanged) | `CLIENT-SIGN` (mutant `client-signs-device-object`) |
+| wire object to engine object | `convert_object` | `a_client_enrolment_is_the_engines_client_object_and_not_a_device_enrol` |
 
-Sections 14.6 and 16.3 said the server's UDP receive buffer
-(`RcvbufErrors`) explains 10 to 20 % of the lost datagrams and that the other
-80 to 90 % is at a point no counter covers. That was wrong, and the fault is
-in how I read the counter, not in the kernel.
+**Not built, and where it would sit (for the coordinator, code standards rule 5).**
 
-**Evidence 1: the kernel drop trace agrees with the counter.** The trace in
-`results/droptrace/` (system-wide `skb:kfree_skb`, only while the client
-runs, 10 s flood runs) has these `SOCKET_RCVBUFF` drops at
-`udp_queue_rcv_one_skb`: 2523 (0 ms CONNECT-IP), 3198 (0 ms quinn), 454 (20 ms
-CONNECT-IP), 123 (20 ms quinn). The server's namespace `RcvbufErrors` for the
-same four runs is 2523, 3198, 454 and 123, exactly. So the counter does not
-undercount the events. (The peer compared the 2523 of the 0 ms run with the
-3161 lost of the 20 ms run; the 0 ms run lost 21,489.) The other drop reasons
-in the trace (`QUEUE_PURGE`, `unix_stream_connect`, `ip6_rcv_core`,
-`NETFILTER_DROP`, `ip_rcv_finish_core`, other `NOT_SPECIFIED`) do not scale
-with the test: they are 60 to 585 per run in no pattern between modes or
-RTTs, so they are the host's. No drop with a UDP receive-path location other
-than the receive buffer appears.
+1. *The production CONNECT-IP server.* The prototype in `experiments/` is a
+   separate binary with its own rule store; the product needs the same thing
+   in the daemon. Proposal: a module in `crates/filament-peerloop/src/l3/`
+   (next to `gate.rs`, which already wraps `tunlion_access::filter`), whose
+   inputs are the engine's `route_prefix_rank`, `route_prefixes_on` and
+   `decide`, and the existing L3 TUN pump; the HTTP/3 and CONNECT-IP framing
+   in a new small crate or module, since `h3` and `h3-quinn` are new
+   dependencies of the daemon. A boundary test: this module calls the engine for
+   every decision and has no rule store of its own. It cannot be an extension of
+   an existing path: the daemon has no HTTP/3 server and no ALPN `h3`.
+2. *`add <name> --for connect-ip`.* Fits the existing `--for` resolver
+   (`resolve_for_kind`), `--out` for the credential file, and no new flag: it
+   generates the client's Ed25519 key and a self-signed certificate, writes
+   them to `--out` (as `add --for runner --out` writes a key file), and signs a
+   `ClientEnrol` with owner proof through the existing owner-proof flow. The
+   `until` is a bounded default.
+3. *The serve setting* (`connect-ip`, Bool, off, `GlobalOnly`, `daemon: true`,
+   after `wireguard` in `cli/src/settings.rs`). A setting nothing reads is dead
+   code, so it lands together with 1.
+4. *The prototype's own copy of "what may this client reach"*
+   (`experiments/.../gate.rs::advertised` and its rule store) stays until 1
+   exists; the bench should then call the engine. It is test-bench code, not
+   product code.
 
-**Evidence 2: one event is one send batch.** The sender uses UDP
-segmentation offload: one send call carries 5 to 9.5 datagrams. If the kernel
-drops the whole batch when the buffer is full, one counter increment stands for
-the whole batch:
-
-| run | lost datagrams | RcvbufErrors | lost per event | datagrams per send call |
-|---|---|---|---|---|
-| 0 ms CONNECT-IP | 21,489 | 2,523 | 8.5 | 9.5 |
-| 0 ms quinn | 27,690 | 3,198 | 8.7 | 9.5 |
-| 20 ms CONNECT-IP | 3,161 | 454 | 7.0 | 6.2 |
-| 20 ms quinn | 442 | 123 | 3.6 | 5.9 |
-
-The share the counter seemed to explain, 10 to 17 % in every earlier set, is
-about one over the batch size (1/9.5 = 10.5 %), and the larger shares (20 %,
-35 %, 57 %) came in runs with smaller batches.
-
-**Evidence 3: the test that could have refuted it.** Loopback, same binary,
-sender with segmentation offload off (one datagram per send call), 10 s flood:
-
-| | Mbit/s | datagrams missing | quinn lost | RcvbufErrors | share |
-|---|---|---|---|---|---|
-| CONNECT-IP, offload on | 1444 | 94,902 | 93,197 | 9,637 | 10 % |
-| CONNECT-IP, offload off | 769 | 31,642 | 31,642 | 31,795 | 100 % |
-| quinn, offload on | 1960 | 129,073 | 129,010 | 13,104 | 10 % |
-| quinn, offload off | 772 | 16,453 | 16,453 | 16,560 | 101 % |
-
-With one datagram per call the counter equals the loss. With batches it is a
-tenth of it. (Files in `results/gso-off-loopback/`; one run each, on a shared
-host.) The 0 ms and 20 ms namespace runs show the same ratio, so the veth
-adds no loss of its own.
-
-**So:** nearly all datagram loss on this rig is the receiver's UDP socket
-buffer overflowing, in whole send batches. Not located by this: whether the
-batch is dropped as one skb in the kernel's receive path or in some other way
-that counts once; the counters say one event per batch, nothing more. The
-earlier statements here that 80 to 90 % goes through an unnamed point, and the
-recommendation to hold the receive-buffer question until it is found, are
-withdrawn. A residual of about 5 % is not the buffer: 0 ms CONNECT-IP missed
-22,705 datagrams against 21,489 lost, probably quinn's own 1 MiB datagram
-queue (14.7).
-
-**Not yet tested:** that a larger receive buffer removes the loss. That needs
-`rmem_max` or `SO_RCVBUFFORCE`, which is a privileged change; and a smaller
-send batch (offload off) cuts the rate by a half on loopback, so it is not a
-remedy. Two cheaper remedies that need no privilege and no proof from me are
-untried: a receive loop that drains the socket faster (the single reader
-spends its time in decryption), and pacing the sender.
-
-**Pinned-bench rerun (`results/pinned-rerun/`)**, same method, rustls 0.23.46,
-medians of 3: 0 ms quinn stream 2893, quinn datagrams 1837, CONNECT-IP 1497
-Mbit/s; 20 ms stream 203, quinn datagrams 193, CONNECT-IP 218. The 0 ms
-CONNECT-IP figure is 18 % under bare datagrams, which contradicts 14.7. I do
-not take it as a finding: this rerun ran while I was building and running a
-Python model on the same host (niced, but the host has few cores), and the
-earlier set ran quiet. The 0 ms comparison needs a rerun on a quiet host before
-14.7 is kept or changed; until then 14.7 stands as the quieter measurement and
-this one is a caution.
+Items 1 to 3 touch the daemon, the owner-proof flow and the settings table:
+that is a larger step than the engine change and I did not start it.
