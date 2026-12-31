@@ -6,15 +6,15 @@
 //! - `join` and `devices rename` record their argv.
 //! The window must show the code it was given, say only what the result line
 //! says, end the command on Cancel code (no process left) and when the window
-//! goes, open Let someone in's code for a person only, and refuse what is not
-//! a pairing code before running anything.
+//! goes, make Let someone in's code for a person with the access and length
+//! picked, and refuse what is not a pairing code before running anything.
 //!
 //! One test in its own process: the testing platform is installed once.
 #![cfg(unix)]
 #[cfg(not(feature = "renders"))]
 compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tunlion_popover as pop;
@@ -183,20 +183,44 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     // The window's state goes with its last handle (the callbacks hold it).
     until("the add to end", || !alive(&pid));
 
-    // Let someone in > Show code: a person, never one of my devices, and
-    // the note that its access and length are not applied.
+    // Let someone in > Show code: a code for a person with exactly the
+    // access and length on screen, the CLI's default length first; the
+    // sentence shown is whole, and the sheet says what they get.
+    fake.arm("paired");
     let ui = window("C/sheet");
-    ui.invoke_connect_device();
     ui.set_make_kind(0);
+    assert_eq!((ui.get_sheet_what(), ui.get_sheet_len()), (0, 2));
+    let shown = ui.invoke_invite_line(ui.get_sheet_what(), ui.get_sheet_len(), ui.get_this_lower());
+    assert!(shown.contains("send files to this Mac for 1 day,") && !shown.contains("until"), "{shown}");
+    let lens: Vec<String> = (0..ui.get_sheet_lens().row_count()).map(|i| ui.get_sheet_lens().row_data(i).unwrap().label.to_string()).collect();
+    assert_eq!(lens, ["1 hour", "8 hours", "1 day", "1 week"]);
+    let whats: Vec<String> = (0..ui.get_sheet_whats().row_count()).map(|i| ui.get_sheet_whats().row_data(i).unwrap().to_string()).collect();
+    assert_eq!(whats, ["Send files", "Folders", "Shell"], "only what a code can give");
     ui.invoke_show_code();
-    assert_eq!(ui.get_sheet().as_str(), "make");
-    assert_eq!(ui.get_make_kind(), 1, "Let someone in opened a code for a device of mine");
-    assert!(ui.get_make_note().contains("not applied"), "{}", ui.get_make_note());
-    ui.invoke_long_code();
-    assert_eq!(ui.get_make_kind(), 1);
-    // Connect another device is the plain form again.
+    until("the result", || ui.get_sheet() == "mdone");
+    assert_eq!(fake.argv(), ["add --for person --allow transfer --expires 24h --via code --json"]);
+    assert_eq!(ui.get_make_kind(), 1, "Let someone in made a code for a device of mine");
+    assert_eq!(ui.get_make_line().as_str(), "They used the code. The other device is paired with this device. They can send files to this Mac for 1 day.");
+    // A shell for 1 hour is a shell for 1 hour.
+    fake.arm("wait");
+    let ui = window("C/sheet");
+    ui.set_sheet_what(2);
+    ui.set_sheet_len(0);
+    ui.invoke_show_code();
+    until("the code", || ui.get_sheet() == "mcode");
+    assert_eq!(fake.argv(), ["add --for person --allow shell --expires 1h --via code --json"]);
+    assert_eq!(ui.get_make_gets().as_str(), "open a shell on this Mac for 1 hour");
+    ui.invoke_cancel_code();
+    until("the cancel", || ui.get_sheet() == "mdone");
+    assert_eq!(ui.get_make_line().as_str(), "Code cancelled. Nobody can use it now.");
+    // Connect another device is the plain form again, and says nothing of
+    // an access it does not give.
     ui.invoke_connect_device();
-    assert_eq!((ui.get_make_kind(), ui.get_make_note().as_str()), (0, ""));
+    assert_eq!(ui.get_make_kind(), 0);
+    fake.arm("member");
+    ui.invoke_make_code(0, "phone".into());
+    until("the result", || ui.get_sheet() == "mdone");
+    assert_eq!(ui.get_make_line().as_str(), "They used the code. phone is one of your devices now.");
 
     // I have a code: only a pairing code runs, after `--`.
     fake.arm("member");

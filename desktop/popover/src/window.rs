@@ -19,7 +19,7 @@ mod access_ui;
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, HereRule, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -677,6 +677,8 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
 fn render_this(ui: &AppWindow, s: &State) {
     let own = s.view.as_ref().filter(|(n, _)| *n == s.me).map(|(_, v)| v);
     let lines = wm::here_lines(&s.devices, &s.here, own, s.now);
+    // Each line opens to its devices by name and the rules behind it.
+    let sources = |cap: &str| wm::here_sources(&s.devices, s.access.rules.as_deref(), &s.me, cap);
     ui.set_here_lines(list(
         lines
             .iter()
@@ -695,6 +697,9 @@ fn render_this(ui: &AppWindow, s: &State) {
                     // A never on this device is not readable yet (#964,
                     // step 4): every line is allowed.
                     allowed: true,
+                    holders: format!("Who: {}", sources(&l.cap).0.join(", ")).into(),
+                    rules: list(sources(&l.cap).1.into_iter().map(|(key, text)| HereRule { key: key.into(), text: text.into() }).collect()),
+                    rules_read: s.access.rules.is_some(),
                 }
             })
             .collect(),
@@ -836,8 +841,16 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
     ui.set_grant_busy(s.grant_busy);
     let paused = view.is_some_and(|v| v["outsiders_paused"].as_bool() == Some(true));
+    // Offline: when it was last seen, why if a failure is known, and one
+    // step to take.
+    let offline = off.then(|| wm::offline_facts(&d, &s.status, &s.here, s.running, person, s.now));
+    ui.set_offline_why(offline.as_ref().map(|f| f.why.clone()).unwrap_or_default().into());
+    ui.set_offline_known(offline.as_ref().is_some_and(|f| f.known));
+    ui.set_offline_next(offline.as_ref().map(|f| f.next.clone()).unwrap_or_default().into());
     ui.set_reach(
-        if person && !off {
+        if let Some(f) = &offline {
+            f.seen.clone()
+        } else if person && !off {
             match d.route.as_deref() {
                 Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
                 _ => format!("{} is reachable directly.", d.shown()),
@@ -1362,12 +1375,11 @@ fn open_sheet(c: &Ctx, sheet: &str, entry: &str) {
 }
 
 /// Open Make a code, for `kind` (0 a device of mine, 1 a person), with an
-/// empty name and `note` above the form ("" for none).
-fn open_make(c: &Ctx, kind: i32, note: &str) {
+/// empty name.
+fn open_make(c: &Ctx, kind: i32) {
     if let Some(ui) = c.ui.upgrade() {
         ui.set_make_kind(kind);
         ui.set_make_name("".into());
-        ui.set_make_note(note.into());
     }
     open_sheet(c, "make", "");
 }
@@ -1376,6 +1388,30 @@ fn open_make(c: &Ctx, kind: i32, note: &str) {
 /// its first line; then wait for its result. The CLI mints the words.
 fn make_code(c: &Ctx, kind: i32, name: String) {
     let Some(ui) = c.ui.upgrade() else { return };
+    let Some(argv) = wm::code_args(kind, &name) else {
+        if c.st.borrow().code.is_none() {
+            ui.set_make_tone(2);
+            ui.set_make_line("Use a plain name: letters and numbers, not starting with -.".into());
+            ui.set_sheet("mdone".into());
+        }
+        return;
+    };
+    ui.set_make_gets("".into());
+    run_code(c, argv, name);
+}
+
+/// Let someone in > Show code: the same code, made for a person with the
+/// access and length picked; the sheet says what they get.
+fn invite_code(c: &Ctx, what: i32, len: i32) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    ui.set_make_kind(1);
+    ui.set_make_gets(wm::invite_gets(what, len, &c.st.borrow().here).into());
+    run_code(c, wm::invite_args(what, len), String::new());
+}
+
+/// Run a code's `tunlion add ... --via code --json` (`argv`) for `name`.
+fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
+    let Some(ui) = c.ui.upgrade() else { return };
     if c.st.borrow().code.is_some() {
         return;
     }
@@ -1383,9 +1419,6 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
         ui.set_make_tone(tone);
         ui.set_make_line(line.into());
         ui.set_sheet("mdone".into());
-    };
-    let Some(argv) = wm::code_args(kind, &name) else {
-        return done(2, "Use a plain name: letters and numbers, not starting with -.".into());
     };
     let a: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut cmd = common::cli_command(&a);
@@ -1467,6 +1500,8 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                     k.stop();
                     drop(c2.st.borrow_mut().code.take());
                     let (tone, line) = wm::code_end(exit, result.as_ref(), cancelled, shown.get(), &ui.get_make_name());
+                    // Let someone in's code: what they got, as the code gave it.
+                    let line = wm::code_end_gets(tone, line, &ui.get_make_gets());
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet_code("".into());
@@ -2048,6 +2083,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     let c = Ctx { ui: ui.as_weak(), st: st.clone() };
     access_ui::wire(ui, &c);
     ui.set_asks(ModelRc::from(st.borrow().asks.clone()));
+    // Let someone in's choices, the CLI's default length picked.
+    ui.set_sheet_whats(list(wm::INVITE_WHATS.iter().map(|w| SharedString::from(w.0)).collect()));
+    ui.set_sheet_lens(list(wm::INVITE_LENGTHS.iter().map(|(l, _)| Choice { value: (*l).into(), label: (*l).into() }).collect()));
+    ui.set_sheet_len(wm::INVITE_DEFAULT_LENGTH as i32);
     {
         let c = c.clone();
         ui.on_select(move |sel| c.select(&sel));
@@ -2608,7 +2647,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_connect_device(move || open_make(&c, 0, ""));
+        ui.on_connect_device(move || open_make(&c, 0));
     }
     {
         let c = c.clone();
@@ -2685,15 +2724,15 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // Let someone in's codes (temporary access) are not made from the
-        // window yet (`add --allow` keeps its terminal). Show code opens Make
-        // a code for a person, never one of your devices, and says that the
-        // access and length picked are not applied.
-        let f = move || open_make(&c, 1, "A code from Let someone in pairs them with this device. What they can do and for how long are not applied yet.");
-        let f2 = f.clone();
-        ui.on_show_code(f);
-        ui.on_long_code(f2);
+        // Let someone in > Show code: a code for a person with exactly the
+        // access and the length picked (`add --for person --allow
+        // --expires --via code --json`).
+        ui.on_show_code(move || {
+            let Some(ui) = c.ui.upgrade() else { return };
+            invite_code(&c, ui.get_sheet_what(), ui.get_sheet_len());
+        });
     }
+    ui.on_invite_line(|what, len, here| wm::invite_sentence(what, len, &here).into());
     {
         let c = c.clone();
         // A code being made ends (the sheet then says "Code cancelled");
@@ -2915,7 +2954,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
     if link.as_deref().map(str::trim) == Some("code") {
-        open_make(&c, 0, "");
+        open_make(&c, 0);
     }
     // Polling: every 5 s while focused, every 30 s when not, none while
     // minimized; the pulse stops when unfocused.
@@ -3068,6 +3107,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/direct", false),
     ("A/still", false),
     ("A/offline", false),
+    ("A/offlinewhy", false),
+    ("A/offlinenever", false),
     ("A/jane", true),
     ("A/janeend", true),
     ("A/sam", false),
@@ -3075,6 +3116,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/sendwait", true),
     ("A/sendauto", true),
     ("A/this", false),
+    ("A/thiswhy", false),
     ("A/pinned", false),
     ("A/stopped", false),
     ("A/longnames", false),
@@ -3109,8 +3151,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/askno", false),
     ("C/sheet", false),
     ("C/shell", false),
-    ("C/code", true),
-    ("C/long", true),
+    ("C/code", false),
+    ("C/codedone", false),
     ("C/joined", true),
     ("C/ended", true),
     ("C/remote", true),
@@ -3214,6 +3256,24 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // Every device of mine may send files here ("your devices").
+        "thiswhy" => {
+            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten().filter(|d| d["tier"] == "FLEET") {
+                d["caps"] = serde_json::json!(["transfer"]);
+            }
+        }
+        // old-laptop offline: its last link refused, with the reason; or
+        // never seen from here and nothing known (pixel-6a on the owner's Mac).
+        "offlinewhy" => {
+            status["health"] = "serving".into();
+            status["refused"] = serde_json::json!([{"name": "old-laptop", "reason": "it did not run the link key exchange", "at": now - 3 * 86_400}]);
+        }
+        "offlinenever" => {
+            status["health"] = "serving".into();
+            if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).and_then(|d| d.iter_mut().find(|x| x["name"] == "old-laptop")) {
+                d["lastSeen"] = Value::Null;
+            }
+        }
         // Very long names and values: the sidebar, the page head and a path.
         "longnames" | "longvalue" => {
             if let Some(d) = devices.pointer_mut("/data/devices/0/name") {
@@ -3413,10 +3473,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 c.st.borrow_mut().check.insert("nas".into(), r);
             }
         }
-        "offline" => sel(&c, "old-laptop", true),
+        "offline" | "offlinewhy" | "offlinenever" => sel(&c, "old-laptop", true),
         "jane" | "janeend" => sel(&c, "jane", false),
         "sam" | "samend" => sel(&c, "sam", false),
         "this" | "join" => sel(&c, "this", false),
+        // Send files opened: the devices by name and the rule behind it.
+        "thiswhy" => {
+            sel(&c, "this", false);
+            ui.set_here_open("transfer".into());
+            let me = c.st.borrow().me.clone();
+            c.st.borrow_mut().access.rules = common::access::rules(&serde_json::json!({"ok": true, "rules": [
+                {"name": "4f1c", "kind": "grant", "verb": "files", "who": {"type": "all"}, "on": {"type": "all"}, "on_matches": [me], "state": "counts", "sentence": "@all may send files to @all"}
+            ]}));
+        }
         "pinned" => {
             sel(&c, "jane", false);
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
@@ -3575,8 +3644,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         .collect();
     // Only a preview offers other devices (their codes need owner proof).
     ui.set_sheet_devs(list(if preview { devs } else { devs.into_iter().take(1).collect() }));
-    ui.set_sheet_lens(list(["1 hour", "8 hours", "1 day", "1 week"].iter().map(|l| Choice { value: (*l).into(), label: (*l).into() }).collect()));
-    ui.set_sheet_untils(list(["15:35", "22:35", "tomorrow 14:35", "11 Dec"].iter().map(|s| SharedString::from(*s)).collect()));
     ui.set_sheet_code(v.pointer("/preview/code").and_then(Value::as_str).unwrap_or_default().into());
     ui.set_sheet_code_until("14:45".into());
     ui.set_sheet_live(preview);
@@ -3602,7 +3669,22 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_sheet("sheet".into());
             ui.set_sheet_what(2);
         }
-        "code" => ui.set_sheet("code".into()),
+        // Let someone in > Show code: the code, and what it gives.
+        "code" | "codedone" => {
+            ui.set_make_kind(1);
+            ui.set_make_name("".into());
+            let here = c.st.borrow().here.clone();
+            ui.set_make_gets(wm::invite_gets(0, wm::INVITE_DEFAULT_LENGTH as i32, &here).into());
+            if key == "code" {
+                ui.set_sheet("mcode".into());
+            } else {
+                let paired = serde_json::json!({"ok": true, "verb": "add", "label": "dana", "outcome": "paired"});
+                let (tone, line) = wm::code_end(Some(0), Some(&paired), false, true, "");
+                ui.set_make_tone(tone);
+                ui.set_make_line(wm::code_end_gets(tone, line, &ui.get_make_gets()).into());
+                ui.set_sheet("mdone".into());
+            }
+        }
         // Make a code (`add --via code --json`), live: the form, the CLI
         // working, the code it printed, and how it ended.
         "make" | "making" | "mcode" | "mdone" | "cancelled" => {
@@ -3628,10 +3710,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "rename" => {
             ui.set_entry("studio-mini".into());
             ui.set_sheet("rename".into());
-        }
-        "long" => {
-            ui.set_sheet("long".into());
-            ui.set_sheet_code(v.pointer("/preview/long_code").and_then(Value::as_str).unwrap_or_default().into());
         }
         "remote" | "rwait" | "rcode" => {
             ui.set_sheet(match key {

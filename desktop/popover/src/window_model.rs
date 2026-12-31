@@ -788,6 +788,59 @@ pub fn reach_sentence(d: &Device, here: &str, running: bool, paused: bool, now: 
     }
 }
 
+/// What this device knows of another that is offline, from what the CLI
+/// read (`devices --json`, `status --json`), never more.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Offline {
+    /// When it was last seen from here ("Last seen from this Mac Thu 10 Dec
+    /// 15:35 (3 days ago)."), or that it never was.
+    pub seen: String,
+    /// The reason is a known failure (a `why` that is not "not known").
+    pub known: bool,
+    pub why: String,
+    /// One short next step.
+    pub next: String,
+}
+
+/// Why `d` is offline, as far as this device knows: the first known
+/// failure, in order (tunlion stopped here, this device off the server, the
+/// link refused, its access here ended), else "not known" with the one
+/// step that tells. `person`: someone else's device. Pure.
+pub fn offline_facts(d: &Device, status: &Value, here: &str, running: bool, person: bool, now: u64) -> Offline {
+    let name = d.shown();
+    let here_l = if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() };
+    let seen = match d.last_seen {
+        Some(t) => format!("Last seen from {here_l} {} ({}).", when_words(t, now), ago(now.saturating_sub(t))),
+        None => format!("{name} hasn't been seen from {here_l}."),
+    };
+    let known = |why: String, next: String| Offline { seen: seen.clone(), known: true, why, next };
+    if !running {
+        return known(format!("tunlion isn't running on {here_l}, so it can't reach {name}."), "Start tunlion from its menu bar icon.".into());
+    }
+    if let Some(state) = status.pointer("/signaling/state").and_then(Value::as_str).filter(|s| *s != "connected") {
+        return known(
+            format!("{} is off the tunlion server ({}), so it can't find {name}.", crate::upper_first(&here_l), safe_text(state)),
+            format!("Check {here_l}'s internet connection."),
+        );
+    }
+    let refused = status["refused"].as_array().into_iter().flatten().find(|r| r["name"].as_str().is_some_and(|n| n == d.name || n == name));
+    if let Some(r) = refused {
+        let why = safe_text(r["reason"].as_str().unwrap_or_default()).trim_end_matches('.').to_string();
+        let at = r["at"].as_u64().filter(|t| *t > 0).map(|t| format!(" at {}", local(t, "%H:%M"))).unwrap_or_default();
+        let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+        return known(format!("{} refused its last link with {name}{at}{why}.", crate::upper_first(&here_l)), format!("Update tunlion on {name} and open it."));
+    }
+    if !d.state.is_empty() && d.state != "active" {
+        return known(format!("Its access here is {}, so {here_l} doesn't link to it.", safe_text(&d.state)), String::new());
+    }
+    Offline {
+        seen,
+        known: false,
+        why: format!("Why is not known: {here_l} has had no word from it."),
+        next: if person { format!("Ask them to open tunlion on {name}.") } else { format!("Open tunlion on {name}.") },
+    }
+}
+
 /// What Check now found, from `reach NAME --json` (None: it did not answer
 /// in time). (kind, line): 2 reached directly, 3 still via relay, 4 no
 /// answer.
@@ -1016,6 +1069,27 @@ pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u6
             Here { cap: c.to_string(), label: label(c).into(), who: names.join(", "), chips, nobody }
         })
         .collect()
+}
+
+/// Where one line of "Who can do what here" comes from: the devices that
+/// hold `cap` here now, each by name (what "your devices" stands for), and
+/// the rules (`rules --json`; None where the CLI has none) that grant it
+/// on `me` now, as (the rule's key, its sentence). A never-rule grants
+/// nothing, and a queued or ended rule does not count. Pure.
+pub fn here_sources(devs: &[Device], rules: Option<&[tunlion_desktop_common::access::Rule]>, me: &str, cap: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let holders = devs.iter().filter(|d| d.caps.iter().any(|x| x == cap)).map(Device::shown).collect();
+    let verb = match cap {
+        "transfer" => "files",
+        "mount" => "folders",
+        other => other,
+    };
+    let granting = rules
+        .into_iter()
+        .flatten()
+        .filter(|r| !r.never && r.state == "counts" && r.verb == verb && r.on_matches.iter().any(|d| d == me))
+        .map(|r| (r.name.clone(), tunlion_desktop_common::access::sentence(r)))
+        .collect();
+    (holders, granting)
 }
 
 /// The words for an ask's verb, in a sentence: "open a shell".
@@ -1802,6 +1876,61 @@ pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
     }
     argv.extend(["--via", "code", "--json"].map(String::from));
     Some(argv)
+}
+
+/// Let someone in: what a code lets the person do, in the dialog's order:
+/// (the control's label, the `--allow` value, the verb in a sentence, the
+/// word before the device). Only what a pairing grants (the CLI's
+/// `verb_of_request`: transfer, mount, shell); a service is not one of
+/// them, so the dialog does not offer it.
+pub const INVITE_WHATS: [(&str, &str, &str, &str); 3] = [
+    ("Send files", "transfer", "send files", "to"),
+    ("Folders", "mount", "open folders", "on"),
+    ("Shell", "shell", "open a shell", "on"),
+];
+
+/// Let someone in: how long their access lasts, as (label, `--expires`).
+/// A pairing's access counts from when the code is used (the CLI's
+/// `introduce_paired`).
+pub const INVITE_LENGTHS: [(&str, &str); 4] = [("1 hour", "1h"), ("8 hours", "8h"), ("1 day", "24h"), ("1 week", "7d")];
+
+/// The length picked first: 1 day, the CLI's own length for a person's
+/// pairing when `--expires` is not given (`OUTSIDER_PAIR_LIFETIME`).
+pub const INVITE_DEFAULT_LENGTH: usize = 2;
+
+/// The choices as the dialog holds them, each brought into range: a pick
+/// out of range is the first verb and the default length, never nothing.
+fn invite_pick(what: i32, len: i32) -> (&'static (&'static str, &'static str, &'static str, &'static str), &'static (&'static str, &'static str)) {
+    let w = usize::try_from(what).ok().and_then(|i| INVITE_WHATS.get(i)).unwrap_or(&INVITE_WHATS[0]);
+    let l = usize::try_from(len).ok().and_then(|i| INVITE_LENGTHS.get(i)).unwrap_or(&INVITE_LENGTHS[INVITE_DEFAULT_LENGTH]);
+    (w, l)
+}
+
+/// Let someone in > Show code: `tunlion add --for person --allow CAP
+/// --expires LEN --via code --json`, the code path that pairs a person with
+/// exactly that access for exactly that long. Pure.
+pub fn invite_args(what: i32, len: i32) -> Vec<String> {
+    let (w, l) = invite_pick(what, len);
+    ["add", "--for", "person", "--allow", w.1, "--expires", l.1, "--via", "code", "--json"].map(String::from).to_vec()
+}
+
+/// What they get, as a clause: "send files to this Mac for 1 day". Pure.
+pub fn invite_gets(what: i32, len: i32, here: &str) -> String {
+    let (w, l) = invite_pick(what, len);
+    let here = if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() };
+    format!("{} {} {here} for {}", w.2, w.3, l.0)
+}
+
+/// The dialog's sentence under its choices, always whole. Pure.
+pub fn invite_sentence(what: i32, len: i32, here: &str) -> String {
+    format!("Whoever uses this code can {}, counted from when they join. The code works once, for 10 minutes.", invite_gets(what, len, here))
+}
+
+/// How Let someone in's code ended: [`code_end`]'s line and, once they
+/// are in (tone 1), what they got (`gets`, [`invite_gets`]; "" for Make a
+/// code, which adds nothing). Pure.
+pub fn code_end_gets(tone: i32, line: String, gets: &str) -> String {
+    if tone == 1 && !gets.trim().is_empty() { format!("{line} They can {}.", gets.trim()) } else { line }
 }
 
 /// One stdout line of `add --json`.
@@ -2759,6 +2888,155 @@ mod tests {
         assert_eq!(code_args(0, "--out=x"), None, "never read as a flag");
         assert_eq!(code_args(1, "a\nb"), None);
         assert_eq!(code_args(1, &"x".repeat(65)), None);
+    }
+
+    /// "Your devices" opens to the devices it stands for, by name, and the
+    /// rules that grant the line on this device now: not a never, not a
+    /// queued or ended rule, not a rule on another device or another verb.
+    #[test]
+    fn a_here_line_names_its_devices_and_the_rules_behind_it() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "laptop", "tier": "FLEET", "caps": ["transfer", "shell"]},
+            {"name": "pixel-6a", "tier": "FLEET", "caps": ["transfer"]},
+            {"name": "jane", "tier": "PAIRED", "caps": ["mount"]}
+        ]}}));
+        let rules = tunlion_desktop_common::access::rules(&json!({"ok": true, "rules": [
+            {"name": "a1", "kind": "grant", "verb": "files", "who": {"type": "all"}, "on": {"type": "all"}, "on_matches": ["mac", "laptop"], "who_matches": ["laptop"], "state": "counts", "sentence": "@all may send files to @all"},
+            {"name": "a2", "kind": "never", "verb": "files", "who": {"type": "group", "name": "guests"}, "on": {"type": "all"}, "on_matches": ["mac"], "state": "counts"},
+            {"name": "a3", "kind": "grant", "verb": "files", "who": {"type": "device", "name": "x"}, "on": {"type": "device", "name": "mac"}, "on_matches": ["mac"], "state": "queued"},
+            {"name": "a4", "kind": "grant", "verb": "files", "who": {"type": "all"}, "on": {"type": "device", "name": "nas"}, "on_matches": ["nas"], "state": "counts"},
+            {"name": "a5", "kind": "grant", "verb": "shell", "who": {"type": "device", "name": "laptop"}, "on": {"type": "device", "name": "mac"}, "on_matches": ["mac"], "state": "counts"}
+        ]})).unwrap();
+        let (who, from) = here_sources(&d, Some(&rules), "mac", "transfer");
+        assert_eq!(who, ["laptop", "pixel-6a"]);
+        assert_eq!(from, [("a1".to_string(), "@all may send files to @all".to_string())]);
+        let (who, from) = here_sources(&d, Some(&rules), "mac", "shell");
+        assert_eq!(who, ["laptop"]);
+        assert_eq!(from.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["a5"]);
+        assert_eq!(here_sources(&d, Some(&rules), "mac", "mount"), (vec!["jane".to_string()], vec![]));
+        // No `rules` from this CLI: the names, and no rule invented.
+        assert_eq!(here_sources(&d, None, "mac", "transfer").1, vec![]);
+    }
+
+    /// An offline device's page says what this device knows: when it was
+    /// last seen (or that it never was), a known failure when the CLI
+    /// reported one (tunlion stopped here, off the server, a refused link,
+    /// its access ended), and otherwise that the reason is not known, with
+    /// one step to take. Nothing the CLI did not say.
+    #[test]
+    fn an_offline_device_says_what_is_known_and_what_to_do() {
+        let now = 1_000_000;
+        let dev = |extra: Value| {
+            let mut d = json!({"name": "pixel-6a", "tier": "FLEET", "online": false, "caps": []});
+            for (k, v) in extra.as_object().unwrap() {
+                d[k] = v.clone();
+            }
+            devices(&json!({"data": {"devices": [d]}})).remove(0)
+        };
+        let ok = json!({"signaling": {"state": "connected", "for_secs": 30}, "refused": []});
+        // Never seen, no failure known: says so, and the one step.
+        let f = offline_facts(&dev(json!({})), &ok, "This Mac", true, false, now);
+        assert_eq!(f.seen, "pixel-6a hasn't been seen from this Mac.");
+        assert!(!f.known);
+        assert_eq!(f.why, "Why is not known: this Mac has had no word from it.");
+        assert_eq!(f.next, "Open tunlion on pixel-6a.");
+        let f = offline_facts(&dev(json!({"tier": "PAIRED"})), &ok, "This Mac", true, true, now);
+        assert_eq!(f.next, "Ask them to open tunlion on pixel-6a.");
+        // Seen: when, in words and how long ago.
+        let f = offline_facts(&dev(json!({"lastSeen": now - 3 * 3600})), &ok, "This Mac", true, false, now);
+        assert!(f.seen.starts_with("Last seen from this Mac ") && f.seen.ends_with(" (3 hours ago)."), "{}", f.seen);
+        // Known failures, first one wins, each with its step.
+        let f = offline_facts(&dev(json!({})), &ok, "This Mac", false, false, now);
+        assert!(f.known && f.why.starts_with("tunlion isn't running on this Mac"), "{f:?}");
+        let off = json!({"signaling": {"state": "reconnecting", "for_secs": 30}, "refused": [{"name": "pixel-6a", "reason": "x", "at": 5}]});
+        let f = offline_facts(&dev(json!({})), &off, "This Mac", true, false, now);
+        assert!(f.known && f.why == "This Mac is off the tunlion server (reconnecting), so it can't find pixel-6a.", "{f:?}");
+        assert_eq!(f.next, "Check this Mac's internet connection.");
+        let refused = json!({"signaling": {"state": "connected"}, "refused": [{"name": "other", "reason": "no"}, {"name": "pixel-6a", "reason": "it did not run the link key exchange", "at": 0}]});
+        let f = offline_facts(&dev(json!({})), &refused, "This Mac", true, false, now);
+        assert_eq!(f.why, "This Mac refused its last link with pixel-6a: it did not run the link key exchange.");
+        assert_eq!(f.next, "Update tunlion on pixel-6a and open it.");
+        let f = offline_facts(&dev(json!({"state": "revoked"})), &ok, "This Mac", true, false, now);
+        assert!(f.known && f.why == "Its access here is revoked, so this Mac doesn't link to it." && f.next.is_empty(), "{f:?}");
+        // A status with no signaling word (an older daemon, or none read)
+        // claims no failure.
+        let f = offline_facts(&dev(json!({})), &json!({}), "This Mac", true, false, now);
+        assert!(!f.known, "{f:?}");
+        // Every line is whole.
+        for f in [offline_facts(&dev(json!({})), &ok, "", true, false, now), offline_facts(&dev(json!({})), &refused, "This Mac", true, false, now)] {
+            for l in [&f.seen, &f.why, &f.next].into_iter().filter(|l| !l.is_empty()) {
+                assert!(l.ends_with('.') && !l.contains("  ") && !l.contains(" ."), "{l}");
+            }
+        }
+    }
+
+    /// Let someone in: the code it makes carries exactly the access and the
+    /// length picked, on the CLI's pairing path for a person, for every pair
+    /// of choices; a pick out of range falls back to whole choices.
+    #[test]
+    fn let_someone_in_makes_the_invitation_it_shows() {
+        let tail = |cap: &str, len: &str| ["add", "--for", "person", "--allow", cap, "--expires", len, "--via", "code", "--json"].map(String::from).to_vec();
+        assert_eq!(invite_args(0, 2), tail("transfer", "24h"));
+        assert_eq!(invite_args(1, 0), tail("mount", "1h"));
+        assert_eq!(invite_args(2, 3), tail("shell", "7d"));
+        assert_eq!(invite_args(2, 1), tail("shell", "8h"));
+        for (w, (_, cap, _, _)) in INVITE_WHATS.iter().enumerate() {
+            for (l, (_, len)) in INVITE_LENGTHS.iter().enumerate() {
+                assert_eq!(invite_args(w as i32, l as i32), tail(cap, len));
+            }
+        }
+        // Every value is one the CLI's pairing takes: what a pairing grants,
+        // and a length its `code_pair_ttl` bounds (1 s to 30 days).
+        for (_, cap, _, _) in INVITE_WHATS {
+            assert!(matches!(cap, "transfer" | "mount" | "shell"), "{cap}");
+        }
+        for (_, len) in INVITE_LENGTHS {
+            let (n, unit) = len.split_at(len.len() - 1);
+            let secs = n.parse::<u64>().unwrap() * match unit { "h" => 3600, "d" => 86_400, _ => panic!("{len}") };
+            assert!(secs > 0 && secs <= 30 * 86_400, "{len}");
+        }
+        // The default is the CLI's own length for a person's pairing (24 h).
+        assert_eq!(INVITE_LENGTHS[INVITE_DEFAULT_LENGTH], ("1 day", "24h"));
+        assert_eq!(invite_args(-1, 9), tail("transfer", "24h"), "out of range: the first verb and the default length");
+    }
+
+    /// The sentence under the choices is whole for every pair of choices
+    /// (no "until .", no doubled space, no empty slot), names the access and
+    /// the length picked, and stays whole for a pick out of range.
+    #[test]
+    fn let_someone_in_says_a_whole_sentence_for_every_choice() {
+        let mut picks: Vec<(i32, i32)> = vec![(-1, -1), (3, 0), (0, 4), (99, 99)];
+        for w in 0..INVITE_WHATS.len() as i32 {
+            for l in 0..INVITE_LENGTHS.len() as i32 {
+                picks.push((w, l));
+            }
+        }
+        for here in ["This Mac", "", "work-pc"] {
+            for (w, l) in &picks {
+                let s = invite_sentence(*w, *l, here);
+                assert!(!s.contains("  ") && !s.contains(" .") && !s.contains(" ,") && !s.contains("until"), "{s}");
+                assert!(s.starts_with("Whoever uses this code can ") && s.ends_with('.'), "{s}");
+                let (verb, len) = invite_pick(*w, *l);
+                assert!(s.contains(&format!("{} {} ", verb.2, verb.3)) && s.contains(&format!(" for {},", len.0)), "{s}");
+            }
+        }
+        assert_eq!(
+            invite_sentence(0, 2, "This Mac"),
+            "Whoever uses this code can send files to this Mac for 1 day, counted from when they join. The code works once, for 10 minutes."
+        );
+        assert_eq!(invite_gets(2, 0, "This Mac"), "open a shell on this Mac for 1 hour");
+        assert_eq!(invite_gets(1, 3, ""), "open folders on this device for 1 week");
+        // Once they are in, the line says what they got; not before, and
+        // not for Make a code.
+        let paired = json!({"ok": true, "verb": "add", "label": "dana", "outcome": "paired"});
+        let (tone, line) = code_end(Some(0), Some(&paired), false, true, "");
+        assert_eq!(
+            code_end_gets(tone, line.clone(), &invite_gets(0, 2, "This Mac")),
+            "They used the code. dana is paired with this device. They can send files to this Mac for 1 day."
+        );
+        assert_eq!(code_end_gets(tone, line.clone(), ""), line);
+        let (tone, line) = code_end(None, None, true, true, "");
+        assert_eq!(code_end_gets(tone, line.clone(), "send files to this Mac for 1 day"), line);
     }
 
     #[test]

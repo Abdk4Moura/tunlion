@@ -65,6 +65,13 @@ export struct WhoPart {
     chip: string,
 }
 
+// A rule that grants a line of "Who can do what here": its key (what Show
+// the rule opens) and its sentence.
+export struct HereRule {
+    key: string,
+    text: string,
+}
+
 // One line of "Who can do what here".
 export struct HereRow {
     cap: string,
@@ -72,6 +79,12 @@ export struct HereRow {
     who: [WhoPart],
     nobody: string,
     allowed: bool,
+    // Opened: every device that holds it, by name, and the rules that
+    // grant it here ([] none, or no `rules` from this CLI).
+    holders: string,
+    rules: [HereRule],
+    // Rules are read: "no rule" can be said.
+    rules-read: bool,
 }
 
 export struct FleetRow {
@@ -1260,6 +1273,10 @@ export component AppWindow inherits Window {
     // A grant change is under way: the buttons wait.
     in property <bool> grant-busy;
     in property <string> reach;
+    // Offline: why, if a failure is known ("" online), and one step.
+    in property <string> offline-why;
+    in property <bool> offline-known;
+    in property <string> offline-next;
     // 0 idle, 1 checking, 2 reached directly, 3 still via relay, 4 no answer.
     in property <int> check;
     in property <string> check-text;
@@ -1293,6 +1310,8 @@ export component AppWindow inherits Window {
 
     // This Mac.
     in property <[HereRow]> here-lines;
+    // The "Who can do what here" line opened, by its cap ("" none).
+    in-out property <string> here-open;
     // The Allowed here switches change something (step 4, #964).
     in property <bool> allowed-live;
     in property <[Fact]> here-recent;
@@ -1344,14 +1363,15 @@ export component AppWindow inherits Window {
     // The key whose change is with the CLI.
     in property <string> busy-key;
 
-    // Let someone in: "", "sheet", "code", "long", "rwait".
+    // Let someone in: "", "sheet", "code", "rwait".
     in-out property <string> sheet;
     in-out property <int> sheet-what;
     in-out property <int> sheet-dev;
     in-out property <int> sheet-len;
     in property <[Choice]> sheet-devs;
     in property <[Choice]> sheet-lens;
-    in property <[string]> sheet-untils;
+    // What a code can let them do (the dialog's labels).
+    in property <[string]> sheet-whats;
     in property <string> sheet-code;
     in property <string> sheet-code-until;
     // The device that made the code, when it is not this one.
@@ -1392,7 +1412,8 @@ export component AppWindow inherits Window {
     in-out property <string> make-name;
     // A line above the form, and the form locked to a person (Show code
     // from Let someone in); "" for the plain Make a code.
-    in property <string> make-note;
+    // Let someone in's code: what they get ("" for Make a code).
+    in property <string> make-gets;
     // How the code ended: its line, and 1 done, 2 not done, 3 cancelled.
     in property <string> make-line;
     in property <int> make-tone;
@@ -1461,7 +1482,8 @@ export component AppWindow inherits Window {
     callback toast-press();
     callback toast-close();
     callback show-code();
-    callback long-code();
+    // Let someone in's sentence for the choices (what, length, this device).
+    pure callback invite-line(int, int, string) -> string;
     callback cancel-code();
     callback make-code(int, string);
     callback join-code(string);
@@ -1493,8 +1515,7 @@ export component AppWindow inherits Window {
     property <string> name-draft: set-name;
     property <string> stun-draft;
     property <bool> is-device: sel != "requests" && sel != "rules" && sel != "groups" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings" && !is-group;
-    property <[string]> what-words: ["ask to send files", "open folders", "open a shell", "connect to a service"];
-    property <[string]> what-labels: ["Send files", "Folders", "Shell", "A service…"];
+    property <[string]> what-words: ["send files", "open folders", "open a shell"];
 
     keys := FocusScope {
         // Every key in the window passes here first: is the keyboard in use.
@@ -2026,70 +2047,121 @@ export component AppWindow inherits Window {
                                     spoken: "Who can do what here";
                                 }
                                 Rule { }
-                                for l in root.here-lines: Rectangle {
+                                for l in root.here-lines: hr := Rectangle {
                                     min-height: 40px;
                                     accessible-role: none;
-                                    HorizontalLayout {
-                                        padding-top: Space.s4;
-                                        padding-bottom: Space.s4;
-                                        spacing: 10px;
-                                        Text {
-                                            text: l.label;
-                                            width: 150px;
-                                            font-weight: 500;
-                                            color: Theme.ink;
-                                            vertical-alignment: center;
-                                        }
-                                        if !l.allowed: Text {
-                                            text: "Off on " + root.this-lower + ": nobody, whatever the rules say.";
-                                            color: Theme.sub;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            wrap: word-wrap;
-                                        }
-                                        if l.allowed && l.who.length == 0: Text {
-                                            text: l.nobody;
-                                            color: Theme.sub;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            wrap: word-wrap;
-                                        }
-                                        if l.allowed && l.who.length > 0: HorizontalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 0px;
-                                            for w[i] in l.who: HorizontalLayout {
-                                                spacing: Space.s4;
-                                                Text {
-                                                    text: (i > 0 ? ", " : "") + w.name;
-                                                    color: Theme.ink;
-                                                    vertical-alignment: center;
+                                    property <bool> opened: root.here-open == l.cap && l.who.length > 0;
+                                    VerticalLayout {
+                                        padding-bottom: hr.opened ? Space.s8 : 0px;
+                                        HorizontalLayout {
+                                            min-height: 40px;
+                                            padding-top: Space.s4;
+                                            padding-bottom: Space.s4;
+                                            spacing: 10px;
+                                            Text {
+                                                text: l.label;
+                                                width: 150px;
+                                                font-weight: 500;
+                                                color: Theme.ink;
+                                                vertical-alignment: center;
+                                            }
+                                            if !l.allowed: Text {
+                                                text: "Off on " + root.this-lower + ": nobody, whatever the rules say.";
+                                                color: Theme.sub;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                wrap: word-wrap;
+                                            }
+                                            if l.allowed && l.who.length == 0: Text {
+                                                text: l.nobody;
+                                                color: Theme.sub;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                wrap: word-wrap;
+                                            }
+                                            if l.allowed && l.who.length > 0: HorizontalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 0px;
+                                                for w[i] in l.who: HorizontalLayout {
+                                                    spacing: Space.s4;
+                                                    Text {
+                                                        text: (i > 0 ? ", " : "") + w.name;
+                                                        color: Theme.ink;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if w.chip != "": VerticalLayout {
+                                                        alignment: center;
+                                                        Chip {
+                                                            text: "until " + w.chip;
+                                                        }
+                                                    }
                                                 }
-                                                if w.chip != "": VerticalLayout {
-                                                    alignment: center;
-                                                    Chip {
-                                                        text: "until " + w.chip;
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                }
+                                            }
+                                            // The switch is `tunlion never`; it shows only once a
+                                            // read says its state truthfully (no CLI read does yet).
+                                            if root.allowed-live: Text {
+                                                text: "Allowed here";
+                                                font-size: TypeSize.small;
+                                                color: Theme.sub;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.allowed-live: VerticalLayout {
+                                                alignment: center;
+                                                Toggle {
+                                                    checked: l.allowed;
+                                                    spoken: l.label + ": allowed here";
+                                                    toggled(v) => {
+                                                        root.allow-here(l.cap, v);
                                                     }
                                                 }
                                             }
-                                            Rectangle {
-                                                horizontal-stretch: 1;
+                                            // Open: who by name, and the rules behind it.
+                                            if l.allowed && l.who.length > 0: VerticalLayout {
+                                                alignment: center;
+                                                Button {
+                                                    kind: ButtonKind.quiet;
+                                                    icon: hr.opened ? Icons.chev-down : Icons.chev-right;
+                                                    text: hr.opened ? "Hide" : "Who and why";
+                                                    spoken: (hr.opened ? "Hide who and why for " : "Show who and why for ") + l.label;
+                                                    clicked => {
+                                                        root.here-open = hr.opened ? "" : l.cap;
+                                                    }
+                                                }
                                             }
                                         }
-                                        // The switch is `tunlion never`; it shows only once a
-                                        // read says its state truthfully (no CLI read does yet).
-                                        if root.allowed-live: Text {
-                                            text: "Allowed here";
-                                            font-size: TypeSize.small;
-                                            color: Theme.sub;
-                                            vertical-alignment: center;
-                                        }
-                                        if root.allowed-live: VerticalLayout {
-                                            alignment: center;
-                                            Toggle {
-                                                checked: l.allowed;
-                                                spoken: l.label + ": allowed here";
-                                                toggled(v) => {
-                                                    root.allow-here(l.cap, v);
+                                        if hr.opened: HorizontalLayout {
+                                            padding-left: 160px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: Space.s2;
+                                                Text {
+                                                    text: l.holders;
+                                                    font-size: TypeSize.small;
+                                                    color: Theme.ink;
+                                                    wrap: word-wrap;
+                                                }
+                                                for r in l.rules: HorizontalLayout {
+                                                    Button {
+                                                        kind: ButtonKind.quiet;
+                                                        height: 18px;
+                                                        text: "From rule: " + r.text;
+                                                        spoken: "Show the rule: " + r.text;
+                                                        clicked => {
+                                                            Access.show-rule(r.key);
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
+                                                if l.rules.length == 0 && l.rules-read: Text {
+                                                    text: "No rule grants it here. tunlion grants lists the other grants.";
+                                                    font-size: TypeSize.small;
+                                                    color: Theme.sub;
+                                                    wrap: word-wrap;
                                                 }
                                             }
                                         }
@@ -2713,6 +2785,22 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             root.check-now();
                                         }
+                                    }
+                                }
+                                if root.device.online != 1 && root.offline-why != "": VerticalLayout {
+                                    padding-top: 6px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.offline-why;
+                                        font-size: TypeSize.small;
+                                        color: root.offline-known ? Theme.warn-text : Theme.sub;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.offline-next != "": Text {
+                                        text: "Next: " + root.offline-next;
+                                        font-size: TypeSize.small;
+                                        color: Theme.ink;
+                                        wrap: word-wrap;
                                     }
                                 }
                                 if root.check != 0: HorizontalLayout {
@@ -3585,7 +3673,7 @@ export component AppWindow inherits Window {
                     spacing: Space.s12;
                     property <bool> remote: root.sheet-dev > 0;
                     property <string> on-name: root.sheet-dev > 0 && root.sheet-dev < root.sheet-devs.length ? root.sheet-devs[root.sheet-dev].value : root.this-lower;
-                    property <string> until: root.sheet-len < root.sheet-untils.length ? root.sheet-untils[root.sheet-len] : "";
+                    property <string> len: root.sheet-len >= 0 && root.sheet-len < root.sheet-lens.length ? root.sheet-lens[root.sheet-len].label : "";
                     property <string> what: root.what-words[root.sheet-what];
                     property <bool> made: root.sheet == "make" || root.sheet == "making" || root.sheet == "mdone";
                     property <string> title: root.sheet == "connect" ? "Connect a device or share access"
@@ -3834,13 +3922,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.sheet == "make" && root.make-note != "": Text {
-                        text: root.make-note;
-                        font-size: TypeSize.small;
-                        color: Theme.warn;
-                        wrap: word-wrap;
-                    }
-                    if root.sheet == "make" && root.make-note == "": VerticalLayout {
+                    if root.sheet == "make": VerticalLayout {
                         spacing: 6px;
                         Text {
                             text: "Who is it for".to-uppercase();
@@ -3988,12 +4070,6 @@ export component AppWindow inherits Window {
                         font-weight: 650;
                         color: Theme.ink;
                     }
-                    if root.sheet == "long": Text {
-                        text: "Long code to send later";
-                        font-size: TypeSize.title;
-                        font-weight: 650;
-                        color: Theme.ink;
-                    }
                     if root.sheet == "sheet": Text {
                         text: "They use tunlion.autumated.com or the tl command. They need no account.";
                         font-size: TypeSize.small;
@@ -4018,7 +4094,7 @@ export component AppWindow inherits Window {
                                 wseg := HorizontalLayout {
                                     padding: 2px;
                                     spacing: 2px;
-                                    for w[i] in root.what-labels: Rectangle {
+                                    for w[i] in root.sheet-whats: Rectangle {
                                         height: 26px;
                                         width: wt.preferred-width + 20px;
                                         border-radius: Radius.small;
@@ -4086,27 +4162,19 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: 6px;
                             Text {
-                                text: "UNTIL";
+                                text: "FOR HOW LONG";
                                 font-size: TypeSize.label;
                                 font-weight: 600;
                                 color: Theme.sub;
                             }
-                            HorizontalLayout {
-                                spacing: Space.s8;
-                                SelectField {
-                                    width: 110px;
-                                    choices: root.sheet-lens;
-                                    picked: root.sheet-len;
-                                    spoken: "Until";
-                                    open <=> root.choosing-len;
-                                    pick(i) => {
-                                        root.sheet-len = i;
-                                    }
-                                }
-                                Text {
-                                    text: "until " + body.until;
-                                    color: Theme.sub;
-                                    vertical-alignment: center;
+                            SelectField {
+                                width: 110px;
+                                choices: root.sheet-lens;
+                                picked: root.sheet-len;
+                                spoken: "For how long";
+                                open <=> root.choosing-len;
+                                pick(i) => {
+                                    root.sheet-len = i;
                                 }
                             }
                             if root.choosing-len: SelectList {
@@ -4157,8 +4225,8 @@ export component AppWindow inherits Window {
                             width: parent.width - 2 * Space.s12;
                             height: self.preferred-height;
                             text: body.remote
-                                ? (root.sheet-live ? body.on-name + " makes this code. Confirm with " + Words.proof + " and " + root.this-lower + " asks " + body.on-name + "; the code shows here when " + body.on-name + " has made it. Whoever uses it can " + body.what + " on " + body.on-name + " until " + body.until + "." : body.on-name + " makes codes for itself. Asking " + body.on-name + " for one from this window is not available yet: make the code on " + body.on-name + ".")
-                                : (root.sheet-live ? "" : "When codes come to this window: ") + "Whoever uses this code can " + body.what + (root.sheet-what == 0 ? " to " : " on ") + root.this-lower + " until " + body.until + ". The code works once, for 10 minutes.";
+                                ? (root.sheet-live ? body.on-name + " makes this code. Confirm with " + Words.proof + " and " + root.this-lower + " asks " + body.on-name + "; the code shows here when " + body.on-name + " has made it. Whoever uses it can " + body.what + " on " + body.on-name + " for " + body.len + "." : body.on-name + " makes codes for itself. Asking " + body.on-name + " for one from this window is not available yet: make the code on " + body.on-name + ".")
+                                : root.invite-line(root.sheet-what, root.sheet-len, root.this-lower);
                             color: Theme.ink;
                             wrap: word-wrap;
                             vertical-alignment: center;
@@ -4172,12 +4240,6 @@ export component AppWindow inherits Window {
                         act => {
                             root.copy("tl pair --long-code --for 1h");
                         }
-                    }
-                    if root.sheet == "sheet" && !root.sheet-live && !body.remote: Text {
-                        text: "These codes are not made from this window yet: Show code pairs them with " + root.this-lower + " as a person, without this access and length.";
-                        font-size: TypeSize.small;
-                        color: Theme.sub;
-                        wrap: word-wrap;
                     }
                     if root.sheet == "rwait": Rectangle {
                         border-width: 1px;
@@ -4212,7 +4274,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.sheet == "rwait": Text {
-                        text: "Asked for: " + body.what + " on " + body.on-name + ", until " + body.until + ", by whoever uses the code.";
+                        text: "Asked for: " + body.what + " on " + body.on-name + ", for " + body.len + ", by whoever uses the code.";
                         font-size: TypeSize.small;
                         color: Theme.sub;
                         wrap: word-wrap;
@@ -4241,14 +4303,6 @@ export component AppWindow inherits Window {
                         color: Theme.ink;
                         accessible-role: AccessibleRole.text;
                         accessible-label: "The code: " + root.sheet-code;
-                    }
-                    if root.sheet == "long": Text {
-                        text: root.sheet-code;
-                        font-family: Words.mono;
-                        font-size: TypeSize.title;
-                        font-weight: 600;
-                        color: Theme.ink;
-                        wrap: word-wrap;
                     }
                     // Two lines, as the mockup: on one line the `tl join`
                     // chip ran past the sheet's right edge.
@@ -4351,12 +4405,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.sheet == "long": Text {
-                        text: "Send it in a message. It works once, within 24 hours. Their access lasts " + root.sheet-lens[root.sheet-len].label + " from when they join.";
-                        color: Theme.ink;
-                        wrap: word-wrap;
-                    }
-                    if root.sheet == "code" || root.sheet == "long" || root.sheet == "mcode": HorizontalLayout {
+                    if root.sheet == "code" || root.sheet == "mcode": HorizontalLayout {
                         spacing: Space.s8;
                         Button {
                             text: "Copy link";
@@ -4442,16 +4491,17 @@ export component AppWindow inherits Window {
                         font-size: TypeSize.small;
                         color: Theme.sub;
                     }
-                    if root.sheet == "code": Text {
-                        text: "They get: " + body.what + " on " + body.on-name + ", until " + body.until + ".";
+                    // Let someone in's code: exactly what it gives.
+                    if (root.sheet == "mcode" || root.sheet == "making") && root.make-gets != "": Text {
+                        text: "They get: " + root.make-gets + ", counted from when they join.";
                         font-size: TypeSize.small;
-                        color: Theme.sub;
-                    }
-                    if root.sheet == "long": Text {
-                        text: "They get: " + body.what + (root.sheet-what == 0 ? " to " : " on ") + root.this-lower + ". The code shows under Fleet until it is used or ends.";
-                        font-size: TypeSize.small;
-                        color: Theme.sub;
+                        color: Theme.ink;
                         wrap: word-wrap;
+                    }
+                    if root.sheet == "code": Text {
+                        text: "They get: " + body.what + " on " + body.on-name + ", for " + body.len + ".";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
                     }
                     HorizontalLayout {
                         padding-top: Space.s4;
@@ -4474,7 +4524,7 @@ export component AppWindow inherits Window {
                                 root.cancel-code();
                             }
                         }
-                        if root.sheet == "code" || root.sheet == "long": Button {
+                        if root.sheet == "code": Button {
                             text: "Cancel code";
                             clicked => {
                                 root.cancel-code();
@@ -4482,12 +4532,6 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             horizontal-stretch: 1;
-                        }
-                        if root.sheet == "sheet" && !body.remote: Button {
-                            text: "Long code to send later";
-                            clicked => {
-                                root.long-code();
-                            }
                         }
                         if root.sheet == "sheet" && !body.remote: Button {
                             text: "Show code";
@@ -4514,7 +4558,7 @@ export component AppWindow inherits Window {
                                 root.sheet = "";
                             }
                         }
-                        if root.sheet == "code" || root.sheet == "long" || root.sheet == "mdone": Button {
+                        if root.sheet == "code" || root.sheet == "mdone": Button {
                             text: "Done";
                             is-default: true;
                             clicked => {

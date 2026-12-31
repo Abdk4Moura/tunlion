@@ -259,7 +259,9 @@ fn requests_answer_only_on_accept_and_never_on_return() {
         let ui = pop::AppWindow::new().unwrap();
         pop::window::fixture(&ui, state, true).unwrap();
         show(&ui);
-        let sheet = by(&ui, "Let someone in", AccessibleRole::Groupbox).expect("the sheet");
+        // Let someone in's own code is the code sheet Make a code shows.
+        let title = if state == "C/code" { "Give them this code" } else { "Let someone in" };
+        let sheet = by(&ui, title, AccessibleRole::Groupbox).expect("the sheet");
         let right = sheet.absolute_position().x + sheet.size().width;
         let code = ui.get_sheet_code();
         for chip in [code.to_string(), format!("tl join {code}")] {
