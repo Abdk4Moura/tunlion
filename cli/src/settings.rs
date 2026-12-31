@@ -170,24 +170,22 @@ pub fn registry() -> &'static [Setting] {
             daemon: false,
             help: "Allow-list (closed set): only these interfaces or subnets are eligible. Complements avoid; setting either replaces the membership config.",
         },
-        // Subnet routing. The router says what it can reach; nothing on the
-        // receiving side is a setting. A prefix is a claim no key proves, so
-        // what makes a device install it is the owner's signed grant
-        // (`tunlion grant phone route:192.168.1.0/24 --on studio`), decided in
-        // filament_peerloop::mesh::route. There is no `accept-routes`: the
-        // grant names this device, the prefix and the router, which says more
-        // than any per-device switch could, and the same owner key that could
-        // abuse a route grant already holds every other grant.
+        // Subnet routes and exit nodes are the owner's grants, signed from
+        // any device (`tunlion grant phone route:192.168.1.0/24 --on studio`):
+        // the router serves what a grant names it for and it is on
+        // (filament_peerloop::mesh::route::served_prefixes), the receiver
+        // installs what a grant gives it (decide_route). No setting adds a
+        // route. Which granted exit node a device uses is its own choice.
         Setting {
-            key: "advertise-routes",
-            aliases: &["advertise"],
-            store: "advertise-routes",
-            kind: Kind::List,
-            default: "",
+            key: "exit-node",
+            aliases: &["exit"],
+            store: "exit-node",
+            kind: Kind::Str,
+            default: "granted",
             scope: ScopeKind::GlobalOnly,
             env: None,
-            daemon: true,
-            help: "CIDRs this machine can reach and offers to carry for peers (a subnet router). A device uses one only once the owner grants it a route through this device (tunlion grant, verb route:CIDR).",
+            daemon: false,
+            help: "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",
         },
         Setting {
             key: "route-snat",
@@ -825,18 +823,8 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
         Kind::List if s.key == "network.transports" => validate_transports(raw),
         Kind::List if s.key == "stun" => validate_stun(raw),
         Kind::List => {
-            if s.key == "advertise-routes" {
-                for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-                    if !is_cidr(item) {
-                        bail!("'{item}' is not a CIDR; advertise-routes takes prefixes like 192.168.1.0/24");
-                    }
-                }
-            }
-            // An EMPTY list is how a list setting is cleared, and clearing is
-            // not an edge case: `advertise-routes ''` is how a subnet router or
-            // exit node WITHDRAWS what it offers. Refusing it meant a node could
-            // start carrying traffic for its peers and had no way to stop short
-            // of editing config by hand.
+            // An EMPTY list is how a list setting is cleared (`set avoid ''`),
+            // not an error.
             Ok(raw.to_string())
         }
     }
@@ -1877,16 +1865,12 @@ mod explicit_only_store_tests {
 #[cfg(test)]
 mod tests {
 
-    /// Clearing a list is how a node WITHDRAWS what it offers. `set
-    /// advertise-routes ''` is the documented way to stop being a subnet router
-    /// or exit node, and it used to fail with "needs a comma-separated list",
-    /// so a node could start carrying its peers' traffic and had no supported
-    /// way to stop.
+    /// Clearing a list is a change, not a failure: `set avoid ''` empties it.
     #[test]
     fn an_empty_list_clears_the_setting_rather_than_failing() {
-        let spec = lookup("advertise-routes").expect("advertise-routes is a registered key");
+        let spec = lookup("avoid").expect("avoid is a registered key");
         assert_eq!(canonicalize(spec, "").ok().as_deref(), Some(""));
-        assert_eq!(canonicalize(spec, "10.0.0.0/8").ok().as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(canonicalize(spec, "eth0").ok().as_deref(), Some("eth0"));
     }
     use super::*;
 

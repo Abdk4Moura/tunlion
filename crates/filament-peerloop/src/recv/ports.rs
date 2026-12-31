@@ -468,7 +468,8 @@ pub trait RecvDaemon: Send + Sync {
         peer_wg_port: u16,
         psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> anyhow::Result<()>;
-    /// Enable/refresh subnet forwarding for the advertised prefixes.
+    /// Forward exactly these prefixes for peers, replacing what was forwarded
+    /// before; an empty list forwards none.
     fn subnet_enable(
         &mut self,
         ifname: &str,

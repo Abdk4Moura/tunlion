@@ -159,17 +159,17 @@ pub use crate::mesh::L3Mode;
 /// The pure mesh naming rules, re-exported for callers of this module.
 pub use crate::mesh::sanitize_host;
 
+pub use crate::mesh::route::{Exits, Served};
+
 /// Host facts the L3 data plane needs but does not own.
 ///
 /// The library supplies honest defaults so `L3::start(cidr, mtu, identity,
 /// mode)` works for an embedder with no config directory. A full daemon passes
-/// its own values through [`L3::start_with`]: the prefixes to advertise, the
+/// its own values through [`L3::start_with`]: the
 /// signaling addresses to carve out of an exit route, one terminal sink, and
 /// the PERSISTED announce-sequence counter (an in-process counter restarts at
 /// zero and locks a restarted peer out; the CLI supplies its file-backed one).
 pub struct L3Options {
-    /// Prefixes this node offers to carry, carried in its signed announce.
-    pub advertised_prefixes: Vec<String>,
     /// Signaling-server addresses kept out of an accepted exit route.
     pub signaling_addrs: Vec<IpAddr>,
     /// Where operator-facing and debug lines go. Silent by default.
@@ -193,7 +193,6 @@ impl Default for L3Options {
     fn default() -> Self {
         let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self {
-            advertised_prefixes: Vec::new(),
             signaling_addrs: Vec::new(),
             log: Arc::new(NoLog),
             next_seq: Arc::new(move || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -207,7 +206,6 @@ impl Default for L3Options {
 impl std::fmt::Debug for L3Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("L3Options")
-            .field("advertised_prefixes", &self.advertised_prefixes)
             .field("signaling_addrs", &self.signaling_addrs)
             .finish_non_exhaustive()
     }
@@ -573,8 +571,16 @@ pub struct L3 {
     netstack: Option<Arc<NetstackTun>>,
     /// Where this endpoint's lines go (silent for a library embedder).
     log: Arc<dyn LogSink>,
-    /// Prefixes carried in this node's signed announce (host-configured).
-    advertised: Vec<String>,
+    /// What this node's signed announce carries about routing: the prefixes
+    /// it serves and its facts (`set_served`, from the daemon's serve
+    /// decision, `mesh::route::served_prefixes`).
+    served: std::sync::RwLock<Served>,
+    /// Every peer's prefixes as the route decision accepted them, before the
+    /// exit choice: what the route table is built from (`apply_granted`).
+    granted: Mutex<HashMap<String, (Arc<dyn Transport>, Vec<(IpAddr, u8)>)>>,
+    /// The `exit-node` setting, and the exits it leaves (`exits`).
+    exit_pref: std::sync::Mutex<crate::mesh::route::ExitPref>,
+    exits: std::sync::Mutex<Exits>,
     /// Signaling addresses carved out of an accepted default route.
     signaling: Vec<IpAddr>,
     /// Persisted next-sequence provider (host-configured).
@@ -682,7 +688,7 @@ impl L3 {
         mode: L3Mode,
         opts: L3Options,
     ) -> Result<Arc<L3>> {
-        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache, upstream_dns } = opts;
+        let L3Options { signaling_addrs, log, next_seq, access, names_cache, upstream_dns } = opts;
         cidr.split('/')
             .next()
             .and_then(|a| a.parse::<IpAddr>().ok())
@@ -797,7 +803,10 @@ impl L3 {
             names: Mutex::new(HashMap::new()),
             netstack,
             log,
-            advertised: advertised_prefixes,
+            served: Default::default(),
+            granted: Mutex::new(HashMap::new()),
+            exit_pref: std::sync::Mutex::new(crate::mesh::route::ExitPref::Granted),
+            exits: Default::default(),
             signaling: signaling_addrs,
             next_seq,
             names_svc: names_svc.clone(),
@@ -1149,19 +1158,46 @@ impl L3 {
         // A counter that restarts at zero gets a restarted peer rejected forever
         // by the very check below; the default is honest about being in-process.
         let seq = (self.next_seq)();
-        // CARRY THE ADVERTISED PREFIXES. This used to call `announce`, which
-        // hardcodes `routes: Vec::new()`, so a router configured with
-        // advertise-routes set up its own forwarding, printed "carrying
-        // 10.66.0.0/24 for peers", and then told no one. The receiving half was
+        // CARRY THE SERVED PREFIXES. This used to call `announce`, which
+        // hardcodes `routes: Vec::new()`, so a router set up its own
+        // forwarding, printed "carrying 10.66.0.0/24 for peers", and then
+        // told no one. The receiving half was
         // complete and correct the whole time: it called verify_routes, found an
         // empty set, and installed nothing. Nothing logged an error at either
         // end, because neither end was wrong on its own.
-        let routes = self.advertised.clone();
-        if routes.is_empty() {
-            Some(id.announce(seq, cb))
-        } else {
-            Some(id.announce_with_routes(seq, cb, routes))
+        let served = self.served.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let a = if served.routes.is_empty() { id.announce(seq, cb) } else { id.announce_with_routes(seq, cb, served.routes) };
+        Some(id.with_facts(a, cb, served.facts))
+    }
+
+    /// What this node serves and says about itself, for its next announces.
+    /// True when it changed (the caller announces it again on every link).
+    pub fn set_served(&self, served: Served) -> bool {
+        let mut cur = self.served.write().unwrap_or_else(|e| e.into_inner());
+        if *cur == served {
+            return false;
         }
+        *cur = served;
+        true
+    }
+
+    /// The `exit-node` setting; applied to the route table now.
+    pub async fn set_exit_pref(&self, pref: crate::mesh::route::ExitPref) {
+        let changed = {
+            let mut cur = self.exit_pref.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *cur != pref;
+            *cur = pref;
+            changed
+        };
+        if changed {
+            self.apply_granted().await;
+        }
+    }
+
+    /// The routers whose exit route is installed for this device, and the
+    /// one in use ([`crate::mesh::route::exit_choice`]).
+    pub fn exits(&self) -> Exits {
+        self.exits.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Accept an announce's sequence number, or reject it as stale.
@@ -1464,9 +1500,47 @@ impl L3 {
             prefixes.push((net, len));
         }
         {
-            let mut map = self.routes.lock().await;
-            map.set_subnets(pid, t, &prefixes);
+            let mut granted = self.granted.lock().await;
+            if prefixes.is_empty() {
+                granted.remove(pid);
+                self.routes.lock().await.set_subnets(pid, t, &[]);
+            } else {
+                granted.insert(pid.to_string(), (t.clone(), prefixes));
+            }
         }
+        self.apply_granted().await;
+    }
+
+    /// Build the route table's prefixes from every peer's accepted set: all
+    /// of each, except that default routes stay only for the one exit node in
+    /// use ([`crate::mesh::route::exit_choice`] over the routers whose exit
+    /// route was accepted). Without this the table's lookup would take
+    /// whichever equal-length default came last.
+    async fn apply_granted(&self) {
+        let granted = self.granted.lock().await.clone();
+        let names = self.names.lock().await.clone();
+        let name_of = |pid: &str| names.get(pid).map(|n| n.0.clone()).unwrap_or_else(|| pid.to_string());
+        let mut allowed: Vec<String> = granted
+            .iter()
+            .filter(|(_, (_, ps))| ps.iter().any(|(n, l)| exit_route::is_default_route(*n, *l)))
+            .map(|(pid, _)| name_of(pid))
+            .collect();
+        allowed.sort();
+        allowed.dedup();
+        let pref = self.exit_pref.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let chosen = crate::mesh::route::exit_choice(&pref, &allowed);
+        {
+            let mut map = self.routes.lock().await;
+            for (pid, (t, ps)) in &granted {
+                let keep: Vec<(IpAddr, u8)> = ps
+                    .iter()
+                    .filter(|(n, l)| !exit_route::is_default_route(*n, *l) || chosen.as_deref() == Some(name_of(pid).as_str()))
+                    .copied()
+                    .collect();
+                map.set_subnets(pid, t, &keep);
+            }
+        }
+        *self.exits.lock().unwrap_or_else(|e| e.into_inner()) = Exits { allowed, chosen };
         self.sync_kernel_subnets().await;
     }
 
@@ -1737,6 +1811,9 @@ impl L3 {
     #[allow(dead_code)]
     pub async fn remove_by_pid(&self, pid: &str) {
         self.routes.lock().await.remove_subnets_by_pid(pid);
+        if self.granted.lock().await.remove(pid).is_some() {
+            self.apply_granted().await;
+        }
         if let Some(ips) = self.by_pid.lock().await.remove(pid) {
             let mut map = self.routes.lock().await;
             for ip in ips {
@@ -1808,6 +1885,15 @@ impl MeshTunnel for L3 {
     }
     async fn refresh_names(&self) {
         L3::refresh_names(self).await
+    }
+    fn set_served(&self, served: Served) -> bool {
+        L3::set_served(self, served)
+    }
+    async fn set_exit_pref(&self, pref: crate::mesh::route::ExitPref) {
+        L3::set_exit_pref(self, pref).await
+    }
+    fn exits(&self) -> Exits {
+        L3::exits(self)
     }
     fn make_announce(&self, cb: &[u8]) -> Option<Announce> {
         L3::make_announce(self, cb)
@@ -2952,7 +3038,10 @@ mod tests {
             names: tokio::sync::Mutex::new(HashMap::new()),
             netstack,
             log: std::sync::Arc::new(crate::host::NoLog),
-            advertised: Vec::new(),
+            served: Default::default(),
+            granted: tokio::sync::Mutex::new(HashMap::new()),
+            exit_pref: std::sync::Mutex::new(crate::mesh::route::ExitPref::Granted),
+            exits: Default::default(),
             signaling: Vec::new(),
             next_seq: std::sync::Arc::new(|| 1),
             upstream_dns: Vec::new(),
@@ -3194,6 +3283,49 @@ mod tests {
             }
         }
         assert_eq!(cases, 4 * 8 * 4 * 2);
+    }
+
+    /// Two routers granted as exit nodes: the route table holds the default
+    /// routes of the one the exit choice names and no other, whichever
+    /// announce came last. Unset with two granted is none in use (never an
+    /// arbitrary one); `none` is none; naming one moves the defaults to it,
+    /// and its other prefixes stay either way.
+    #[tokio::test]
+    async fn the_table_holds_only_the_chosen_exit_nodes_default_routes() {
+        use crate::mesh::route::ExitPref;
+        let l3 = test_l3();
+        let t: std::sync::Arc<dyn super::Transport> = std::sync::Arc::new(DgramTransport);
+        let (a6, b6): (IpAddr, IpAddr) = ("fdf1:1af7:c30d::a".parse().unwrap(), "fdf1:1af7:c30d::b".parse().unwrap());
+        l3.add_peer("pidA", "studio", a6, None, Some([0xa; 32]), t.clone()).await;
+        l3.add_peer("pidB", "nas", b6, None, Some([0xb; 32]), t.clone()).await;
+        let exits_via = |installed: Vec<(IpAddr, Vec<(IpAddr, u8)>)>, who: IpAddr| -> Vec<String> {
+            super::exit_route::exit_defaults(&installed.into_iter().filter(|(o, _)| *o == who).flat_map(|(_, p)| p).collect::<Vec<_>>())
+        };
+        let full = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        l3.set_peer_subnets("pidA", &t, &full(&["0.0.0.0/0", "10.1.0.0/16"])).await;
+        assert_eq!(exits_via(l3.installed_routes().await, a6), vec!["0.0.0.0/0"], "one granted: in use");
+        assert_eq!(l3.exits().chosen.as_deref(), Some("studio"));
+        for order in [["pidB", "pidA"], ["pidA", "pidB"]] {
+            for pid in order {
+                let set = if pid == "pidA" { full(&["0.0.0.0/0", "10.1.0.0/16"]) } else { full(&["0.0.0.0/0", "::/0"]) };
+                l3.set_peer_subnets(pid, &t, &set).await;
+            }
+            let installed = l3.installed_routes().await;
+            assert!(exits_via(installed.clone(), a6).is_empty() && exits_via(installed.clone(), b6).is_empty(), "two granted, none named: none in use ({order:?})");
+            assert!(installed.iter().any(|(o, p)| *o == a6 && p.contains(&("10.1.0.0".parse().unwrap(), 16))), "the LAN route stays");
+            assert_eq!(l3.exits().allowed, vec!["nas".to_string(), "studio".to_string()]);
+            assert_eq!(l3.exits().chosen, None);
+        }
+        l3.set_exit_pref(ExitPref::Router("nas".into())).await;
+        let installed = l3.installed_routes().await;
+        assert_eq!(exits_via(installed.clone(), b6), vec!["0.0.0.0/0", "::/0"]);
+        assert!(exits_via(installed, a6).is_empty());
+        l3.set_exit_pref(ExitPref::Off).await;
+        let installed = l3.installed_routes().await;
+        assert!(exits_via(installed.clone(), a6).is_empty() && exits_via(installed, b6).is_empty(), "none is none");
+        l3.set_exit_pref(ExitPref::Granted).await;
+        l3.remove_by_pid("pidB").await;
+        assert_eq!(exits_via(l3.installed_routes().await, a6), vec!["0.0.0.0/0"], "back to one granted: in use");
     }
 
     #[tokio::test]

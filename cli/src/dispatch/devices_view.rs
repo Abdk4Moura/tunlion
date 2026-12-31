@@ -17,15 +17,22 @@ pub(crate) fn devices_json_envelope(mut rows: Vec<Value>, l3: Value) -> Value {
 }
 
 
-/// Each row's `routes`: the prefixes that device advertises (its signed
+/// Each row's `routes`: the prefixes that device serves (its signed
 /// announce, as the daemon holds it in `l3.routes`) and `routesInstalled`,
-/// those this device routes through it now (an owner grant covers them).
-/// Matched by key; a device that advertises nothing has no `routes`. Pure.
+/// those this device routes through it now (an owner grant covers them);
+/// and what the device says about itself, `networks` (the networks it is
+/// on, each `{cidr, iface}`) and `forwards` (it can carry for peers).
+/// Matched by key; a device that serves nothing has no `routes`, one that
+/// said nothing no `networks`. Pure.
 pub(crate) fn attach_routes(rows: &mut [Value], l3: &Value) {
     let Some(claims) = l3.get("routes").and_then(Value::as_array) else { return };
     for row in rows.iter_mut() {
         let Some(key) = row.get("key").and_then(Value::as_str).map(str::to_string) else { continue };
         if let Some(c) = claims.iter().find(|c| c.get("key").and_then(Value::as_str) == Some(key.as_str())) {
+            if c.get("networks").and_then(Value::as_array).is_some_and(|n| !n.is_empty()) || c["forwards"].as_bool() == Some(true) {
+                row["networks"] = c.get("networks").cloned().unwrap_or_else(|| json!([]));
+                row["forwards"] = json!(c["forwards"].as_bool() == Some(true));
+            }
             let advertised = c.get("advertised").cloned().unwrap_or_else(|| json!([]));
             if advertised.as_array().is_some_and(|a| !a.is_empty()) {
                 row["routes"] = advertised;
@@ -710,6 +717,16 @@ mod l3_envelope_tests {
         assert_eq!(d[0]["routes"], json!(["192.168.1.0/24", "0.0.0.0/0"]), "a router's row carries its advertised networks");
         assert_eq!(d[0]["routesInstalled"], json!(["192.168.1.0/24"]));
         assert!(d[1].get("routes").is_none() && d[2].get("routes").is_none(), "nothing advertised, no routes");
+        let facts_l3 = json!({"routes": [
+            {"key": "aa", "advertised": [], "installed": [], "forwards": true, "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}]},
+            {"key": "bb", "advertised": [], "installed": [], "forwards": false, "networks": []}
+        ]});
+        let v = devices_json_envelope(vec![json!({"name": "studio", "key": "aa"}), json!({"name": "nas", "key": "bb"})], facts_l3);
+        let d = &v["data"]["devices"];
+        assert_eq!(d[0]["networks"], json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}]), "what a device says it is on");
+        assert_eq!(d[0]["forwards"], json!(true));
+        assert!(d[0].get("routes").is_none(), "on a network is not serving it");
+        assert!(d[1].get("networks").is_none(), "nothing said, nothing shown");
         let v = devices_json_envelope(vec![], l3);
         assert_eq!(v["data"]["l3"]["state"], "ready");
         assert_eq!(v["data"]["l3"]["mode"], "userspace");

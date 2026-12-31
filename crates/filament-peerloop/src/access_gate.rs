@@ -838,6 +838,16 @@ pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
     norm.parse().ok()
 }
 
+/// The prefixes live owner grants name this device the router for
+/// ([`tunlion_access::Engine::route_prefixes_on`]): what it may serve, with
+/// its own networks deciding the rest (`mesh::route::served_prefixes`).
+/// Pure over a store snapshot.
+pub fn routes_on_in(store: &Store, local: &LocalState, self_key: &DeviceKey, clock_now: u64) -> Vec<tunlion_access::Prefix> {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return Vec::new() };
+    let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    b.engine(now).route_prefixes_on(&access_store::device_id(self_key))
+}
+
 /// May this device route all of `cidr` through `via`, the device that
 /// advertised it? A route grant on `via` from this device must contain it.
 /// Pure over a store snapshot.

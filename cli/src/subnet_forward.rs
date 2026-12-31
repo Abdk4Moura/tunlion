@@ -171,6 +171,18 @@ pub fn enable(tun: &str, prefixes: &[String], snat: bool) -> Result<Applied> {
     Ok(applied)
 }
 
+/// Forward exactly `prefixes`: undo what this process applied before, then
+/// apply the new set (none when empty). The serve decision changes as the
+/// owner's grants and this device's networks change, so each change is a
+/// whole restatement, like a route advertisement.
+pub fn apply(tun: &str, prefixes: &[String], snat: bool) -> Result<()> {
+    cleanup();
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    enable(tun, prefixes, snat).map(|_| ())
+}
+
 /// What this process applied, so exit can undo it.
 ///
 /// Process-global because the state it mirrors (kernel forwarding, firewall

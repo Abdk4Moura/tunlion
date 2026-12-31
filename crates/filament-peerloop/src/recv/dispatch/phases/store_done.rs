@@ -322,6 +322,7 @@ impl RecvLoop<'_> {
                                         // how a WITHDRAWAL is applied.
                                         l3.set_peer_subnets(&pid, &transport, &acceptance.accepted).await;
                                         let news = l3_claims.decided(&pid, ann.pubkey, &who, advertised, &transport, acceptance);
+                                        l3_claims.note_facts(&pid, ann.verify_facts(&cb));
                                         say_route_news(log.as_ref(), &who, &news);
                                     }
                                     _ => unreachable!("refusals handled above"),
@@ -1244,10 +1245,17 @@ impl RecvLoop<'_> {
                 StoreDone::ReconfigureSynced { req } => {
                     if let ReqKind::Reconfigure { key, .. } = &req.kind {
                         let key = key.clone();
-                        let live = ports
+                        #[allow(unused_mut)]
+                        let mut live = ports
                             .servers
                             .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio)
                             .await;
+                        // The exit node in use follows the setting at once.
+                        #[cfg(feature = "mesh")]
+                        if let (true, Some(m)) = (key == "exit-node", l3.as_ref()) {
+                            m.set_exit_pref(crate::mesh::route::ExitPref::parse(host.settings_get_str("exit-node").as_deref())).await;
+                            live = true;
+                        }
                         req.reply(&json!({ "ok": true, "live": live })).await;
                     }
                 }

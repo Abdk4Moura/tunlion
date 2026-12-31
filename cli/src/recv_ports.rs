@@ -75,7 +75,7 @@ fn fleet_service() -> FleetService {
         ),
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),
-        crate::l3::advertised_prefixes(),
+        Vec::new(),
     );
     // Built before the receive loop starts; every hello in it then takes its
     // sequence from memory.
@@ -393,11 +393,9 @@ impl RecvIdentity for CliRecv {
         self.fleet.is_fleet_channel(ch)
     }
     fn make_fleet_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
-        // The route list is a live config fact; resolve it at hello time and
-        // hand it to the library explicitly.
-        self.fleet
-            .with_routes(crate::l3::advertised_prefixes())
-            .make_hello(cb, name)
+        // Routes ride the overlay's own announce (`L3::set_served`), never
+        // the hello.
+        self.fleet.make_hello(cb, name)
     }
     fn fleet_owner_pub(&self) -> Option<[u8; 32]> {
         self.fleet.owner_pub()
@@ -741,7 +739,7 @@ impl RecvDaemon for CliRecv {
         .await
     }
     fn subnet_enable(&mut self, ifname: &str, prefixes: &[String], snat: bool) -> Result<()> {
-        crate::subnet_forward::enable(ifname, prefixes, snat).map(|_| ())
+        crate::subnet_forward::apply(ifname, prefixes, snat)
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()

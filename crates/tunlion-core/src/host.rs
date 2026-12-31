@@ -393,7 +393,6 @@ impl HostServices for CoreHost {
         Box::pin(async move {
             let access_root = root.clone();
             let opts = filament_peerloop::l3::L3Options {
-                advertised_prefixes: Vec::new(),
                 signaling_addrs: Vec::new(),
                 log: log.clone(),
                 next_seq: Arc::new(move || seq.next()),
@@ -405,6 +404,8 @@ impl HostServices for CoreHost {
                 .await
                 .map_err(|e| e.to_string())?;
             vpn.set_l3(l3.clone());
+            // This phone's exit choice, made before the overlay started.
+            l3.set_exit_pref(vpn.exit_node().pref()).await;
             Ok(l3 as Arc<dyn MeshTunnel>)
         })
     }

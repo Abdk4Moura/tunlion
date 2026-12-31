@@ -11,7 +11,7 @@ use crate::l2::{self, Mux};
 use crate::limits::MAX_ATTEMPTS;
 #[cfg(feature = "mesh")]
 use crate::mesh::{
-    accept_advertised, advertised_prefixes, host_overlay_mode, l3_mode_word, sanitize_host,
+    accept_advertised, host_overlay_mode, l3_mode_word, sanitize_host,
     L3Mode, L3Status, OverlayPreference, RouteAcceptance, IFNAME,
 };
 use crate::present::{Ask, Presentation};
@@ -937,48 +937,14 @@ async fn recv_run(
                             }
                             let addr = m.my_addr().map(|a| a.to_string()).unwrap_or(cidr);
 
-                            // Subnet router: if this machine offers prefixes, make
-                            // the kernel actually carry them. Only in kernel-TUN
-                            // mode, because userspace has no kernel route to
-                            // forward FROM, and saying "routing" while forwarding
-                            // nothing is the failure this whole module is written
-                            // against.
-                            // Same reader the announce paths use, so what the
-                            // kernel is told to forward and what the wire
-                            // advertises cannot diverge.
-                            let advertised: Vec<String> = advertised_prefixes(
-                                host.settings_get_str("advertise-routes").as_deref(),
-                            );
-                            if !advertised.is_empty() {
-                                if m.is_userspace() {
-                                    log.say(&log.paint(
-                                        Tone::Warn,
-                                        &format!(
-                                            "  advertise-routes is set ({}) but L3 is in userspace mode; a subnet router needs the kernel TUN, so nothing is being carried",
-                                            advertised.join(", ")
-                                        ),
-                                    ));
-                                } else {
-                                    let snat = host.settings_get_bool("route-snat");
-                                    match ports.daemon.subnet_enable(IFNAME, &advertised, snat) {
-                                        Ok(_applied) => log.say(&format!(
-                                            "  {} carrying {} for peers{}",
-                                            log.paint(Tone::Ok, log.glyph_ok()),
-                                            advertised.join(", "),
-                                            if snat { " (masqueraded)" } else { "" }
-                                        )),
-                                        // LOUD, not swallowed: a router that cannot
-                                        // forward must not look like one that can.
-                                        Err(e) => log.say(&log.paint(
-                                            Tone::Err,
-                                            &format!(
-                                                "  cannot carry {}: {e}",
-                                                advertised.join(", ")
-                                            ),
-                                        )),
-                                    }
-                                }
-                            }
+                            // Subnet routes and exit nodes: what this device
+                            // serves follows the owner's grants and its own
+                            // networks, decided each tick (`l3_serve_rejudge`);
+                            // which exit node it uses is the `exit-node` setting.
+                            m.set_exit_pref(crate::mesh::route::ExitPref::parse(
+                                host.settings_get_str("exit-node").as_deref(),
+                            ))
+                            .await;
                             if m.is_userspace() {
                                 log.say(&format!(
                                     "  {} L3 overlay {} (userspace, zero privilege)",
@@ -1760,6 +1726,8 @@ async fn recv_run(
             l3_rejudged: HashMap::new(),
             #[cfg(feature = "mesh")]
             l3_claims: Default::default(),
+            #[cfg(feature = "mesh")]
+            l3_serve: Default::default(),
             #[cfg(feature = "mesh")]
             l3_status,
             #[cfg(feature = "mesh")]

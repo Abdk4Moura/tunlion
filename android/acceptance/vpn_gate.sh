@@ -64,16 +64,15 @@ for _ in $(seq 1 60); do
 done
 curl --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:8188/api/health >/dev/null || { echo "signaling fixture did not become healthy"; exit 1; }
 
-# Host peer: owner identity, default-route advertisement, persistent receiver.
-# An advertisement proves nothing by itself: a device installs a route only on
-# an owner-signed grant of it on the router, and an exit route only on one
-# signed at rank 2 or more (mesh::route::decide_route). setup signs no route
-# grant, so the owner grants both exit routes on this host with the recovery
-# phrase (rank 3), for every device of the mesh, before the phone joins: the
-# phone holds the grant from its first store and judges the host's first
-# announce with it.
+# Host peer: owner identity, exit node by grant, persistent receiver. The
+# owner's grant is the whole of it: the host serves the exit routes a grant
+# names it the router for (mesh::route::served_prefixes), and a device
+# installs one only on that grant signed at rank 2 or more
+# (mesh::route::decide_route). setup signs no route grant, so the owner
+# grants both exit routes on this host with the recovery phrase (rank 3), for
+# every device of the mesh, before the phone joins: the phone holds the grant
+# from its first store, and with it the exit node is in use.
 [ -e /dev/net/tun ] || { $SUDO mkdir -p /dev/net; $SUDO mknod /dev/net/tun c 10 200 2>/dev/null || $SUDO modprobe tun; }
-H set advertise-routes '0.0.0.0/0,::/0' >/dev/null
 H set route-snat true >/dev/null
 H setup --posture files --primary-device --name desktop-vpn \
     --phrase-out "$WORK/recovery.txt" --yes >/dev/null
@@ -240,25 +239,20 @@ run_exit_probe() {
         -e address "$EXIT_TARGET" -e port 18082 -e expect TUNLION_EXIT_OK \
         com.tunlion.probe.test/androidx.test.runner.AndroidJUnitRunner
 }
-# Negative control: without an exit node the default route is absent, so the
-# exit-only destination is unreachable from the phone.
-run_exit_probe > "$RESULTS/vpn-probe-exit-before.txt" 2>&1 || true
-if grep -F "OK (1 test)" "$RESULTS/vpn-probe-exit-before.txt" >/dev/null; then
-    bad "exit-only destination was reachable before an exit node was chosen"
-else
-    pass "negative control: exit-only destination unreachable without an exit node"
-fi
+# The grant means in use: with the owner's exit grant the phone's internet
+# traffic leaves through the host from the start, no choice needed.
+granted_probe() {
+    for _ in $(seq 1 30); do
+        run_exit_probe > "$RESULTS/vpn-probe-exit-granted.txt" 2>&1 && grep -F "OK (1 test)" "$RESULTS/vpn-probe-exit-granted.txt" >/dev/null && return 0
+        sleep 2
+    done
+    return 1
+}
+granted_probe \
+    && pass "the granted exit node carried traffic from the start" \
+    || bad "the granted exit node was not in use"
 
-printf 'exit_on:%s\n' "$HOST_NAME" >&"${CTRL[1]}"
-read -r -t 60 -u "${CTRL[0]}" EXIT_ON_LINE || { echo "exit_on timed out"; cat "$RESULTS/vpn-app.txt"; exit 1; }
-echo "$EXIT_ON_LINE"
-case "$EXIT_ON_LINE" in *"exit_on:true"*) pass "core selected the exit node and the VPN applied the default routes" ;; *) bad "core did not apply the exit node" ;; esac
-
-run_exit_probe | tee "$RESULTS/vpn-probe-exit-on.txt"
-grep -F "OK (1 test)" "$RESULTS/vpn-probe-exit-on.txt" >/dev/null \
-    && pass "traffic left through the exit node while it was enabled" \
-    || bad "exit-node traffic did not leave through the chosen host"
-
+# None on the phone turns it off: the exit-only destination is unreachable.
 printf 'exit_off\n' >&"${CTRL[1]}"
 read -r -t 60 -u "${CTRL[0]}" EXIT_OFF_LINE || { echo "exit_off timed out"; exit 1; }
 echo "$EXIT_OFF_LINE"
@@ -269,6 +263,16 @@ if grep -F "OK (1 test)" "$RESULTS/vpn-probe-exit-off.txt" >/dev/null; then
 else
     pass "negative control: turning the exit node off removed the default routes"
 fi
+
+# Naming the granted router again brings it back.
+printf 'exit_on:%s\n' "$HOST_NAME" >&"${CTRL[1]}"
+read -r -t 60 -u "${CTRL[0]}" EXIT_ON_LINE || { echo "exit_on timed out"; cat "$RESULTS/vpn-app.txt"; exit 1; }
+echo "$EXIT_ON_LINE"
+case "$EXIT_ON_LINE" in *"exit_on:true"*) pass "core selected the exit node and the VPN applied the default routes" ;; *) bad "core did not apply the exit node" ;; esac
+run_exit_probe | tee "$RESULTS/vpn-probe-exit-on.txt"
+grep -F "OK (1 test)" "$RESULTS/vpn-probe-exit-on.txt" >/dev/null \
+    && pass "traffic left through the exit node while it was enabled" \
+    || bad "exit-node traffic did not leave through the chosen host"
 
 printf 'stop\n' >&"${CTRL[1]}"
 read -r -t 60 -u "${CTRL[0]}" STOP_LINE || { echo "stop timed out"; exit 1; }

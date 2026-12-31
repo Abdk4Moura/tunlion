@@ -437,6 +437,10 @@ pub(super) struct MeshState {
     /// (`l3_route_rejudge`).
     #[cfg(feature = "mesh")]
     pub(super) l3_claims: crate::mesh::route::RouteBook<dyn filament_transport::net::Transport>,
+    /// What this device serves as a router and when that was last decided
+    /// (`l3_serve_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_serve: ServeState,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     /// The last ready status, so a repaired endpoint restores its mode and
@@ -451,6 +455,17 @@ pub(super) struct MeshState {
     pub(super) last_expose_tick: Instant,
     /// The WireGuard key exchange, both roles (`wg_exchange`).
     pub(super) wg: crate::wg_exchange::Exchange<quinn::Connection>,
+}
+
+/// The router side of subnet routes: the prefixes this device forwards now,
+/// and when the decision last ran.
+#[cfg(feature = "mesh")]
+#[derive(Default)]
+pub(super) struct ServeState {
+    pub(super) routes: Vec<String>,
+    pub(super) judged: Option<Instant>,
+    /// A grant names this device the router but it cannot forward; said once.
+    pub(super) said_cannot: bool,
 }
 
 /// The periodic phases' clocks and the jobs they started off the loop.

@@ -3,8 +3,7 @@
 //! The implementation moved, whole, to `filament-peerloop::l3`: the same TUN and
 //! userspace-netstack paths, routes, exit-route plan and device-name responder the
 //! daemon used before. This module only supplies the two facts that are still
-//! the CLI's own — the `advertise-routes` setting and this machine's short name —
-//! and re-exports the library API (`L3::start`, `dial`, `bind`, `addr_of`,
+//! the CLI's own (this machine's short name and mesh names) and re-exports the library API (`L3::start`, `dial`, `bind`, `addr_of`,
 //! `is_verified_peer`, …). No implementation is duplicated here.
 
 pub use filament_peerloop::l3::*;
@@ -50,13 +49,6 @@ pub(crate) fn strip_mesh_suffix<'a>(host: &'a str, meshes: &[String]) -> &'a str
 
 /// How native tools spell a device here (shared with the Core library).
 pub(crate) use filament_peerloop::dns::device_host;
-
-/// The prefixes this machine offers to carry, read from the CLI's setting.
-pub fn advertised_prefixes() -> Vec<String> {
-    filament_peerloop::mesh::advertised_prefixes(
-        crate::settings::get_str("advertise-routes", None).as_deref(),
-    )
-}
 
 pub(crate) fn access_inputs_for(
     cache: &filament_peerloop::access_store::SharedAccessStore,

@@ -121,6 +121,89 @@ pub fn decide_route(cidr: &str, facts: &RouteFacts<'_>) -> Result<Prefix, RouteR
     Ok(p)
 }
 
+/// Is `p` inside one of `networks` (equal or more specific)?
+pub fn on_network(p: &Prefix, networks: &[Prefix]) -> bool {
+    networks.iter().any(|n| n.len <= p.len && n.contains(p.addr))
+}
+
+/// THE router's decision: which prefixes this device serves (forwards for
+/// peers, and advertises, so receivers judge them with [`decide_route`]).
+/// `granted`: the prefixes live owner-signed route grants name this device
+/// the router for. A prefix is served only when this device can forward
+/// (`forwards`: a Linux kernel TUN) and, unless it is an exit route, lies
+/// inside a network the device is on (`networks`): a grant for a network the
+/// router is not on would advertise a route nothing behind it answers.
+/// Normalized, sorted, each once. Pure.
+pub fn served_prefixes(granted: &[Prefix], networks: &[Prefix], forwards: bool) -> Vec<String> {
+    if !forwards {
+        return Vec::new();
+    }
+    let mut out: Vec<String> =
+        granted.iter().filter(|p| is_exit(p) || on_network(p, networks)).map(|p| p.to_string()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What a node's announce carries about routing (`L3::set_served`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Served {
+    /// The prefixes it serves ([`served_prefixes`]).
+    pub routes: Vec<String>,
+    /// The networks it is on and whether it can forward.
+    pub facts: filament_overlay::Facts,
+}
+
+/// The routers whose exit route is installed on this device, and the one in
+/// use ([`exit_choice`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exits {
+    pub allowed: Vec<String>,
+    pub chosen: Option<String>,
+}
+
+/// Which exit node this device wants (the `exit-node` setting).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExitPref {
+    /// Unset: the router an exit grant names is in use.
+    Granted,
+    /// `none`: no exit node, whatever is granted.
+    Off,
+    /// One router by name, among those granted.
+    Router(String),
+}
+
+impl ExitPref {
+    /// The setting's value: `granted` (the default), unset or empty is
+    /// [`ExitPref::Granted`], `none`
+    /// is [`ExitPref::Off`], anything else names a router. Pure.
+    pub fn parse(value: Option<&str>) -> ExitPref {
+        match value.map(str::trim) {
+            None | Some("") => ExitPref::Granted,
+            Some(v) if v.eq_ignore_ascii_case("granted") => ExitPref::Granted,
+            Some(v) if v.eq_ignore_ascii_case("none") => ExitPref::Off,
+            Some(v) => ExitPref::Router(v.to_string()),
+        }
+    }
+}
+
+/// THE exit choice: which router carries this device's internet traffic.
+/// `allowed`: the routers whose exit route [`decide_route`] installed (each
+/// one an owner grant at rank 2). Unset, the one granted router is in use;
+/// with several granted and none named, none is, because picking one would
+/// be arbitrary (the grant flow replaces an exit grant rather than adding a
+/// second). A named router not granted is no exit node. Pure.
+pub fn exit_choice(pref: &ExitPref, allowed: &[String]) -> Option<String> {
+    match pref {
+        ExitPref::Off => None,
+        ExitPref::Router(r) => allowed.iter().find(|a| *a == r).cloned(),
+        ExitPref::Granted => match allowed {
+            [one] => Some(one.clone()),
+            _ => None,
+        },
+    }
+}
+
 /// The networks this host is directly connected to: every interface's
 /// subnet, both families, as network prefixes (host bits cleared), the
 /// overlay's own and loopback's included. A subnet route that overlaps one
@@ -256,6 +339,10 @@ pub struct RouteClaim<T: ?Sized> {
     /// the channel became ready): judged at the next [`RouteBook::judge`]
     /// whatever its basis.
     due: bool,
+    /// What the peer says about itself (its signed announce): the networks
+    /// it is on and whether it can forward. For the owner choosing a router;
+    /// never part of the decision.
+    pub facts: filament_overlay::Facts,
 }
 
 /// What every claim was last judged against besides the claim itself: the
@@ -307,7 +394,15 @@ impl<T: ?Sized> RouteBook<T> {
         let last = self.claims.get(pid).map(|c| c.last.clone()).unwrap_or_default();
         let who = who.to_string();
         let transport = std::sync::Arc::downgrade(transport);
-        self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last, due: true });
+        let facts = self.claims.get(pid).map(|c| c.facts.clone()).unwrap_or_default();
+        self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last, due: true, facts });
+    }
+
+    /// The peer's verified [`filament_overlay::Facts`] from the same announce.
+    pub fn note_facts(&mut self, pid: &str, facts: filament_overlay::Facts) {
+        if let Some(c) = self.claims.get_mut(pid) {
+            c.facts = facts;
+        }
     }
 
     /// A verified announce decided where it arrived: what changed for the
@@ -324,7 +419,8 @@ impl<T: ?Sized> RouteBook<T> {
         let news = route_news(&self.claims.get(pid).map(|c| c.last.clone()).unwrap_or_default(), &acceptance);
         let who = who.to_string();
         let transport = std::sync::Arc::downgrade(transport);
-        self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last: acceptance, due: false });
+        let facts = self.claims.get(pid).map(|c| c.facts.clone()).unwrap_or_default();
+        self.claims.insert(pid.to_string(), RouteClaim { via, who, advertised, transport, last: acceptance, due: false, facts });
         news
     }
 
@@ -661,5 +757,48 @@ mod tests {
             ]
         );
         assert!(accept_advertised(&[], &[], &[]).accepted.is_empty(), "nothing advertised is a withdrawal");
+    }
+
+    /// The router serves exactly the granted prefixes it can carry: inside a
+    /// network it is on, or an exit route, and nothing at all without
+    /// forwarding. Checked against every subset of a small universe.
+    #[test]
+    fn the_router_serves_granted_prefixes_it_is_on_and_only_those() {
+        let networks = [pf("192.168.1.0/24"), pf("10.0.0.0/16")];
+        let universe = ["192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "10.0.5.0/24", "172.16.0.0/12", "0.0.0.0/0", "::/0"];
+        let on = |c: &str| matches!(c, "192.168.1.0/24" | "192.168.1.128/25" | "10.0.5.0/24" | "0.0.0.0/0" | "::/0");
+        for mask in 0u32..(1 << universe.len()) {
+            let granted: Vec<Prefix> = (0..universe.len()).filter(|i| mask & (1 << i) != 0).map(|i| pf(universe[i])).collect();
+            let mut want: Vec<String> =
+                (0..universe.len()).filter(|i| mask & (1 << i) != 0 && on(universe[*i])).map(|i| universe[i].to_string()).collect();
+            want.sort();
+            assert_eq!(served_prefixes(&granted, &networks, true), want, "{granted:?}");
+            assert!(served_prefixes(&granted, &networks, false).is_empty(), "no forwarding, nothing served");
+        }
+        assert!(served_prefixes(&[pf("192.168.1.0/24")], &[], true).is_empty(), "a router on no network serves no LAN");
+    }
+
+    /// Granted is in use; none is none; a name picks among the granted; two
+    /// granted with no name is no pick at all, never an arbitrary one.
+    #[test]
+    fn the_exit_choice_is_the_grant_unless_the_device_says_otherwise() {
+        let one = vec!["studio".to_string()];
+        let two = vec!["studio".to_string(), "nas".to_string()];
+        assert_eq!(ExitPref::parse(None), ExitPref::Granted);
+        assert_eq!(ExitPref::parse(Some(" ")), ExitPref::Granted);
+        assert_eq!(ExitPref::parse(Some("granted")), ExitPref::Granted);
+        assert_eq!(ExitPref::parse(Some("None")), ExitPref::Off);
+        assert_eq!(ExitPref::parse(Some("nas")), ExitPref::Router("nas".into()));
+        assert_eq!(exit_choice(&ExitPref::Granted, &one).as_deref(), Some("studio"));
+        assert_eq!(exit_choice(&ExitPref::Granted, &[]), None);
+        assert_eq!(exit_choice(&ExitPref::Granted, &two), None, "two granted, none named: no arbitrary pick");
+        assert_eq!(exit_choice(&ExitPref::Off, &one), None);
+        assert_eq!(exit_choice(&ExitPref::Router("nas".into()), &two).as_deref(), Some("nas"));
+        assert_eq!(exit_choice(&ExitPref::Router("nas".into()), &one), None, "a router not granted is no exit node");
+        // Order never decides: the same answer whichever claim came last.
+        let rev: Vec<String> = two.iter().rev().cloned().collect();
+        for pref in [ExitPref::Granted, ExitPref::Off, ExitPref::Router("studio".into())] {
+            assert_eq!(exit_choice(&pref, &two), exit_choice(&pref, &rev));
+        }
     }
 }

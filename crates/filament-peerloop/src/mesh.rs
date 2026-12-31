@@ -213,20 +213,6 @@ pub fn l3_mode_word(userspace: bool) -> &'static str {
     }
 }
 
-/// The prefixes this machine offers to carry, parsed from the setting.
-///
-/// One parser for every announce path, so a route cannot be forwarded by the
-/// kernel but omitted from the wire (or the reverse) because two call sites
-/// parsed the same setting differently.
-pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
-    setting
-        .unwrap_or_default()
-        .split(',')
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .collect()
-}
-
 /// The device name for a peer's overlay entry: the name its link
 /// PROVED (a pair proof or a certificate), else the first 20 hex characters
 /// (80 bits, as strong as the overlay address) of its verified overlay key. A name a peer chose for itself in its signaling
@@ -348,6 +334,17 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn refresh_names(&self);
     /// Sign this node's address bound to `cb`; `None` without an identity.
     fn make_announce(&self, cb: &[u8]) -> Option<Announce>;
+    /// What this node serves and says about itself in its next announces
+    /// (`mesh::route::served_prefixes`). True when it changed.
+    fn set_served(&self, _served: route::Served) -> bool {
+        false
+    }
+    /// The `exit-node` setting, applied to the installed routes now.
+    async fn set_exit_pref(&self, _pref: route::ExitPref) {}
+    /// The routers whose exit route is installed here, and the one in use.
+    fn exits(&self) -> route::Exits {
+        route::Exits::default()
+    }
     /// Correct a peer's recorded name after its certificate names it.
     async fn rename_peer(&self, pid: &str, name: &str) -> bool;
     /// Every peer on the overlay with the transport its packets ride.

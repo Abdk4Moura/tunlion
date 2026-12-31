@@ -319,6 +319,20 @@ pub(crate) async fn gather() -> Gathered {
     Gathered { h, pid_alive, responding, suspended, starting, signaling, read_lane, degraded, linked, refused, off_server, membership, code, proxy, daemon_version, devices }
 }
 
+/// The exit node line: the router in use, or none with the routers the
+/// owner granted when there are several and no `exit-node` picks one.
+/// Nothing when no exit route is granted. Pure.
+pub(crate) fn exit_node_line(l3: &Value) -> Option<String> {
+    if let Some(r) = l3["exits"]["inUse"].as_str() {
+        return Some(format!("exit node: {r}"));
+    }
+    let allowed: Vec<&str> = l3["exits"]["allowed"].as_array()?.iter().filter_map(Value::as_str).collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    Some(format!("exit node: none (granted: {}; `tunlion set exit-node` picks one)", allowed.join(", ")))
+}
+
 /// The JSON `status --json` prints, with the exit code it carries. Built here,
 /// in whichever process answers (`read_verbs`).
 pub(crate) async fn status_json() -> (Value, i32) {
@@ -542,6 +556,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let l3 = crate::l3_state::current().await;
         if crate::l3_state::is_ready(&l3) {
             ui::say(&format!("  overlay: {}", l3["mode"].as_str().unwrap_or("none")));
+            if let Some(line) = exit_node_line(&l3) {
+                ui::say(&format!("  {line}"));
+            }
             for note in crate::l3_state::native_notes(&l3) {
                 ui::say(&format!("    {}", ui::paint(ui::Tone::Dim, &note)));
             }
@@ -730,6 +747,23 @@ pub(crate) const STATUS_NOT_RUNNING: i32 = crate::exit_codes::STATUS_NOT_RUNNING
 /// A daemon runs but did not answer in time: the taxonomy's 6, `unreachable`
 /// ("did not answer in time"), so one number keeps one meaning across verbs.
 pub(crate) const STATUS_NOT_RESPONDING: i32 = 6;
+
+#[cfg(test)]
+mod status_exit_node_tests {
+    use serde_json::json;
+
+    #[test]
+    fn status_says_the_exit_node_in_use_or_why_none() {
+        let line = |v| super::exit_node_line(&v);
+        assert_eq!(line(json!({"exits": {"allowed": ["studio"], "inUse": "studio"}})).as_deref(), Some("exit node: studio"));
+        assert_eq!(
+            line(json!({"exits": {"allowed": ["nas", "studio"], "inUse": null}})).as_deref(),
+            Some("exit node: none (granted: nas, studio; `tunlion set exit-node` picks one)")
+        );
+        assert_eq!(line(json!({"exits": {"allowed": [], "inUse": null}})), None, "nothing granted, nothing said");
+        assert_eq!(line(json!({"mode": "kernel"})), None);
+    }
+}
 
 #[cfg(test)]
 mod status_exit_tests {

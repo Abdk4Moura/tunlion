@@ -367,9 +367,23 @@ impl RecvLoop<'_> {
                     if let Some(o) = state.as_object_mut() {
                         let routes: Vec<Value> = l3_claims
                             .claims()
-                            .map(|c| json!({ "key": hex::encode(c.via), "advertised": c.advertised, "installed": c.last.accepted }))
+                            .map(|c| {
+                                json!({
+                                    "key": hex::encode(c.via),
+                                    "advertised": c.advertised,
+                                    "installed": c.last.accepted,
+                                    "networks": c.facts.to_json()["networks"],
+                                    "forwards": c.facts.forwards,
+                                })
+                            })
                             .collect();
                         o.insert("routes".into(), Value::Array(routes));
+                        // The exit node: the routers whose exit route is
+                        // installed, and the one in use (`exit-node`).
+                        if let Some(m) = l3.as_ref() {
+                            let exits = m.exits();
+                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.chosen }));
+                        }
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;
                 } else if matches!(&req.kind, ReqKind::ReloadExpose) {

@@ -1280,6 +1280,81 @@ impl RecvLoop<'_> {
         self.l3_rejudge().await;
         #[cfg(feature = "mesh")]
         self.l3_route_rejudge().await;
+        #[cfg(feature = "mesh")]
+        self.l3_serve_rejudge().await;
+    }
+
+    /// The router side: what this device serves follows the owner's grants
+    /// that name it the router and the networks it is on
+    /// ([`crate::mesh::route::served_prefixes`]), judged every few seconds
+    /// from the published store snapshot. A change is carried out at once:
+    /// forwarding for the new set (Linux), and a fresh announce on every
+    /// link, so receivers judge the new routes now rather than at the next
+    /// link. The announce also carries this device's networks and whether it
+    /// can forward, for the owner choosing a router (never authority).
+    #[cfg(feature = "mesh")]
+    async fn l3_serve_rejudge(&mut self) {
+        const EVERY: Duration = Duration::from_secs(3);
+        let Some(l3) = self.mesh.l3.clone() else { return };
+        if self.mesh.l3_serve.judged.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else { return };
+        let dir = self.host.config_dir();
+        let Some(snap) = self.reads.access_cache.decision_snapshot(&dir) else { return };
+        self.mesh.l3_serve.judged = Some(Instant::now());
+        let now = self.host.now_secs();
+        let granted = crate::access_gate::routes_on_in(&snap.store, &snap.local, &self_key, now);
+        let networks = tunlion_lan::iface::lan_networks(&filament_transport::lan::interfaces());
+        let on: Vec<tunlion_access::Prefix> =
+            networks.iter().filter_map(|(c, _)| crate::access_gate::parse_prefix(c)).collect();
+        let forwards = cfg!(target_os = "linux") && !l3.is_userspace();
+        let routes = crate::mesh::route::served_prefixes(&granted, &on, forwards);
+        if !granted.is_empty() && !forwards && !self.mesh.l3_serve.said_cannot {
+            self.mesh.l3_serve.said_cannot = true;
+            self.log.say(&self.log.paint(
+                Tone::Warn,
+                "  a route grant names this device the router, but it cannot forward: that needs Linux with the kernel TUN (not the userspace overlay)",
+            ));
+        }
+        let facts = filament_overlay::Facts {
+            forwards,
+            networks: networks.into_iter().map(|(cidr, iface)| filament_overlay::Network { cidr, iface }).collect(),
+        };
+        if !l3.set_served(crate::mesh::route::Served { routes: routes.clone(), facts }) {
+            return;
+        }
+        if routes != self.mesh.l3_serve.routes {
+            let snat = self.host.settings_get_bool("route-snat");
+            match self.ports.daemon.subnet_enable(IFNAME, &routes, snat) {
+                Ok(()) if routes.is_empty() => self.log.say(&format!(
+                    "  {} no longer carrying {} for peers",
+                    self.log.paint(Tone::Ok, self.log.glyph_ok()),
+                    self.mesh.l3_serve.routes.join(", ")
+                )),
+                Ok(()) => self.log.say(&format!(
+                    "  {} carrying {} for peers{}",
+                    self.log.paint(Tone::Ok, self.log.glyph_ok()),
+                    routes.join(", "),
+                    if snat { " (masqueraded)" } else { "" }
+                )),
+                // Loud: a router that cannot forward must not look like one
+                // that can.
+                Err(e) => self.log.say(&self.log.paint(Tone::Err, &format!("  cannot carry {}: {e}", routes.join(", ")))),
+            }
+            self.mesh.l3_serve.routes = routes;
+        }
+        let bind_theirs = self.fleet.bind_theirs.clone();
+        let pids: Vec<String> = self.mesh.l3_verified.keys().cloned().collect();
+        for pid in pids {
+            let Some(t) = self.conn.transport_of(&pid) else { continue };
+            let fps = link_fingerprints(&self.conn, &pid).await;
+            if let Some(sign_cb) = signing_binding(&t, &pid, &bind_theirs, fps.as_ref()) {
+                if let Some(ann) = l3.make_announce(&sign_cb) {
+                    crate::recv::spawn_control_send(t.clone(), ann.to_json(), Some((&self.conn, &pid)));
+                }
+            }
+        }
     }
 
     /// Subnet routes follow the owner's grants and this device's own networks
