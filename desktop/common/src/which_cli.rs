@@ -247,25 +247,32 @@ pub fn build_of(exe: &Path) -> Option<Build> {
 // ---------------------------------------------------------------------------
 // The process-wide choice
 
-/// None: not decided in this process yet (then the tray's choice is read
-/// from state.json once). Some(None): the sidecar. Some(Some(p)): p.
+/// The tray's own decision: None in every other process (the popover and
+/// the window follow the tray). Some(None): the sidecar. Some(Some(p)): p.
 static CHOSEN: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 
 /// The binary commands run with in this process: the chosen daemon binary,
 /// else the sidecar. TUNLION_DESKTOP_CLI always wins (development and the
 /// weight harness name their binary explicitly).
+///
+/// One rule, every time: the tray decides, and a window or popover process
+/// reads the tray's current choice for each command (state.json, the file
+/// checked again before it runs). A choice kept from the process's first
+/// command made a window opened before the tray's first decision run the
+/// sidecar for its whole life, and the next window the daemon's binary.
 pub fn command_exe() -> PathBuf {
     if std::env::var_os("TUNLION_DESKTOP_CLI").is_some() {
         return crate::cli_exe();
     }
-    let mut g = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
-        // A window or popover process: follow the tray, checking the file
-        // again before it runs anything.
-        let shared: crate::Shared = crate::read_json(&crate::state_file("state.json")).unwrap_or_default();
-        *g = Some(shared.cli.and_then(|p| validate_exe(Path::new(&p)).ok()));
-    }
-    g.clone().flatten().unwrap_or_else(crate::cli_exe)
+    let tray = CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let chosen = match tray {
+        Some(c) => c,
+        None => {
+            let shared: crate::Shared = crate::read_json(&crate::state_file("state.json")).unwrap_or_default();
+            shared.cli.and_then(|p| validate_exe(Path::new(&p)).ok())
+        }
+    };
+    chosen.unwrap_or_else(crate::cli_exe)
 }
 
 /// Set this process's choice (the tray, after each status).
