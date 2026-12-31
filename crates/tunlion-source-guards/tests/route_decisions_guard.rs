@@ -10,6 +10,7 @@
 //!   `api_types::route_offer_words` (the CLI and the window both)
 //! - the exit node picker's rows: `api_types::exit_choices` (both clients)
 //! - whether a route grant asks the owner instead: `grant_cmd::route_ask_path`
+//! - which exit grants a new one replaces: `owner_plan::exit_grants_replaced`
 //!
 //! A second definition anywhere fails here, and so does a client site that
 //! stops calling its decision.
@@ -25,6 +26,7 @@ const HOMES: &[(&str, &str)] = &[
     ("fn route_offer_words(", "cli/src/api_types.rs"),
     ("fn exit_choices(", "cli/src/api_types.rs"),
     ("fn route_ask_path(", "cli/src/grant_cmd.rs"),
+    ("fn exit_grants_replaced<", "crates/filament-peerloop/src/owner_plan.rs"),
 ];
 
 /// (a site, the call it must make)
@@ -39,6 +41,7 @@ const CALLERS: &[(&str, &str)] = &[
     ("cli/src/grant_pick.rs", "route_offers("),
     ("cli/src/grant_pick.rs", "route_offer_words("),
     ("cli/src/set_menu.rs", "exit_choices("),
+    ("cli/src/grant_cmd.rs", "owner_plan::exit_grants_replaced("),
     ("desktop/popover/src/window_model.rs", "route_offers("),
     ("desktop/popover/src/window_model.rs", "route_offer_words("),
     ("desktop/popover/src/window_model.rs", "exit_choices("),

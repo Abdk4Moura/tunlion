@@ -312,7 +312,7 @@ pub(crate) async fn grant_cmd(
     // A device has one exit node: an exit grant replaces the one it holds,
     // revoked in the same owner proof, never added beside it.
     let replaced: Vec<GrantRow> =
-        exit_grants_replaced(&grant_rows(ps.store(), Some(&me), ps.local_state(), now), &grant).into_iter().cloned().collect();
+        filament_peerloop::owner_plan::exit_grants_replaced(&grant_rows(ps.store(), Some(&me), ps.local_state(), now), &grant).into_iter().cloned().collect();
     objects.extend(replaced.iter().map(|r| Object::Revoke { grant: r.name }));
     if preview {
         return crate::rules_cmd::print_preview(&ps, &me, &objects, &crate::rules_cmd::grant_sentence(&grant), json_out);
@@ -527,18 +527,6 @@ pub(crate) async fn exit_node_ask(value: &str, yes: bool, json_out: bool) -> Res
     }
 }
 
-/// The live exit grants `new` replaces: when `new` is an exit route for one
-/// device, every other counting exit grant for that device. Pure.
-pub(crate) fn exit_grants_replaced<'a>(rows: &'a [GrantRow], new: &Grant) -> Vec<&'a GrantRow> {
-    let is_exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
-    if !is_exit(new) || !matches!(new.from, Grantee::Device(_)) {
-        return Vec::new();
-    }
-    rows.iter()
-        .filter(|r| r.counts() && is_exit(&r.grant) && r.grant.from == new.from)
-        .filter(|r| !(r.grant.target == new.target && r.grant.verb == new.verb))
-        .collect()
-}
 
 /// What a router says about itself, as this device knows it: the networks
 /// it is on and whether it can forward. This device's own now; another's
@@ -1139,10 +1127,10 @@ mod tests {
         gone.revoked = true;
         let rows = vec![old, v6, lan, other, gone];
         let new = route("0.0.0.0/0", phone, nas).grant;
-        let replaced: Vec<String> = exit_grants_replaced(&rows, &new).iter().map(|r| format!("{:?}", r.grant.verb)).collect();
+        let replaced: Vec<String> = filament_peerloop::owner_plan::exit_grants_replaced(&rows, &new).iter().map(|r| format!("{:?}", r.grant.verb)).collect();
         assert_eq!(replaced.len(), 2, "the phone's two exit grants via studio: {replaced:?}");
-        assert!(exit_grants_replaced(&rows, &rows[2].grant).is_empty(), "a network grant replaces nothing");
-        assert!(exit_grants_replaced(&rows, &rows[0].grant).iter().all(|r| r.grant.target != rows[0].grant.target || r.grant.verb != rows[0].grant.verb), "the same grant again is not replaced by itself");
+        assert!(filament_peerloop::owner_plan::exit_grants_replaced(&rows, &rows[2].grant).is_empty(), "a network grant replaces nothing");
+        assert!(filament_peerloop::owner_plan::exit_grants_replaced(&rows, &rows[0].grant).iter().all(|r| r.grant.target != rows[0].grant.target || r.grant.verb != rows[0].grant.verb), "the same grant again is not replaced by itself");
     }
 
     fn row(target: Target, signer: PublicKey) -> GrantRow {
