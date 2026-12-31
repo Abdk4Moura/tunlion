@@ -129,14 +129,14 @@ pub(crate) struct VpnState {
 const EXIT_FILE: &str = "exit-node";
 
 impl ExitWanted {
-    fn load(dir: &Path) -> Self {
+    fn load_blocking(dir: &Path) -> Self {
         match std::fs::read_to_string(dir.join(EXIT_FILE)).unwrap_or_default().trim_end() {
             "off" => ExitWanted::Off,
             other => other.strip_prefix("router ").map_or(ExitWanted::Granted, |r| ExitWanted::Router(r.to_string())),
         }
     }
 
-    fn save(&self, dir: &Path) -> std::io::Result<()> {
+    fn save_blocking(&self, dir: &Path) -> std::io::Result<()> {
         let text = match self {
             ExitWanted::Granted => return Ok(()),
             ExitWanted::Off => "off".to_string(),
@@ -149,7 +149,7 @@ impl ExitWanted {
 impl VpnState {
     /// The state with the exit choice this phone kept.
     pub(crate) fn kept(dir: &Path) -> Self {
-        Self { exit_node: Mutex::new(ExitWanted::load(dir)), ..Self::default() }
+        Self { exit_node: Mutex::new(ExitWanted::load_blocking(dir)), ..Self::default() }
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -361,7 +361,7 @@ impl Core {
             }
         }
         let wanted = name.map_or(ExitWanted::Off, ExitWanted::Router);
-        wanted.save(&self.dir).map_err(|e| CoreError::Io(format!("could not keep the exit node choice: {e}")))?;
+        wanted.save_blocking(&self.dir).map_err(|e| CoreError::Io(format!("could not keep the exit node choice: {e}")))?;
         self.vpn.set_exit_node(wanted);
         self.apply_exit_wanted();
         plan(&self.dir, &self.vpn, &self.installed_routes(), &self.exits_now())

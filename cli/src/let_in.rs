@@ -52,7 +52,7 @@ pub fn own_plan(name: &str, join: OwnJoin, here: &str) -> Plan {
     let Some(argv) = own_code_args(n) else {
         return Plan { line: "Use a plain name: letters and numbers, not starting with -.".into(), argv: None };
     };
-    let called = if n.is_empty() { " under the name it gives itself".to_string() } else { format!(" as {n}") };
+    let called = if n.is_empty() { " under the name it gives itself".to_string() } else { [" as ", n].concat() };
     let once = "The code works once, for 10 minutes, and only proves someone typed it, not whose device it is.";
     let line = match join {
         OwnJoin::Owner => format!("Whoever uses this code joins your devices{called}. {once}"),
