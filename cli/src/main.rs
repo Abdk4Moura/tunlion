@@ -86,8 +86,6 @@ mod forward_view;
 mod proxy_state;
 mod mount;
 mod mount_proto;
-#[cfg(feature = "mount-server")]
-mod mount_recv;
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "mount-macos")))]
 mod mount_fuse;
 #[cfg(all(target_os = "windows", feature = "mount-windows"))]
