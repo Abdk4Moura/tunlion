@@ -20,8 +20,9 @@ stops and asks the orchestrator.
 ## 1. Objects, and the withdraw
 
 A request is the signed `Request { grant, at, note }` (Device-signed by the
-asker). Its grant carries one verb, so an ask for two verbs (files and a shell)
-is two `Request` objects with the same asker, target and signed `at`: one ask.
+asker). Its grant carries one verb, or a route through the target (section 8),
+so an ask for two verbs (files and a shell) is two `Request` objects with the
+same asker, target and signed `at`: one ask.
 Each request's `note` carries the ask's full verb set in a fixed machine
 prefix, `ask:<verb>[,<verb>...]`, optionally followed on the same line by
 ` for:<token>` (the asked `--for` word), then a newline and any human note
@@ -140,7 +141,8 @@ decision refuses (W6).
 | `target_ui(&str) -> TargetUi` | always `Unknown` (routes as headless) until a liveness signal exists (section 6) | here |
 | `ttl`, `expires_at`, `SKEW`, `card_max_end`, `HeldRequest::{asked, plain_asked, same_thing, same_ask, siblings}` | the TTLs, the plain asked length, and the card bound | here and M2 |
 | `ask_ttl`, `ask_verbs`, `asked_token`, `note_text` | the ask's TTL from the note's `ask:<verb>[,...]` prefix; the asked `for:` token; the person's text; a malformed prefix is no prefix | M2 |
-| `scope_fits(&HeldRequest, &[HeldRequest], &Scope) -> bool` | REQ-CARD, engine side (section 2) | M2 |
+| `scope_fits(&HeldRequest, &[HeldRequest], &Scope) -> bool` | REQ-CARD, engine side (section 2); a route's prefix is the asked one exactly | M2 |
+| `Asked { Use(Verb), Route(Prefix) }`, `may_approve(&HeldRequest, &HeldAnswer) -> bool`, `HeldAnswer::rank` | what one request asks (section 8); who may approve it: a device verb the target or its owner, a route the owner only, an exit at rank 2 or more | route asks |
 | `answer_from(&Engine, &HeldRequest, &Signer) -> AnswerFrom` | REQ-OWNER: `Target` (the target's device key, not cut), `TargetOwner` (a live owner credential, and the target is owner-enrolled here), `Asker`, `Other` | M2 |
 | `state(&HeldRequest, &[HeldRequest], &[HeldAnswer], now) -> RequestState` | section 2 | M2 |
 | `Route::word`, `RequestState::word`, `AskerKind::word` | the spec's words, mapped from the model's in this one place (`refused_lockdown`, `pending`, `superseded`) | here |
@@ -177,7 +179,8 @@ it). Where each comes from:
 | `asker_name` | the person's name for a person or guest (the linked mesh's petname, when there is one), else the device name |
 | `asker_kind`, `holder_is_mine`, `holds_until`, `mine` | the row |
 | `target_is_here` | `RequestRow.target_is_here` |
-| `capability`, `asked_at`, `note` | the signed request; `note` is the person's text (after the machine prefix and its newline, or the whole note when there is no valid prefix) |
+| `capability`, `asked_at`, `note` | the signed request (`capability` is `files`, `folders`, `shell`, or `route` / `exit` for the use of the target's network); `note` is the person's text (after the machine prefix and its newline, or the whole note when there is no valid prefix) |
+| `network` | a `route` or `exit` ask's prefix (`192.168.1.0/24`, `0.0.0.0/0`); absent for a device verb |
 | `wants` | the signed `for:` token when the request carries one (so `today` stays today), else the asked length as a `--for` word from `until - at` (`never` for no end); `RequestRow.wants` |
 | `expires_at` | `RequestRow.expires_at` |
 | `status`, `granted_until` | `RequestState::word`; the accepted end |
@@ -235,7 +238,7 @@ is edited by two of them.
 
 | piece | owns (edits) | fills in | done when |
 |---|---|---|---|
-| M2 | `crates/tunlion-access/src/requests.rs`; `crates/tunlion-access/tests/request_route.rs`, `request_life.rs`; `crates/filament-peerloop/src/access_store.rs`; `proofs/README.md` (the line saying the Rust replay exists); `proofs/access_model.py` for `REQ-PRECEDENCE` and its mutants | `route`, `one_touch_order`, `scope_fits`, `answer_from`, `state`; `owner_primary`, `request_rows` and every `RequestRow` field (including `wants`); an `Answer` becomes a grant (in `convert_object` and the `grant_rows` names) only while `state` is `Accepted` by it; a decline or withdraw is visible to the outsider whose request it names (`object_visible_to_outsider`) | `cargo test -p tunlion-access --test request_route --test request_life` passes with every `#[ignore = "enabled by M2"]` removed (all 8,064 vector rows, the extra rows, the life rows, `an_old_store_keeps_every_grant`, `a_newer_request_keeps_an_earlier_accept`, `expired_only_after_the_skew`, `a_two_verb_ask_carries_its_ttl_in_the_note`, `the_note_splits_into_the_ask_and_the_person_text`, `a_card_end_is_one_of_the_offered_lengths`, `the_asked_token_survives_the_today_round_trip`, `a_re_ask_for_another_verb_supersedes` among them); new bridge tests in access_store.rs: `an_answer_grants_only_when_its_request_is_accepted`, `a_withdraw_is_the_askers_own_decline`, `a_decline_reaches_the_asker`, `an_old_store_keeps_every_grant_in_the_engine` (a store of requests answered 30 days ago, loaded now: `decide` still allows each live grant), `request_rows_carry_the_route_inputs`, `a_two_verb_ask_carries_its_ttl_in_the_note` (both arrival orders and a lone sibling), `a_withdraw_crosses_gossip_to_the_target`, `a_card_end_must_be_an_offered_length`, `the_today_ask_keeps_its_token_in_the_row`, `a_newer_ask_keeps_an_accepted_grant`, `an_old_local_json_loads_without_new_fields`; the model's fast and full tiers green with `accept-beats-withdraw` and `accept-beats-decline` caught; a revert arm per rule (the bridge gate is the named one: put back today's ungated `Answer` to grant conversion and see `a_withdraw_is_the_askers_own_decline` fail) |
+| M2 | `crates/tunlion-access/src/requests.rs`; `crates/tunlion-access/tests/request_route.rs`, `request_life.rs`; `crates/filament-peerloop/src/access_store.rs`; `proofs/README.md` (the line saying the Rust replay exists); `proofs/access_model.py` for `REQ-PRECEDENCE` and its mutants | `route`, `one_touch_order`, `scope_fits`, `answer_from`, `state`; `owner_primary`, `request_rows` and every `RequestRow` field (including `wants`); an `Answer` becomes a grant (in `convert_object` and the `grant_rows` names) only while `state` is `Accepted` by it; a decline or withdraw is visible to the outsider whose request it names (`object_visible_to_outsider`) | `cargo test -p tunlion-access --test request_route --test request_life` passes with every `#[ignore = "enabled by M2"]` removed (all 13,440 vector rows, the extra rows, the life rows, `an_old_store_keeps_every_grant`, `a_newer_request_keeps_an_earlier_accept`, `expired_only_after_the_skew`, `a_two_verb_ask_carries_its_ttl_in_the_note`, `the_note_splits_into_the_ask_and_the_person_text`, `a_card_end_is_one_of_the_offered_lengths`, `the_asked_token_survives_the_today_round_trip`, `a_re_ask_for_another_verb_supersedes` among them); new bridge tests in access_store.rs: `an_answer_grants_only_when_its_request_is_accepted`, `a_withdraw_is_the_askers_own_decline`, `a_decline_reaches_the_asker`, `an_old_store_keeps_every_grant_in_the_engine` (a store of requests answered 30 days ago, loaded now: `decide` still allows each live grant), `request_rows_carry_the_route_inputs`, `a_two_verb_ask_carries_its_ttl_in_the_note` (both arrival orders and a lone sibling), `a_withdraw_crosses_gossip_to_the_target`, `a_card_end_must_be_an_offered_length`, `the_today_ask_keeps_its_token_in_the_row`, `a_newer_ask_keeps_an_accepted_grant`, `an_old_local_json_loads_without_new_fields`; the model's fast and full tiers green with `accept-beats-withdraw` and `accept-beats-decline` caught; a revert arm per rule (the bridge gate is the named one: put back today's ungated `Answer` to grant conversion and see `a_withdraw_is_the_askers_own_decline` fail) |
 | M3 | `cli/src/access_ask.rs`, `refusal.rs`, `requests_report.rs`, `fleet_ui/requests.rs`, `ask_window.rs`, `status_cmd.rs` (the `requests` arm), `cli_def.rs`, `main.rs` (one `mod` line), `tests.rs` (the hint checker), `owner_proof.rs` (if signing needs it), `api_types.rs` and `api_types_tests.rs`; new `cli/src/request_flow.rs` | `request_flow`: `at_hand_here() -> Vec<AtHand>` (a live owner key held here; a passkey only where the CLI can use one without a typed secret), `card_answer(row, pick, now, today_end) -> Object` (the exact `Answer` a card signs), the offer at each refusal site of #1051 (one touch: the card, then primary key, else passkey, else the phrase prompt; else the `Request`s of the ask and one waiting line; Esc signs the withdraw; on `accepted`, "waiting for {target}" until the retried action passes); `requests_report::access_requests(...)` building section 4 from `request_rows` with the names rule; `requests approve|deny <id>` with the ids rule (`cli_def` `id: u64` becomes `String`) | `request_flow::tests::the_signed_answer_equals_the_card` (every length `card_lengths` offers, `today` included: the signed scope is the card's capability, target and end); `requests_report::tests::signed_requests_carry_the_spec_fields` (`wants` from `until - at`, `accept`, `expires_at` 1 h for an ask with a shell, the listing rule, `a device` for an unnamed device and never a hex key); `cli_def` ids test (`12345` is a consent id, `0123abcd` and a full hash are signed ids); the hint checker (`tests::hint_problems`) over every new line; `api_types_tests` green; a real tmux run on a lease of the three routes plus Esc |
 | M5 | `desktop/common/src/answer.rs`, `length.rs`; `desktop/popover/src/window_model.rs`, `window.rs`, `lib.rs`, `model.rs`; `desktop/ui-slint/asks.slint` (and `components.slint` if needed); `desktop/tray/src/app.rs`, `model.rs`, `notice.rs`; `desktop/popover/fixtures/window.json`; `desktop/popover/tests/*`; `desktop/scripts/uia-dump.ps1` | `window_model::signed_requests` reads `AccessRequest`; `signed_answer_args` for `target_is_here`, a non-empty `proofs`, and the asker's withdraw; kind 2 live where `proofs` is not empty, not preview only; `proofs` and `proof_unavailable` for Touch ID, Windows Hello and the passkey; the asker's waiting line (`mine`); `AnswerRequest.request` and `plan` (section 4) | `answer::tests::a_signed_request_is_answered_only_while_pending`; `window_model::tests::signed_requests_read_the_contract_shape` (the fixture in the new shape); popover_states and window_asks states for kind 2 and the waiting line, light and dark; the desktop tests, the popover e2e and the Windows UIA step green |
 | M5b | after M5 merges: `desktop/popover/src/window.rs` (the "Lost or stolen" action only); new `desktop/popover/src/freeze_card.rs`; `cli/src/freeze_cmd.rs` if the CLI needs a change | the freeze card (who, which device, until: now) and its one touch, through the existing `tunlion freeze <device> -y` | `freeze_card::tests::the_freeze_signed_is_the_card_shown`; a popover_states render of the card, light and dark |
@@ -321,3 +324,58 @@ The model is `proofs/access_model.py` ASK-BIND, ASK-SHOWN, ASK-RANK,
 ASK-ROUTE, ASK-CLOSE, ASK-SILENCE, ASK-ONCE and ASK-FLOOD, each with a mutant
 its check must catch, and `proofs/formal/membership.ivy`
 `held_signs_only_shown` (mutant `sign-unshown`).
+
+## 8. Route asks: the use of another device's network
+
+A device that wants another device's network (a subnet the router reaches) or
+wants it as its exit node asks with the one request model, no new object or
+verb. The model is `proofs/access_model.py`: `REQ_VERBS` adds `route` and
+`exit`, the setup `("device_b", "device_c", None, REQ_ROUTE_ASKS)` runs every
+life, and REQ-ROUTER and REQ-EXIT each have a mutant its check must catch
+(`router-key-grants`, `exit-rank1-grants`, `exit-one-touch-primary`). The route
+vectors cover the two words too (13,440 rows).
+
+- **The request.** `Request { grant, at, note }` whose grant is the route grant
+  from the asker on the router with exactly the asked prefix:
+  `Grant { from: Device(asker), verb: Route(prefix), target: Device(router), until }`.
+  Its note's machine line is `ask:route` or `ask:exit`, with the asked
+  `for:<token>`; a route ask is never part of a multi-verb ask. It lives 24
+  hours (`Asked::ttl`), and a newer ask by the same asker to the same router
+  supersedes it, as any re-ask does. Lockdown refuses it with no card.
+- **Who approves.** Only the router's owner, with owner proof, from any device
+  (`AnswerFrom::TargetOwner`). The router's own device key never approves the
+  use of its network: what a router says it reaches is unprovable from its key,
+  so its signature over that claim proves nothing to the device that installs
+  the route (`Engine::route_prefix_rank` counts owner credentials only). It may
+  decline. An exit (`0.0.0.0/0`, `::/0`) is approved only at rank 2 or more
+  (a passkey, Touch ID, the phrase): an accept signed with the owner key held
+  in a file (rank 1) counts for nothing, the request stays pending, and that
+  key is never an exit ask's one touch (`requests::route` and
+  `one_touch_order` skip `CredKind::Primary` for an exit). The same rule as
+  `owner_plan::needs_rank2_signer`, which counts an `Answer` approving an exit
+  as the exit grant, so the ceremony asks for rank 2 and defaults to no.
+- **The grant.** The bridge gates a route `Answer` exactly like a device-verb
+  one: it becomes the router's route grant only while `state` is `Accepted` by
+  it (`request_model_verb` in access_store.rs). Before this, any held route
+  `Answer` naming a held request was a grant, so the router's own key could
+  answer its own network into a grant.
+- **CLI** (`cli/src/signed_requests.rs`). `tunlion requests` lists the signed
+  requests under the consent asks ("phone asks to use studio's network
+  192.168.1.0/24", "phone asks to use studio as exit node" with what approving
+  it does); `requests approve <id> [--for <len>]` signs the owner's `Answer`
+  through the owner-proof ceremony (the router's key never), and `requests
+  deny <id>` declines (the router's key, or owner proof) or, on the asker's
+  own request, withdraws. Ids are the request's hash, a hex prefix of at least
+  8 digits; 1 to 20 decimal digits stay the consent store's. `requests --json`
+  fills `access_requests`, with `capability` `route` or `exit` and `network`.
+  `signed_requests::file_route_ask(router, prefix, wants)` files an ask (the
+  asker's device key signs the `Request`).
+- **Desktop.** The card reads the row as the CLI does (`ux::signed_title`), is
+  always kind 2 (owner proof) for a route, and shows on the router only with
+  owner proof at hand; an exit carries the one warning.
+- **Open.** The asker's entry point (a refused `tunlion grant <me>
+  route:<cidr> --on <router>` on a device without owner proof, and `set
+  exit-node <router>` with no grant) lives in files owned by another lane and
+  calls `file_route_ask`; the desktop's "Ask owner" runs the same command. The
+  Android app has no request card yet (`TunlionCore.ownerRequests` is an
+  unimplemented stub), so a route card there needs that surface first.

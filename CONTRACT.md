@@ -1570,8 +1570,8 @@ device's local settings or switches.
 
 One request model serves the CLI, the window, the popover, the browser and the
 phone; a client differs only in how it waits, and a refusal creates the same
-signed request everywhere: who asks, for what (shell, files, folders), which
-device, how long, and a note.
+signed request everywhere: who asks, for what (shell, files, folders, or the
+use of the device's network), which device, how long, and a note.
 
 - **Routing picks the shortest path to yes; tunlion chooses, never the asker.**
   (a) When the asker can authorize right there, the target owner's primary key
@@ -1595,6 +1595,22 @@ device, how long, and a note.
 - **Owner override.** The owner approves from anywhere for the owner's own
   devices and so overrides the local person; other people's devices decide for
   themselves. A local decline closes that request, and a re-ask is a new card.
+- **The use of a device's network is asked like any access.** A device that
+  wants another device's network (a subnet the router reaches) or wants it as
+  its exit node asks with the same signed request: its grant is the route grant
+  from the asker on the router, with exactly the asked prefix, and the card
+  says "phone asks to use studio's network 192.168.1.0/24" or "phone asks to
+  use studio as exit node". Only the owner approves it, from any device with
+  owner proof; the router's own device key never does, since what a router says
+  it reaches proves nothing (it may decline). An exit ask (`0.0.0.0/0` or
+  `::/0`) is approved only at rank 2 or more (a passkey, Touch ID or the
+  recovery phrase): an answer signed with the owner key held in a file counts
+  for nothing, that key is never an exit's one touch, and the approve question
+  defaults to no. A route ask lives 24 hours, and lockdown refuses it with no
+  card. Its answer becomes the router's route grant only while the request is
+  accepted by it, decided from the set of signed objects in any order. Model:
+  REQ-ROUTER and REQ-EXIT (mutants `router-key-grants`, `exit-rank1-grants`,
+  `exit-one-touch-primary`).
 - **Lockdown** is the target's own state and is checked before any route. For a
   request it refuses the request verbs that are not files: shell and folders get
   no card, while files are allowed, and an answer made meanwhile is recorded and
