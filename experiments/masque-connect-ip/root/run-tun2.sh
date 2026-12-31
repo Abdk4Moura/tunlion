@@ -45,7 +45,7 @@ CAP=120   # seconds: a hung step ends the run, it is not waited for
 [ "$(sha256sum "$BIN" | cut -d' ' -f1)" = "$BIN_SHA" ] || { echo "$BIN does not match the pinned sha256" >&2; exit 2; }
 [ "$(sha256sum "$IPERF" | cut -d' ' -f1)" = "$IPERF_SHA" ] || { echo "$IPERF does not match the pinned sha256" >&2; exit 2; }
 [ -d "$OUT" ] || { echo "missing $OUT" >&2; exit 2; }
-! ip netns list | grep -qE "^($A|$B)( |$)" || { echo "namespace already exists; refusing" >&2; exit 2; }
+! grep -qE "^($A|$B)( |$)" <<<"$(ip netns list)" || { echo "namespace already exists; refusing" >&2; exit 2; }
 
 WORK=$(mktemp -d)
 made_ns=0

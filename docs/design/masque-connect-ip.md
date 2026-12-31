@@ -21,7 +21,7 @@ the design. Where the two disagree, section 14 wins.
 
 | Question | Proposal | Decided by |
 |---|---|---|
-| Who serves | A tunlion device with the L3 overlay on, on its existing QUIC listener, ALPN `h3` | P2 |
+| Who serves | A tunlion device with the L3 overlay on, on its own UDP endpoint (section 2), ALPN `h3` | P2 |
 | ALPN split | `filament-direct/3` (frozen) and `filament-pair/1` unchanged; `h3` added as a third ALPN, dispatched after the handshake on the negotiated protocol | P2 |
 | Server proof | TLS certificate, self-signed, SPKI hash given at enrolment | P2 |
 | Client proof | TLS client certificate (Ed25519), bound to the session by TLS itself; RFC 9729 later | P2: does the standard client send one |
@@ -74,28 +74,32 @@ enabled serving (a setting, see section 12, not a verb), and at least one client
 is enrolled. Otherwise the `h3` ALPN is not offered and a client's handshake
 fails at ALPN, which leaks nothing.
 
-Dispatch (decision: same listener, branch on the negotiated protocol):
+Dispatch (decision, coordinator, 2026-12-31: a separate UDP endpoint; this replaces the
+same-listener design the first draft of this section described):
 
-1. The listener's rustls config offers `filament-direct/3`, `filament-pair/1`
-   and `h3`. quinn exposes the choice as `HandshakeData::protocol` after the
-   handshake.
-2. `filament-direct/3` and `filament-pair/1` follow the existing code path
-   untouched. Their handshake bytes do not change; the frozen-literal guard
-   (`direct.rs:318`) and its test stay as they are, and a new guard asserts the
-   offered list is exactly these three.
-3. `h3` goes to a new accept function that builds an `h3` server over the
-   connection (`h3-quinn`), accepts one extended CONNECT with `:protocol =
-   connect-ip`, and hands the stream and the connection's datagrams to the L3
-   engine as a leaf link.
+1. CONNECT-IP has its own socket, port and rustls config
+   (`l3/connect_ip/tls.rs`): ALPN `h3` only, TLS 1.3 only with the hybrid
+   post-quantum group as the only key exchange (section 15, item 3), and a
+   client certificate that is asked for and proved but not trusted. It is
+   started only while the `connect-ip` setting is on, by the daemon's upkeep
+   (`L3::set_connect_ip`), and closed when the setting goes off.
+2. The direct listener is not touched. `server_config_with_alpn`, the ALPNs
+   `filament-direct/3` and `filament-pair/1`, and their handshakes are
+   byte-identical; no client certificate is requested on them.
+3. The default port is **4437/UDP** (`listener::DEFAULT_PORT`), not a
+   registered one. It is a constant, not a flag; if it must be configurable
+   it becomes a value of the `connect-ip` setting, which the owner has to
+   approve first.
+4. The listener's key is made once and kept in the config directory
+   (`connect-ip-tls.pk8`, owner-only), so the pin a client holds (the SHA-256
+   of the server key's public half, written into the client's credential
+   file) survives a restart. The key signs this listener's handshake and is no
+   one's identity.
 
-Risk to settle in P2: one rustls config serves three ALPNs, but the direct
-handshake needs no client certificate and the `h3` path wants one. Options: (a)
-request a client certificate optionally and ignore it on the direct ALPN; (b)
-a second `ServerConfig` chosen by the ClientHello's ALPN through quinn's
-`Endpoint::accept` plus `Incoming` inspection; (c) a second UDP port. (c) is
-the fallback and costs one more firewall hole, which the TURN and punch work
-would then have to know about. Decide by the prototype: take (a) if the direct
-handshake and its tests are byte-identical, else (b), else (c).
+What this costs: one more UDP port to open, and for TURN and punching to know
+about when a client is behind them. What the first draft's options (a) and (b)
+would have cost: a client certificate request seen by every direct dialer, or a
+change to the shared server config of the frozen paths.
 
 A serving device does not become a relay. A client is a leaf: it reaches this
 device and what the rules let it reach through it (section 6), nothing else.
@@ -968,3 +972,63 @@ signature proves nothing.
 
 Items 1 to 3 touch the daemon, the owner-proof flow and the settings table:
 that is a larger step than the engine change and I did not start it.
+
+### 17.1 The server, the listener, the setting and `add --for connect-ip` (2026-12-31)
+
+Built on this branch behind the cargo feature `connect-ip` (off by default in
+both `tunlion-peerloop` and the CLI):
+
+- `l3/connect_ip/server.rs`: one CONNECT-IP session over h3. It refuses (400,
+  403, 409) anything but a CONNECT-IP request from a key the engine knows as an
+  enrolled client, sends ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT, answers
+  ADDRESS_REQUEST, re-advertises when the engine's answer changes and ends when
+  the client is no longer enrolled. The session is attached to the L3 plane
+  as a datagram-only `Transport` (`ClientLink`) with the client's key as the
+  peer's device key, so every client packet goes through `Gate::inbound` and
+  the existing TUN pump. There is no filter and no pump of its own.
+- `l3/connect_ip/{host,listener,tls,credential,view,capsule}.rs`: the daemon
+  side (decides nothing), the socket, the TLS config and key, the client
+  credential, the engine-backed route list and the capsule codec.
+- `L3::attach_client`: the same gate, pump and host route as a peer, but no
+  name in MagicDNS and no remembered name, and the link is listed under
+  `clients` in `datagram_report`, by the name the owner enrolled it under,
+  never among `links` (the devices).
+- The `connect-ip` setting (Bool, off, global, daemon), present only in a build
+  with the feature. The daemon's upkeep reconciles the listener to it every 10 s.
+- `tunlion add <name> --for connect-ip [--expires <len>] [--out <file>]`: makes
+  the client's key and certificate, writes them to the file (owner-only, never
+  over an existing file, default `<name>.connect-ip`, with the port and the
+  server pin), and signs one `ClientEnrol` through the owner ceremony
+  (default 30 days). No new verb or flag.
+
+Decision map (the one function per decision):
+
+| decision | the one function | guarded by |
+|---|---|---|
+| is this key an enrolled client, what may it reach | `Gate::client_reach` over `view::reachable` | `a_client_reaches_its_granted_prefixes_and_an_unenrolled_key_none`, `this_module_holds_no_rule_store`, `what_a_client_may_reach_is_asked_in_one_place` |
+| is a client packet admitted | `Gate::inbound` (unchanged) | the existing gate tests; the session attaches as a peer |
+| when a session ends | `session`'s follow of `Gate::changes` | `a_client_whose_enrolment_ends_is_detached` |
+| which list a link is in | `PumpLinks::report` | `a_connect_ip_client_is_listed_as_a_client_and_never_as_a_device` |
+| is the listener up | `L3::set_connect_ip`, driven by the setting | `the_listener_owns_its_port_until_dropped_and_its_key_is_stable` |
+| what a client file holds | `add_client::credential_file` | `the_credential_file_is_private_and_never_overwrites` |
+| the client key the listener reads | `server::client_key` | `the_enrolled_key_is_the_key_the_listener_reads_from_the_certificate` |
+
+Not done, stated plainly:
+
+- A route grant names the client by its id (`tunlion grant <id> route <cidr> --on
+  <router>`, the id `add` prints), not by its name: the name resolvers do not
+  know clients, and teaching them would have put clients in the device lists.
+  Naming clients in `grant` needs its own list and is not built.
+- The `clients` section exists in `datagram_report` (so in the daemon's status
+  JSON); the human `status` and `devices` text do not print it yet.
+- The listener applies quinn's default transport config, not the direct link's
+  (datagram buffers, congestion control): the h3 path has not been tuned.
+- A failing listener (the port taken) is logged on every 10-second check.
+- The exit-route rank rule for a client (rank 2 only) is the engine's, covered by the model and
+  its vectors; no test drives an exit through a running CONNECT-IP session.
+- The repo copies of the five root scripts in `experiments/masque-connect-ip/root/` were edited after
+  they ran, on the lines that piped a command into `grep -q` under `pipefail` (the source guard
+  `pipefail_grep_guard` refuses that form): `grep -q PAT <<<"$(cmd)"` instead. Nothing else changed.
+  The copies that ran are the root-owned pinned ones, with the shas recorded in sections 14 and 16;
+  the repo copies now have different shas.
+

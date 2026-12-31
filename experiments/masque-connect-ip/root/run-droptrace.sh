@@ -33,8 +33,8 @@ CAP=120
 [ "$(sha256sum "$BIN" | cut -d' ' -f1)" = "$BIN_SHA" ] || { echo "$BIN does not match the pinned sha256" >&2; exit 2; }
 [ -d "$OUT" ] || { echo "missing $OUT" >&2; exit 2; }
 command -v perf >/dev/null || { echo "perf is missing" >&2; exit 2; }
-perf list 'skb:kfree_skb' 2>/dev/null | grep -q kfree_skb || { echo "tracepoint skb:kfree_skb is not available" >&2; exit 2; }
-! ip netns list | grep -qE "^($A|$B)( |$)" || { echo "namespace already exists; refusing" >&2; exit 2; }
+grep -q kfree_skb <<<"$(perf list 'skb:kfree_skb' 2>/dev/null)" || { echo "tracepoint skb:kfree_skb is not available" >&2; exit 2; }
+! grep -qE "^($A|$B)( |$)" <<<"$(ip netns list)" || { echo "namespace already exists; refusing" >&2; exit 2; }
 
 WORK=$(mktemp -d)
 made_ns=0

@@ -702,7 +702,7 @@ impl RecvLoop<'_> {
         self.liveness().await;
         self.sweep().await;
         self.wg_reconcile().await;
-        self.connect_ip_reconcile();
+        self.connect_ip_reconcile().await;
         self.route_reconcile().await;
         self.cert_renewal().await;
         self.note_link_attempts();

@@ -195,7 +195,7 @@ impl RecvLoop<'_> {
     /// The CONNECT-IP listener follows the `connect-ip` setting, checked on a timer like the WireGuard
     /// reconcile above. The setting is global, so a daemon that is not serving is the only one that
     /// ever starts it.
-    pub(in crate::recv::dispatch) fn connect_ip_reconcile(&mut self) {
+    pub(in crate::recv::dispatch) async fn connect_ip_reconcile(&mut self) {
         #[cfg(feature = "connect-ip")]
         {
             let RecvLoop { ref log, ref host, run: RunArgs { daemon, .. }, mesh: MeshState { ref l3, .. }, ticks: Ticks { ref mut last_connect_ip_check, .. }, .. } = *self;
@@ -205,7 +205,7 @@ impl RecvLoop<'_> {
             *last_connect_ip_check = Instant::now();
             let Some(l3) = l3.as_ref() else { return };
             let on = host.settings_get_str("connect-ip").map(|v| v == "on" || v == "true").unwrap_or(false);
-            if let Err(e) = l3.clone().set_connect_ip(on, &host.config_dir()) {
+            if let Err(e) = l3.clone().set_connect_ip(on, host.config_dir()).await {
                 log.note(&format!("connect-ip: {e:#}"));
             }
         }

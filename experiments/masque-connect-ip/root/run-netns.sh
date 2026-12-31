@@ -37,7 +37,7 @@ USER_RUN=builder
 
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 2; }
 [ -d "$OUT" ] || { echo "missing $OUT" >&2; exit 2; }
-! ip netns list | grep -qE "^($A|$B)( |$)" || { echo "namespace already exists; refusing" >&2; exit 2; }
+! grep -qE "^($A|$B)( |$)" <<<"$(ip netns list)" || { echo "namespace already exists; refusing" >&2; exit 2; }
 
 WORK=$(mktemp -d)   # root-owned, outside builder's tree
 made_ns=0

@@ -350,7 +350,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn remove_by_pid(&self, pid: &str);
     /// Start or stop the CONNECT-IP listener to match the `connect-ip` setting. A tunnel without one
     /// (and any build without the feature) ignores it.
-    fn set_connect_ip(self: Arc<Self>, _on: bool, _config_dir: &std::path::Path) -> anyhow::Result<()> {
+    async fn set_connect_ip(self: Arc<Self>, _on: bool, _config_dir: std::path::PathBuf) -> anyhow::Result<()> {
         Ok(())
     }
     /// Stop this link's datagram pump and drop its registry entry, keeping its

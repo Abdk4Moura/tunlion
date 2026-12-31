@@ -54,16 +54,20 @@ pub(crate) async fn add_client_cmd(name: Option<String>, expires: Option<String>
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let cred = credential::new_client(&name)?;
-    let id = device_id(&cred.key);
-    let pin = tls::pin_of(&tls::load_or_create_key(&config_dir)?)?;
+    let (key, id) = (cred.key, device_id(&cred.key));
     let path = out.unwrap_or_else(|| PathBuf::from(format!("{name}.connect-ip")));
     // Written before the signature, never over a file: an enrolment that is then not signed leaves a
     // key nobody enrolled, which opens nothing; the reverse would leave an enrolment with no key.
-    write_new_private(&path, credential_file(&name, &id, listener::DEFAULT_PORT, &pin, &cred).as_bytes())?;
+    let (n, i, p) = (name.clone(), id.clone(), path.clone());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let pin = tls::pin_of(&tls::load_or_create_key_blocking(&config_dir)?)?;
+        write_new_private_blocking(&p, credential_file(&n, &i, listener::DEFAULT_PORT, &pin, &cred).as_bytes())
+    })
+    .await??;
     let text = format!("add the CONNECT-IP client {name}");
     let signed = through_the_ceremony(
         &mut ps,
-        vec![Object::ClientEnrol { key: cred.key, until, name: name.clone() }],
+        vec![Object::ClientEnrol { key, until, name: name.clone() }],
         me,
         &OwnerAuthArgs::default(),
         false,
@@ -81,7 +85,8 @@ pub(crate) async fn add_client_cmd(name: Option<String>, expires: Option<String>
         Ok(Some(_)) => {}
         // Cancelled, challenged or queued: nothing was enrolled, so the key file goes.
         other => {
-            let _ = std::fs::remove_file(&path);
+            let p = path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(p)).await;
             other?;
             return Ok(());
         }
@@ -93,7 +98,7 @@ pub(crate) async fn add_client_cmd(name: Option<String>, expires: Option<String>
 }
 
 /// Write `data` to a new file readable by its owner only; an existing file is an error, never replaced.
-fn write_new_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
+fn write_new_private_blocking(path: &std::path::Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -122,8 +127,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("addc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("c.connect-ip");
-        write_new_private(&p, b"one").unwrap();
-        assert!(write_new_private(&p, b"two").is_err());
+        write_new_private_blocking(&p, b"one").unwrap();
+        assert!(write_new_private_blocking(&p, b"two").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"one");
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&p).unwrap().permissions()) & 0o777, 0o600);

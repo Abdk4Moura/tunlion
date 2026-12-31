@@ -977,16 +977,18 @@ impl L3 {
     /// Start or stop the CONNECT-IP listener to match the `connect-ip` setting. Idempotent: it
     /// does nothing when the listener already is what the setting says.
     #[cfg(feature = "connect-ip")]
-    pub fn set_connect_ip(self: &Arc<Self>, on: bool, config_dir: &std::path::Path) -> Result<()> {
-        let mut held = self.connect_ip.lock().unwrap_or_else(|p| p.into_inner());
-        match (on, held.is_some()) {
+    pub async fn set_connect_ip(self: &Arc<Self>, on: bool, config_dir: std::path::PathBuf) -> Result<()> {
+        let running = self.connect_ip.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        match (on, running) {
             (true, false) => {
-                let key = connect_ip::tls::load_or_create_key(config_dir)?;
+                // The key file is read (or made) off the runtime's workers.
+                let key = tokio::task::spawn_blocking(move || connect_ip::tls::load_or_create_key_blocking(&config_dir)).await??;
                 let (tls, _) = connect_ip::tls::server_config(&key)?;
                 let host = Arc::new(connect_ip::host::L3Host(self.clone()));
-                *held = Some(connect_ip::listener::start(host, tls, connect_ip::listener::DEFAULT_PORT)?);
+                let listener = connect_ip::listener::start(host, tls, connect_ip::listener::DEFAULT_PORT)?;
+                *self.connect_ip.lock().unwrap_or_else(|p| p.into_inner()) = Some(listener);
             }
-            (false, true) => *held = None,
+            (false, true) => *self.connect_ip.lock().unwrap_or_else(|p| p.into_inner()) = None,
             _ => {}
         }
         Ok(())
@@ -1965,8 +1967,8 @@ impl MeshTunnel for L3 {
         L3::remove_by_pid(self, pid).await
     }
     #[cfg(feature = "connect-ip")]
-    fn set_connect_ip(self: Arc<Self>, on: bool, config_dir: &std::path::Path) -> anyhow::Result<()> {
-        L3::set_connect_ip(&self, on, config_dir)
+    async fn set_connect_ip(self: Arc<Self>, on: bool, config_dir: std::path::PathBuf) -> anyhow::Result<()> {
+        L3::set_connect_ip(&self, on, config_dir).await
     }
     async fn end_link_pump(&self, pid: &str) {
         L3::end_link_pump(self, pid).await

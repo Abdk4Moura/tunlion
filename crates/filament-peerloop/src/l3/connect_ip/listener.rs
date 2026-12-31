@@ -89,8 +89,8 @@ mod tests {
     async fn the_listener_owns_its_port_until_dropped_and_its_key_is_stable() {
         let dir = std::env::temp_dir().join(format!("cip-key-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let k1 = tls::load_or_create_key(&dir).unwrap();
-        assert_eq!(k1, tls::load_or_create_key(&dir).unwrap(), "the same key the second time");
+        let k1 = tls::load_or_create_key_blocking(&dir).unwrap();
+        assert_eq!(k1, tls::load_or_create_key_blocking(&dir).unwrap(), "the same key the second time");
         let (cfg, pin1) = tls::server_config(&k1).unwrap();
         assert_eq!(pin1, tls::server_config(&k1).unwrap().1, "the pin follows the key");
         let l = start(Arc::new(Nobody(watch::channel(0).0)), cfg, 0).unwrap();

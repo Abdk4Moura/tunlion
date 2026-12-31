@@ -44,7 +44,7 @@ impl ClientCertVerifier for AnyEd25519Client {
 pub const KEY_FILE: &str = "connect-ip-tls.pk8";
 
 /// The listener's PKCS#8 key: read from `dir`, or made and written there (owner-only) the first time.
-pub fn load_or_create_key(dir: &std::path::Path) -> Result<Vec<u8>> {
+pub fn load_or_create_key_blocking(dir: &std::path::Path) -> Result<Vec<u8>> {
     let path = dir.join(KEY_FILE);
     if let Ok(k) = std::fs::read(&path) {
         return Ok(k);
