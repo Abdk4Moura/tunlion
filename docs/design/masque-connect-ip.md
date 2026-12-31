@@ -389,9 +389,9 @@ the comparison includes the L3 overlay at 0 and 20 ms as the third row.
 
 1. **A new object kind for clients** (`ClientEnrol`, or `Enrol` with a leaf
    flag). It changes the signed-object wire format, so it needs approval. The
-   rank rules in section 9 depend on it. Recommendation: the new kind.
+   rank rules in section 9 depend on it. Recommendation: the new kind. **Owner: yes (2026-12-31).**
 2. **Rank bound on client scope** (section 9 rule 2), including exit routes at
-   rank 2 only. Recommendation: yes.
+   rank 2 only. Recommendation: yes. **Owner: yes (2026-12-31); see section 15 for how it lines up with the route rule now on `work/fresh-mesh`.**
 3. **Post-quantum on the `h3` path.** If the standard clients cannot offer
    X25519MLKEM768 today, either `h3` allows a classical group (weaker than every
    other tunlion link, stated on the enrolment screen) or standard clients wait.
@@ -651,3 +651,54 @@ and the 17 checks of 14.1 ran on a build with 0.23.49. After the pin, all 22
 unit tests pass and the loopback checks pass 17 of 17 in the three key
 exchange modes; the namespace measurements were not rerun, and the
 `ring` AES-GCM path they exercise is the same.
+
+## 15. Owner decisions (2026-12-31) and alignment with `work/fresh-mesh`
+
+Relayed by the peer from the coordinator. Section 12: item 1 yes (the new
+`ClientEnrol` kind), item 2 yes (rank bound on client scope, an exit at rank 2
+only), item 3 closed as hybrid-only on `h3`, item 4 yes (`add <name> --for
+connect-ip` and a serve setting after the `wireguard` setting precedent, no new
+verbs), item 5 done. Section 14.8: the receive buffer waits until the other
+loss is found; a TCP-through-tunnel figure is wanted (script in section 16).
+
+This branch is rebased on `origin/work/fresh-mesh` at `2996811a6`. It changes
+only `docs/design/` and `experiments/`, so nothing conflicted. What fresh-mesh
+now has, read from the tree, and what it changes here:
+
+1. **Routes are decided by grant, and a route grant counts only when an owner
+   credential signed it.** `Engine::route_prefix_rank(t, s, prefix)` returns the
+   highest live rank of the owner credentials that signed a `Route` grant from
+   `s` on router `t` covering `prefix`, and 0 when there is none; the router's
+   own device signature counts for its own filter but gives rank 0
+   (`tests/route_rank.rs`). The ROUTE_ADVERTISEMENT of section 5 must therefore
+   be built from this function (and `route_prefixes_on` for what a router may
+   serve), not from a second rule. Then the advertisement, the gate and the
+   device-to-device route decision cannot disagree.
+2. **An exit is a route of length 0 and needs rank 2.** `Asked::is_exit` is
+   `Route` with prefix length 0; `may_approve` accepts an exit answer only from
+   the target's owner at rank 2 or more. The same applies to a client: a
+   `Route(0.0.0.0/0)` or `Route(::/0)` grant naming a client key must be
+   signed by a credential of rank 2 or more, which is what
+   `route_prefix_rank(t, client, 0/0) >= 2` tests. This agrees with section 9
+   rule 2 and replaces its sentence that the bound needs a new check in
+   `check_signer`: for routes the engine already has the check, and the client
+   only has to be a principal it applies to.
+3. **A client has to be a principal `route_prefix_rank` accepts.** It requires
+   `device_ok` for both ends and a shared mesh. So `ClientEnrol` must make its
+   key pass `device_ok` for route and connect decisions and must not make it
+   a signer of any device object. That is the single engine change this needs
+   beyond the new kind; it is not yet written. Whether the engine reads the
+   client as `Grantee::Device(key id)` or through a new `Grantee` is open and
+   should follow how `WgPeer` is done if that has landed.
+4. **Request handling.** A client can ask for a route like a device does: a
+   request of kind `Asked::Route(prefix)` is approved by the owner only, never
+   by the router's own key, and an exit only at rank 2. A client key cannot
+   sign a request (it signs no device object), so for a client the owner
+   enrols it and grants the route directly; a client-initiated request is not
+   part of this design.
+5. **One discrepancy inside the tree that I did not resolve.** The engine's
+   comment on `Genesis` calls the primary-device key a passkey (rank 2), while
+   `requests.rs` calls it "the rank-1 owner key" and keeps it from an exit's
+   one touch. Section 9 follows the first. For an exit the second governs, so
+   section 9 and the section 3 setup ceremony should say that the primary-device
+   key does not approve an exit for a client.
