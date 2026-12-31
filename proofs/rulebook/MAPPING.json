@@ -637,9 +637,13 @@
       "model_gap": "The model has no per-device knowledge of its own removal; its removed device answers nothing (dns false). The sim test checks the device holds its removal online at the cut and after being offline.",
       "code": [
         "crates/filament-peerloop/src/access_store.rs::cert_revoked_frame",
-        "crates/filament-peerloop/src/access_store.rs::cut_objects_for"
+        "crates/filament-peerloop/src/access_store.rs::cut_objects_for",
+        "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs::gossip_taking"
       ],
       "guard": "crates/filament-peerloop/tests/dst_sim.rs::test_a_device_offline_at_its_removal_learns_it_when_it_returns",
+      "guard_also": [
+        "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs::a_cut_notice_is_taken_whoever_carried_it"
+      ],
       "second_sources": [
         {
           "surface": "crates",

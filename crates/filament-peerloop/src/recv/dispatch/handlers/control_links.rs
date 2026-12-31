@@ -350,7 +350,7 @@ impl RecvLoop<'_> {
         if let Some(line) = crate::access_store::gossip_trace_line("recv", &pid, &v) {
             self.log.debug(&line);
         }
-        let Some(peer_key) = self.gossip_peer_key(&pid) else {
+        let Some(taking) = gossip_taking(cut_notice, self.gossip_peer_key(&pid)) else {
             return;
         };
         let Some(mut msg) = crate::access_store::GossipMsg::from_json(&v) else {
@@ -393,7 +393,9 @@ impl RecvLoop<'_> {
         if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
             // A store an invitation join left rootless cannot read a mesh's
             // gossip: ask the sender for the mesh (crate::own_enrol).
-            if crate::access_store::PersistentAccessStore::has_files(&config_dir) {
+            if let (GossipTaking::Gossip(peer_key), true) =
+                (taking, crate::access_store::PersistentAccessStore::has_files(&config_dir))
+            {
                 self.ask_own_bundle(pid, peer_key);
             }
             return;
@@ -420,10 +422,15 @@ impl RecvLoop<'_> {
                 }
                 let live: std::collections::BTreeMap<[u8; 32], u64> =
                     connected.iter().map(|(_, key)| (*key, now)).collect();
-                let (step, audit, _) = if cut_notice {
-                    ps.apply_cut_notice(self_key.as_ref(), msg)?
-                } else {
-                    ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?
+                // A history audit is of the peer that sent its records: gossip
+                // only (a cut notice carries no history).
+                let (step, audit) = match taking {
+                    GossipTaking::CutNotice => (ps.apply_cut_notice(self_key.as_ref(), msg)?.0, None),
+                    GossipTaking::Gossip(peer_key) => {
+                        let (step, audit, _) =
+                            ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?;
+                        (step, audit.map(|a| (peer_key, a)))
+                    }
                 };
                 if ps.last_truncated_bytes() > 0 {
                     log.say(&format!(
@@ -488,7 +495,7 @@ impl RecvLoop<'_> {
                     log.note(&format!("access store: {inserted} object(s) applied from {pid}"));
                 }
                 let tamper_alert = match audit {
-                    Some(crate::access_store::HistoryAudit::Tampered { seq, kind }) => Some((
+                    Some((peer_key, crate::access_store::HistoryAudit::Tampered { seq, kind })) => Some((
                         crate::access_store::device_id(&peer_key),
                         kind.to_string(),
                         seq,
@@ -1060,6 +1067,33 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
     });
 }
 
+/// How an incoming gossip message is taken ([`gossip_taking`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GossipTaking {
+    /// Gossip from the peer whose device key the link proved: applied in the
+    /// scope that key has in this device's store.
+    Gossip([u8; 32]),
+    /// The signed objects a refusal carried (`link-revoked` `notice`).
+    CutNotice,
+}
+
+/// THE decision whether a gossip message on a link is taken, and how. Gossip
+/// only from a peer whose device key the link proved (its scope is that
+/// key's). A cut notice whatever its carrier has proven: what it gives this
+/// device is judged on this device's own store alone
+/// ([`crate::access_store::cut_notice_takes`]: only the cuts of this device,
+/// each signed by a credential this store already holds), never on who
+/// carried it, and the refusal that carries it comes as soon as the peer
+/// knows whose link it is, often before this device has proven that peer.
+/// Dropped then, it went with its link. Pure.
+pub(crate) fn gossip_taking(cut_notice: bool, carrier: Option<[u8; 32]>) -> Option<GossipTaking> {
+    match (cut_notice, carrier) {
+        (true, _) => Some(GossipTaking::CutNotice),
+        (false, Some(key)) => Some(GossipTaking::Gossip(key)),
+        (false, None) => None,
+    }
+}
+
 /// The key access-object gossip with a link is scoped by: the key the link
 /// authenticated ([`crate::access_gate::peer_device_key`], the access
 /// decisions' own reading, so a proof counts only while it holds on this
@@ -1228,6 +1262,20 @@ mod audit_record_tests {
 #[cfg(test)]
 mod tests {
     use super::resolve_peer_device_key;
+
+    /// A cut notice is taken on a link whose peer has proven nothing yet:
+    /// the refusal that carries it comes before the proof as often as not,
+    /// and the notice is judged on this device's own store alone. Gossip
+    /// still waits for the proven key that scopes it.
+    #[test]
+    fn a_cut_notice_is_taken_whoever_carried_it() {
+        use super::{gossip_taking, GossipTaking};
+        let k = [0x31u8; 32];
+        assert_eq!(gossip_taking(true, None), Some(GossipTaking::CutNotice), "a notice on a link still proving");
+        assert_eq!(gossip_taking(true, Some(k)), Some(GossipTaking::CutNotice), "a notice on a proven link");
+        assert_eq!(gossip_taking(false, Some(k)), Some(GossipTaking::Gossip(k)));
+        assert_eq!(gossip_taking(false, None), None, "gossip from a peer that proved no key");
+    }
 
     /// Gossip is scoped by the key the link authenticated: an admitted
     /// sibling's and a live proof's key, never a proof that no longer holds
