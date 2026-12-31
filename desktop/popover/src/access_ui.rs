@@ -284,7 +284,7 @@ fn rows(v: Vec<ax::RuleRow>) -> ModelRc<RuleRow> {
 /// The name `rules`/`groups --json` call a device by, for the device the
 /// window addresses as `addr` (its key name, from `devices --json`): by its
 /// key. This device is `me` in both.
-fn rules_name(s: &State, addr: &str) -> String {
+pub(super) fn rules_name(s: &State, addr: &str) -> String {
     s.device(addr).and_then(|d| ax::rules_name(&s.access.devices, &d.key)).unwrap_or(addr).to_string()
 }
 

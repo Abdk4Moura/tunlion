@@ -736,7 +736,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // own view (#964), else `devices --json` membership. Never the join keys
     // it used: a device can leave a group its key named.
     let groups = match s.access.groups.as_deref() {
-        Some(all) => tunlion_desktop_common::access::groups_of(all, tunlion_desktop_common::access::rules_name(&s.access.devices, &d.key).unwrap_or(&d.name)).join(", "),
+        Some(all) => tunlion_desktop_common::access::groups_of(all, &access_ui::rules_name(s, &d.name)).join(", "),
         None => view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| d.groups.join(", ")),
     };
     ui.set_device(device_item(&d, s.now));

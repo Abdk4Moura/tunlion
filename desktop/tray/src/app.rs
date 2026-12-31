@@ -1241,6 +1241,23 @@ mod tests {
         );
     }
 
+    /// One decision opens the window: open_or_focus. No other path starts a
+    /// window process (`--window`) or replaces the one running.
+    #[test]
+    fn only_open_or_focus_starts_the_window() {
+        let mut prod = String::new();
+        for (name, text) in [("app.rs", include_str!("app.rs")), ("main.rs", include_str!("main.rs")), ("native.rs", include_str!("native.rs")), ("linux.rs", include_str!("linux.rs"))] {
+            let cut = text.find("#[cfg(test)]\nmod tests").map_or(text, |i| &text[..i]);
+            prod.push_str(&format!("// {name}\n{cut}"));
+        }
+        let code: Vec<&str> = prod.lines().map(|l| l.split("//").next().unwrap_or_default()).collect();
+        let count = |n: &str| code.iter().filter(|l| l.contains(n)).count();
+        assert_eq!(count("open_or_focus("), 2, "its definition and the one caller, open_window");
+        assert_eq!(count("window_args("), 2, "its definition and open_window");
+        assert_eq!(count("\"--window\""), 1, "only window_args names the window");
+        assert_eq!(count("self.window = Some"), 0, "the window slot is filled by open_or_focus only");
+    }
+
     /// Opening the window while it runs brings that same window (the same
     /// process, with whatever it holds) to the front on the new route; it
     /// is never killed and started again.
