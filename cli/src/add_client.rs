@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use filament_peerloop::access_store::{device_id, now_utc_secs};
-use filament_peerloop::l3::connect_ip::{credential, listener, tls};
+use filament_peerloop::l3::connect_ip::{credential, listener};
 use tunlion_objects::Object;
 use tunlion_owner_proof::OwnerVerifier;
 
@@ -30,17 +30,23 @@ pub(crate) fn client_name(raw: Option<&str>) -> Result<String> {
     if name.chars().count() > 64 || name.chars().any(char::is_control) {
         bail_usage!("a client's name is one line of at most 64 characters");
     }
+    // The name is also the default file name: it must not leave the directory.
+    if name.contains(['/', '\\']) || name == "." || name == ".." {
+        bail_usage!("a client's name is not a path: no slashes");
+    }
     Ok(name.to_string())
 }
 
-/// The credential file: what the client loads, and what it needs to find and trust this device.
-pub(crate) fn credential_file(name: &str, id: &str, port: u16, pin: &[u8; 32], c: &credential::Credential) -> String {
+/// The credential file: the client's key. It does not name the router or pin it: the router is the
+/// device the owner grants the client a route on, and only that device knows its own listener key.
+pub(crate) fn credential_file(name: &str, id: &str, port: u16, c: &credential::Credential) -> String {
     format!(
         "# tunlion CONNECT-IP client \"{name}\" (id {id})\n\
-         # Keep this file private: it holds the client's key. Connect to this device's address, UDP port {port},\n\
-         # ALPN h3, and trust only the server key with this SHA-256 (SPKI): {pin}\n\
-         port {port}\nserver-pin-sha256 {pin}\n{cert}{key}",
-        pin = pin.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+         # Keep this file private: it holds the client's key.\n\
+         # Connect to the router's address, UDP port {port}, ALPN h3. Trust only the router's server key:\n\
+         # its SHA-256 (SPKI) is `datagrams.connect_ip.server_pin_sha256` in `tunlion status --json` run on the\n\
+         # router, the device that serves. Do not turn pinning off.\n\
+         port {port}\n{cert}{key}",
         cert = c.cert_pem,
         key = c.key_pem,
     )
@@ -60,8 +66,7 @@ pub(crate) async fn add_client_cmd(name: Option<String>, expires: Option<String>
     // key nobody enrolled, which opens nothing; the reverse would leave an enrolment with no key.
     let (n, i, p) = (name.clone(), id.clone(), path.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let pin = tls::pin_of(&tls::load_or_create_key_blocking(&config_dir)?)?;
-        write_new_private_blocking(&p, credential_file(&n, &i, listener::DEFAULT_PORT, &pin, &cred).as_bytes())
+        write_new_private_blocking(&p, credential_file(&n, &i, listener::DEFAULT_PORT, &cred).as_bytes())
     })
     .await??;
     let text = format!("add the CONNECT-IP client {name}");
@@ -94,6 +99,7 @@ pub(crate) async fn add_client_cmd(name: Option<String>, expires: Option<String>
     ui::say(&format!("{} added the client {name} ({id})", ui::paint(ui::Tone::Ok, "ok")));
     ui::say(&format!("  Its credential is in {} (private). Turn the listener on with `tunlion set connect-ip on`.", path.display()));
     ui::say(&format!("  Give it a route: tunlion grant {id} route <cidr> --on <router device>"));
+    ui::say("  To trust the router, pin its key: run `tunlion status --json` on the router and read datagrams.connect_ip.server_pin_sha256.");
     Ok(())
 }
 
@@ -119,6 +125,18 @@ mod tests {
         assert!(client_name(Some("  ")).is_err());
         assert!(client_name(Some("a\nb")).is_err());
         assert!(client_name(Some(&"x".repeat(65))).is_err());
+        for bad in ["../x", "a/b", "a\\b", "..", "."] {
+            assert!(client_name(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// The file holds the key and says where the router's pin is read; it pins no key of this device.
+    #[test]
+    fn the_file_names_where_the_pin_is_read_and_holds_none() {
+        let c = credential::new_client("x").unwrap();
+        let t = credential_file("x", "abcd", 4437, &c);
+        assert!(!t.contains("server-pin-sha256 "), "no pin value of the device that ran add");
+        assert!(t.contains("datagrams.connect_ip.server_pin_sha256") && t.contains("PRIVATE KEY"));
     }
 
     /// The credential file never overwrites, and holds only the owner's permissions.

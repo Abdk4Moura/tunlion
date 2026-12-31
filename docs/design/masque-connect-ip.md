@@ -303,8 +303,10 @@ How this design stays inside it:
 
 1. **A client key is not a credential.** It is never a `CredAdd`, has rank 0,
    and can sign nothing (3.2, rule 1). So it can never add or remove a
-   credential, directly or by a chain. The guard is a store test: a verified
-   `ClientEnrol` key as signer of every kind gives `SignerNotAllowed`.
+   credential, directly or by a chain. As built (17), the store accepts a device-signed object from any
+   Ed25519 key, a client's included, and the engine gives it no effect: a client's own signature never
+   passes `signer_may`. The guard is the model's CLIENT-SIGN property (a client-signed route or connect
+   grant counts for nothing) and its mutant, not a store refusal.
 2. **Enrolling a client does not exceed the enroller.** `ClientEnrol` is
    `SignedBy::Owner`, so any held credential may sign it, as `Enrol` can today.
    The scope a client gets is a separate step, and is bounded by rank so that
@@ -1131,3 +1133,44 @@ fails (`a_third_caller_in_l3_fails_the_guard`).
   the next `Gate::changes` tick (finding 1 in 17.3: until detach its ping to this device's own address
   passes). No change now.
 - The quiet-host reruns (0 ms, netns, TUN) with this binary, since the product gate costs 618 ns per packet.
+
+### 17.6 Review fixes (security review of a89b8894d, 2026-12-31)
+
+- **F1, an exit to a client.** One rule for a client subject, `Engine::client_covers`: a live route grant
+  signed by an owner credential holds the prefix, and an exit (a whole address family) needs rank 2 or
+  more. `decide` applies it to every `Ask::Route` for a client (on top of the grant path, which still
+  gives the reasons) and `Engine::client_routes` applies it to each advertised prefix, so the
+  advertisement and the per-packet answer cannot disagree. The model has the same two functions; the
+  property CLIENT-EXIT now checks the per-packet answer and the advertisement for a rank-1 key, the
+  router's own signature, rank 2 and the phrase. Mutants `client-exit-below-rank2` (the rank test is
+  dropped) and `client-route-by-grant` (per packet falls back to any grant) are both killed;
+  `client-signs-device-object` moved to a connect grant the client signs itself, since a route that the
+  client signs is now refused by the one rule whatever `signer_may` says. Vectors regenerated (752 decision
+  rows, 11 route-rank rows, each with the advertised list). Tests with a REAL signed store through
+  `Gate` (`gate.rs`, `client_chain`): rank-1, router-signed and phrase exits, a rank-1 ordinary route and a
+  routed packet. Each fails when its fix is reverted (checked).
+- **F2, an expired client.** `Engine::client_live` (`client_until > now`) is the one liveness test; the
+  gate calls it. A test with a real store and an expired `ClientEnrol` asserts `None`.
+- **F3, before a key is judged.** The key and `host.reach` are decided once, right after the handshake; a
+  key that is no client gets a closed connection (code 0x100) before any HTTP/3 state; a first request
+  that is not CONNECT-IP closes it; header sections are bounded (16 KiB); the listener has its own
+  transport config (256 KiB datagram buffer, 8 streams, 30 s idle) and refuses past 128 connections.
+- **F4, an enrolled client's memory.** A capsule over 64 KiB ends the session; the reply queue is bounded
+  (16) and a client that does not read its replies ends the session.
+- **F5, IPv4.** Only IPv6 prefixes are advertised (`view::reachable`): the client holds one IPv6 address and
+  the gate admits no other source. A granted IPv4 route is not carried until a client is assigned an IPv4
+  address too; that is not built. A routed IPv6 packet through a real gate is tested.
+- **F6, two sessions of a key.** A new session replaces the old (the old connection is closed, code 1); the
+  peer id is per session, so the old session's detach removes only its own. Tested.
+- **F7.** `changes()` is subscribed before `reach` is asked.
+- **F8, the pin.** `add --for connect-ip` no longer creates or reads a listener key on the device that
+  runs it, and the credential file holds no pin. The serving device shows the pin and port in `status
+  --json` (`datagrams.connect_ip`), and the file says where to read it. Not built: the CLI does not fetch
+  a router's pin over the overlay; the owner copies it.
+- **F9, F10 and notes.** A client's name may not hold a slash or be `.` or `..`. A classical-only client
+  cannot complete the handshake (test). CONTRACT.md has an entry for the wire surface. Doc 9 rule 1 now says
+  what is built. The `wg-reconcile` doc comment is back above its function. Two clients of one name are two
+  entries in the clients list.
+- **Not done.** Passing the verified key out of the TLS verifier instead of parsing the certificate a
+  second time (F10, optional). The Windows file ACL of the credential file (F9). The windows between a
+  removal and the next tick are unchanged (17.5).

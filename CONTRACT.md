@@ -1083,6 +1083,33 @@ An access request is filed under the asker's authenticated device key, and an
 approval grants exactly that key; the name the owner is shown is never
 resolved again.
 
+## MASQUE CONNECT-IP for enrolled clients (feature `connect-ip`, setting `connect-ip`, off by default)
+
+A standard CONNECT-IP client (RFC 9484 over HTTP/3, RFC 9297 datagrams) joins a device's overlay. Built only
+with the cargo feature `connect-ip`; the listener runs only while the setting `connect-ip` is on. Details:
+docs/design/masque-connect-ip.md.
+
+- **Endpoint.** Its own UDP socket, default port 4437, ALPN `h3`. Separate from the direct link: the
+  `filament-direct/3` and `filament-pair/1` ALPNs and their listener are not touched.
+- **TLS.** TLS 1.3 only, key exchange `X25519MLKEM768` only (a classical-only client cannot complete the
+  handshake). The server's identity is a listener key of its own (`connect-ip-tls.pk8` in the config
+  directory, mode 0600, never overwritten), separate from the device key. The client MUST present a
+  certificate with an Ed25519 key; it is proved (CertificateVerify) and not trusted: whose key it is, and
+  what it may do, is the access engine's answer for that key. A client pins the server key by the SHA-256 of
+  its SPKI, read on the serving device (`status --json`, `datagrams.connect_ip.server_pin_sha256`).
+- **Object.** `client_enrol` (owner-signed; body `key`, `until`, `name`), made by `add <name> --for
+  connect-ip`. A client is a subject of `connect` and `route` grants and of nothing else: no files, folders
+  or shell, not in any selector (all, group, default, pattern), never a router.
+- **Session.** One CONNECT-IP request per connection (`:protocol connect-ip`, `capsule-protocol: ?1`). The
+  server answers 200, sends ADDRESS_ASSIGN with the client's overlay address (IPv6, derived from its key; an
+  ADDRESS_REQUEST is answered with that address) and ROUTE_ADVERTISEMENT with this device's address and the
+  prefixes the engine says the client may route (IPv6 only; an exit needs an owner key of rank 2 or more).
+  The advertisement is re-sent when that changes and the session ends when the enrolment does. IP packets are
+  datagram context 0; every one goes through the same per-packet gate as an overlay peer's. A key that is
+  no client of this mesh gets its connection closed after the handshake. A new session of a key replaces the
+  old. Capsules over 64 KiB, header sections over 16 KiB and more than 128 connections at once are refused.
+- **Status.** `status --json` lists clients under `datagrams.clients`, never among the devices.
+
 ## Bootstrap card (fc1)
 
 A bootstrap card is a short self-describing string that says "this key,

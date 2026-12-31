@@ -421,7 +421,7 @@ impl Gate {
         }
         let client = access_store::device_id(key);
         let e = access_store::engine_from_parts(&v.objects, &v.local, &v.world, v.now);
-        (e.client_until(&client) > 0).then(|| super::connect_ip::view::reachable(&e, &v.self_id, &client))
+        e.client_live(&client).then(|| super::connect_ip::view::reachable(&e, &v.self_id, &client))
     }
 
     /// Record a packet we are sending through `pid`.
@@ -1348,6 +1348,102 @@ mod tests {
             !g_nokey.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8096)),
             "present store without self_key must fail closed"
         );
+    }
+
+    /// The production chain with a REAL signed store: the gate's own answer for a CONNECT-IP client
+    /// (`client_reach`, what is advertised) and its per-packet answer (`inbound`) are asked of the
+    /// same store and must agree. The fixtures of `server.rs` use a fake host, so only this covers
+    /// the engine, the view and the gate together.
+    #[cfg(feature = "connect-ip")]
+    mod client_chain {
+        use super::*;
+
+        const CLIENT: [u8; 32] = [0x77; 32];
+
+        fn client_v6() -> IpAddr {
+            IpAddr::V6(filament_overlay::addr_from_pubkey(&CLIENT))
+        }
+
+        /// A mesh whose phrase enrolled the router `me` and the client, and a rank-1 owner key.
+        fn mesh(client_until: Option<u64>) -> (Mesh, Ed25519KeyPair) {
+            let mut m = Mesh::new();
+            m.owner(OObject::ClientEnrol { key: CLIENT, until: client_until, name: "laptop".into() });
+            let (kp, pk) = gen_kp();
+            let cred = Credential { kind: CredKind::Device, key: PublicKey::ed25519(pk), label: "file".into(), held_on: Some(m.me) };
+            m.owner(OObject::CredAdd { cred });
+            (m, kp)
+        }
+
+        fn route_grant(m: &Mesh, cidr: &str, len: u8) -> OObject {
+            OObject::Grant(OGrant {
+                accounts: None,
+                intro: None,
+                from: OGrantee::Device(CLIENT),
+                verb: OVerb::Route(ObjPrefix::new(cidr.parse().unwrap(), len).unwrap()),
+                target: OTarget::Device(m.me),
+                until: None,
+            })
+        }
+
+        /// A route grant signed by the rank-1 owner key `kp`.
+        fn by_rank1(m: &mut Mesh, kp: &Ed25519KeyPair, obj: OObject) {
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            let signed = Signed::sign(obj, PublicKey::ed25519(pk), |b| kp.sign(b).as_ref().to_vec());
+            m.store.insert(&signed.encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+
+        fn gate(m: &Mesh) -> Gate {
+            let g = m.gate(None, CLIENT);
+            g.peer_up("c", "laptop", vec![client_v6()], Some(CLIENT));
+            g
+        }
+
+        /// What the client is told it may reach covers `dst`, and the gate lets a packet to it in.
+        fn answers(g: &Gate, dst: &str, len: u8) -> (bool, bool) {
+            let d = a(dst);
+            let told = g.client_reach(&CLIENT).unwrap_or_default().iter().any(|p| p.len <= len && p.contains(d));
+            (told, g.inbound("c", &build::echo(client_v6(), d, 1, true)))
+        }
+
+        /// An exit to a client takes an owner key of rank 2 or more. A rank-1 key and the router's own
+        /// signature open nothing, in the advertisement and per packet alike (review F1).
+        #[test]
+        fn an_exit_to_a_client_needs_rank_two_in_the_advertisement_and_per_packet() {
+            let dst = "2001:4860:4860::8888";
+            let (mut m, kp) = mesh(None);
+            let exit = route_grant(&m, "::", 0);
+            by_rank1(&mut m, &kp, exit);
+            assert_eq!(answers(&gate(&m), dst, 128), (false, false), "a rank-1 key opens no exit");
+            let (mut m, _) = mesh(None);
+            let own = route_grant(&m, "::", 0);
+            m.here(own.clone());
+            assert_eq!(answers(&gate(&m), dst, 128), (false, false), "the router's own signature opens no exit");
+            let (mut m, _) = mesh(None);
+            let exit = route_grant(&m, "::", 0);
+            m.owner(exit);
+            assert_eq!(answers(&gate(&m), dst, 128), (true, true), "the phrase opens it");
+        }
+
+        /// A rank-1 key still opens an ordinary prefix, and a packet to it goes through the real gate.
+        #[test]
+        fn a_rank_one_key_opens_an_ordinary_route_and_a_routed_packet_passes() {
+            let (mut m, kp) = mesh(None);
+            let r = route_grant(&m, "2001:db8:9::", 64);
+            by_rank1(&mut m, &kp, r);
+            let g = gate(&m);
+            assert_eq!(answers(&g, "2001:db8:9::5", 128), (true, true));
+            assert_eq!(answers(&g, "2001:db8:a::5", 128), (false, false), "nothing else");
+        }
+
+        /// A client whose enrolment has ended is not a client: nothing is advertised and no session
+        /// should be accepted or kept (review F2).
+        #[test]
+        fn an_expired_client_has_no_reach_at_all() {
+            let (m, _) = mesh(Some(10));
+            assert_eq!(gate(&m).client_reach(&CLIENT), None);
+            let (m, _) = mesh(Some(9999));
+            assert_eq!(gate(&m).client_reach(&CLIENT), Some(Vec::new()), "a live one with no grant has an empty reach");
+        }
     }
 }
 

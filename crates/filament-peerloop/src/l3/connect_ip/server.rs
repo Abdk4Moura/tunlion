@@ -56,10 +56,40 @@ pub fn client_key(der: &[u8]) -> Option<ClientKey> {
     spki.subject_public_key.data.as_ref().try_into().ok()
 }
 
-/// The peer id the L3 plane knows a client by.
-pub fn pid_of(client: &ClientKey) -> String {
-    format!("connect-ip:{}", client.iter().map(|b| format!("{b:02x}")).collect::<String>())
+/// The peer id the L3 plane knows one session of a client by. Per session, so that when a client
+/// reconnects the old session's detach removes only what the old session attached.
+pub fn pid_of(client: &ClientKey, session: usize) -> String {
+    format!("connect-ip:{}:{session}", client.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
+
+/// The live session of each client key: a new one takes the place of the old, which is closed (a
+/// client that lost its network reconnects before the old connection times out).
+#[derive(Default)]
+pub struct Sessions(Mutex<std::collections::HashMap<ClientKey, quinn::Connection>>);
+
+impl Sessions {
+    fn take_place(&self, key: ClientKey, conn: &quinn::Connection) {
+        let old = self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(key, conn.clone());
+        if let Some(old) = old {
+            old.close(1u32.into(), b"replaced by a newer session");
+        }
+    }
+    /// Leave, unless a newer session already holds the place.
+    fn leave(&self, key: &ClientKey, conn: &quinn::Connection) {
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if m.get(key).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+            m.remove(key);
+        }
+    }
+}
+
+/// A capsule the server will read from a client. The ones it understands (an address request) are
+/// a few dozen bytes; a longer one ends the session.
+const MAX_CAPSULE: usize = 64 * 1024;
+/// Replies waiting for a client that is not reading them; past this the session ends.
+const REPLY_QUEUE: usize = 16;
+/// The largest header section an unauthenticated peer may send in a request.
+const MAX_HEADERS: u64 = 16 * 1024;
 
 /// Datagrams from the client waiting for the L3 pump; past this the oldest-first rule is "drop the
 /// newest", as a full UDP socket would.
@@ -134,37 +164,51 @@ impl Transport for ClientLink {
 
 /// Serve one incoming connection to its end. Refuses (and says why on the wire) anything that is
 /// not a CONNECT-IP request from an enrolled client; one session per connection.
-pub async fn serve(incoming: quinn::Incoming, host: Arc<dyn Host>) -> Result<()> {
+pub async fn serve(incoming: quinn::Incoming, host: Arc<dyn Host>, sessions: Arc<Sessions>) -> Result<()> {
     let conn = incoming.await?;
+    // Subscribed before the engine is asked, so a change in between is seen (the session acts on it).
+    let changes = host.changes();
+    // Whose connection this is is decided once, from the handshake, before any HTTP/3 state exists:
+    // a key that is no client of this mesh gets a closed connection, not a server to talk to.
     let key = conn
         .peer_identity()
         .and_then(|i| i.downcast::<Vec<CertificateDer<'static>>>().ok())
         .and_then(|c| c.first().and_then(|c| client_key(c)));
-    let mut h3c: h3::server::Connection<Conn, Bytes> =
-        h3::server::builder().enable_extended_connect(true).enable_datagram(true).build(Conn::new(conn.clone())).await?;
+    let Some((key, first_reach)) = key.and_then(|k| host.reach(&k).map(|r| (k, r))) else {
+        conn.close(0x0100u32.into(), b"not an enrolled client");
+        return Ok(());
+    };
+    let mut reach = Some(first_reach);
+    let mut h3c: h3::server::Connection<Conn, Bytes> = h3::server::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .max_field_section_size(MAX_HEADERS)
+        .build(Conn::new(conn.clone()))
+        .await?;
     let mut reader = Some(h3c.get_datagram_reader());
     while let Some(resolver) = h3c.accept().await? {
         let (req, mut stream) = resolver.resolve_request().await?;
         let is_ip = req.method() == http::Method::CONNECT && req.extensions().get::<Protocol>() == Some(&Protocol::CONNECT_IP);
-        let reach = key.and_then(|k| host.reach(&k));
-        let (Some(key), Some(reach), true, true) = (key, reach, is_ip, reader.is_some()) else {
-            let status = if !is_ip {
-                400
-            } else if reader.is_none() {
-                409
-            } else {
-                403
-            };
+        let (Some(first), true, true) = (reach.take_if(|_| is_ip && reader.is_some()), is_ip, reader.is_some()) else {
+            let status = if !is_ip { 400 } else { 409 };
+            let started = reader.is_none();
             stream.send_response(http::Response::builder().status(status).body(())?).await?;
             stream.finish().await?;
+            if !started {
+                // Nothing was asked of us that a client does: do not keep the connection.
+                conn.close(0x0100u32.into(), b"a CONNECT-IP request is expected");
+                return Ok(());
+            }
             continue;
         };
         let sid = stream.id();
         let sender = h3c.get_datagram_sender(sid);
         let reader = reader.take().expect("checked above");
-        let (host2, conn2) = (host.clone(), conn.clone());
+        sessions.take_place(key, &conn);
+        let (host2, conn2, sessions2, changes2) = (host.clone(), conn.clone(), sessions.clone(), changes.clone());
         tokio::spawn(async move {
-            let _ = session(host2, conn2, key, reach, stream, reader, sender, sid).await;
+            let _ = session(host2, conn2.clone(), key, first, changes2, stream, reader, sender, sid).await;
+            sessions2.leave(&key, &conn2);
         });
     }
     Ok(())
@@ -176,6 +220,7 @@ async fn session(
     conn: quinn::Connection,
     key: ClientKey,
     mut reach: Vec<Prefix>,
+    mut changes: watch::Receiver<u64>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     mut reader: Rd,
     sender: Dg,
@@ -190,14 +235,15 @@ async fn session(
     let (mut send, mut recv) = stream.split();
 
     let (tx, rx) = mpsc::channel::<Bytes>(INBOUND_QUEUE);
+    let conn2 = conn.clone();
     let link = Arc::new(ClientLink {
         inbound: tokio::sync::Mutex::new(rx),
         sender: Mutex::new(sender),
-        conn,
+        conn: conn2,
         dead: AtomicBool::new(false),
         dropped: AtomicU64::new(0),
     });
-    let pid = pid_of(&key);
+    let pid = pid_of(&key, conn.stable_id());
     host.attach(&pid, &key, &host.name(&key), assigned, link.clone()).await;
 
     // Datagrams from the client: context 0 is an IP packet and goes to the pump, which asks the gate.
@@ -218,7 +264,7 @@ async fn session(
         anyhow::Ok(())
     };
     // Capsules from the client: an address request is answered with the derived address.
-    let (ctx, mut crx) = mpsc::unbounded_channel::<Bytes>();
+    let (ctx, mut crx) = mpsc::channel::<Bytes>(REPLY_QUEUE);
     let ctx2 = ctx.clone();
     let rd = async move {
         let mut buf: Vec<u8> = Vec::new();
@@ -232,16 +278,19 @@ async fn session(
                 if ty == capsule::ADDRESS_REQUEST {
                     let list = capsule::parse_address_list(v).ok_or_else(|| anyhow!("bad ADDRESS_REQUEST"))?;
                     let out: Vec<_> = list.iter().map(|a| capsule::Assigned { request_id: a.request_id, addr: assigned, prefix_len: 128 }).collect();
-                    let _ = ctx2.send(assign(&out));
+                    ctx2.try_send(assign(&out)).map_err(|_| anyhow!("the client is not reading its replies"))?;
                 }
                 buf.drain(..used);
+            }
+            // What is left is one capsule not yet whole: its declared length is the client's to claim.
+            if buf.len() > MAX_CAPSULE {
+                bail!("a capsule over {MAX_CAPSULE} bytes");
             }
         }
         anyhow::Ok(())
     };
     // The engine's answer is asked again on every change: the advertisement follows it, and the
     // session ends when the client is no longer enrolled.
-    let mut changes = host.changes();
     let host2 = host.clone();
     let follow = async move {
         while changes.changed().await.is_ok() {
@@ -249,7 +298,7 @@ async fn session(
                 None => return anyhow::Ok(()),
                 Some(now) if now != reach => {
                     reach = now;
-                    let _ = ctx.send(advert(&reach));
+                    ctx.try_send(advert(&reach)).map_err(|_| anyhow!("the client is not reading its replies"))?;
                 }
                 Some(_) => {}
             }
@@ -284,6 +333,8 @@ mod tests {
         attached: tokio::sync::Notify,
         detached: tokio::sync::Notify,
         tx: watch::Sender<u64>,
+        /// The pids attached and detached, in order.
+        pids: Mutex<(Vec<String>, Vec<String>)>,
     }
 
     #[async_trait]
@@ -303,11 +354,13 @@ mod tests {
         fn changes(&self) -> watch::Receiver<u64> {
             self.tx.subscribe()
         }
-        async fn attach(&self, _: &str, _: &ClientKey, _: &str, _: IpAddr, link: Arc<dyn Transport>) {
+        async fn attach(&self, pid: &str, _: &ClientKey, _: &str, _: IpAddr, link: Arc<dyn Transport>) {
+            self.pids.lock().unwrap().0.push(pid.to_string());
             *self.link.lock().await = Some(link);
             self.attached.notify_one();
         }
-        async fn detach(&self, _: &str) {
+        async fn detach(&self, pid: &str) {
+            self.pids.lock().unwrap().1.push(pid.to_string());
             self.detached.notify_one();
         }
     }
@@ -331,7 +384,10 @@ mod tests {
 
     /// A client with a fresh Ed25519 key; returns the endpoint config and the key.
     fn client() -> (quinn::ClientConfig, ClientKey) {
-        let provider = Arc::new(filament_signal::hybrid_kx::peer_provider());
+        client_with(Arc::new(filament_signal::hybrid_kx::peer_provider()))
+    }
+
+    fn client_with(provider: Arc<rustls::crypto::CryptoProvider>) -> (quinn::ClientConfig, ClientKey) {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["client".into()]).unwrap().self_signed(&kp).unwrap();
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -381,11 +437,12 @@ mod tests {
         let (cc_in, key_in) = client();
         let (cc_out, _) = client();
         let (tx, _) = watch::channel(0);
-        let host = Arc::new(Fake { enrolled: key_in, on: AtomicBool::new(true), link: Default::default(), attached: Default::default(), detached: Default::default(), tx });
+        let host = Arc::new(Fake { enrolled: key_in, on: AtomicBool::new(true), link: Default::default(), attached: Default::default(), detached: Default::default(), tx, pids: Default::default() });
         let h = host.clone();
+        let sessions = Arc::new(Sessions::default());
         tokio::spawn(async move {
             while let Some(inc) = ep.accept().await {
-                tokio::spawn(serve(inc, h.clone()));
+                tokio::spawn(serve(inc, h.clone(), sessions.clone()));
             }
         });
         (host, to, cc_in, cc_out)
@@ -393,14 +450,19 @@ mod tests {
 
     const BOUND: Duration = Duration::from_secs(20);
 
-    /// A key the host has not enrolled is refused at the request (403) and is never attached; an
+    /// A key the host has not enrolled gets its connection closed as soon as the handshake is done,
+    /// before any HTTP/3 state, and is never attached; an
     /// enrolled one gets its address and the engine's routes, its datagrams reach the link the L3 pump
     /// reads, and what the link sends reaches it.
     #[tokio::test]
     async fn an_unenrolled_key_is_refused_and_an_enrolled_one_is_attached_and_carries_packets() {
         let (host, to, cc_in, cc_out) = up();
-        let (status, ..) = tokio::time::timeout(BOUND, request(cc_out, to)).await.unwrap();
-        assert_eq!(status, 403, "an unenrolled key");
+        let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = tokio::time::timeout(BOUND, ep.connect_with(cc_out, to, "connect-ip").unwrap()).await.unwrap().unwrap();
+        match tokio::time::timeout(BOUND, conn.closed()).await.unwrap() {
+            quinn::ConnectionError::ApplicationClosed(c) => assert_eq!(c.error_code, 0x0100u32.into(), "{c:?}"),
+            other => panic!("an unenrolled key must be closed by the server, got {other:?}"),
+        }
         assert!(host.link.lock().await.is_none(), "an unenrolled key is never attached");
 
         let (status, buf, conn, mut stream) = tokio::time::timeout(BOUND, request(cc_in, to)).await.unwrap();
@@ -439,5 +501,53 @@ mod tests {
         host.on.store(false, Ordering::Relaxed);
         host.tx.send_modify(|n| *n += 1);
         tokio::time::timeout(BOUND, host.detached.notified()).await.expect("detached after the engine's answer changed");
+    }
+
+    /// The same key connecting again takes the first session's place: the first connection is closed,
+    /// and its detach removes only what it attached (its own peer id), not the live session.
+    #[tokio::test]
+    async fn a_second_session_of_a_key_replaces_the_first_and_detaches_only_itself() {
+        let (host, to, cc_in, _) = up();
+        let (status, _, first, _s1) = tokio::time::timeout(BOUND, request(cc_in.clone(), to)).await.unwrap();
+        assert_eq!(status, 200);
+        tokio::time::timeout(BOUND, host.attached.notified()).await.unwrap();
+        let (status, _, _second, _s2) = tokio::time::timeout(BOUND, request(cc_in, to)).await.unwrap();
+        assert_eq!(status, 200);
+        match tokio::time::timeout(BOUND, first.closed()).await.unwrap() {
+            quinn::ConnectionError::ApplicationClosed(c) => assert_eq!(c.error_code, 1u32.into()),
+            other => panic!("the first session is closed, got {other:?}"),
+        }
+        tokio::time::timeout(BOUND, host.detached.notified()).await.expect("the first session is detached");
+        let (attached, gone) = host.pids.lock().unwrap().clone();
+        assert_eq!(attached.len(), 2);
+        assert_ne!(attached[0], attached[1], "a peer id per session");
+        assert_eq!(gone, [attached[0].clone()], "only the first session detaches");
+    }
+
+    /// A client that declares a huge capsule and keeps sending is cut off: the server does not buffer
+    /// without bound.
+    #[tokio::test]
+    async fn a_capsule_longer_than_the_limit_ends_the_session() {
+        let (host, to, cc_in, _) = up();
+        let (status, _, _conn, mut stream) = tokio::time::timeout(BOUND, request(cc_in, to)).await.unwrap();
+        assert_eq!(status, 200);
+        tokio::time::timeout(BOUND, host.attached.notified()).await.unwrap();
+        let mut c = Vec::new();
+        capsule::put_varint(&mut c, capsule::ADDRESS_REQUEST);
+        capsule::put_varint(&mut c, 10_000_000);
+        c.extend(std::iter::repeat(0u8).take(MAX_CAPSULE + 1));
+        stream.send_data(Bytes::from(c)).await.unwrap();
+        tokio::time::timeout(BOUND, host.detached.notified()).await.expect("an oversize capsule ends the session");
+    }
+
+    /// The key exchange is the hybrid group only (owner decision 12.3): a client that offers only
+    /// classical groups cannot complete the handshake, so it never reaches the server.
+    #[tokio::test]
+    async fn a_classical_only_client_cannot_connect() {
+        let (_host, to, ..) = up();
+        let (cc, _) = client_with(Arc::new(rustls::crypto::ring::default_provider()));
+        let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let r = tokio::time::timeout(BOUND, ep.connect_with(cc, to, "connect-ip").unwrap()).await.unwrap();
+        assert!(r.is_err(), "a classical-only handshake must fail");
     }
 }

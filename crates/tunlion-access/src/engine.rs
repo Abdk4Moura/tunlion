@@ -757,6 +757,12 @@ impl<'a> Engine<'a> {
             .map_or(0, |e| e.min(self.mesh_until))
     }
 
+    /// Whether `c` is an enrolled client right now: its enrolment has not ended. THE liveness test
+    /// of a client; `client_until` is when it ends and is above 0 for an enrolment that already has.
+    pub fn client_live(&self, c: &str) -> bool {
+        self.client_until(c) > self.now
+    }
+
     /// How long `s` stays inside as a subject: a member's membership, or a client's enrolment.
     fn subject_until(&self, s: &str) -> Time {
         self.member_until(s).max(self.client_until(s))
@@ -1517,7 +1523,15 @@ impl<'a> Engine<'a> {
             }
         }
         match ask {
-            Ask::Route(_) => self.by_grant(t, s, ask),
+            Ask::Route(a) => {
+                let r = self.by_grant(t, s, ask);
+                // A client's route is the one client rule's ([`Engine::client_covers`]), not any grant's.
+                let host = Prefix { addr: *a, len: if a.is_ipv4() { 32 } else { 128 } };
+                if r.0 && self.client_until(s) > 0 && !self.client_covers(t, s, host) {
+                    return (false, Reason::NoGrant);
+                }
+                r
+            }
             Ask::Connect(Service::Loopback(p)) => self.lo_decide(t, s, *p).0,
             Ask::Connect(svc) => {
                 let port = match svc {
@@ -1663,6 +1677,28 @@ impl<'a> Engine<'a> {
             .map(|(_, rank)| rank)
             .max()
             .unwrap_or(0)
+    }
+
+    /// THE route rule for a client subject, asked per packet (a host prefix) and for each prefix
+    /// advertised: a live route grant signed by an owner credential holds all of `prefix` and names
+    /// `c`, and when the grant's own prefix is a whole address family (an exit) its signer is
+    /// [`crate::net::EXIT_MIN_RANK`] or more. The router's own signature and a rank-1 key never open
+    /// an exit to a client: a standard client installs whatever it is told, so this is the only place
+    /// the owner's rank decision can be kept.
+    fn client_covers(&self, t: &str, c: &str, prefix: Prefix) -> bool {
+        self.objs.iter().filter_map(|o| self.live_route_grant(o, t, Some(c))).any(|(g, rank)| {
+            g.len <= prefix.len && g.contains(prefix.addr) && rank >= if g.is_exit() { crate::net::EXIT_MIN_RANK } else { 1 }
+        })
+    }
+
+    /// What router `t` advertises to the client `c`: the prefixes it serves that
+    /// [`Engine::client_covers`] holds for, in [`Engine::route_prefixes_on`]'s order. Nothing for a
+    /// pair that shares no mesh.
+    pub fn client_routes(&self, t: &str, c: &str) -> Vec<Prefix> {
+        if !self.device_ok(t) || !self.device_ok(c) || self.shares_mesh(t, c).is_none() {
+            return Vec::new();
+        }
+        self.route_prefixes_on(t).into_iter().filter(|p| self.client_covers(t, c, *p)).collect()
     }
 
     /// The prefixes live owner-signed route grants name `t` the router for,

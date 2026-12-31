@@ -1407,7 +1407,13 @@ class Engine:
             if verb == "route":
                 return False, "OUTSIDER"
         if verb == "route":
-            return (True, "GRANT") if self.granted(t, s, "route", arg) else (False, self.refusal(t, s, "route", arg))
+            if not self.granted(t, s, "route", arg):
+                return False, self.refusal(t, s, "route", arg)
+            if self.client_until(s) > 0 and MUTANT != "client-route-by-grant":
+                host = f"{arg}/{ipaddress.ip_address(arg).max_prefixlen}"
+                if not self.client_covers(t, s, host):
+                    return False, "NO-GRANT"      # a client's route is the one client rule's, not any grant's
+            return True, "GRANT"
         if verb == "connect" and isinstance(arg, tuple) and MUTANT != "lan-covers-loopback":
             return self.lo_decide(t, s, arg)[0]
         if verb == "connect" and isinstance(arg, tuple):
@@ -1526,8 +1532,6 @@ class Engine:
             if not (gp.overlaps(p) if MUTANT == "route-prefix-overlap" else p.subnet_of(gp)):
                 continue
             best = max(best, self.live_route_rank(g, t, s))
-        if MUTANT == "client-exit-below-rank2" and best and p.prefixlen == 0 and s in CLIENTS:
-            best = max(best, 2)
         return best
 
     def route_prefixes_on(self, t):
@@ -1542,13 +1546,38 @@ class Engine:
                 out.append(p)
         return out
 
+    def client_covers(self, t, s, net):
+        """THE route rule for a client subject (CLIENT-EXIT), asked per packet (a host prefix) and
+        for each advertised prefix: a live route grant signed by an owner credential holds all of
+        `net`, and when the grant's own prefix is the whole address family (an exit) its signer is
+        rank 2 or more. The router's own signature and a rank-1 key never open an exit."""
+        p = ipaddress.ip_network(net)
+        for g in self.of("grant"):
+            if not g[2].startswith("route:"):
+                continue
+            gp = ipaddress.ip_network(g[2][len("route:"):])
+            if gp.version != p.version or not p.subnet_of(gp):
+                continue
+            need = 1 if gp.prefixlen > 0 or MUTANT == "client-exit-below-rank2" else 2
+            if self.live_route_rank(g, t, s) >= need:
+                return True
+        return False
+
+    def client_routes(self, t, s):
+        """What the router t advertises to the client s: what it serves, that the one rule holds
+        for. Nothing for a pair that shares no mesh."""
+        if not self.device_ok(t) or not self.device_ok(s) or not self.shares_mesh(t, s):
+            return []
+        return [p for p in self.route_prefixes_on(t) if self.client_covers(t, s, p)]
+
 
 # --- clients: a CONNECT-IP client is a subject for connect and route, and nothing else -------
 
 CLIENT_MUTANTS = [
     ("client-in-all", "CLIENT-ALL", "a client is a live member, so all, group, default and pattern rules reach it"),
-    ("client-signs-device-object", "CLIENT-SIGN", "a client's own signature makes a device-signed route grant count"),
-    ("client-exit-below-rank2", "CLIENT-EXIT", "an exit route to a client reports rank 2 whoever signed it"),
+    ("client-signs-device-object", "CLIENT-SIGN", "a client's own signature makes a device-signed grant count"),
+    ("client-exit-below-rank2", "CLIENT-EXIT", "the rank test is dropped: a rank-1 key opens an exit to a client"),
+    ("client-route-by-grant", "CLIENT-EXIT", "a client's route per packet is any grant's, not the one client rule's"),
     ("client-uses-files", "CLIENT-VERB", "a client is asked for files, folders and shell"),
     ("client-as-target", "CLIENT-TARGET", "a client is a router: a grant can name it the target"),
     ("client-expiry-ignored", "CLIENT-END", "a client's grants outlive its enrolment"),
@@ -1597,7 +1626,8 @@ def _client_check(collect):
         got = (rk, rk > 0)
         if collect is not None:
             collect.setdefault("route_rank", []).append({"fixture": tag, "now": now, "objects": enc(o), "local": enc_local(local),
-                                                         "via": t, "subject": s_, "prefix": prefix, "rank": got[0]})
+                                                         "via": t, "subject": s_, "prefix": prefix, "rank": got[0],
+                                                         "reach": e.client_routes(t, s_)})
         return got
 
     def bad(code, msg):
@@ -1613,13 +1643,24 @@ def _client_check(collect):
         return bad("CLIENT-IN", f"the route grant by a passkey ranks {rank('x', o, 'pop', 'cl', lan)}, not (2, True)")
     if row("client-no-grant", enrolled, ("pop", "cl", "connect", "jellyfin"))[0]:
         return bad("CLIENT-IN", "a client with no grant is allowed")
-    # CLIENT-EXIT
-    for prefix in (exit4, exit6):
+    # CLIENT-EXIT: per packet and in the advertisement, one rule. An exit needs an owner signer of rank 2+;
+    # a route grant the router signed itself opens nothing for a client.
+    for prefix, dst in ((exit4, "8.8.8.8"), (exit6, "2001:4860:4860::8888")):
         n += 1
-        for signer, want in (("okphone", 1), ("pk1", 2), ("phrase", 3)):
-            got = rank("client-exit-" + signer, enrolled + [route(prefix, signer)], "pop", "cl", prefix)
-            if got != (want, True):
-                return bad("CLIENT-EXIT", f"an exit {prefix} signed by {signer} gives {got}, not ({want}, True)")
+        for signer, ok in (("okphone", False), ("pop", False), ("pk1", True), ("phrase", True)):
+            o = enrolled + [route(prefix, signer)]
+            got = row("client-exit-" + signer, o, ("pop", "cl", "route", dst))
+            adv = Engine(o, local, 5).client_routes("pop", "cl")
+            if got[0] != ok or (prefix in adv) != ok:
+                return bad("CLIENT-EXIT", f"an exit {prefix} signed by {signer}: packet {got}, advertised {prefix in adv}, want {ok}")
+        if rank("client-exit-rank1", enrolled + [route(prefix, "okphone")], "pop", "cl", prefix) != (1, True):
+            return bad("CLIENT-EXIT", "the rank a rank-1 exit reports is not 1")
+    # a rank-1 key still opens an ordinary prefix, and the router's own signature never does
+    n += 1
+    for signer, ok in (("okphone", True), ("pop", False)):
+        o = enrolled + [route(lan, signer)]
+        if row("client-lan-" + signer, o, ("pop", "cl", "route", "192.168.1.7"))[0] != ok or (lan in Engine(o, local, 5).client_routes("pop", "cl")) != ok:
+            return bad("CLIENT-EXIT", f"a {lan} route signed by {signer}: want {ok}")
     # CLIENT-ALL: rules naming every principal of a kind never reach the client
     n += 1
     wide = enrolled + [("grant", ("all",), "files", ("all",), FOREVER, "phrase"), ("grant", ("all",), "connect", ("svc", "pop", "jellyfin"), FOREVER, "phrase"),
@@ -1650,6 +1691,9 @@ def _client_check(collect):
     own = enrolled + [route(lan, "cl")]
     if rank("client-self-signed", own, "pop", "cl", lan)[1]:
         return bad("CLIENT-SIGN", "a route grant the client signed itself counts")
+    selfgrant = enrolled + [("grant", ("dev", "cl"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "cl")]
+    if row("client-self-connect", selfgrant, ("pop", "cl", "connect", "jellyfin"))[0]:
+        return bad("CLIENT-SIGN", "a connect grant the client signed itself counts")
     # CLIENT-TARGET
     n += 1
     if rank("client-as-router", enrolled + [route(lan, "pk1", frm=("dev", "pop"), to=("dev", "cl"))], "cl", "pop", lan)[1]:
@@ -6219,6 +6263,8 @@ def replay_rows():
         e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
         if e.route_prefix_rank(r["via"], r["subject"], r["prefix"]) != r["rank"]:
             return f"VECTOR differs: route rank {r['prefix']} via {r['via']} for {r['subject']}"
+        if e.client_routes(r["via"], r["subject"]) != r["reach"]:
+            return f"VECTOR differs: {r['via']} advertises {e.client_routes(r['via'], r['subject'])} to {r['subject']}, the file says {r['reach']}"
     return None
 
 

@@ -191,7 +191,6 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// The WireGuard peer reconcile (budget phase `wg-reconcile`).
     /// The CONNECT-IP listener follows the `connect-ip` setting, checked on a timer like the WireGuard
     /// reconcile above. The setting is global, so a daemon that is not serving is the only one that
     /// ever starts it.
@@ -211,6 +210,7 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// The WireGuard peer reconcile (budget phase `wg-reconcile`).
     pub(in crate::recv::dispatch) async fn wg_reconcile(&mut self) {
         let RecvLoop {
             ref log,

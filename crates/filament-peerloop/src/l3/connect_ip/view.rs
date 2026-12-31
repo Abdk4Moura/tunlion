@@ -6,16 +6,16 @@ use tunlion_access::{Engine, Prefix};
 
 use super::capsule;
 
-/// The prefixes `router` serves that `client` holds a route grant for, in the engine's order. The
-/// engine decides each one (`route_prefix_rank`: above 0 means a live owner-signed grant holds
-/// it; the rank itself is what the receiver checks of an exit): this function only asks. A client the engine does not know, a cut or
+/// The prefixes `router` serves that `client` may route through it, in the engine's order. The
+/// engine decides ([`Engine::client_routes`], the same rule the gate asks per packet, an exit
+/// needing a rank-2 owner key): this function only asks. A client the engine does not know, a cut or
 /// frozen one, or one outside the mesh gets nothing.
+///
+/// Only IPv6 prefixes are carried: the client holds one IPv6 overlay address and the gate admits no
+/// other source, so an IPv4 packet from it is dropped. A granted IPv4 route is not advertised until
+/// the client is assigned an IPv4 address too (docs/design/masque-connect-ip.md 17.1).
 pub fn reachable(engine: &Engine<'_>, router: &str, client: &str) -> Vec<Prefix> {
-    engine
-        .route_prefixes_on(router)
-        .into_iter()
-        .filter(|p| engine.route_prefix_rank(router, client, *p) > 0)
-        .collect()
+    engine.client_routes(router, client).into_iter().filter(|p| p.addr.is_ipv6()).collect()
 }
 
 /// What ROUTE_ADVERTISEMENT carries: this device's own address for the client and each reachable
@@ -95,12 +95,26 @@ mod tests {
     /// The client reaches what a grant names and nothing else; a client nobody enrolled reaches nothing.
     #[test]
     fn a_client_reaches_its_granted_prefixes_and_an_unenrolled_key_none() {
-        let objs = objects(&["192.168.1.0/24", "10.9.0.0/16"]);
+        let objs = objects(&["2001:db8:9::/64", "fd10::/16", "192.168.1.0/24"]);
         let mut got = asked(&objs, "c");
         got.sort();
-        assert_eq!(got, ["10.9.0.0/16", "192.168.1.0/24"]);
+        assert_eq!(got, ["2001:db8:9::/64", "fd10::/16"], "IPv4 is granted but not carried");
         assert!(asked(&objs, "stranger").is_empty());
         assert!(asked(&objects(&[]), "c").is_empty(), "no grant, no route");
+    }
+
+    /// An exit to a client is the owner's, at a rank that may approve one: the phrase's is advertised,
+    /// the router's own signature is not (a client has no other check of its own).
+    #[test]
+    fn an_exit_is_advertised_only_when_an_owner_key_of_rank_two_or_more_signed_it() {
+        let mut objs = objects(&["::/0"]);
+        assert_eq!(asked(&objs, "c"), ["::/0"]);
+        for o in &mut objs {
+            if let Object::Grant(g) = o {
+                g.signer = Signer::Device("r".into());
+            }
+        }
+        assert!(asked(&objs, "c").is_empty(), "the router's own signature opens no exit for a client");
     }
 
     /// An exit is the whole space: v4 and v6 each as one range, after the device's own address.

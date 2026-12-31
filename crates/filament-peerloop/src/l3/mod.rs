@@ -140,7 +140,9 @@ impl PumpLinks {
                     link.tun_err.load(Ordering::Relaxed).into(),
                 );
             }
-            links.insert(link.name.clone(), r);
+            // Two links of one name (two clients enrolled under it) are two entries, not one.
+            let shown = if links.contains_key(&link.name) { format!("{} [{pid}]", link.name) } else { link.name.clone() };
+            links.insert(shown, r);
         }
         links
     }
@@ -971,7 +973,12 @@ impl L3 {
                 }
             }
         }
-        serde_json::json!({ "links": links, "clients": clients, "tun": tun })
+        let mut report = serde_json::json!({ "links": links, "clients": clients, "tun": tun });
+        #[cfg(feature = "connect-ip")]
+        if let Some(l) = self.connect_ip.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            report["connect_ip"] = l.info();
+        }
+        report
     }
 
     /// Start or stop the CONNECT-IP listener to match the `connect-ip` setting. Idempotent: it
@@ -983,9 +990,9 @@ impl L3 {
             (true, false) => {
                 // The key file is read (or made) off the runtime's workers.
                 let key = tokio::task::spawn_blocking(move || connect_ip::tls::load_or_create_key_blocking(&config_dir)).await??;
-                let (tls, _) = connect_ip::tls::server_config(&key)?;
+                let (tls, pin) = connect_ip::tls::server_config(&key)?;
                 let host = Arc::new(connect_ip::host::L3Host(self.clone()));
-                let listener = connect_ip::listener::start(host, tls, connect_ip::listener::DEFAULT_PORT)?;
+                let listener = connect_ip::listener::start(host, tls, pin, connect_ip::listener::DEFAULT_PORT)?;
                 *self.connect_ip.lock().unwrap_or_else(|p| p.into_inner()) = Some(listener);
             }
             (false, true) => *self.connect_ip.lock().unwrap_or_else(|p| p.into_inner()) = None,

@@ -52,8 +52,8 @@ mod boundary {
     #[test]
     fn what_a_client_may_reach_is_asked_in_one_place() {
         let files = files();
-        let asks = files.iter().filter(|(n, code)| *n != "view.rs" && code.contains("route_prefix_rank")).count();
-        assert_eq!(asks, 0, "route_prefix_rank is asked only in view.rs");
-        assert!(files.iter().find(|(n, _)| *n == "view.rs").unwrap().1.contains("route_prefix_rank"));
+        let asks = files.iter().filter(|(n, code)| *n != "view.rs" && code.contains("client_routes")).count();
+        assert_eq!(asks, 0, "client_routes is asked only in view.rs");
+        assert!(files.iter().find(|(n, _)| *n == "view.rs").unwrap().1.contains("client_routes"));
     }
 }

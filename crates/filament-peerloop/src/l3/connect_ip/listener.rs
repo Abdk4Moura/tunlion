@@ -3,24 +3,56 @@
 //! setting is on; dropping the [`Listener`] closes the socket and ends every session.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::task::JoinHandle;
 
-use super::server::{serve, Host};
+use super::server::{serve, Host, Sessions};
 
 /// The default UDP port. Not a registered one; 4437 follows the direct link's own unregistered range.
 pub const DEFAULT_PORT: u16 = 4437;
 
+/// Connections at once, enrolled or not. A handshake costs a client one certificate and this
+/// device a TLS handshake and an HTTP/3 setup; past this an incoming connection is refused.
+pub const MAX_CONNECTIONS: usize = 128;
+
+/// What one connection may hold. The defaults suit a general server: a megabyte of datagram buffer
+/// and a hundred streams per connection, for peers that have not yet shown a key.
+fn transport() -> quinn::TransportConfig {
+    let mut t = quinn::TransportConfig::default();
+    t.datagram_receive_buffer_size(Some(256 * 1024));
+    t.max_concurrent_bidi_streams(8u8.into());
+    t.max_concurrent_uni_streams(8u8.into());
+    t.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().expect("a small timeout")));
+    t
+}
+
+/// Counts a connection while it lives.
+struct Counted(Arc<AtomicUsize>);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Listener {
     task: JoinHandle<()>,
     endpoint: quinn::Endpoint,
+    pin: [u8; 32],
 }
 
 impl Listener {
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.endpoint.local_addr()?)
+    }
+
+    /// What a client needs to find and trust this listener, for `status --json`: the port and the
+    /// SHA-256 of the server key (SPKI) it must pin. The owner reads it on the device that serves.
+    pub fn info(&self) -> serde_json::Value {
+        let pin: String = self.pin.iter().map(|b| format!("{b:02x}")).collect();
+        serde_json::json!({ "port": self.endpoint.local_addr().map(|a| a.port()).unwrap_or(0), "server_pin_sha256": pin })
     }
 }
 
@@ -32,22 +64,31 @@ impl Drop for Listener {
 }
 
 /// Bind `port` (dual-stack when the host has IPv6) and serve every incoming connection with `host`.
-pub fn start(host: Arc<dyn Host>, tls: quinn::ServerConfig, port: u16) -> Result<Listener> {
+pub fn start(host: Arc<dyn Host>, mut tls: quinn::ServerConfig, pin: [u8; 32], port: u16) -> Result<Listener> {
+    tls.transport_config(Arc::new(transport()));
     let v6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
     let v4: SocketAddr = (std::net::Ipv4Addr::UNSPECIFIED, port).into();
     let endpoint = quinn::Endpoint::server(tls.clone(), v6)
         .or_else(|_| quinn::Endpoint::server(tls, v4))
         .with_context(|| format!("bind UDP {port}"))?;
     let ep = endpoint.clone();
+    let sessions = Arc::new(Sessions::default());
+    let open = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
-            let host = host.clone();
+            if open.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                open.fetch_sub(1, Ordering::Relaxed);
+                incoming.refuse();
+                continue;
+            }
+            let (host, sessions, counted) = (host.clone(), sessions.clone(), Counted(open.clone()));
             tokio::spawn(async move {
-                let _ = serve(incoming, host).await;
+                let _counted = counted;
+                let _ = serve(incoming, host, sessions).await;
             });
         }
     });
-    Ok(Listener { task, endpoint })
+    Ok(Listener { task, endpoint, pin })
 }
 
 #[cfg(test)]
@@ -93,7 +134,9 @@ mod tests {
         assert_eq!(k1, tls::load_or_create_key_blocking(&dir).unwrap(), "the same key the second time");
         let (cfg, pin1) = tls::server_config(&k1).unwrap();
         assert_eq!(pin1, tls::server_config(&k1).unwrap().1, "the pin follows the key");
-        let l = start(Arc::new(Nobody(watch::channel(0).0)), cfg, 0).unwrap();
+        let l = start(Arc::new(Nobody(watch::channel(0).0)), cfg, pin1, 0).unwrap();
+        let pin_hex: String = pin1.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(l.info()["server_pin_sha256"], pin_hex.as_str(), "the status shows the pin a client must trust");
         let port = l.local_addr().unwrap().port();
         assert!(std::net::UdpSocket::bind(("0.0.0.0", port)).is_err(), "the port is held");
         drop(l);

@@ -363,7 +363,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 741, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 752, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 13, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");
@@ -441,10 +441,15 @@ fn every_route_rank_row_matches_the_model() {
         if rank != r["rank"].as_u64().unwrap() {
             failures.push(format!("row {i} {} {prefix} via {via} for {subject}: got rank {rank}", r["fixture"]));
         }
+        let reach: Vec<String> = e.client_routes(&via, &subject).iter().map(ToString::to_string).collect();
+        let want: Vec<String> = r["reach"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+        if reach != want {
+            failures.push(format!("row {i} {} via {via} for {subject}: advertised {reach:?}, the file says {want:?}", r["fixture"]));
+        }
         clients += usize::from(e.client_until(&subject) > 0);
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
-    assert_eq!(rows.len(), 15, "route-rank row count changed; regenerate and update");
+    assert_eq!(rows.len(), 11, "route-rank row count changed; regenerate and update");
     assert!(clients > 0, "an enrolled client must occur in the rows");
 }
 
