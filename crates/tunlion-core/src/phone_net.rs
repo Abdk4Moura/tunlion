@@ -10,7 +10,7 @@ use filament_peerloop::access_store::{
     grant_rows, hash_id, now_utc_secs, parse_device_id, request_rows, PersistentAccessStore, RequestRow,
 };
 use filament_peerloop::owner_words::{grantee_words, offset_minutes, sentence, Names};
-use filament_peerloop::request_words::{ask_words, route_request};
+use filament_peerloop::request_words::{ask_words, exit_consequence, route_request};
 use tunlion_access::requests::{Asked, RequestState};
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Object, Prefix, PublicKey, Signed, Target};
 
@@ -25,6 +25,34 @@ pub enum PhoneRequestKind {
     Exit,
     /// Files, folders or a shell.
     Access,
+}
+
+/// The two answers to one question, worded and ordered here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct PhoneButtons {
+    pub yes: String,
+    pub no: String,
+    /// The highlighted default.
+    pub yes_highlighted: bool,
+}
+
+/// All internet traffic is never the highlighted answer: the default keeps it off.
+pub(crate) fn buttons(exit: bool) -> PhoneButtons {
+    PhoneButtons {
+        yes: "Confirm with fingerprint".into(),
+        no: if exit { "No, keep off" } else { "Cancel" }.into(),
+        yes_highlighted: !exit,
+    }
+}
+
+/// The answers to a request: a plain no is a decline.
+fn request_buttons(exit: bool) -> PhoneButtons {
+    let b = buttons(exit);
+    if exit {
+        PhoneButtons { yes: "Allow with fingerprint".into(), ..b }
+    } else {
+        PhoneButtons { no: "Decline".into(), ..b }
+    }
 }
 
 /// One length an approval may sign, with the sentence it signs.
@@ -46,7 +74,7 @@ pub struct PhoneRequest {
     pub asker: String,
     /// `your device`, `person` or `guest`.
     pub asker_kind: String,
-    pub asked_at: u64,
+    pub buttons: PhoneButtons,
     /// The exit warning; none otherwise.
     pub warning: Option<String>,
     pub lengths: Vec<PhoneLength>,
@@ -96,8 +124,7 @@ pub struct PhoneGrantChoice {
     /// What the grant's `verb` takes.
     pub verb: String,
     pub label: String,
-    /// All internet traffic: the confirm defaults to no.
-    pub exit: bool,
+    pub buttons: PhoneButtons,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -257,11 +284,11 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
                 id: hash_id(&r.hash),
                 kind,
                 title: ask_words(&asker, &target, &r.held.verb),
+                buttons: request_buttons(kind == PhoneRequestKind::Exit),
                 warning: (kind == PhoneRequestKind::Exit)
                     .then(|| exit_line(&asker, &target)),
                 asker,
                 asker_kind: r.asker_kind.word().replace('_', " "),
-                asked_at: r.held.at.max(0) as u64,
                 lengths,
                 default_length: api::accept_window(r.wants.as_deref()),
                 can_approve: ready || own,
@@ -275,7 +302,8 @@ pub(crate) fn requests(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<PhoneR
 
 /// What an exit does, the desktop card's first sentence.
 pub(crate) fn exit_line(asker: &str, router: &str) -> String {
-    format!("All of {asker}'s internet traffic would go out through {router}.")
+    let words = exit_consequence(asker, router);
+    format!("A{}.", &words[1..])
 }
 
 /// Sign with this phone's device key, as a waiting line or its own access is.
@@ -436,14 +464,14 @@ pub(crate) fn router_page(dir: &Path, router_key: &str, claims: &[Claim]) -> Res
         .map(|n| PhoneGrantChoice {
             verb: format!("route:{}", n.cidr),
             label: format!("Use {router_name}'s network {}", n.cidr),
-            exit: false,
+            buttons: buttons(false),
         })
         .collect();
     if claim.is_some_and(|c| c.forwards) {
         choices.push(PhoneGrantChoice {
             verb: "route:0.0.0.0/0".into(),
             label: format!("Use {router_name} as exit node"),
-            exit: true,
+            buttons: buttons(true),
         });
     }
     Ok(PhoneRouterPage {
@@ -706,15 +734,34 @@ mod tests {
         assert!(networks(m.d(), &claims).unwrap().iter().all(|n| !n.cidr.ends_with("/0")));
         let page = router_page(m.d(), &hex::encode(m.studio), &claims).unwrap();
         assert_eq!(page.networks.len(), 2);
-        let choices: Vec<_> = page.choices.iter().map(|c| (c.label.as_str(), c.exit)).collect();
+        let choices: Vec<_> = page.choices.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             choices,
-            [("Use studio's network 192.168.1.0/24", false), ("Use studio's network 10.40.0.0/16", false), ("Use studio as exit node", true)]
+            ["Use studio's network 192.168.1.0/24", "Use studio's network 10.40.0.0/16", "Use studio as exit node"]
         );
         for c in &page.choices {
             let mut req = m.grant(m.laptop, "192.168.1.0/24");
             req.verb = Some(c.verb.clone());
             assert!(crate::owner_action::begin(m.d(), 0, &req).is_ok(), "{}", c.verb);
         }
+    }
+
+    #[test]
+    fn an_exit_nodes_highlighted_answer_is_no_on_a_card_and_on_a_grant() {
+        let m = mesh(true);
+        m.laptop_asks("0.0.0.0/0", "1h");
+        let card = requests(m.d(), 0).unwrap().remove(0);
+        let keep_off = PhoneButtons { yes: "Allow with fingerprint".into(), no: "No, keep off".into(), yes_highlighted: false };
+        assert_eq!(card.buttons, keep_off);
+        let page = router_page(m.d(), &hex::encode(m.studio), &m.claim(&[])).unwrap();
+        for c in &page.choices {
+            let want = if c.verb == "route:0.0.0.0/0" {
+                PhoneButtons { yes: "Confirm with fingerprint".into(), ..keep_off.clone() }
+            } else {
+                PhoneButtons { yes: "Confirm with fingerprint".into(), no: "Cancel".into(), yes_highlighted: true }
+            };
+            assert_eq!(c.buttons, want, "{}", c.verb);
+        }
+        assert_eq!(buttons(false).no, "Cancel");
     }
 }

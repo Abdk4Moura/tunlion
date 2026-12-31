@@ -24,9 +24,14 @@ pub fn ask_words(asker: &str, target: &str, asked: &Asked) -> String {
     }
 }
 
+/// What an exit node does to `asker`'s traffic: the one copy of the sentence.
+pub fn exit_consequence(asker: &str, router: &str) -> String {
+    format!("all of {asker}'s internet traffic would go out through {router}")
+}
+
 /// The line under an exit ask: what approving it does, and what signs it.
 pub fn exit_warning(asker: &str, router: &str) -> String {
-    format!("all of {asker}'s internet traffic would go out through {router}; approving needs a passkey, Touch ID or the recovery phrase")
+    format!("{}; approving needs a passkey, Touch ID or the recovery phrase", exit_consequence(asker, router))
 }
 
 /// The `Request` device `me` signs to ask to use `router`'s network for
