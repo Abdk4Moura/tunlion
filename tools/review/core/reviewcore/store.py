@@ -2,6 +2,7 @@
 
 data/builds/<sha12>/build.json and files/<client>/...   one directory per build
 data/comments.json, approvals.json, baseline.json       outlive pruned builds
+data/known.json                                         every screen ever seen: one that goes is noticed
 data/diff/<a>_<b>.png|.json                             cached pixel diffs
 data/COMMENTS.md, comments-by-owner/<owner>.md          digests
 """
@@ -90,6 +91,33 @@ def counted_approvals(approvals):
     return out
 
 
+def removal_approval(approvals, build):
+    """The counted approval that accepts a screen's removal as of `build`, if the latest word
+    on the screen up to then is one. An approval of a removal has no pixels (h is None)."""
+    until = [a for a in approvals if stamp(a["buildTime"]) <= stamp(build["time"])]
+    latest = max(until, key=lambda a: (stamp(a["buildTime"]), a["h"] is None), default=None)
+    return latest if latest and latest["h"] is None else None
+
+
+def note_known(known, build, client, captures):
+    """Remember every screen seen, from the earliest build that had it."""
+    seen = known.setdefault(client, {})
+    for c in captures:
+        key = f"{c['id']}|{c['theme']}"
+        if key not in seen or stamp(build["time"]) < stamp(seen[key]["since"]):
+            seen[key] = {"since": build["time"],
+                         **{k: c.get(k) for k in ("state", "owner", "source", "size", "title")}}
+
+
+def renamed_keys(table, renames):
+    """`table` keyed "id|theme", with ids renamed."""
+    out = {}
+    for key, value in table.items():
+        ident, theme = key.rsplit("|", 1)
+        out[f"{renames.get(ident, ident)}|{theme}"] = value
+    return out
+
+
 def may_change(author, words):
     """A comment's or reply's words are changed by the owner or by their own author."""
     return author["owner"] or (not words["owner"] and words["author"] == author["name"])
@@ -136,6 +164,40 @@ class Store:
 
     def baseline(self):
         return read_json(self.path("baseline.json"), {})
+
+    def known(self):
+        known = read_json(self.path("known.json"), None)
+        if known is None:  # a store from before screens were remembered
+            known = {}
+            for b in self.builds():
+                for client, entry in b["clients"].items():
+                    note_known(known, b, client, entry["screens"])
+        return known
+
+    def rename(self, client, renames, known, baseline):
+        """A client's screens got new ids: everything kept about them moves with them."""
+        for table in (known, baseline):
+            if client in table:
+                table[client] = renamed_keys(table[client], renames)
+        new = lambda ident: renames.get(ident, ident)
+        write_json(self.path("approvals.json"), [{**a, "screen": new(a["screen"])} for a in self.approvals()])
+        db = self.comments_db()
+        for c in db["comments"]:
+            if c["screen"] in renames:
+                db["seq"] += 1
+                c.update(screen=new(c["screen"]), seq=db["seq"])
+        write_json(self.path("comments.json"), db)
+        for build in self.builds():
+            entry = build["clients"].get(client)
+            if not entry:
+                continue
+            path = os.path.join(self.builds_dir, build["id"], "build.json")
+            write_json(path, {**build, "clients": {**build["clients"], client: {
+                **entry, "declared": sorted({new(d) for d in entry["declared"]}),
+                "screens": [{**c, "id": new(c["id"]),
+                             **({"links": [{**l, **({"to": new(l["to"])} if "to" in l else {})} for l in c["links"]]}
+                                if "links" in c else {})} for c in entry["screens"]]}}})
+            self._cache.pop(build["id"], None)
 
     # ---------- builds ----------
     def builds(self):
@@ -187,8 +249,17 @@ class Store:
                 shutil.copytree(final, part, copy_function=os.link)
             old = read_json(os.path.join(part, "build.json"), None)
             build = old or {"id": ident, "sha": info["sha"], "branch": info["branch"], "time": info["time"], "clients": {}}
+            baseline, known = self.baseline(), self.known()
+            for client in clients:
+                # "formerly": ids a screen had before. Only an id this bundle no longer uses moves.
+                here = {d for d in manifest["declared"] if d.split("/")[0] == client}
+                had = {key.rsplit("|", 1)[0] for key in known.get(client, {})}
+                renames = {old: s["id"] for s in manifest["screens"] if s["client"] == client
+                           for old in s.get("formerly", []) if old in had and old not in here}
+                if renames:
+                    self.rename(client, renames, known, baseline)
+                    build = read_json(os.path.join(final, "build.json"), None) if old else build
             stored = self.builds()
-            baseline = self.baseline()
             for client in clients:
                 files = os.path.join(part, "files", client)
                 shutil.rmtree(files, ignore_errors=True)
@@ -227,6 +298,7 @@ class Store:
                     "declared": sorted(d for d in manifest["declared"] if d.split("/")[0] == client),
                     "screens": screens, "ingested": now(),
                     "presentation": manifest.get("clients", {}).get(client, {})}
+                note_known(known, build, client, screens)
                 # The first build seen of a client is its starting point; later screens need approval.
                 if client not in baseline:
                     baseline[client] = {f"{c['id']}|{c['theme']}": c["h"] for c in screens}
@@ -238,6 +310,7 @@ class Store:
             os.rename(part, final)
             shutil.rmtree(trash, ignore_errors=True)
             write_json(self.path("baseline.json"), baseline)
+            write_json(self.path("known.json"), known)
             self._cache.pop(ident, None)
             self.prune()
             self.digest()
@@ -294,6 +367,7 @@ class Store:
             build = self.build(ident)
             against = self.build(base) if base else None
             approvals, baseline = counted_approvals(self.approvals()), self.baseline()
+            known = self.known()
             rows, absent = [], []
             for client in self.clients():
                 entry = build["clients"].get(client)
@@ -306,11 +380,14 @@ class Store:
                 before = previous["clients"][client] if previous else {"screens": [], "declared": []}
                 old = {(c["id"], c["theme"]): c for c in before["screens"]}
                 new = {(c["id"], c["theme"]): c for c in entry["screens"]}
+                # Screens seen in this build or before it: one that has gone is still asked about.
+                seen = {tuple(k.rsplit("|", 1)): meta for k, meta in known.get(client, {}).items()
+                        if stamp(meta["since"]) <= stamp(build["time"])}
                 # Captured screens keep the order the client listed them in.
-                for key in list(new) + sorted((set(old) | {(d, "") for d in entry["declared"]}) - set(new)):
+                for key in list(new) + sorted((set(old) | set(seen) | {(d, "") for d in entry["declared"]}) - set(new)):
                     ident_, theme = key
                     if not theme:
-                        if any(k[0] == ident_ for k in new) or any(k[0] == ident_ for k in old):
+                        if any(k[0] == ident_ for k in (*new, *old, *seen)):
                             continue
                         rows.append({"id": ident_, "client": client, "theme": "", "status": "missing", "owner": ""})
                         continue
@@ -328,8 +405,14 @@ class Store:
                                "approved": self.approved(client, build, c, approvals, baseline)}
                     else:
                         status = absence(entry, ident_)
-                        row = {k: was.get(k) for k in ("id", "client", "theme", "state", "owner", "source", "size", "title")}
-                        row["status"] = status
+                        meta = was or seen[key]
+                        row = {"id": ident_, "client": client, "theme": theme, "status": status,
+                               **{k: meta.get(k) for k in ("state", "owner", "source", "size", "title")}}
+                        if status == "removed":
+                            accepted = removal_approval(approvals.get(key, []), build)
+                            if accepted and not was and accepted["build"] != build["id"]:
+                                continue  # its removal was accepted in an earlier build
+                            row["approved"] = bool(accepted)
                     if was:
                         row["before"] = {"build": previous["id"], "h": was["h"], "size": was["size"],
                                          "url": f"/b/{previous['id']}/{client}/{was['file']}?h={was['h']}"}
@@ -370,6 +453,12 @@ class Store:
             client = screen.split("/")[0]
             entry = build["clients"].get(client, {"screens": []})
             captures = [c for c in entry["screens"] if c["id"] == screen and (not theme or c["theme"] == theme)]
+            if not captures and client in build["clients"] and screen not in entry["declared"]:
+                # Accepting that it is gone: an approval of no pixels.
+                captures = [{"theme": key.rsplit("|", 1)[1], "h": None}
+                            for key, meta in self.known().get(client, {}).items()
+                            if key.rsplit("|", 1)[0] == screen and (not theme or key.endswith(f"|{theme}"))
+                            and stamp(meta["since"]) <= stamp(build["time"])]
             if not captures:
                 raise Problem("no capture of that screen in this build", 404)
             counts = counts_toward_release(self.config["approvers"], author)

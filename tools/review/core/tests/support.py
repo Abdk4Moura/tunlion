@@ -38,7 +38,7 @@ def bundle(directory, number, screens, declared=None, client="app"):
         out.append({"id": f"{client}/{name}", "client": client, "state": "s", "theme": theme, "size": [40, 30],
                     "file": file, "owner": spec.get("owner", "lane-a"), "source": "src/x.py:1",
                     **({"frames": frames} if frames else {}),
-                    **{k: spec[k] for k in ("anchors", "links", "layer") if k in spec}})
+                    **{k: spec[k] for k in ("anchors", "links", "layer", "formerly") if k in spec}})
     manifest = {"version": 2,
                 "build": {"sha": f"{number:07x}" + "0" * 33, "branch": "main",
                           "time": f"2026-01-{number:02d}T00:00:00Z"},

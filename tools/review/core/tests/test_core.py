@@ -371,6 +371,50 @@ class Approvals(Case):
         self.assertFalse(self.store.check(second)["ok"])
 
 
+class Removal(Case):
+    """Finding 3: a screen that goes is a failure until someone accepts that it went."""
+
+    def test_a_removed_screen_fails_the_gate_in_every_later_build_until_accepted(self):
+        self.ingest(1, {"home": {}, "sheet": {}})
+        second = self.ingest(2, {"home": {}})
+        third = self.ingest(3, {"home": {}})  # the build before this one does not have it either
+        for build in (second, third):
+            result = self.store.check(build)
+            self.assertEqual((result["ok"], result["removed"], result["unapproved"]),
+                             (False, ["app/sheet"], ["app/sheet"]))
+        self.assertFalse(self.store.check(third, allow_missing=True)["ok"])
+        self.assertFalse(self.store.approve(second, "app/sheet", AGENT)["counts"])
+        self.assertFalse(self.store.check(third)["ok"])
+        self.store.approve(second, "app/sheet", OWNER)
+        self.assertTrue(self.store.check(second)["ok"])
+        self.assertTrue(self.store.check(third)["ok"])
+        self.assertNotIn("app/sheet", self.rows(third))
+
+    def test_a_screen_that_returns_after_its_removal_was_accepted_needs_approval(self):
+        self.ingest(1, {"home": {}, "sheet": {}})
+        self.store.approve(self.ingest(2, {"home": {}}), "app/sheet", OWNER)
+        self.assertEqual(self.store.check(self.ingest(3, {"home": {}, "sheet": {}}))["unapproved"], ["app/sheet"])
+
+    def test_a_screen_added_later_does_not_haunt_earlier_builds(self):
+        first = self.ingest(1, {"home": {}})
+        self.ingest(2, {"home": {}, "added": {}})
+        self.assertEqual(sorted(self.rows(first)), ["app/home"])
+
+    def test_a_renamed_screen_keeps_its_history(self):
+        first = self.ingest(1, {"home": {}, "old-name": {}})
+        self.store.add_comment({"build": first, "screen": "app/old-name", "theme": "light",
+                                "x": 1, "y": 1, "text": "t"}, OWNER)
+        second = self.ingest(2, {"home": {}, "old-name": {"colour": RED}})
+        self.store.approve(second, "app/old-name", OWNER)
+        third = self.ingest(3, {"home": {}, "new-name": {"colour": RED, "formerly": ["app/old-name"]}})
+        self.assertEqual({k: v["status"] for k, v in self.rows(third).items()},
+                         {"app/home": "unchanged", "app/new-name": "unchanged"})
+        self.assertTrue(self.store.check(third)["ok"])
+        self.assertTrue(self.store.check(first)["ok"])
+        self.assertEqual([c["screen"] for c in self.store.comments(third)["comments"]], ["app/new-name"])
+        self.assertIn("at", self.store.comments(third)["comments"][0])
+
+
 class Coverage(Case):
     def test_missing_captures_and_absent_clients_fail_the_gate(self):
         self.ingest(1, {"home": {}}, declared=["home", "settings"])

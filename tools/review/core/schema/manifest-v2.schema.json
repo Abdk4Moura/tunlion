@@ -115,6 +115,15 @@
      "type": "string",
      "maxLength": 300
     },
+    "formerly": {
+     "type": "array",
+     "maxItems": 8,
+     "items": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*(/[A-Za-z0-9._-]+)+$",
+      "maxLength": 200
+     }
+    },
     "title": {
      "type": "string",
      "maxLength": 200

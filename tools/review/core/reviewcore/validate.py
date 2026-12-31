@@ -87,6 +87,8 @@ def bundle_errors(directory):
         seen.add(key)
         if s["id"].split("/")[0] != s["client"]:
             errors.append(f"{where}: id must start with its client {s['client']!r}/")
+        if any(old.split("/")[0] != s["client"] for old in s.get("formerly", [])):
+            errors.append(f"{where}: a former id belongs to another client")
         if s["id"] not in declared:
             errors.append(f"{where}: captured but not declared")
         for file in files_of(s) + ([s["thumb"]] if "thumb" in s else []):
