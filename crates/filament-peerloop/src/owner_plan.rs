@@ -403,6 +403,23 @@ pub fn revoke_refusal(r: &GrantRow) -> Option<String> {
     r.revoked.then(|| format!("grant {} is already revoked; nothing was signed", &hash_id(&r.name)[..12]))
 }
 
+/// The live exit grants `new` replaces: when `new` is an exit route for one
+/// device, every other counting exit grant for that device (a device has one
+/// exit node). Pure.
+pub fn exit_grants_replaced<'a>(
+    rows: &'a [crate::access_store::GrantRow],
+    new: &tunlion_objects::Grant,
+) -> Vec<&'a crate::access_store::GrantRow> {
+    let is_exit = |g: &tunlion_objects::Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    if !is_exit(new) || !matches!(new.from, tunlion_objects::Grantee::Device(_)) {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|r| r.counts() && is_exit(&r.grant) && r.grant.from == new.from)
+        .filter(|r| !(r.grant.target == new.target && r.grant.verb == new.verb))
+        .collect()
+}
+
 #[cfg(test)]
 mod exit_route_tests {
     use super::*;

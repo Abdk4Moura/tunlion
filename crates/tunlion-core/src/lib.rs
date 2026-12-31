@@ -33,6 +33,14 @@ mod owner_ask;
 pub mod owner_key;
 mod owner_action;
 mod access_rules;
+mod phone_net;
+// The command line's approval lengths, the one file the desktop reads too.
+#[path = "../../../cli/src/api_types.rs"]
+mod api_types;
+pub use phone_net::{
+    PhoneLength, PhoneNetwork, PhoneNetworkState, PhoneRequest, PhoneRequestKind, PhoneRouterNetwork, PhoneRouterPage,
+    PhoneRouterUser,
+};
 pub use owner_action::{
     OwnerActionDone, OwnerActionItem, OwnerGrant, OwnerActionKind, OwnerActionRequest, OwnerActionScreen,
 };

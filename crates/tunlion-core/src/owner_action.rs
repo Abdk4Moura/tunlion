@@ -375,11 +375,17 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
         }
         OwnerActionKind::Grant => {
             let word = req.verb.clone().unwrap_or_default().trim().to_ascii_lowercase();
+            let unknown = || CoreError::Usage(format!("unknown verb '{word}': expected files, folders, shell, connect or route:<network>"));
             let verb = match word.as_str() {
                 "connect" => GrantVerb::Connect,
-                w => GrantVerb::Use(use_verb(w).ok_or_else(|| {
-                    CoreError::Usage(format!("unknown verb '{word}': expected files, folders, shell or connect"))
-                })?),
+                w => match w.strip_prefix("route:") {
+                    Some(cidr) => {
+                        let (a, l) = cidr.split_once('/').ok_or_else(unknown)?;
+                        let prefix = a.parse().ok().zip(l.parse().ok()).and_then(|(a, l)| tunlion_objects::Prefix::new(a, l));
+                        GrantVerb::Route(prefix.ok_or_else(unknown)?)
+                    }
+                    None => GrantVerb::Use(use_verb(w).ok_or_else(unknown)?),
+                },
             };
             let from = parse_key(req.grantee_key.as_deref().unwrap_or_default())?;
             if let Some(end) = req.until {
@@ -396,18 +402,37 @@ fn plan(dir: &Path, utc_offset_minutes: i32, req: &OwnerActionRequest) -> Result
             if let Some(why) = grant_refusal(&members, &grant.from, &grant.target, &who) {
                 return Err(CoreError::Refused(why));
             }
+            // A device has one exit node: an exit grant replaces the one it
+            // holds, revoked in the same signature (as `tunlion grant`).
+            let rows = filament_peerloop::access_store::grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+            let replaced: Vec<_> =
+                filament_peerloop::owner_plan::exit_grants_replaced(&rows, &grant).into_iter().cloned().collect();
+            let exit = matches!(&grant.verb, GrantVerb::Route(p) if p.len() == 0);
             let object = Object::Grant(grant);
-            let names = Names::for_objects([&object], |dk| owner_key::record_name(dir, dk));
+            let old: Vec<Object> = replaced.iter().map(|r| Object::Grant(r.grant.clone())).collect();
+            let name = crate::access_rules::namer(dir, &ps, &me, now);
+            let names = Names::for_objects(std::iter::once(&object).chain(old.iter()), |dk| Some(name(dk)));
+            let mut lines = vec![sentence(&object, &names, now, &tz)];
+            if exit {
+                lines.push(crate::phone_net::exit_line(&names.device(&from), &names.device(&device)));
+            }
+            lines.extend(old.iter().map(|o| {
+                format!("This replaces its exit node now: {} (revoked with this grant).", sentence(o, &names, now, &tz))
+            }));
             let screen = OwnerActionScreen {
                 title: "Grant".into(),
-                lines: vec![sentence(&object, &names, now, &tz)],
+                lines,
                 items: Vec::new(),
                 question: "Sign it?".into(),
                 default_yes: false,
             };
             Ok(Plan {
                 me,
-                objects_for: Box::new(move |_| vec![object.clone()]),
+                objects_for: Box::new(move |_| {
+                    let mut objects = vec![object.clone()];
+                    objects.extend(replaced.iter().map(|r| Object::Revoke { grant: r.name }));
+                    objects
+                }),
                 items: Vec::new(),
                 screen,
                 done: Box::new(|_| "the grant is signed".into()),

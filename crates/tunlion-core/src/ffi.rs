@@ -195,6 +195,35 @@ impl CoreSession {
         crate::owner_ask::history(self.inner.config_dir(), utc_offset_minutes)
     }
 
+    /// Signed requests waiting for the owner (`tunlion requests`).
+    pub fn phone_requests(&self, utc_offset_minutes: i32) -> Result<Vec<crate::PhoneRequest>, CoreError> {
+        self.inner.phone_requests(utc_offset_minutes)
+    }
+
+    /// Approve or decline one; an approval signs `length`, or the one-touch length.
+    pub fn phone_answer_request(
+        &self,
+        utc_offset_minutes: i32,
+        id: String,
+        approve: bool,
+        length: Option<String>,
+    ) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        self.inner.phone_answer_request(utc_offset_minutes, &id, approve, length.as_deref(), signer.as_ref())
+    }
+
+    pub fn phone_ask_network(&self, router_key: String, cidr: String) -> Result<String, CoreError> {
+        self.inner.phone_ask_network(&router_key, &cidr)
+    }
+
+    pub fn phone_networks(&self) -> Result<Vec<crate::PhoneNetwork>, CoreError> {
+        self.inner.phone_networks()
+    }
+
+    pub fn phone_router_page(&self, router_key: String) -> Result<crate::PhoneRouterPage, CoreError> {
+        self.inner.phone_router_page(&router_key)
+    }
+
     /// The flood row's freeze: the chip key signs `Freeze { device_key }`
     /// after its prompt. Returns the result line to show.
     pub fn owner_freeze_device(&self, device_key: String) -> Result<String, CoreError> {

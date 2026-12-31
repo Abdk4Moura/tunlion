@@ -20,7 +20,7 @@
 use anyhow::Result;
 use filament_peerloop::access_store::{hash_id, now_utc_secs, request_rows, PersistentAccessStore, RequestRow};
 use tunlion_access::requests::{Asked, RequestState};
-use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Object, Prefix, Target};
+use tunlion_objects::{DeviceKey, Grant, Hash, Object, Prefix};
 use tunlion_owner_proof::OwnerVerifier;
 
 use crate::api_types as api;
@@ -38,52 +38,15 @@ fn name_of(d: &DeviceKey, me: &DeviceKey) -> String {
     crate::access_target::petname_of(d).unwrap_or_else(|| "a device".into())
 }
 
-/// What a request asks, in the words every surface uses. Pure.
-///
-/// - `phone asks to use studio's network 192.168.1.0/24`
-/// - `phone asks to use studio as exit node`
-/// - `phone asks to open a shell on studio`
-pub(crate) fn ask_words(asker: &str, target: &str, asked: &Asked) -> String {
-    match asked {
-        Asked::Route(_) if asked.is_exit() => format!("{asker} asks to use {target} as exit node"),
-        Asked::Route(p) => format!("{asker} asks to use {target}'s network {p}"),
-        Asked::Use(v) => {
-            let what = match v {
-                tunlion_access::Verb::Shell => "open a shell on",
-                tunlion_access::Verb::Folders => "open folders on",
-                tunlion_access::Verb::Files => "send files to",
-            };
-            format!("{asker} asks to {what} {target}")
-        }
-    }
-}
-
-/// The line under an exit ask: what approving it does, and what signs it.
-/// Pure.
-pub(crate) fn exit_warning(asker: &str, router: &str) -> String {
-    format!("all of {asker}'s internet traffic would go out through {router}; approving needs a passkey, Touch ID or the recovery phrase")
-}
+pub(crate) use filament_peerloop::request_words::{ask_words, exit_warning};
 
 /// The `Request` a device signs to ask to use `router`'s network for
 /// `prefix`, asked for `wants` (a `--for` word; `None` asks for 1 hour).
-/// Its note carries the machine line `ask:route` (or `ask:exit`) and the
-/// asked token, so the card shows the asked length as asked. Pure.
+/// Pure.
 pub(crate) fn route_request(me: DeviceKey, router: DeviceKey, prefix: Prefix, wants: Option<&str>, now: u64) -> Object {
     let wants = wants.filter(|w| api::valid_length(w)).unwrap_or("1h");
     let secs = api::length_secs(wants).unwrap_or(3600);
-    let word = if prefix.is_empty() { "exit" } else { "route" };
-    Object::Request {
-        grant: Grant {
-            accounts: None,
-            intro: None,
-            from: Grantee::Device(me),
-            verb: GrantVerb::Route(prefix),
-            target: Target::Device(router),
-            until: Some(now.saturating_add(secs)),
-        },
-        at: now,
-        note: Some(format!("ask:{word} for:{wants}")),
-    }
+    filament_peerloop::request_words::route_request(me, router, prefix, wants, secs, now)
 }
 
 /// File a route ask: this device signs the `Request` with its own key and
@@ -384,6 +347,7 @@ pub(crate) fn access_requests_here() -> Vec<api::AccessRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tunlion_objects::{GrantVerb, Grantee, Target};
 
     fn p(s: &str) -> Prefix {
         let (a, l) = s.split_once('/').unwrap();

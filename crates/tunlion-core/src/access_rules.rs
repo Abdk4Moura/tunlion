@@ -39,7 +39,7 @@ fn group_names(ps: &PersistentAccessStore, me: &DeviceKey, now: u64) -> std::col
 
 /// How the phone names devices: the name the owner gave each (the one name
 /// every device shows), else this phone's record name, else the short key.
-fn namer<'a>(dir: &'a Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64) -> impl Fn(&DeviceKey) -> String + 'a {
+pub(crate) fn namer<'a>(dir: &'a Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64) -> impl Fn(&DeviceKey) -> String + 'a {
     let given = filament_peerloop::access_store::owner_given_names(ps.store(), Some(me), ps.local_state(), now);
     move |d: &DeviceKey| {
         given

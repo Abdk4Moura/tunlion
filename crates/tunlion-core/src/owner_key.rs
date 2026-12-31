@@ -706,12 +706,21 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
         }),
         Object::Grant(g) => {
             let (Grantee::Device(from), Target::Device(on)) = (&g.from, &g.target) else { return None };
+            if let GrantVerb::Route(p) = &g.verb {
+                let (from, on) = (label(from)?, label(on)?);
+                let title = if p.len() == 0 {
+                    format!("Send all of {from}'s internet traffic through {on}")
+                } else {
+                    format!("Let {from} use {on}'s network {}/{}", p.addr(), p.len())
+                };
+                return Some(OwnerPrompt { title, detail: String::new(), subtitle: String::new() });
+            }
             let what = match &g.verb {
                 GrantVerb::Use(tunlion_objects::Verb::Files) => "use files on",
                 GrantVerb::Use(tunlion_objects::Verb::Folders) => "use folders on",
                 GrantVerb::Use(tunlion_objects::Verb::Shell) => "use a shell on",
                 GrantVerb::Connect => "connect to",
-                GrantVerb::Route(_) => return None,
+                GrantVerb::Route(_) => unreachable!("a route is titled above"),
             };
             Some(OwnerPrompt {
                 title: format!("Let {} {what} {}", label(from)?, label(on)?),
