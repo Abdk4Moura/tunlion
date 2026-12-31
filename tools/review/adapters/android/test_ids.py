@@ -115,7 +115,8 @@ class Ids(Case):
                                 "x": 1, "y": 1, "text": "t"}, OWNER)
         build = self.store.ingest(self.make(app()))["id"]
         self.assertEqual([c["screen"] for c in self.store.comments(build)["comments"]], ["android/owner/home.actions"])
-        self.assertTrue(self.store.check(build)["ok"], self.store.check(build))
+        result = self.store.check(build, allow_missing=True)  # the made-up app reaches two routes only
+        self.assertEqual((result["ok"], result["removed"], result["unapproved"]), (True, [], []))
 
 
 class Coverage(Case):
