@@ -1174,3 +1174,7 @@ fails (`a_third_caller_in_l3_fails_the_guard`).
 - **Not done.** Passing the verified key out of the TLS verifier instead of parsing the certificate a
   second time (F10, optional). The Windows file ACL of the credential file (F9). The windows between a
   removal and the next tick are unchanged (17.5).
+- **Tests added after the review.** The 128-connection cap (`admit`, one function) and the 16 KiB header
+  section each have a test. `route_install_guard` now counts `L3::route_host(` and `Self::route_host(` as
+  well as `.route_host(`, and names the `MeshTunnel` impl as the third allowed function; a synthetic test
+  shows a caller written that way fails.

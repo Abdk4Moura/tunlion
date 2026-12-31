@@ -37,6 +37,15 @@ impl Drop for Counted {
     }
 }
 
+/// THE admission decision: a connection is counted in while it lives, or refused at `cap`.
+fn admit(open: &Arc<AtomicUsize>, cap: usize) -> Option<Counted> {
+    if open.fetch_add(1, Ordering::Relaxed) >= cap {
+        open.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(Counted(open.clone()))
+}
+
 pub struct Listener {
     task: JoinHandle<()>,
     endpoint: quinn::Endpoint,
@@ -76,12 +85,11 @@ pub fn start(host: Arc<dyn Host>, mut tls: quinn::ServerConfig, pin: [u8; 32], p
     let open = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
-            if open.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
-                open.fetch_sub(1, Ordering::Relaxed);
+            let Some(counted) = admit(&open, MAX_CONNECTIONS) else {
                 incoming.refuse();
                 continue;
-            }
-            let (host, sessions, counted) = (host.clone(), sessions.clone(), Counted(open.clone()));
+            };
+            let (host, sessions) = (host.clone(), sessions.clone());
             tokio::spawn(async move {
                 let _counted = counted;
                 let _ = serve(incoming, host, sessions).await;
@@ -122,6 +130,19 @@ mod tests {
         }
         async fn attach(&self, _: &str, _: &ClientKey, _: &str, _: IpAddr, _: Arc<dyn Transport>) {}
         async fn detach(&self, _: &str) {}
+    }
+
+    /// At the cap a connection is refused; one that ends frees its place.
+    #[test]
+    fn a_connection_past_the_cap_is_refused_and_a_closed_one_frees_its_place() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let a = admit(&open, 2).expect("first");
+        let _b = admit(&open, 2).expect("second");
+        assert!(admit(&open, 2).is_none(), "third is past the cap");
+        assert_eq!(open.load(Ordering::Relaxed), 2, "a refusal leaves the count as it was");
+        drop(a);
+        assert!(admit(&open, 2).is_some(), "a place is free again");
+        assert!(MAX_CONNECTIONS >= 16, "the cap must leave room for real clients");
     }
 
     /// The listener holds its socket exactly as long as it lives, and the key file it needs is made

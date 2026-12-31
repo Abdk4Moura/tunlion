@@ -47,29 +47,33 @@ fn only_derive_installs_or_moves_a_host_route() {
     }
 }
 
-/// `l3/mod.rs` calls `route_host` from exactly the functions named here, once each at most, and
-/// nowhere else:
+/// `l3/mod.rs` calls `route_host` (as `.route_host(`, `L3::route_host(` or `Self::route_host(`) from
+/// exactly the functions named here, once each at most, and nowhere else:
 /// - `add_peer`, the test fixture that attaches and routes one link;
 /// - `attach_client`, the one exception to "only derive routes": a CONNECT-IP client's address is
 ///   assigned by the server, not derived from a key, so `derive` has nothing to plan it from
-///   (docs/design/masque-connect-ip.md 17.4, approved by the coordinator).
-/// Any other caller, or a second call in either, fails.
+///   (docs/design/masque-connect-ip.md 17.4, approved by the coordinator);
+/// - the `MeshTunnel::route_host` impl, which only hands `derive`'s call to `L3::route_host`.
+/// Any other caller, or a second call in one of them, fails.
 fn l3_callers_are_the_named_ones(l3: &str) -> Result<(), String> {
-    let call = concat!(".route_", "host(");
-    let total = l3.lines().filter(|l| l.split("//").next().unwrap_or("").contains(call)).count();
+    let calls = [".route_host(", concat!("L3::route_", "host("), concat!("Self::route_", "host(")];
+    let count = |text: &str| -> usize {
+        text.lines().filter(|l| { let c = l.split("//").next().unwrap_or(""); calls.iter().any(|p| c.contains(p)) }).count()
+    };
+    let total = count(l3);
     let mut named = 0;
-    for head in ["pub async fn add_peer(", "pub async fn attach_client("] {
+    for head in ["pub async fn add_peer(", "pub async fn attach_client(", "async fn route_host(&self, pid: &str, v6: IpAddr"] {
         if !l3.contains(head) {
             continue;
         }
-        let n = tunlion_source_scan::body_of(l3, head, "    }").matches(call).count();
+        let n = count(tunlion_source_scan::body_of(l3, head, "    }"));
         if n > 1 {
             return Err(format!("`{head}` calls route_host {n} times"));
         }
         named += n;
     }
     if total != named {
-        return Err(format!("L3 calls route_host from {} place(s) beyond add_peer and attach_client", total - named));
+        return Err(format!("L3 calls route_host from {} place(s) beyond the named functions", total - named));
     }
     Ok(())
 }
@@ -82,4 +86,16 @@ fn a_third_caller_in_l3_fails_the_guard() {
     assert!(l3_callers_are_the_named_ones(&other).is_err(), "a new caller must fail");
     let twice = ok.replace("self.route_host(b).await;", "self.route_host(b).await;\n        self.route_host(d).await;");
     assert!(l3_callers_are_the_named_ones(&twice).is_err(), "a second call in attach_client must fail");
+}
+
+/// The form the trait impl uses, `L3::route_host(self, ..)`, is counted too: a new caller written
+/// that way, outside the named functions, fails.
+#[test]
+fn a_caller_written_as_l3_route_host_is_counted() {
+    let ok = "    pub async fn add_peer(\n    ) {\n        self.route_host(a).await;\n    }\n\n    pub async fn attach_client(\n    ) {\n        self.route_host(b).await;\n    }\n\n    async fn route_host(&self, pid: &str, v6: IpAddr, v4: u8) {\n        L3::route_host(self, pid).await\n    }\n";
+    assert!(l3_callers_are_the_named_ones(ok).is_ok());
+    let sneaky = format!("{ok}\n    pub async fn other(&self) {{\n        L3::route_host(self, x).await;\n    }}\n");
+    assert!(l3_callers_are_the_named_ones(&sneaky).is_err(), "L3::route_host( outside the named functions must fail");
+    let selfy = format!("{ok}\n    pub async fn other(&self) {{\n        Self::route_host(self, x).await;\n    }}\n");
+    assert!(l3_callers_are_the_named_ones(&selfy).is_err());
 }

@@ -550,4 +550,36 @@ mod tests {
         let r = tokio::time::timeout(BOUND, ep.connect_with(cc, to, "connect-ip").unwrap()).await.unwrap();
         assert!(r.is_err(), "a classical-only handshake must fail");
     }
+
+    /// A request whose header section is over the limit never starts a session: the server announces
+    /// its limit, and a request over it is refused (by the client library or the server, either way no
+    /// session and no attach).
+    #[tokio::test]
+    async fn a_request_with_an_oversize_header_section_starts_no_session() {
+        let (host, to, cc_in, _) = up();
+        let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = tokio::time::timeout(BOUND, ep.connect_with(cc_in, to, "connect-ip").unwrap()).await.unwrap().unwrap();
+        let (mut driver, mut send_req): (h3::client::Connection<Conn, Bytes>, _) =
+            h3::client::builder().enable_extended_connect(true).enable_datagram(true).build(Conn::new(conn.clone())).await.unwrap();
+        tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("https://proxy/vpn")
+            .extension(Protocol::CONNECT_IP)
+            .header("x-pad", "a".repeat(2 * MAX_HEADERS as usize))
+            .body(())
+            .unwrap();
+        let outcome = tokio::time::timeout(BOUND, async {
+            match send_req.send_request(req).await {
+                Err(_) => true,
+                Ok(mut st) => st.recv_response().await.is_err(),
+            }
+        })
+        .await
+        .expect("bounded");
+        assert!(outcome, "an oversize header section must not get a response");
+        assert!(host.link.lock().await.is_none(), "and attaches nothing");
+    }
 }
