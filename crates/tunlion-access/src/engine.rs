@@ -1216,16 +1216,27 @@ impl<'a> Engine<'a> {
     }
 
     fn grant_end(&self, g: &Grant, t: &str, s: &str) -> Time {
+        self.grant_end_for(g, t, Some(s))
+    }
+
+    /// When grant `g` on `t` ends: its own end, capped by how long the
+    /// subject `s` stays inside, by the introduction it was made under and,
+    /// for a grant `t` did not sign, by the mesh. With no subject (a router
+    /// asking what it serves) only the caps that do not depend on one apply.
+    fn grant_end_for(&self, g: &Grant, t: &str, s: Option<&str>) -> Time {
         let intro = g.intro.as_ref();
-        let base = match self.shares_mesh(t, s) {
-            Some(Inside::Own) => self.member_until(s),
-            Some(Inside::Linked) => FOREVER,
-            None => self.link_until(s).max(self.pair_until(intro, t, s)),
-        };
-        let mut end = g.until.min(base);
-        if intro.is_some() {
+        let mut end = g.until;
+        if let Some(s) = s {
+            let base = match self.shares_mesh(t, s) {
+                Some(Inside::Own) => self.member_until(s),
+                Some(Inside::Linked) => FOREVER,
+                None => self.link_until(s).max(self.pair_until(intro, t, s)),
+            };
+            end = end.min(base);
+        }
+        if let Some(p) = intro {
             // it ends with the introduction it was made under
-            end = end.min(self.pair_until(intro, t, s));
+            end = end.min(self.pair_until(intro, t, s.unwrap_or(p.subject.as_str())));
         }
         if !matches!(&g.signer, Signer::Device(d) if d == t) {
             end = end.min(self.mesh_until);
@@ -1577,92 +1588,69 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// May `s` route the whole of `prefix` through `t`? Asked by `s` before it
-    /// installs a route `t` advertised: a live, unrevoked route grant on `t`
-    /// from `s` must contain the prefix, and the two must share a mesh
-    /// (outsiders route nothing). `prefix.addr` must be its network address.
-    /// Which destinations a packet may reach is still the filter's per-packet
-    /// question on `t`.
-    pub fn route_prefix_allowed(&self, t: &str, s: &str, prefix: Prefix) -> bool {
-        // Not lockdown: `s` asks this before it installs a route, and only
-        // `t` knows its own lockdown. `t`'s filter refuses every routed packet
-        // while it lasts (`decide` on `Ask::Route`).
-        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
-            return false;
+    /// The one rule for a route grant on the router `t` (the model's
+    /// `live_route_rank`; ROUTEPREFIX, SERVE): an OWNER-signed, unrevoked
+    /// route grant naming `t`, its introduction held, whose end
+    /// (`grant_end_for`) is still ahead. With a subject `s` it must
+    /// also name `s` and its end is capped by how long `s` stays inside;
+    /// without one (the router asking what it serves) only the caps that do
+    /// not depend on a subject apply: its own end, its introduction's and
+    /// the mesh's. Returns the prefix and the signer's live rank.
+    ///
+    /// A grant `t` signed with its own device key never counts here: `t` is
+    /// the device whose claim ("I can reach this prefix") is unprovable from
+    /// its key, so its own signature over that claim proves nothing to `s`.
+    /// Its filter still honours that consent per packet (`Ask::Route`).
+    fn live_route_grant(&self, o: &Object, t: &str, s: Option<&str>) -> Option<(Prefix, u8)> {
+        let Object::Grant(g) = o else { return None };
+        let GrantVerb::Route(p) = &g.verb else { return None };
+        if !matches!(g.signer, Signer::Credential(_))
+            || s.is_some_and(|s| !self.grantee_matches(&g.from, s))
+            || !self.to_matches(&g.target, t, None)
+            || !self.signer_may(&g.signer, t)
+            || !self.intro_held(g)
+            || self.is_revoked(g)
+            || self.grant_end_for(g, t, s) <= self.now
+        {
+            return None;
         }
-        self.objs.iter().any(|o| match o {
-            Object::Grant(g) => {
-                matches!(&g.verb, GrantVerb::Route(p) if p.len <= prefix.len && p.contains(prefix.addr))
-                    && self.grantee_matches(&g.from, s)
-                    && self.to_matches(&g.target, t, None)
-                    && self.signer_may(&g.signer, t)
-                    && self.intro_held(g)
-                    && !self.is_revoked(g)
-                    && self.grant_end(g, t, s) > self.now
-            }
-            _ => false,
-        })
+        let rank = self.rank_live(&g.signer);
+        (rank > 0).then_some((*p, rank))
     }
 
     /// The highest rank of the OWNER credentials that sign a live route grant
-    /// on `t` from `s` containing the whole of `prefix`; 0 when there is none.
-    ///
-    /// Asked by `s` before it installs a route `t` advertised. Unlike
-    /// [`Engine::route_prefix_allowed`] a grant `t` signed with its own device
-    /// key does not count: `t` is the device whose claim ("I can reach this
-    /// prefix") is unprovable from its key, so its own signature over that
-    /// claim proves nothing to `s`. Only an owner credential does, and its
-    /// rank is returned so the receiver can ask more of an exit route.
-    /// Whenever this is above 0, `route_prefix_allowed` holds too.
+    /// on `t` from `s` containing the whole of `prefix`; 0 when there is none
+    /// or the two share no mesh (outsiders route nothing). Asked by `s`
+    /// before it installs a route `t` advertised; the rank lets the receiver
+    /// ask more of an exit route. `prefix.addr` must be its network address.
+    /// Not lockdown: only `t` knows its own lockdown, and its filter refuses
+    /// every routed packet while it lasts (`decide` on `Ask::Route`).
     pub fn route_prefix_rank(&self, t: &str, s: &str, prefix: Prefix) -> u8 {
         if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
             return 0;
         }
         self.objs
             .iter()
-            .filter_map(|o| match o {
-                Object::Grant(g)
-                    if matches!(&g.verb, GrantVerb::Route(p) if p.len <= prefix.len && p.contains(prefix.addr))
-                        && matches!(g.signer, Signer::Credential(_))
-                        && self.grantee_matches(&g.from, s)
-                        && self.to_matches(&g.target, t, None)
-                        && self.signer_may(&g.signer, t)
-                        && self.intro_held(g)
-                        && !self.is_revoked(g)
-                        && self.grant_end(g, t, s) > self.now =>
-                {
-                    Some(self.rank_live(&g.signer))
-                }
-                _ => None,
-            })
+            .filter_map(|o| self.live_route_grant(o, t, Some(s)))
+            .filter(|(p, _)| p.len <= prefix.len && p.contains(prefix.addr))
+            .map(|(_, rank)| rank)
             .max()
             .unwrap_or(0)
     }
 
     /// The prefixes live owner-signed route grants name `t` the router for,
-    /// to anyone: what `t` may serve. As [`Engine::route_prefix_rank`] counts
-    /// a grant, the router's own signature excepted; who may use each prefix
-    /// is still asked per packet (`Ask::Route`). Each once, in store order.
+    /// to anyone: what `t` may serve. Counted by the same rule as
+    /// [`Engine::route_prefix_rank`], so a grant that ended with its
+    /// introduction or the mesh is not served; who may use each prefix is
+    /// still asked per packet (`Ask::Route`). Each once, in store order.
     pub fn route_prefixes_on(&self, t: &str) -> Vec<Prefix> {
         if !self.device_ok(t) {
             return Vec::new();
         }
         let mut out: Vec<Prefix> = Vec::new();
-        for o in &self.objs {
-            if let Object::Grant(g) = o {
-                if let GrantVerb::Route(p) = &g.verb {
-                    if matches!(g.signer, Signer::Credential(_))
-                        && self.rank_live(&g.signer) > 0
-                        && self.to_matches(&g.target, t, None)
-                        && self.signer_may(&g.signer, t)
-                        && self.intro_held(g)
-                        && !self.is_revoked(g)
-                        && g.until > self.now
-                        && !out.contains(p)
-                    {
-                        out.push(*p);
-                    }
-                }
+        for (p, _) in self.objs.iter().filter_map(|o| self.live_route_grant(o, t, None)) {
+            if !out.contains(&p) {
+                out.push(p);
             }
         }
         out

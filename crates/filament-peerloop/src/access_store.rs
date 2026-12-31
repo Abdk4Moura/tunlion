@@ -12454,12 +12454,12 @@ mod tests {
             ps.insert_signed(s).unwrap();
         }
         let now = at + 30;
-        // The asker's engine: whether the router's route grant counts, and
-        // at which owner rank.
+        // The asker's engine: the owner rank behind the router's route
+        // grant (0: it does not count).
         let route_on = |ps: &PersistentAccessStore, router: &DeviceKey, p: AccessPrefix| {
             let b = ps.bridge(Some(&asker), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
             let e = Engine::new(&b.objects, &b.local, &b.world, now as i64);
-            (e.route_prefix_allowed(&device_id(router), &device_id(&asker), p), e.route_prefix_rank(&device_id(router), &device_id(&asker), p))
+            e.route_prefix_rank(&device_id(router), &device_id(&asker), p)
         };
         let subnet = AccessPrefix::new("192.168.1.0".parse().unwrap(), 24).unwrap();
         let everything = AccessPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap();
@@ -12467,8 +12467,8 @@ mod tests {
         assert_eq!(row_of(&rows, subnet_req.hash()).state, RequestState::Pending, "the router's key approved its own network");
         assert_eq!(row_of(&rows, exit_req.hash()).state, RequestState::Pending, "a rank-1 key or the router approved the exit");
         assert_eq!(row_of(&rows, exit_req.hash()).held.verb.word(), "exit");
-        assert_eq!(route_on(&ps, &router, subnet), (false, 0), "an uncounted answer is a grant");
-        assert_eq!(route_on(&ps, &exit, everything), (false, 0), "an uncounted answer is a grant");
+        assert_eq!(route_on(&ps, &router, subnet), 0, "an uncounted answer is a grant");
+        assert_eq!(route_on(&ps, &exit, everything), 0, "an uncounted answer is a grant");
 
         // The rank-1 owner key approves the subnet: the grant counts, at rank 1.
         let subnet_by_rank1 = sign_ed(&key_kp, answer(&subnet_req, &subnet_grant));
@@ -12485,8 +12485,8 @@ mod tests {
             row_of(&rows, exit_req.hash()).state,
             RequestState::Accepted { answer: hash_id(&exit_by_phrase.hash()), until: (at + 3600) as i64 }
         );
-        assert_eq!(route_on(&ps, &router, subnet), (true, 1));
-        assert_eq!(route_on(&ps, &exit, everything), (true, 3));
+        assert_eq!(route_on(&ps, &router, subnet), 1);
+        assert_eq!(route_on(&ps, &exit, everything), 3);
         let named: Vec<Hash> = grant_rows(ps.store(), Some(&asker), ps.local_state(), now).iter().map(|g| g.name).collect();
         for (h, what) in [(by_router.hash(), "the router's own"), (by_exit_key.hash(), "the exit's own"), (exit_by_rank1.hash(), "the rank-1 exit")] {
             assert!(!named.contains(&h), "{what} answer is a grant: {named:?}");

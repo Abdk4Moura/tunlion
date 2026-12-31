@@ -401,19 +401,20 @@ fn every_route_prefix_row_matches_the_model() {
         let local = locals(&r["local"]);
         let e = Engine::new(&objs, &local, &w, time(&r["now"]));
         let prefix: Prefix = st(&r["prefix"]).parse().unwrap();
-        let got = e.route_prefix_allowed(&st(&r["via"]), &st(&r["subject"]), prefix);
-        if got != r["allowed"].as_bool().unwrap() {
-            failures.push(format!("row {i} {} via {} for {}: got {got}", prefix, st(&r["via"]), st(&r["subject"])));
+        let rank = e.route_prefix_rank(&st(&r["via"]), &st(&r["subject"]), prefix);
+        if u64::from(rank) != r["rank"].as_u64().unwrap() {
+            failures.push(format!("row {i} {} via {} for {}: rank {rank}", prefix, st(&r["via"]), st(&r["subject"])));
         }
-        // What a receiver installs on (an owner-signed grant's rank) is never
-        // more than a route grant the model allows.
-        if e.route_prefix_rank(&st(&r["via"]), &st(&r["subject"]), prefix) > 0 && !got {
-            failures.push(format!("row {i} {} via {} for {}: an owner rank without a route grant", prefix, st(&r["via"]), st(&r["subject"])));
+        // What the router serves (SERVE), by the same rule.
+        let served: Vec<String> = e.route_prefixes_on(&st(&r["via"])).iter().map(|p| p.to_string()).collect();
+        let want: Vec<String> = r["served"].as_array().unwrap().iter().map(st).collect();
+        if served != want {
+            failures.push(format!("row {i} {} serves {served:?}, the model {want:?}", st(&r["via"])));
         }
-        allowed += usize::from(got);
+        allowed += usize::from(rank > 0);
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
-    assert_eq!(rows.len(), 54, "route-prefix row count changed; regenerate and update");
+    assert_eq!(rows.len(), 60, "route-prefix row count changed; regenerate and update");
     assert!(allowed > 0 && allowed < rows.len(), "both answers must occur ({allowed} of {})", rows.len());
     println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
 }

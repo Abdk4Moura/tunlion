@@ -442,12 +442,16 @@ redemptions, batches, requests,
 history chains and the stateful per-peer inbound filter. Every mutant must fail.
 `Engine.grant_until` (when an allow by grant or exception ends, for a
 time-bound credential such as an ssh certificate) and
-`Engine.route_prefix_allowed` (may a device install a route another
-advertised) are checked against `decide`: GRANTUNTIL (an end is named exactly
-when decide allows by grant or exception, the allow holds up to it and not at
-it) and ROUTEPREFIX (a prefix is allowed only when every routable address in it
-is). `access_vectors.json` samples every decision reason, with its end, and
-route-prefix answers for the Rust replay.
+`Engine.route_prefix_rank` (the owner rank behind a route another device
+advertised, 0 for none) are checked against `decide`: GRANTUNTIL (an end is
+named exactly when decide allows by grant or exception, the allow holds up to
+it and not at it) and ROUTEPREFIX (a prefix has a rank only when every routable
+address in it is allowed). `Engine.route_prefixes_on` (what a router serves)
+counts grants by the same rule, `live_route_rank`: SERVE (a router serves a
+prefix only while its owner grant, the introduction it was made under and the
+mesh are all live, and serves every prefix a subject may install through it).
+`access_vectors.json` samples every decision reason, with its end, and
+route-prefix ranks and served prefixes for the Rust replay.
 
 ```
 python3 access_model.py                      # all checks, vector drift check
