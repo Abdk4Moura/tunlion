@@ -92,15 +92,26 @@ REMOVED_NAME_IS_FREE = [
 ]
 
 # An owner credential no other store holds is listed nowhere. a takes an
-# owner key while cut off and is reset before the heal: its cred_add never
-# reaches b, so b's `owner list` says 2/2 live. The model said 3/3 (mesh-matrix
-# fuzz user seed 2180 on 8859366a; the real mesh said 2/2).
+# owner key while cut off and is reset before the heal; c takes one while cut
+# off and b removes it. Neither cred_add ever reaches b, so b's `owner list`
+# says 2/2 live throughout. The model said 3/3 after the reset and 3/4 at the
+# end (mesh-matrix fuzz user seed 2180 on 8859366a: setup b, owned_join a,
+# partition a, owner_add a, reset_device a, heal; the real mesh said 2/2).
+# At the last heal c is told of its removal by b's refusal. FAILED on
+# 7aabfc3d on the userspace lane (mesh-matrix run 52980034562): c dropped the
+# notice each refusal carried on a link it had not proven yet, and the oracle
+# read c's listing before a later refusal told it.
 UNRECORDED_OWNER_CREDENTIAL = [
     ("setup", {"d": "b"}),
     ("owned_join", {"d": "a"}),
+    ("owned_join", {"d": "c"}),
     ("partition", {"d": "a"}),
     ("owner_add", {"d": "a"}),
     ("reset_device", {"d": "a"}),
+    ("heal", {}),
+    ("partition", {"d": "c"}),
+    ("owner_add", {"d": "c"}),
+    ("remove", {"d": "c"}),
     ("heal", {}),
 ]
 
@@ -127,7 +138,7 @@ JOURNEYS = {
     "group_join": (["a", "c"], GROUP_JOIN),
     "restart": (["a", "b"], RESTART),
     "removed_name_is_free": (["a", "b", "c"], REMOVED_NAME_IS_FREE),
-    "unrecorded_owner_credential": (["a", "b"], UNRECORDED_OWNER_CREDENTIAL),
+    "unrecorded_owner_credential": (["a", "b", "c"], UNRECORDED_OWNER_CREDENTIAL),
     "rename_twice": (["a", "b", "c"], RENAME_TWICE),
 }
 

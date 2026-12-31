@@ -769,12 +769,18 @@ class LocalMesh:
             # The listing is a claim the bound is about too: a joiner lists the
             # owner's devices once their Enrol has reached its store by gossip,
             # which can land after links and names agree (a group joiner has no
-            # link or name to wait on at all).
+            # link or name to wait on at all). So is a removed device's own empty
+            # listing: it is told by the refusal on the first link that comes
+            # back, which can land after the other devices agree (mesh-matrix
+            # userspace journey unrecorded_owner_credential: read at 6 s after
+            # the heal, told at 10 s).
             if time.time() > deadline or (oracle.settled(want, l3, names)
                                           and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])
                                           and all(want["creds"].get(v) == c for v, c in (obs.get("creds") or {}).items())
                                           and all(obs["listing"][k] == want["listing"][k]
-                                                  for k in obs["listing"] if k in want.get("listing", {}))):
+                                                  for k in obs["listing"] if k in want.get("listing", {}))
+                                          and all(obs["empty_listing"][v] == want["empty_listing"][v]
+                                                  for v in obs["empty_listing"] if v in want.get("empty_listing", {}))):
                 break
         if obs.get("settled_after", 0) > SLOW_SETTLE:
             self._explain_slow(obs)
