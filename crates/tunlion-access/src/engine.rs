@@ -520,6 +520,13 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The signer's rank now ([`Engine::rank_live`]): 3 the phrase, 2 a
+    /// passkey or Touch ID, 1 the owner-device key; 0 for a device key or a
+    /// dead credential. An answer to an exit ask counts only at 2 or more.
+    pub fn signer_rank(&self, s: &Signer) -> u8 {
+        self.rank_live(s)
+    }
+
     /// The signer's rank now: its deciding declaration's; 0 when it is dead.
     fn rank_live(&self, s: &Signer) -> u8 {
         let Some(c) = cred(s) else { return 0 };

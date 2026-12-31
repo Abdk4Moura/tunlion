@@ -10,9 +10,10 @@
 //! `tests/request_life.rs`. Who fills in what, and the tests that define
 //! done, are in docs/requests-contract.md.
 //!
-//! Objects: a request is the signed `Request` (one verb, the asker's device
-//! key); an answer is the signed `Answer` naming the request's hash, with
-//! the scope it grants or `None`. The asker's own `Answer` with scope `None`
+//! Objects: a request is the signed `Request` (one thing asked, [`Asked`]:
+//! a device verb, or the use of the target's network as its router, signed by
+//! the asker's device key); an answer is the signed `Answer` naming the
+//! request's hash, with the scope it grants or `None`. The asker's own `Answer` with scope `None`
 //! is the WITHDRAW (Esc on the waiting line): it is told apart from a
 //! decline by its signer, the asker's device key, which never answers.
 //! No other object and no new field is used.
@@ -25,6 +26,7 @@
 //! grant; it only closes a request nobody answered.
 
 use crate::engine::Engine;
+use crate::net::Prefix;
 use crate::objects::{Id, Local, Signer, Time, Verb};
 
 /// A request for files or folders lives 24 hours from when it was made
@@ -53,6 +55,60 @@ pub fn ttl(verb: Verb) -> Time {
     match verb {
         Verb::Shell => SHELL_TTL,
         Verb::Files | Verb::Folders => TTL,
+    }
+}
+
+/// What one request asks for: a device verb on the target, or the use of the
+/// target's network with the target as its router (the model's `route` for a
+/// subnet, `exit` for `0.0.0.0/0` or `::/0`). A route request's grant is the
+/// route grant from the asker on the router with exactly this prefix, the
+/// same `GrantVerb::Route` the owner signs with `tunlion grant`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Asked {
+    Use(Verb),
+    Route(Prefix),
+}
+
+impl From<Verb> for Asked {
+    fn from(v: Verb) -> Asked {
+        Asked::Use(v)
+    }
+}
+
+impl Asked {
+    /// The device verb, for a `Use` ask.
+    pub fn verb(&self) -> Option<Verb> {
+        match self {
+            Asked::Use(v) => Some(*v),
+            Asked::Route(_) => None,
+        }
+    }
+
+    /// An exit: the whole of one address family (`0.0.0.0/0`, `::/0`). Only
+    /// rank-2 owner proof approves one (REQ-EXIT), the same rule as
+    /// `Engine::route_prefix_rank` and `owner_plan::needs_rank2_signer`.
+    pub fn is_exit(&self) -> bool {
+        matches!(self, Asked::Route(p) if p.len == 0)
+    }
+
+    /// The model's word: `files`, `folders`, `shell`, `route` or `exit`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Asked::Use(Verb::Files) => "files",
+            Asked::Use(Verb::Folders) => "folders",
+            Asked::Use(Verb::Shell) => "shell",
+            Asked::Route(_) if self.is_exit() => "exit",
+            Asked::Route(_) => "route",
+        }
+    }
+
+    /// How long a request for this alone lives (REQ-TTL): a route or an exit
+    /// ask lives 24 hours, as files do.
+    pub fn ttl(&self) -> Time {
+        match self {
+            Asked::Use(v) => ttl(*v),
+            Asked::Route(_) => TTL,
+        }
     }
 }
 
@@ -105,7 +161,7 @@ pub struct RouteQuery<'a> {
     pub target_ui: TargetUi,
     /// The target's own lockdown ([`lockdown`]).
     pub lockdown: bool,
-    pub verb: Verb,
+    pub verb: Asked,
 }
 
 /// Where a refused ask goes. The model's four results.
@@ -162,14 +218,14 @@ impl Route {
 pub fn route(q: &RouteQuery) -> Route {
     // Lockdown first: the target's own state, checked before any card
     // (REQ-LOCK). Files are the one verb it leaves alone.
-    if q.lockdown && q.verb != Verb::Files {
+    if q.lockdown && q.verb != Asked::Use(Verb::Files) {
         return Route::Refused(Refusal::Lockdown);
     }
     // The asker can authorize right there (REQ-ROUTE, REQ-OWNER): a
     // credential of the TARGET'S OWNER at hand on the asker's device. Only
     // that owner's credentials count, and only via the at-hand rule of
     // [`credential_at_hand`].
-    if q.at_hand.iter().any(|c| c.person == q.target_owner && credential_at_hand(c, q)) {
+    if q.at_hand.iter().any(|c| signs_at_once(c, q)) {
         return Route::OneTouch(q.asker.to_string());
     }
     // Headless (or liveness unknown, which counts as headless): the owner's
@@ -192,6 +248,16 @@ fn credential_at_hand(cred: &AtHand, q: &RouteQuery) -> bool {
     }
 }
 
+/// A credential that signs this ask's answer at once (the model's
+/// `one_touch_creds`): the target owner's, at hand, and of a rank the answer
+/// counts at. The primary-device key is the rank-1 owner key, so it is never
+/// an exit ask's one touch (REQ-EXIT).
+fn signs_at_once(cred: &AtHand, q: &RouteQuery) -> bool {
+    cred.person == q.target_owner
+        && credential_at_hand(cred, q)
+        && !(q.verb.is_exit() && cred.kind == CredKind::Primary)
+}
+
 /// The one touch's signing order (REQ-SIGN): the target owner's
 /// credentials at hand on the asker's device, the primary key first, then
 /// the passkeys. Empty unless [`route`] is `OneTouch`. A client tries them
@@ -204,7 +270,7 @@ pub fn one_touch_order(q: &RouteQuery) -> Vec<AtHand> {
     let mut order: Vec<AtHand> = q
         .at_hand
         .iter()
-        .filter(|c| c.person == q.target_owner && credential_at_hand(c, q))
+        .filter(|c| signs_at_once(c, q))
         .cloned()
         .collect();
     // `AtHand` orders by person then kind, and `CredKind` puts `Primary`
@@ -245,12 +311,13 @@ pub struct HeldRequest {
     pub asker: Id,
     /// The device it asks about.
     pub target: Id,
-    /// A `Request` object carries one grant verb. An ask for several verbs
-    /// is one request per verb, all with the same asker, target and `at`
+    /// What the `Request` object's grant asks for: one device verb, or a
+    /// route through the target ([`Asked`]). An ask for several verbs is one
+    /// request per verb, all with the same asker, target and `at`
     /// ([`HeldRequest::same_ask`]); each carries the ask's full verb set in
     /// its signed note ([`ask_verbs`]), so any one of them gives the ask's
-    /// TTL ([`ask_ttl`]).
-    pub verb: Verb,
+    /// TTL ([`ask_ttl`]). A route ask is always one request on its own.
+    pub verb: Asked,
     /// The `at` the asker signed: when it was made.
     pub at: Time,
     /// The asked end; `None` for an ask with no end.
@@ -301,8 +368,16 @@ impl HeldRequest {
             && self.target == other.target
             && self.at == other.at
             && self.verb != other.verb
-            && ask_verbs(self.note.as_deref()).is_some_and(|verbs| verbs.contains(&other.verb))
-            && ask_verbs(other.note.as_deref()).is_some_and(|verbs| verbs.contains(&self.verb))
+            && noted(self.note.as_deref(), other.verb)
+            && noted(other.note.as_deref(), self.verb)
+    }
+}
+
+/// Whether the note's verb set names `asked` (a route ask is never in one).
+fn noted(note: Option<&str>, asked: Asked) -> bool {
+    match asked.verb() {
+        Some(v) => ask_verbs(note).is_some_and(|verbs| verbs.contains(&v)),
+        None => false,
     }
 }
 
@@ -312,9 +387,12 @@ impl HeldRequest {
 /// that does not name this request's own verb, gives this request's verb's
 /// TTL. One held request is enough: nothing is grouped by arrival.
 pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
-    match ask_verbs(req.note.as_deref()).filter(|verbs| verbs.contains(&req.verb)) {
-        Some(verbs) => verbs.into_iter().map(ttl).min().unwrap_or_else(|| ttl(req.verb)),
-        None => ttl(req.verb),
+    if !noted(req.note.as_deref(), req.verb) {
+        return req.verb.ttl();
+    }
+    match ask_verbs(req.note.as_deref()) {
+        Some(verbs) => verbs.into_iter().map(ttl).min().unwrap_or_else(|| req.verb.ttl()),
+        None => req.verb.ttl(),
     }
 }
 
@@ -325,12 +403,20 @@ pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
 /// an empty field, anything before `ask:`), so the request's own verb's TTL
 /// applies.
 pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
-    let rest = note?.strip_prefix("ask:")?;
-    let list = rest
-        .split([' ', '\n', '\r'])
-        .next()
-        .unwrap_or("");
-    parse_verb_list(list)
+    parse_verb_list(note_list(note?)?)
+}
+
+/// The list word of a note's machine line: what follows `ask:` up to the
+/// first space or line end. `None` when the note has no `ask:` prefix.
+fn note_list(note: &str) -> Option<&str> {
+    let rest = note.strip_prefix("ask:")?;
+    Some(rest.split([' ', '\n', '\r']).next().unwrap_or(""))
+}
+
+/// A valid machine list: a device verb list ([`ask_verbs`]), or `route` or
+/// `exit` alone (a route ask is one request; its TTL is its own).
+fn list_ok(list: &str) -> bool {
+    list == "route" || list == "exit" || parse_verb_list(list).is_some()
 }
 
 /// A comma-separated verb list with no empty or repeated field.
@@ -366,7 +452,9 @@ pub fn asked_token(note: Option<&str>) -> Option<String> {
     // A CRLF note leaves the carriage return at the line's end.
     let line = line.strip_suffix('\r').unwrap_or(line);
     let (list, tail) = line.split_once(' ')?;
-    parse_verb_list(list)?;
+    if !list_ok(list) {
+        return None;
+    }
     let token = tail.strip_prefix("for:")?;
     valid_for_token(token).then(|| token.to_string())
 }
@@ -408,7 +496,7 @@ fn for_secs(token: &str) -> Option<Time> {
 /// absent, or is only the machine prefix.
 pub fn note_text(note: Option<&str>) -> Option<String> {
     let note = note?;
-    match ask_verbs(Some(note)) {
+    match note_list(note).filter(|l| list_ok(l)) {
         Some(_) => note
             .split_once('\n')
             .map(|(_, text)| text)
@@ -449,8 +537,8 @@ pub struct Scope {
     pub from: Id,
     /// The target device; must be the request's target.
     pub target: Id,
-    /// Must be the request's verb.
-    pub verb: Verb,
+    /// Must be the request's ask, exactly (a route's prefix included).
+    pub verb: Asked,
     /// The end it signs. `None` (no end) is never offered, so it never counts.
     pub until: Option<Time>,
 }
@@ -463,8 +551,25 @@ pub struct HeldAnswer {
     /// The request it names (its hash, hex).
     pub request: Id,
     pub from: AnswerFrom,
+    /// The signer's live rank when it is an owner credential (1 the
+    /// owner-device key, 2 a passkey or Touch ID, 3 the phrase); 0 for a
+    /// device key. Only an exit ask reads it (REQ-EXIT).
+    pub rank: u8,
     /// The grant it shows; `None` declines (or, from the asker, withdraws).
     pub scope: Option<Scope>,
+}
+
+/// Whether `answer`'s signer may APPROVE `req` (a decline needs only
+/// [`AnswerFrom::Target`] or [`AnswerFrom::TargetOwner`]). A device verb: the
+/// target or its owner. A route: the owner only, never the router's own
+/// device key, whose claim about what it reaches proves nothing (REQ-ROUTER);
+/// an exit only at rank 2 or more, never the rank-1 owner key held in a file
+/// (REQ-EXIT).
+pub fn may_approve(req: &HeldRequest, answer: &HeldAnswer) -> bool {
+    match req.verb {
+        Asked::Use(_) => matches!(answer.from, AnswerFrom::Target | AnswerFrom::TargetOwner),
+        Asked::Route(_) => answer.from == AnswerFrom::TargetOwner && (!req.verb.is_exit() || answer.rank >= 2),
+    }
 }
 
 /// What a held request is, from the signed objects held.
@@ -589,8 +694,9 @@ pub fn answer_from(engine: &Engine, req: &HeldRequest, signer: &Signer) -> Answe
 /// 2. a decline from the target or its owner: `Declined` (the smallest id).
 ///    A withdraw or a decline beats any accept held on the same request
 ///    (REQ-PRECEDENCE): its grant counts for nothing;
-/// 3. accepts from the target or its owner that fit the card: `Accepted` by
-///    the one with the earliest end, then the smallest id. An accept on a
+/// 3. accepts that fit the card from a signer that may approve it
+///    ([`may_approve`]: for a route ask the owner only, at rank 2 for an
+///    exit): `Accepted` by the one with the earliest end, then the smallest id. An accept on a
 ///    request the asker later re-asked keeps its grant (the model carries
 ///    grants forward; only an answer arriving after the newer ask is
 ///    refused, and an accept does not carry the time it arrived);
@@ -635,10 +741,8 @@ pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer]
     // a later ask only stops answers arriving after it).
     let mut accepted: Vec<(Time, &str)> = ours
         .iter()
-        .filter_map(|a| match (a.from, &a.scope) {
-            (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
-                if scope_fits(req, requests, scope) =>
-            {
+        .filter_map(|a| match &a.scope {
+            Some(scope) if may_approve(req, a) && scope_fits(req, requests, scope) => {
                 scope.until.map(|until| (until, a.id.as_str()))
             }
             _ => None,

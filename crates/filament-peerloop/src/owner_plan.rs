@@ -97,11 +97,15 @@ pub fn needs_rank2(objects: &[Object]) -> bool {
 /// or the recovery phrase), never the rank-1 owner key held in a file: an
 /// exit route captures everything the device sends, so a key that a copied
 /// file can yield must not be able to steer it. The receiving device refuses
-/// one signed below rank 2 as well (`mesh::route::decide_route`). Pure.
+/// one signed below rank 2 as well (`mesh::route::decide_route`). An
+/// `Answer` approving an exit ask is that grant (REQ-EXIT: the request model
+/// counts it only at rank 2). Pure.
 pub fn needs_rank2_signer(objects: &[Object]) -> bool {
-    objects
-        .iter()
-        .any(|o| matches!(o, Object::Grant(g) if matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0)))
+    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.len() == 0);
+    objects.iter().any(|o| match o {
+        Object::Grant(g) | Object::Answer { scope: Some(g), .. } => exit(g),
+        _ => false,
+    })
 }
 
 /// Whether `grant` is signed by this device's own key rather than with owner
@@ -426,6 +430,24 @@ mod exit_route_tests {
         assert!(!needs_rank2_signer(&[route("192.168.1.0/24")]));
         assert!(!needs_rank2_signer(&[route("0.0.0.0/1"), route("128.0.0.0/1")]), "only the default route is an exit");
         assert!(!needs_rank2_signer(&[]));
+    }
+
+    /// An approval of an exit ask is the exit grant: `tunlion requests
+    /// approve` signs it at rank 2 too (REQ-EXIT), a subnet's at any rank,
+    /// and a decline at any rank.
+    #[test]
+    fn an_answer_approving_an_exit_needs_a_rank_two_signer() {
+        let answer = |cidr: Option<&str>| Object::Answer {
+            request: [7; 32],
+            scope: cidr.map(|c| match route(c) {
+                Object::Grant(g) => g,
+                _ => unreachable!(),
+            }),
+        };
+        assert!(needs_rank2_signer(&[answer(Some("0.0.0.0/0"))]));
+        assert!(needs_rank2_signer(&[answer(Some("::/0"))]));
+        assert!(!needs_rank2_signer(&[answer(Some("192.168.1.0/24"))]));
+        assert!(!needs_rank2_signer(&[answer(None)]));
     }
 
     /// The router's own signature over a route grant is no proof to the

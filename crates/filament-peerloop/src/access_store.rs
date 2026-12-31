@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
     answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
-    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom,
+    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom, Asked,
     AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
 use tunlion_access::{
@@ -1074,6 +1074,23 @@ fn convert_prefix(p: Prefix) -> Option<AccessPrefix> {
     AccessPrefix::new(p.addr(), p.len())
 }
 
+/// A grant verb the request model asks and answers: a device verb, or a
+/// route through the target (`tunlion_access::requests::Asked`). An answer
+/// carrying one grants only while its request is accepted by it.
+fn request_model_verb(v: &GrantVerb) -> bool {
+    matches!(v, GrantVerb::Use(_) | GrantVerb::Route(_))
+}
+
+/// A request's or an answer's grant verb as the model's [`Asked`]; `None` for
+/// a connect, which no request asks.
+fn asked_of(v: &GrantVerb) -> Option<Asked> {
+    match v {
+        GrantVerb::Use(verb) => Some(Asked::Use(convert_verb(*verb))),
+        GrantVerb::Route(p) => Some(Asked::Route(convert_prefix(*p)?)),
+        GrantVerb::Connect => None,
+    }
+}
+
 pub fn convert_grantee(g: &Grantee) -> AccessGrantee {
     match g {
         Grantee::Device(dk) => AccessGrantee::Device(device_id(dk)),
@@ -1432,12 +1449,12 @@ fn convert_object(
             Some(AccessObject::Batch { items: converted, signer })
         }
         Object::Answer { request, scope: Some(g) } => {
-            // Only an answer that the request model reads (a one-device-verb
-            // ask) is gated by its request's state (REQ-ONCE, REQ-STALE,
-            // REQ-WITHDRAW). A connect or route answer is not one of those
-            // asks, so it stays the grant it shows.
+            // An answer the request model reads (a device verb, or the use of
+            // a router's network) is gated by its request's state (REQ-ONCE,
+            // REQ-STALE, REQ-WITHDRAW, REQ-ROUTER, REQ-EXIT). A connect answer
+            // is not one of those asks, so it stays the grant it shows.
             let held = store.get(request).is_some_and(|s| matches!(&s.object, Object::Request { .. }));
-            let gated = matches!(&g.verb, GrantVerb::Use(_));
+            let gated = request_model_verb(&g.verb);
             let counted = name.as_ref().is_some_and(|n| accepted.contains(n));
             if held && (!gated || counted) {
                 Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?))
@@ -2121,12 +2138,12 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                 }
             }
             // A grant made by answering a request (named by the answer). The
-            // request must be held, as in convert_object. A one-device-verb
-            // answer counts only while its request accepts it; a connect or
-            // route answer is not a request-model ask and stays.
+            // request must be held, as in convert_object. A device-verb or
+            // route answer counts only while its request accepts it; a
+            // connect answer is not a request-model ask and stays.
             Object::Answer { request, scope: Some(g), .. }
                 if store.get(request).is_some_and(|r| matches!(&r.object, Object::Request { .. }))
-                    && (!matches!(&g.verb, GrantVerb::Use(_)) || accepted.contains(h)) =>
+                    && (!request_model_verb(&g.verb) || accepted.contains(h)) =>
             {
                 named.insert(*h, (g.clone(), s.signer.clone()));
             }
@@ -2189,6 +2206,9 @@ pub struct RequestRow {
     pub holder_is_mine: bool,
     /// The target is this device: it answers with its device key.
     pub target_is_here: bool,
+    /// The target is one of this mesh's owner-enrolled devices: its owner
+    /// answers for it from any device, with owner proof (REQ-OWNER).
+    pub target_owner_enrolled: bool,
     /// A live owner-device key of the target's owner is held on this device.
     pub owner_key_here: bool,
     /// This device signed the request: the asker's side.
@@ -2244,11 +2264,17 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                 }),
                 answered_on: answered_on(&state, &signed.origins, local_device),
                 target_is_here: r.target == *local_device,
+                target_owner_enrolled: engine.owner_enrolled(&r.held.target),
                 owner_key_here: engine.owner_enrolled(&r.held.target)
                     && owner_key_held_here(store, &engine, local_device),
                 mine: r.held.asker == local_id,
-                holds_until: engine
-                    .grant_until(&r.held.target, &r.held.asker, &Ask::Use(r.held.verb))
+                // A route ask's grant is read by the router's route check, not
+                // by a device verb's end: none is shown as held.
+                holds_until: r
+                    .held
+                    .verb
+                    .verb()
+                    .and_then(|v| engine.grant_until(&r.held.target, &r.held.asker, &Ask::Use(v)))
                     .map(|t| t.max(0) as u64),
                 asker_kind: asker_kind(store, &engine, &r.held.asker, &r.held.target),
                 expires_at: request_expires_at(&r.held, &requests).max(0) as u64,
@@ -2340,8 +2366,9 @@ fn clamp_time(t: u64) -> i64 {
 }
 
 /// Every held `Request` the request model reads. A request asks one device
-/// for one verb: a request for a group, or a route/connect grant, is not one
-/// the model can answer and is not listed.
+/// for one verb, or for the use of that device's network (a route grant on
+/// it): a request for a group, or a connect grant, is not one the model can
+/// answer and is not listed.
 fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
     store
         .iter()
@@ -2349,7 +2376,7 @@ fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
             let Object::Request { grant, at, note } = &s.object else { return None };
             let asker = s.signer.device_key()?;
             let Target::Device(target) = &grant.target else { return None };
-            let GrantVerb::Use(verb) = &grant.verb else { return None };
+            let verb = asked_of(&grant.verb)?;
             Some(HeldRequestObject {
                 hash: *h,
                 asker,
@@ -2359,7 +2386,7 @@ fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
                     id: hash_id(h),
                     asker: device_id(&asker),
                     target: device_id(target),
-                    verb: convert_verb(*verb),
+                    verb,
                     at: clamp_time(*at),
                     until: grant.until.map(clamp_time),
                     note: note.clone(),
@@ -2448,11 +2475,17 @@ fn answer_of(
     };
     let scope = match scope {
         None => None,
-        // A route or connect grant is no one-verb request's card and is not a
-        // decline either: such an answer counts for nothing.
+        // A connect grant is no request's card and is not a decline either:
+        // such an answer counts for nothing.
         Some(g) => Some(scope_of(g)?),
     };
-    Some((HeldAnswer { id, request, from, scope }, origin))
+    // The live rank of an owner credential: an exit ask counts only at 2 or
+    // more (REQ-EXIT). A device key has none.
+    let rank = match from {
+        AnswerFrom::TargetOwner => engine.signer_rank(&signer),
+        _ => 0,
+    };
+    Some((HeldAnswer { id, request, from, rank, scope }, origin))
 }
 
 /// The device that holds the owner credential `pk` answers with. Rank 1 is an
@@ -2526,11 +2559,10 @@ fn answered_on(state: &RequestState, origins: &BTreeMap<String, AnswerOrigin>, l
 
 /// The grant an accepting answer shows, as the model's `Scope`.
 fn scope_of(g: &Grant) -> Option<Scope> {
-    let GrantVerb::Use(verb) = &g.verb else { return None };
     Some(Scope {
         from: grantee_id(&g.from),
         target: target_id(&g.target),
-        verb: convert_verb(*verb),
+        verb: asked_of(&g.verb)?,
         until: g.until.map(clamp_time),
     })
 }
@@ -12240,6 +12272,97 @@ mod tests {
             (true, Reason::Grant)
         );
         assert!(!engine.decide(&device_id(&other), &device_id(&asker), &Ask::Use(AccessVerb::Folders)).0);
+    }
+
+    /// A request to use `router`'s network for `cidr`: a route grant from
+    /// the asker on the router, ending in an hour.
+    fn route_request(asker: DeviceKey, router: DeviceKey, cidr: &str, at: u64) -> (Object, Grant) {
+        let (addr, len) = cidr.split_once('/').unwrap();
+        let prefix = Prefix::new(addr.parse().unwrap(), len.parse().unwrap()).unwrap();
+        let grant = Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(asker),
+            verb: GrantVerb::Route(prefix),
+            target: Target::Device(router),
+            until: Some(at + 3600),
+        };
+        let req = Object::Request { grant: grant.clone(), at, note: Some("ask:route for:1h".into()) };
+        (req, grant)
+    }
+
+    /// REQ-ROUTER and REQ-EXIT, bridge side: an `Answer` to a route request
+    /// becomes the router's route grant only while its request is accepted
+    /// by it. The router's own device key approves nothing (its claim about
+    /// what it reaches proves nothing); the rank-1 owner key approves a
+    /// subnet but never the exit; the phrase (rank 3) approves the exit, and
+    /// the receiver then sees a rank-2-or-more owner route grant.
+    #[test]
+    fn a_route_answer_grants_only_with_owner_proof_and_an_exit_at_rank_2() {
+        let dir = TempDir::new("route-answer");
+        let (asker_kp, asker) = gen_ed25519();
+        let (router_kp, router) = gen_ed25519();
+        let (exit_kp, exit) = gen_ed25519();
+        let (key_kp, key_pk) = gen_ed25519();
+        let (mut ps, phrase) = request_mesh(&dir, &[asker, router, exit]);
+        // The owner's rank-1 key, held on the router.
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(key_pk), label: "k".into(), held_on: Some(router) },
+        }))
+        .unwrap();
+        let at = now_utc_secs();
+        let (subnet_req, subnet_grant) = route_request(asker, router, "192.168.1.0/24", at);
+        let (exit_req, exit_grant) = route_request(asker, exit, "0.0.0.0/0", at);
+        let subnet_req = sign_ed(&asker_kp, subnet_req);
+        let exit_req = sign_ed(&asker_kp, exit_req);
+        ps.insert_signed(&subnet_req).unwrap();
+        ps.insert_signed(&exit_req).unwrap();
+        let answer = |request: &Signed, g: &Grant| Object::Answer { request: request.hash(), scope: Some(g.clone()) };
+        let by_router = sign_ed(&router_kp, answer(&subnet_req, &subnet_grant));
+        let by_exit_key = sign_ed(&exit_kp, answer(&exit_req, &exit_grant));
+        let exit_by_rank1 = sign_ed(&key_kp, answer(&exit_req, &exit_grant));
+        for s in [&by_router, &by_exit_key, &exit_by_rank1] {
+            ps.insert_signed(s).unwrap();
+        }
+        let now = at + 30;
+        // The asker's engine: whether the router's route grant counts, and
+        // at which owner rank.
+        let route_on = |ps: &PersistentAccessStore, router: &DeviceKey, p: AccessPrefix| {
+            let b = ps.bridge(Some(&asker), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+            let e = Engine::new(&b.objects, &b.local, &b.world, now as i64);
+            (e.route_prefix_allowed(&device_id(router), &device_id(&asker), p), e.route_prefix_rank(&device_id(router), &device_id(&asker), p))
+        };
+        let subnet = AccessPrefix::new("192.168.1.0".parse().unwrap(), 24).unwrap();
+        let everything = AccessPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap();
+        let rows = request_rows(ps.store(), &asker, ps.local_state(), now);
+        assert_eq!(row_of(&rows, subnet_req.hash()).state, RequestState::Pending, "the router's key approved its own network");
+        assert_eq!(row_of(&rows, exit_req.hash()).state, RequestState::Pending, "a rank-1 key or the router approved the exit");
+        assert_eq!(row_of(&rows, exit_req.hash()).held.verb.word(), "exit");
+        assert_eq!(route_on(&ps, &router, subnet), (false, 0), "an uncounted answer is a grant");
+        assert_eq!(route_on(&ps, &exit, everything), (false, 0), "an uncounted answer is a grant");
+
+        // The rank-1 owner key approves the subnet: the grant counts, at rank 1.
+        let subnet_by_rank1 = sign_ed(&key_kp, answer(&subnet_req, &subnet_grant));
+        ps.insert_signed(&subnet_by_rank1).unwrap();
+        // The phrase approves the exit: rank 3.
+        let exit_by_phrase = sign_phrase(&phrase, answer(&exit_req, &exit_grant));
+        ps.insert_signed(&exit_by_phrase).unwrap();
+        let rows = request_rows(ps.store(), &asker, ps.local_state(), now);
+        assert_eq!(
+            row_of(&rows, subnet_req.hash()).state,
+            RequestState::Accepted { answer: hash_id(&subnet_by_rank1.hash()), until: (at + 3600) as i64 }
+        );
+        assert_eq!(
+            row_of(&rows, exit_req.hash()).state,
+            RequestState::Accepted { answer: hash_id(&exit_by_phrase.hash()), until: (at + 3600) as i64 }
+        );
+        assert_eq!(route_on(&ps, &router, subnet), (true, 1));
+        assert_eq!(route_on(&ps, &exit, everything), (true, 3));
+        let named: Vec<Hash> = grant_rows(ps.store(), Some(&asker), ps.local_state(), now).iter().map(|g| g.name).collect();
+        for (h, what) in [(by_router.hash(), "the router's own"), (by_exit_key.hash(), "the exit's own"), (exit_by_rank1.hash(), "the rank-1 exit")] {
+            assert!(!named.contains(&h), "{what} answer is a grant: {named:?}");
+        }
+        assert!(named.contains(&subnet_by_rank1.hash()) && named.contains(&exit_by_phrase.hash()), "{named:?}");
     }
 
     /// REQ-WITHDRAW, bridge side: the asker's own `Answer` with no scope is
