@@ -4433,8 +4433,6 @@ def request_route_check(mutant=None):
 RUN_TTL = 2
 RUN_CLOCK = 3
 RUN_ASKER, RUN_TARGET = "agent", "server"
-# The accounts on the target and their uid; "toor" is a second name for uid 0.
-RUN_UIDS = {"deploy": 1000, "builder": 1001, "root": 0, "toor": 0}
 RUN_SCRIPTS = ("good", "evil")
 # Who may sign an answer, and the rank of an owner credential (0: a device key).
 RUN_SIGNERS = {"server": 0, "agent": 0, "other_person": 0, "owner:key": 1, "owner:passkey": 2}
@@ -4443,6 +4441,10 @@ RUN_OWNER_SIGNERS = ("owner:key", "owner:passkey")
 RUN_ASKS = (("deploy", "good"), ("root", "good"), ("toor", "good"))
 # The machine's own say: the accounts it lends.
 RUN_LENT = frozenset({"deploy", "root", "toor"})
+# The least owner rank that approves any run: never the owner key in a file.
+RUN_RANK = 2
+# The asker writes the ask's time: now, or ahead of every clock.
+RUN_MADE = (0, RUN_CLOCK)
 
 
 def run_counts(state, signer, shown, mutant=None):
@@ -4454,6 +4456,9 @@ def run_counts(state, signer, shown, mutant=None):
         return False
     if now - made >= RUN_TTL and mutant != "run-after-expiry":
         return False
+    # A signer refuses an ask dated ahead of its clock.
+    if made > now and mutant != "run-future-ask":
+        return False
     if signer == RUN_TARGET:
         if mutant != "run-target-key-approves":
             return False
@@ -4462,9 +4467,8 @@ def run_counts(state, signer, shown, mutant=None):
             return False
     elif signer not in RUN_OWNER_SIGNERS:
         return False
-    if RUN_UIDS[account] == 0 and RUN_SIGNERS[signer] < 2 and mutant != "run-rank1-root":
-        if not (mutant == "run-root-by-name" and account != "root"):
-            return False
+    if signer in RUN_OWNER_SIGNERS and RUN_SIGNERS[signer] < RUN_RANK and mutant != "run-rank1":
+        return False
     s_account, s_script, s_end = shown
     if s_account != account and mutant != "run-other-account-signed":
         return False
@@ -4475,10 +4479,11 @@ def run_counts(state, signer, shown, mutant=None):
 
 def run_target(state, ev, mutant=None):
     """What an open on `device` runs: (account, script) or None, and whether it
-    is consumed. `ev` = (device, peer, sent_account, sent_script): the peer the
-    link proved, and what the asker sent along with the open."""
-    now, req, approval, withdrawn, declined, consumed, lock, frozen, never = state
-    device, peer, sent_account, sent_script = ev
+    is consumed. `ev` = (device, peer, sent_account, sent_script, sent_input):
+    the peer the link proved, what the asker sent along with the open, and what
+    it writes to the session afterwards."""
+    now, req, approval, withdrawn, declined, consumed, lock, frozen, never, cut = state[:10]
+    device, peer, sent_account, sent_script, sent_input = ev
     if req is None or approval is None:
         return None
     if device != RUN_TARGET and mutant != "run-any-device":
@@ -4492,6 +4497,8 @@ def run_target(state, ev, mutant=None):
     account, script, end = approval
     if now >= end and mutant != "run-approval-unbounded":
         return None
+    if req[0] > now and mutant != "run-future-ask":
+        return None
     if consumed and mutant != "run-twice":
         return None
     if lock and mutant != "run-ignores-lockdown":
@@ -4500,21 +4507,25 @@ def run_target(state, ev, mutant=None):
         return None
     if never and mutant != "run-ignores-never":
         return None
+    if cut and mutant != "run-ignores-local-cut":
+        return None
     if account not in RUN_LENT and mutant != "run-unlent":
         return None
     if mutant == "run-sent-script" and sent_script is not None:
         script = sent_script
     if mutant == "run-sent-account" and sent_account is not None:
         account = sent_account
+    if mutant == "run-takes-input" and sent_input is not None:
+        script = script + "+" + sent_input
     return (account, script)
 
 
 def run_violation(state, ev, ran, ghost):
     """The rules, from ground truth: `ghost` = (what was asked, who approved it,
-    how often it ran)."""
-    now, req, approval, withdrawn, declined, consumed, lock, frozen, never = state
-    asked, signer, runs = ghost
-    device, peer, _, _ = ev
+    how often it ran, when it was approved)."""
+    now, req, approval, withdrawn, declined, consumed, lock, frozen, never, cut = state[:10]
+    asked, signer, runs, approved_at = ghost
+    device, peer = ev[:2]
     account, script = ran
     if device != RUN_TARGET:
         return f"RUN-DEVICE violated: the run approved for {RUN_TARGET} ran on {device}"
@@ -4526,8 +4537,8 @@ def run_violation(state, ev, ran, ghost):
         return f"RUN-ACCOUNT violated: it ran as {account}; {asked[1]} was approved"
     if signer not in RUN_OWNER_SIGNERS:
         return f"RUN-OWNER violated: it ran on {signer}'s answer"
-    if RUN_UIDS[account] == 0 and RUN_SIGNERS[signer] < 2:
-        return f"RUN-RANK violated: a rank-{RUN_SIGNERS[signer]} key's approval ran as {account} (uid 0)"
+    if RUN_SIGNERS[signer] < RUN_RANK:
+        return f"RUN-RANK violated: a rank-{RUN_SIGNERS[signer]} key's approval ran as {account}"
     if runs:
         return "RUN-ONCE violated: an approved run ran twice"
     if withdrawn:
@@ -4536,6 +4547,10 @@ def run_violation(state, ev, ran, ghost):
         return "RUN-PRECEDENCE violated: a declined ask ran"
     if now - asked[0] >= RUN_TTL:
         return f"RUN-EXPIRY violated: it ran {now - asked[0]} ticks after the ask"
+    if now - approved_at > RUN_TTL:
+        return f"RUN-EXPIRY violated: it ran {now - approved_at} ticks after its approval"
+    if cut:
+        return "RUN-LOCAL violated: a peer this device revoked or forgot ran"
     if lock:
         return "RUN-LOCK violated: a locked-down device ran it"
     if frozen:
@@ -4554,12 +4569,14 @@ def run_approve_violation(state, signer, shown):
     made, account, script = req
     if signer not in RUN_OWNER_SIGNERS:
         return f"RUN-OWNER violated: {signer}'s answer approved a run"
-    if RUN_UIDS[account] == 0 and RUN_SIGNERS[signer] < 2:
-        return f"RUN-RANK violated: a rank-{RUN_SIGNERS[signer]} key approved a run as {account} (uid 0)"
+    if RUN_SIGNERS[signer] < RUN_RANK:
+        return f"RUN-RANK violated: a rank-{RUN_SIGNERS[signer]} key approved a run as {account}"
     if withdrawn or declined:
         return "RUN-PRECEDENCE violated: a closed ask took an approval"
     if now - made >= RUN_TTL:
         return "RUN-EXPIRY violated: an expired ask took an approval"
+    if made > now:
+        return "RUN-EXPIRY violated: an ask dated ahead took an approval"
     if shown[1] != script:
         return f"RUN-HASH violated: an answer showing {shown[1]!r} approved {script!r}"
     if shown[0] != account:
@@ -4570,54 +4587,85 @@ def run_approve_violation(state, signer, shown):
 
 
 def run_check(mutant=None):
-    """RUN-*: every ask's life, exhaustively: answers from every signer showing
-    every account, script and end; withdraw, decline, lockdown, freeze, a never
-    switch, time, and opens on any device from any peer with anything sent
-    along."""
+    """RUN-*: every ask's life, exhaustively: asks dated now and ahead,
+    answers from every signer showing every account, script and end; withdraw,
+    decline, lockdown, freeze, a never switch, this device's own revoke, time,
+    and opens on any device from any peer with anything sent along. An open is
+    two steps, the admission and the claim, with anything in between."""
     n = 0
     for account, script in RUN_ASKS + (("builder", "good"),):
-        start = (0, (0, account, script), None, False, False, False, False, False, False)
-        first = (start, ((0, account, script), None, 0))
-        seen, stack = {first}, [first]
-        while stack:
-            state, ghost = stack.pop()
-            now, req, approval, withdrawn, declined, consumed, lock, frozen, never = state
-            succ = []
-            if now < RUN_CLOCK:
-                succ.append(((now + 1,) + state[1:], ghost))
-            for i in (3, 4, 6, 7, 8):  # withdraw, decline, lockdown, freeze, never
-                if not state[i]:
-                    succ.append((state[:i] + (True,) + state[i + 1:], ghost))
-            if approval is None:
-                for signer in RUN_SIGNERS:
-                    for s_account in (account, "deploy", "root"):
-                        for s_script in RUN_SCRIPTS:
-                            for s_end in (RUN_TTL, RUN_CLOCK + 1):
-                                shown = (s_account, s_script, s_end)
-                                if not run_counts(state, signer, shown, mutant):
-                                    continue
-                                err = run_approve_violation(state, signer, shown)
-                                if err:
-                                    return n + len(seen), err
-                                succ.append((state[:2] + (shown,) + state[3:], (ghost[0], signer, ghost[2])))
-            for device in (RUN_TARGET, "laptop"):
-                for peer in (RUN_ASKER, "other"):
-                    for sent_account in (None, "root"):
-                        for sent_script in (None, "evil"):
-                            ev = (device, peer, sent_account, sent_script)
-                            ran = run_target(state, ev, mutant)
-                            if ran is None:
-                                continue
-                            err = run_violation(state, ev, ran, ghost)
-                            if err:
-                                return n + len(seen), err
-                            succ.append((state[:5] + (True,) + state[6:], (ghost[0], ghost[1], ghost[2] + 1)))
-            for s in succ:
-                if s not in seen:
-                    seen.add(s)
-                    stack.append(s)
-        n += len(seen)
+        for made in RUN_MADE:
+            # now, ask, approval, withdrawn, declined, consumed, lockdown,
+            # frozen, never, revoked here, the admitted open not yet claimed
+            start = (0, (made, account, script), None, False, False, False, False, False, False, False, None)
+            first = (start, ((made, account, script), None, 0, None))
+            seen, stack = {first}, [first]
+            while stack:
+                state, ghost = stack.pop()
+                now, approval, admitted = state[0], state[2], state[10]
+                succ = []
+                if now < RUN_CLOCK:
+                    succ.append(((now + 1,) + state[1:], ghost))
+                for i in (3, 4, 6, 7, 8, 9):
+                    if not state[i]:
+                        succ.append((state[:i] + (True,) + state[i + 1:], ghost))
+                if approval is None:
+                    for signer in RUN_SIGNERS:
+                        for s_account in (account, "deploy", "root"):
+                            for s_script in RUN_SCRIPTS:
+                                for s_end in (made + RUN_TTL, made + RUN_TTL + 1):
+                                    shown = (s_account, s_script, s_end)
+                                    if not run_counts(state, signer, shown, mutant):
+                                        continue
+                                    err = run_approve_violation(state, signer, shown)
+                                    if err:
+                                        return n + len(seen), err
+                                    succ.append((state[:2] + (shown,) + state[3:], (ghost[0], signer, ghost[2], now)))
+                if admitted is None:
+                    for device in (RUN_TARGET, "laptop"):
+                        for peer in (RUN_ASKER, "other"):
+                            for sent in ((None, None, None), ("root", None, None), (None, "evil", None), (None, None, "evil")):
+                                ev = (device, peer) + sent
+                                if run_target(state, ev, mutant) is not None:
+                                    succ.append((state[:10] + (ev,), ghost))
+                else:
+                    # The claim looks again, then takes the one run.
+                    look = state
+                    if mutant == "run-claim-unchecked":
+                        look = (state[0], state[1], state[2], False, False, state[5], False, False, False, False)
+                    ran = run_target(look, admitted, mutant)
+                    if ran is not None:
+                        err = run_violation(state, admitted, ran, ghost)
+                        if err:
+                            return n + len(seen), err
+                        succ.append((state[:5] + (True,) + state[6:10] + (None,), (ghost[0], ghost[1], ghost[2] + 1, ghost[3])))
+                for s in succ:
+                    if s not in seen:
+                        seen.add(s)
+                        stack.append(s)
+            n += len(seen)
     return n, None
+
+
+def run_vectors():
+    """Every answer an ask can get, and whether the run may start then: the
+    engine replays these (tunlion-access tests/request_life.rs)."""
+    rows = []
+    for made in RUN_MADE:
+        for now in range(RUN_CLOCK + 1):
+            for signer in RUN_SIGNERS:
+                for s_account in ("deploy", "root"):
+                    for s_script in RUN_SCRIPTS:
+                        for s_end in (made + RUN_TTL, made + RUN_TTL + 1):
+                            for withdrawn, declined in ((False, False), (True, False), (False, True)):
+                                state = (now, (made, "deploy", "good"), None, withdrawn, declined, False, False, False, False, False)
+                                shown = (s_account, s_script, s_end)
+                                approved = run_counts(state, signer, shown)
+                                starts = approved and run_target(state[:2] + (shown,) + state[3:], (RUN_TARGET, RUN_ASKER, None, None, None)) is not None
+                                rows.append({"made": made, "now": now, "signer": signer, "rank": RUN_SIGNERS[signer],
+                                             "account": s_account, "script": s_script, "end": s_end,
+                                             "withdrawn": withdrawn, "declined": declined, "starts": starts})
+    return rows
 
 
 RUN_MUTANTS = [
@@ -4628,8 +4676,11 @@ RUN_MUTANTS = [
     ("run-twice", "RUN-ONCE", "an approval runs again"),
     ("run-any-device", "RUN-DEVICE", "another device runs the approved run"),
     ("run-any-peer", "RUN-ASKER", "a peer other than the asker runs it"),
-    ("run-rank1-root", "RUN-RANK", "a rank-1 key approves root"),
-    ("run-root-by-name", "RUN-RANK", "only the name 'root' counts as root, not uid 0"),
+    ("run-rank1", "RUN-RANK", "a rank-1 key approves a run"),
+    ("run-future-ask", "RUN-EXPIRY", "an ask dated ahead is approved and runs later"),
+    ("run-ignores-local-cut", "RUN-LOCAL", "a peer revoked on this device runs"),
+    ("run-claim-unchecked", "RUN-", "the claim does not look again after the admission"),
+    ("run-takes-input", "RUN-HASH", "what the asker writes to the session runs"),
     ("run-target-key-approves", "RUN-OWNER", "the target's own device key approves a run"),
     ("run-asker-approves", "RUN-OWNER", "the asker approves its own run"),
     ("run-withdrawn", "RUN-PRECEDENCE", "a withdrawn ask runs"),
@@ -6303,7 +6354,9 @@ def vectors():
     sbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in sel.get("selectors", []))
     prows = rp[True] + rp[False] + fixture_prefix_rows()
     pbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in prows)
+    rbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in run_vectors())
     return ('{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body +
+            '"runs": [\n%s\n],\n' % rbody +
             '"selectors": [\n%s\n],\n' % sbody +
             '"route_prefix": [\n%s\n],\n' % pbody + filter_vectors_text())
 
