@@ -60,11 +60,12 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     if leftovers > 0 {
         ui::say(&format!("  ended {leftovers} remote command(s) a previous daemon left running"));
     }
-    // A device holding an owner credential of its own leaves it listed in the
-    // mesh when it resets: asked before the state is gone, said after.
+    // A device holding an owner credential of its own may leave it listed
+    // where its record reached: asked before the state is gone, said after,
+    // under the name the mesh lists this device by (the one device list's).
     let leaves_credential = filament_peerloop::owner_authority::owner_authority(&cfg)
         == filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice;
-    let own_name = leaves_credential.then(crate::display_name);
+    let own_name = leaves_credential.then(crate::device_names::this_device_name);
     let mut wiped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 

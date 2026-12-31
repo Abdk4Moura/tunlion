@@ -505,6 +505,13 @@ pub(crate) fn known_devices() -> Vec<Known> {
     with_given_names(known, &given)
 }
 
+/// This device's name in the one device list ([`known_devices`]): the name the
+/// owner signed for it, else the name it goes by here. What another of the
+/// owner's devices lists it under, so a command to run there names it so.
+pub(crate) fn this_device_name() -> String {
+    known_devices().into_iter().find(|k| k.is_self).map_or_else(crate::display_name, |k| k.name)
+}
+
 /// A device the owner named goes by that name everywhere, even where a pairing
 /// record still holds the name it had when it paired: the signed name is the
 /// name, and requests still go under the record's name (`addr`). Pure.

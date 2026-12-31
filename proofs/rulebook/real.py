@@ -576,8 +576,10 @@ class LocalMesh:
         rc, out = self.run(dev, ["reset", "--yes"])
         left = [f for f in os.listdir(dev.dir)]
         # The device that held an owner credential says, on its own screen, that
-        # the credential stays listed until another owner device removes it.
-        self.last["reset_says"] = {d: "owner credential stays listed" in out}
+        # the credential stays listed wherever its record reached, and to
+        # remove it there by the name the mesh lists it under.
+        said = "if another of your devices already has this device's owner credential, it stays listed there"
+        self.last["reset_says"] = {d: said in out and f"`tunlion remove {dev.current_name}`" in out}
         dev.phrase = None
         dev.addr = None    # a reset device has a new key, so a new address
         self.last["reset_empty"] = {d: not left}
