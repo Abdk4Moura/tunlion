@@ -386,7 +386,11 @@ class Store:
             except (KeyError, TypeError, ValueError):
                 raise Problem("x and y must be numbers, in capture pixels")
             width, height = capture["size"]
-            if not (0 <= x <= width and 0 <= y <= height) or (rect and len(rect) != 4):
+            # Comparisons with NaN are false, so these also refuse values JSON cannot carry back.
+            inside = lambda px, py: 0 <= px <= width and 0 <= py <= height
+            if not inside(x, y) or (rect is not None and not (
+                    len(rect) == 4 and inside(rect[0], rect[1]) and rect[2] >= 0 and rect[3] >= 0
+                    and inside(rect[0] + rect[2], rect[1] + rect[3]))):
                 raise Problem("the spot is outside the capture")
             db = self.comments_db()
             db["seq"] += 1

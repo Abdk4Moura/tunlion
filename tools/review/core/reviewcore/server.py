@@ -127,7 +127,10 @@ def make_handler(store, hosts):
             # A browser form on another site cannot send JSON without a preflight we never answer.
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 raise Problem("send application/json", 415)
-            length = int(self.headers.get("Content-Length") or 0)
+            length = self.headers.get("Content-Length") or "0"
+            if not length.isdigit():
+                raise Problem("bad Content-Length")
+            length = int(length)
             if length > 100_000:
                 raise Problem("too large", 413)
             try:

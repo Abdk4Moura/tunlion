@@ -168,6 +168,15 @@ class Anchoring(Case):
         self.store.change_comment(mine["id"], AGENT, "edit", {"text": "yes"})
         self.store.change_comment(mine["id"], OWNER, "delete")
 
+    def test_a_box_outside_the_capture_or_not_a_number_is_refused(self):
+        first = self.ingest(1, {"home": {}})
+        nan = float("nan")
+        for rect in ([nan, 0, 1, 1], [0, 0, nan, 1], [0, 0, 99, 1], [-1, 0, 2, 2], [1, 1, -1, 1], [1, 1]):
+            with self.subTest(rect=rect), self.assertRaises(Problem):
+                self.store.add_comment({"build": first, "screen": "app/home", "theme": "light", "x": 1, "y": 1,
+                                        "rect": rect, "text": "t"}, OWNER)
+        self.assertEqual(self.store.comments()["comments"], [])
+
     def test_comments_outlive_pruned_builds(self):
         self.store.config["keep"] = 1
         first = self.ingest(1, {"home": {}})

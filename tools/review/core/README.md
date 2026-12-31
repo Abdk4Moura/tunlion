@@ -55,5 +55,6 @@ JSON. Writes need `Content-Type: application/json` and an author: `Authorization
 | `PATCH`, `DELETE /api/comments/<id>` `{text}` or `{resolved}` | |
 | `POST /api/comments/<id>/replies`; `PATCH`, `DELETE .../replies/<rid>` | |
 | `GET /api/export?owner=` | Markdown; also `DATA/COMMENTS.md` and `comments-by-owner/` |
+| `POST /api/whoami` | the author this request would be recorded as |
 
 The page signs in from a link ending `#key=<token>`.

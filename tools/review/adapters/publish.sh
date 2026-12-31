@@ -31,5 +31,7 @@ run web python3 "$here/web/bundle.py" "$part/web" --sha "$sha" --branch "$branch
 run cli python3 "$here/cli/bundle.py" "$part/cli" "$cli" --sha "$sha" --branch "$branch"
 [ -n "$(ls -A "$part")" ] || { echo "nothing was captured" >&2; rm -rf "$part"; exit 1; }
 mv "$part" "$out/$id"
+# Keep the newest sets; dovm has its own copy of what it ingested.
+ls -1d "$out"/2* | sort -r | tail -n +$((${KEEP:-8} + 1)) | while read -r old; do rm -rf "${old:?}"; done
 echo "published $out/$id; failed: ${failed[*]:-none}"
 [ ${#failed[@]} -eq 0 ]
