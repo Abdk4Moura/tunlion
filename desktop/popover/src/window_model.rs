@@ -142,14 +142,14 @@ fn routes(v: &Value) -> Vec<String> {
 }
 
 /// A row's networks (`[{"cidr", "iface"}]`): another device's words, so a
-/// network is kept only when its cidr is a prefix and not an exit
-/// (`0.0.0.0/0` is no network a device sits on), each cidr once, in the
-/// CLI's order. The interface is made safe to draw and kept short.
+/// network is kept only when its cidr is a prefix, in the CLI's order. The
+/// interface is made safe to draw and kept short. What is offered of them is
+/// `api_types::route_offers`.
 fn networks(v: &Value) -> Vec<Network> {
     let mut out: Vec<Network> = vec![];
     for n in v.as_array().into_iter().flatten() {
         let Some(cidr) = n["cidr"].as_str().map(str::trim) else { continue };
-        if !is_prefix(cidr) || tunlion_desktop_common::access::is_exit(cidr) || out.iter().any(|o| o.cidr == cidr) {
+        if !is_prefix(cidr) {
             continue;
         }
         let iface: String = safe_text(n["iface"].as_str().unwrap_or_default()).chars().take(16).collect();
@@ -161,19 +161,21 @@ fn networks(v: &Value) -> Vec<Network> {
 /// The prefixes a grant could route through `d`, in the composer's order:
 /// what it serves now, then the networks it is on, then, when it can
 /// forward, the exit (`0.0.0.0/0`). Each once. Pure.
-pub fn route_offers(d: &Device) -> Vec<String> {
+pub fn composer_routes(d: &Device) -> Vec<String> {
     let mut out: Vec<String> = d.routes.clone();
-    let more = d.networks.iter().map(|n| n.cidr.clone()).chain((d.forwards == Some(true)).then(|| EXIT_V4.to_string()));
-    for c in more {
-        if !out.contains(&c) {
-            out.push(c);
+    for o in offers_of(d) {
+        if !out.contains(&o.cidr) {
+            out.push(o.cidr);
         }
     }
     out
 }
 
-/// The exit route a "Use ROUTER as exit node" row grants.
-pub const EXIT_V4: &str = "0.0.0.0/0";
+/// What `d` offers as a router (`api_types::route_offers` of its facts).
+fn offers_of(d: &Device) -> Vec<tunlion_desktop_common::api_types::RouteOffer> {
+    let nets: Vec<(String, String)> = d.networks.iter().map(|n| (n.cidr.clone(), n.iface.clone())).collect();
+    tunlion_desktop_common::api_types::route_offers(&nets, d.forwards == Some(true))
+}
 
 /// One "Use ROUTER's network" row on a device's page: the router (its
 /// address), the prefix the grant names, and the row's words.
@@ -192,13 +194,12 @@ pub struct UseOffer {
 /// offered as a router. In the devices' order. Pure.
 pub fn use_offers(devices: &[Device], shown: &str) -> Vec<UseOffer> {
     let mut out = vec![];
-    for x in devices.iter().filter(|x| x.name != shown && x.forwards == Some(true)) {
+    for x in devices.iter().filter(|x| x.name != shown) {
         let who = x.shown();
-        for n in &x.networks {
-            let at = if n.iface.is_empty() { String::new() } else { format!(" ({})", n.iface) };
-            out.push(UseOffer { router: x.name.clone(), cidr: n.cidr.clone(), exit: false, words: format!("Use {who}'s network {}{at}", n.cidr) });
+        for o in offers_of(x) {
+            let words = tunlion_desktop_common::api_types::route_offer_words(&who, &o);
+            out.push(UseOffer { router: x.name.clone(), cidr: o.cidr, exit: o.exit, words });
         }
-        out.push(UseOffer { router: x.name.clone(), cidr: EXIT_V4.into(), exit: true, words: format!("Use {who} as exit node") });
     }
     out
 }
@@ -219,35 +220,27 @@ pub struct ExitPick {
 /// the router the setting names, else None. `exits` is `l3.exits` (None: the CLI gave none);
 /// `setting` the `exit-node` value. Pure.
 pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
-    let mut allowed: Vec<String> = vec![];
-    for a in exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(safe_text) {
-        if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !allowed.contains(&a) {
-            allowed.push(a);
-        }
-    }
-    let in_use = exits.and_then(|e| e["inUse"].as_str()).map(safe_text).filter(|u| allowed.contains(u));
-    // `granted` (the default) is the same as unset: the granted one in use.
-    let setting = setting.map(str::trim).filter(|s| !s.eq_ignore_ascii_case("granted")).unwrap_or_default();
-    let mut choices = vec![("none".to_string(), "None".to_string())];
-    choices.extend(allowed.iter().map(|a| (a.clone(), if in_use.as_ref() == Some(a) { format!("{a} (in use)") } else { a.clone() })));
-    let at = |n: &str| allowed.iter().position(|a| a == n).map_or(0, |i| i + 1);
-    let picked = match &in_use {
-        _ if setting == "none" => 0,
-        Some(u) => at(u),
-        None => at(setting),
-    };
-    let sub = if allowed.is_empty() {
+    let allowed: Vec<String> = exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(safe_text).collect();
+    let in_use = exits.and_then(|e| e["inUse"].as_str()).map(safe_text);
+    let setting = setting.map(safe_text).unwrap_or_default();
+    let c = tunlion_desktop_common::api_types::exit_choices(&allowed, in_use.as_deref(), &setting);
+    let in_use = in_use.filter(|u| c.rows.iter().skip(1).any(|(v, _)| v == u) && allowed.contains(u));
+    let none = setting.eq_ignore_ascii_case("none");
+    let named = !(setting.is_empty() || none || setting.eq_ignore_ascii_case("granted"));
+    // The line under the picker says what holds now; the choices are the
+    // one picker every client shows.
+    let sub = if c.rows.len() == 1 && !named {
         "No exit node is granted to this device.".to_string()
-    } else if setting == "none" {
+    } else if none {
         "Internet traffic goes out directly, not through an exit node.".to_string()
     } else if let Some(u) = &in_use {
         format!("Internet traffic goes out through {u}.")
-    } else if !setting.is_empty() {
+    } else if named {
         format!("{setting} is picked but not in use now.")
     } else {
         "No exit node is in use now.".to_string()
     };
-    ExitPick { choices, picked, sub }
+    ExitPick { choices: c.rows, picked: c.picked, sub }
 }
 
 /// Whether a Use row on a device page asks the owner instead of opening the
@@ -264,10 +257,10 @@ pub fn ask_owner_args(me: &str, router: &str, cidr: &str) -> Vec<String> {
     ["grant", me, &format!("route:{cidr}"), "--on", router, "--yes", "--json"].iter().map(|x| x.to_string()).collect()
 }
 
-/// What was asked, after "Asked the owner": "to use studio's network
-/// 192.168.1.0/24", "to use studio as exit node". Pure.
-pub fn ask_owner_words(router: &str, cidr: &str) -> String {
-    if tunlion_desktop_common::access::is_exit(cidr) { format!("to use {router} as exit node") } else { format!("to use {router}'s network {cidr}") }
+/// What was asked, in the words the owner's card shows it with
+/// (`request_ux::signed_title`). Pure.
+pub fn ask_owner_title(me: &str, router: &str, cidr: &str) -> String {
+    ux::signed_title(me, ux::Verb::Route { exit: tunlion_desktop_common::api_types::is_exit_route(cidr) }, router, Some(cidr))
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -2133,7 +2126,7 @@ pub struct RouterNet {
 /// through `router`. Nothing from the rules (no `rules`): who is not known,
 /// and the row says so rather than "Not shared". Pure.
 pub fn router_nets(d: &Device, rules: Option<&[tunlion_desktop_common::access::Rule]>) -> Vec<RouterNet> {
-    route_offers(d)
+    composer_routes(d)
         .into_iter()
         .filter(|c| !tunlion_desktop_common::access::is_exit(c))
         .map(|cidr| {
@@ -2452,20 +2445,28 @@ mod tests {
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
         let s = by("studio");
         let nets: Vec<(&str, &str)> = s.networks.iter().map(|n| (n.cidr.as_str(), n.iface.as_str())).collect();
-        assert_eq!(nets, [("192.168.1.0/24", "eth0"), ("10.20.0.0/16", "wg0"), ("fd00::/64", "")], "each cidr once, no exit, no junk; the interface made safe");
+        assert_eq!(
+            nets,
+            [("192.168.1.0/24", "eth0"), ("10.20.0.0/16", "wg0"), ("192.168.1.0/24", "eth1"), ("0.0.0.0/0", "eth0"), ("fd00::/64", "")],
+            "prefixes only, no junk; the interface made safe"
+        );
+        // What is offered of them is one decision (`api_types::route_offers`):
+        // each network once, the exit node once, last.
+        let offered: Vec<String> = offers_of(&s).into_iter().map(|o| o.cidr).collect();
+        assert_eq!(offered, ["192.168.1.0/24", "10.20.0.0/16", "fd00::/64", "0.0.0.0/0"]);
         assert_eq!(s.forwards, Some(true));
         assert_eq!(by("nas").forwards, Some(false));
         assert_eq!((by("pi").forwards, by("pi").networks.is_empty()), (None, true), "said nothing: nothing assumed");
     }
 
     #[test]
-    fn route_offers_are_served_then_networks_then_the_exit_when_it_forwards() {
+    fn composer_routes_are_served_then_networks_then_the_exit_when_it_forwards() {
         let d = devices(&json!({"data": {"devices": [
             {"name": "studio", "forwards": true, "routes": ["192.168.1.0/24"], "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.0.0.0/8", "iface": "eth1"}]},
             {"name": "nas", "forwards": false, "networks": [{"cidr": "192.168.2.0/24", "iface": "en0"}]}
         ]}}));
-        assert_eq!(route_offers(&d.iter().find(|x| x.name == "studio").unwrap().clone()), ["192.168.1.0/24", "10.0.0.0/8", "0.0.0.0/0"]);
-        assert_eq!(route_offers(&d.iter().find(|x| x.name == "nas").unwrap().clone()), ["192.168.2.0/24"], "no exit without forwarding");
+        assert_eq!(composer_routes(&d.iter().find(|x| x.name == "studio").unwrap().clone()), ["192.168.1.0/24", "10.0.0.0/8", "0.0.0.0/0"]);
+        assert!(composer_routes(&d.iter().find(|x| x.name == "nas").unwrap().clone()).is_empty(), "a device that cannot forward is no router");
     }
 
     #[test]
@@ -2503,8 +2504,8 @@ mod tests {
         assert!(!asks_owner(true, &json!({"owner_proof_here": true})));
         assert!(!asks_owner(true, &json!({})), "not said: not assumed");
         assert_eq!(ask_owner_args("phone", "studio", "192.168.1.0/24"), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--yes", "--json"]);
-        assert_eq!(ask_owner_words("studio", "0.0.0.0/0"), "to use studio as exit node");
-        assert_eq!(ask_owner_words("studio", "192.168.1.0/24"), "to use studio's network 192.168.1.0/24");
+        assert_eq!(ask_owner_title("phone", "studio", "0.0.0.0/0"), "phone asks to use studio as exit node");
+        assert_eq!(ask_owner_title("phone", "studio", "192.168.1.0/24"), "phone asks to use studio's network 192.168.1.0/24");
     }
 
     #[test]

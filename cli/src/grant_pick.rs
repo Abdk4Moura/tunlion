@@ -41,7 +41,7 @@ pub(crate) struct Choice {
     pub on: Option<String>,
 }
 
-fn capitalized(s: &str) -> String {
+pub(crate) fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
@@ -102,22 +102,16 @@ pub(crate) fn choices(who: &str, on: Option<&str>, routers: &[Router]) -> Vec<Ch
             on: on.map(str::to_string),
         })
         .collect();
-    for r in routers.iter().filter(|r| r.forwards && r.name != who) {
+    for r in routers.iter().filter(|r| r.name != who) {
         let target = match on {
             Some(o) if o == r.name => Some(o.to_string()),
             Some(_) => continue,
             None if r.here => None,
             None => Some(r.name.clone()),
         };
-        for (cidr, iface) in &r.networks {
-            let label = if iface.is_empty() {
-                format!("Use {}'s network {cidr}", r.name)
-            } else {
-                format!("Use {}'s network {cidr} ({iface})", r.name)
-            };
-            out.push(Choice { label, verb: format!("route:{cidr}"), on: target.clone() });
+        for o in crate::api_types::route_offers(&r.networks, r.forwards) {
+            out.push(Choice { label: crate::api_types::route_offer_words(&r.name, &o), verb: format!("route:{}", o.cidr), on: target.clone() });
         }
-        out.push(Choice { label: format!("Use {} as exit node", r.name), verb: "route:0.0.0.0/0".into(), on: target.clone() });
     }
     out
 }
@@ -129,7 +123,8 @@ pub(crate) fn here_router(l3: &Value) -> Router {
         name: crate::display_name(),
         here: true,
         networks: tunlion_lan::iface::lan_networks(&filament_transport::lan::interfaces()),
-        forwards: cfg!(target_os = "linux") && l3["mode"].as_str() == Some("kernel"),
+        // Not reported (no daemon) reads as the userspace overlay: no.
+        forwards: filament_peerloop::mesh::route::can_forward(l3["mode"].as_str() != Some("kernel")),
     }
 }
 

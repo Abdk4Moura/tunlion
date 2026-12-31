@@ -478,3 +478,97 @@ impl Version {
 fn pre_number(pre: Option<&str>) -> u64 {
     pre.and_then(|p| p.rsplit('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
+
+// --------------------------------------------------- routes and exit nodes --
+//
+// What every client offers for subnet routes and exit nodes, from what the
+// CLI's JSON says (`devices --json` rows' `networks` and `forwards`, and
+// `l3.exits` of `status --json`): the CLI's `grant` pick list and `set`
+// menu, and the window's device page and Settings, render these and decide
+// nothing of their own.
+
+/// The route a "Use <router> as exit node" choice grants.
+pub const EXIT_ROUTE: &str = "0.0.0.0/0";
+
+/// A default route (`0.0.0.0/0`, `::/0`): an exit node's, not a network a
+/// device sits on. Pure.
+pub fn is_exit_route(cidr: &str) -> bool {
+    matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
+}
+
+/// One way to use a device as a router: a network it is on, or its exit
+/// node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteOffer {
+    pub cidr: String,
+    pub iface: String,
+    pub exit: bool,
+}
+
+/// What a device offers as a router, from what it says about itself
+/// (`networks` as (prefix, interface), `forwards`): nothing unless it can
+/// forward; then each network it is on, each once (a default route is no
+/// network), then its exit node. Pure.
+pub fn route_offers(networks: &[(String, String)], forwards: bool) -> Vec<RouteOffer> {
+    if !forwards {
+        return Vec::new();
+    }
+    let mut out: Vec<RouteOffer> = Vec::new();
+    for (cidr, iface) in networks {
+        let cidr = cidr.trim();
+        if !cidr.is_empty() && !is_exit_route(cidr) && !out.iter().any(|o| o.cidr == cidr) {
+            out.push(RouteOffer { cidr: cidr.to_string(), iface: iface.trim().to_string(), exit: false });
+        }
+    }
+    out.push(RouteOffer { cidr: EXIT_ROUTE.to_string(), iface: String::new(), exit: true });
+    out
+}
+
+/// An offer in words: "Use studio's network 192.168.1.0/24 (eth0)", "Use
+/// studio as exit node". Pure.
+pub fn route_offer_words(router: &str, o: &RouteOffer) -> String {
+    match (o.exit, o.iface.is_empty()) {
+        (true, _) => format!("Use {router} as exit node"),
+        (false, true) => format!("Use {router}'s network {}", o.cidr),
+        (false, false) => format!("Use {router}'s network {} ({})", o.cidr, o.iface),
+    }
+}
+
+/// The exit node picker: (value `set exit-node` stores, label) per row, and
+/// the row the setting points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitChoices {
+    pub rows: Vec<(String, String)>,
+    pub picked: usize,
+}
+
+/// The exit node picker every client shows: None, then each router whose
+/// exit route this device holds (`allowed`), the one in use marked, then a
+/// router the setting names that is not granted now. The setting
+/// (`granted`, the default, or empty: the one in use; `none`; a router)
+/// points at its row. Pure.
+pub fn exit_choices(allowed: &[String], in_use: Option<&str>, setting: &str) -> ExitChoices {
+    let mut routers: Vec<&str> = Vec::new();
+    for a in allowed.iter().map(|a| a.trim()) {
+        if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !a.eq_ignore_ascii_case("granted") && !routers.contains(&a) {
+            routers.push(a);
+        }
+    }
+    let in_use = in_use.filter(|u| routers.contains(u));
+    let mut rows = vec![("none".to_string(), "None".to_string())];
+    rows.extend(routers.iter().map(|r| (r.to_string(), if in_use == Some(*r) { format!("{r} (in use)") } else { r.to_string() })));
+    let named = setting.trim();
+    let unset = named.is_empty() || named.eq_ignore_ascii_case("granted");
+    if !unset && !named.eq_ignore_ascii_case("none") && !routers.contains(&named) {
+        rows.push((named.to_string(), format!("{named} (not granted now)")));
+    }
+    let at = |v: &str| rows.iter().position(|(x, _)| x == v);
+    let picked = if named.eq_ignore_ascii_case("none") {
+        0
+    } else if unset {
+        in_use.and_then(at).unwrap_or(0)
+    } else {
+        at(named).unwrap_or(0)
+    };
+    ExitChoices { rows, picked }
+}

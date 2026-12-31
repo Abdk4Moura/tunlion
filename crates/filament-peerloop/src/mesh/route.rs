@@ -126,6 +126,14 @@ pub fn on_network(p: &Prefix, networks: &[Prefix]) -> bool {
     networks.iter().any(|n| n.len <= p.len && n.contains(p.addr))
 }
 
+/// Can this device forward for peers: Linux, with the kernel TUN (a
+/// userspace overlay has no kernel route to forward from; macOS and Windows
+/// forwarding is not built). The one answer the serve decision, the facts a
+/// device announces and the CLI's own pick list read. Pure.
+pub fn can_forward(userspace: bool) -> bool {
+    cfg!(target_os = "linux") && !userspace
+}
+
 /// THE router's decision: which prefixes this device serves (forwards for
 /// peers, and advertises, so receivers judge them with [`decide_route`]).
 /// `granted`: the prefixes live owner-signed route grants name this device

@@ -314,7 +314,7 @@ pub const VERBS: [&str; 4] = ["shell", "files", "folders", "connect"];
 /// A prefix a device serves that is a default route (`0.0.0.0/0`,
 /// `::/0`): the device offers itself as an exit node for all traffic.
 pub fn is_exit(cidr: &str) -> bool {
-    matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
+    crate::api_types::is_exit_route(cidr)
 }
 
 /// The grant verb that lets a device use a prefix: `route:192.168.1.0/24`.

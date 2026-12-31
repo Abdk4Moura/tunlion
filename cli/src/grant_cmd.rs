@@ -426,15 +426,6 @@ pub(crate) fn route_ask_path(route_for_me: bool, owner_here: bool, person: bool,
     }
 }
 
-/// What the ask is, in the words `tunlion requests` uses. Pure.
-pub(crate) fn route_ask_words(me: &str, router: &str, cidr: &str) -> String {
-    if tunlion_lan::iface::parse_net(cidr).is_some_and(|(_, len)| len == 0) {
-        format!("{me} asks to use {router} as exit node")
-    } else {
-        format!("{me} asks to use {router}'s network {cidr}")
-    }
-}
-
 /// The refusal without a person or `--yes`: what this device cannot do, and
 /// the two ways to ask. Pure.
 pub(crate) fn route_ask_refusal(command: &str) -> String {
@@ -449,7 +440,10 @@ pub(crate) fn route_ask_refusal(command: &str) -> String {
 pub(crate) async fn ask_owner_for_route(path: AskPath, router: DeviceKey, prefix: tunlion_objects::Prefix, until: Option<&str>, json_out: bool) -> Result<()> {
     let cidr = format!("{}/{}", prefix.addr(), prefix.len());
     let router_name = label(&router);
-    let words = route_ask_words(&crate::display_name(), &router_name, &cidr);
+    // The ask in the words `tunlion requests` shows it with.
+    let words = filament_peerloop::access_gate::parse_prefix(&cidr)
+        .map(|p| crate::signed_requests::ask_words(&crate::display_name(), &router_name, &tunlion_access::requests::Asked::Route(p)))
+        .unwrap_or_default();
     match path {
         AskPath::NotAsked => return Ok(()),
         AskPath::Refuse => {
@@ -516,7 +510,7 @@ pub(crate) async fn exit_node_ask(value: &str, yes: bool, json_out: bool) -> Res
             Ok(())
         }
         AskPath::Refuse => {
-            ui::say(&format!("  No exit grant names {} for this device yet. {}", label(&router), capitalized(&route_ask_refusal(&command))));
+            ui::say(&format!("  No exit grant names {} for this device yet. {}", label(&router), crate::grant_pick::capitalized(&route_ask_refusal(&command))));
             Ok(())
         }
         _ => {
@@ -531,11 +525,6 @@ pub(crate) async fn exit_node_ask(value: &str, yes: bool, json_out: bool) -> Res
             }
         }
     }
-}
-
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// The live exit grants `new` replaces: when `new` is an exit route for one
@@ -576,7 +565,7 @@ pub(crate) fn route_notes(cidr: &str, router: &str, facts: Option<&(Vec<(String,
     if !forwards {
         out.push(format!("  {router} cannot forward for peers (that needs Linux with the kernel TUN), so this route carries nothing there."));
     }
-    let exit = tunlion_lan::iface::parse_net(cidr).is_some_and(|(_, len)| len == 0);
+    let exit = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| filament_peerloop::mesh::route::is_exit(&p));
     let on = filament_peerloop::access_gate::parse_prefix(cidr).is_some_and(|p| {
         let nets: Vec<_> = networks.iter().filter_map(|(c, _)| filament_peerloop::access_gate::parse_prefix(c)).collect();
         filament_peerloop::mesh::route::on_network(&p, &nets)
@@ -1083,8 +1072,6 @@ mod tests {
         assert_eq!(route_ask_path(true, false, true, true), AskPath::File);
         assert_eq!(route_ask_path(true, false, true, false), AskPath::Offer);
         assert_eq!(route_ask_path(true, false, false, false), AskPath::Refuse);
-        assert_eq!(route_ask_words("phone", "studio", "192.168.1.0/24"), "phone asks to use studio's network 192.168.1.0/24");
-        assert_eq!(route_ask_words("phone", "studio", "0.0.0.0/0"), "phone asks to use studio as exit node");
         let why = route_ask_refusal("tunlion grant phone route:0.0.0.0/0 --on studio");
         assert!(why.contains("--yes") && why.contains("tunlion requests") && !why.contains('\u{2014}'), "{why}");
     }

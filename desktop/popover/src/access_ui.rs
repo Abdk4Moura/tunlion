@@ -44,7 +44,7 @@ pub(super) struct AccessState {
     /// An index into `verbs()`: the fixed verbs, then `routes`.
     pub verb: usize,
     /// The prefixes this composer offers as `route:CIDR` verbs, after the
-    /// fixed ones: the router's (`wm::route_offers`), when Share with… or
+    /// fixed ones: the router's (`wm::composer_routes`), when Share with… or
     /// Use a network opened it.
     pub routes: Vec<String>,
     pub on: Option<ax::Sel>,
@@ -220,7 +220,7 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
         }
         // Share with… pressed on studio's exit prefix, pixel picked.
         "routeexit" => {
-            let routes = s.device("studio").map(wm::route_offers).unwrap_or_default();
+            let routes = s.device("studio").map(wm::composer_routes).unwrap_or_default();
             let a = &mut s.access;
             a.composing = true;
             a.who = Some(ax::Sel::named("device", "pixel"));
@@ -473,9 +473,9 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
             })
             .collect();
         let exits = rules_read.map(|all| wm::exit_users(&d, &shown.as_ref().map(wm::Device::shown).unwrap_or_else(|| d.clone()), all)).unwrap_or_default();
-        if shown.as_ref().is_some_and(|x| wm::route_offers(x).iter().any(|c| ax::is_exit(c))) {
+        if shown.as_ref().is_some_and(|x| wm::composer_routes(x).iter().any(|c| ax::is_exit(c))) {
             rows.push(RouteRow {
-                cidr: wm::EXIT_V4.into(),
+                cidr: tunlion_desktop_common::api_types::EXIT_ROUTE.into(),
                 words: "Exit node".into(),
                 exit: true,
                 spoken: format!("Grant a device {d} as exit node…").into(),
@@ -509,7 +509,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
 /// router, and who as given (None: the owner picks, its picker open). The
 /// one composer: its effect before Save, its Confirm, its refusal.
 fn compose_route(c: &Ctx, who: Option<ax::Sel>, router: &str, cidr: &str) {
-    let Some(routes) = c.st.borrow().device(router).map(wm::route_offers).filter(|r| r.iter().any(|x| x == cidr)) else { return };
+    let Some(routes) = c.st.borrow().device(router).map(wm::composer_routes).filter(|r| r.iter().any(|x| x == cidr)) else { return };
     c.select("rules");
     {
         let mut s = c.st.borrow_mut();
@@ -1114,10 +1114,10 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             // Not the owner, on this device's own page: ask the owner with
             // the same command a terminal uses, filed (`--yes`).
             if wm::asks_owner(who == c.st.borrow().me, &c.st.borrow().status) {
-                let words = wm::ask_owner_words(&router, &cidr);
+                let words = wm::ask_owner_title(&who, &router, &cidr);
                 let step = wm::ask_owner_args(&who, &router, &cidr);
                 run_steps(&c, vec![step], move |c, r| {
-                    said(c, &r, format!("Asked the owner {words}. It waits in their requests; the route starts once approved."));
+                    said(c, &r, format!("Asked the owner: {words}. It waits in their requests; the route starts once approved."));
                 });
                 return;
             }

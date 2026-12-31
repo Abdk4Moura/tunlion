@@ -599,7 +599,6 @@ impl CoreIdentity {
             overlay.clone(),
             store.root().join("overlay.announce-seq"),
             display_name.clone(),
-            Vec::new(),
         );
         #[cfg(feature = "fleet")]
         fleet.reserve_announce_seq();

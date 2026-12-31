@@ -1,0 +1,84 @@
+//! Subnet routes and exit nodes: each decision has one function, and the
+//! sites that need it call that function rather than deciding again.
+//!
+//! - which prefixes a router serves: `mesh::route::served_prefixes`
+//! - whether a device can forward: `mesh::route::can_forward`
+//! - which exit node is in use: `mesh::route::exit_choice`
+//! - which prefixes owner grants name a router for: `Engine::route_prefixes_on`
+//! - which networks a device is on: `tunlion_lan::iface::lan_networks`
+//! - what a device offers as a router, and its words: `api_types::route_offers`,
+//!   `api_types::route_offer_words` (the CLI and the window both)
+//! - the exit node picker's rows: `api_types::exit_choices` (both clients)
+//! - whether a route grant asks the owner instead: `grant_cmd::route_ask_path`
+//!
+//! A second definition anywhere fails here, and so does a client site that
+//! stops calling its decision.
+
+/// (the definition's text, the one file that may hold it)
+const HOMES: &[(&str, &str)] = &[
+    ("fn served_prefixes(", "crates/filament-peerloop/src/mesh/route.rs"),
+    ("fn can_forward(", "crates/filament-peerloop/src/mesh/route.rs"),
+    ("fn exit_choice(", "crates/filament-peerloop/src/mesh/route.rs"),
+    ("fn route_prefixes_on(", "crates/tunlion-access/src/engine.rs"),
+    ("fn lan_networks(", "crates/tunlion-lan/src/iface.rs"),
+    ("fn route_offers(", "cli/src/api_types.rs"),
+    ("fn route_offer_words(", "cli/src/api_types.rs"),
+    ("fn exit_choices(", "cli/src/api_types.rs"),
+    ("fn route_ask_path(", "cli/src/grant_cmd.rs"),
+];
+
+/// (a site, the call it must make)
+const CALLERS: &[(&str, &str)] = &[
+    ("crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", "served_prefixes("),
+    ("crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", "can_forward("),
+    ("crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", "lan_networks("),
+    ("crates/filament-peerloop/src/access_gate.rs", "route_prefixes_on("),
+    ("crates/filament-peerloop/src/l3/mod.rs", "exit_choice("),
+    ("cli/src/grant_pick.rs", "can_forward("),
+    ("cli/src/grant_pick.rs", "lan_networks("),
+    ("cli/src/grant_pick.rs", "route_offers("),
+    ("cli/src/grant_pick.rs", "route_offer_words("),
+    ("cli/src/set_menu.rs", "exit_choices("),
+    ("desktop/popover/src/window_model.rs", "route_offers("),
+    ("desktop/popover/src/window_model.rs", "route_offer_words("),
+    ("desktop/popover/src/window_model.rs", "exit_choices("),
+];
+
+#[test]
+fn each_route_decision_is_defined_once_in_its_home() {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "desktop"]) {
+        if rel.starts_with("crates/tunlion-source-guards/") {
+            continue;
+        }
+        let body = tunlion_source_scan::production(&text);
+        for (def, _) in HOMES {
+            for (i, _) in body.match_indices(def) {
+                // `fn route_offers(` but not `fn x_route_offers(`.
+                if body[..i].ends_with(|c: char| c == ' ' || c == '\n' || c == '(') || i == 0 {
+                    found.push((def.to_string(), rel.clone()));
+                }
+            }
+        }
+    }
+    let mut wrong = Vec::new();
+    for (def, home) in HOMES {
+        let at: Vec<&String> = found.iter().filter(|(d, _)| d == def).map(|(_, r)| r).collect();
+        if at.len() != 1 || at[0] != home {
+            wrong.push(format!("{def} should be defined once, in {home}; found in {at:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn every_site_asks_its_route_decision() {
+    let mut missing = Vec::new();
+    for (rel, call) in CALLERS {
+        let text = tunlion_source_scan::production(&tunlion_source_scan::workspace_read(rel));
+        if !text.contains(call) {
+            missing.push(format!("{rel} does not call {call}"));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
