@@ -50,9 +50,10 @@ if [ -z "$crawl" ]; then
     "$MOCKUP/regen.sh" "$sha" "$BRANCH" >"$WORK/regen.log" 2>&1 || log "the Android crawl failed ($WORK/regen.log)"
     crawl=$(crawl_of)
 fi
+[ -n "$crawl" ] || fail "no Android crawl of ${sha:0:12} ($WORK/regen.log): nothing published; rm $WORK/failed to retry"
 
 # The desktop crawl builds inside the adapter, so it needs the desktop target.
 CARGO_TARGET_DIR=$WORK/target-desktop nice -n 10 bash "$src/tools/review/adapters/publish.sh" \
-    "$OUT" "${crawl:-/nonexistent}" "$WORK/target/debug/tunlion" "$WORK/target-desktop/debug/tunlion-popover" "$sha" "$BRANCH"
+    "$OUT" "$crawl" "$WORK/target/debug/tunlion" "$WORK/target-desktop/debug/tunlion-popover" "$sha" "$BRANCH"
 ls -d "$OUT"/2*-"${sha:0:12}" >/dev/null 2>&1 || fail "nothing was published"
 log "published ${sha:0:12}"
