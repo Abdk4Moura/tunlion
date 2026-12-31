@@ -149,8 +149,9 @@ pub enum Revoked {
 pub enum Object {
     /// The first credential of an identity (the recovery phrase); signed by
     /// nobody. `rank` is the declared kind's: 3 for the phrase, 2 for a
-    /// passkey (the primary-device key among them), 1 for an owner-device
-    /// key. `held_on`: the device this declaration says holds the key.
+    /// passkey (Touch ID, a Secure Enclave key), 1 for an owner-device key
+    /// held in a file (the primary-device key among them, as requests.rs
+    /// has it). `held_on`: the device this declaration says holds the key.
     Genesis { cred: Id, rank: u8, held_on: Option<Id> },
     /// A declaration of a credential (KEYDECL): by the phrase, by the key
     /// itself, or by another key; see the engine for which decides.

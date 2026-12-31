@@ -1283,6 +1283,10 @@ fn convert_object(
         Object::Enrol { device, until, .. } => {
             Some(AccessObject::Enrol { device: device_id(device), until: to_time(*until), signer })
         }
+        // A client is not a device: the engine does not see it until it has a principal of its own
+        // that `Grantee::All`, `Default` and the groups do not include (docs/design/masque-connect-ip.md
+        // section 15). Mapping it to `Enrol` here would put it in every "all devices" rule.
+        Object::ClientEnrol { .. } => None,
         Object::Remove { device } => {
             Some(AccessObject::Remove { device: device_id(device), signer })
         }

@@ -286,8 +286,11 @@ rule blocks it, and revoking mid-flow stops it, with the real standard client.
 
 ## 9. Consistency with the owner-key rank model
 
-The model: rank 3 = recovery phrase, rank 2 = passkey or Touch ID key (the
-primary device's included), rank 1 = device file key. A credential is added only
+The model: rank 3 = recovery phrase, rank 2 = passkey or Touch ID key (a
+Secure Enclave key), rank 1 = the device's owner key held in a file, the
+primary device's included (corrected 2026-12-31 to follow `requests.rs`; the
+`Genesis` comment in `tunlion-access` said otherwise and is fixed on this
+branch). A credential is added only
 by a signer of at least its rank; the phrase only as the genesis; removal and
 exceptions take rank 2 (`store.rs:113`). No key may create a credential above
 its own rank.
@@ -696,7 +699,8 @@ now has, read from the tree, and what it changes here:
    sign a request (it signs no device object), so for a client the owner
    enrols it and grants the route directly; a client-initiated request is not
    part of this design.
-5. **One discrepancy inside the tree that I did not resolve.** The engine's
+5. **One discrepancy inside the tree (resolved 2026-12-31 by the owner's
+   session: `requests.rs` is right).** The engine's
    comment on `Genesis` calls the primary-device key a passkey (rank 2), while
    `requests.rs` calls it "the rank-1 owner key" and keeps it from an exit's
    one touch. Section 9 follows the first. For an exit the second governs, so
@@ -811,3 +815,119 @@ binary `masque-tun2` sha256 `a79cac5e4847d1ee0194f4779d545de848e837a2ad8bbc860df
 
 The same rules as the other scripts: pinned inputs, builder writes every
 output file, no sysctl, teardown on any exit.
+
+### 16.3 Results of the instrumented rerun (2026-12-31)
+
+Run with `run-tun2.sh` (pinned copy, sha256 `9af81a29...`), 3 runs per cell,
+files in `results/tcp-tunnel-run2/`. Receiver Mbit/s with sender retransmits:
+tunnel 0 ms 1381 (1328), 968 (1050), 615 (382); tunnel 20 ms 139 (36), 135 (23),
+196 (87). The direct cells are in the same directory. The first run's
+tunnel figures were 871, 1077, 588 and 249, 193, 116. Run-to-run spread is
+wide (a factor of 2 at 0 ms) and the two runs do not rank the runs alike, so
+read these as a range: **600 to 1400 Mbit/s at 0 ms, 120 to 250 at 20 ms**.
+
+**Which stage drops the packets.** The two bridges' own counters, per run:
+
+| 0 ms run | client datagrams sent | server datagrams received | difference | client quinn "lost" | server RcvbufErrors |
+|---|---|---|---|---|---|
+| 1 | 2,294,542 | 2,292,865 | 1,677 | 1,677 | 179 |
+| 2 | 1,656,066 | 1,654,671 | 1,395 | 1,396 | 174 |
+| 3 | 991,402 | 990,878 | 524 | 524 | 103 |
+
+(20 ms: 84, 116 and 639 lost, against 12, 20 and 73 RcvbufErrors.)
+
+- The datagrams the client wrote are the TUN packets it read (`tun_read_sent`
+  equals `frame_tx_datagram` in every run), and what the server's TUN received
+  is what the server's QUIC received minus 3 filtered at the start. So the
+  bridges, the filter and the TUN writes lose nothing: no datagram too large,
+  none unframed, no TUN write dropped, no queue full, and none dropped by the
+  filter. In the data direction the **whole** loss is between the client's
+  UDP send and the server's QUIC receive, and it equals quinn's own lost count
+  to within 1 in every run.
+- Inside that gap the counters I have name 11 to 20 % of it: the server's UDP
+  receive buffer (`RcvbufErrors` = `InErrors`: 179 of 1,677, 174 of 1,396, 103
+  of 524, and 11 to 17 % at 20 ms for 12 of 84, 20 of 116, 73 of 639). The same
+  share as in the datagram floods of 14.6.
+- The remaining 80 to 89 % is not on the veth (the sending and receiving
+  ends' packet counts are equal and have no drops or errors in every run), not
+  in the netem queue, and not in the kernel's input backlog (`softnet_stat`
+  dropped is 0 in all six runs, squeezed 0 to 3). I have not found it. So the
+  answer to "where" is: **between the sender's UDP socket and the receiver's
+  UDP socket, 80 to 90 % of it at a point none of the counters I can read
+  covers**, the same finding as for the datagram floods. I have no further
+  counter to name; a kernel trace (`drop_monitor` or `perf trace` on
+  `kfree_skb`) would show it and needs root.
+- One more drop elsewhere: the client's TUN queue overflowed 154 and 48 times
+  in 0 ms runs 1 and 2 (`if_tx_dropped`; those packets were never sent).
+
+**Loss-bound or per-packet-cost-bound.**
+
+- At 20 ms the rate is loss-bound. At 0.04 to 0.2 % loss a loss-based TCP
+  window cannot grow to the 20 ms bandwidth-delay product: the standard
+  estimate for 1 Gbit/s at this MSS and RTT needs a loss rate near 3e-7 per
+  packet, and the tunnel has 1000 times that (3.8e-4 to 2e-3). That is an
+  order-of-magnitude argument, not a measurement of the window; I did not read
+  TCP's own congestion window. The tunnel's 120 to 250 Mbit/s here and the
+  300 to 700 of the datagram floods at 20 ms are the same order.
+- At 0 ms I cannot say. The profile of the 0 ms run 2 (both bridge processes,
+  19 thousand samples, 52 billion cycles) is flat: the largest single entry
+  is a libc address with no symbol (17 %), the AES-GCM routines are only 3 %
+  (against 9 to 10 % for decryption alone in the datagram profile), and the
+  application's own code is 13 % of the 45 % that the report's 70 lines list.
+  I sorted by command name and both processes are called `tokio-rt-worker`,
+  so the report cannot say which bridge a sample came from; and the event is
+  the efficiency-core one, which I did not check against the performance
+  cores. The loss is about 0.05 to 0.08 % at 0 ms, but the fastest run had the
+  most loss, so loss does not order the 0 ms runs. The three runs' rates fall
+  as the connection's RTT rises (1381, 968, 615 Mbit/s at 0.06, 0.18, 0.39
+  ms), which fits queueing in the bridge or CPU contention and not a window
+  limit, but three points carry no proof. **Open: a per-process CPU
+  measurement (client and server `cpu_ms` over the run, which the datagram
+  bench already records) and a profile sorted by pid.**
+- The tunnel's packet rate peaked at about 176 thousand packets per second
+  (run 1), about half the 330 thousand the datagram flood sustains, while
+  also carrying the acknowledgements back (899 thousand datagrams to the
+  client).
+
+Process note from the review: the script's final `wait` had no time cap; every
+wait in a future script gets one.
+
+## 17. ClientEnrol: what is built and what is not (2026-12-31)
+
+Built, on this branch only, in the wire format layer:
+
+- `Object::ClientEnrol { key, until, name }` in `tunlion-objects`, kind
+  `client_enrol`, signed by owner proof (`SignedBy::Owner`, so the store takes
+  it only from a held credential). Its body names the key `key`, never
+  `device`, and a device-enrolment body does not decode as a client one nor the
+  reverse (unit test). It refers to its key as `Ref::Device`, so `Remove` and
+  `Freeze` of that key reach it with no new rule.
+- The independent Python encoder (`proofs/object_vectors.py`) and its golden
+  file know the kind: two accepted vectors (no end; with an end, signed by a
+  rank-1 key) and one refusal (a device key cannot enrol a client:
+  `unknown-signer`). The Rust replay passes with the counts raised to 56
+  objects and 41 refusals; `--check` passes.
+- The engine bridge (`access_store::convert_object`) maps it to nothing, on
+  purpose. Mapping it to `Enrol` would make a client a member of every
+  `Grantee::All` / `Default` / group rule ("all devices"), which is the
+  opposite of the explicit scope the design wants. So today a stored
+  `ClientEnrol` has no effect: a client key signs no device object the engine
+  honours, and it has no grants.
+- `cargo check --workspace --tests` is clean and the objects, source-guard and
+  vector tests pass. The stale `Genesis` comment is fixed.
+
+Not built, and why:
+
+1. **The engine principal.** `route_prefix_rank` and the connect decisions
+   need the client to count as a device for the two ends of one grant while
+   `All`, `Default`, groups and patterns do not include it. That is a change
+   to the engine and to `proofs/access_model.py` and its vectors, which model
+   it; I did not change the model by myself.
+2. **`add <name> --for connect-ip` and the serve setting.** Without 1 an
+   enrolled client would get nothing, so shipping the CLI first would give an
+   enrolment that does nothing. The surface is as section 12 item 4 says: no
+   new verb, a flag value and a setting following the `wireguard` precedent
+   (`cli/src/wg.rs`, `cli/src/settings.rs`), which I read and have not yet
+   used.
+3. **The server side of the prototype reading `ClientEnrol`** instead of the
+   test control line.

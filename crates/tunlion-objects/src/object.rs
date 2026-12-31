@@ -282,6 +282,11 @@ pub enum Object {
     /// device it holds, so a tie is only between renames neither signer had
     /// heard of.
     Rename { device: DeviceKey, name: String, at: Time },
+    /// Makes `key` a CLIENT of the owner's mesh: a standard CONNECT-IP client (RFC 9484), not a
+    /// device. The key is an Ed25519 TLS key the client holds. It is not in the device set, so it
+    /// signs no device object; it is a principal only for `Connect` and `Route` grants. `until` is
+    /// when it ends, `None` for no end. `name` is the name the owner gave it.
+    ClientEnrol { key: DeviceKey, until: Option<Time>, name: String },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },
     /// Names the freeze it undoes by hash.
@@ -387,6 +392,7 @@ kinds! {
     CredAdd "cred_add" Owner,
     CredRm "cred_rm" Owner,
     Enrol "enrol" Owner,
+    ClientEnrol "client_enrol" Owner,
     Rename "rename" Owner,
     Remove "remove" Owner,
     Freeze "freeze" Owner,
@@ -438,6 +444,7 @@ impl Object {
             Object::CredAdd { .. } => Kind::CredAdd,
             Object::CredRm { .. } => Kind::CredRm,
             Object::Enrol { .. } => Kind::Enrol,
+            Object::ClientEnrol { .. } => Kind::ClientEnrol,
             Object::Rename { .. } => Kind::Rename,
             Object::Remove { .. } => Kind::Remove,
             Object::Freeze { .. } => Kind::Freeze,
@@ -478,6 +485,7 @@ impl Object {
             Object::Enrol { device, until, name } => {
                 m.put("device", bytes(device)).opt("until", until.map(uint)).opt("name", name.as_deref().map(text))
             }
+            Object::ClientEnrol { key, until, name } => m.put("key", bytes(key)).opt("until", until.map(uint)).put("name", text(name)),
             Object::Rename { device, name, at } => m.put("device", bytes(device)).put("name", text(name)).put("at", uint(*at)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
             Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
@@ -598,6 +606,11 @@ impl Object {
                 device: arr(f.req("device")?)?,
                 until: f.opt("until", get_uint)?,
                 name: f.opt("name", get_text)?,
+            },
+            Kind::ClientEnrol => Object::ClientEnrol {
+                key: arr(f.req("key")?)?,
+                until: f.opt("until", get_uint)?,
+                name: get_text(f.req("name")?)?,
             },
             Kind::Rename => Object::Rename {
                 device: arr(f.req("device")?)?,
@@ -1089,6 +1102,20 @@ fn lockdown_off(v: &Value) -> Result<AskPayload, Refusal> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// A client enrolment round-trips with and without an end, and its body names the key as `key`
+    /// (not `device`), so no reader can take it for a device enrolment.
+    #[test]
+    fn a_client_enrolment_round_trips_and_is_not_a_device_enrolment() {
+        for until in [None, Some(1_800_000_000)] {
+            let c = Object::ClientEnrol { key: [9; 32], until, name: "laptop".into() };
+            assert_eq!(c.kind(), Kind::ClientEnrol);
+            assert_eq!(Object::from_body(Kind::ClientEnrol, &c.body()), Ok(c.clone()), "{c:?}");
+            assert!(Object::from_body(Kind::Enrol, &c.body()).is_err(), "a client body is no device enrolment");
+        }
+        let e = Object::Enrol { device: [9; 32], until: None, name: Some("laptop".into()) };
+        assert!(Object::from_body(Kind::ClientEnrol, &e.body()).is_err(), "a device body is no client enrolment");
+    }
 
     /// Rules are stored as structure: each selector kind round-trips through
     /// its body as its kind and its name or pattern, and nothing else.

@@ -196,7 +196,7 @@ def make(kind, body, sk, pub):
 VERBS = ("files", "folders", "shell")
 # Group ids (random in the product; fixed here).
 LAPTOPS, SERVERS, CI, RUNNERS, MEDIA, GUESTS = (bytes([i] * 16) for i in (0x11, 0x22, 0x33, 0x44, 0x55, 0x66))
-OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "rename", "remove", "freeze", "unfreeze", "groupmake", "grouprename", "tag", "untag", "svctag", "link",
+OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "client_enrol", "rename", "remove", "freeze", "unfreeze", "groupmake", "grouprename", "tag", "untag", "svctag", "link",
          "never", "exception", "authkey", "ownedkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem", "owner_ask"}
 EITHER = {"grant", "revoke", "answer"}
@@ -213,6 +213,8 @@ SCHEMA = {
     "cred_rm": [("key", "pk", 1), ("keep", "keep", 0)],
     # name: the owner's name for the device; absent when none
     "enrol": [("device", "dev", 1), ("until", "uint", 0), ("name", "text", 0)],
+    # a CONNECT-IP client key, not a device: named `key`, never `device`; `name` is required
+    "client_enrol": [("key", "dev", 1), ("until", "uint", 0), ("name", "text", 1)],
     "rename": [("device", "dev", 1), ("name", "text", 1), ("at", "uint", 1)],
     "remove": [("device", "dev", 1)],
     "freeze": [("device", "dev", 1)],
@@ -526,6 +528,8 @@ def samples():
     add("meshname", "meshname", {"name": "home", "at": NOW}, P)
     add("enrol-forever", "enrol", {"device": POP_PUB}, P)
     add("enrol-named", "enrol", {"device": X1_PUB, "name": "dovm"}, P)
+    add("client-enrol-forever", "client_enrol", {"key": ANA_PUB, "name": "laptop"}, P)
+    add("client-enrol-until", "client_enrol", {"key": CI1_PUB, "name": "phone", "until": NOW + 30 * DAY}, (OKMAC, OKMAC_PUB))
     add("rename", "rename", {"device": X1_PUB, "name": "server", "at": NOW}, P)
     add("enrol-until", "enrol", {"device": X1_PUB, "until": NOW + 30 * DAY}, (OKMAC, OKMAC_PUB))
     add("remove", "remove", {"device": X1_PUB}, (PK1, PK1_PUB))
@@ -648,6 +652,7 @@ def refusals():
     bad("wrong-signer-key", enc({"v": 1, "kind": "freeze", "body": {"device": X1_PUB}, "signer": signer,
                                  "sig": sig}), "signature")
     bad("enrol-by-stranger", make("enrol", {"device": X1_PUB}, ANA, ANA_PUB), "unknown-signer")
+    bad("client-enrol-by-device", make("client_enrol", {"key": ANA_PUB, "name": "laptop"}, MAC, MAC_PUB), "unknown-signer")
     bad("device-key-adds-passkey", make("cred_add", {"cred": {"kind": "passkey", "key": ed(ANA_PUB),
                                                               "label": "x"}}, OKMAC, OKMAC_PUB),
         "signer-not-allowed")
