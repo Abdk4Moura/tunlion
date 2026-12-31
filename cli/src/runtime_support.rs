@@ -248,7 +248,7 @@ pub(crate) fn resolve_for_kind(
                 )
             }
         }
-        Some("device") | Some("person") | Some("runner") => Ok((for_.unwrap(), None)),
+        Some("device") | Some("person") | Some("runner") | Some("connect-ip") => Ok((for_.unwrap(), None)),
         Some(name) => Ok(("device".to_string(), Some(name.to_string()))),
     }
 }

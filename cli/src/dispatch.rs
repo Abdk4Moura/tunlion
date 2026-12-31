@@ -1323,6 +1323,12 @@ pub(crate) async fn async_main() -> Result<()> {
             //
             // Naming it twice is a contradiction, not a precedence puzzle, so it
             // is refused rather than silently resolved.
+            // A CONNECT-IP client is named, not invited: `add laptop --for connect-ip` is the client
+            // `laptop`, so the positional is its name there and not a second answer to who.
+            let (who, name) = match (who, for_.as_deref(), name) {
+                (Some(w), Some("connect-ip"), None) => (None, Some(w)),
+                (who, _, name) => (who, name),
+            };
             let for_ = match (who, for_) {
                 (Some(w), None) => Some(w),
                 (Some(w), Some(f)) => {
@@ -1364,8 +1370,9 @@ pub(crate) async fn async_main() -> Result<()> {
             // grew `--internal` meaning exactly the same thing. Two spellings of
             // one question is what made this confusing, so `--for` now answers it
             // everywhere and `--internal` is gone.
-            if out.is_some() {
-                // Delivering as a file is the invitation ceremony, unchanged.
+            if out.is_some() || for_.as_deref() == Some("connect-ip") {
+                // Delivering as a file is the invitation ceremony, unchanged. A CONNECT-IP client is
+                // always a file.
                 add_for_cmd(&ui_caps, for_, name, allow, expires, reuse, out).await
             } else if for_.is_some() {
                 // Same question, spoken-code transport. Resolving here (rather

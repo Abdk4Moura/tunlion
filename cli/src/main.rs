@@ -148,6 +148,9 @@ use pair_cmd::invitation_not_a_code_msg;
 mod up_logs;
 /// `tunlion add --for`.
 mod add_for;
+/// `tunlion add <name> --for connect-ip`.
+#[cfg(feature = "connect-ip")]
+mod add_client;
 /// `tunlion recv`, the receive-side event loop.
 mod recv_cmd;
 mod recv_ports;

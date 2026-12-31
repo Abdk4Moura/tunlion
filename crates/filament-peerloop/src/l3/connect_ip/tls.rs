@@ -64,13 +64,20 @@ pub fn load_or_create_key(dir: &std::path::Path) -> Result<Vec<u8>> {
     Ok(der)
 }
 
-/// A listener's TLS config from its key, and the SHA-256 of the key's public half, which a client pins.
+/// The SHA-256 of a listener key's public half (SPKI DER): what a client pins.
+pub fn pin_of(pkcs8: &[u8]) -> Result<[u8; 32]> {
+    let kp = rcgen::KeyPair::try_from(pkcs8).context("listener key")?;
+    let mut pin = [0u8; 32];
+    pin.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &kp.public_key_der()).as_ref());
+    Ok(pin)
+}
+
+/// A listener's TLS config from its key, and its pin ([`pin_of`]).
 pub fn server_config(pkcs8: &[u8]) -> Result<(quinn::ServerConfig, [u8; 32])> {
     let provider = Arc::new(filament_signal::hybrid_kx::peer_provider());
     let kp = rcgen::KeyPair::try_from(pkcs8).context("listener key")?;
     let cert = rcgen::CertificateParams::new(vec!["connect-ip".into()])?.self_signed(&kp).context("listener certificate")?;
-    let mut pin = [0u8; 32];
-    pin.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &kp.public_key_der()).as_ref());
+    let pin = pin_of(pkcs8)?;
     let mut crypto = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(AnyEd25519Client(provider)))

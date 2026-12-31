@@ -86,6 +86,14 @@ pub(crate) async fn add_for_cmd(
     // invitation so the owner can name the invitee up front. The literals
     // keep working for scripts.
     let (kind, named) = resolve_for_kind(caps, for_)?;
+    // A standard CONNECT-IP client is enrolled by one owner signature and a credential file: it is not
+    // invited, so none of the invitation questions below apply to it.
+    if kind == "connect-ip" {
+        #[cfg(feature = "connect-ip")]
+        return crate::add_client::add_client_cmd(name.or(named), expires, out).await;
+        #[cfg(not(feature = "connect-ip"))]
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, "this build does not serve CONNECT-IP clients"));
+    }
     if let Some(why) = own_device_file_refusal(&kind, named.as_deref()) {
         return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
     }

@@ -7,6 +7,7 @@
 //! module holds no rule store; `tests/connect_ip_boundary.rs` fails if it grows one.
 
 pub mod capsule;
+pub mod credential;
 pub mod host;
 pub mod listener;
 pub mod server;
@@ -15,7 +16,8 @@ pub mod view;
 
 #[cfg(test)]
 mod boundary {
-    const FILES: [(&str, &str); 7] = [
+    const FILES: [(&str, &str); 8] = [
+        ("credential.rs", include_str!("credential.rs")),
         ("listener.rs", include_str!("listener.rs")),
         ("tls.rs", include_str!("tls.rs")),
         ("host.rs", include_str!("host.rs")),
