@@ -5342,7 +5342,7 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         ("crates/filament-fleet/src/lib.rs", announce, 3, None),
         // Test-only occurrences.
         ("crates/filament-peerloop/src/recv/fleet_rv.rs", announce, 1, None),
-        ("crates/filament-overlay/src/lib.rs", announce, 3, None),
+        ("crates/filament-overlay/src/lib.rs", announce, 5, None),
         // The sim fleet's tests check its hello with the production verifier.
         ("crates/filament-peerloop/src/sim/fleet.rs", hello, 2, None),
     ];

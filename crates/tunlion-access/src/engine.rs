@@ -1639,6 +1639,35 @@ impl<'a> Engine<'a> {
             .unwrap_or(0)
     }
 
+    /// The prefixes live owner-signed route grants name `t` the router for,
+    /// to anyone: what `t` may serve. As [`Engine::route_prefix_rank`] counts
+    /// a grant, the router's own signature excepted; who may use each prefix
+    /// is still asked per packet (`Ask::Route`). Each once, in store order.
+    pub fn route_prefixes_on(&self, t: &str) -> Vec<Prefix> {
+        if !self.device_ok(t) {
+            return Vec::new();
+        }
+        let mut out: Vec<Prefix> = Vec::new();
+        for o in &self.objs {
+            if let Object::Grant(g) = o {
+                if let GrantVerb::Route(p) = &g.verb {
+                    if matches!(g.signer, Signer::Credential(_))
+                        && self.rank_live(&g.signer) > 0
+                        && self.to_matches(&g.target, t, None)
+                        && self.signer_may(&g.signer, t)
+                        && self.intro_held(g)
+                        && !self.is_revoked(g)
+                        && g.until > self.now
+                        && !out.contains(p)
+                    {
+                        out.push(*p);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The filter's question for a new packet to one of `t`'s own addresses.
     pub fn port_allowed(&self, t: &str, s: &str, port: u16) -> (bool, Reason) {
         self.decide(t, s, &Ask::Connect(self.service_on(t, port)))

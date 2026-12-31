@@ -126,3 +126,30 @@ fn a_removed_signer_has_no_rank() {
     objs.push(Object::CredRm { cred: "okmac".into(), keep: Default::default(), signer: cred("phrase") });
     assert_eq!(rank(&objs, "192.168.1.0/24").0, 0);
 }
+
+/// What the router serves: every prefix a live owner grant names it the
+/// router for, whoever the grantee. Its own device signature, a revoked or
+/// ended grant and a grant on another router name nothing.
+#[test]
+fn the_router_serves_what_owner_grants_name_it_for() {
+    let served = |objs: &[Object], on: &str| -> Vec<String> {
+        let local: BTreeMap<String, Local> = ["mac", "studio", "phone"].iter().map(|d| (d.to_string(), Local::default())).collect();
+        let w = world();
+        Engine::new(objs, &local, &w, 100).route_prefixes_on(on).iter().map(|p| p.to_string()).collect()
+    };
+    let lan = route("192.168.1.0/24", cred("okmac"));
+    let exit = route("0.0.0.0/0", cred("passkey"));
+    let mut mine = route("10.9.0.0/16", Signer::Device("studio".into()));
+    mine.from = Grantee::All;
+    let mut ended = route("10.1.0.0/16", cred("phrase"));
+    ended.until = 50;
+    let mut elsewhere = route("10.2.0.0/16", cred("phrase"));
+    elsewhere.target = Target::Device("mac".into());
+    let objs = with(&[lan.clone(), exit, mine, ended, elsewhere]);
+    assert_eq!(served(&objs, "studio"), vec!["192.168.1.0/24", "0.0.0.0/0"]);
+    assert_eq!(served(&objs, "mac"), vec!["10.2.0.0/16"]);
+    assert!(served(&objs, "phone").is_empty());
+    let mut revoked = objs.clone();
+    revoked.push(Object::Revoke { of: Revoked::Grant(lan), signer: cred("phrase") });
+    assert_eq!(served(&revoked, "studio"), vec!["0.0.0.0/0"], "a revoke stops serving");
+}

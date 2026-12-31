@@ -387,9 +387,59 @@ pub fn lan_candidate(ip: IpAddr, on: Option<&Interface>, user: &Membership) -> b
     !link_local_v4 && !overlay_addr(ip) && on.is_none_or(|i| kind(i) == Kind::Shared)
 }
 
+/// The networks this device is on that a router could carry for peers:
+/// each IPv4 network one of its up interfaces holds, as `(prefix, interface
+/// name)`, in interface order, each once. The local-network decision
+/// ([`lan_candidate`]) picks them, so a container bridge, a veth, the
+/// overlay, a loopback or a link-local address is never one. The interface
+/// membership setting is left out: it says which paths links take, not which
+/// networks this device is on. Host routes (/31, /32) are one address, not a
+/// network. IPv4 only, because forwarding for peers is IPv4 only. Pure.
+pub fn lan_networks(ifs: &[Interface]) -> Vec<(String, String)> {
+    let none = Membership::default();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for i in ifs.iter().filter(|i| i.flags.up) {
+        for a in &i.addrs {
+            let IpAddr::V4(v4) = a.ip else { continue };
+            if !(1..=30).contains(&a.prefix) || !lan_candidate(a.ip, Some(i), &none) {
+                continue;
+            }
+            let cidr = format!("{}/{}", Ipv4Addr::from(u32::from(v4) & v4_mask(a.prefix)), a.prefix);
+            if !out.iter().any(|(c, _)| *c == cidr) {
+                out.push((cidr, i.name.clone()));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The networks a device reports are the LAN candidates the daemon
+    /// itself uses: never a container bridge, a veth, the overlay, the
+    /// loopback, a link-local or a single address.
+    #[test]
+    fn only_shared_ipv4_networks_are_reported() {
+        let up = ETHER;
+        let down = Flags { up: false, ..ETHER };
+        let ifs = vec![
+            iface("eth0", up, &[("192.168.1.20", 24), ("169.254.7.1", 16), ("fd00::20", 64)]),
+            iface("wlp2s0", up, &[("10.0.5.9", 16), ("10.0.6.1", 16)]),
+            iface("docker0", up, &[("172.17.0.1", 16)]),
+            iface("br-0123456789ab", up, &[("172.18.0.1", 16)]),
+            iface("veth12ab", up, &[("172.19.0.1", 16)]),
+            iface("tunlion0", TUN, &[("198.18.0.7", 15)]),
+            iface("lo", LO, &[("127.0.0.1", 8)]),
+            iface("tailscale0", TUN, &[("100.64.1.2", 32)]),
+            iface("eth1", down, &[("192.168.9.2", 24)]),
+        ];
+        assert_eq!(
+            lan_networks(&ifs),
+            vec![("192.168.1.0/24".to_string(), "eth0".to_string()), ("10.0.0.0/16".to_string(), "wlp2s0".to_string())]
+        );
+    }
 
     fn iface(name: &str, flags: Flags, addrs: &[(&str, u8)]) -> Interface {
         Interface {
