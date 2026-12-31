@@ -739,6 +739,29 @@ impl<'a> Engine<'a> {
         self.enrolments(d).into_iter().max().map_or(0, |e| e.min(self.mesh_until))
     }
 
+    /// When `c`'s client enrolment, signed with owner proof, ends; 0 if it has none or is cut
+    /// (`Remove` and `Freeze` reach it by key like a device's). A client is a subject for connect
+    /// and route asks that name it, and nothing else: it is in no mesh selector, never a target,
+    /// and signs no device object.
+    pub fn client_until(&self, c: &str) -> Time {
+        if !self.device_ok(c) {
+            return 0;
+        }
+        self.objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::ClientEnrol { key, until, signer } if key == c && self.cred_ok(signer) => Some(*until),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |e| e.min(self.mesh_until))
+    }
+
+    /// How long `s` stays inside as a subject: a member's membership, or a client's enrolment.
+    fn subject_until(&self, s: &str) -> Time {
+        self.member_until(s).max(self.client_until(s))
+    }
+
     /// When `d`'s enrolment with owner proof, or by an owned key, ends; 0 if it
     /// has none or is cut.
     pub fn owner_enrolled_until(&self, d: &str) -> Time {
@@ -1088,7 +1111,7 @@ impl<'a> Engine<'a> {
     }
 
     fn shares_mesh(&self, t: &str, s: &str) -> Option<Inside> {
-        if self.in_mesh(t) && self.in_mesh(s) {
+        if self.in_mesh(t) && (self.in_mesh(s) || self.client_until(s) > self.now) {
             return Some(Inside::Own);
         }
         let linked = self.link_member(s).any(|m| {
@@ -1228,7 +1251,7 @@ impl<'a> Engine<'a> {
         let mut end = g.until;
         if let Some(s) = s {
             let base = match self.shares_mesh(t, s) {
-                Some(Inside::Own) => self.member_until(s),
+                Some(Inside::Own) => self.subject_until(s),
                 Some(Inside::Linked) => FOREVER,
                 None => self.link_until(s).max(self.pair_until(intro, t, s)),
             };
@@ -1469,6 +1492,10 @@ impl<'a> Engine<'a> {
         if !self.device_ok(t) || !self.device_ok(s) {
             return (false, Reason::Freeze);
         }
+        // A client is asked for connect and route only; its files, folders and shell are never open.
+        if matches!(ask, Ask::Use(_)) && self.client_until(s) > 0 {
+            return (false, Reason::NoGrant);
+        }
         // Lockdown is the target's own state and wins over every grant,
         // allowance and rule: only files pass. It is never asked of `s`, so
         // the locked device's own outbound use is unaffected.
@@ -1479,7 +1506,7 @@ impl<'a> Engine<'a> {
         if inside.is_none() {
             let iu = self.intro_until(t, s);
             if iu <= self.now {
-                let ended = iu > 0 || self.member_until(s) > 0;
+                let ended = iu > 0 || self.member_until(s) > 0 || self.client_until(s) > 0;
                 return (false, if ended { Reason::Cascade } else { Reason::NoChain });
             }
             if !self.heard_recently(t) {
@@ -1582,7 +1609,7 @@ impl<'a> Engine<'a> {
     /// the mesh, a linked mesh (no end), or `t`'s own introduction of `s`.
     fn inside_until(&self, t: &str, s: &str) -> Time {
         match self.shares_mesh(t, s) {
-            Some(Inside::Own) => self.member_until(t).min(self.member_until(s)),
+            Some(Inside::Own) => self.member_until(t).min(self.subject_until(s)),
             Some(Inside::Linked) => FOREVER,
             None => self.intro_until(t, s),
         }

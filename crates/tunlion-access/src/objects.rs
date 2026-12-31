@@ -161,6 +161,9 @@ pub enum Object {
     CredRm { cred: Id, keep: BTreeSet<Id>, signer: Signer },
     Mesh { until: Time, signer: Signer },
     Enrol { device: Id, until: Time, signer: Signer },
+    /// Makes `key` a client of the mesh (a CONNECT-IP client), not a device: it is a subject for
+    /// connect and route asks that name it and nothing else (see `Engine::client_until`).
+    ClientEnrol { key: Id, until: Time, signer: Signer },
     Remove { device: Id, signer: Signer },
     Freeze(Freeze),
     /// Names the freeze it undoes.
@@ -224,6 +227,7 @@ impl Object {
             | Object::CredRm { signer, .. }
             | Object::Mesh { signer, .. }
             | Object::Enrol { signer, .. }
+            | Object::ClientEnrol { signer, .. }
             | Object::Remove { signer, .. }
             | Object::Unfreeze { signer, .. }
             | Object::Tag { signer, .. }

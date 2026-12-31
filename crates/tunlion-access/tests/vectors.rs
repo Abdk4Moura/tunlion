@@ -228,6 +228,7 @@ fn object(v: &Value) -> Option<Object> {
         },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },
+        "client" => Object::ClientEnrol { key: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "remove" => Object::Remove { device: st(&a[1]), signer: signer(last) },
         "freeze" => Object::Freeze(Freeze { device: st(&a[1]), signer: signer(last) }),
         "unfreeze" => {
@@ -362,7 +363,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 728, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 741, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 13, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");
@@ -417,6 +418,34 @@ fn every_route_prefix_row_matches_the_model() {
     assert_eq!(rows.len(), 60, "route-prefix row count changed; regenerate and update");
     assert!(allowed > 0 && allowed < rows.len(), "both answers must occur ({allowed} of {})", rows.len());
     println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
+}
+
+/// The client principal's route rank and route decision, row by row: an owner-signed route grant
+/// reaches an enrolled client at its signer's rank (an exit needs rank 2 from the one who approves
+/// it), and a client's own signature, an all-devices rule, a missing, expired, removed or frozen
+/// enrolment, or a client as the router reach nothing.
+#[test]
+fn every_route_rank_row_matches_the_model() {
+    let v = vectors();
+    let rows = v["route_rank"].as_array().expect("a route_rank section");
+    let w = world();
+    let mut failures = Vec::new();
+    let mut clients = 0;
+    for (i, r) in rows.iter().enumerate() {
+        let objs: Vec<Object> = r["objects"].as_array().unwrap().iter().filter_map(object).collect();
+        let local = locals(&r["local"]);
+        let e = Engine::new(&objs, &local, &w, time(&r["now"]));
+        let prefix: Prefix = st(&r["prefix"]).parse().unwrap();
+        let (via, subject) = (st(&r["via"]), st(&r["subject"]));
+        let rank = u64::from(e.route_prefix_rank(&via, &subject, prefix));
+        if rank != r["rank"].as_u64().unwrap() {
+            failures.push(format!("row {i} {} {prefix} via {via} for {subject}: got rank {rank}", r["fixture"]));
+        }
+        clients += usize::from(e.client_until(&subject) > 0);
+    }
+    assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
+    assert_eq!(rows.len(), 15, "route-rank row count changed; regenerate and update");
+    assert!(clients > 0, "an enrolled client must occur in the rows");
 }
 
 type StateMap = BTreeMap<String, (Vec<Object>, BTreeMap<Id, Local>, Time)>;

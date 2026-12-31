@@ -1283,10 +1283,10 @@ fn convert_object(
         Object::Enrol { device, until, .. } => {
             Some(AccessObject::Enrol { device: device_id(device), until: to_time(*until), signer })
         }
-        // A client is not a device: the engine does not see it until it has a principal of its own
-        // that `Grantee::All`, `Default` and the groups do not include (docs/design/masque-connect-ip.md
-        // section 15). Mapping it to `Enrol` here would put it in every "all devices" rule.
-        Object::ClientEnrol { .. } => None,
+        // A client is not a device: it gets its own engine object, so it is in no "all devices" rule.
+        Object::ClientEnrol { key, until, .. } => {
+            Some(AccessObject::ClientEnrol { key: device_id(key), until: to_time(*until), signer })
+        }
         Object::Remove { device } => {
             Some(AccessObject::Remove { device: device_id(device), signer })
         }
@@ -7055,6 +7055,24 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
 }
 
 // ---- Tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod client_enrol_tests {
+    use super::*;
+
+    /// A client enrolment reaches the engine as the engine's own client object and never as a device
+    /// `Enrol`, so no rule over every device can reach it (docs/design/masque-connect-ip.md section 17).
+    #[test]
+    fn a_client_enrolment_is_the_engines_client_object_and_not_a_device_enrol() {
+        let store = Store::new([0u8; 32]);
+        let phrase = PublicKey::ed25519([1; 32]);
+        let creds: BTreeSet<PublicKey> = [phrase.clone()].into();
+        let (mut groups, mut windows) = (BTreeSet::new(), Vec::new());
+        let obj = Object::ClientEnrol { key: [9; 32], until: Some(50), name: "laptop".into() };
+        let got = convert_object(&store, &obj, &phrase, &creds, &mut groups, &mut windows, &BTreeSet::new(), None);
+        assert!(matches!(&got, Some(AccessObject::ClientEnrol { key, until: 50, .. }) if *key == device_id(&[9; 32])), "{got:?}");
+    }
+}
 
 #[cfg(test)]
 mod release_removed_names_tests {

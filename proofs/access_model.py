@@ -299,6 +299,10 @@ MUTANT = None
 # linked; pop may also join L), eve (never introduced). solo: a one-shot device.
 
 OWN = ("mac", "pop", "dvps", "phone", "x1", "ci1")
+# A CONNECT-IP client: a key the owner enrolled with ("client", key, until, signer). It is not a
+# device: not in OWN, so in no all, group, default or pattern selector, never a target, and it signs
+# no device object. It is a subject for connect and route asks naming it, nothing else.
+CLIENTS = ("cl",)
 OUTSIDE = ("ana", "bob", "eve")
 DEVICES = OWN + OUTSIDE + ("solo",)
 OWNER_DEVICES = ("mac", "phone")
@@ -896,6 +900,20 @@ class Engine:
             e += [o[2] for o in self.of("fleetcert") if o[1] == d]
         return min(max(e), self.mesh_until()) if e else 0
 
+    def client_until(self, c):
+        """When c's client enrolment (owner proof) ends; 0 if it has none or is cut. Removal and
+        freezing reach it by name like a device's."""
+        if c not in CLIENTS or not self.device_ok(c):
+            return 0
+        e = [o[2] for o in self.of("client") if o[1] == c and self.cred_ok(o[-1])]
+        return min(max(e), self.mesh_until()) if e else 0
+
+    def subject_until(self, s):
+        """How long s stays inside as a subject: a member's membership or a client's enrolment."""
+        if MUTANT == "client-expiry-ignored" and self.client_until(s):
+            return FOREVER
+        return max(self.member_until(s), self.client_until(s))
+
     def owner_enrolled(self, d):
         """Enrolled with owner proof (not by key), live, not cut."""
         return self.owner_enrolled_until(d) > self.now
@@ -1031,6 +1049,8 @@ class Engine:
         ends it. Computed once per engine."""
         if self._membership is None:
             live = {d for d in OWN if self.member_until(d) > self.now}
+            if MUTANT == "client-in-all":
+                live |= {c for c in CLIENTS if self.client_until(c) > self.now}
             ok = lambda o: self.cred_ok(o[-1]) and GROUP_KIND.get(o[2]) == "devices"
             untags = {(o[1], o[2], o[3]) for o in self.of("untag") if ok(o)}
             groups = {}
@@ -1103,7 +1123,9 @@ class Engine:
         return d in OWN and self.member_until(d) > self.now
 
     def shares_mesh(self, t, s):
-        if self.in_mesh(t) and self.in_mesh(s):
+        """THE decision of who is inside: both in the mesh, or a mesh member and a client of it."""
+        t_in = self.in_mesh(t) or (MUTANT == "client-as-target" and self.client_until(t) > self.now)
+        if t_in and (self.in_mesh(s) or self.client_until(s) > self.now):
             return "M"
         if ("lenrol", t, "L") in self.set and ("lmember", s, "L") in self.set:
             return "L"
@@ -1163,6 +1185,8 @@ class Engine:
     def signer_may(self, sg, t):
         if sg == t:
             return True
+        if MUTANT == "client-signs-device-object" and sg in CLIENTS and self.client_until(sg) > self.now:
+            return True
         if self.cred_ok(sg):
             return not self.local.get(t, {}).get("local_only") or MUTANT == "local-only-ignored"
         return MUTANT == "grant-other-side" and sg in OWN and self.device_ok(sg)
@@ -1192,7 +1216,7 @@ class Engine:
                 intro_end = self.intro_until(t, s)
             else:
                 intro_end = max(self.link_until(s), self.pair_until(intro, t, s))
-            base = self.member_until(s) if inside == "M" else FOREVER if inside == "L" else intro_end
+            base = self.subject_until(s) if inside == "M" else FOREVER if inside == "L" else intro_end
             end = min(until, base)
         if intro is not None and not self.any_intro(g):
             # it ends with the pair it was made under
@@ -1365,6 +1389,8 @@ class Engine:
             return True, "EXCEPTION"                 # the mutant: an allowance asked before the freeze
         if not self.device_ok(t) or not self.device_ok(s):
             return False, "FREEZE"
+        if self.client_until(s) > 0 and verb in VERBS and MUTANT != "client-uses-files":
+            return False, "NO-GRANT"                 # a client is asked for connect and route only
         if self.locked_down(t, s, verb) and verb != "files":
             return False, "LOCKDOWN"
         if MUTANT == "lockdown-blocks-files" and self.local.get(t, {}).get("lockdown") and verb == "files":
@@ -1374,7 +1400,7 @@ class Engine:
         inside = self.shares_mesh(t, s)
         if not inside:
             if self.intro_until(t, s) <= self.now:
-                ended = self.intro_until(t, s) > 0 or self.member_until(s) > 0
+                ended = self.intro_until(t, s) > 0 or self.member_until(s) > 0 or self.client_until(s) > 0
                 return False, "CASCADE" if ended else "NOCHAIN"
             if not self.heard_recently(t):
                 return False, "FAILCLOSED"
@@ -1460,7 +1486,7 @@ class Engine:
         the mesh, a linked mesh (no end), or t's own introduction of s."""
         inside = self.shares_mesh(t, s)
         if inside == "M":
-            return min(self.member_until(t), self.member_until(s))
+            return min(self.member_until(t), self.subject_until(s))
         return FOREVER if inside == "L" else self.intro_until(t, s)
 
     def live_route_rank(self, g, t, s=None):
@@ -1500,6 +1526,8 @@ class Engine:
             if not (gp.overlaps(p) if MUTANT == "route-prefix-overlap" else p.subnet_of(gp)):
                 continue
             best = max(best, self.live_route_rank(g, t, s))
+        if MUTANT == "client-exit-below-rank2" and best and p.prefixlen == 0 and s in CLIENTS:
+            best = max(best, 2)
         return best
 
     def route_prefixes_on(self, t):
@@ -1513,6 +1541,141 @@ class Engine:
             if p is not None and p not in out and self.live_route_rank(g, t) > 0:
                 out.append(p)
         return out
+
+
+# --- clients: a CONNECT-IP client is a subject for connect and route, and nothing else -------
+
+CLIENT_MUTANTS = [
+    ("client-in-all", "CLIENT-ALL", "a client is a live member, so all, group, default and pattern rules reach it"),
+    ("client-signs-device-object", "CLIENT-SIGN", "a client's own signature makes a device-signed route grant count"),
+    ("client-exit-below-rank2", "CLIENT-EXIT", "an exit route to a client reports rank 2 whoever signed it"),
+    ("client-uses-files", "CLIENT-VERB", "a client is asked for files, folders and shell"),
+    ("client-as-target", "CLIENT-TARGET", "a client is a router: a grant can name it the target"),
+    ("client-expiry-ignored", "CLIENT-END", "a client's grants outlive its enrolment"),
+]
+
+
+def client_check(mutant=None, collect=None):
+    """CLIENT-IN     an owner-granted connect or route reaches an enrolled client, nothing else does
+    CLIENT-EXIT   an exit grant's rank is the signer's, and only rank 2 or 3 is an exit the owner approved
+    CLIENT-ALL    no all, group, default or pattern selector holds a client, so no such rule reaches it
+    CLIENT-VERB   a client is refused files, folders and shell even under a grant that names it
+    CLIENT-SIGN   a client's own key makes no device-signed grant count
+    CLIENT-TARGET a client is never the device a route or connect goes through
+    CLIENT-END    expiry, removal and freezing end a client like a device; an unenrolled key has nothing"""
+    global MUTANT
+    MUTANT = mutant
+    try:
+        return _client_check(collect)
+    finally:
+        MUTANT = None
+
+
+def _client_check(collect):
+    n = 0
+    objs, local = genesis()
+    for d in local:
+        local[d]["last_heard"] = 5
+    enrolled = objs + [("client", "cl", FOREVER, "phrase")]
+    lan, exit4, exit6 = "192.168.1.0/24", "0.0.0.0/0", "::/0"
+
+    def route(prefix, signer, frm=("dev", "cl"), to=("dev", "pop")):
+        return ("grant", frm, "route:" + prefix, to, FOREVER, signer)
+
+    def row(tag, o, q, now=5):
+        e = Engine(o, local, now)
+        got = e.decide(*q)
+        if collect is not None:
+            collect.setdefault("rows", []).append({"fixture": tag, "now": now, "objects": enc(o), "local": enc_local(local),
+                                                   "query": list(q), "allow": got[0], "reason": got[1],
+                                                   "until": enc_until(e.grant_until(*q)), "ended": e.ended_at(*q)})
+        return got
+
+    def rank(tag, o, t, s_, prefix, now=5):
+        e = Engine(o, local, now)
+        rk = e.route_prefix_rank(t, s_, prefix)
+        got = (rk, rk > 0)
+        if collect is not None:
+            collect.setdefault("route_rank", []).append({"fixture": tag, "now": now, "objects": enc(o), "local": enc_local(local),
+                                                         "via": t, "subject": s_, "prefix": prefix, "rank": got[0]})
+        return got
+
+    def bad(code, msg):
+        return n, f"{code}: {msg}"
+    # CLIENT-IN
+    n += 1
+    o = enrolled + [("grant", ("dev", "cl"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pk1"), route(lan, "pk1")]
+    if row("client-connect", o, ("pop", "cl", "connect", "jellyfin")) != (True, "GRANT"):
+        return bad("CLIENT-IN", "an owner-granted connect does not reach the client")
+    if row("client-route", o, ("pop", "cl", "route", "192.168.1.7")) != (True, "GRANT"):
+        return bad("CLIENT-IN", "an owner-granted route does not reach the client")
+    if rank("client-route-rank", o, "pop", "cl", lan) != (2, True):
+        return bad("CLIENT-IN", f"the route grant by a passkey ranks {rank('x', o, 'pop', 'cl', lan)}, not (2, True)")
+    if row("client-no-grant", enrolled, ("pop", "cl", "connect", "jellyfin"))[0]:
+        return bad("CLIENT-IN", "a client with no grant is allowed")
+    # CLIENT-EXIT
+    for prefix in (exit4, exit6):
+        n += 1
+        for signer, want in (("okphone", 1), ("pk1", 2), ("phrase", 3)):
+            got = rank("client-exit-" + signer, enrolled + [route(prefix, signer)], "pop", "cl", prefix)
+            if got != (want, True):
+                return bad("CLIENT-EXIT", f"an exit {prefix} signed by {signer} gives {got}, not ({want}, True)")
+    # CLIENT-ALL: rules naming every principal of a kind never reach the client
+    n += 1
+    wide = enrolled + [("grant", ("all",), "files", ("all",), FOREVER, "phrase"), ("grant", ("all",), "connect", ("svc", "pop", "jellyfin"), FOREVER, "phrase"),
+                       ("grant", ("group", "laptops"), "connect", ("svc", "pop", "ssh"), FOREVER, "phrase"),
+                       ("grant", ("default",), "connect", ("svc", "pop", "ssh"), FOREVER, "phrase"),
+                       ("grant", ("pattern", "*"), "connect", ("svc", "pop", "ssh"), FOREVER, "phrase"),
+                       ("tag", "cl", "laptops", "n9", "phrase"), route(lan, "phrase", frm=("all",))]
+    e = Engine(wide, local, 5)
+    for sel in (("all",), ("group", "laptops"), ("default",), ("pattern", "*"), ("mesh", "M")):
+        if collect is not None:
+            collect.setdefault("selectors", []).append({"objects": enc(wide), "now": 5, "selector": list(sel),
+                                                        "members": sorted(e.members(sel))})
+        if "cl" in e.members(sel):
+            return bad("CLIENT-ALL", f"selector {sel} holds the client")
+    for q in (("pop", "cl", "files", None), ("pop", "cl", "connect", "jellyfin"), ("pop", "cl", "connect", "ssh"), ("pop", "cl", "route", "192.168.1.7")):
+        if row("client-wide-" + q[2], wide, q)[0]:
+            return bad("CLIENT-ALL", f"a rule over every device reaches the client: {q}")
+    if rank("client-wide-route-rank", wide, "pop", "cl", lan)[1]:
+        return bad("CLIENT-ALL", "an all-devices route grant lets the client install a route")
+    # CLIENT-VERB
+    for verb in VERBS:
+        n += 1
+        got = row("client-verb-" + verb, enrolled + [("grant", ("dev", "cl"), verb, ("dev", "pop"), FOREVER, "pk1")], ("pop", "cl", verb, None))
+        if got[0]:
+            return bad("CLIENT-VERB", f"a client is allowed {verb}")
+    # CLIENT-SIGN: a client's own signature is no owner proof and no router's consent
+    n += 1
+    own = enrolled + [route(lan, "cl")]
+    if rank("client-self-signed", own, "pop", "cl", lan)[1]:
+        return bad("CLIENT-SIGN", "a route grant the client signed itself counts")
+    # CLIENT-TARGET
+    n += 1
+    if rank("client-as-router", enrolled + [route(lan, "pk1", frm=("dev", "pop"), to=("dev", "cl"))], "cl", "pop", lan)[1]:
+        return bad("CLIENT-TARGET", "a client is a router")
+    # CLIENT-END
+    n += 1
+    grant = [route(lan, "pk1"), ("grant", ("dev", "cl"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pk1")]
+    ended = objs + [("client", "cl", 3, "phrase")] + grant
+    if rank("client-expired", ended, "pop", "cl", lan)[1] or row("client-expired-connect", ended, ("pop", "cl", "connect", "jellyfin"))[0]:
+        return bad("CLIENT-END", "an expired client is still allowed")
+    if row("client-expired-reason", ended, ("pop", "cl", "route", "192.168.1.7")) != (False, "CASCADE"):
+        return bad("CLIENT-END", "an expired client is not refused as an ended chain")
+    short = objs + [("client", "cl", 9, "phrase")] + grant
+    if row("client-grant-ends-with-enrolment", short, ("pop", "cl", "connect", "jellyfin")) != (True, "GRANT") or \
+            Engine(short, local, 5).grant_until("pop", "cl", "connect", "jellyfin") != 9:
+        return bad("CLIENT-END", "a grant to a client outlives its enrolment")
+    if rank("client-removed", enrolled + grant + [("remove", "cl", "phrase")], "pop", "cl", lan)[1]:
+        return bad("CLIENT-END", "a removed client is still allowed")
+    if rank("client-frozen", enrolled + grant + [("freeze", "cl", "phrase")], "pop", "cl", lan)[1]:
+        return bad("CLIENT-END", "a frozen client is still allowed")
+    if rank("client-not-enrolled", objs + grant, "pop", "cl", lan)[1]:
+        return bad("CLIENT-END", "a key with no enrolment is allowed")
+    if rank("client-by-device", objs + [("client", "cl", FOREVER, "mac")] + grant, "pop", "cl", lan)[1]:
+        return bad("CLIENT-END", "an enrolment signed with a device key counts")
+    return n, None
+
 
 
 # --- scenarios ------------------------------------------------------------------------
@@ -6003,14 +6166,19 @@ def vectors():
     sel = {}
     n_sel, err = selector_check(collect=sel)
     assert err is None, err
-    flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows() + sel.get("rows", [])
+    cl = {}
+    n_cl, err = client_check(collect=cl)
+    assert err is None, err
+    flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows() + sel.get("rows", []) + cl.get("rows", [])
     body = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in flat)
-    sbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in sel.get("selectors", []))
+    sbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in sel.get("selectors", []) + cl.get("selectors", []))
     prows = rp[True] + rp[False] + fixture_prefix_rows()
     pbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in prows)
     return ('{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body +
             '"selectors": [\n%s\n],\n' % sbody +
-            '"route_prefix": [\n%s\n],\n' % pbody + filter_vectors_text())
+            '"route_prefix": [\n%s\n],\n' % pbody +
+            '"route_rank": [\n%s\n],\n' % ",\n".join("  " + json.dumps(r, sort_keys=True) for r in cl.get("route_rank", [])) +
+            filter_vectors_text())
 
 
 def _tup(x):
@@ -6045,6 +6213,10 @@ def replay_rows():
         e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
         if e.route_prefix_rank(r["via"], r["subject"], r["prefix"]) != r["rank"]:
             return f"VECTOR differs: route prefix {r['prefix']} via {r['via']} for {r['subject']}"
+    for r in data.get("route_rank", []):
+        e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
+        if e.route_prefix_rank(r["via"], r["subject"], r["prefix"]) != r["rank"]:
+            return f"VECTOR differs: route rank {r['prefix']} via {r['via']} for {r['subject']}"
         if e.route_prefixes_on(r["via"]) != r["served"]:
             return f"VECTOR differs: {r['via']} serves {e.route_prefixes_on(r['via'])}, the file says {r['served']}"
     return None
@@ -6093,7 +6265,7 @@ def main(argv):
               ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
-              ("ownedkey", ownedkey_check), ("selectors", selector_check)]
+              ("ownedkey", ownedkey_check), ("selectors", selector_check), ("clients", client_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -6199,6 +6371,8 @@ def main(argv):
             ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
         for m, what in OWNEDKEY_MUTANTS:
             ok &= report(m, "OWNEDKEY", what, with_mutant(m, ownedkey_check)[1])
+        for m, expect, what in CLIENT_MUTANTS:
+            ok &= report(m, expect, what, client_check(m)[1])
         for m, what in SELECTOR_MUTANTS:
             ok &= report(m, "DEFAULT|ALL|NEVERWINS|PATTERN|MOVE|HELD|STRUCTURE|TYPED|RENAME|FORK|SET|NEVERALL|ALLOWSCOPE", what,
                          with_mutant(m, lambda: selector_check(m))[1])
