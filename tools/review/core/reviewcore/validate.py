@@ -3,7 +3,7 @@ import json
 import os
 import re
 
-SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "schema", "manifest-v1.schema.json")
+SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "schema", "manifest-v2.schema.json")
 TYPES = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float)}
 
 
@@ -54,6 +54,11 @@ def schema_errors(manifest):
     return errors
 
 
+def files_of(capture):
+    """A capture's images: the first view, then any scroll frames."""
+    return [capture["file"]] + [f["file"] for f in capture.get("frames", [])]
+
+
 def bundle_errors(directory):
     """Every problem with the bundle in `directory`; empty means it can be ingested."""
     try:
@@ -79,11 +84,15 @@ def bundle_errors(directory):
             errors.append(f"{where}: id must start with its client {s['client']!r}/")
         if s["id"] not in declared:
             errors.append(f"{where}: captured but not declared")
-        path = os.path.realpath(os.path.join(root, s["file"]))
-        if ".." in s["file"].split("/") or not path.startswith(root + os.sep):
-            errors.append(f"{where}: file leaves the bundle")
-        elif not os.path.isfile(path) or os.path.getsize(path) == 0:
-            errors.append(f"{where}: file {s['file']} is missing or empty")
+        for file in files_of(s):
+            path = os.path.realpath(os.path.join(root, file))
+            if ".." in file.split("/") or not path.startswith(root + os.sep):
+                errors.append(f"{where}: file leaves the bundle")
+            elif not os.path.isfile(path) or os.path.getsize(path) == 0:
+                errors.append(f"{where}: file {file} is missing or empty")
+        for link in s.get("links", []):
+            if "to" in link and link["to"] not in declared:
+                errors.append(f"{where}: link {link['label'][:40]!r} leads to undeclared {link['to']!r}")
     for d in declared:
         if ".." in d.split("/") or "." in d.split("/"):
             errors.append(f"declared {d!r}: bad path segment")

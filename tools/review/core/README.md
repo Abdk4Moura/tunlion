@@ -7,11 +7,24 @@ any product. Python 3.10+, standard library only.
 ## Capture bundle
 
 A directory with PNG, SVG or WebP captures and `manifest.json`
-(`schema/manifest-v1.schema.json`): the build (`sha`, `branch`, `time`), one entry per capture
-(`id` like `client/area/screen`, `client`, `state`, `theme`, `size`, `file`, `owner`, `source`,
-optional `anchors`), and `declared`, every screen id the client should have. A declared screen
-with no capture is shown as missing. `anchors` (`{key, box}`) let a comment follow an element
-when it moves.
+(`schema/manifest-v2.schema.json`): the build (`sha`, `branch`, `time`), one entry per capture
+(`id` like `client/area/screen`, `client`, `state`, `theme`, `size`, `file`, `owner`, `source`),
+and `declared`, every screen id the client should have. A declared screen with no capture is
+shown as missing. Optional per capture, all in the pixels of `file`:
+
+- `anchors` `{key, box, frame?}`: elements, so a comment follows one when it moves.
+- `links` `{box, kind, label, to?, note?, value?, frame?, motion?}`: what each control does.
+  `kind` is `nav`, `overlay`, `inplace`, `close`, `back`, or `none` (with `note` saying why).
+  `to` is a declared screen id. A box of zeros is a link with no visible control.
+- `frames` `{file, offset}`: the views scrolled further down; `scrollBox`, the part that moves.
+- `start`, `layer` (window depth), `sheet` `{kind, box}`, `twin` (same key, same screen in
+  another state), `stateLabel`, `title`.
+
+`clients` in the manifest gives presentation hints per client: `label`, `frame: "phone"`,
+`statusBar`, `navBar`, `density`, `states` (their order).
+
+The page draws the flow map, focus view and tap-through from `links`; a client without links
+still lists and compares. `DATA/brand.svg` replaces the plain mark.
 
 ## Run
 
@@ -30,6 +43,7 @@ comments get no crop file; without odiff, changes are found by bytes and not hig
 ## Rules
 
 - Changed, new, removed and missing are relative to the newest earlier build that has that client.
+  With none, a screen is `first`, not new. Pixel diffs are drawn at ingest.
 - A screen is approved while its pixels are the ones an approver approved. Before any approval,
   the pixels first seen for the client count; screens added later need approval. An unapproved
   change stays unapproved in later builds.
@@ -46,7 +60,7 @@ JSON. Writes need `Content-Type: application/json` and an author: `Authorization
 
 | | |
 |---|---|
-| `GET /api/builds`, `GET /api/builds/<id>` | builds with counts; one build's screens |
+| `GET /api/builds`, `GET /api/builds/<id>?base=<id>` | builds with counts; one build's screens, against its previous build or `base` |
 | `GET /api/builds/<id>/check?clients=a,b&allow_missing=1` | the release check |
 | `POST`, `DELETE /api/builds/<id>/approvals` `{screen, theme?}` | approve, revoke |
 | `GET /api/comments?build=&owner=` | comments, placed in that build |

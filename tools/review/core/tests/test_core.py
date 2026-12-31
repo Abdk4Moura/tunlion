@@ -52,7 +52,10 @@ class Validator(Case):
         cases = {
             "missing owner": lambda m: m["screens"][0].pop("owner"),
             "unknown field": lambda m: m["screens"][0].update(extra=1),
-            "must be 1": lambda m: m.update(version=2),
+            "must be 2": lambda m: m.update(version=1),
+            "leads to undeclared": lambda m: m["screens"][0].update(
+                links=[{"box": [0, 0, 1, 1], "kind": "nav", "label": "go", "to": "app/nowhere"}]),
+            "does not match ^(nav": lambda m: m["screens"][0].update(links=[{"box": [0, 0, 1, 1], "kind": "jump", "label": "x"}]),
             "does not match": lambda m: m["build"].update(sha="HEAD"),
             "not declared": lambda m: m.update(declared=["app/other"]),
             "captured twice": lambda m: m["screens"].append(dict(m["screens"][0])),
@@ -101,6 +104,22 @@ class Diff(Case):
         self.ingest(2, {"page": {}}, client="web")
         build = self.ingest(3, {"home": {}})
         self.assertEqual(self.rows(build)["app/home"]["status"], "unchanged")
+
+
+class Flow(Case):
+    def test_links_and_scroll_frames_reach_the_view(self):
+        link = [{"box": [0, 0, 5, 5], "kind": "nav", "label": "Open", "to": "app/next"}]
+        build = self.ingest(1, {"home": {"links": link, "frames": [RED]}, "next": {}})
+        row = self.rows(build)["app/home"]
+        self.assertEqual((row["links"], [f["offset"] for f in row["frames"]]), (link, [0, 10]))
+
+    def test_a_change_in_a_scrolled_frame_is_a_change(self):
+        self.ingest(1, {"home": {"frames": [RED]}})
+        self.assertEqual(self.rows(self.ingest(2, {"home": {"frames": [BLUE]}}))["app/home"]["status"], "changed")
+
+    def test_the_first_build_is_not_all_new(self):
+        counts = self.store.view(self.ingest(1, {"home": {}}))["counts"]
+        self.assertEqual((counts["new"], counts["first"]), (0, 1))
 
 
 class Anchoring(Case):

@@ -4,34 +4,167 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UI review</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="brand.svg">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header>
-  <b>UI review</b>
-  <label>Build <select id="build"></select></label>
-  <span id="gate" class="chip"></span>
-  <label>Client <select id="client"></select></label>
-  <label>Theme <select id="theme"></select></label>
-  <span id="filters"></span>
-  <input id="find" placeholder="Find a screen" autocomplete="off">
-  <button id="who"></button>
+<header class="bar">
+  <div class="brand">
+    <img class="mark" src="brand.svg" alt="">
+    <span class="word" id="brand">UI</span><span class="sub">review</span>
+    <button class="chip gate" id="gate" title="What changed since the previous build, and what is not approved (D)"></button>
+  </div>
+  <div class="group">
+    <span class="label">Build</span>
+    <select id="build-pick" class="select" aria-label="Build" title="Build (B)"></select>
+  </div>
+  <div class="group" id="client-group"><select id="clients" aria-label="Client"></select></div>
+  <div class="group" role="group" aria-label="State" id="state-group">
+    <span class="label">State</span>
+    <div class="seg" id="states"></div>
+    <select id="more-states" class="select" aria-label="More states"></select>
+  </div>
+  <div class="group">
+    <div class="seg" id="themes" role="group" aria-label="Theme">
+      <button data-theme="light" title="Light (T)">Light</button><button data-theme="dark" title="Dark (T)">Dark</button>
+    </div>
+  </div>
+  <div class="group tools">
+    <button class="tool" id="t-hover" title="Show tappable areas (H)"><kbd>H</kbd> <span class="tl">Tappable</span></button>
+    <button class="tool" id="t-comment" title="Comment mode (C)"><kbd>C</kbd> <span class="tl">Comment</span></button>
+    <button class="tool" id="t-focus" title="Focus this screen (F)"><kbd>F</kbd> <span class="tl">Focus</span></button>
+    <button class="tool" id="t-map" title="Flow map (M)"><kbd>M</kbd> <span class="tl">Map</span></button>
+    <button class="tool" id="t-diff" title="Compare builds (D)"><kbd>D</kbd> <span class="tl">Diff</span></button>
+    <button class="tool icon" id="t-help" title="Keyboard (?)">?</button>
+  </div>
 </header>
-<div id="absent" class="warn" hidden></div>
-<main>
-  <nav id="list"></nav>
-  <section id="view">
-    <div id="head"></div>
-    <div id="modes"></div>
-    <div id="stage"></div>
+
+<main class="main">
+  <section class="stage" id="stage">
+    <div class="crumbs">
+      <button class="back" id="back" title="Back (Esc)" aria-label="Back">
+        <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="where">
+        <div class="screen-name" id="screen-name">Loading</div>
+        <div class="screen-meta" id="screen-meta"></div>
+      </div>
+      <div class="review" id="review"></div>
+    </div>
+    <div class="phone-wrap" id="phone-wrap">
+      <div class="phone" id="phone">
+        <div class="screen" id="screen">
+          <div class="space" id="space">
+            <div class="layers" id="layers"></div>
+            <div class="sysbar" id="sysbar"><span class="clock">9:41</span><span class="icons">
+              <svg viewBox="0 0 24 24"><path d="M12 20l-9.5-11.5a14 14 0 0 1 19 0z" fill="currentColor"/></svg>
+              <svg viewBox="0 0 24 24"><path d="M3 21h18V3z" fill="currentColor"/></svg>
+              <svg viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2" fill="currentColor"/><rect x="10" y="1.5" width="4" height="2" fill="currentColor"/></svg></span></div>
+            <div class="navpill" id="navpill"></div>
+            <div class="hot" id="hot"></div>
+            <div class="pins" id="pins"></div>
+            <div class="draft" id="draft"></div>
+            <div class="ripples" id="ripples"></div>
+          </div>
+          <div class="scrollhint" id="scrollhint"><i></i></div>
+        </div>
+      </div>
+      <div class="tip" id="tip" hidden></div>
+      <div class="typer" id="typer" hidden></div>
+    </div>
+    <div class="hintline" id="hintline"></div>
+    <div class="focus" id="focus" hidden>
+      <div class="focus-bar">
+        <div class="focus-name"><span class="label">Focus</span> <b id="focus-title"></b></div>
+        <div class="searchbox"><input id="focus-search" placeholder="Find a screen ( / )" autocomplete="off" spellcheck="false">
+          <label class="check"><input type="checkbox" id="focus-allstates"> all states</label>
+          <div class="results" id="focus-results" hidden></div></div>
+        <div class="seg" id="focus-hops"><button data-h="1" title="1 hop (1)">1 hop</button><button data-h="2" title="2 hops (2)">2 hops</button></div>
+        <div class="seg" id="focus-theme"><button data-t="light">Light</button><button data-t="dark">Dark</button></div>
+        <button class="ghost" id="focus-open" title="Back to the phone (Enter)">Phone</button>
+        <button class="ghost" id="focus-close">Close <kbd>F</kbd></button>
+      </div>
+      <div class="focus-states"><span class="label">Phone states</span><div class="chips" id="focus-states"></div></div>
+      <div class="focus-graph" id="focus-graph"></div>
+      <div class="focus-lists" id="focus-lists"></div>
+    </div>
   </section>
-  <aside>
-    <label><input type="checkbox" id="resolved"> Show resolved</label>
-    <div id="comments"></div>
+
+  <aside class="side" id="side">
+    <div class="side-head">
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="screen" class="on">This screen <span class="count" id="c-screen">0</span></button>
+        <button role="tab" data-tab="all">All <span class="count" id="c-all">0</span></button>
+      </div>
+      <span class="orphan-count" id="c-orphan"></span>
+      <label class="check"><input type="checkbox" id="show-resolved"> Resolved</label>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="side-foot"><span id="readonly" hidden><b>Read-only.</b> To comment or approve as the owner, open your sign-in link (ends in <span class="mono">#key=…</span>) or paste the key.</span><span id="saved">Comments are saved on the server as they are written.</span> <button class="ghost" id="t-who">Sign in</button></div>
   </aside>
 </main>
-<div id="toast" hidden></div>
+
+<div class="composer" id="composer" hidden>
+  <div class="composer-head"><span class="pin-n" id="composer-n">1</span><span class="on-node" id="composer-node"></span></div>
+  <textarea id="composer-text" rows="3" placeholder="What should change here?"></textarea>
+  <div class="composer-foot"><span class="keys"><kbd>Enter</kbd> save <kbd>Shift</kbd>+<kbd>Enter</kbd> new line <kbd>Esc</kbd> cancel</span>
+    <span class="btns"><button class="ghost" id="composer-cancel">Cancel</button><button class="primary" id="composer-save">Save</button></span></div>
+</div>
+
+<div class="map" id="map" hidden>
+  <div class="map-bar">
+    <div class="map-title">Flow map <span class="sub" id="map-sub"></span></div>
+    <div class="legend"><span><i class="l-nav"></i>Opens a screen</span><span><i class="l-overlay"></i>Sheet or dialog</span><span><i class="l-inplace"></i>Changes in place</span></div>
+    <div class="map-tools"><button class="ghost" id="map-zoom-out" title="Zoom out (-)">-</button><button class="ghost" id="map-zoom-in" title="Zoom in (+)">+</button><button class="ghost" id="map-close">Close <kbd>M</kbd></button></div>
+  </div>
+  <div class="map-scroll" id="map-scroll"><div class="map-canvas" id="map-canvas"></div></div>
+</div>
+
+<div class="diff" id="diff" hidden>
+  <div class="map-bar">
+    <div class="map-title">Compare builds</div>
+    <div class="diff-pick"><select id="diff-base" class="select" aria-label="Before"></select> <span class="sub">to</span> <b id="diff-head"></b></div>
+    <div class="seg" id="diff-counts"></div>
+    <div class="seg" id="diff-theme"><button data-t="light">Light</button><button data-t="dark">Dark</button></div>
+    <div class="map-tools"><button class="ghost" id="diff-close">Close <kbd>D</kbd></button></div>
+  </div>
+  <div class="diff-body"><div class="diff-list" id="diff-list"></div><div class="diff-view" id="diff-view"></div></div>
+</div>
+
+<div class="help" id="help" hidden>
+  <div class="help-card">
+    <div class="help-title">Keyboard</div>
+    <dl>
+      <dt><kbd>C</kbd></dt><dd>Comment mode: click to drop a pin, drag to box a region</dd>
+      <dt><kbd>Enter</kbd></dt><dd>Save the comment or reply</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Cancel, or go back in the app</dd>
+      <dt><kbd>H</kbd></dt><dd>Show what can be tapped</dd>
+      <dt><kbd>M</kbd></dt><dd>Flow map of every screen</dd>
+      <dt><kbd>F</kbd></dt><dd>Focus: what leads to this screen and where it goes (<kbd>1</kbd> <kbd>2</kbd> hops, <kbd>/</kbd> find)</dd>
+      <dt><kbd>D</kbd></dt><dd>Compare this build with an earlier one</dd>
+      <dt><kbd>B</kbd></dt><dd>Pick a build</dd>
+      <dt><kbd>T</kbd></dt><dd>Light or dark</dd>
+      <dt><kbd>1</kbd> to <kbd>9</kbd></dt><dd>Phone state</dd>
+      <dt><kbd>Up</kbd> <kbd>Down</kbd></dt><dd>Scroll the screen (or the mouse wheel)</dd>
+      <dt><kbd>Backspace</kbd></dt><dd>Back</dd>
+    </dl>
+    <p class="help-note">The screens are captures of the real client code. Clicking follows what it does with that click.</p>
+    <button class="primary" id="help-close">Got it</button>
+  </div>
+</div>
+
+<div class="help" id="signin" hidden>
+  <div class="help-card">
+    <div class="help-title">Sign in</div>
+    <p class="help-note">Paste your key, or just give your name to comment without one. Only a key can approve for a release or comment as the owner.</p>
+    <input id="signin-text" autocomplete="off" spellcheck="false" placeholder="Key or name">
+    <div class="composer-foot"><span></span><span class="btns"><button class="ghost" id="signin-out">Sign out</button><button class="ghost" id="signin-cancel">Cancel</button><button class="primary" id="signin-ok">Sign in</button></span></div>
+  </div>
+</div>
+<div class="toast" id="toast" hidden></div>
+<script src="model.js"></script>
+<script src="review.js"></script>
 <script src="app.js"></script>
+<script src="extra.js"></script>
 </body>
 </html>

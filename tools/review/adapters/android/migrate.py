@@ -22,8 +22,6 @@ def convert(old, author, owner):
     node = old.get("node") or {}
     screen = screen_id(old.get("state"), {"route": old.get("route") or "HOME", "path": old.get("path"),
                                           "entry": old.get("entry")})
-    if old.get("frame"):
-        screen += f"/scroll-{old['frame']}"
     x, y = old.get("x"), old.get("y")
     if x is None and old.get("rect"):
         x, y = old["rect"][0], old["rect"][1]
@@ -32,7 +30,7 @@ def convert(old, author, owner):
     box = node.get("b")
     return {
         "id": old["id"], "screen": screen, "theme": old.get("theme") or "light", "build": old.get("short") or "",
-        "h": "", "size": [1078, 2399], "x": x, "y": y, "rect": old.get("rect"),
+        "h": "", "size": [1078, 2399], "frame": old.get("frame") or 0, "x": x, "y": y, "rect": old.get("rect"),
         "anchor": {"key": key[:300], "index": 0, "dx": x - box[0], "dy": y - box[1]} if key and box else None,
         "ownerTag": common.owner_of(screen), "source": "", "text": old.get("text") or "", "author": author,
         "owner": owner, "time": old.get("time") or "", "resolved": bool(old.get("resolved")),

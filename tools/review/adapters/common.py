@@ -39,6 +39,7 @@ def source_of(needle, *paths, repo=REPO):
 class Bundle:
     def __init__(self, out, client):
         self.out, self.client, self.screens, self.declared = out, client, [], []
+        self.presentation = {}
         shutil.rmtree(out, ignore_errors=True)
         os.makedirs(out)
 
@@ -46,19 +47,31 @@ class Bundle:
         if screen_id not in self.declared:
             self.declared.append(screen_id)
 
-    def add(self, screen_id, theme, size, source_file, state="", source="", anchors=None, title=""):
+    def add(self, screen_id, theme, size, source_file, state="", source="", anchors=None, title="",
+            frames=(), **extra):
+        """frames: (source file, scroll offset) of the views below the first; extra: links and
+        the other optional manifest fields."""
         ext = os.path.splitext(source_file)[1]
-        file = f"{screen_id.split('/', 1)[1]}.{theme}{ext}"
-        os.makedirs(os.path.dirname(os.path.join(self.out, file)), exist_ok=True)
-        shutil.copyfile(source_file, os.path.join(self.out, file))
+        stem = f"{screen_id.split('/', 1)[1]}.{theme}"
+        file = f"{stem}{ext}"
+
+        def put(source_path, name):
+            os.makedirs(os.path.dirname(os.path.join(self.out, name)), exist_ok=True)
+            shutil.copyfile(source_path, os.path.join(self.out, name))
+            return name
+
+        put(source_file, file)
+        more = [{"file": put(path, f"{stem}.{i}{ext}"), "offset": offset} for i, (path, offset) in enumerate(frames, 1)]
         self.screens.append({
+            **{k: v for k, v in extra.items() if v not in (None, [], "")}, **({"frames": more} if more else {}),
             "id": screen_id, "client": self.client, "state": state, "theme": theme, "size": list(size),
             "file": file, "owner": owner_of(screen_id), "source": source,
             **({"anchors": anchors} if anchors else {}), **({"title": title[:200]} if title else {})})
 
     def write(self, info):
         with open(os.path.join(self.out, "manifest.json"), "w") as f:
-            json.dump({"version": 1, "build": info, "screens": self.screens, "declared": self.declared}, f, indent=1)
+            json.dump({"version": 2, "build": info, "screens": self.screens, "declared": self.declared,
+                       **({"clients": {self.client: self.presentation}} if self.presentation else {})}, f, indent=1)
         errors = bundle_errors(self.out)
         if errors:
             raise SystemExit("invalid bundle:\n" + "\n".join(errors[:30]))

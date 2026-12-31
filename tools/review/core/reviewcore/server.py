@@ -4,6 +4,7 @@ Authors: a request with `Authorization: Bearer <token>` is that token's name, fr
 data/auth.json ({"<token>": {"name": "owner", "owner": true}}). Without a token the author is
 the body's "author" (or X-Author), is never the owner, and cannot use a token holder's name.
 """
+import gzip
 import json
 import mimetypes
 import os
@@ -46,7 +47,13 @@ def make_handler(store, hosts):
                 sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
         def send(self, body, kind, code=200, cache="no-cache"):
+            encoded = None
+            if (len(body) > 2048 and "gzip" in (self.headers.get("Accept-Encoding") or "")
+                    and kind.split(";")[0] in ("application/json", "text/css", "text/javascript", "text/html", "image/svg+xml")):
+                body, encoded = gzip.compress(body, 5), "gzip"
             self.send_response(code)
+            if encoded:
+                self.send_header("Content-Encoding", encoded)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
@@ -93,7 +100,7 @@ def make_handler(store, hosts):
                 return self.json([{k: v[k] for k in ("id", "sha", "branch", "time", "counts", "absent")}
                                   for v in (store.view(b["id"]) for b in store.builds())])
             if parts[:2] == ["api", "builds"] and len(parts) == 3:
-                return self.json(store.view(parts[2]))
+                return self.json(store.view(parts[2], q.get("base")))
             if parts[:2] == ["api", "builds"] and parts[3:] == ["check"]:
                 return self.json(store.check(parts[2], q.get("allow_missing") == "1",
                                              [c for c in q.get("clients", "").split(",") if c]))
@@ -110,12 +117,16 @@ def make_handler(store, hosts):
             # The build and client segments choose the base folder, so their shape is checked too.
             if (parts[0] == "b" and len(parts) > 3 and re.fullmatch(r"[0-9a-f]{7,12}", parts[1])
                     and re.fullmatch(r"[a-z][a-z0-9-]*", parts[2])):
+                # ?h=<hash> names the pixels, so such an image never goes stale.
                 return self.file(within(os.path.join(store.builds_dir, parts[1], "files", parts[2]),
-                                        "/".join(parts[3:])))
+                                        "/".join(parts[3:])),
+                                 cache="public, max-age=604800, immutable" if "h" in q else "no-cache")
             if parts[0] in ("diff", "crops") and len(parts) == 2 and parts[1].endswith((".png", ".svg")):
                 return self.file(within(store.path(parts[0]), parts[1]))
             if path == "/COMMENTS.md":
                 return self.file(within(store.root, "COMMENTS.md"))
+            if path == "/brand.svg":  # the deployment's own mark, if it put one in the data folder
+                return self.file(within(store.root, "brand.svg") or within(WEB, "brand.svg"))
             return self.file(within(WEB, path.lstrip("/") or "index.html"))
 
         def do_POST(self):

@@ -62,7 +62,7 @@ class Boundaries(unittest.TestCase):
     def test_the_page_renders_decisions_and_makes_none(self):
         self.assertTrue(WEB)
         for path in WEB:
-            self.assertNotRegex(read(path), r"\.h\s*[!=]==?|baseline|approvers|\.declared", path)
+            self.assertNotRegex(read(path), r"(?<!dataset)\.h\s*[!=]==?|baseline|approvers|\.declared", path)
 
 
 if __name__ == "__main__":

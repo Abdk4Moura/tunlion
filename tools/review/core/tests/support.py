@@ -31,10 +31,15 @@ def bundle(directory, number, screens, declared=None, client="app"):
         theme = spec.get("theme", "light")
         file = f"{name}-{theme}.png"
         png(os.path.join(directory, file), colour=spec.get("colour", (255, 255, 255)), dot=spec.get("dot"))
+        frames = []
+        for i, colour in enumerate(spec.get("frames", []), 1):
+            png(os.path.join(directory, f"{name}-{theme}-{i}.png"), colour=colour)
+            frames.append({"file": f"{name}-{theme}-{i}.png", "offset": i * 10})
         out.append({"id": f"{client}/{name}", "client": client, "state": "s", "theme": theme, "size": [40, 30],
                     "file": file, "owner": spec.get("owner", "lane-a"), "source": "src/x.py:1",
-                    **({"anchors": spec["anchors"]} if "anchors" in spec else {})})
-    manifest = {"version": 1,
+                    **({"frames": frames} if frames else {}),
+                    **{k: spec[k] for k in ("anchors", "links", "layer") if k in spec}})
+    manifest = {"version": 2,
                 "build": {"sha": f"{number:07x}" + "0" * 33, "branch": "main",
                           "time": f"2026-01-{number:02d}T00:00:00Z"},
                 "screens": out,

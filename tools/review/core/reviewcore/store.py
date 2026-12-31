@@ -12,13 +12,14 @@ import json
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import uuid
 from datetime import datetime
 
 from . import anchor, differ
-from .validate import bundle_errors
+from .validate import bundle_errors, files_of
 
 DEFAULTS = {"keep": 20, "clients": [], "approvers": ["owner"], "threshold": 0.0, "title": "UI review"}
 
@@ -197,20 +198,30 @@ class Store:
                 for s in manifest["screens"]:
                     if s["client"] != client:
                         continue
-                    target = os.path.join(files, s["file"])
-                    os.makedirs(os.path.dirname(target), exist_ok=True)
-                    shutil.copyfile(os.path.join(bundle, s["file"]), target)
-                    with open(target, "rb") as f:
-                        capture = {**s, "h": hashlib.sha256(f.read()).hexdigest()[:20]}
-                    was = before.get((s["id"], s["theme"]))
-                    if was and was["h"] != capture["h"]:
-                        result = self.diff(self.file_of(previous["id"], was), target, was["h"], capture["h"])
-                        if result["same"]:  # same pixels, different encoding: the same capture
-                            capture["h"] = was["h"]
+                    hashes = []
+                    for name in files_of(s):
+                        target = os.path.join(files, name)
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        shutil.copyfile(os.path.join(bundle, name), target)
+                        with open(target, "rb") as f:
+                            hashes.append(hashlib.sha256(f.read()).hexdigest()[:20])
+                    capture = {**s, "h": hashes[0] if len(hashes) == 1 else
+                               hashlib.sha256(" ".join(hashes).encode()).hexdigest()[:20]}
                     screens.append(capture)
+                # Diffs are drawn here, once: a view only reads them.
+                again = [(c, before[(c["id"], c["theme"])]) for c in screens
+                         if (c["id"], c["theme"]) in before and before[(c["id"], c["theme"])]["h"] != c["h"]]
+                if again:
+                    old_files = os.path.join(self.builds_dir, previous["id"], "files", client)
+                    with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+                        results = list(pool.map(lambda p: self.diff(old_files, p[1], files, p[0]), again))
+                    for (capture, was), result in zip(again, results):
+                        if result["same"]:  # same pixels in another encoding are the same capture
+                            capture["h"] = was["h"]
                 build["clients"][client] = {
                     "declared": sorted(d for d in manifest["declared"] if d.split("/")[0] == client),
-                    "screens": screens, "ingested": now()}
+                    "screens": screens, "ingested": now(),
+                    "presentation": manifest.get("clients", {}).get(client, {})}
                 # The first build seen of a client is its starting point; later screens need approval.
                 if client not in baseline:
                     baseline[client] = {f"{c['id']}|{c['theme']}": c["h"] for c in screens}
@@ -238,14 +249,25 @@ class Store:
                 os.remove(os.path.join(folder, name))
 
     # ---------- diff ----------
-    def diff(self, before, after, a, b):
-        meta = self.path("diff", f"{a}_{b}.json")
-        cached = read_json(meta, None)
+    def diff_of(self, a, b):
+        return read_json(self.path("diff", f"{a}_{b}.json"), None)
+
+    def diff(self, old_folder, was, new_folder, capture):
+        """Compare two captures frame by frame; the first frame that differs is the one drawn."""
+        a, b = was["h"], capture["h"]
+        cached = self.diff_of(a, b)
         if cached:
             return cached
         os.makedirs(self.path("diff"), exist_ok=True)
-        result = differ.compare(before, after, self.path("diff", f"{a}_{b}.png"), self.config["threshold"])
-        write_json(meta, result)
+        old, new = files_of(was), files_of(capture)
+        for before, after in zip(old, new):
+            result = differ.compare(os.path.join(old_folder, before), os.path.join(new_folder, after),
+                                    self.path("diff", f"{a}_{b}.png"), self.config["threshold"])
+            if not result["same"]:
+                break
+        if result["same"] and len(old) != len(new):
+            result = {"same": False, "pixels": None, "percent": None, "image": False, "method": "frames"}
+        write_json(self.path("diff", f"{a}_{b}.json"), result)
         return result
 
     # ---------- the view of one build ----------
@@ -261,9 +283,11 @@ class Store:
             return False
         return baseline.get(client, {}).get(f"{key[0]}|{key[1]}") == capture["h"]
 
-    def view(self, ident):
+    def view(self, ident, base=None):
+        """A build as compared with `base`, by default each client's previous build."""
         with self.lock():
             build = self.build(ident)
+            against = self.build(base) if base else None
             approvals, baseline = counted_approvals(self.approvals()), self.baseline()
             rows, absent = [], []
             for client in self.clients():
@@ -272,6 +296,8 @@ class Store:
                     absent.append(client)
                     continue
                 previous = previous_of(self.builds(), build, client)
+                if against:
+                    previous = against if client in against["clients"] else None
                 before = previous["clients"][client] if previous else {"screens": [], "declared": []}
                 old = {(c["id"], c["theme"]): c for c in before["screens"]}
                 new = {(c["id"], c["theme"]): c for c in entry["screens"]}
@@ -284,8 +310,14 @@ class Store:
                         continue
                     c, was = new.get(key), old.get(key)
                     if c:
-                        status = "new" if not was else ("unchanged" if was["h"] == c["h"] else "changed")
-                        row = {**c, "status": status, "url": f"/b/{build['id']}/{client}/{c['file']}",
+                        # With no earlier build of this client there is nothing to call new.
+                        status = "first" if not previous else "new" if not was else (
+                            "unchanged" if was["h"] == c["h"] else "changed")
+                        base = f"/b/{build['id']}/{client}/"
+                        row = {**c, "status": status, "url": f"{base}{c['file']}?h={c['h']}",
+                               "frames": [{"offset": 0, "url": f"{base}{c['file']}?h={c['h']}"}] + [
+                                   {"offset": f["offset"], "url": f"{base}{f['file']}?h={c['h']}"}
+                                   for f in c.get("frames", [])],
                                "approved": self.approved(client, build, c, approvals, baseline)}
                     else:
                         status = absence(entry, ident_)
@@ -293,12 +325,14 @@ class Store:
                         row["status"] = status
                     if was:
                         row["before"] = {"build": previous["id"], "h": was["h"], "size": was["size"],
-                                         "url": f"/b/{previous['id']}/{client}/{was['file']}"}
-                    if status == "changed":
-                        result = self.diff(self.file_of(previous["id"], was), self.file_of(build["id"], c), was["h"], c["h"])
+                                         "url": f"/b/{previous['id']}/{client}/{was['file']}?h={was['h']}"}
+                    result = self.diff_of(was["h"], c["h"]) if status == "changed" else None
+                    if result:  # drawn at ingest against the previous build
                         row["diff"] = {**result, "url": f"/diff/{was['h']}_{c['h']}.png" if result["image"] else None}
                     rows.append(row)
             return {"id": build["id"], "sha": build["sha"], "branch": build["branch"], "time": build["time"],
+                    "title": self.config["title"],
+                    "clients": {c: e.get("presentation", {}) for c, e in build["clients"].items()},
                     "screens": rows, "absent": absent, "counts": self.counts(rows, absent)}
 
     @staticmethod
@@ -306,7 +340,7 @@ class Store:
         def screens(test):
             return len({r["id"] for r in rows if test(r)})
         return {"screens": screens(lambda r: True),
-                **{s: screens(lambda r, s=s: r["status"] == s) for s in ("changed", "new", "removed", "missing")},
+                **{s: screens(lambda r, s=s: r["status"] == s) for s in ("first", "changed", "new", "removed", "missing")},
                 "unapproved": screens(lambda r: r.get("approved") is False), "absentClients": len(absent)}
 
     def check(self, ident, allow_missing=False, clients=None):
@@ -386,6 +420,9 @@ class Store:
             except (KeyError, TypeError, ValueError):
                 raise Problem("x and y must be numbers, in capture pixels")
             width, height = capture["size"]
+            frame = data.get("frame", 0)
+            if not isinstance(frame, int) or not 0 <= frame < len(files_of(capture)):
+                raise Problem("no such frame")
             # Comparisons with NaN are false, so these also refuse values JSON cannot carry back.
             inside = lambda px, py: 0 <= px <= width and 0 <= py <= height
             if not inside(x, y) or (rect is not None and not (
@@ -396,12 +433,13 @@ class Store:
             db["seq"] += 1
             c = {"id": uuid.uuid4().hex[:12], "n": max([c["n"] for c in db["comments"]], default=0) + 1,
                  "screen": capture["id"], "theme": capture["theme"], "build": build["id"], "h": capture["h"],
-                 "size": capture["size"], "x": x, "y": y, "rect": rect,
-                 "anchor": anchor.pick_anchor(capture.get("anchors"), x, y),
+                 "size": capture["size"], "x": x, "y": y, "rect": rect, "frame": frame,
+                 "anchor": anchor.pick_anchor(capture.get("anchors"), x, y, frame),
                  "ownerTag": capture["owner"], "source": capture["source"], "text": text,
                  "author": author["name"], "owner": author["owner"], "time": now(), "resolved": False,
                  "replies": [], "seq": db["seq"]}
-            c["crop"] = self.crop(c, self.file_of(build["id"], capture))
+            c["crop"] = self.crop(c, os.path.join(self.builds_dir, build["id"], "files",
+                                                  capture["client"], files_of(capture)[frame]))
             db["comments"].append(c)
             self.save_comments(db)
             return c
