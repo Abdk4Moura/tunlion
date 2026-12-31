@@ -25,7 +25,9 @@
 //!
 //! Loss of the allocation latches [`RelaySocket::lost`]: a refresh or rebind the
 //! server refused or never answered, or the server's port refusing our packets.
-//! The link above reads it as a dead path (4.7).
+//! The kernel reports that refusal once, to whichever call on the socket comes
+//! next, a send as often as a receive, so every call reads its result through
+//! [`RelaySocket::heard`]. The link above reads the latch as a dead path (4.7).
 //!
 //! No ECN (a TURN server does not carry it between its legs), one datagram per
 //! send and receive (no GSO or GRO), and `may_fragment` is true unless the
@@ -260,6 +262,21 @@ impl RelaySocket {
             .map_err(|_| TurnError::Io("relay control task ended".into()))?
     }
 
+    /// Read one result of a call on the allocation's socket. A refusal from the
+    /// server's port (an ICMP port unreachable) is reported once, to the next
+    /// send or receive, whichever runs first: the end streaming data meets it in
+    /// a send far more often than in its reader, so a send that hears it latches
+    /// the socket lost exactly as the reader does. Every call on `io` goes
+    /// through here.
+    fn heard<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &r {
+            if server_refused(e) {
+                self.mark_lost(format!("TURN server {} refused: {e}", self.server));
+            }
+        }
+        r
+    }
+
     fn mark_lost(&self, why: String) {
         if !self.lost.swap(true, Ordering::Relaxed) {
             *self.why.lock().expect("why") = Some(why);
@@ -357,7 +374,7 @@ impl RelaySocket {
         };
         let mut out = Vec::with_capacity(CHANNEL_DATA_HEADER + contents.len());
         encode_channel_data(channel, contents, &mut out);
-        self.io.try_send(&out).map(|_| ())
+        self.heard(self.io.try_send(&out)).map(|_| ())
     }
 
     /// Hand a peer's datagram to the view that receives it; dropped when the
@@ -375,6 +392,12 @@ impl RelaySocket {
             let _ = tx.try_send((from, data));
         }
     }
+}
+
+/// The server's port refused us: nothing listens there any more, so the
+/// allocation is gone. The one rule [`RelaySocket::heard`] applies. Pure.
+fn server_refused(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionRefused
 }
 
 /// Packets queued for one view before it reads them.
@@ -396,16 +419,10 @@ async fn reader(io: Arc<UdpSocket>, sock: Weak<RelaySocket>, mut stop: oneshot::
     loop {
         let n = tokio::select! {
             _ = &mut stop => return,
-            r = io.recv(&mut buf) => match r {
-                Ok(n) => n,
-                Err(e) => {
-                    let Some(s) = sock.upgrade() else { return };
-                    if e.kind() == io::ErrorKind::ConnectionRefused {
-                        // The server's port refused us: nothing there any more.
-                        s.mark_lost(format!("TURN server {} refused: {e}", s.server));
-                    }
-                    continue;
-                }
+            r = io.recv(&mut buf) => match sock.upgrade().map(|s| s.heard(r)) {
+                None => return,
+                Some(Ok(n)) => n,
+                Some(Err(_)) => continue,
             },
         };
         let Some(s) = sock.upgrade() else { return };
@@ -560,7 +577,7 @@ async fn transact(
         sock.waiters.lock().expect("waiters").insert(id, tx);
         let mut answer = None;
         for wait in RTO {
-            if let Err(e) = sock.io.send(&msg.raw).await {
+            if let Err(e) = sock.heard(sock.io.send(&msg.raw).await) {
                 sock.waiters.lock().expect("waiters").remove(&id);
                 return Err(TurnError::Io(e.to_string()));
             }
@@ -611,7 +628,7 @@ async fn bind_one(
     let mut out = Vec::new();
     for p in held {
         encode_channel_data(number, &p, &mut out);
-        let _ = sock.io.send(&out).await;
+        let _ = sock.heard(sock.io.send(&out).await);
     }
     Ok(())
 }
