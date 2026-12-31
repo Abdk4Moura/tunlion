@@ -292,7 +292,7 @@ async fn a_refusal_heard_by_a_send_latches_the_allocation_lost() {
 /// allocation lost. A new call that skips it fails here, naming the line.
 #[test]
 fn every_call_on_the_allocation_socket_is_heard() {
-    let src = include_str!("socket.rs");
+    let src = tunlion_source_scan::source!("socket.rs");
     let calls = ["io.send(", "io.try_send(", "io.recv(", "io.try_recv(", "io.send_to(", "io.recv_from(", "io.poll_"];
     let mut seen = 0;
     let mut unheard = Vec::new();
