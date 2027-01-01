@@ -407,6 +407,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let all = [Unready::NotMac, Unready::NoHelperInBuild, Unready::HelperMissing, Unready::HelperNotPinned];
         let mut codes: Vec<_> = all.iter().map(|u| u.code()).collect();
+        codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), all.len(), "each cause has its own code");
         for u in all {

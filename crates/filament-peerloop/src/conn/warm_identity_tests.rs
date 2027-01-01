@@ -9426,6 +9426,12 @@ async fn an_unreadable_store_cuts_nobody_as_revoked() {
         "the peer was told it is revoked: {sent:?}"
     );
     assert!(conn.key_refusals.is_empty(), "a refusal of the peer's key was recorded");
+    assert!(conn.cut_senders.is_empty(), "a local sender would be told the peer was revoked");
+    // FailClosed is also a store that was busy: the words never tell anyone
+    // to reset (that advice is `state_refusal`'s, before the daemon starts).
+    let src = include_str!("../conn.rs");
+    let cut = src.split("pub fn cut_link(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+    assert!(!cut.contains("UNREADABLE_STATE") && !cut.contains("reset"), "cut_link names a remedy for a busy store");
 }
 
 /// The cut link's reader ended (its stream's sender dropped) on a dead

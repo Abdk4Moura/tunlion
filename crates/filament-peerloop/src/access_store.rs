@@ -4795,22 +4795,56 @@ and this build cannot read it: run `tunlion down`, then `tunlion reset`, then `t
 (or `tunlion join <code>`)";
 
 /// THE decision "this build can read the state on disk at `config_dir`":
-/// `Some(UNREADABLE_STATE)` when an access store is there and does not open
-/// (an object this build cannot read makes it corrupt, whatever its kind).
-/// No store (a device not set up yet) is not a refusal. Every reader that
-/// must not run on a half-read identity asks this first: the CLI before any
-/// command but the ones that fix it, and the daemon before it serves. Before
-/// it, the owner's Mac ran a 0.9.10 daemon on 0.9.9 state: its status showed
-/// known devices and "names start after setup", it cut its own devices as
-/// "device revoked" and it dropped the others every 3 s.
+/// `Some(UNREADABLE_STATE)` when an access store is there whose local state
+/// does not parse, whose log has a frame no log of this build has, or whose
+/// log holds an object this build cannot decode (what an older release
+/// wrote: 0.9.10 reads none of it, and such an object makes the store
+/// corrupt whatever its kind). No store (a device not set up yet) is not a
+/// refusal. Every reader that must not run on a half-read identity asks this
+/// first: the CLI before any command but the ones that fix it, the daemon
+/// before it serves, and `update` of the build it is about to install.
+/// Before it, the owner's Mac ran a 0.9.10 daemon on 0.9.9 state: its status
+/// showed known devices and "names start after setup", it cut its own
+/// devices as "device revoked" and it dropped the others every 3 s.
+///
+/// Cheap and lock-free, because every command asks it: the files are read
+/// once and each object is decoded, never verified (verifying the whole log
+/// costs 0.7 s on build-1). A torn last frame is what an append in progress
+/// or a crash leaves, and every open recovers it, so it is not a refusal.
+/// A store it cannot take the lock on is busy, never unreadable: nothing
+/// here takes one. A file it is not allowed to read is not this decision's
+/// to answer (the reader that needs it says so).
 pub fn state_refusal(config_dir: &Path) -> Option<&'static str> {
-    let readable = config_dir.as_os_str().is_empty()
-        || !PersistentAccessStore::exists(config_dir)
-        || PersistentAccessStore::open_shared(config_dir).is_ok();
-    (!readable).then_some(UNREADABLE_STATE)
+    if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
+        return None;
+    }
+    (!store_format_readable_blocking(&config_dir.join(ACCESS_DIR))).then_some(UNREADABLE_STATE)
 }
 
-/// Non-blocking snapshot of cut device keys published for event-loop reads./// Non-blocking snapshot of cut device keys published for event-loop reads.
+/// [`state_refusal`]'s reading of the store directory `dir`. Pure over the
+/// bytes of its two files.
+fn store_format_readable_blocking(dir: &Path) -> bool {
+    match fs::read_to_string(dir.join(LOCAL_FILE)) {
+        Ok(raw) if serde_json::from_str::<LocalState>(&raw).is_err() => return false,
+        _ => {}
+    }
+    let Ok(buf) = fs::read(dir.join(OBJECTS_LOG)) else { return true };
+    let mut pos = 0usize;
+    while buf.len() - pos >= 4 {
+        let len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        if len == 0 || len > MAX_OBJECT {
+            return false;
+        }
+        let Some(raw) = buf.get(pos + 4..pos + 4 + len) else { break };
+        if Signed::decode(raw).is_err() {
+            return false;
+        }
+        pos += 4 + len;
+    }
+    true
+}
+
+/// Non-blocking snapshot of cut device keys published for event-loop reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CutSnapshot {
     #[default]
@@ -7680,6 +7714,29 @@ mod tests {
             ps.mark_setup_complete_and_activate(&dev).unwrap();
         }
         assert_eq!(state_refusal(&dir.0), None, "a store this build reads is not refused");
+        // A store another process holds (the daemon mid-write) is busy, never
+        // unreadable: the reset advice would wipe a healthy identity.
+        {
+            let _held = AccessLock::acquire(&dir.0.join(ACCESS_DIR).join(LOCK_FILE)).unwrap();
+            assert_eq!(state_refusal(&dir.0), None, "a busy store read as unreadable");
+        }
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let good = fs::read(&log).unwrap();
+        // A torn last frame (an append in progress, a crash) is recovered by
+        // every open: not a refusal.
+        let mut torn = good.clone();
+        torn.extend(200u32.to_be_bytes());
+        torn.extend([1u8; 10]);
+        fs::write(&log, &torn).unwrap();
+        assert_eq!(state_refusal(&dir.0), None, "a torn tail read as unreadable");
+        fs::write(&log, &good).unwrap();
+        // Local state this build cannot parse.
+        let local = dir.0.join(ACCESS_DIR).join(LOCAL_FILE);
+        let kept = fs::read(&local).unwrap();
+        fs::write(&local, b"{not json").unwrap();
+        assert_eq!(state_refusal(&dir.0), Some(UNREADABLE_STATE));
+        fs::write(&local, &kept).unwrap();
+        assert_eq!(state_refusal(&dir.0), None);
         // An object an older release wrote, in a shape this build has not.
         let sk = phrase.signing_key();
         let mut env = vec![
@@ -7692,8 +7749,7 @@ mod tests {
         signing.extend(encode(&C::Map(env.clone())));
         env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
         let raw = encode(&C::Map(env));
-        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
-        let mut with = fs::read(&log).unwrap();
+        let mut with = good.clone();
         with.extend((raw.len() as u32).to_be_bytes());
         with.extend(&raw);
         fs::write(&log, &with).unwrap();

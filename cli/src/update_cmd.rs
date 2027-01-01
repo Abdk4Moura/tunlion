@@ -25,6 +25,54 @@ use serde_json::Value;
 use std::io::Read;
 use std::time::Duration;
 
+/// Whether the update must be refused because the build it would install
+/// cannot read the state this one reads, with the sentence that says so.
+/// Asked of the builds themselves, not of a version number: each runs `id`,
+/// a look that passes through the state check every command takes
+/// (`state_files::check_all`), and a new build that answers "no identity"
+/// (exit 9) where this one answers is refused ([`update_refused`]). Nothing
+/// is asked when this build cannot read the state either (the update may be
+/// the fix) or the device is not set up. A build that cannot be run for the
+/// question (no answer in time, a platform that will not start the staged
+/// file) is not refused: the question is about state, not about running.
+async fn new_build_refuses_state(current: &std::path::Path, new: &std::path::Path, new_ver: &str) -> Option<String> {
+    let dir = crate::platform::Paths::config_dir();
+    if !filament_peerloop::access_store::PersistentAccessStore::exists(&dir)
+        || filament_peerloop::access_store::state_refusal(&dir).is_some()
+    {
+        return None;
+    }
+    let (now, next) = tokio::join!(id_exit(current), id_exit(new));
+    update_refused(now, next).then(|| {
+        format!(
+            "not updating: tunlion {new_ver} cannot read the state on this device, which {} reads, so its daemon \
+             would not start. Keep this build, or set the device up again first (`tunlion down`, `tunlion reset`, \
+             then `tunlion setup` or `tunlion join <code>`) and update after.",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
+}
+
+/// How `bin id` exited, with stdin, stdout and stderr detached; None when it
+/// could not be run or gave no answer in 30 s.
+async fn id_exit(bin: &std::path::Path) -> Option<i32> {
+    let mut c = crate::platform::tokio_command(bin);
+    c.arg("id")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(30), c.status()).await.ok()?.ok()?;
+    status.code()
+}
+
+/// THE rule: refuse when this build's `id` succeeds and the new build's says
+/// there is no identity it can read (exit 9). Any other pair (this build
+/// failing too, the new one not run) is not the new build's fault. Pure.
+pub(crate) fn update_refused(current_id: Option<i32>, new_id: Option<i32>) -> bool {
+    current_id == Some(0) && new_id == Some(crate::exit_codes::ExitKind::NoIdentity.code())
+}
+
 pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     // Who owns this file decides what `update` may do, and it is decided
     // before any network call: a package-manager install is never written
@@ -212,6 +260,17 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     let me = std::env::current_exe()?;
     let staging = me.with_extension("update-staging");
     std::fs::write(&staging, &new_bin)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // The new build must read the state this one reads, or the daemon it
+    // restarts refuses to start and a headless device is locked out.
+    if let Some(why) = new_build_refuses_state(&me, &staging, &latest_ver).await {
+        let _ = std::fs::remove_file(&staging);
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Other, why));
+    }
     // Preserve any CAP_NET_ADMIN grant across the update (Linux only).
     #[cfg(target_os = "linux")]
     let had_cap = crate::platform::command("getcap")
@@ -234,11 +293,7 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
             .with_context(|| format!("installing new {}", me.display()))?;
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
-    }
+    std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
     println!("updated to {latest_ver} -> {}", me.display());
     crate::platform::install_updated_helpers(&me, new_helpers);
     crate::platform::network_helper_after_update();
@@ -577,6 +632,49 @@ fn managed_install(found: &Detection, action: UpdateAction, check_only: bool, be
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An update to a build that cannot read this device's state is refused
+    /// before the swap: its daemon would refuse to start, and a headless
+    /// device would be locked out. Decided by what the two builds answer,
+    /// and a build that cannot be asked is not refused.
+    #[test]
+    fn an_update_to_a_build_that_cannot_read_the_state_is_refused() {
+        assert!(update_refused(Some(0), Some(9)));
+        assert!(!update_refused(Some(0), Some(0)), "a build that reads it");
+        assert!(!update_refused(Some(9), Some(9)), "this build cannot read it either: the update may be the fix");
+        assert!(!update_refused(Some(0), None), "the new build could not be asked");
+        assert!(!update_refused(Some(0), Some(6)), "an answer about something else");
+        assert!(!update_refused(None, Some(9)));
+    }
+
+    /// The same question asked of real programs: a stand-in for the new build
+    /// that answers `id` with exit 9 is refused, one that answers 0 is not,
+    /// and the refusal is asked before anything is replaced (in the source).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_builds_are_asked_by_running_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tunlion-update-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, code: i32| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = id ] || exit 2\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let reads = script("reads", 0);
+        let cannot = script("cannot", 9);
+        assert_eq!(id_exit(&reads).await, Some(0));
+        assert_eq!(id_exit(&cannot).await, Some(9));
+        assert_eq!(id_exit(&dir.join("missing")).await, None);
+        assert!(update_refused(id_exit(&reads).await, id_exit(&cannot).await));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = include_str!("update_cmd.rs");
+        let body = src.split("pub(crate) async fn update_cmd(").nth(1).unwrap();
+        let asked = body.find("new_build_refuses_state(").expect("update asks the new build");
+        let swapped = body.find("std::fs::rename(&staging, &me)").expect("the swap");
+        assert!(asked < swapped, "the new build is asked after the swap");
+    }
 
     fn daemon(supervisor: Supervisor, flags: Option<&[&str]>) -> OldDaemon {
         OldDaemon {
