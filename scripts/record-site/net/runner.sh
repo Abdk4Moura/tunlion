@@ -74,7 +74,12 @@ if [ "$ROLE" = laptop ]; then
   log "l3: $(jq_status "json.dumps(d.get('l3',{}).get('mode'))")"
   # The owner grants this device the exit route on exit-box (dovm does it once
   # both are online); the recording starts when the grant has arrived.
-  allowed() { [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {}).get('allowed') or [])")" ]; }
+  # A device judges exit routes from routers it is linked to; reach makes
+  # the link (as using the device would).
+  allowed() {
+    tunlion reach exit-box >/dev/null 2>&1 || true
+    [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {}).get('allowed') or [])")" ]
+  }
   wait_until 900 "an exit node allowed" allowed || true
   log "exits: $(jq_status "json.dumps(((d.get('l3') or {}).get('exits')))")"
   sleep 2
