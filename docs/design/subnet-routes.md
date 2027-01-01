@@ -60,7 +60,9 @@ withdraws the routes and detaches the peer from the overlay at once.
 grant (`0.0.0.0/0`, `::/0`) does not carry the private ranges
 (`tunlion_access::net::private_prefixes`: RFC 1918, ULA, link-local) or the
 router's own networks (`Engine::verb_matches`); a network behind the router
-is reached only through a subnet grant that names it. The client keeps the
+is reached only through a subnet grant that names it, and an exit grant
+installs the exit alone on the receiver (`Engine::route_prefix_rank` counts it
+for `0.0.0.0/0` / `::/0` only). The client keeps the
 same private list off its exit routes (`exit_route::carve_outs` reads
 `net::PRIVATE_V4`), but the router decides, because the client's carve-out
 is only its own choice.
