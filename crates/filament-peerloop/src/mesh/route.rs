@@ -555,7 +555,12 @@ impl<T: ?Sized> RouteBook<T> {
 
     /// The claims whose link is still held by its owner.
     pub fn claims(&self) -> impl Iterator<Item = &RouteClaim<T>> {
-        self.claims.values().filter(|c| c.transport.strong_count() > 0)
+        self.entries().map(|(_, c)| c)
+    }
+
+    /// [`RouteBook::claims`] with the link each arrived on.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &RouteClaim<T>)> {
+        self.claims.iter().filter(|(_, c)| c.transport.strong_count() > 0).map(|(p, c)| (p.as_str(), c))
     }
 
     /// Judge again: every claim when the basis moved, else only the claims no

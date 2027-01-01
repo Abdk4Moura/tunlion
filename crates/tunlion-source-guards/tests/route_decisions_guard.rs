@@ -227,3 +227,27 @@ fn the_route_decision_knows_whether_this_device_installs_kernel_routes() {
         assert!(text.contains(needle), "{rel} judges routes without this device's plane (`{needle}`)");
     }
 }
+
+/// A router is shown to the person by THE naming rule
+/// (`device_name::router_names` over `display_names`), which the daemon puts
+/// beside each exit value (`l3.exits.labels`, `routes[].name`, the unusable
+/// rows); no client row takes its name from the overlay label
+/// (`mesh::l3_peer_name`), and every client shows an exit through
+/// `api_types::exit_label`.
+#[test]
+fn routers_are_named_by_the_one_rule_in_every_client() {
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src", "desktop", "crates/tunlion-core"]) {
+        if rel.contains("/tests/") || rel.contains("/target/") {
+            continue;
+        }
+        let body = tunlion_source_scan::production(&text);
+        assert!(!body.contains("l3_peer_name("), "{rel}: a client names a router by its overlay label");
+    }
+    let ctl = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("crates/filament-peerloop/src/recv/dispatch/phases/ctl.rs"));
+    assert!(ctl.contains("device_name::router_names("), "the status names routers by the one rule");
+    assert!(!ctl.contains("c.who"), "a status row shows a claim's overlay name");
+    for rel in ["cli/src/status_cmd.rs", "desktop/popover/src/window_model.rs", "cli/src/api_types.rs"] {
+        let body = tunlion_source_scan::production(&tunlion_source_scan::workspace_read(rel));
+        assert!(body.contains("exit_label("), "{rel} shows exits without their names");
+    }
+}

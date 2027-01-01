@@ -250,15 +250,15 @@ fn route_offers_are_a_forwarding_devices_networks_then_its_exit() {
 fn the_exit_choices_are_none_the_granted_routers_and_what_the_setting_names() {
     use crate::api_types::exit_choices;
     let allowed = vec!["studio".to_string(), "nas".to_string(), "studio".to_string(), String::new()];
-    let c = exit_choices(&allowed, Some("studio"), "granted");
+    let c = exit_choices(&allowed, Some("studio"), "granted", &[]);
     let labels: Vec<&str> = c.rows.iter().map(|r| r.1.as_str()).collect();
     assert_eq!(labels, ["None", "studio (in use)", "nas"]);
     assert_eq!(c.rows[c.picked].0, "studio", "granted points at the one in use");
-    assert_eq!(exit_choices(&allowed, Some("studio"), "").picked, c.picked, "unset is granted");
-    assert_eq!(exit_choices(&allowed, Some("studio"), "none").picked, 0);
-    assert_eq!(exit_choices(&allowed, None, "nas").rows[2].0, "nas");
-    assert_eq!(exit_choices(&allowed, None, "nas").picked, 2);
-    let d = exit_choices(&["studio".to_string()], None, "desk");
+    assert_eq!(exit_choices(&allowed, Some("studio"), "", &[]).picked, c.picked, "unset is granted");
+    assert_eq!(exit_choices(&allowed, Some("studio"), "none", &[]).picked, 0);
+    assert_eq!(exit_choices(&allowed, None, "nas", &[]).rows[2].0, "nas");
+    assert_eq!(exit_choices(&allowed, None, "nas", &[]).picked, 2);
+    let d = exit_choices(&["studio".to_string()], None, "desk", &[]);
     assert_eq!((d.rows[d.picked].0.as_str(), d.rows[d.picked].1.as_str()), ("desk", "desk (not granted now)"));
-    assert_eq!(exit_choices(&[], Some("evil"), "").rows, vec![("none".to_string(), "None".to_string())], "in use must be granted");
+    assert_eq!(exit_choices(&[], Some("evil"), "", &[]).rows, vec![("none".to_string(), "None".to_string())], "in use must be granted");
 }

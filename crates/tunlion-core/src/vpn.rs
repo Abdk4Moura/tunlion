@@ -130,7 +130,7 @@ fn save_exit_blocking(dir: &Path, wanted: &ExitPref) -> std::io::Result<()> {
 fn exit_rows(allowed: &[String], in_use: Option<&str>, wanted: &ExitPref) -> Vec<VpnExitRow> {
     let row = |value: String, label: String| VpnExitRow { value, label };
     let mut rows = vec![row(ExitPref::Granted.value(), "Use the granted exit node".into())];
-    let shared = crate::api_types::exit_choices(allowed, in_use, &wanted.value());
+    let shared = crate::api_types::exit_choices(allowed, in_use, &wanted.value(), &[]);
     rows.extend(shared.rows.into_iter().filter(|(v, _)| *v != ExitPref::Off.value()).map(|(v, l)| row(v, l)));
     rows.push(row(ExitPref::Off.value(), "Off".into()));
     rows

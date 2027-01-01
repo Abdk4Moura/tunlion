@@ -323,11 +323,23 @@ pub(crate) async fn gather() -> Gathered {
 /// The exit node line: the router in use, or none with the routers the
 /// owner granted when there are several and no `exit-node` picks one.
 /// Nothing when no exit route is granted. Pure.
+/// `l3.exits.labels` as (value, name) pairs for `api_types::exit_label`.
+pub(crate) fn exit_labels(l3: &Value) -> Vec<(String, String)> {
+    l3["exits"]["labels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(v, l)| Some((v.clone(), l.as_str()?.to_string())))
+        .collect()
+}
+
 pub(crate) fn exit_node_line(l3: &Value) -> Option<String> {
+    let labels = exit_labels(l3);
     if let Some(r) = l3["exits"]["inUse"].as_str() {
-        return Some(format!("exit node: {r}"));
+        return Some(format!("exit node: {}", crate::api_types::exit_label(&labels, r)));
     }
-    let allowed: Vec<&str> = l3["exits"]["allowed"].as_array()?.iter().filter_map(Value::as_str).collect();
+    let allowed: Vec<String> =
+        l3["exits"]["allowed"].as_array()?.iter().filter_map(Value::as_str).map(|a| crate::api_types::exit_label(&labels, a)).collect();
     if allowed.is_empty() {
         // Granted, but no router can carry it: say so, with the router's
         // reason, in the words every client shows.

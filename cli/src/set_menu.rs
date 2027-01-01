@@ -479,7 +479,8 @@ fn control(s: &Setting, peer: Option<&str>, value: &str) -> Result<Edited> {
 async fn exit_control(value: &str) -> Result<Edited> {
     let l3 = crate::l3_state::current().await;
     let allowed: Vec<String> = l3["exits"]["allowed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-    let c = crate::api_types::exit_choices(&allowed, l3["exits"]["inUse"].as_str(), value);
+    let labels = crate::status_cmd::exit_labels(&l3);
+    let c = crate::api_types::exit_choices(&allowed, l3["exits"]["inUse"].as_str(), value, &labels);
     let labels: Vec<String> = c.rows.iter().map(|(_, l)| l.clone()).collect();
     Ok(match codeentry::pick_opts("", &labels, PickOpts { collapse: Some(Collapse::Erase), initial: c.picked, ..Default::default() })? {
         Picked::Item(i) if c.rows[i].0 == value => Edited::Unchanged,

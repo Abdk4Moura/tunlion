@@ -606,6 +606,14 @@ pub fn exit_unusable_words(router: &str, why: &str) -> String {
     format!("Granted, but {router} cannot carry it: {reason}.")
 }
 
+/// The name an exit value (`l3.exits.allowed` / `inUse`, what `set
+/// exit-node` stores) is shown by: the daemon's `l3.exits.labels` entry for
+/// it (THE naming rule, `device_name::router_names`), else the value itself.
+/// Every client shows exits through this. Pure.
+pub fn exit_label(labels: &[(String, String)], value: &str) -> String {
+    labels.iter().find(|(v, _)| v == value).map(|(_, l)| l.clone()).unwrap_or_else(|| value.to_string())
+}
+
 /// The exit node picker: (value `set exit-node` stores, label) per row, and
 /// the row the setting points at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -619,7 +627,7 @@ pub struct ExitChoices {
 /// router the setting names that is not granted now. The setting
 /// (`granted`, the default, or empty: the one in use; `none`; a router)
 /// points at its row. Pure.
-pub fn exit_choices(allowed: &[String], in_use: Option<&str>, setting: &str) -> ExitChoices {
+pub fn exit_choices(allowed: &[String], in_use: Option<&str>, setting: &str, labels: &[(String, String)]) -> ExitChoices {
     let mut routers: Vec<&str> = Vec::new();
     for a in allowed.iter().map(|a| a.trim()) {
         if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !a.eq_ignore_ascii_case("granted") && !routers.contains(&a) {
@@ -628,7 +636,10 @@ pub fn exit_choices(allowed: &[String], in_use: Option<&str>, setting: &str) -> 
     }
     let in_use = in_use.filter(|u| routers.contains(u));
     let mut rows = vec![("none".to_string(), "None".to_string())];
-    rows.extend(routers.iter().map(|r| (r.to_string(), if in_use == Some(*r) { format!("{r} (in use)") } else { r.to_string() })));
+    rows.extend(routers.iter().map(|r| {
+        let name = exit_label(labels, r);
+        (r.to_string(), if in_use == Some(*r) { format!("{name} (in use)") } else { name })
+    }));
     let named = setting.trim();
     let unset = named.is_empty() || named.eq_ignore_ascii_case("granted");
     if !unset && !named.eq_ignore_ascii_case("none") && !routers.contains(&named) {

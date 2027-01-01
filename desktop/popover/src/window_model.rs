@@ -285,7 +285,13 @@ pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
     let allowed: Vec<String> = exits.and_then(|e| e["allowed"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(safe_text).collect();
     let in_use = exits.and_then(|e| e["inUse"].as_str()).map(safe_text);
     let setting = setting.map(safe_text).unwrap_or_default();
-    let c = tunlion_desktop_common::api_types::exit_choices(&allowed, in_use.as_deref(), &setting);
+    let labels: Vec<(String, String)> = exits
+        .and_then(|e| e["labels"].as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(v, l)| Some((safe_text(v), safe_text(l.as_str()?))))
+        .collect();
+    let c = tunlion_desktop_common::api_types::exit_choices(&allowed, in_use.as_deref(), &setting, &labels);
     let in_use = in_use.filter(|u| c.rows.iter().skip(1).any(|(v, _)| v == u) && allowed.contains(u));
     let none = setting.eq_ignore_ascii_case("none");
     let named = !(setting.is_empty() || none || setting.eq_ignore_ascii_case("granted"));
@@ -306,9 +312,9 @@ pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
     } else if none {
         "Internet traffic goes out directly, not through an exit node.".to_string()
     } else if let Some(u) = &in_use {
-        format!("Internet traffic goes out through {u}.")
+        format!("Internet traffic goes out through {}.", tunlion_desktop_common::api_types::exit_label(&labels, u))
     } else if named {
-        format!("{setting} is picked but not in use now.")
+        format!("{} is picked but not in use now.", tunlion_desktop_common::api_types::exit_label(&labels, &setting))
     } else {
         "No exit node is in use now.".to_string()
     };

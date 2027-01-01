@@ -334,6 +334,32 @@ pub fn display_names(devices: &[NameFacts], taken: &[String]) -> HashMap<DeviceK
     out
 }
 
+/// The names the routers this device holds route claims from go by, for
+/// what the person reads (status `routes[].name`, `exits.labels`, the
+/// unusable rows): [`display_names`] over each router's facts, with the
+/// owner-given names as `taken`, so a key-joined router is shown by the name
+/// its link says unless that clashes, never by its overlay label
+/// (`mesh::l3_peer_name`, a hex key for an unproved link). `routers`: key,
+/// the name its link proved (a pairing record's), the name its link says,
+/// and whether it is a member only through a join key. Pure.
+pub fn router_names(
+    routers: &[(DeviceKey, Option<String>, Option<String>, bool)],
+    given: &std::collections::BTreeMap<DeviceKey, String>,
+) -> HashMap<DeviceKey, String> {
+    let facts: Vec<NameFacts> = routers
+        .iter()
+        .map(|(key, proved, said, key_joined)| NameFacts {
+            key: *key,
+            signed: given.get(key).cloned(),
+            record: proved.clone(),
+            link_said: said.clone(),
+            membership: if *key_joined { Membership::KeyJoined } else { Membership::Owned },
+            removed: false,
+        })
+        .collect();
+    display_names(&facts, &given.values().cloned().collect::<Vec<_>>())
+}
+
 /// A device this machine can address: the name it goes by here and, when
 /// known, its device key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,5 +585,27 @@ mod tests {
         assert_eq!(got[&[1; 32]], "key 0101 0101", "the removed key reads as a key");
         // Alone, a removed device keeps its name.
         assert_eq!(display_names(&[old], &[])[&[1; 32]], "pixel");
+    }
+
+    /// A router's name for the person is THE naming rule's: the owner's
+    /// signed name, else the proved record's, else (a key-joined router) what
+    /// its link says, labelled with its key when that clashes with an owner
+    /// name; never its overlay label, a hex key.
+    #[test]
+    fn a_router_is_named_by_the_one_rule_not_by_its_overlay_label() {
+        let given: std::collections::BTreeMap<DeviceKey, String> = [([1; 32], "studio".to_string())].into();
+        let got = router_names(
+            &[
+                ([1; 32], None, Some("whatever".into()), false),
+                ([2; 32], Some("nas".into()), None, false),
+                ([3; 32], None, Some("rehearsal-router".into()), true),
+                ([4; 32], None, Some("studio".into()), true),
+            ],
+            &given,
+        );
+        assert_eq!(got[&[1; 32]], "studio", "the owner's name");
+        assert_eq!(got[&[2; 32]], "nas", "the proved record's");
+        assert_eq!(got[&[3; 32]], "rehearsal-router", "a key member by what its link says");
+        assert_ne!(got[&[4; 32]], "studio", "never an owner device's name");
     }
 }

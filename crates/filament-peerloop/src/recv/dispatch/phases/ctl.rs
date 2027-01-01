@@ -338,11 +338,36 @@ impl RecvLoop<'_> {
                     // devices view shows a router's networks from this.
                     #[cfg(feature = "mesh")]
                     if let Some(o) = state.as_object_mut() {
+                        // Each router by the one naming rule
+                        // (`device_name::router_names`), never its overlay
+                        // label: the person picks an exit node by this name.
+                        let snap = access_cache.decision_snapshot(&host.config_dir());
+                        let me = host.device_pubkey_bytes();
+                        let now = host.now_secs();
+                        let given = snap
+                            .as_ref()
+                            .map(|s| crate::access_store::owner_given_names(&s.store, me.as_ref(), &s.local, now))
+                            .unwrap_or_default();
+                        let facts: Vec<([u8; 32], Option<String>, Option<String>, bool)> = l3_claims
+                            .entries()
+                            .map(|(pid, c)| {
+                                let link = conn.link(pid);
+                                (
+                                    c.via,
+                                    link.and_then(|l| l.verified_name.clone()),
+                                    link.map(|l| l.name.clone()).filter(|n| !n.is_empty()),
+                                    !access_cache.owner_device_now(&c.via),
+                                )
+                            })
+                            .collect();
+                        let names = crate::device_name::router_names(&facts, &given);
+                        let name_of = |via: &[u8; 32]| names.get(via).cloned().unwrap_or_else(|| crate::device_ref::short_key(via));
                         let routes: Vec<Value> = l3_claims
                             .claims()
                             .map(|c| {
                                 json!({
                                     "key": hex::encode(c.via),
+                                    "name": name_of(&c.via),
                                     "advertised": c.advertised,
                                     "installed": c.last.accepted,
                                     // Each network with the core's exit rule
@@ -363,9 +388,6 @@ impl RecvLoop<'_> {
                             // And the routers an exit grant names for this
                             // device that cannot carry it, with the router's
                             // own reason (`mesh::route::unusable_exits`).
-                            let snap = access_cache.decision_snapshot(&host.config_dir());
-                            let me = host.device_pubkey_bytes();
-                            let now = host.now_secs();
                             let rank = |via: &[u8; 32]| match (&snap, &me) {
                                 (Some(s), Some(me)) => ["0.0.0.0/0", "::/0"]
                                     .iter()
@@ -377,15 +399,29 @@ impl RecvLoop<'_> {
                             // This device's own block first: on the userspace
                             // overlay no exit route installs here at all.
                             let here = m.is_userspace().then_some(crate::mesh::route::ForwardBlock::Userspace);
-                            let unusable = crate::mesh::route::unusable_exits(
-                                l3_claims.claims().map(|c| {
+                            let rows: Vec<(String, u8, bool, &filament_overlay::Facts)> = l3_claims
+                                .claims()
+                                .map(|c| {
                                     let advertises = c.advertised.iter().any(|a| crate::access_gate::is_exit_cidr(a));
-                                    (c.who.as_str(), rank(&c.via), advertises, &c.facts)
-                                }),
+                                    (name_of(&c.via), rank(&c.via), advertises, &c.facts)
+                                })
+                                .collect();
+                            let unusable = crate::mesh::route::unusable_exits(
+                                rows.iter().map(|(n, r, a, f)| (n.as_str(), *r, *a, *f)),
                                 here,
                             );
                             let unusable: Vec<Value> = unusable.iter().map(|u| json!({ "router": u.router, "why": u.why })).collect();
-                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use, "unusable": unusable }));
+                            // The exit values (`allowed`, `inUse`: what
+                            // `set exit-node` stores, the overlay label) with
+                            // the name each is shown by.
+                            let labels: serde_json::Map<String, Value> = l3_claims
+                                .entries()
+                                .map(|(pid, c)| {
+                                    let proved = conn.link(pid).and_then(|l| l.verified_name.clone());
+                                    (crate::mesh::l3_peer_name(proved.as_deref(), &c.via), Value::String(name_of(&c.via)))
+                                })
+                                .collect();
+                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use, "unusable": unusable, "labels": labels }));
                         }
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;
