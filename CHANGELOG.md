@@ -82,8 +82,7 @@ release build failed and nothing was published under it.
   sockets where they are made (Linux: a socket mark and a rule ahead of the
   exit table; macOS: its sockets are bound to the physical interface while
   an exit is in use), instead of keeping a list of server addresses. Any
-  link to the exit node will do, WebRTC and relayed included, and links
-  no longer drop the moment an exit comes on. Linux reads the rules and
+  link to the exit node will do, WebRTC and relayed included. Linux reads the rules and
   routes that are installed on every pass, so a killed daemon's exit routes
   are found and removed. The Linux exit is IPv4 only (an IPv6-only exit is
   refused, and IPv6 keeps its own path). An exit is refused, in one line,
