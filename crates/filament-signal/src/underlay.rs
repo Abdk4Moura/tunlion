@@ -62,6 +62,15 @@ impl<S> Marked<S> {
     }
 }
 
+/// A socket with its token reads as the socket; the token goes wherever the
+/// socket goes (into an `Arc` shared with a reader task, say).
+impl<S> std::ops::Deref for Marked<S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.inner
+    }
+}
+
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Marked<S> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
