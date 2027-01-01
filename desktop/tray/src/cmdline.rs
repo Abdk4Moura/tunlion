@@ -25,6 +25,21 @@ pub const NAMES: [&str; 2] = ["tunlion", "tl"];
 
 const SHIM_MARK: &str = "# tunlion-desktop shim";
 
+/// The one Windows PATH editor, installed beside tunlion.exe
+/// (desktop/packaging/user-path.ps1); the NSIS hooks run it too.
+#[cfg_attr(not(windows), allow(dead_code))]
+const USER_PATH_SCRIPT: &str = "user-path.ps1";
+
+/// powershell's arguments to run [`USER_PATH_SCRIPT`]: the folder is its own
+/// argument, never spliced into a command line the shell parses. Pure.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn user_path_args(script: &str, action: &str, dir: &str) -> Vec<String> {
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, action, dir]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 /// What is at one name now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
@@ -199,12 +214,12 @@ pub fn add() -> Result<String, String> {
             !dir.join(format!("{n}.{ext}")).is_file()
         }).collect();
         if found.iter().any(|(_, f)| plan(f) == Step::Install) {
-            let script = format!(
-                "$d='{}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not (($p -split ';') -contains $d)) {{ [Environment]::SetEnvironmentVariable('Path', ($(if ($p) {{ $p + ';' }} else {{ '' }}) + $d), 'User') }}",
-                dir.display().to_string().replace('\'', "''")
-            );
+            let script = dir.join(USER_PATH_SCRIPT);
+            if !script.is_file() {
+                return Err(format!("{USER_PATH_SCRIPT} is not in {}; reinstall tunlion", dir.display()));
+            }
             let mut c = std::process::Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            c.args(user_path_args(&script.display().to_string(), "add", &dir.display().to_string()));
             common::no_window(&mut c);
             if !c.status().map(|s| s.success()).unwrap_or(false) {
                 return Err("PowerShell refused".into());
@@ -296,6 +311,15 @@ mod tests {
             path_state(&[("tunlion", other("/usr/local/bin/tunlion")), ("tl", Absent)]),
             PathState::Other { path: "/usr/local/bin/tunlion".into(), from: None }
         );
+    }
+
+    /// The folder reaches user-path.ps1 as one argument, whatever it holds.
+    #[test]
+    fn the_path_folder_is_an_argument_not_code() {
+        let dir = r"C:\Users\O'Brien\AppData\Local\tunlion";
+        let args = user_path_args(r"C:\x\user-path.ps1", "add", dir);
+        assert_eq!(args.iter().filter(|a| a.as_str() == "-Command").count(), 0, "{args:?}");
+        assert_eq!(&args[args.len() - 3..], [r"C:\x\user-path.ps1", "add", dir]);
     }
 
     /// One line names both, and says what was left alone and why.

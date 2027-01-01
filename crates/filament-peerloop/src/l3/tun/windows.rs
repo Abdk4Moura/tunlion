@@ -15,6 +15,47 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::{WINTUN_DLL_ABSENT, WINTUN_NOT_ELEVATED};
 
+/// This user's profile folder, from the process token (GetUserProfileDirectoryW),
+/// not from %USERPROFILE%: a user's own environment must not decide a
+/// privilege check.
+fn user_profile_dir() -> Option<String> {
+    unsafe {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn OpenProcessToken(h: isize, access: u32, tok: *mut isize) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+        }
+        #[link(name = "userenv")]
+        unsafe extern "system" {
+            fn GetUserProfileDirectoryW(tok: isize, dir: *mut u16, len: *mut u32) -> i32;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        let mut tok: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = GetUserProfileDirectoryW(tok, buf.as_mut_ptr(), &mut len);
+        CloseHandle(tok);
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+/// The folder this tunlion.exe runs from, when it is inside the user's
+/// profile ([`super::inside_user_profile`]). An elevated daemon refuses the
+/// kernel overlay from there: wintun.dll is loaded from the same folder.
+fn user_writable_install() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.display().to_string();
+    let profile = user_profile_dir()?;
+    super::inside_user_profile(&dir, &profile).then_some(dir)
+}
+
 /// Is this process running with an elevated token? (Same query the CLI's
 /// platform layer used; kept here so the backend is self-contained.)
 fn process_is_elevated() -> bool {
@@ -68,6 +109,11 @@ impl KernelTun {
     /// Open (or create) the `name` adapter, assign `cidr`, set `mtu`, and start
     /// pumping. Needs Administrator + wintun.dll.
     pub fn open(name: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
+        if process_is_elevated() {
+            if let Some(dir) = user_writable_install() {
+                bail!("{}", super::user_writable_refusal(&dir));
+            }
+        }
         let wintun = load_wintun()?;
         // Wintun 0.5 does not surface GetLastError: every adapter/session
         // failure is "Failed to create adapter" / "WintunStartSession failed".
@@ -163,8 +209,13 @@ impl Drop for KernelTun {
     }
 }
 
-/// Load wintun.dll from a TRUSTED absolute path only: beside tunlion.exe, else
-/// System32. Both are admin-writable-only locations.
+/// Load wintun.dll from an absolute path only: beside tunlion.exe, else
+/// System32. System32 is admin-writable only; the folder beside tunlion.exe is
+/// only when tunlion is installed there by an administrator (Program Files).
+/// A per-user install (the desktop's %LOCALAPPDATA%\tunlion, the CLI
+/// installers' folders under the profile) is writable by every program the
+/// user runs, so `open` refuses before this when the process is elevated and
+/// the exe is inside the profile (`user_writable_install`).
 ///
 /// SECURITY: we deliberately never fall back to the loader's ambient search
 /// (`wintun::load()`, which probes the CWD and PATH). This process runs elevated,
@@ -395,15 +446,24 @@ pub fn l3_grant_pending() -> Option<String> {
     None
 }
 
-/// Nothing on Windows blocks the kernel overlay in a way a grant could not
-/// address; the daemon's own privilege decides it.
+/// What blocks the kernel overlay whatever is granted: an elevated daemon
+/// running from a folder the user can change (`open` refuses it there).
 pub fn l3_blocker() -> Option<String> {
-    None
+    if process_is_elevated() {
+        user_writable_install().map(|dir| super::user_writable_refusal(&dir))
+    } else {
+        None
+    }
 }
 
-/// Wintun adapter creation needs an elevated token.
+/// Wintun adapter creation needs an elevated token, and an elevated token
+/// must not run from a folder the user can change (see `open`): there the
+/// right is unavailable and `auto` uses the userspace overlay.
 pub fn kernel_rights() -> super::KernelRights {
     if process_is_elevated() {
+        if user_writable_install().is_some() {
+            return super::KernelRights::Unavailable;
+        }
         super::KernelRights::Present
     } else {
         super::KernelRights::Missing
