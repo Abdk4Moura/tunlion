@@ -121,7 +121,7 @@ const UNMARKED_SYNC_IO: &[(&str, usize)] = &[
     ("crates/filament-peerloop/src/recv/store/invitations.rs", 3),
     ("crates/filament-peerloop/src/recv/store/loop_facts.rs", 3),
     ("crates/filament-peerloop/src/recv/store/records.rs", 1),
-    ("crates/filament-peerloop/src/recv/store.rs", 18),
+    ("crates/filament-peerloop/src/recv/store.rs", 17),
     ("crates/filament-peerloop/src/recv/transfer_truth.rs", 2),
     ("crates/filament-peerloop/src/removal.rs", 1),
     ("crates/filament-peerloop/src/secret.rs", 1),

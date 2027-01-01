@@ -36,8 +36,9 @@ mod grant_cmd;
 // The windows' "Let someone in" plans; the CLI takes its default length from it.
 #[allow(dead_code)]
 mod let_in;
-/// The section and detail rows of a listed device: the file the desktop and the core include too.
-mod device_section;
+/// The section and detail rows of a listed device: the one file (compiled in
+/// `filament-peerloop`, included by path into the desktop).
+pub(crate) use filament_peerloop::device_section;
 mod grant_pick;
 mod rules_cmd;
 mod freeze_cmd;

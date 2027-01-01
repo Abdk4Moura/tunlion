@@ -350,62 +350,39 @@ pub(crate) fn membership_by(tier: fleet_ui::devices::DeviceTier) -> &'static str
     }
 }
 
-/// What decides the section a listed device files under. Pure data.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TierFacts<'a> {
-    pub cert: Option<&'a identity::DeviceCert>,
-    /// This device holds an identity of its own (an owner key, or the owner
-    /// it joined under): `same_owner_key()` is some.
-    pub holds_identity: bool,
-    /// The access store makes it one of the owner's devices, frozen or not
-    /// (`access_store::is_owner_device_listed`). A certificate naming the
-    /// owner says who signed it, not whose device it is.
-    pub owner_enrolled: bool,
-    pub invited_as_person: bool,
-    /// Its record is a runner's (a CI lease, a borrowed box).
-    pub ephemeral: bool,
-    /// What the owner's signed objects say it is to this mesh.
-    pub standing: filament_peerloop::access_store::Standing,
-}
-
 /// THE section a stored device's row files under, for `devices`, its
-/// `--json` (`tier`), and so the desktop, which renders that word: the
-/// shared `device_section::section_of` over this device's facts. None: not
-/// listed. The owner removed it, and removal forgets it
-/// (`Standing::listed_apart`): a record not yet dropped was filed under
-/// EXTERNAL ("other people") or PAIRED ("you can send each other files"),
-/// which it is neither. A frozen owner device stays FLEET, marked frozen.
-/// Pure.
-pub(crate) fn row_tier(f: &TierFacts) -> Option<fleet_ui::devices::DeviceTier> {
-    crate::device_section::section_of(&crate::device_section::SectionFacts {
-        owner_device: f.owner_enrolled,
-        removed: f.standing.listed_apart(),
-        ephemeral: f.ephemeral,
-        invited_as_person: f.invited_as_person,
-        certified: f.cert.is_some(),
-        holds_identity: f.holds_identity,
-    })
+/// `--json` (`tier`), and so the desktop, which renders that word: the one
+/// rule (`device_section::section_of`) over the one reading of its facts
+/// (`device_listing::section_facts`), which the phone's core reads too. None:
+/// not listed: the owner removed it (removal forgets it; a record not yet
+/// dropped was filed under EXTERNAL or PAIRED, which it is neither), or its
+/// standing could not be read. A frozen owner device stays FLEET, marked
+/// frozen. `hint`: the key the record is known by when it holds none.
+pub(crate) fn row_tier(
+    record: &Value,
+    hint: Option<[u8; 32]>,
+    holds_identity: bool,
+    standing: impl Fn(&[u8; 32]) -> Option<filament_peerloop::access_store::Standing>,
+    owner_device: impl Fn(&[u8; 32]) -> bool,
+) -> Option<fleet_ui::devices::DeviceTier> {
+    crate::device_section::section_of(&filament_peerloop::device_listing::section_facts(record, hint, holds_identity, standing, owner_device))
 }
 
 pub(crate) use filament_peerloop::recv::store::record_is_temporary;
 
 /// THE section of one stored record (`Value::Null` for a device known only
-/// by `key`), by [`row_tier`]: what a picker (`device_names::device_relation`)
-/// and the share picker (`expose::reachers`) render, the same section
-/// `devices` lists it under. None: not listed (the owner removed it).
+/// by `key`), by [`row_tier`] over this device's store: what a picker
+/// (`device_names::device_relation`) and the share picker
+/// (`expose::reachers`) render, the same section `devices` lists it under.
+/// None: not listed.
 pub(crate) fn record_section(record: &Value, key: Option<[u8; 32]>) -> Option<fleet_ui::devices::DeviceTier> {
-    let cert = filament_peerloop::recv::store::record_cert(record);
-    let key = key.or_else(|| cert.as_ref().map(|c| c.device_pub)).or_else(|| filament_peerloop::recv::store::record_key(record));
-    row_tier(&TierFacts {
-        cert: cert.as_ref(),
-        holds_identity: same_owner_key().is_some(),
-        owner_enrolled: key.is_some_and(|k| crate::device_names::owner_device_listed_here(&k)),
-        invited_as_person: record["invitedAs"].as_str() == Some("person"),
-        ephemeral: record_is_temporary(record),
-        standing: key
-            .map(|k| crate::device_names::standing_here(&k))
-            .unwrap_or(filament_peerloop::access_store::Standing::Outside),
-    })
+    row_tier(
+        record,
+        key,
+        same_owner_key().is_some(),
+        crate::device_names::standing_read_here,
+        crate::device_names::owner_device_listed_here,
+    )
 }
 
 /// Whether Forget is offered for a listed row (`canForget` in `devices
@@ -488,38 +465,21 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .filter_map(|(name, own_record)| {
             let cert = filament_peerloop::recv::store::record_cert(own_record);
             let record = first.get(name.as_str()).copied();
-            let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
-            let ephemeral = record.is_some_and(record_is_temporary);
-            let device_key = cert
-                .as_ref()
-                .map(|c| c.device_pub)
-                .or_else(|| filament_peerloop::recv::store::record_key(own_record))
-                .or_else(|| key_of.get(&name).copied());
-            let owner_enrolled = device_key.is_some_and(|k| {
+            // The key the row is about, read as every list reads it
+            // (`device_listing::listed_key`): the record's own, else the key
+            // its name resolves to.
+            let device_key = filament_peerloop::device_listing::listed_key(own_record, key_of.get(&name).copied());
+            let standing_of = |k: &[u8; 32]| crate::device_names::standing_read_here(k);
+            let standing = device_key.map_or(Some(filament_peerloop::access_store::Standing::Outside), |k| standing_of(&k));
+            // Not listed: the owner removed it, or its standing was not read.
+            let tier = row_tier(own_record, device_key, same_owner.is_some(), standing_of, |k| {
                 access_store.as_ref().is_some_and(|ps| {
                     // A frozen owner device is still the owner's: it lists
                     // under FLEET, marked frozen (`is_owner_device_listed`).
-                    filament_peerloop::access_store::is_owner_device_listed(
-                        ps.store(),
-                        self_dev.as_ref(),
-                        ps.local_state(),
-                        &k,
-                        now,
-                    )
+                    filament_peerloop::access_store::is_owner_device_listed(ps.store(), self_dev.as_ref(), ps.local_state(), k, now)
                 })
-            });
-            let standing = device_key
-                .map(|k| crate::device_names::standing_here(&k))
-                .unwrap_or(filament_peerloop::access_store::Standing::Outside);
-            // Not listed: the owner removed it.
-            let tier = row_tier(&TierFacts {
-                cert: cert.as_ref(),
-                holds_identity: same_owner.is_some(),
-                owner_enrolled,
-                invited_as_person,
-                ephemeral,
-                standing,
             })?;
+            let standing = standing.unwrap_or(filament_peerloop::access_store::Standing::Outside);
             // The row's own record: two records can go by one label.
             let last_seen = filament_peerloop::recv::store::record_facts(own_record).last_seen;
             let online = presence(warm, device_key);
@@ -727,16 +687,40 @@ mod removed_here_tests {
 
 #[cfg(test)]
 mod tier_tests {
-    use super::{forget_applies, row_tier, RowFacts, TierFacts};
+    use super::{forget_applies, row_tier, RowFacts};
     use crate::fleet_ui::devices::{DeviceEntry, DeviceTier};
     use filament_peerloop::access_store::Standing;
 
-    fn cert() -> crate::identity::DeviceCert {
-        crate::identity::DeviceCert { device_pub: [1u8; 32], user_pub: [7u8; 32], expires: u64::MAX, issued: 0, sig: [0u8; 64] }
+    /// A record's listing facts, as a test states them; `row_tier` reads the
+    /// record itself (`device_listing::section_facts`).
+    #[derive(Clone, Copy)]
+    struct F {
+        certified: bool,
+        holds_identity: bool,
+        owner: bool,
+        person: bool,
+        runner: bool,
+        standing: Option<Standing>,
     }
 
-    fn facts(cert: Option<&crate::identity::DeviceCert>) -> TierFacts<'_> {
-        TierFacts { cert, holds_identity: true, owner_enrolled: false, invited_as_person: false, ephemeral: false, standing: Standing::Outside }
+    fn f() -> F {
+        F { certified: false, holds_identity: true, owner: false, person: false, runner: false, standing: Some(Standing::Outside) }
+    }
+
+    fn t(f: F) -> Option<DeviceTier> {
+        let key = [1u8; 32];
+        let mut record = serde_json::json!({"label": "d", "deviceKey": hex::encode(key)});
+        if f.certified {
+            let cert = crate::identity::DeviceCert { device_pub: key, user_pub: [7u8; 32], expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+            record["deviceCert"] = cert.to_json();
+        }
+        if f.person {
+            record["invitedAs"] = "person".into();
+        }
+        if f.runner {
+            record["ephemeral"] = true.into();
+        }
+        row_tier(&record, None, f.holds_identity, |_| f.standing, |_| f.owner)
     }
 
     /// Launch matrix: a person admitted by `add --for person` holds an
@@ -746,19 +730,18 @@ mod tier_tests {
     /// identity of its own lists a certified peer as paired.
     #[test]
     fn whose_device_it_is_is_the_stores_answer() {
-        let c = cert();
-        let t = |f: TierFacts| row_tier(&f).unwrap();
-        assert_eq!(t(TierFacts { owner_enrolled: true, ..facts(Some(&c)) }), DeviceTier::Fleet);
-        assert_eq!(t(TierFacts { owner_enrolled: true, invited_as_person: true, ..facts(Some(&c)) }), DeviceTier::External);
-        assert_eq!(t(TierFacts { owner_enrolled: true, invited_as_person: true, ..facts(None) }), DeviceTier::NeedsReview);
-        assert_eq!(t(facts(Some(&c))), DeviceTier::External, "an owner certificate alone is not FLEET");
-        assert_eq!(t(TierFacts { holds_identity: false, ..facts(Some(&c)) }), DeviceTier::Paired);
-        assert_eq!(t(TierFacts { holds_identity: false, ..facts(None) }), DeviceTier::NeedsReview);
+        let c = F { certified: true, ..f() };
+        assert_eq!(t(F { owner: true, ..c }), Some(DeviceTier::Fleet));
+        assert_eq!(t(F { owner: true, person: true, ..c }), Some(DeviceTier::External));
+        assert_eq!(t(F { owner: true, person: true, ..f() }), Some(DeviceTier::NeedsReview));
+        assert_eq!(t(c), Some(DeviceTier::External), "an owner certificate alone is not FLEET");
+        assert_eq!(t(F { holds_identity: false, ..c }), Some(DeviceTier::Paired));
+        assert_eq!(t(F { holds_identity: false, ..f() }), Some(DeviceTier::NeedsReview));
         // A member with no owner identity of its own, and a code-enrolled
         // device with no certificate in its record: FLEET by the Enrol.
-        assert_eq!(t(TierFacts { holds_identity: false, owner_enrolled: true, ..facts(Some(&c)) }), DeviceTier::Fleet);
-        assert_eq!(t(TierFacts { owner_enrolled: true, ..facts(None) }), DeviceTier::Fleet);
-        assert_eq!(t(TierFacts { ephemeral: true, ..facts(Some(&c)) }), DeviceTier::Ephemeral);
+        assert_eq!(t(F { holds_identity: false, owner: true, ..c }), Some(DeviceTier::Fleet));
+        assert_eq!(t(F { owner: true, ..f() }), Some(DeviceTier::Fleet));
+        assert_eq!(t(F { runner: true, ..c }), Some(DeviceTier::Ephemeral));
     }
 
     /// What each kind of device was: one of the owner's own joined by a code
@@ -766,36 +749,35 @@ mod tier_tests {
     /// join key (a fleet index entry carrying the owner's certificate), read on
     /// the owner's device or on a member with no identity, a person, a paired
     /// device, a runner.
-    fn kinds(c: &crate::identity::DeviceCert) -> Vec<(&'static str, TierFacts<'_>)> {
-        let own = TierFacts { owner_enrolled: true, standing: Standing::InMesh, ..facts(None) };
+    fn kinds() -> Vec<(&'static str, F)> {
+        let own = F { owner: true, standing: Some(Standing::InMesh), ..f() };
         vec![
             ("own via a code, on the owner", own),
-            ("own via a code, on a member", TierFacts { holds_identity: false, ..own }),
-            ("own via a join key, on the owner", TierFacts { cert: Some(c), ..own }),
-            ("own via a join key, on a member", TierFacts { cert: Some(c), holds_identity: false, ..own }),
-            ("a person", TierFacts { invited_as_person: true, ..facts(Some(c)) }),
-            ("paired", TierFacts { holds_identity: false, ..facts(Some(c)) }),
-            ("a runner", TierFacts { ephemeral: true, ..facts(Some(c)) }),
+            ("own via a code, on a member", F { holds_identity: false, ..own }),
+            ("own via a join key, on the owner", F { certified: true, ..own }),
+            ("own via a join key, on a member", F { certified: true, holds_identity: false, ..own }),
+            ("a person", F { person: true, certified: true, ..f() }),
+            ("paired", F { holds_identity: false, certified: true, ..f() }),
+            ("paired by code, no certificate", f()),
+            ("a runner", F { runner: true, certified: true, ..f() }),
         ]
     }
 
     /// Model: whatever a device was, once the owner removed it it is not
-    /// listed at all (removal forgets it; a record not yet dropped files
-    /// nowhere), never as a person or a paired device. Frozen, one of the
-    /// owner's own stays FLEET (the listing fact counts it as the owner's,
-    /// `is_owner_device_listed`) and its row says frozen.
+    /// listed at all (removal forgets it; a record not yet dropped, certified
+    /// or not, files nowhere), never as a person or a paired device, nor
+    /// under Needs review. A standing nobody could read lists nothing either.
+    /// Frozen, one of the owner's own stays FLEET and its row says frozen.
     #[test]
     fn removed_is_not_listed_and_frozen_stays_yours() {
-        let c = cert();
-        for (was, f) in kinds(&c) {
-            assert!(row_tier(&f).is_some(), "{was}: not listed in good standing");
+        for (was, k) in kinds() {
+            assert!(t(k).is_some(), "{was}: not listed in good standing");
             // Removal ends its enrolment; a record may still be here.
-            let removed = TierFacts { owner_enrolled: false, standing: Standing::Removed, ..f };
-            assert_eq!(row_tier(&removed), None, "{was}: a removed device is listed");
+            assert_eq!(t(F { owner: false, standing: Some(Standing::Removed), ..k }), None, "{was}: a removed device is listed");
+            assert_eq!(t(F { standing: None, ..k }), None, "{was}: listed as if outside on an unread store");
         }
-        for (was, f) in kinds(&c).into_iter().take(4) {
-            let frozen = TierFacts { standing: Standing::Frozen, ..f };
-            assert_eq!(row_tier(&frozen), Some(DeviceTier::Fleet), "{was}: frozen left your devices");
+        for (was, k) in kinds().into_iter().take(4) {
+            assert_eq!(t(F { standing: Some(Standing::Frozen), ..k }), Some(DeviceTier::Fleet), "{was}: frozen left your devices");
             assert!(!forget_applies(DeviceTier::Fleet, true), "{was}: frozen yours is offered Forget");
         }
         let (verdict, detail) = super::row_verdict(&RowFacts { frozen_by_owner: true, fleet: true, ..Default::default() }, 100);

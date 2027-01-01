@@ -63,6 +63,14 @@ pub mod access;
 pub mod access_session;
 pub mod access_gate;
 pub mod device_verdict;
+/// The section and Details rows of a listed device: the one dependency-free
+/// file the CLI, the core and the desktop list by (the desktop includes it
+/// by path; the CLI and the core read it here).
+#[path = "../../../cli/src/device_section.rs"]
+pub mod device_section;
+/// The facts a listed device's section is decided on, read one way for
+/// every list (`device_listing::section_facts`).
+pub mod device_listing;
 pub mod access_store;
 pub mod rules_view;
 pub mod access_contract;

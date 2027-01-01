@@ -1002,24 +1002,18 @@ mod tests {
 
     #[test]
     fn devices_are_classified_own_person_runner() {
-        // The share picker's kind is the section `devices` lists it under
-        // (`device_section::section_of`, the one rule), read off a record's
-        // facts as `device_view::record_section` reads them.
-        let classify = |owner: bool, invited_as: Option<&str>, ephemeral: bool| {
-            let record = serde_json::json!({"invitedAs": invited_as, "ephemeral": ephemeral});
-            kind_of(
-                crate::device_section::section_of(&crate::device_section::SectionFacts {
-                    owner_device: owner,
-                    invited_as_person: invited_as == Some("person"),
-                    ephemeral: crate::device_view::record_is_temporary(&record),
-                    certified: true,
-                    holds_identity: true,
-                    removed: false,
-                })
-                .expect("listed"),
-            )
+        // The share picker's kind is the section `devices` lists it under,
+        // read off the record as every list reads it (`device_view::row_tier`).
+        let key = [1u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: key, user_pub: [7u8; 32], expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        let tier = |owner: bool, invited_as: Option<&str>, ephemeral: bool, standing| {
+            let record = serde_json::json!({"deviceCert": cert.to_json(), "invitedAs": invited_as, "ephemeral": ephemeral});
+            crate::device_view::row_tier(&record, None, true, |_| Some(standing), |_| owner)
         };
-        assert_eq!(crate::device_section::section_of(&crate::device_section::SectionFacts { removed: true, ..Default::default() }), None, "a removed device is not offered");
+        let classify = |owner: bool, invited_as: Option<&str>, ephemeral: bool| {
+            kind_of(tier(owner, invited_as, ephemeral, filament_peerloop::access_store::Standing::Outside).expect("listed"))
+        };
+        assert_eq!(tier(true, None, false, filament_peerloop::access_store::Standing::Removed), None, "a removed device is not offered");
         // A runner is never `mine`: neither an ephemeral record nor one invited
         // as a runner, even with this owner's certificate (as the devices list).
         assert_eq!(classify(true, Some("runner"), false), Kind::Runner);

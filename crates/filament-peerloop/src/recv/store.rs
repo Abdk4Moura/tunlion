@@ -67,7 +67,7 @@ pub use revocations::{KEY_REVOCATIONS_FILE, KEY_REVOCATIONS_LOCK_FILE, Revocatio
 pub use transfers::{MAX_TRANSFERS_RECORDS, TRANSFERS_FILE, TransferStore};
 pub use records::{
     ceiling_covers, delegated_ceiling, effective_principal_deadline, ephemeral_record_ended, free_device_name,
-    insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral, record_is_temporary,
+    insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral, record_is_temporary, record_bound_key,
     principal_revoked, record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
     sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
@@ -982,6 +982,19 @@ impl DeviceStore {
     }
 
     pub fn with_devices_mut<T>(&self, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T> {
+        // Asked before the devices lock, as the access store's lock is taken
+        // before this one (never inside it).
+        let removed = self.removed_keys_now(now_secs());
+        self.write_devices(&removed, f)
+    }
+
+    /// THE writer of devices.json. A record bound to a key the owner removed
+    /// (`removed`) is not written: whatever a write adds or leaves, a removed
+    /// device's record does not come back (a proof, a pairing, an index
+    /// entry). [`Self::with_devices_mut`] reads `removed` from the access
+    /// store; a caller that only deletes records while holding that store's
+    /// lock passes none.
+    fn write_devices<T>(&self, removed: &std::collections::HashSet<[u8; 32]>, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T> {
         if self.format_refusal().is_some() {
             std::fs::rename(self.devices_path(), self.root.join(OLD_FORMAT_ASIDE))
                 .context("move the old devices.json aside")?;
@@ -1003,6 +1016,9 @@ impl DeviceStore {
             |arr| {
                 let before = pairing_bindings(arr);
                 let out = f(arr)?;
+                if !removed.is_empty() {
+                    arr.retain(|d| !record_bound_key(d).is_some_and(|k| removed.contains(&k)));
+                }
                 bound = pairing_bindings(arr).into_iter().filter(|b| !before.contains(b)).map(|(k, _)| k).collect();
                 Ok((out, true))
             },
@@ -1412,16 +1428,12 @@ impl DeviceStore {
     /// from disk, so it is safe under the access lock. Returns how many
     /// records went.
     pub fn forget_removed_keys(&self, ps: &crate::access_store::PersistentAccessStore, keys: &[[u8; 32]], now: u64) -> Result<usize> {
-        let me = self.local_device_pub().or_else(|| self.overlay_key().existing_public_key_bytes());
-        let removed: Vec<[u8; 32]> = keys
-            .iter()
-            .copied()
-            .filter(|k| Some(*k) != me && standing_in(ps, me.as_ref(), k, now) == crate::access_store::Standing::Removed)
-            .collect();
+        let all = self.removed_keys_in(ps, now);
+        let removed: Vec<[u8; 32]> = keys.iter().copied().filter(|k| all.contains(k)).collect();
         if removed.is_empty() {
             return Ok(0);
         }
-        let bound = |d: &Value| record_key(d).or_else(|| record_cert(d).map(|c| c.device_pub)).is_some_and(|k| removed.contains(&k));
+        let bound = |d: &Value| record_bound_key(d).is_some_and(|k| removed.contains(&k));
         // Read without the access store: this runs while that store's lock is held.
         let labels: Vec<String> = self
             .devices_records_in(None, now_secs())
@@ -1432,7 +1444,8 @@ impl DeviceStore {
         if labels.is_empty() {
             return Ok(0);
         }
-        let gone = self.with_devices_mut(|arr| {
+        // Only deletes, under the access store's lock: no removed set to read.
+        let gone = self.write_devices(&Default::default(), |arr| {
             let before = arr.len();
             arr.retain(|d| !bound(d));
             Ok(before - arr.len())
@@ -1442,6 +1455,35 @@ impl DeviceStore {
             lan.forget(label);
         }
         Ok(gone)
+    }
+
+    /// The keys the owner removed, by the access store in `ps` (this device's
+    /// own aside): what no record may be written for. Reads only `ps`.
+    pub(crate) fn removed_keys_in(&self, ps: &crate::access_store::PersistentAccessStore, now: u64) -> std::collections::HashSet<[u8; 32]> {
+        let me = self.local_device_pub().or_else(|| self.overlay_key().existing_public_key_bytes());
+        crate::access_store::removed_devices_named(ps.store())
+            .into_iter()
+            .filter(|k| Some(*k) != me && standing_in(ps, me.as_ref(), k, now) == crate::access_store::Standing::Removed)
+            .collect()
+    }
+
+    /// [`Self::removed_keys_in`] over the access store on disk; none when
+    /// this device holds no store, or it does not open (the gates refuse a
+    /// store they cannot read; this only keeps records out).
+    fn removed_keys_now(&self, now: u64) -> std::collections::HashSet<[u8; 32]> {
+        use crate::access_store::PersistentAccessStore;
+        if !PersistentAccessStore::exists(&self.root) {
+            return Default::default();
+        }
+        PersistentAccessStore::open_shared(&self.root).map(|ps| self.removed_keys_in(&ps, now)).unwrap_or_default()
+    }
+
+    /// Whether a record may be written for `key` here: not when the owner
+    /// removed it. Every writer of a device's record asks it first (the
+    /// provisional identity a proof leaves; devices.json's writer reads the
+    /// same set).
+    fn record_refused_for(&self, key: &[u8; 32], now: u64) -> bool {
+        self.removed_keys_now(now).contains(key)
     }
 
     /// [`Self::forget_removed_keys`] for every device the store in `ps` holds
@@ -1706,7 +1748,8 @@ impl DeviceStore {
         if !self.devices_records_in(None, now_secs()).iter().any(held) {
             return Ok(0);
         }
-        self.with_devices_mut(|arr| {
+        // Only deletes, under the access store's lock: no removed set to read.
+        self.write_devices(&Default::default(), |arr| {
             let before = arr.len();
             arr.retain(|d| !held(d));
             Ok(before - arr.len())
@@ -2212,6 +2255,10 @@ impl DeviceStore {
     pub fn store_provisional_identity(&self, name: &str, peer_cert: &DeviceCert) -> Result<()> {
         let p = self.provisional_path(name);
         let now = now_secs();
+        // A removed device's proof leaves no record: checked before the write.
+        if self.record_refused_for(&peer_cert.device_pub, now) {
+            anyhow::bail!("the owner removed this device: no record is kept for it");
+        }
         if let Some(dir) = p.parent() {
             sweep_stale_provisional(dir, now);
         }

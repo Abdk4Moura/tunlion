@@ -8,11 +8,17 @@
 //! own rule, and the desktop and Android each kept a Details label table that
 //! worded one fact two ways.
 //!
-//! The guard fails when a second place decides: a caller of `section_of` or
+//! The guard fails when a second place decides: a `SectionFacts` built
+//! outside `device_listing::section_facts` (the one reading of its inputs),
+//! a caller of `section_of` or
 //! `detail_rows` outside the two lists, a client that spells a section's wire
 //! word or a Details label, or a client table over the core's relationship.
 
 const SHARED: &str = "cli/src/device_section.rs";
+
+/// The one reading of a listed device's facts: `SectionFacts` is built here
+/// and nowhere else, so the CLI and the phone cannot read a record two ways.
+const FACTS_READER: &str = "crates/filament-peerloop/src/device_listing.rs";
 
 /// The two lists that decide by the shared file, and nothing else.
 const SECTION_CALLERS: &[&str] = &["cli/src/device_view.rs", "crates/tunlion-core/src/devices.rs"];
@@ -44,6 +50,9 @@ fn a_devices_section_and_details_are_decided_in_one_place() {
         let client = rel.starts_with("desktop/");
         for (i, t) in code_lines(&text).iter().enumerate() {
             let at = format!("{rel}:{}: {}", i + 1, t.chars().take(100).collect::<String>());
+            if t.contains("SectionFacts {") && !t.contains("pub struct SectionFacts") && rel != FACTS_READER {
+                hits.push(format!("a listed device's facts read outside device_listing::section_facts: {at}"));
+            }
             if t.contains("section_of(") && !SECTION_CALLERS.contains(&rel) {
                 hits.push(format!("section decided outside the lists: {at}"));
             }
@@ -119,5 +128,5 @@ fn a_devices_section_and_details_are_decided_in_one_place() {
     }
     // A removed device is in no section, in the shared rule.
     let shared = tunlion_source_scan::workspace_read(SHARED);
-    assert!(shared.contains("if f.removed {\n        return None;"), "section_of no longer leaves a removed device out");
+    assert!(shared.contains("if f.removed || f.standing_unknown {\n        return None;"), "section_of no longer leaves a removed or unread device out");
 }
