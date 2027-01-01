@@ -50,7 +50,9 @@ fn calls(needle: &str, skip: impl Fn(&str) -> bool) -> Vec<String> {
             let mut rest = l;
             while let Some(p) = rest.find(needle) {
                 let after = &rest[p + needle.len()..];
-                if !skip(after) {
+                // A whole name: `set_own_name(` and `shown_name(` are others.
+                let whole = !rest[..p].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if whole && !skip(after) {
                     at.push(format!("{rel}:{}: {}", i + 1, t));
                 }
                 rest = after;
@@ -75,6 +77,19 @@ fn one_function_decides_this_devices_name() {
     assert!(body_of(&enrollment, "    pub fn device_name(", "    }").contains("this_device("), "Core::device_name asks this_device");
     let dispatch = production(&workspace_read("crates/filament-peerloop/src/recv/dispatch.rs"));
     assert!(dispatch.contains("device_name::this_device_at("), "the daemon's own name asks this_device");
+}
+
+/// The scan names whole functions and skips another device's name.
+#[test]
+fn the_decider_scan_sees_a_second_copy_and_nothing_else() {
+    let hit = |line: &str, needle: &str| {
+        let p = line.find(needle).unwrap();
+        !line[..p].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    assert!(hit("let n = device_name::own_name(cfg, host, key);", "own_name("));
+    assert!(hit("my_name(signed, cfg, host, key)", "my_name("));
+    assert!(!hit("set_own_name(new, json, yes)", "own_name("));
+    assert!(!hit("shown_name(dir, key)", "own_name("));
 }
 
 #[test]
