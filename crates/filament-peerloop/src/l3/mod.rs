@@ -627,14 +627,18 @@ struct IpPolicy;
 
 impl exit_route::PolicyHost for IpPolicy {
     fn installed(&mut self) -> Result<exit_route::PolicyInstalled, String> {
-        let read = |args: &[&str]| -> Result<String, String> {
+        let read = |args: &[&str]| -> Result<(bool, String, String), String> {
             let out = command("ip").args(args).output().map_err(|e| format!("ip {}: {e}", args.join(" ")))?;
-            if !out.status.success() {
-                return Err(format!("ip {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
-            }
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
         };
-        Ok(exit_route::parse_policy(&read(&["rule", "show"])?, &read(&["-4", "route", "show", "table", exit_route::EXIT_TABLE])?))
+        let (ok, rules, err) = read(&["rule", "show"])?;
+        if !ok {
+            return Err(format!("ip rule show: {}", err.trim()));
+        }
+        let args = ["-4", "route", "show", "table", exit_route::EXIT_TABLE];
+        let (ok, table, err) = read(&args)?;
+        let table = exit_route::exit_table_listing(ok, &table, &err).map_err(|e| format!("ip {}: {e}", args.join(" ")))?;
+        Ok(exit_route::parse_policy(&rules, &table))
     }
 
     fn run(&mut self, plan: &[Vec<String>]) -> Result<(), String> {
