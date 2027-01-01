@@ -14,6 +14,10 @@ release build failed and nothing was published under it.
 ## [Unreleased]
 
 ### Fixes
+- Linux: `tunlion up --install --system` run without a terminal (a script,
+  CI) writes the systemd-resolved polkit rule again. It wrote the service
+  through sudo and then skipped the rule, so the service could not register
+  device names.
 - Linux: on a host whose /etc/resolv.conf is not systemd-resolved's stub file,
   the daemon no longer says bare device names resolve on this host. It says
   the full names are registered and bare names are not searched here, as
