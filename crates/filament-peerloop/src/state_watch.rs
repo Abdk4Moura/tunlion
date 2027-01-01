@@ -82,8 +82,10 @@ pub fn changed(path: &Path) {
     with(|w| *w.generation.entry(path.to_path_buf()).or_insert(0) += 1);
 }
 
-/// Every watched file changed (the watcher lost events).
-fn changed_all() {
+/// Every watched file changed: the watcher lost events, or another process
+/// says it wrote this daemon's state (a `set` it is told about at once, not
+/// when a watcher next notices).
+pub(crate) fn changed_all() {
     with(|w| w.epoch += 1);
 }
 
@@ -293,5 +295,15 @@ mod poll_tests {
         let f = std::env::temp_dir().join(format!("sw-poll-{}/config", std::process::id()));
         watch(&f);
         assert!(with(|w| w.files.contains(&f)));
+    }
+
+    /// Another process's write the daemon is told about (a `set`) ends the
+    /// trust in every held read at once.
+    #[test]
+    fn a_write_the_daemon_is_told_about_is_a_change_at_once() {
+        let f = std::env::temp_dir().join(format!("sw-told-{}/config", std::process::id()));
+        let at = generation(&f);
+        changed_all();
+        assert_ne!(generation(&f), at);
     }
 }
