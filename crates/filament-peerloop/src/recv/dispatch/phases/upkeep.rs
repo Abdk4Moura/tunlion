@@ -1372,9 +1372,10 @@ impl RecvLoop<'_> {
     }
 
     /// An announce seen from a device that was no member then is judged again
-    /// when the store counts its sender one of the owner's devices now (a
-    /// device that just joined announces once, as the link comes up, before
-    /// its membership reaches this device). One judgement per announce: the
+    /// when the store admits its sender now: one of the owner's devices, or
+    /// paired with this one by an owner route grant (a device that just
+    /// joined announces once, as the link comes up, before its membership or
+    /// the grant reaches this device). One judgement per announce: the
     /// state decides, nothing is retried. Lock-free reads only.
     #[cfg(feature = "mesh")]
     async fn l3_rejudge(&mut self) {
