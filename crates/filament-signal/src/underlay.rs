@@ -24,6 +24,12 @@
 /// The Linux fwmark of tunlion's underlay sockets.
 pub const MARK: u32 = 0x5182;
 
+/// Is `ip` a peer no exit route captures and no physical interface reaches
+/// (loopback)? A socket connected to one is left unbound on macOS. Pure.
+pub fn stays_local(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
 /// Held by an underlay socket's owner for the socket's life, dropped BEFORE
 /// the socket closes (so no registered descriptor is ever another socket's).
 #[must_use = "the socket is unregistered when this drops"]
@@ -221,13 +227,17 @@ mod apple {
 
     /// Bind (or unbind, `None`) one descriptor; the family the socket is not
     /// refuses its option, harmlessly.
-    /// True when either family took it.
+    /// True when either family took it. A socket connected to a loopback
+    /// address (the TURN bridge's local end, `turn_bridge`) is never bound:
+    /// bound to the physical interface it could not reach loopback at all,
+    /// and loopback is never captured by an exit route anyway.
     fn apply(fd: RawFd, index: Option<u32>) -> bool {
         // The descriptor is live: its token is registered, and a token drops
         // before its socket closes.
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
         let s = socket2::SockRef::from(&fd);
-        let i = index.and_then(std::num::NonZeroU32::new);
+        let local_peer = s.peer_addr().ok().and_then(|a| a.as_socket()).is_some_and(|a| super::stays_local(a.ip()));
+        let i = if local_peer { None } else { index.and_then(std::num::NonZeroU32::new) };
         let v4 = s.bind_device_by_index_v4(i).is_ok();
         let v6 = s.bind_device_by_index_v6(i).is_ok();
         v4 || v6
@@ -264,6 +274,14 @@ mod apple {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loopback_peer_stays_local() {
+        assert!(stays_local("127.0.0.1".parse().unwrap()));
+        assert!(stays_local("::1".parse().unwrap()));
+        assert!(stays_local("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!stays_local("162.35.114.254".parse().unwrap()));
+    }
 
     /// A socket marked before an exit comes on is bound when it does, moved
     /// when the interface changes, unbound when it goes; one dropped is
