@@ -92,9 +92,9 @@ pub struct DirectRaceState {
     /// (`relay_cause::relay_cause`), by pid: written when a race ends,
     /// read by the fallback's log line and `list-warm`.
     pub relay_causes: Arc<std::sync::Mutex<HashMap<String, crate::relay_cause::RelayCause>>>,
-    /// Whether each peer's latest transport-offer said its port is its fixed
-    /// direct port (`relay_cause::offer_port_fixed`), by pid.
-    pub peer_port_fixed: HashMap<String, bool>,
+    /// What each peer's latest transport-offer said beyond its candidates
+    /// (`PeerOffer`), by pid.
+    pub peer_offers: HashMap<String, PeerOffer>,
     /// Each racing attempt's claim on the daemon's direct listener, so
     /// `retire_attempt` can withdraw it while the race still runs.
     pub claims: HashMap<net::AttemptId, direct::listener::ClaimHandle>,
@@ -112,7 +112,7 @@ impl Default for DirectRaceState {
             direct_gathering: HashMap::new(),
             direct_gathered: Arc::new(std::sync::Mutex::new(Vec::new())),
             relay_causes: Default::default(),
-            peer_port_fixed: HashMap::new(),
+            peer_offers: HashMap::new(),
             claims: HashMap::new(),
         }
     }
@@ -125,6 +125,59 @@ fn relay_cause_address(binding: &str, roster_name: Option<&str>) -> String {
     match roster_name {
         Some(n) if is_fleet_binding(binding) => n.to_string(),
         _ => binding.to_string(),
+    }
+}
+
+/// What a peer's transport-offer said beyond its candidates: whether its
+/// port is its fixed direct port, and its attempt's nonce, which the race's
+/// auth tags bind (`direct::race_connect_legs` `nonces`) so a connection from
+/// the peer's earlier attempt never authenticates for this one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerOffer {
+    pub port_fixed: bool,
+    pub nonce: Option<String>,
+}
+
+impl PeerOffer {
+    /// Read from a transport-offer's `data`. Pure.
+    pub fn of(offer: &Value) -> PeerOffer {
+        PeerOffer {
+            port_fixed: crate::relay_cause::offer_port_fixed(offer),
+            nonce: offer["nonce"].as_str().filter(|n| !n.is_empty() && n.len() <= 64).map(str::to_string),
+        }
+    }
+
+    /// Put these facts back on a rebuilt offer (a buffered offer's replay),
+    /// so the replay says what the original did.
+    pub fn stamp(&self, data: &mut Value) {
+        if self.port_fixed {
+            data["port_fixed"] = json!(true);
+        }
+        if let Some(n) = &self.nonce {
+            data["nonce"] = json!(n);
+        }
+    }
+}
+
+/// A fresh attempt nonce for this end's transport-offer: 16 random bytes,
+/// hex. Empty if the system has no randomness, which binds no nonce (both
+/// ends then agree on none). Never reused.
+fn fresh_offer_nonce() -> String {
+    let mut b = [0u8; 16];
+    match getrandom::getrandom(&mut b) {
+        Ok(()) => hex::encode(b),
+        Err(_) => String::new(),
+    }
+}
+
+/// The nonces a race binds: this attempt's and the peer's offer's, both or
+/// neither. An end that sent none, or a peer whose offer carried none (a
+/// one-shot command), binds none, and the other end decides the same from
+/// the same two offers. Pure.
+pub fn race_nonces(mine: &str, peer: Option<&str>) -> Option<(String, String)> {
+    match peer {
+        Some(p) if !mine.is_empty() && !p.is_empty() => Some((mine.to_string(), p.to_string())),
+        _ => None,
     }
 }
 
@@ -281,6 +334,9 @@ impl DirectAuth {
 
 /// rung-1: state for one in-flight direct-QUIC attempt.
 pub struct DirectPending {
+    /// This attempt's nonce: its transport-offer carries it and its race's
+    /// auth tags bind it with the peer's (`race_nonces`). Empty binds none.
+    pub offer_nonce: String,
     /// Authorization token for this attempt, allocated before any async work.
     pub attempt: net::AttemptId,    /// The single outer task that can publish primary readiness for this
     /// attempt. Awaited by retirement cleanup before the drain barrier.
@@ -551,6 +607,8 @@ struct GatherJob {
     /// one (STUN servers do not expire, unlike TURN credentials), so a punch
     /// socket's STUN needs no config fetch first.
     stun_urls: Option<Vec<String>>,
+    /// This attempt's nonce (`DirectPending::offer_nonce`), carried in its offer.
+    nonce: String,
     /// Rung (d) over QUIC: offer only the relay candidate
     /// (`DirectPending::relay_only`).
     relay_only: bool,
@@ -586,6 +644,7 @@ async fn gather_and_offer(job: GatherJob) {
         wake,
         relay_pool,
         stun_urls,
+        nonce,
         relay_only,
     } = job;
     // #1 (parallelism): gather the host/public candidates (incl. the
@@ -672,6 +731,11 @@ async fn gather_and_offer(job: GatherJob) {
     // rule the peer's relay fallback names holds across restarts.
     if direct::listener::port_fixed(&context, port) {
         offer["port_fixed"] = json!(true);
+    }
+    // This attempt's nonce: the race's tags bind it and the peer's, so a
+    // connection from another attempt of either end never authenticates.
+    if !nonce.is_empty() {
+        offer["nonce"] = json!(nonce);
     }
     // The meeting place this dial is for. A daemon that has since FORGOTTEN
     // the secret behind it can then answer "not recognized" at once instead
@@ -1835,6 +1899,8 @@ impl Conn {
         };
         let cancel_emitter = Arc::new(AtomicBool::new(false));
         let attempt = net::AttemptId::next();
+        // This attempt's nonce: its offer carries it, its race's tags bind it.
+        let offer_nonce = fresh_offer_nonce();
         self.next_gen += 1;
         // The auth domain follows the binding being dialled: a probe of a
         // fleet sibling is a fleet dial, as its link was made.
@@ -1856,6 +1922,7 @@ impl Conn {
         self.direct_pending.insert(
             pid.to_string(),
             DirectPending {
+                offer_nonce: offer_nonce.clone(),
                 attempt,
                 auth,
                 race_task: None,
@@ -1904,6 +1971,7 @@ impl Conn {
             done: self.direct.direct_gathered.clone(),
             wake: self.tx.clone(),
             relay_pool: self.relay_pool_for(is_local),
+            nonce: offer_nonce,
             relay_only,
             stun_urls: super::builds::lock_ice(&self.builds.ice_cache)
                 .cfg
@@ -1919,16 +1987,16 @@ impl Conn {
         self.direct.claims.insert(attempt, claim);
     }
 
-    /// A transport-offer from `pid` arrived: remember whether it said its port
-    /// is the peer's fixed direct port. Every place that reads a
-    /// transport-offer calls this before `on_transport_offer`.
-    pub fn note_offer_port(&mut self, pid: &str, offer: &Value) {
+    /// A transport-offer from `pid` arrived: remember what it said beyond
+    /// its candidates (`PeerOffer`). Every place that reads a transport-offer
+    /// calls this before `on_transport_offer`.
+    pub fn note_offer(&mut self, pid: &str, offer: &Value) {
         const MAX_PEERS: usize = 256;
-        let m = &mut self.direct.peer_port_fixed;
+        let m = &mut self.direct.peer_offers;
         if m.len() >= MAX_PEERS && !m.contains_key(pid) {
             m.clear();
         }
-        m.insert(pid.to_string(), crate::relay_cause::offer_port_fixed(offer));
+        m.insert(pid.to_string(), PeerOffer::of(offer));
     }
 
     /// A gathering task finished (`gather_and_offer`): hand its rung-2 socket
@@ -2038,6 +2106,7 @@ impl Conn {
         // The claim on the listener, withdrawable if this attempt is retired
         // while its race still runs (`retire_attempt`).
         let claim = inbound.as_ref().map(|e| e.handle());
+        let nonces = race_nonces(&p.offer_nonce, self.direct.peer_offers.get(pid).and_then(|o| o.nonce.as_deref()));
         // #237: record what the peer advertised on the server's say-so, BEFORE the
         // race consumes the endpoint. The claim is WIRE DATA and untrusted:
         // it only becomes a fact when the race dials that exact address (the
@@ -2049,7 +2118,8 @@ impl Conn {
         // a public candidate on its own interface, else the server-asserted one.
         // The race marks `server_public_dialed` when it dials exactly that
         // address, and a relay fallback names it only then.
-        let port_fixed = self.direct.peer_port_fixed.get(pid).copied().unwrap_or(false);
+        let peer_offer = self.direct.peer_offers.get(pid).cloned().unwrap_or_default();
+        let port_fixed = peer_offer.port_fixed;
         let peer_public = crate::relay_cause::peer_public(&peer_cands, peer_server_public.as_deref(), port_fixed);
         let peer_claimed = peer_public.map(|c| c.addr);
         let server_public_dialed = p.server_public_dialed.clone();
@@ -2157,6 +2227,7 @@ impl Conn {
                 &context,
                 ep,
                 inbound,
+                nonces,
                 peer_cands,
                 &secret,
                 pid_s.clone(),
@@ -3042,5 +3113,30 @@ mod relay_cause_address_tests {
         assert_eq!(super::relay_cause_address("studio", Some("other")), "studio");
         assert_eq!(super::relay_cause_address(fleet, Some("build-1")), "build-1");
         assert_eq!(super::relay_cause_address(fleet, None), fleet);
+    }
+
+    /// Both ends bind nonces only when both offers carried one, so each end
+    /// decides the same from the same two offers.
+    #[test]
+    fn nonces_are_bound_only_when_both_offers_carry_one() {
+        assert_eq!(super::race_nonces("mine", Some("theirs")), Some(("mine".into(), "theirs".into())));
+        assert_eq!(super::race_nonces("", Some("theirs")), None, "this end sent none");
+        assert_eq!(super::race_nonces("mine", None), None, "a one-shot's offer carries none");
+        assert_eq!(super::race_nonces("mine", Some("")), None);
+        let a = super::fresh_offer_nonce();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, super::fresh_offer_nonce(), "never reused");
+    }
+
+    /// A replayed offer says what the original said beyond its candidates.
+    #[test]
+    fn a_replay_keeps_the_offers_nonce_and_port() {
+        let original = serde_json::json!({"type": "transport-offer", "addrs": [], "nonce": "n1", "port_fixed": true});
+        let facts = super::PeerOffer::of(&original);
+        assert_eq!(facts, super::PeerOffer { port_fixed: true, nonce: Some("n1".into()) });
+        let mut replay = super::buffered_offer_signal("sid", (vec![], None, None, None));
+        facts.stamp(&mut replay["data"]);
+        assert_eq!(super::PeerOffer::of(&replay["data"]), facts);
+        assert_eq!(super::PeerOffer::of(&serde_json::json!({"nonce": ""})).nonce, None);
     }
 }
