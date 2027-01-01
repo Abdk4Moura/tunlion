@@ -316,7 +316,7 @@ tunlion's overlay addresses are not candidates at all (section 6.1.1).
 
 ## 10. The handshake on a discovered address
 
-The listener is a QUIC endpoint (ALPN `filament-direct/4` only, any
+The listener is a QUIC endpoint (ALPN `filament-direct/5` only (`direct::protocol::LINK_PROTOCOL`), any
 certificate; a dialer offering another fails the handshake)
 that authenticates each connection as in `direct.rs`: `km` = the 32-byte TLS
 exporter value with label `filament-direct-auth` and empty context; `tkey` =

@@ -411,7 +411,7 @@ fleet verification until both ends upgrade; direct-QUIC links are unaffected.
 ### Link protocol version
 
 Two builds link only when they run the same link protocol, on every path:
-direct QUIC (ALPN `filament-direct/4`, one value offered and accepted) and
+direct QUIC (ALPN `filament-direct/<N>` for the one protocol number `LINK_PROTOCOL`, now 5, one value offered and accepted; a transport-offer states the same number as `"v"`) and
 WebRTC (the channel key exchange, `filament_pair::channel::VERSION` 2, one
 value accepted). There is no compatibility mode (owner decision 2026-12-24:
 the fleet is migrated, not mixed). A peer of another version is refused at the
@@ -433,7 +433,7 @@ Direct QUIC is an authenticated transport, not discovery or trust bootstrap.
 Its key is derived from the mutually remembered pair secret. The signaling relay
 may carry direct candidates, but it never supplies that secret.
 
-A signaled race's tags (`filament-direct/4`) are bound to the two devices:
+A signaled race's tags (`filament-direct/5`) are bound to the two devices:
 the dialer writes `HMAC(tkey, km || "|dialer|" || len16(d) || d || len16(a)
 || a)` and the acceptor answers with the same over `"|acceptor|"`, where `d`
 is the dialer's install uid and `a` the acceptor's, each end naming itself
@@ -736,7 +736,7 @@ them). What a client must honour on the link and on the network:
   the `b=` TXT string of `_tunlion._udp.local`. They carry no name, key or
   stable id. A recognized beacon is an address hint only.
 - **The lan listener** (UDP 47821 by default) is the direct-QUIC endpoint of
-  `direct.rs` (ALPN `filament-direct/4` only; exporter MAC over the pair
+  `direct.rs` (ALPN `filament-direct/5` only; exporter MAC over the pair
   secret). On a primary link, data frames and the control frame that ends a
   stream ride a second, lower-priority unidirectional stream. There is no
   one-stream mode: a build of `filament-direct/1` offers no ALPN in common and

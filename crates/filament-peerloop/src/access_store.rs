@@ -389,6 +389,12 @@ pub struct TamperAlert {
 /// Device-local access state (never altered by received objects).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalState {
+    /// The state format this file was written in: [`STATE_FORMAT`] of the
+    /// build that wrote it, stamped by `write_local_state` alone. 0 is state
+    /// from before the format was numbered. A build reads only formats it
+    /// knows ([`state_refusal`]).
+    #[serde(default)]
+    pub format: u32,
     /// Hex-encoded 32-byte owner fingerprint (mesh ID), if in a mesh.
     pub root: Option<String>,
     /// Last UTC seconds this device heard from an owner-enrolled mesh member.
@@ -4809,6 +4815,53 @@ pub fn cert_revoked_frame(access: &SharedAccessStore, device: Option<&DeviceKey>
     f
 }
 
+/// The state format this build writes, as a literal (for the version stamp
+/// `update` reads from a build it has not run, cli `versions`). Bump it with
+/// every change to what the state files hold that an older build would
+/// misread; a build then refuses state newer than it knows
+/// ([`state_refusal`]).
+#[macro_export]
+macro_rules! state_format {
+    () => {
+        1
+    };
+}
+
+/// The oldest state format this build still reads, as a literal. 0 is state
+/// from before the format was numbered (0.9.10 and its pre-releases).
+#[macro_export]
+macro_rules! oldest_state_format {
+    () => {
+        0
+    };
+}
+
+/// The state format this build writes ([`state_format!`]).
+pub const STATE_FORMAT: u32 = state_format!();
+/// The oldest state format this build reads ([`oldest_state_format!`]).
+pub const OLDEST_STATE_FORMAT: u32 = oldest_state_format!();
+
+/// The one sentence for state a newer build wrote, in a format this build
+/// does not know. It names the fix ([`state_refusal`]).
+pub const NEWER_STATE: &str = "the state on this device was written by a newer tunlion than this one, \
+in a format this build cannot read: run the newer tunlion (`tunlion update`), or start over with \
+`tunlion down`, `tunlion reset`, then `tunlion setup` (or `tunlion join <code>`)";
+
+/// The state format of the access store at `config_dir`, as its local state
+/// file says: `None` when there is no such file, or it does not parse.
+/// 0 is state from before the format was numbered.
+pub fn state_format_at_blocking(config_dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(config_dir.join(ACCESS_DIR).join(LOCAL_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(v.get("format").and_then(|f| f.as_u64()).map(|f| u32::try_from(f).unwrap_or(u32::MAX)).unwrap_or(0))
+}
+
+/// Whether a build that reads state formats `oldest..=newest` reads state
+/// of format `format`. Pure.
+pub fn reads_state_format(format: u32, oldest: u32, newest: u32) -> bool {
+    (oldest..=newest).contains(&format)
+}
+
 /// The one sentence for state on disk this build cannot read: written by an
 /// older release (0.9.10 reads no older state, by design) or damaged. It
 /// names the fix. Every client that finds such state says this, in these
@@ -4847,6 +4900,13 @@ and this build cannot read it: run `tunlion down`, then `tunlion reset`, then `t
 pub fn state_refusal(config_dir: &Path, depth: StateCheck) -> Option<&'static str> {
     if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
         return None;
+    }
+    // The format first: state a newer build wrote is refused by version,
+    // before any of it is decoded the way this build would.
+    if let Some(format) = state_format_at_blocking(config_dir) {
+        if !reads_state_format(format, OLDEST_STATE_FORMAT, STATE_FORMAT) {
+            return Some(if format > STATE_FORMAT { NEWER_STATE } else { UNREADABLE_STATE });
+        }
     }
     if !store_format_readable_blocking(&config_dir.join(ACCESS_DIR)) {
         return Some(UNREADABLE_STATE);
@@ -6648,8 +6708,11 @@ fn read_local_state(path: &Path) -> Result<LocalState> {
     }
 }
 
+/// THE writer of the local state file, and so of the state format: every
+/// write stamps [`STATE_FORMAT`], whatever the struct held.
 fn write_local_state(path: &Path, state: &LocalState) -> Result<()> {
-    let raw = serde_json::to_string_pretty(state)?;
+    let stamped = LocalState { format: STATE_FORMAT, ..state.clone() };
+    let raw = serde_json::to_string_pretty(&stamped)?;
     SecretFile::write_str(path, &raw)
         .with_context(|| format!("write {}", path.display()))
 }
@@ -7738,6 +7801,57 @@ mod tests {
             let e = PersistentAccessStore::open(&dir.0).err().expect("an unread object does not load");
             assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{kind}: {e}");
         }
+    }
+
+    /// The state carries its format, stamped by the one writer, and a build
+    /// refuses state of a format it does not know by version: newer state in
+    /// the newer-build sentence, before any of it is decoded. State from
+    /// before the format was numbered (no `format`) is read as format 0.
+    #[test]
+    fn state_carries_its_format_and_a_newer_one_is_refused_by_version() {
+        let dir = TempDir::new("state-format");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, dev) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            for o in [
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: dev, until: None, name: None },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            ps.mark_setup_complete_and_activate(&dev).unwrap();
+        }
+        assert_eq!(state_format_at_blocking(&dir.0), Some(STATE_FORMAT), "the writer did not stamp the format");
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), None);
+        let local = dir.0.join(ACCESS_DIR).join(LOCAL_FILE);
+        let kept = fs::read_to_string(&local).unwrap();
+        let with = |format: Option<u64>| {
+            let mut v: serde_json::Value = serde_json::from_str(&kept).unwrap();
+            match format {
+                Some(f) => v["format"] = serde_json::json!(f),
+                None => {
+                    v.as_object_mut().unwrap().remove("format");
+                }
+            }
+            fs::write(&local, serde_json::to_string(&v).unwrap()).unwrap();
+        };
+        with(Some(u64::from(STATE_FORMAT) + 1));
+        assert_eq!(state_refusal(&dir.0, StateCheck::Format), Some(NEWER_STATE));
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), Some(NEWER_STATE));
+        with(None);
+        assert_eq!(state_format_at_blocking(&dir.0), Some(0), "unnumbered state reads as format 0");
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), None, "0.9.10 state is a format this build reads");
+        assert!(reads_state_format(0, OLDEST_STATE_FORMAT, STATE_FORMAT));
+        assert!(!reads_state_format(STATE_FORMAT + 1, OLDEST_STATE_FORMAT, STATE_FORMAT));
+        // The one writer stamps it, whatever the struct held.
+        let body = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        assert_eq!(body.matches("format: STATE_FORMAT").count(), 1, "the format is stamped somewhere besides write_local_state");
+        let writer = body.split("fn write_local_state(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(writer.contains("format: STATE_FORMAT"), "write_local_state does not stamp the format");
     }
 
     /// State this build cannot read is refused by the one decision, in the

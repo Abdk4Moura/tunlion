@@ -136,6 +136,8 @@ fn relay_cause_address(binding: &str, roster_name: Option<&str>) -> String {
 pub struct PeerOffer {
     pub port_fixed: bool,
     pub nonce: Option<String>,
+    /// The direct link protocol the offer states (`"v"`), when it states one.
+    pub version: Option<u64>,
 }
 
 impl PeerOffer {
@@ -144,7 +146,15 @@ impl PeerOffer {
         PeerOffer {
             port_fixed: crate::relay_cause::offer_port_fixed(offer),
             nonce: offer["nonce"].as_str().filter(|n| !n.is_empty() && n.len() <= 64).map(str::to_string),
+            version: offer["v"].as_u64(),
         }
+    }
+
+    /// Whether the peer speaks another direct link protocol than this build
+    /// (`direct::protocol`): its offer stated another version. An offer
+    /// with no version is from a build older than every numbered one.
+    pub fn other_protocol(&self) -> bool {
+        self.version != Some(u64::from(direct::LINK_PROTOCOL))
     }
 
     /// Put these facts back on a rebuilt offer (a buffered offer's replay),
@@ -155,6 +165,16 @@ impl PeerOffer {
         }
         if let Some(n) = &self.nonce {
             data["nonce"] = json!(n);
+        }
+        // The original's version, or none when it stated none: a replay
+        // never claims a protocol its original did not.
+        match self.version {
+            Some(v) => data["v"] = json!(v),
+            None => {
+                if let Some(o) = data.as_object_mut() {
+                    o.remove("v");
+                }
+            }
         }
     }
 }
@@ -462,7 +482,9 @@ pub struct StagedOffer {
 /// the upgrade-probe answer already ran when the offer first arrived.
 pub(super) fn buffered_offer_signal(pid: &str, offer: BufferedOffer) -> Value {
     let (cands, srflx, server_public, ch) = offer;
-    let mut data = json!({ "type": "transport-offer", "v": 1, "addrs": cands });
+    // The version is the original's when the replay is stamped
+    // (`PeerOffer::stamp`); this build's until then.
+    let mut data = direct::protocol::offer(cands);
     if let Some(s) = srflx {
         data["srflx"] = json!(s);
     }
@@ -734,7 +756,7 @@ async fn gather_and_offer(job: GatherJob) {
     // signals) in plaintext: the server CAN read it, including every
     // interface address it lists. It cannot forge one: a tampered offer
     // fails the MAC after connect.
-    let mut offer = json!({ "type": "transport-offer", "v": 1, "addrs": cands });
+    let mut offer = direct::protocol::offer(cands);
     // The candidates' port is this device's fixed direct port: a firewall
     // rule the peer's relay fallback names holds across restarts.
     if direct::listener::port_fixed(&context, port) {
@@ -2073,8 +2095,10 @@ impl Conn {
     /// upgrade probe, Ev::DirectUpgradeReady, verify-before-upgrade).
     /// `peer_server_public` comes from the peer's transport-offer (#237): the
     /// server-asserted candidate the peer adopted (which OUR race will dial).
-    /// A peer of another direct link protocol is refused at the handshake
-    /// (DIRECT-VERSION-REFUSED), not here.
+    /// A peer whose offer states another direct link protocol
+    /// (`direct::protocol`) is not raced: its refusal is held with the version
+    /// sentence (`hold_direct_refusals`), as the handshake would refuse it
+    /// (DIRECT-VERSION-REFUSED), and the attempt falls back at its deadline.
     pub fn on_transport_offer(
         &mut self,
         pid: &str,
@@ -2113,6 +2137,14 @@ impl Conn {
         // The relay leg: a re-emitted offer may carry the peer's relay candidate the
         // first one did not (trickle).
         p.peer_relay.note(peer_relay_cand(&peer_cands));
+        // Another protocol: no race can authenticate with it. Say so by
+        // version, once, instead of letting the handshake fail.
+        if self.direct.peer_offers.get(pid).is_some_and(|o| o.other_protocol()) {
+            if !p.racing {
+                *p.refused.lock().expect("refusal slot") = Some(direct::VERSION_REFUSAL_LINE.to_string());
+            }
+            return;
+        }
         if p.racing {
             // A newer offer of the peer's (its retry) while this race runs:
             // re-key the claim to the peer's new attempt, or the two ends bind
@@ -2964,6 +2996,16 @@ impl Conn {
                 .or_else(|| self.roster.get(&pid).and_then(|v| v["name"].as_str()).map(str::to_string))
                 .unwrap_or(dialed);
             let uid = self.roster.get(&pid).and_then(|v| v["uid"].as_str());
+            // A version refusal is said by the device's name and both
+            // versions (the other's from its offer), in the one sentence.
+            let why = if why == direct::VERSION_REFUSAL_LINE {
+                let theirs = self.direct.peer_offers.get(&pid).and_then(|o| o.version);
+                let line = direct::version_refusal_line(&name, theirs);
+                self.log.say(&format!("tunlion: a direct link was refused: {line}"));
+                line
+            } else {
+                why
+            };
             let held = crate::conn::HeldRefusal::on(link, uid, why, now, None).owned_by(owner);
             self.hold_refusal(name, held);
         }
@@ -3169,8 +3211,9 @@ mod relay_cause_address_tests {
     #[test]
     fn a_replay_keeps_the_offers_nonce_and_port() {
         let original = serde_json::json!({"type": "transport-offer", "addrs": [], "nonce": "n1", "port_fixed": true});
+        // (no "v": an offer from before the protocol was numbered)
         let facts = super::PeerOffer::of(&original);
-        assert_eq!(facts, super::PeerOffer { port_fixed: true, nonce: Some("n1".into()) });
+        assert_eq!(facts, super::PeerOffer { port_fixed: true, nonce: Some("n1".into()), version: None });
         let mut replay = super::buffered_offer_signal("sid", (vec![], None, None, None));
         facts.stamp(&mut replay["data"]);
         assert_eq!(super::PeerOffer::of(&replay["data"]), facts);

@@ -13,7 +13,15 @@ use crate::DEFAULT_SERVER;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-const VERSION: &str = env!("TUNLION_BUILD_INFO"); // stamped by build.rs
+// Stamped by build.rs, then the state formats this build reads and the
+// link protocol it speaks (`versions`), which `update` reads from a download.
+const VERSION: &str = concat!(env!("TUNLION_BUILD_INFO"), " ", crate::versions_stamp!());
+
+/// The `--version` line's text (what `versions` checks it carries).
+#[cfg(test)]
+pub(crate) fn version_line() -> &'static str {
+    VERSION
+}
 
 pub(crate) const EXAMPLES: &str = "\
 COMMANDS

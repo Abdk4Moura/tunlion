@@ -698,7 +698,7 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
     .await
     .expect("the race ends at its budget");
     assert!(won.is_none(), "no link with a peer of another version");
-    assert_eq!(refused.lock().unwrap().as_deref(), Some(handshake::VERSION_REFUSAL_LINE));
+    assert_eq!(refused.lock().unwrap().as_deref(), Some(VERSION_REFUSAL_LINE));
     listening.abort();
 }
 
@@ -719,7 +719,7 @@ async fn a_direct_link_offers_and_accepts_one_protocol() {
 /// alone, from the frame; every direct link has its lanes; no write names a
 /// lane of its own but the ordered control writer's wait, and the
 /// direct configs name one ALPN. A peer that reads fewer streams is refused
-/// at the handshake (`filament-direct/4`).
+/// at the handshake (`filament-direct/5`).
 #[test]
 fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
     let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));

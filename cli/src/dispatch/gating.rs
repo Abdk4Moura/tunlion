@@ -76,9 +76,7 @@ pub(super) fn state_check_exempt(cmd: &Cmd) -> bool {
 /// Every command takes the cheap format check; `up` and `id` take the
 /// verified one too. `up` must not start a daemon on a store that decodes
 /// but does not verify (it would refuse every link forever), and `id` is
-/// what `update` asks of the build it is about to install
-/// (`update_cmd::new_build_refuses_state`), so the new build's answer covers
-/// the same ground as the daemon's start.
+/// how a person asks the same of this build.
 pub(super) fn state_check_depth(cmd: &Cmd) -> filament_peerloop::access_store::StateCheck {
     use filament_peerloop::access_store::StateCheck;
     match cmd {
@@ -111,9 +109,10 @@ mod state_check_tests {
         assert!(state_check_exempt(&Cmd::Uninstall), "uninstall is what a person runs before reset");
     }
 
-    /// `up` and `id` verify the store before they run; `id` is what `update`
-    /// asks of the build it would install, so it must look as far as the
-    /// daemon's start does. Everything else takes the cheap check.
+    /// `up` and `id` verify the store before they run, as far as the
+    /// daemon's start looks. Everything else takes the cheap check. `update`
+    /// no longer runs the new build's `id`: it compares the state's format
+    /// with the formats the download says it reads (`versions`).
     #[test]
     fn up_and_id_take_the_verified_state_check() {
         use filament_peerloop::access_store::StateCheck;
@@ -123,7 +122,10 @@ mod state_check_tests {
         let body = src.split("pub(super) fn state_check_depth").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(body.contains("Cmd::Up { .. } | Cmd::Id { .. } => StateCheck::Verified"), "up lost its verified check");
         let update = tunlion_source_scan::source!("../update_cmd.rs");
-        assert!(update.contains(".arg(\"id\")"), "update asks the new build something other than `id`");
+        assert!(
+            !update.contains(".arg(\"id\")") && update.contains("versions::update_refusal("),
+            "update runs a build as a version oracle instead of comparing versions"
+        );
         let name = "devices.json";
         let d = std::env::temp_dir().join(format!("tunlion-probe-refused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
