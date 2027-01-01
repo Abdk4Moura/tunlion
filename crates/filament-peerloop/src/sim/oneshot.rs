@@ -141,7 +141,7 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
                 // Advertise our direct candidates. A one-shot's offer has no
                 // `ch`: that is how a daemon tells it from a sibling daemon.
                 if let Ok(filament_transport::direct::AttemptEndpoint { port, .. }) =
-                    filament_transport::direct::bind_endpoint_with_context(&ctx, &d.fleet_rv)
+                    filament_transport::direct::bind_endpoint_with_context(&ctx, &d.fleet_rv, &d.uid, None)
                 {
                     let (addrs, _) =
                         filament_transport::direct::gather_candidates(&ctx, "http://sim.local", port).await;
@@ -166,7 +166,7 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
                 let Some(me) = my_id.clone() else { continue };
                 // A one-shot runs no direct listener: the endpoint is its own.
                 let Ok(filament_transport::direct::AttemptEndpoint { endpoint: ep, .. }) =
-                    filament_transport::direct::bind_endpoint_with_context(&ctx, &d.fleet_rv)
+                    filament_transport::direct::bind_endpoint_with_context(&ctx, &d.fleet_rv, &d.uid, None)
                 else {
                     continue;
                 };

@@ -933,6 +933,7 @@ async fn drive_over(
                         .unwrap_or_default();
                     let srflx = data["srflx"].as_str().map(String::from);
                     let public = data["server_public"].as_str().map(String::from);
+                    conn.note_offer_port(&from, &data);
                     if !conn.direct_pending.contains_key(&from) {
                         if let Some((name, secret)) = known_target.as_ref() {
                             conn.start_direct(&from, secret).await;

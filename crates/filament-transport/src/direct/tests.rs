@@ -685,7 +685,7 @@ async fn a_direct_link_offers_and_accepts_one_protocol() {
 /// alone, from the frame; every direct link has its lanes; no write names a
 /// lane of its own but the ordered control writer's wait, and the
 /// direct configs name one ALPN. A peer that reads fewer streams is refused
-/// at the handshake (`filament-direct/3`).
+/// at the handshake (`filament-direct/4`).
 #[test]
 fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
     let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
@@ -1727,4 +1727,61 @@ async fn a_dropped_path_reads_lost_in_either_order() {
     })
     .await
     .expect("the test did not finish within 40s (a stall must FAIL here)");
+}
+
+/// Review finding 4: a claimed address counts as "never answered" only when
+/// it was dialed, heard nothing back, and ran long enough: at least a second,
+/// and three round trips of the path that won instead.
+#[test]
+fn no_answer_needs_a_dial_that_heard_nothing_for_long_enough() {
+    let s = std::time::Duration::from_secs;
+    let ms = std::time::Duration::from_millis;
+    let silent = AtomicBool::new(false);
+    let heard = AtomicBool::new(true);
+    assert!(!no_answer(None, s(10), None), "never dialed");
+    assert!(!no_answer(Some(&heard), s(10), None), "it answered (a handshake or a refusal)");
+    assert!(!no_answer(Some(&silent), ms(500), None), "cut short");
+    assert!(no_answer(Some(&silent), s(5), None), "the race ran to its budget in silence");
+    assert!(!no_answer(Some(&silent), s(2), Some(s(1))), "a relay at 1 s RTT won before three of its round trips");
+    assert!(no_answer(Some(&silent), ms(3100), Some(s(1))));
+    assert!(no_answer(Some(&silent), ms(1200), Some(ms(20))), "a fast relay: the one-second floor");
+}
+
+/// The race marks the claimed address unanswered only after dialing it and
+/// hearing nothing: a silent port does, a listening peer does not.
+#[tokio::test]
+async fn the_claimed_address_is_named_only_after_it_stayed_silent() {
+    let run = async {
+        let silent_port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent: SocketAddr = silent_port.local_addr().unwrap();
+        let (ep, _) = bind_endpoint().expect("our endpoint");
+        #[cfg(feature = "sim")]
+        let ep = BoundEndpoint::Real(ep);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let dialed = Arc::new(AtomicBool::new(false));
+        let won = race_connect_legs(
+            &crate::TransportContext::default(),
+            ep,
+            None,
+            vec![silent.to_string()],
+            "secret",
+            "sid-peer".to_string(),
+            AttemptId::next(),
+            "uid-me".to_string(),
+            "uid-peer".to_string(),
+            "sid-me".to_string(),
+            tx,
+            "direct-quic",
+            Some(silent),
+            dialed.clone(),
+            Arc::new(AtomicBool::new(false)),
+            RefusalSlot::default(),
+            Vec::new(),
+        )
+        .await;
+        assert!(won.is_none());
+        assert!(dialed.load(Ordering::Relaxed), "a silent claimed address is named after the race");
+        drop(silent_port);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("the race ends at its budget");
 }

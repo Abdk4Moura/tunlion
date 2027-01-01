@@ -92,6 +92,9 @@ pub struct DirectRaceState {
     /// (`relay_cause::relay_cause`), by pid: written when a race ends,
     /// read by the fallback's log line and `list-warm`.
     pub relay_causes: Arc<std::sync::Mutex<HashMap<String, crate::relay_cause::RelayCause>>>,
+    /// Whether each peer's latest transport-offer said its port is its fixed
+    /// direct port (`relay_cause::offer_port_fixed`), by pid.
+    pub peer_port_fixed: HashMap<String, bool>,
 }
 
 impl Default for DirectRaceState {
@@ -106,6 +109,7 @@ impl Default for DirectRaceState {
             direct_gathering: HashMap::new(),
             direct_gathered: Arc::new(std::sync::Mutex::new(Vec::new())),
             relay_causes: Default::default(),
+            peer_port_fixed: HashMap::new(),
         }
     }
 }
@@ -650,6 +654,11 @@ async fn gather_and_offer(job: GatherJob) {
     // interface address it lists. It cannot forge one: a tampered offer
     // fails the MAC after connect.
     let mut offer = json!({ "type": "transport-offer", "v": 1, "addrs": cands });
+    // The candidates' port is this device's fixed direct port: a firewall
+    // rule the peer's relay fallback names holds across restarts.
+    if direct::listener::port_fixed(&context, port) {
+        offer["port_fixed"] = json!(true);
+    }
     // The meeting place this dial is for. A daemon that has since FORGOTTEN
     // the secret behind it can then answer "not recognized" at once instead
     // of buffering an offer it can never match (recv_cmd, forgotten_channels).
@@ -1760,7 +1769,7 @@ impl Conn {
             // For local peers, we don't need a QUIC endpoint.
             (None, 0u16)
         } else {
-            match direct::bind_endpoint_with_context(&self.transport_context, secret) {
+            match direct::bind_endpoint_with_context(&self.transport_context, secret, &self.my_uid, peer_uid) {
                 Ok(v) => {
                     let port = v.port;
                     (Some(v), port)
@@ -1883,6 +1892,18 @@ impl Conn {
         }));
     }
 
+    /// A transport-offer from `pid` arrived: remember whether it said its port
+    /// is the peer's fixed direct port. Every place that reads a
+    /// transport-offer calls this before `on_transport_offer`.
+    pub fn note_offer_port(&mut self, pid: &str, offer: &Value) {
+        const MAX_PEERS: usize = 256;
+        let m = &mut self.direct.peer_port_fixed;
+        if m.len() >= MAX_PEERS && !m.contains_key(pid) {
+            m.clear();
+        }
+        m.insert(pid.to_string(), crate::relay_cause::offer_port_fixed(offer));
+    }
+
     /// A gathering task finished (`gather_and_offer`): hand its rung-2 socket
     /// to the pending it was started for, restart that pending's ladder
     /// budget from now (the offer is going out), and race the peer's offer if
@@ -1985,7 +2006,8 @@ impl Conn {
         // a public candidate on its own interface, else the server-asserted one.
         // The race marks `server_public_dialed` when it dials exactly that
         // address, and a relay fallback names it only then.
-        let peer_public = crate::relay_cause::peer_public(&peer_cands, peer_server_public.as_deref());
+        let port_fixed = self.direct.peer_port_fixed.get(pid).copied().unwrap_or(false);
+        let peer_public = crate::relay_cause::peer_public(&peer_cands, peer_server_public.as_deref(), port_fixed);
         let peer_claimed = peer_public.map(|c| c.addr);
         let server_public_dialed = p.server_public_dialed.clone();
         let answered = p.answered.clone();

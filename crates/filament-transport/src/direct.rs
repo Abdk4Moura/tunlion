@@ -308,9 +308,11 @@ pub const DIRECT_ANSWERED_BUDGET: std::time::Duration = std::time::Duration::fro
 /// (`crate::lane::lane_of`). Both ends offer and accept this
 /// ALPN alone, so a build of an older protocol (`filament-direct/1`, one
 /// stream; `filament-direct/2`, one data lane that reads only the first
-/// stream the peer opens) fails the handshake (`version_refusal`) instead of
-/// linking and losing every frame sent on a lane it never reads.
-pub(crate) const ALPN: &[u8] = b"filament-direct/3";
+/// stream the peer opens; `filament-direct/3`, auth tags not bound to the
+/// link's devices) fails the handshake (`version_refusal`) instead of
+/// linking and losing every frame sent on a lane it never reads, or failing
+/// its authentication unexplained.
+pub(crate) const ALPN: &[u8] = b"filament-direct/4";
 /// Local pairing carrier, served on the same LAN listener. A distinct ALPN
 /// keeps the frozen direct handshake byte-for-byte unchanged: a peer that
 /// offers only the direct ALPN can never be mistaken for a pairing link.
@@ -374,7 +376,7 @@ pub use candidates::{
     OVERLAY_PREFIXES,
 };
 pub(crate) use handshake::{
-    auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
+    auth_tag, auth_tag_bound, authenticate, authenticate_bound, handshake_error, LinkIds, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
 pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, STREAM_WINDOW, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU};
@@ -2358,12 +2360,19 @@ pub async fn race_connect_answered(
     .map(|(t, _)| t)
 }
 
-/// The addresses a peer's candidates (and its claimed public address) name:
-/// what singles its attempt out on the daemon's direct listener. Pure.
-fn peer_ips_of(peer_cands: &[String], claimed: Option<SocketAddr>) -> Vec<IpAddr> {
-    let mut ips: Vec<IpAddr> = peer_cands.iter().filter_map(|c| c.parse::<SocketAddr>().ok()).map(|a| a.ip()).collect();
-    ips.extend(claimed.map(|a| a.ip()));
-    ips
+/// The least time a dial must go unanswered before it counts as "no answer".
+const NO_ANSWER_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Did the dial of the peer's claimed public address go unanswered? Only
+/// when it was dialed (`heard` is Some), heard nothing back (no handshake,
+/// no refusal), and ran for at least `NO_ANSWER_MIN`, and, when another path
+/// won over a link with round trip `won_rtt`, for three of its round trips:
+/// a path that works answers a dial well within that, so a dial cut short by
+/// a fast relay win is never called unanswered. Pure.
+fn no_answer(heard: Option<&AtomicBool>, ran: std::time::Duration, won_rtt: Option<std::time::Duration>) -> bool {
+    let Some(heard) = heard else { return false };
+    let needed = won_rtt.map(|r| (r * 3).max(NO_ANSWER_MIN)).unwrap_or(NO_ANSWER_MIN);
+    !heard.load(Ordering::Relaxed) && ran >= needed
 }
 
 /// `race_connect_answered` with more legs raced beside the shared endpoint's
@@ -2472,16 +2481,33 @@ pub async fn race_connect_legs(
         }
     }
 
-    let tkey = transport_key(secret);
+    // The pair secret's key, and the two devices every tag of this race is
+    // bound to (`handshake::LinkIds`): this end's uid and the peer's, the
+    // same two the role election reads.
+    struct RaceAuth {
+        tkey: [u8; 32],
+        me: String,
+        peer: String,
+    }
+    impl RaceAuth {
+        fn ids(&self, is_dialer: bool) -> LinkIds<'_> {
+            if is_dialer {
+                LinkIds { dialer: &self.me, acceptor: &self.peer }
+            } else {
+                LinkIds { dialer: &self.peer, acceptor: &self.me }
+            }
+        }
+    }
+    let tkey = Arc::new(RaceAuth { tkey: transport_key(secret), me: my_uid.clone(), peer: peer_uid.clone() });
 
     // One future that resolves to an authenticated (conn, send, recv) or errors.
     async fn auth_conn(
         context: &crate::TransportContext,
         conn: quinn::Connection,
-        tkey: [u8; 32],
+        tkey: Arc<RaceAuth>,
         is_dialer: bool,
     ) -> Result<(quinn::Connection, SendStream, RecvStream, bool)> {
-        let (mut s, mut r) = authenticate(&conn, &tkey, is_dialer).await?;
+        let (mut s, mut r) = authenticate_bound(&conn, &tkey.tkey, is_dialer, Some(tkey.ids(is_dialer))).await?;
         // #237: after auth, exchange the peer-observed address. The acceptor
         // tells the dialer the source address it saw the dialer connect from;
         // the dialer records it and supersedes the server's whoami assertion.
@@ -2588,7 +2614,7 @@ pub async fn race_connect_legs(
         context: &crate::TransportContext,
         ep: Endpoint,
         shared: bool,
-        tkey: [u8; 32],
+        tkey: Arc<RaceAuth>,
         inbound: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync>,
         relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
@@ -2625,18 +2651,30 @@ pub async fn race_connect_legs(
         addr: SocketAddr,
         path: RacePath,
         label: &'static str,
-        tkey: [u8; 32],
+        tkey: Arc<RaceAuth>,
         relay: Option<Arc<crate::relay::socket::RelaySocket>>,
         handshook: impl Fn(RacePath, bool) + Send,
+        heard: Option<Arc<AtomicBool>>,
     ) -> Result<Authed> {
         let connecting = ep.connect(addr, "filament-direct").context("connect")?;
-        let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
+        let got = connecting.await;
+        // Anything but silence is an answer: a handshake, or a refusal.
+        if let Some(h) = &heard {
+            if !matches!(got, Err(quinn::ConnectionError::TimedOut)) {
+                h.store(true, Ordering::Relaxed);
+            }
+        }
+        let conn = got.map_err(|e| handshake_error(e, "dial handshake"))?;
         handshook(path, true);
         let (conn, send, recv, dialer) = auth_conn(context, conn, tkey, true).await?;
         Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
     let mut futs: Vec<Attempt<'_>> = Vec::new();
+    // The dial of the peer's claimed public address, and whether it heard
+    // anything back (see `no_answer`).
+    let mut claimed_heard: Option<Arc<AtomicBool>> = None;
+    let race_started = std::time::Instant::now();
     if blocked {
         // The black hole (see the test block above).
         futs.push(Box::pin(std::future::pending()));
@@ -2647,13 +2685,13 @@ pub async fn race_connect_legs(
         // new selection rule.
         match inbound {
             Some(expect) => {
-                expect.set_peer_ips(peer_ips_of(&peer_cands, peer_claimed));
+                expect.expect_peer(&my_uid, &peer_uid);
                 futs.push(Box::pin(accept_listened(context, expect, endpoint.clone(), route, handshook.clone())));
             }
             None => {
                 let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
                     Arc::new(move |_| (RacePath::Direct, route));
-                futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, direct, None, handshook.clone())));
+                futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey.clone(), direct, None, handshook.clone())));
             }
         }
         // Dialer side: one future per candidate, auth as dialer.
@@ -2665,9 +2703,15 @@ pub async fn race_connect_legs(
             // claim (after a successful parse), so a claim that was never in the
             // dial set - or that does not even parse - can never be named by the
             // fallback. The fact and the sentence are tied to the same address.
-            if dials_claimed(peer_claimed, &cand) {
-                server_public_dialed.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            //
+            // Dialing is not yet "never answered": the flag is set at the end
+            // of the race, only if this dial heard nothing back for long
+            // enough (`no_answer`).
+            let heard = dials_claimed(peer_claimed, &cand).then(|| {
+                let h = Arc::new(AtomicBool::new(false));
+                claimed_heard = Some(h.clone());
+                h
+            });
             futs.push(Box::pin(dial_one(
                 context,
                 endpoint.clone(),
@@ -2675,9 +2719,10 @@ pub async fn race_connect_legs(
                 addr,
                 RacePath::Direct,
                 route,
-                tkey,
+                tkey.clone(),
                 None,
                 handshook.clone(),
+                heard,
             )));
         }
     }
@@ -2689,6 +2734,7 @@ pub async fn race_connect_legs(
     for leg in legs {
         let handshook = handshook.clone();
         let shared_ep = endpoint.clone();
+        let tkey = tkey.clone();
         streams.push(Box::pin(
             stream::once(leg.ready)
                 .map(move |ready| {
@@ -2702,7 +2748,7 @@ pub async fn race_connect_legs(
                                 context,
                                 ep.clone(),
                                 shared,
-                                tkey,
+                                tkey.clone(),
                                 r.inbound.clone(),
                                 relay.clone(),
                                 handshook.clone(),
@@ -2716,9 +2762,10 @@ pub async fn race_connect_legs(
                                 addr,
                                 path,
                                 label,
-                                tkey,
+                                tkey.clone(),
                                 relay.clone(),
                                 handshook.clone(),
+                                None,
                             )));
                         }
                     }
@@ -2760,12 +2807,20 @@ pub async fn race_connect_legs(
     let winner = match tokio::time::timeout(DIRECT_ANSWERED_BUDGET + std::time::Duration::from_secs(1), race).await {
         Ok(Some(w)) => w,
         _ => {
+            if no_answer(claimed_heard.as_deref(), race_started.elapsed(), None) {
+                server_public_dialed.store(true, Ordering::Relaxed);
+            }
             if owned {
                 endpoint.close(0u32.into(), b"direct-timeout");
             }
             return None;
         }
     };
+    if winner.path.relayed()
+        && no_answer(claimed_heard.as_deref(), race_started.elapsed(), Some(winner.conn.rtt()))
+    {
+        server_public_dialed.store(true, Ordering::Relaxed);
+    }
     if !winner.shared && owned {
         // Another leg won: the shared endpoint lost, as on a timeout.
         endpoint.close(0u32.into(), b"direct-timeout");
@@ -3029,12 +3084,14 @@ mod frozen_protocol_literals {
     fn direct_transport_domains_are_frozen() {
         use sha2::{Digest, Sha256};
         for (name, bytes, digest) in [
-            // `filament-direct/3`: a stream per lane (control, interactive,
-            // background, bulk); builds of `filament-direct/2` (one data
-            // lane) are refused at the handshake, no compatibility
-            // (2026-12-26, owner decision; `/1` retired 2026-12-24).
+            // `filament-direct/4`: a signaled race's auth tags are bound to
+            // the two devices' uids (`handshake::LinkIds`), so one listener
+            // port serves every attempt and a sibling's dial under the shared
+            // fleet secret never verifies as another's (2027-01-01).
+            // `filament-direct/3` (unbound tags) is refused at the
+            // handshake, no compatibility, as for `/2` (2026-12-26) and `/1`.
             ("ALPN", super::ALPN,
-             "2860a47fa77c46867524e66f47f5ba1dc85ec63da5df002b307d81d5cdc30774"),
+             "a57b7e4b052113b5e7502b05abcb104d12381dcfd77fa15e08dadd80e454c7d4"),
             ("TRANSPORT_KEY_INFO", super::TRANSPORT_KEY_INFO,
              "8c62d12559ddea5e15363a835dcdea0213f91a0f7c6f3101004c9da5b3e31f31"),
             ("KEYING_MATERIAL_LABEL", super::KEYING_MATERIAL_LABEL,

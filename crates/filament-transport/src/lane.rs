@@ -80,7 +80,7 @@ pub enum Frame<'a> {
 }
 
 /// The one decision of which lane a frame rides. Every direct link carries
-/// lanes beside its control stream: the direct protocol (`filament-direct/3`)
+/// lanes beside its control stream: the direct protocol (`filament-direct/4`)
 /// has no one-stream mode, and a build of an older protocol is refused at the
 /// handshake (`direct::version_refusal`), never linked. A message that ends a stream (its close, an exec's
 /// exit, a file's end) follows that stream's data on the lane the data went

@@ -108,7 +108,7 @@ pub fn version_refusal(e: &quinn::ConnectionError) -> bool {
 
 /// What a peer of another direct link protocol is told it was refused for.
 pub const VERSION_REFUSAL_LINE: &str = "the other device runs another version of the direct link protocol \
-     (this one runs filament-direct/3); update both devices";
+     (this one runs filament-direct/4); update both devices";
 
 /// Why a failed QUIC handshake was a refusal, as (gate marker, the sentence
 /// said to the person), or None when it was not one. The one decision
@@ -354,16 +354,23 @@ pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
 ///
 /// In a daemon (its context runs a direct listener, `direct::listener`) the
 /// endpoint is the listener's: every attempt dials from the one fixed port
-/// and advertises it, and `secret` claims the inbound connection its peer
-/// makes there. Elsewhere (a one-shot command) the attempt binds its own.
-pub fn bind_endpoint_with_context(context: &crate::TransportContext, secret: &str) -> Result<AttemptEndpoint> {
+/// and advertises it, and the attempt claims the inbound connection its peer
+/// makes there: under `secret`, from device `peer` to this device `me`
+/// (uids; `peer` may be named when the race starts). Elsewhere (a one-shot
+/// command) the attempt binds its own.
+pub fn bind_endpoint_with_context(
+    context: &crate::TransportContext,
+    secret: &str,
+    me: &str,
+    peer: Option<&str>,
+) -> Result<AttemptEndpoint> {
     #[cfg(feature = "sim")]
     if let Some(backend) = context.direct_backend() {
         let port = backend.bind_port()?;
         return Ok(AttemptEndpoint { endpoint: BoundEndpoint::Sim { port }, port, inbound: None });
     }
-    let (ep, port, inbound) = match context.direct_listener() {
-        Some(l) => (l.endpoint().clone(), l.port().port, Some(l.expect(secret))),
+    let (ep, port, inbound) = match super::listener::live(context) {
+        Some(l) => (l.endpoint().clone(), l.port().port, Some(l.expect(secret, me, peer))),
         None => {
             let (ep, port) = bind_endpoint()?;
             (ep, port, None)
@@ -538,6 +545,43 @@ pub(crate) fn auth_tag(tkey: &[u8; 32], km: &[u8; 32], who: &str) -> [u8; 32] {
     hmac_sha256_raw(tkey, &msg)
 }
 
+/// Who a signaled direct link is between, as both ends name each other: the
+/// dialer's install uid and the acceptor's. Each end knows both (its own, and
+/// the peer's from the roster the role election already reads), so the tags
+/// of a race bind the connection to that pair of devices: a dial from a
+/// sibling that holds the same secret (the fleet secret) never verifies as
+/// another sibling's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinkIds<'a> {
+    pub dialer: &'a str,
+    pub acceptor: &'a str,
+}
+
+/// [`auth_tag`] bound to the two devices of the link: HMAC(transport_key,
+/// keying_material || "|" || who || "|" || len16(dialer) || dialer ||
+/// len16(acceptor) || acceptor). Pure.
+pub(crate) fn auth_tag_bound(tkey: &[u8; 32], km: &[u8; 32], who: &str, ids: LinkIds<'_>) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(32 + 16 + ids.dialer.len() + ids.acceptor.len() + 5);
+    msg.extend_from_slice(km);
+    msg.push(b'|');
+    msg.extend_from_slice(who.as_bytes());
+    msg.push(b'|');
+    for id in [ids.dialer, ids.acceptor] {
+        let len = u16::try_from(id.len()).unwrap_or(u16::MAX);
+        msg.extend_from_slice(&len.to_be_bytes());
+        msg.extend_from_slice(&id.as_bytes()[..usize::from(len)]);
+    }
+    hmac_sha256_raw(tkey, &msg)
+}
+
+/// The tag `who` sends: bound to the link's devices when `ids` names them.
+fn tag_for(tkey: &[u8; 32], km: &[u8; 32], who: &str, ids: Option<LinkIds<'_>>) -> [u8; 32] {
+    match ids {
+        Some(ids) => auth_tag_bound(tkey, km, who, ids),
+        None => auth_tag(tkey, km, who),
+    }
+}
+
 /// Run the mutual confirm-MAC over a fresh bidirectional QUIC stream BEFORE any
 /// transfer byte. Both sides SEND their tag and VERIFY the peer's; mismatch ⇒
 /// reject. `is_dialer` only decides the two direction tags (so dialer-tag and
@@ -548,10 +592,21 @@ pub(crate) async fn authenticate(
     tkey: &[u8; 32],
     is_dialer: bool,
 ) -> Result<(SendStream, RecvStream)> {
+    authenticate_bound(conn, tkey, is_dialer, None).await
+}
+
+/// [`authenticate`], with the tags bound to the link's two devices when
+/// `ids` names them (every signaled direct race does, `LinkIds`).
+pub(crate) async fn authenticate_bound(
+    conn: &quinn::Connection,
+    tkey: &[u8; 32],
+    is_dialer: bool,
+    ids: Option<LinkIds<'_>>,
+) -> Result<(SendStream, RecvStream)> {
     let km = keying_material(conn)?;
     let (my_who, their_who) = if is_dialer { ("dialer", "acceptor") } else { ("acceptor", "dialer") };
-    let my_tag = auth_tag(tkey, &km, my_who);
-    let their_expected = auth_tag(tkey, &km, their_who);
+    let my_tag = tag_for(tkey, &km, my_who, ids);
+    let their_expected = tag_for(tkey, &km, their_who, ids);
 
     // Dialer opens the auth stream; acceptor accepts it. Deterministic so the
     // two sides never both wait.

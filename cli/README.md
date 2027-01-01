@@ -124,7 +124,7 @@ tunlion set telemetry off
 Every direct connection of a device uses one UDP port, 47822 by default
 (setting `direct-port`, `auto` or 1-65535; the daemon picks it up when it
 restarts). On a host that drops incoming traffic, open that port for UDP,
-for example `sudo ufw allow 47822/udp`, or devices reach it only through the
+on Linux with ufw `sudo ufw allow 47822/udp`, or devices reach it only through the
 relay. If another program holds the port, the daemon uses a random one
 instead and `tunlion doctor` says so.
 

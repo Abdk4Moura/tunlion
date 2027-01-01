@@ -411,7 +411,7 @@ fleet verification until both ends upgrade; direct-QUIC links are unaffected.
 ### Link protocol version
 
 Two builds link only when they run the same link protocol, on every path:
-direct QUIC (ALPN `filament-direct/2`, one value offered and accepted) and
+direct QUIC (ALPN `filament-direct/4`, one value offered and accepted) and
 WebRTC (the channel key exchange, `filament_pair::channel::VERSION` 2, one
 value accepted). There is no compatibility mode (owner decision 2026-12-24:
 the fleet is migrated, not mixed). A peer of another version is refused at the
@@ -432,6 +432,17 @@ pairing key exchange; update both devices, then pair again".
 Direct QUIC is an authenticated transport, not discovery or trust bootstrap.
 Its key is derived from the mutually remembered pair secret. The signaling relay
 may carry direct candidates, but it never supplies that secret.
+
+A signaled race's tags (`filament-direct/4`) are bound to the two devices:
+the dialer writes `HMAC(tkey, km || "|dialer|" || len16(d) || d || len16(a)
+|| a)` and the acceptor answers with the same over `"|acceptor|"`, where `d`
+is the dialer's install uid and `a` the acceptor's, each end naming itself
+and the peer as the role election does. A daemon receives every direct dial
+on one UDP port (`direct-port`, 47822 by default) and hands a connection to
+the attempt whose key and pair of uids produced the tag, so a sibling's dial
+under the shared fleet secret never lands on another sibling's attempt. The
+transport-offer may carry `"port_fixed": true` when its candidates' port is
+that fixed port (not a fallback); receivers ignore it otherwise.
 
 - An unknown peer, including a one-time code pairing, has no shared secret before
   the connection. WebRTC therefore carries the PAKE ceremony and its DTLS-bound
@@ -720,7 +731,7 @@ them). What a client must honour on the link and on the network:
   the `b=` TXT string of `_tunlion._udp.local`. They carry no name, key or
   stable id. A recognized beacon is an address hint only.
 - **The lan listener** (UDP 47821 by default) is the direct-QUIC endpoint of
-  `direct.rs` (ALPN `filament-direct/2` only; exporter MAC over the pair
+  `direct.rs` (ALPN `filament-direct/4` only; exporter MAC over the pair
   secret). On a primary link, data frames and the control frame that ends a
   stream ride a second, lower-priority unidirectional stream. There is no
   one-stream mode: a build of `filament-direct/1` offers no ALPN in common and
