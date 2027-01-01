@@ -174,8 +174,9 @@ impl ExecProcess for Exec {
 /// A real pseudoterminal pair, the master side first.
 fn openpty(cols: u16, rows: u16) -> (OwnedFd, OwnedFd) {
     let (mut m, mut s) = (0, 0);
-    let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
-    let rc = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
+    let mut ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    // `&mut` and `null_mut` fit both signatures (Linux takes `*const`, macOS `*mut`).
+    let rc = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
     assert_eq!(rc, 0, "openpty");
     unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
 }
@@ -246,7 +247,7 @@ impl SshHost for Ssh {
         let tty = Arc::new(Tty { master: Arc::new(master), child: std::sync::Mutex::new(child) });
         Ok(Terminal { output: Box::new(output), input: Box::new(input), control: Box::new(tty) })
     }
-    fn sftp_server(&self) -> Option<PathBuf> {
+    fn sftp_server_blocking(&self) -> Option<PathBuf> {
         ["/usr/lib/openssh/sftp-server", "/usr/libexec/openssh/sftp-server", "/usr/libexec/sftp-server"]
             .iter()
             .map(PathBuf::from)

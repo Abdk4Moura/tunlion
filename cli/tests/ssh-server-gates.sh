@@ -23,6 +23,13 @@
 #   L  latency   warm p50/p95 of `ssh true` against `tunlion exec true` (the
 #                native shell path over the same warm link), printed; the gate
 #                holds ssh within 100 ms of exec at p50
+#   C  cold      COLD_N times: restart the peer's daemon and time its first
+#                `ssh true` and, after another restart, its first `tunlion
+#                exec true` (link setup included); printed
+#
+# VARIANT=relayed (coturn, and a `--features test-hooks` binary): every link
+# rides the TURN relay (direct, hole punching and LAN off), so the same gates
+# and timings run relayed.
 #
 # Nothing here is safe against a host you keep.
 set -uo pipefail
@@ -129,9 +136,26 @@ ip netns exec "$NS" ip addr add 10.234.0.2/24 dev tlss1
 ip netns exec "$NS" ip link set tlss1 up
 ip netns exec "$NS" ip link set lo up
 
-H() { env TUNLION_CONFIG_DIR="$HOST_CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
-HS() { env TUNLION_CONFIG_DIR="$HOST_CFG" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
-P() { ip netns exec "$NS" env TUNLION_CONFIG_DIR="$PEER_CFG" HOME="$WORK" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
+VARIANT=${VARIANT:-direct}
+LINK_ENV=()
+if [ "$VARIANT" = relayed ]; then
+  command -v turnserver >/dev/null || fail "VARIANT=relayed needs coturn (turnserver)"
+  TURN_PORT=3479; TURN_USER=tlrelay
+  TURN_PASS="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  turnserver -n --log-file=stdout --simple-log -v \
+    --listening-ip=10.234.0.1 --relay-ip=10.234.0.1 --listening-port="$TURN_PORT" \
+    --min-port=49200 --max-port=49400 --realm=tunlion.test --lt-cred-mech --no-tls --no-dtls \
+    --allow-loopback-peers --user="$TURN_USER:$TURN_PASS" --no-cli \
+    --pidfile="$WORK/turnserver.pid" --userdb="$WORK/turndb" >"$WORK/coturn.log" 2>&1 &
+  PIDS+=($!)
+  wait_log "$WORK/coturn.log" 1 "UDP listener opened on: 10\.234\.0\.1:$TURN_PORT" 20 || die "coturn did not listen: $(tail -5 "$WORK/coturn.log")"
+  export FIL_ICE_SERVERS="[{\"urls\":\"stun:10.234.0.1:$TURN_PORT\"},{\"urls\":\"turn:10.234.0.1:$TURN_PORT?transport=udp\",\"username\":\"$TURN_USER\",\"credential\":\"$TURN_PASS\"}]"
+  LINK_ENV=(TUNLION_TEST_WEBRTC_RELAY_ONLY=1 TUNLION_TEST_NO_DIRECT=1 TUNLION_DIRECT_TEST_BLOCK=1 TUNLION_HOLEPUNCH=0 TUNLION_TRANSPORTS=direct,relay)
+fi
+log "variant: $VARIANT"
+H() { env "${LINK_ENV[@]}" TUNLION_CONFIG_DIR="$HOST_CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
+HS() { env "${LINK_ENV[@]}" TUNLION_CONFIG_DIR="$HOST_CFG" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
+P() { ip netns exec "$NS" env "${LINK_ENV[@]}" TUNLION_CONFIG_DIR="$PEER_CFG" HOME="$WORK" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
 H set server "$URL" >>"$EV/setup.log" 2>&1 || die "owner set server"
 H setup --posture files --primary-device --name owner --phrase-out "$WORK/phrase.txt" --yes >>"$EV/setup.log" 2>&1 || die "owner setup"
 H set l3-mode kernel >>"$EV/setup.log" 2>&1 || die "owner l3-mode"
@@ -319,11 +343,37 @@ done
 pct() { sort -n "$1" | awk -v p="$2" '{a[NR]=$1} END {i=int((NR*p+99)/100); if(i<1)i=1; print a[i]}'; }
 S50=$(pct "$EV/lat-ssh.txt" 50); S95=$(pct "$EV/lat-ssh.txt" 95)
 E50=$(pct "$EV/lat-exec.txt" 50); E95=$(pct "$EV/lat-exec.txt" 95)
-log "latency warm direct (ms, n=$N): ssh p50=$S50 p95=$S95; tunlion exec p50=$E50 p95=$E95"
+log "latency warm $VARIANT (ms, n=$N): ssh p50=$S50 p95=$S95; tunlion exec p50=$E50 p95=$E95"
 if [ $((S50 - E50)) -le 100 ]; then
   rec ssh-L-latency PASS "ssh p50 $S50 ms p95 $S95 ms vs exec p50 $E50 ms p95 $E95 ms"
 else
   rec ssh-L-latency FAIL "ssh p50 $S50 ms p95 $S95 ms vs exec p50 $E50 ms p95 $E95 ms"
+fi
+
+# C: cold, the first connection after the peer's daemon starts.
+COLD_N=${COLD_N:-5}
+: > "$EV/cold-ssh.txt"; : > "$EV/cold-exec.txt"
+restart_peer() {
+  P down --yes >>"$EV/setup.log" 2>&1 || true
+  local from=$(( $(wc -l < "$PEER_LOG") + 1 ))
+  P up --dir "$PEER_DROP" >>"$PEER_LOG" 2>&1 </dev/null &
+  PIDS+=($!)
+  wait_log "$PEER_LOG" "$from" 'L3 route to' 90 || die "peer never routed to the owner after a restart: $(tail -20 "$PEER_LOG")"
+}
+for _ in $(seq "$COLD_N"); do
+  restart_peer
+  t0=$(date +%s%N); PS "root@$OWNER_V6" true </dev/null >/dev/null 2>>"$EV/cold-ssh.err"; rc=$?; t1=$(date +%s%N)
+  echo "$(( (t1 - t0) / 1000000 )) rc=$rc" >> "$EV/cold-ssh.txt"
+  restart_peer
+  t0=$(date +%s%N); P --server "$URL" exec owner -- true </dev/null >/dev/null 2>>"$EV/cold-exec.err"; rc=$?; t1=$(date +%s%N)
+  echo "$(( (t1 - t0) / 1000000 )) rc=$rc" >> "$EV/cold-exec.txt"
+done
+cut -d' ' -f1 "$EV/cold-ssh.txt" > "$EV/cold-ssh.ms"; cut -d' ' -f1 "$EV/cold-exec.txt" > "$EV/cold-exec.ms"
+log "latency cold $VARIANT (ms, n=$COLD_N, from the peer daemon's route): ssh p50=$(pct "$EV/cold-ssh.ms" 50) p95=$(pct "$EV/cold-ssh.ms" 95); tunlion exec p50=$(pct "$EV/cold-exec.ms" 50) p95=$(pct "$EV/cold-exec.ms" 95)"
+if grep -qv ' rc=0$' "$EV/cold-ssh.txt" "$EV/cold-exec.txt"; then
+  rec ssh-C-cold FAIL "a cold run failed: $(cat "$EV/cold-ssh.txt" "$EV/cold-exec.txt" | tr '\n' ' ')"
+else
+  rec ssh-C-cold PASS "every cold ssh and exec ran"
 fi
 
 log "results: $(( $(grep -c ' PASS ' "$EV/results.txt") )) pass, $FAILS fail"

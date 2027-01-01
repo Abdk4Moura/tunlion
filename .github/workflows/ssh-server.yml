@@ -4,7 +4,8 @@
 #   linux    the OpenSSH end-to-end tests (two overlays in one process, a real
 #            ssh/scp/sftp/rsync client), then cli/tests/ssh-server-gates.sh:
 #            two real daemons with kernel overlays (root, a network namespace)
-#            and the latency of ssh against the native shell path.
+#            and the latency of ssh against the native shell path, warm and
+#            cold; linux-relayed runs the same over a TURN relay.
 #   macos    the same OpenSSH end-to-end tests with macOS's client and
 #            sftp-server, and the account switch macOS has (su, no runuser)
 #            run for real as root: a login shell and an argv-exact command.
@@ -72,6 +73,40 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ssh-server-linux-${{ github.run_id }}
+          path: ssh-server-evidence
+          if-no-files-found: warn
+          retention-days: 14
+
+  linux-relayed:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: OpenSSH client, sftp-server, rsync, coturn
+        run: sudo apt-get install -y --no-install-recommends openssh-client openssh-sftp-server rsync coturn
+      - name: Build the CLI (debug, test hooks for a relay-only link)
+        run: cargo build --locked -p tunlion --bin tunlion --features test-hooks
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - name: Put systemd-resolved in the name-service path
+        run: |
+          sudo systemctl start systemd-resolved
+          if ! grep -Eq '^hosts:.*[[:space:]]resolve([[:space:]]|$)' /etc/nsswitch.conf; then
+            sudo sed -i -E 's/^hosts:[[:space:]]*/hosts: resolve [!UNAVAIL=return] /' /etc/nsswitch.conf
+          fi
+          sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+      - name: Two real daemons over a TURN relay, a plain OpenSSH client
+        run: sudo env "PATH=$PATH" VARIANT=relayed "TUNLION_TEST_VENV=$(command -v python3)" bash cli/tests/ssh-server-gates.sh "$PWD/target/debug/tunlion" "$PWD/backend" "$PWD/ssh-server-evidence"
+      - name: Evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-server-linux-relayed-${{ github.run_id }}
           path: ssh-server-evidence
           if-no-files-found: warn
           retention-days: 14
