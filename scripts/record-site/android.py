@@ -689,7 +689,7 @@ def publish(c):
 
 
 def entry(c, f, what, theme, s):
-    return {"file": f, "what": WHAT[what], "page": PAGES[what], "device": "Android emulator (android-34 google_apis "
+    return {"file": f, "what": WHAT[what], "page": "; ".join(PAGES[what]), "device": "Android emulator (android-34 google_apis "
             "x86_64, Pixel 6 profile, 1080x2400 @ 420 dpi), debug APK", "commit": c.sha,
             "command": s["command"], "redactions": s["redactions"] + ["status bar: SystemUI demo mode (09:41, full "
             "battery and Wi-Fi, no notifications)"], "theme": theme,
