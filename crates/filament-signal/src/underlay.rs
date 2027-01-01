@@ -160,6 +160,19 @@ pub fn set_physical_interface(index: Option<u32>) {
     let _ = index;
 }
 
+/// How many live underlay sockets are registered, and how many the last
+/// interface change bound (macOS; none elsewhere), for diagnostics.
+pub fn registered() -> (usize, usize) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        (apple::sockets().0.fds.len(), apple::APPLIED.load(std::sync::atomic::Ordering::Relaxed) as usize)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        (0, 0)
+    }
+}
+
 /// The interface underlay sockets are bound to now, if any.
 pub fn physical_interface() -> Option<u32> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -208,15 +221,20 @@ mod apple {
 
     /// Bind (or unbind, `None`) one descriptor; the family the socket is not
     /// refuses its option, harmlessly.
-    fn apply(fd: RawFd, index: Option<u32>) {
+    /// True when either family took it.
+    fn apply(fd: RawFd, index: Option<u32>) -> bool {
         // The descriptor is live: its token is registered, and a token drops
         // before its socket closes.
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
         let s = socket2::SockRef::from(&fd);
         let i = index.and_then(std::num::NonZeroU32::new);
-        let _ = s.bind_device_by_index_v4(i);
-        let _ = s.bind_device_by_index_v6(i);
+        let v4 = s.bind_device_by_index_v4(i).is_ok();
+        let v6 = s.bind_device_by_index_v6(i).is_ok();
+        v4 || v6
     }
+
+    /// Sockets the last [`set`] bound (for the daemon's diagnostics).
+    pub(super) static APPLIED: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn register(fd: RawFd) -> u64 {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -234,9 +252,8 @@ mod apple {
             return;
         }
         r.bound = index;
-        for fd in r.fds.values() {
-            apply(*fd, index);
-        }
+        let ok = r.fds.values().filter(|fd| apply(**fd, index)).count();
+        APPLIED.store(ok as u64, Ordering::Relaxed);
     }
 
     pub(super) fn current() -> Option<u32> {
