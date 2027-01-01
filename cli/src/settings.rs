@@ -367,18 +367,22 @@ pub fn registry() -> &'static [Setting] {
             daemon: true,
             help: "Interfaces where local discovery stays silent (no beacons, no probes, no replies): interface names or CIDRs, e.g. eth1,10.20.0.0/16. Remembered addresses of paired devices are still dialed.",
         },
-        // Privacy. Telemetry is opt-in: setup asks once (default no) and
-        // nothing leaves the machine until it is on (diag::beacon_allowed).
+        // Privacy. Telemetry is on unless turned off, like the Google STUN
+        // default (owner decision 2027-01-01). This `default` is the one
+        // place that decides it: setup's question (`default_on`), the daemon
+        // (diag::telemetry_opted_in), `get`, doctor and the desktop app's
+        // Settings all read it. Nothing leaves the machine while it is off
+        // (diag::beacon_allowed).
         Setting {
             key: "telemetry",
             aliases: &[],
             store: "telemetry",
             kind: Kind::Bool,
-            default: "off",
+            default: "on",
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: false,
-            help: "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. Off unless you turn it on.",
+            help: "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. On unless you turn it off.",
         },
         // The STUN servers asked to find direct paths. The owner's list is the
         // only source: the signaling server's advertised STUN is ignored
@@ -902,11 +906,19 @@ fn full_value(s: &Setting, peer: Option<&str>, raw: &str) -> Result<String> {
 
 // ------------------------------------------------------- setup's questions --
 
-/// Setup's telemetry question. Default no.
+/// Setup's telemetry question. Its default is the setting's (`default_on`),
+/// so the bracket says [Y/n]; a test holds the two together.
 pub(crate) const TELEMETRY_PROMPT: &str =
-    "  Send connection diagnostics to help fix failures? Timings and failure reasons only, no names or contents. [y/N] ";
+    "  Send connection diagnostics to help fix failures? Timings and failure reasons only, no names or contents. [Y/n] ";
 /// Setup's STUN question. Default yes.
 pub(crate) const STUN_PROMPT: &str = "  Use Google's public STUN server (stun.l.google.com) to find direct paths? Google sees this device's public IP when it connects. [Y/n] ";
+
+/// Whether a bool setting is on when it was never set: its registry
+/// default, read, never restated. Setup's yes/no default for a bool
+/// setting comes from here.
+pub(crate) fn default_on(key: &str) -> bool {
+    find(key).is_some_and(|s| truthy(&effective_default(s)))
+}
 
 /// A yes/no answer: empty or anything unrecognised takes the default. Pure.
 pub(crate) fn yes_no_answer(answer: &str, default_yes: bool) -> bool {
@@ -928,7 +940,7 @@ pub(crate) fn privacy_values(telemetry: bool, google_stun: bool) -> [(&'static s
 
 /// Setup's two privacy questions, each asked once: a setting already in the
 /// config file is the earlier answer and is not asked again. Without a
-/// terminal nothing is asked and the defaults stand (telemetry off, Google
+/// terminal nothing is asked and the defaults stand (telemetry on, Google
 /// STUN on).
 pub(crate) fn ask_privacy_once(interactive: bool) -> Result<()> {
     if !interactive {
@@ -938,10 +950,10 @@ pub(crate) fn ask_privacy_once(interactive: bool) -> Result<()> {
     let telemetry = if asked("telemetry") {
         None
     } else {
-        Some(yes_no_answer(&crate::prompt_line(TELEMETRY_PROMPT).unwrap_or_default(), false))
+        Some(yes_no_answer(&crate::prompt_line(TELEMETRY_PROMPT).unwrap_or_default(), default_on("telemetry")))
     };
     let stun = if asked("stun") { None } else { Some(yes_no_answer(&crate::prompt_line(STUN_PROMPT).unwrap_or_default(), true)) };
-    let [t, g] = privacy_values(telemetry.unwrap_or(false), stun.unwrap_or(true));
+    let [t, g] = privacy_values(telemetry.unwrap_or_else(|| default_on("telemetry")), stun.unwrap_or(true));
     if telemetry.is_some() {
         set(t.0, t.1, None)?;
     }
@@ -1938,17 +1950,17 @@ mod tests {
 
 
     #[test]
-    fn setup_answers_default_to_no_telemetry_and_google_stun() {
+    fn setup_answers_default_to_telemetry_and_google_stun() {
         assert!(!yes_no_answer("", false) && yes_no_answer("", true));
         assert!(yes_no_answer("Y", false) && !yes_no_answer("no", true));
         assert_eq!(privacy_values(false, true), [("telemetry", "off"), ("stun", "stun:stun.l.google.com:19302")]);
         assert_eq!(privacy_values(true, false), [("telemetry", "on"), ("stun", "none")]);
-        assert!(TELEMETRY_PROMPT.ends_with("[y/N] ") && STUN_PROMPT.ends_with("[Y/n] "));
+        assert!(TELEMETRY_PROMPT.ends_with("[Y/n] ") && STUN_PROMPT.ends_with("[Y/n] "));
         with_tmp_cfg(|| {
             // No terminal: nothing asked, nothing written, defaults stand.
             ask_privacy_once(false).unwrap();
             assert!(global_get("telemetry").is_none() && global_get("stun").is_none());
-            assert!(!get_bool("telemetry", None));
+            assert!(get_bool("telemetry", None), "a non-interactive setup leaves diagnostics on");
             // A "no" to Google is stored as the empty list and reads as no STUN.
             for (k, v) in privacy_values(false, false) {
                 set(k, v, None).unwrap();
@@ -1957,10 +1969,31 @@ mod tests {
         });
     }
 
+    /// GUARD (owner decision 2027-01-01): connection diagnostics are on by
+    /// default, like the Google STUN server. Fails if the registry default
+    /// flips back to off, or if setup's question or an unset config stops
+    /// following it. tunlion-source-guards' one_decision_guard fails if a
+    /// second place names the key to decide it again.
     #[test]
-    fn telemetry_is_off_and_stun_is_google_by_default() {
+    fn diagnostics_are_on_by_default() {
+        assert_eq!(find("telemetry").unwrap().default, "on", "diagnostics are on unless turned off");
+        assert!(default_on("telemetry"));
+        assert!(TELEMETRY_PROMPT.ends_with("[Y/n] "), "setup's bracket shows the setting's default");
+        assert!(yes_no_answer("", default_on("telemetry")), "Enter at setup keeps diagnostics on");
         with_tmp_cfg(|| {
-            assert!(!get_bool("telemetry", None), "telemetry is opt-in");
+            ask_privacy_once(false).unwrap();
+            let (value, origin) = resolve(find("telemetry").unwrap(), None);
+            assert!(value == "on" && matches!(origin, Origin::Default), "get and the desktop's Settings read on: {value}");
+            assert!(crate::diag::telemetry_opted_in(), "the daemon reads on");
+            set("telemetry", "off", None).unwrap();
+            assert!(!crate::diag::telemetry_opted_in(), "off still turns it off");
+        });
+    }
+
+    #[test]
+    fn telemetry_is_on_and_stun_is_google_by_default() {
+        with_tmp_cfg(|| {
+            assert!(get_bool("telemetry", None), "telemetry is on unless turned off");
             assert_eq!(resolve(find("stun").unwrap(), None).0, "stun:stun.l.google.com:19302");
             assert_eq!(get_str("stun", None).as_deref(), Some(filament_transport::net::DEFAULT_STUN));
         });

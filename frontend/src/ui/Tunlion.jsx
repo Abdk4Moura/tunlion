@@ -806,7 +806,7 @@ function DeviceNameField({ name, onRename, T, narrow }) {
   )
 }
 
-// Opt-in connection diagnostics, off by default. Same wording as the CLI's
+// Connection diagnostics, on unless turned off. Same wording as the CLI's
 // setup prompt; the decision itself is telemetryEnabled() in lib/tel.js.
 function TelemetryToggle({ T }) {
   const [on, setOn] = useState(() => telemetryEnabled())

@@ -15,9 +15,9 @@
 //       future `tunlion doctor` can replay,
 //   (b) a fire-and-forget POST to {server}/api/telemetry (the same endpoint the
 //       browser beacons to), so a live device's stalls surface in the backend
-//       `TEL web:<ev>` log without the user having to ship a file. OPT-IN: sent
-//       only when the owner turned `telemetry` on (setup asks once, default
-//       no); `beacon_allowed` is the one decision.
+//       `TEL web:<ev>` log without the user having to ship a file. Sent only
+//       while the owner's `telemetry` setting is on (on unless turned off;
+//       setup asks once, default yes); `beacon_allowed` is the one decision.
 //
 // PRIVACY: lifecycle only. NEVER a file name, file contents, a secret, or a
 // petname. The peer is a SHORT HASH (channel_of of the pair secret, or a
@@ -337,7 +337,8 @@ pub(crate) fn beacon_allowed(span_beacons: bool, opted_in: bool) -> bool {
     span_beacons && opted_in
 }
 
-/// The owner's `telemetry` setting (default off).
+/// The owner's `telemetry` setting (on unless turned off; the default is
+/// the settings registry's, never restated here).
 pub(crate) fn telemetry_opted_in() -> bool {
     crate::settings::get_bool("telemetry", None)
 }
@@ -574,9 +575,10 @@ mod tests {
         assert!(beacon_allowed(true, true));
     }
 
-    /// GUARD: a full connect span against a listening "server" posts NOTHING
-    /// while telemetry is unset or off, and the same span does post once it is
-    /// on (so the listener would have seen an off-switch leak).
+    /// GUARD: a full connect span against a listening "server" posts while
+    /// telemetry is unset (the default is on), posts NOTHING once it is off,
+    /// and posts again once it is back on (so the listener would have seen
+    /// an off-switch leak).
     #[test]
     fn nothing_is_posted_while_telemetry_is_off() {
         let _cfg = crate::tests::scratch_config_dir("telemetry-guard");
@@ -612,13 +614,14 @@ mod tests {
         let posted = || hits.load(std::sync::atomic::Ordering::SeqCst);
 
         span(&rt);
-        assert_eq!(posted(), 0, "telemetry unset (the default) must post nothing");
+        let by_default = posted();
+        assert!(by_default > 0, "telemetry unset (the default is on): the span posts");
         crate::settings::set("telemetry", "off", None).unwrap();
         span(&rt);
-        assert_eq!(posted(), 0, "telemetry off must post nothing");
+        assert_eq!(posted(), by_default, "telemetry off must post nothing");
         crate::settings::set("telemetry", "on", None).unwrap();
         span(&rt);
-        assert!(posted() > 0, "opted in: the same span posts (the guard can see a post)");
+        assert!(posted() > by_default, "back on: the same span posts again");
     }
 
     #[test]

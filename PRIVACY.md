@@ -20,13 +20,13 @@ We run two kinds of server. You can replace both with your own (see Self-hosting
 - **Presence channels.** These are one-way hashes derived from secrets your devices share. The server can tell that two connections belong together, but it cannot turn a hash back into a key.
 - **Connection setup messages** (WebRTC SDP and ICE candidates, and the direct-connection candidate list). These include your devices' local and public IP addresses and ports. They pass through the server unencrypted. They are not secret, and they cannot be used to read or hijack your traffic, because every link is authenticated end to end afterwards.
 - **Pairing codes.** Only the numeric part of a code such as `clever-lynx-63` reaches the server. The words are the password and never leave your device.
-- **Connection diagnostics, only if you opt in.** The CLI and desktop app send nothing here unless you turn it on: setup asks once ("Send connection diagnostics to help fix failures?", default no), and you can change it any time with `tunlion set telemetry on|off` or the desktop app's Settings. When it is on, they send a small diagnostic report each time they set up a shell, forward, mount or similar link. The report contains:
+- **Connection diagnostics, on unless you turn them off.** The CLI and desktop app send them unless you turn them off: setup asks once ("Send connection diagnostics to help fix failures?", default yes), and you can change it any time with `tunlion set telemetry on|off` or the desktop app's Settings. When it is on, they send a small diagnostic report each time they set up a shell, forward, mount or similar link. The report contains:
   - the stage reached and how long each stage took;
   - whether the link is local, direct or relayed;
   - a failure reason if setup failed;
   - a short hash identifying the pairing.
 
-  The browser app works the same way: it sends nothing unless you turn on "Send connection diagnostics" on its Devices screen, and when on it also includes your browser's user-agent string. Neither the app nor the CLI includes file names, file contents, device names or keys. These reports go to whichever server you use.
+  The browser app works the same way: it sends them unless you turn off "Send connection diagnostics" on its Devices screen, and when on it also includes your browser's user-agent string. Neither the app nor the CLI includes file names, file contents, device names or keys. These reports go to whichever server you use.
 
 **STUN servers** tell a device its public address so it can find a direct path. Our servers do not choose them: each device asks the STUN servers in its own list. The list starts with Google's public server (`stun.l.google.com`); setup asks whether to keep it ("Use Google's public STUN server to find direct paths?", default yes), and you can add, remove or empty the list with `tunlion set stun` or in the desktop app's Settings. A STUN server sees your device's public IP address when it is asked. With an empty list, devices still connect, through a relay when no direct path is found. The browser app uses Google's STUN server.
 
@@ -94,7 +94,7 @@ We do not sell or share data with anyone else, and we do not use advertising or 
   - random connection and session ids;
   - room and channel identifiers;
   - pairing code numbers;
-  - the diagnostic reports described above (from devices that opted in, and from the browser app).
+  - the diagnostic reports described above (from devices and browsers with diagnostics on).
 
   They do not contain IP addresses or device names. The logs are size-capped and rotate automatically, which at current traffic means about two weeks.
 - **Relay logs record errors only.** These entries can include client and peer IP addresses. They are size-capped and rotate in about a week.
@@ -111,7 +111,7 @@ We do not sell or share data with anyone else, and we do not use advertising or 
 
 ## Self-hosting
 
-You can avoid our servers entirely. Run the open-source signaling server and relay yourself (`deploy/` in the repository), then point tunlion at it with `--server https://your.server`, the `TUNLION_SERVER` environment variable, or `tunlion set server https://your.server`. Connection diagnostics, if you opted in, then go to your server, not ours.
+You can avoid our servers entirely. Run the open-source signaling server and relay yourself (`deploy/` in the repository), then point tunlion at it with `--server https://your.server`, the `TUNLION_SERVER` environment variable, or `tunlion set server https://your.server`. Connection diagnostics, while on, then go to your server, not ours.
 
 ## Contact
 

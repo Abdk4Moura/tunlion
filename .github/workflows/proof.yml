@@ -96,7 +96,7 @@ jobs:
           node-version: "22"
       - name: Browser device key bytes in the web app match the vectors
         run: node frontend/src/lib/__tests__/deviceKey.test.mjs
-      - name: Browser telemetry is off until the user opts in
+      - name: Browser diagnostics are on until the user turns them off
         run: node frontend/src/lib/__tests__/telOptIn.test.mjs
       - name: Model-check device names (served set, offline memory, verdicts, registration; with mutants and vector drift)
         run: python3 proofs/names_model.py --check

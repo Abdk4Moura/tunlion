@@ -823,15 +823,15 @@
   {
    "choices": [],
    "daemon": false,
-   "default": "off",
+   "default": "on",
    "group": "This device",
-   "help": "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. Off unless you turn it on.",
+   "help": "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. On unless you turn it off.",
    "key": "telemetry",
    "kind": "bool",
    "origin": "default",
    "per_device": false,
    "scope": "global",
-   "value": "off"
+   "value": "on"
   },
   {
    "choices": [],
