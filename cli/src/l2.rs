@@ -537,6 +537,18 @@ pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
     paired || !member_only
 }
 
+/// [`dials_cold`] for the device at `peer`: THE one reading of
+/// how a verb reaches a device when this device's daemon did not carry the
+/// request. A pairing is dialled; a member is reached only over the link the
+/// daemon holds, so the daemon's answer is final. ssh, shell, exec, forward,
+/// nc and mount all ask here (through [`bring_up_to_known`] or directly), and
+/// the link the daemon carries them on is `conn::warm_link_for` on its side
+/// (`crates/tunlion-source-guards/tests/link_decision_guard.rs`).
+pub(crate) fn dials_cold_to(peer: &crate::device_names::DeviceAddr) -> bool {
+    let peer = peer.address_form();
+    dials_cold(crate::device_names::pairing_of(peer).is_some(), crate::device_names::is_key_member_only(peer))
+}
+
 /// Why a device with no pairing here could not be reached: it is reached only
 /// over the link this device's daemon holds with it, and there was none. When
 /// the daemon holds a refusal from THAT device (`refused`, found by
@@ -689,7 +701,7 @@ async fn bring_up_to_known_in_span(
     // No verb cold-dials a member: it has no pairing to dial with and is
     // reached over the link its own daemon holds (`member_stream`). Before the
     // fleet fallback below, which would meet it on the fleet channel.
-    if !dials_cold(pairing.is_some(), crate::device_names::is_key_member_only(peer_name.address_form())) {
+    if !dials_cold_to(peer_name) {
         return Err(key_member_err_now(peer_name).await);
     }
     let (secret, fleet_mode) = match pairing
@@ -2510,7 +2522,7 @@ pub async fn mount_cmd(
 ) -> Result<crate::mount_proto::MountClient> {
     // A member is reached over the link its own daemon holds, by the one
     // member stream every stream verb uses; only a pairing is dialled.
-    if crate::device_names::is_key_member_only(peer.address_form()) {
+    if !dials_cold_to(peer) {
         return mount_member(peer, root).await;
     }
     let (t, rx, guard, _diag) = bring_up_to_known(server, &peer, relay, "mount").await?;

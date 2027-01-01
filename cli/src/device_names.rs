@@ -691,6 +691,12 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
         Resolution::Unique(n) => return Resolution::Unique(addr_of(&n)),
         r => return r,
     }
+    // The address itself (a key name a verb already resolved, handed on to
+    // the `tunlion nc` an ssh ProxyCommand runs) is that device, exactly: it
+    // is not a key prefix that happened to match one.
+    if let Some(addr) = known.iter().filter_map(|k| k.addr.as_deref()).find(|a| filament_peerloop::device_name::name_matches(a, input.trim())) {
+        return Resolution::Exact(addr.to_string());
+    }
     let mut hits: Vec<&Known> = Vec::new();
     for k in known {
         let Some(key) = k.key else { continue };
@@ -774,7 +780,9 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
     match resolve_known(input, known) {
         Resolution::Exact(n) => Ok(n),
         Resolution::Unique(n) => {
-            ui::say(&ui::paint(ui::Tone::Dim, &format!("  {input} \u{2192} {n}")));
+            if let Some(note) = resolved_note(input, &n, known) {
+                ui::say(&ui::paint(ui::Tone::Dim, &note));
+            }
             Ok(n)
         }
         Resolution::Ambiguous(hits) => Err(crate::exit_codes::err(
@@ -783,6 +791,18 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
         )),
         Resolution::NoMatch => Ok(input.to_string()),
     }
+}
+
+/// The line that tells a person which device a partial name they typed
+/// resolved to (`  bui \u{2192} build-1`): THE one wording for it. The device is
+/// named as a person knows it ([`address_shown_in`]), never by the key name a
+/// request goes under; a name that already says exactly that gets no line.
+/// Pure.
+pub(crate) fn resolved_note(input: &str, address: &str, known: &[Known]) -> Option<String> {
+    let name = address_shown_in(address, known);
+    let typed = input.trim();
+    let said = |n: &str| filament_peerloop::device_name::name_matches(n, typed);
+    (!said(&name) && !said(address)).then(|| format!("  {typed} \u{2192} {name}"))
 }
 
 /// [`resolve_arg_in`] for a verb that acts on this device's own record of a
@@ -1145,11 +1165,14 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
                 if is_add_kind(&v) {
                     return Ok(v);
                 }
+                let known_list = known;
                 let known: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
                 match resolve(&v, &known) {
                     Resolution::Exact(n) => Ok(n),
                     Resolution::Unique(n) => {
-                        ui::say(&ui::paint(ui::Tone::Dim, &format!("  {v} \u{2192} {n}")));
+                        if let Some(note) = resolved_note(&v, &n, &known_list) {
+                            ui::say(&ui::paint(ui::Tone::Dim, &note));
+                        }
                         Ok(n)
                     }
                     Resolution::Ambiguous(hits) => Err(crate::exit_codes::err(
@@ -1300,6 +1323,26 @@ mod tests {
         let revoked = crate::daemon_health::Held { refused: filament_peerloop::refusal::Refused::plain("device revoked"), claimed: false };
         let said = refusal_note("dovm", Some(&revoked));
         assert!(said.contains("refused this device: device revoked") && said.contains("join again"), "{said}");
+    }
+
+    /// The address a verb resolved (a key name) handed on to another
+    /// tunlion (the `tunlion nc` of an ssh ProxyCommand) is that device
+    /// exactly: no line. A partial name gets the one line, naming the device
+    /// by its name, never by its key name (`ssh build-1` printed
+    /// "dee14e84c0c69ce039d3 \u{2192} dee14e84c0c69ce039d3", 2027-01-01).
+    #[test]
+    fn an_address_resolves_exactly_and_the_note_names_the_device() {
+        use filament_peerloop::device_ref::DeviceRef;
+        let key = [0xde; 32];
+        let addr = DeviceRef::for_key(&key, None).key_name;
+        let known = vec![Known { name: "build-1".into(), key: Some(key), addr: Some(addr.clone()), is_self: false }];
+        assert_eq!(resolve_known(&addr, &known), Resolution::Exact(addr.clone()));
+        assert_eq!(resolve_known(&addr.to_ascii_uppercase(), &known), Resolution::Exact(addr.clone()));
+        assert_eq!(resolved_note(&addr, &addr, &known), None);
+        assert_eq!(resolved_note("build-1", &addr, &known), None);
+        assert_eq!(resolved_note("bui", &addr, &known).as_deref(), Some("  bui \u{2192} build-1"));
+        assert_eq!(resolve_known(&hex::encode(key), &known), Resolution::Unique(addr.clone()), "the full key is a key match");
+        assert_eq!(resolved_note(&hex::encode(key), &addr, &known).as_deref(), Some(format!("  {} \u{2192} build-1", hex::encode(key)).as_str()));
     }
 
     #[test]

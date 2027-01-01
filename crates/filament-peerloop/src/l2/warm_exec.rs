@@ -848,7 +848,7 @@ mod tests {
             }
             sites += prod.matches("hold_or_answer_miss(").count();
         }
-        assert_eq!(sites, 3, "exec, pty and send each take the one decision");
+        assert_eq!(sites, 6, "exec, pty, send, open (nc, ssh's data link, forward), stream (mount) and the ssh bootstrap each take the one decision");
     }
 
     /// The exec keeps no liveness timer of its own beside the link verdict.

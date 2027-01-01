@@ -875,6 +875,9 @@ async fn recv_run(
     // WARM-HOLD: load configured warm-peers at daemon startup
     if daemon {
         conn.load_warm_peers_config();
+        // Until the server's first digest says who is online, a request for
+        // a device waits for it instead of hearing "no link".
+        conn.await_first_presence(Instant::now());
     }
     // Signal listeners belong to the outer CLI adapter, active during startup
     // too. Cancellation is out of band from this invocation's event queue.

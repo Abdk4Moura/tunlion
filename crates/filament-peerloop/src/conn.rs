@@ -1285,6 +1285,9 @@ pub struct Conn {
     /// request arriving while their replacement is still connecting can wait
     /// for that replacement instead of failing with "no link".
     recently_dropped: std::sync::Mutex<Vec<RecentDrop>>,
+    /// A starting daemon's wait on presence ([`PresencePending`]); None once
+    /// it settled, and for a one-shot command, which never waits on it.
+    presence: std::sync::Mutex<Option<PresencePending>>,
     pub roster: SimHashMap<String, Value>, // sid -> {id,name,uid} from welcome/peer-joined
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
@@ -1631,6 +1634,16 @@ struct RecentDrop {
     replaced: bool,
 }
 
+/// What a starting daemon waits on before a device's missing link means
+/// anything: the server's first channel digest (`heard`), then a link for
+/// each sid it listed that this daemon links to on its own (`awaits`), at
+/// most until `until`.
+struct PresencePending {
+    until: Instant,
+    heard: bool,
+    awaits: Vec<String>,
+}
+
 /// The requests held, and the link epoch they were last checked at.
 #[derive(Default)]
 struct HeldExecs {
@@ -1642,7 +1655,7 @@ struct HeldExecs {
 }
 
 impl Conn {
-    /// Hold a warm request (an exec, a pty or a send) for a link that is
+    /// Hold a warm request ([`crate::control::ReqKind::holdable`]) for a link that is
     /// still in flight. It is served again (`take_ready_held`) when a warm
     /// path exists or nothing is in flight for its peer any more; its
     /// deadline is the in-flight link's own (`link_in_flight`).
@@ -1655,6 +1668,50 @@ impl Conn {
         held.held.push(req);
         // Checked at the epoch the caller saw it in flight at.
         held.checked_at = self.link_epoch;
+    }
+
+    /// A daemon starting: until it knows who is online and holds a link to
+    /// each of them ([`Conn::note_presence_heard`]), every device's link
+    /// counts as in flight, bounded by the proof window. Right after a
+    /// daemon start an ssh or exec was answered "the daemon holds no link"
+    /// in the milliseconds before the daemon had asked the server anything.
+    pub fn await_first_presence(&mut self, now: Instant) {
+        *self.presence.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(PresencePending { until: now + PROOF_IN_FLIGHT, heard: false, awaits: Vec::new() });
+    }
+
+    /// The first channel digest was handled: the devices it lists online
+    /// that this daemon links to on their own (`awaits`, the sids whose link
+    /// the channel's `known-peer` starts) are what presence still waits on.
+    pub fn note_presence_heard(&mut self, awaits: Vec<String>) {
+        if let Some(p) = self.presence.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if !p.heard {
+                p.heard = true;
+                p.awaits = awaits;
+            }
+        }
+    }
+
+    /// While a starting daemon waits on presence, until when; None once it
+    /// settled: the first digest was heard and every device it listed has a
+    /// link here (being built, or up), or the window ran out. Settling is
+    /// said once and forgotten.
+    fn presence_in_flight(&self, now: Instant) -> Option<Instant> {
+        let mut guard = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+        let p = guard.as_ref()?;
+        let settled = now >= p.until || (p.heard && p.awaits.iter().all(|sid| self.links.contains_key(sid)));
+        if settled {
+            *guard = None;
+            return None;
+        }
+        Some(p.until)
+    }
+
+    /// Is a starting daemon still waiting on presence? Held requests are
+    /// looked at on every pass until it settles (a link's creation moves no
+    /// link epoch).
+    fn presence_waiting(&self) -> bool {
+        self.presence.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// How many requests are held for a link in flight.
@@ -1687,7 +1744,7 @@ impl Conn {
         // a link left, its key or caps arrived: the link epoch) or a hold's
         // deadline came, and not otherwise.
         let deadline = guard.held.iter_mut().any(|req| req.kind.holdable().is_some_and(|(_, u)| u.is_some_and(|u| now >= u)));
-        if !guard.dirty && guard.checked_at == self.link_epoch && !deadline {
+        if !guard.dirty && guard.checked_at == self.link_epoch && !deadline && !self.presence_waiting() {
             return Vec::new();
         }
         guard.dirty = false;
@@ -1779,11 +1836,22 @@ pub fn replacement_connecting(conn: &Conn, peer: &str, now: Instant) -> bool {
 ///     window ends.
 ///   - Its link just dropped and a replacement may follow: until the drop's
 ///     proof window ends.
+///   - The daemon is starting and has not heard who is online yet
+///     ([`Conn::await_first_presence`]): until it has, within the proof
+///     window.
+/// A link being built, or live and fresh, with no proven key counts for a
+/// request by key.
 /// The latest deadline wins; `None` is nothing in flight.
 pub fn link_in_flight(conn: &Conn, peer: &str, now: Instant) -> Option<InFlight> {
     use crate::link_manager::liveness::Liveness;
+    // A link being built that has proved no key yet may be the device a
+    // request names by its key (a member's link is dialed from the channel
+    // roster, under no name of it): a hint for waiting only.
+    let unkeyed_may_be = |l: &Link| crate::device_ref::DeviceRef::is_key_name(peer) && crate::access_gate::peer_device_key(l).is_none();
+    // Asked first, on every look, so presence settles the moment it can.
+    let presence = conn.presence_in_flight(now);
     let building = conn.links.iter().any(|(pid, l)| {
-        link_mentions_peer(l, peer)
+        (link_mentions_peer(l, peer) || unkeyed_may_be(l))
             && !conn.is_away(pid)
             && !conn.builds.departed.contains(pid)
             && matches!(conn.link_liveness(pid), Liveness::Dialing | Liveness::Proving)
@@ -1794,13 +1862,16 @@ pub fn link_in_flight(conn: &Conn, peer: &str, now: Instant) -> Option<InFlight>
     let window = |at: Instant| (now.saturating_duration_since(at) < PROOF_IN_FLIGHT).then(|| at + PROOF_IN_FLIGHT);
     let alive = |l: &Link| l.transport.as_ref().is_some_and(|t| t.is_alive());
     let mut until: Option<Instant> = proof_in_flight_until(conn, now);
+    if let Some(at) = presence {
+        until = Some(until.map_or(at, |u| u.max(at)));
+    }
     let mut later = |at: Option<Instant>| {
         if let Some(at) = at {
             until = Some(until.map_or(at, |u| u.max(at)));
         }
     };
     for l in conn.links.values() {
-        if alive(l) && link_mentions_peer(l, peer) {
+        if alive(l) && (link_mentions_peer(l, peer) || unkeyed_may_be(l)) {
             later(l.established_at.and_then(window));
         }
     }
@@ -2298,6 +2369,7 @@ impl Conn {
             link_epoch: 0,
             held_execs: std::sync::Arc::new(std::sync::Mutex::new(HeldExecs::default())),
             recently_dropped: std::sync::Mutex::new(Vec::new()),
+            presence: std::sync::Mutex::new(None),
             roster: SimHashMap::default(),
             active: None,
             active_binding: None,

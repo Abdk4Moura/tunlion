@@ -127,25 +127,19 @@ pub(crate) enum Reached {
 
 /// [`Reached`] from what is known. `relay` forces a fresh relayed dial, so it
 /// never reads the daemon's link. Pure.
-pub(crate) fn reached_from(daemon_link: Option<Value>, relay: bool, paired: bool, member_only: bool) -> Reached {
+pub(crate) fn reached_from(daemon_link: Option<Value>, relay: bool, dials_cold: bool) -> Reached {
     match daemon_link.filter(|_| !relay) {
         Some(v) => Reached::Daemon(v),
-        None if crate::l2::dials_cold(paired, member_only) => Reached::Cold,
+        None if dials_cold => Reached::Cold,
         None => Reached::MemberNoLink,
     }
 }
 
 /// [`Reached`] for `peer` now: the daemon's answer, then the cold-dial rule
-/// (`l2::dials_cold`, the gate every verb's own dial passes).
+/// (`l2::dials_cold_to`, the gate every verb's own dial passes).
 pub(crate) async fn how_reached(peer: &DeviceAddr, relay: bool) -> Reached {
-    let peer = peer.address_form();
-    let daemon_link = if relay { None } else { crate::ctl::try_ping(peer).await };
-    reached_from(
-        daemon_link,
-        relay,
-        crate::device_names::pairing_of(peer).is_some(),
-        crate::device_names::is_key_member_only(peer),
-    )
+    let daemon_link = if relay { None } else { crate::ctl::try_ping(peer.address_form()).await };
+    reached_from(daemon_link, relay, crate::l2::dials_cold_to(peer))
 }
 
 /// `reach <device>`. Exit 0 when the peer answered (warm link, or a cold probe
@@ -816,17 +810,17 @@ mod tests {
         use super::{reached_from, Reached};
         let link = serde_json::json!({ "ok": true, "warm": true, "route": "direct-quic" });
         // A member the daemon holds a link to: that link, never a cold probe.
-        assert_eq!(reached_from(Some(link.clone()), false, false, true), Reached::Daemon(link.clone()));
+        assert_eq!(reached_from(Some(link.clone()), false, crate::l2::dials_cold(false, true)), Reached::Daemon(link.clone()));
         // A paired device with a daemon link: the same link.
-        assert_eq!(reached_from(Some(link.clone()), false, true, false), Reached::Daemon(link.clone()));
+        assert_eq!(reached_from(Some(link.clone()), false, crate::l2::dials_cold(true, false)), Reached::Daemon(link.clone()));
         // No daemon link: a pairing dials cold, a member has nothing to dial.
-        assert_eq!(reached_from(None, false, true, false), Reached::Cold);
-        assert_eq!(reached_from(None, false, true, true), Reached::Cold, "a member that is also paired dials its pairing");
-        assert_eq!(reached_from(None, false, false, true), Reached::MemberNoLink);
+        assert_eq!(reached_from(None, false, crate::l2::dials_cold(true, false)), Reached::Cold);
+        assert_eq!(reached_from(None, false, crate::l2::dials_cold(true, true)), Reached::Cold, "a member that is also paired dials its pairing");
+        assert_eq!(reached_from(None, false, crate::l2::dials_cold(false, true)), Reached::MemberNoLink);
         // --relay forces a fresh relayed dial: never the daemon's link, and a
         // member still has no cold path.
-        assert_eq!(reached_from(Some(link.clone()), true, true, false), Reached::Cold);
-        assert_eq!(reached_from(Some(link), true, false, true), Reached::MemberNoLink);
+        assert_eq!(reached_from(Some(link.clone()), true, crate::l2::dials_cold(true, false)), Reached::Cold);
+        assert_eq!(reached_from(Some(link), true, crate::l2::dials_cold(false, true)), Reached::MemberNoLink);
     }
 
     /// The warm verdict names the device as shown, never its key.

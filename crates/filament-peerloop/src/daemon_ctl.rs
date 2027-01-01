@@ -453,12 +453,12 @@ pub async fn handle_warm_bootstrap(
     req: control::Req,
 ) {
     let (peer, ssh_port, account) = match &req.kind {
-        control::ReqKind::Bootstrap { peer, ssh_port, account } => (peer.clone(), *ssh_port, account.clone()),
+        control::ReqKind::Bootstrap { peer, ssh_port, account, .. } => (peer.clone(), *ssh_port, account.clone()),
         _ => return,
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        crate::conn::hold_or_answer_miss(conn, req, "warm-bootstrap", "no warm link to that peer").await;
         return;
     };
     let mut frame = json!({ "type": "shell-bootstrap", "v": 1, "ssh_port": ssh_port });
@@ -713,13 +713,13 @@ pub async fn handle_warm_open(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
     req: control::Req,
 ) {
-    let control::ReqKind::Open { peer, rport } = &req.kind else {
+    let control::ReqKind::Open { peer, rport, .. } = &req.kind else {
         return;
     };
     let (peer, rport) = (peer.clone(), *rport);
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        crate::conn::hold_or_answer_miss(conn, req, "warm-open", "no warm link to that peer").await;
         return;
     };
     log_warm_pick(conn, &peer, &pid);
@@ -791,13 +791,13 @@ pub async fn handle_warm_stream(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
     req: control::Req,
 ) {
-    let control::ReqKind::Stream { peer, open } = &req.kind else {
+    let control::ReqKind::Stream { peer, open, .. } = &req.kind else {
         return;
     };
     let (peer, open) = (peer.clone(), open.clone());
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        crate::conn::hold_or_answer_miss(conn, req, "warm-stream", "no warm link to that peer").await;
         return;
     };
     log_warm_pick(conn, &peer, &pid);
