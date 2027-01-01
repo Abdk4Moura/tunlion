@@ -20,7 +20,7 @@ const DETAIL_CALLERS: &[&str] = &["cli/src/dispatch/devices_view.rs", "crates/tu
 
 /// The section wire words and the Details labels: spelled in the shared file only.
 const WORDS: &[&str] = &["\"FLEET\"", "\"EXTERNAL\"", "\"PAIRED\"", "\"NEEDS REVIEW\"", "\"EPHEMERAL\"", "\"REMOVED\"", "\"MESH\""];
-const LABELS: &[&str] = &["\"Joined\"", "\"Invitation allows\"", "\"On its way to it\"", "\"Your device, through a join key\"", "\"Paired with a code\""];
+const LABELS: &[&str] = &["\"Joined\"", "\"Invitation allows\"", "\"On its way to it\"", "\"Through a join key\"", "\"Paired with a code\""];
 
 fn code_lines(text: &str) -> Vec<String> {
     tunlion_source_scan::production(text)

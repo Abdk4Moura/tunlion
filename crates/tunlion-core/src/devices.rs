@@ -595,9 +595,9 @@ fn project_with(
     // THE section, the one the CLI lists it under (`device_section`, the
     // file both include): whose device this is, is the access store's answer
     // (a frozen owner device is still the owner's); a removed one is not
-    // listed; a member through a join key with no record is one of yours.
+    // listed. A member by its key alone is certified by that key.
     let section = crate::device_section::section_of(&crate::device_section::SectionFacts {
-        owner_device: key.as_ref().is_some_and(enrolled) || member_key.is_some(),
+        owner_device: key.as_ref().is_some_and(enrolled),
         removed: standing.listed_apart(),
         ephemeral: filament_peerloop::recv::store::record_is_ephemeral(record) || record["invitedAs"].as_str() == Some("runner"),
         invited_as_person: record["invitedAs"].as_str() == Some("person"),

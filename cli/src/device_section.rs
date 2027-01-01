@@ -147,7 +147,7 @@ pub struct DetailFacts {
 pub fn detail_rows(f: &DetailFacts) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let joined = match (f.through_join_key, f.section) {
-        (true, _) => Some("Your device, through a join key"),
+        (true, _) => Some("Through a join key"),
         (false, Some(Section::Fleet)) => Some("Your device"),
         (false, Some(Section::Ephemeral)) => Some("Your device, for a while (ends when it leaves)"),
         (false, Some(Section::NeedsReview)) => Some("Paired, not yet one of your devices"),
@@ -237,6 +237,6 @@ mod tests {
         assert_eq!(frozen, [("Joined", "Your device".to_string()), ("State", "Frozen by your owner".to_string())]);
         assert!(detail_rows(&DetailFacts::default()).is_empty(), "nothing known, nothing said");
         let key = detail_rows(&DetailFacts { through_join_key: true, groups: vec!["ci".into()], ..Default::default() });
-        assert_eq!(key, [("Joined", "Your device, through a join key".to_string()), ("Groups", "ci".to_string())]);
+        assert_eq!(key, [("Joined", "Through a join key".to_string()), ("Groups", "ci".to_string())]);
     }
 }
