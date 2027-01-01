@@ -2017,6 +2017,9 @@ fn main() -> std::process::ExitCode {
 
 fn main_inner() -> std::process::ExitCode {
     filament_peerloop::test_latmark("exec cli-start");
+    // The owner's authority here counts this Mac's Touch ID key only while
+    // this program can sign with it (the helper it pins, ready).
+    filament_peerloop::owner_authority::register_passkey_signer(crate::owner_proof::touchid_signs);
     // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();

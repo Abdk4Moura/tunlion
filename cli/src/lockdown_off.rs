@@ -235,10 +235,11 @@ fn phrase_approval(message: &[u8], what: &str) -> Result<(PublicKey, Vec<u8>)> {
     Ok((sk.public_key(), sk.sign(message).to_vec()))
 }
 
-/// Whether this Mac holds the Touch ID owner key, with the helper this build
-/// pinned.
+/// Whether this Mac's Touch ID owner key signs here (the owner's one
+/// answer, `owner_authority::owner_key_here`: held here, with the helper
+/// this build pins).
 fn touch_id_here(dir: &std::path::Path) -> bool {
-    crate::touchid::available() && crate::touchid::stored_public_key(dir).is_some()
+    filament_peerloop::owner_authority::owner_key_here(dir).passkey.is_some()
 }
 
 /// Who approves, by where the command runs. Pure.

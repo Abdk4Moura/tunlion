@@ -815,6 +815,8 @@ impl Core {
         let dir = config_dir.as_ref().to_path_buf();
         secret_write::create_private_dir_all(&dir).map_err(io_err)?;
         set_private_dir(&dir)?;
+        // The owner's authority here counts the chip key this phone signs with.
+        owner_key::register_chip_signer();
         let vpn = Arc::new(vpn::VpnState::kept(&dir));
         Ok(Core {
             access_observer: Mutex::new(None),

@@ -2370,8 +2370,6 @@ pub struct RequestRow {
     /// The target is one of this mesh's owner-enrolled devices: its owner
     /// answers for it from any device, with owner proof (REQ-OWNER).
     pub target_owner_enrolled: bool,
-    /// A live owner-device key of the target's owner is held on this device.
-    pub owner_key_here: bool,
     /// How this device may approve it (`requests::approve_with` over
     /// `target_is_here` and `target_owner_enrolled`); `None`: it cannot. The
     /// one answer every client renders: none re-decides it from the verb.
@@ -2439,8 +2437,6 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                     engine.owner_enrolled(&r.held.target),
                 ),
                 decline_with: request_decline_with(r.target == *local_device, engine.owner_enrolled(&r.held.target)),
-                owner_key_here: engine.owner_enrolled(&r.held.target)
-                    && owner_key_held_here(store, &engine, local_device),
                 mine: r.held.asker == local_id,
                 // A route ask's grant is read by the router's route check, not
                 // by a device verb's end: none is shown as held.
@@ -2491,12 +2487,18 @@ pub fn listed_requests(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
 }
 
 /// The owner credentials at hand on `local_device` that sign an approval of
-/// `row`, in `requests::one_touch_order`: the owner key held here
-/// (`CredKind::Primary`, from `row.owner_key_here`) first, then each passkey
-/// kind in `passkeys_here` (what the platform offers here: Touch ID, a
-/// security key). Empty unless `row.approve_with` is owner proof; an exit
-/// never takes the rank-1 key. The `proofs` of `requests --json`. Pure.
-pub fn approval_order(row: &RequestRow, local_device: &DeviceKey, passkeys_here: usize) -> Vec<AtHandKind> {
+/// `row`, in `requests::one_touch_order`: the owner-device key held here
+/// (`CredKind::Primary`, `here.device_key`, for an owner-enrolled target)
+/// first, then a passkey (`here.passkey`, this device's own, or
+/// `roaming_key`, a security key at hand). Empty unless `row.approve_with`
+/// is owner proof; an exit never takes the rank-1 key. The `proofs` of
+/// `requests --json`. Pure.
+pub fn approval_order(
+    row: &RequestRow,
+    local_device: &DeviceKey,
+    here: &crate::owner_authority::OwnerKeyHere,
+    roaming_key: bool,
+) -> Vec<AtHandKind> {
     if !matches!(row.approve_with, Some(ApproveWith::OwnerProof { .. })) {
         return Vec::new();
     }
@@ -2504,10 +2506,10 @@ pub fn approval_order(row: &RequestRow, local_device: &DeviceKey, passkeys_here:
     // owns the (owner-enrolled) target.
     const OWNER: &str = "owner";
     let mut at_hand: Vec<AtHand> = Vec::new();
-    if row.owner_key_here {
+    if here.device_key && row.target_owner_enrolled {
         at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Primary });
     }
-    if passkeys_here > 0 {
+    if here.passkey.is_some() || roaming_key {
         at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Passkey });
     }
     let here = device_id(local_device);
@@ -2757,16 +2759,6 @@ fn joined_with_ephemeral_key(store: &Store, device: &str) -> bool {
             matches!(&k.object, Object::AuthKey { key_id: kid, ephemeral: true, .. } if kid == key_id)
         }),
         _ => false,
-    })
-}
-
-/// Whether a live owner-device key is held on `local`.
-fn owner_key_held_here(store: &Store, engine: &Engine, local: &DeviceKey) -> bool {
-    store.iter().any(|(_, s)| {
-        let (Object::Genesis { cred } | Object::CredAdd { cred }) = &s.object else { return false };
-        cred.kind == CredKind::Device
-            && cred.held_on.as_ref() == Some(local)
-            && engine.cred_ok(&AccessSigner::Credential(cred_id(&cred.key)))
     })
 }
 
@@ -13600,7 +13592,6 @@ mod tests {
         assert_eq!(mine_row.holder, Some(primary));
         assert!(mine_row.holder_is_mine);
         assert!(mine_row.target_is_here);
-        assert!(!mine_row.owner_key_here);
         assert!(!mine_row.mine);
         assert_eq!(mine_row.holds_until, None);
         assert_eq!(mine_row.answered_on, None);
@@ -13620,9 +13611,14 @@ mod tests {
         assert_eq!(other.holder, Some(person));
         assert!(!other.holder_is_mine);
 
-        // The primary holds the owner key: it can answer as the owner.
+        // The owner key here (owner_authority's answer) comes first in the
+        // order the owner approves with; with none, no rank-1 key is offered.
         let primary_rows = request_rows(ps.store(), &primary, ps.local_state(), now);
-        assert!(primary_rows.iter().find(|r| r.hash == mine_hash).unwrap().owner_key_here);
+        let row = primary_rows.iter().find(|r| r.hash == mine_hash).unwrap();
+        let key_here = crate::owner_authority::OwnerKeyHere { device_key: true, passkey: None };
+        assert!(matches!(row.approve_with, Some(ApproveWith::OwnerProof { .. })), "{:?}", row.approve_with);
+        assert_eq!(approval_order(row, &primary, &key_here, false).first(), Some(&AtHandKind::Primary));
+        assert!(!approval_order(row, &primary, &crate::owner_authority::OwnerKeyHere::default(), false).contains(&AtHandKind::Primary));
     }
 
     /// One ask for files and a shell is two signed requests with one `at`,

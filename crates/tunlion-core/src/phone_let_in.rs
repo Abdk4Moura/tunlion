@@ -94,7 +94,7 @@ pub fn let_in_plan(form: LetInForm) -> LetInPlan {
         LetInPath::OwnDevice if !form.can_invite => {
             elsewhere("This phone can't make this code. On the device you set up first, run the command below.", "tunlion add")
         }
-        LetInPath::OwnDevice => plan(let_in::own_plan("", OwnJoin::AsksFirst, "this phone").line, Some(LetInAction::OwnCode)),
+        LetInPath::OwnDevice => plan(let_in::own_plan("", OwnJoin::AsksFirst).line, Some(LetInAction::OwnCode)),
         LetInPath::Nobody => {
             let key = let_in::key_plan(&form.group, form.temporary, form.many, i32::try_from(form.length).unwrap_or(-1));
             match key.argv {
@@ -146,7 +146,7 @@ mod tests {
     fn own_device_makes_a_code_here_that_asks_first_or_says_where() {
         let p = let_in_plan(form(LetInPath::OwnDevice));
         assert_eq!(p.action, Some(LetInAction::OwnCode));
-        assert_eq!(p.line, let_in::own_plan("", OwnJoin::AsksFirst, "this phone").line);
+        assert_eq!(p.line, let_in::own_plan("", OwnJoin::AsksFirst).line);
         let p = let_in_plan(LetInForm { can_invite: false, ..form(LetInPath::OwnDevice) });
         assert_eq!(command(&p), "tunlion add");
     }

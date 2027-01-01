@@ -85,35 +85,53 @@ pub(crate) fn rows_here() -> Vec<RequestRow> {
     rows_and_store().map(|(_, _, rows)| rows).unwrap_or_default()
 }
 
-/// The passkeys this device can sign with now, as `proofs` words, in the
-/// interactive prompt's order (`owner_proof::prompted_signers`): this Mac's
-/// Touch ID key (`owner_key_touchid`), then a security key
-/// (`passkey`). The owner key held here is the row's own
-/// (`RequestRow::owner_key_here`).
-fn passkeys_here(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<&'static str> {
-    let config_dir = crate::settings::config_dir();
-    let mut out = Vec::new();
-    if crate::owner_proof::offered_touchid_key(&config_dir, ps, Some(me), &OwnerVerifier::tunlion()).is_some() {
-        out.push("owner_key_touchid");
+/// What signs an owner approval at hand here: the owner key this device
+/// holds (`owner_authority`'s one answer: the owner-device key, this Mac's
+/// Touch ID key) and a security key (`roaming`, held on no device).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AtHand {
+    pub(crate) here: filament_peerloop::owner_authority::OwnerKeyHere,
+    pub(crate) roaming: bool,
+}
+
+impl AtHand {
+    /// What is at hand on this device now.
+    fn now(ps: &PersistentAccessStore, me: &DeviceKey) -> AtHand {
+        let config_dir = crate::settings::config_dir();
+        let creds = crate::owner_proof::collect_credentials(ps.store(), Some(me), ps.local_state(), now_utc_secs());
+        AtHand {
+            here: filament_peerloop::owner_authority::owner_key_here_in(&config_dir, Some(ps)),
+            roaming: !crate::roaming::live_roaming_keys(&creds, None).is_empty() && crate::roaming::available(),
+        }
     }
-    let creds = crate::owner_proof::collect_credentials(ps.store(), Some(me), ps.local_state(), now_utc_secs());
-    if !crate::roaming::live_roaming_keys(&creds, None).is_empty() && crate::roaming::available() {
-        out.push("passkey");
+
+    /// The passkeys as `proofs` words, in the interactive prompt's order
+    /// (`owner_proof::prompted_signers`): this Mac's Touch ID key
+    /// (`owner_key_touchid`), then a security key (`passkey`).
+    fn passkey_words(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.here.passkey.is_some() {
+            out.push("owner_key_touchid");
+        }
+        if self.roaming {
+            out.push("passkey");
+        }
+        out
     }
-    out
 }
 
 /// `proofs`: the credentials at hand here that sign an approval of `r`, in
-/// the core's one-touch order (`access_store::approval_order`): `owner_key_file`
-/// for the owner key held here, each of `passkeys` for a passkey; with
-/// `phone` (one of the owner's phones can receive an ask, which it signs at
-/// rank 2), `phone` first wherever owner proof approves it (10.5). Pure.
-pub(crate) fn proofs(r: &RequestRow, me: &DeviceKey, passkeys: &[&str], phone: bool) -> Vec<String> {
-    let here: Vec<String> = approval_order(r, me, passkeys.len())
+/// the core's one-touch order (`access_store::approval_order`):
+/// `owner_key_file` for the owner-device key held here, each passkey word
+/// for a passkey; with `phone` (one of the owner's phones can receive an
+/// ask, which it signs at rank 2), `phone` first wherever owner proof
+/// approves it (10.5). Pure.
+pub(crate) fn proofs(r: &RequestRow, me: &DeviceKey, at: &AtHand, phone: bool) -> Vec<String> {
+    let here: Vec<String> = approval_order(r, me, &at.here, at.roaming)
         .into_iter()
         .flat_map(|k| match k {
             CredKind::Primary => vec!["owner_key_file".to_string()],
-            CredKind::Passkey => passkeys.iter().map(|p| p.to_string()).collect(),
+            CredKind::Passkey => at.passkey_words().into_iter().map(str::to_string).collect(),
         })
         .collect();
     let owner_proof = matches!(r.approve_with, Some(ApproveWith::OwnerProof { .. }));
@@ -371,9 +389,9 @@ fn report(what: &str, words: &str, end: &str, end_words: &str, h: &Hash, json: b
 }
 
 /// One row as `requests --json` lists it (`api_types::AccessRequest`).
-/// `passkeys` are the passkeys this device can sign with now
-/// ([`passkeys_here`]); `phone`, whether a phone can receive an ask.
-pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, passkeys: &[&str], phone: bool, name: impl Fn(&DeviceKey) -> String) -> api::AccessRequest {
+/// `at` is what signs an owner approval here now ([`AtHand`]); `phone`,
+/// whether a phone can receive an ask.
+pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, at: &AtHand, phone: bool, name: impl Fn(&DeviceKey) -> String) -> api::AccessRequest {
     let (capability, network) = match r.held.verb {
         Asked::Route(p) => (r.held.verb.word().to_string(), Some(p.to_string())),
         Asked::Use(_) => (r.held.verb.word().to_string(), None),
@@ -403,7 +421,7 @@ pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, passkeys: &[&str], 
         network,
         note: r.note.clone(),
         proof_unavailable: None,
-        proofs: proofs(r, me, passkeys, phone),
+        proofs: proofs(r, me, at, phone),
         request_id: hash_id(&r.hash),
         route: r.route.word().to_string(),
         status: r.state.word().to_string(),
@@ -419,12 +437,12 @@ pub(crate) fn access_request(r: &RequestRow, me: &DeviceKey, passkeys: &[&str], 
 pub(crate) fn access_requests_here(phone: bool) -> Vec<api::AccessRequest> {
     let Some((me, ps, rows)) = rows_and_store() else { return Vec::new() };
     // Asked of the platform only when some row can take owner proof here.
-    let passkeys = if rows.iter().any(|r| matches!(r.approve_with, Some(ApproveWith::OwnerProof { .. }))) {
-        passkeys_here(&ps, &me)
+    let at = if rows.iter().any(|r| matches!(r.approve_with, Some(ApproveWith::OwnerProof { .. }))) {
+        AtHand::now(&ps, &me)
     } else {
-        Vec::new()
+        AtHand::default()
     };
-    rows.iter().map(|r| access_request(r, &me, &passkeys, phone, |d| name_of(d, &me))).collect()
+    rows.iter().map(|r| access_request(r, &me, &at, phone, |d| name_of(d, &me))).collect()
 }
 
 #[cfg(test)]
@@ -589,9 +607,18 @@ mod tests {
             }
         }
 
-        /// `requests --json`'s `access_requests`, as the CLI builds them.
+        /// `requests --json`'s `access_requests`, as the CLI builds them,
+        /// on the primary (its owner-device key here) with `passkeys` at
+        /// hand too.
         fn listed(&self, now: u64, passkeys: &[&str], phone: bool) -> Vec<api::AccessRequest> {
-            self.rows(now).iter().map(|r| access_request(r, &self.me, passkeys, phone, |d| self.name(d))).collect()
+            let at = AtHand {
+                here: filament_peerloop::owner_authority::OwnerKeyHere {
+                    device_key: true,
+                    passkey: passkeys.contains(&"owner_key_touchid").then(|| tunlion_objects::PublicKey { alg: tunlion_objects::Alg::P256, key: vec![2; 33] }),
+                },
+                roaming: passkeys.contains(&"passkey"),
+            };
+            self.rows(now).iter().map(|r| access_request(r, &self.me, &at, phone, |d| self.name(d))).collect()
         }
     }
 
