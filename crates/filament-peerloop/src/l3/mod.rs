@@ -172,8 +172,8 @@ pub use crate::mesh::route::{Exits, Served};
 pub struct L3Options {
     /// The addresses this device reaches outside the overlay by name (the
     /// signaling server, STUN and TURN), resolved when called, which an exit
-    /// route must not capture. Called off the event loop, at most once a
-    /// minute while an exit node is in use. Defaults to none.
+    /// route must not capture. Called on the blocking pool, at start and at
+    /// most once a minute while an exit node is chosen. Defaults to none.
     pub underlay_addrs: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
     /// Where operator-facing and debug lines go. Silent by default.
     pub log: Arc<dyn LogSink>,
@@ -585,7 +585,7 @@ pub struct L3 {
     /// The host's named underlay (`L3Options::underlay_addrs`), and its last
     /// answer with when it was read.
     underlay_addrs: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
-    underlay_cache: std::sync::Mutex<Option<(std::time::Instant, Vec<IpAddr>)>>,
+    underlay_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, Vec<IpAddr>)>>>,
     /// Why the chosen exit node is not in use, as last said (said once).
     exit_refusal: std::sync::Mutex<Option<String>>,
     /// Persisted next-sequence provider (host-configured).
@@ -905,7 +905,7 @@ impl L3 {
             exit_pref: std::sync::Mutex::new(crate::mesh::route::ExitPref::Granted),
             exits: Default::default(),
             underlay_addrs,
-            underlay_cache: std::sync::Mutex::new(None),
+            underlay_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             exit_refusal: std::sync::Mutex::new(None),
             next_seq,
             names_svc: names_svc.clone(),
@@ -929,6 +929,8 @@ impl L3 {
             }
         }
         l3.health.request();
+        // Read the named underlay now, so it is at hand when an exit is chosen.
+        l3.refresh_underlay();
         Ok(l3)
     }
 
@@ -1539,7 +1541,7 @@ impl L3 {
                 continue;
             }
             match t.remote_addr() {
-                Some(sa) => addrs.push(sa.ip()),
+                Some(sa) => addrs.push(sa.ip().to_canonical()),
                 None => unknown = true,
             }
         }
@@ -1714,10 +1716,34 @@ impl L3 {
         self.sync_kernel_subnets().await;
     }
 
+    /// Re-read the host's named underlay (signaling, STUN, TURN) on the
+    /// blocking pool when the last read is a minute old, one read at a time.
+    /// Never awaited: DNS must not hold the event loop, so a reconcile uses the
+    /// last answer and the next one uses this.
+    fn refresh_underlay(&self) {
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+        {
+            let mut cache = self.underlay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.as_ref().is_some_and(|(at, _)| at.elapsed() < FRESH) {
+                return;
+            }
+            // Stamped before the read, so no second read starts meanwhile.
+            let kept = cache.take().map(|(_, v)| v).unwrap_or_default();
+            *cache = Some((std::time::Instant::now(), kept));
+        }
+        let (cache, read) = (self.underlay_cache.clone(), self.underlay_addrs.clone());
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn_blocking(move || {
+            let got = read();
+            if !got.is_empty() {
+                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), got));
+            }
+        });
+    }
+
     /// Everything this device reaches outside the overlay, besides the exit
     /// node itself: every peer's direct endpoint and the host's named underlay
-    /// (signaling, STUN, TURN), the latter read at most once a minute and off
-    /// the event loop, its last answer kept when a read is slow or empty.
+    /// (signaling, STUN, TURN) as last read ([`Self::refresh_underlay`]).
     async fn underlay_now(&self) -> Vec<IpAddr> {
         let mut out: Vec<IpAddr> = self
             .routes
@@ -1727,23 +1753,10 @@ impl L3 {
             .values()
             .filter_map(|(t, _)| t.remote_addr().map(|sa| sa.ip().to_canonical()))
             .collect();
-        const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
-        let cached = self.underlay_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let named = match cached {
-            Some((at, v)) if at.elapsed() < FRESH => v,
-            cached => {
-                let read = self.underlay_addrs.clone();
-                let got = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || read())).await;
-                match got {
-                    Ok(Ok(v)) if !v.is_empty() => {
-                        *self.underlay_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), v.clone()));
-                        v
-                    }
-                    _ => cached.map(|(_, v)| v).unwrap_or_default(),
-                }
-            }
-        };
-        out.extend(named);
+        self.refresh_underlay();
+        if let Some((_, named)) = self.underlay_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            out.extend(named.iter().copied());
+        }
         out.sort();
         out.dedup();
         out
@@ -3245,7 +3258,7 @@ mod tests {
             exit_pref: std::sync::Mutex::new(crate::mesh::route::ExitPref::Granted),
             exits: Default::default(),
             underlay_addrs: std::sync::Arc::new(Vec::new),
-            underlay_cache: std::sync::Mutex::new(None),
+            underlay_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             exit_refusal: std::sync::Mutex::new(None),
             next_seq: std::sync::Arc::new(|| 1),
             upstream_dns: Vec::new(),
