@@ -26,7 +26,9 @@ dump() {
   { echo "--- resolvectl"; resolvectl status tunlion0
     echo "--- owner daemon"; tail -80 "$EV/owner-daemon.log"
     echo "--- peer daemon"; tail -80 "$EV/peer-daemon.log"
-    echo "--- backend"; tail -30 "$WORK/backend.log"; } >"$EV/failure.txt" 2>&1
+    echo "--- backend"; tail -30 "$WORK/backend.log"
+    echo "--- owner status --json (names, services)"; O status --json
+    echo "--- resolvectl query jellyfin"; resolvectl query jellyfin; } >"$EV/failure.txt" 2>&1
   tail -120 "$EV/failure.txt"
 }
 die() { log "FAIL: $*"; dump; exit 1; }
