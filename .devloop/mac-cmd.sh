@@ -1,8 +1,12 @@
-# Probe 6: rebuild with exit pass debug lines, restart, exit on.
-cargo build --locked -p tunlion --bin tunlion 2>&1 | tail -3
+# Probe 7: the state-watch fix; exit on and off from the CLI, twice.
+cargo build --locked -p tunlion --bin tunlion 2>&1 | tail -1
 T down --yes; sleep 2; T up --detach; sleep 15
-T set exit-node "$PEER_NAME"; sleep 30
-T status --json | json '(d.get("l3") or {}).get("exits")'
-grep -aE "exit pass|exit route|not using|underlay socket|link verdict.*ci-linux" "$CFG/daemon.log" | tail -30 | cut -c1-250
-curl -sS --max-time 8 https://ifconfig.me; echo " (exit $EXIT_IP)"
-T set exit-node none; sleep 5
+for round in 1 2; do
+  T set exit-node "$PEER_NAME"
+  for i in $(seq 1 12); do sleep 5; h=$(netstat -rn -f inet | grep -cE '^(0/1|128\.0/1) '); [ "$h" = 2 ] && break; done
+  echo "round $round on: halves=$h exits=$(T status --json | json '(d.get("l3") or {}).get("exits")') ip=$(curl -sS --max-time 8 https://ifconfig.me) (exit $EXIT_IP)"
+  T set exit-node none
+  for i in $(seq 1 12); do sleep 5; h=$(netstat -rn -f inet | grep -cE '^(0/1|128\.0/1) '); [ "$h" = 0 ] && break; done
+  echo "round $round off: halves=$h exits=$(T status --json | json '(d.get("l3") or {}).get("exits")') ip=$(curl -sS --max-time 8 https://ifconfig.me)"
+done
+grep -aE "exit pass: (chosen|bypass)|exit route|not using|underlay socket|transport dead" "$CFG/daemon.log" | grep -v "chosen None, 0" | tail -25 | cut -c1-220
