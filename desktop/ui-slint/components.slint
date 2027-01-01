@@ -77,6 +77,15 @@ export global FocusVisible {
     }
 }
 
+// Where the keyboard goes when the control that had it may be gone (the
+// page changed, a sheet opened or closed, a page moved a step): the
+// window's land() decides and asks; the selected tab in the sidebar
+// answers, or, with in-page, the page's own picked item.
+export global Landing {
+    in-out property <int> asked;
+    in-out property <bool> in-page;
+}
+
 // The mark: an arch with the accent door.
 export component Mark inherits Rectangle {
     in property <length> size: 20px;
@@ -170,7 +179,7 @@ export global Icons {
 }
 
 // Words that differ by OS: the owner proof this device offers ("Touch ID"
-// on a Mac; elsewhere the owner's passkey).
+// on a Mac, set from window_model::proof_word).
 export global Words {
     in property <string> proof: "Touch ID";
     // The requests card's button words, from common::request_ux's table so
@@ -759,6 +768,12 @@ export component NavItem inherits Rectangle {
     // Its key ("⌘,"), quiet, on the right.
     in property <string> hint;
     callback clicked;
+    property <int> landing: Landing.asked;
+    changed landing => {
+        if (root.selected && !Landing.in-page) {
+            fs.focus();
+        }
+    }
     height: Control.item-height;
     border-radius: Radius.control;
     background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);

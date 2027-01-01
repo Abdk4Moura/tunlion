@@ -6,7 +6,7 @@
 // Pages are under `if`: built when shown, dropped when left.
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
-import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard, FocusVisible } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard, FocusVisible, Landing } from "@tunlion";
 import { Access, RuleRow, OtherRow, MemberRow, WaitRow, RouteRow, UseRow, ExitRow } from "access/model.slint";
 import { RulesPage } from "access/rules.slint";
 import { GroupsPage } from "access/groups.slint";
@@ -309,6 +309,12 @@ component DeviceRow inherits Rectangle {
     in property <DeviceItem> device;
     in property <bool> selected;
     callback clicked;
+    property <int> landing: Landing.asked;
+    changed landing => {
+        if (root.selected && !Landing.in-page) {
+            fs.focus();
+        }
+    }
     min-height: Control.item-height + 2px;
     border-radius: Radius.control;
     background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
@@ -585,6 +591,12 @@ component PathCard inherits Rectangle {
             FocusVisible.pointer();
             fs.focus();
             root.clicked();
+        }
+    }
+    property <int> landing: Landing.asked;
+    changed landing => {
+        if (root.selected && Landing.in-page) {
+            fs.focus();
         }
     }
     fs := FocusScope {
@@ -1756,11 +1768,11 @@ export component AppWindow inherits Window {
                     return accept;
                 }
             }
-            if (e.text == Key.DownArrow && root.sheet == "") {
+            if (e.text == Key.DownArrow && !root.covered()) {
                 root.nav-move(1);
                 return accept;
             }
-            if (e.text == Key.UpArrow && root.sheet == "") {
+            if (e.text == Key.UpArrow && !root.covered()) {
                 root.nav-move(-1);
                 return accept;
             }
@@ -4620,8 +4632,9 @@ export component AppWindow inherits Window {
                 }
             }
         }
-        // Let someone in: one sheet over the window, under the title bar.
-        if root.sheet == "join" || root.sheet == "joining" || root.sheet == "rename": Rectangle {
+        // One sheet over the window (a code to join with, a new name),
+        // under the title bar.
+        if root.covered(): Rectangle {
             background: Theme.dark ? #00000073 : #1d1c1a47;
             accessible-role: none;
             TouchArea { }
@@ -4738,10 +4751,60 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Does a sheet cover the window (a code to join with, a new name)? Then
+    // the arrows leave the page under it alone. `sheet` also holds Let
+    // someone in's path and step, which are the page, not a sheet over it,
+    // and stay there while other pages are shown.
+    public pure function covered() -> bool {
+        return root.sheet == "join" || root.sheet == "joining" || root.sheet == "rename";
+    }
     changed sheet => {
         root.sheet-changed(self.sheet);
     }
+    // What the window shows: the sheet over it, or the page (Let someone
+    // in with its path and step). A step of Let someone in taken while
+    // another page is shown changes nothing on screen.
+    property <string> place: root.covered() ? "sheet/" + root.sheet : root.sel == "letin" ? "letin/" + root.sheet : "page/" + root.sel;
+    // The page the keyboard last landed on.
+    property <string> landed-sel;
+    changed place => {
+        root.land();
+    }
+    // The other sheets: a form or a question over part of a page, each with
+    // its own Cancel. One that closes (a press, a key, or the CLI's answer)
+    // takes the control that had the keyboard with it.
+    property <int> sheets-open: (Access.composing ? 1 : 0) + (Access.creating ? 1 : 0) + (Access.renaming ? 1 : 0)
+        + (Access.adding ? 1 : 0) + (Access.joining ? 1 : 0) + (Access.ask-key != "" ? 1 : 0) + (Access.change-at != "" ? 1 : 0)
+        + (root.lock-confirm ? 1 : 0) + (root.confirm-reset ? 1 : 0) + (root.send != 0 ? 1 : 0) + (root.grant-confirm != "" ? 1 : 0)
+        + (root.menu-open ? 1 : 0);
+    property <int> sheets-was;
+    changed sheets-open => {
+        if (self.sheets-open < root.sheets-was) {
+            root.land();
+        }
+        root.sheets-was = self.sheets-open;
+    }
+    // Where the keyboard goes after the page changes, a sheet opens or
+    // closes, or Let someone in moves to another step: each can drop the
+    // control that had it, and with nothing focused no key reaches the
+    // window. The one rule: the window's keys at once (the shortcuts and the
+    // arrows work again), then (Landing) the path picked when Let someone in
+    // moved a step on its own page, else the page's own tab in the sidebar,
+    // when the page has one. Find keeps the keyboard while it is typed in:
+    // the arrows walk the pages it leaves listed.
+    function land() {
+        let same-page = root.sel == root.landed-sel;
+        root.landed-sel = root.sel;
+        if (find.has-focus) {
+            return;
+        }
+        keys.focus();
+        Landing.in-page = same-page && root.sel == "letin" && !root.covered();
+        Landing.asked += 1;
+    }
     init => {
+        root.sheets-was = root.sheets-open;
+        root.landed-sel = root.sel;
         keys.focus();
     }
 }

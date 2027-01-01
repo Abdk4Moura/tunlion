@@ -1456,19 +1456,29 @@ fn change_words(item: &Value) -> String {
     }
 }
 
+/// Is `c` (one of `owner list --json`'s credentials) an owner key held on
+/// this device: live, here, and a key that signs here, the device's own
+/// file key (`device`) or a passkey this device holds (`passkey`: this
+/// Mac's Touch ID key, a Windows Hello key). The one test of "this device
+/// holds an owner key"; the phrase is never held, and a kind this build
+/// does not know does not count. Pure.
+pub fn owner_key_here(c: &Value) -> bool {
+    c["live"].as_bool() == Some(true) && c["here"].as_bool() == Some(true) && matches!(c["kind"].as_str(), Some("device" | "passkey"))
+}
+
 pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value>, here: &str) -> Fleet {
     let creds = owner.and_then(|o| o["credentials"].as_array()).map(Vec::as_slice).unwrap_or_default();
-    let live = |c: &&Value| c["live"].as_bool() == Some(true);
-    let holds = creds.iter().filter(live).any(|c| c["kind"] == "device" && c["here"] == true);
-    if !holds {
+    if !creds.iter().any(owner_key_here) {
         return Fleet::default();
     }
     let owner_line = creds
         .iter()
-        .filter(live)
-        .map(|c| match (c["kind"].as_str(), c["here"].as_bool()) {
-            (Some("device"), Some(true)) => format!("{} (device key)", here),
-            (Some("phrase"), _) => "recovery phrase".to_string(),
+        .filter(|c| c["live"].as_bool() == Some(true))
+        .map(|c| match c["kind"].as_str() {
+            Some("device") if owner_key_here(c) => format!("{} (device key)", here),
+            // This device's passkey: "Touch ID on This Mac".
+            Some("passkey") if owner_key_here(c) => format!("{} on {}", c["label"].as_str().unwrap_or(proof_word()), here),
+            Some("phrase") => "recovery phrase".to_string(),
             _ => c["label"].as_str().unwrap_or("a key").to_string(),
         })
         .collect::<Vec<_>>()
@@ -1694,16 +1704,20 @@ pub fn this_word() -> &'static str {
     }
 }
 
-/// The owner proof this OS offers in a button ("Confirm with Touch ID"):
-/// Touch ID on a Mac, Windows Hello on a Windows PC (each holds an owner
-/// key); elsewhere the owner's passkey.
+/// The owner proof this OS offers in a button ("Confirm with Touch ID"),
+/// the one place the window's proof words come from. A Mac holds an owner
+/// key behind Touch ID, a Windows PC behind Windows Hello. Linux (and any
+/// other OS) has no platform passkey: the CLI signs there with this
+/// device's owner key, or a security key when one is plugged in (both owner
+/// keys, `owner_proof::prompted_signers`), so the words name the owner key
+/// and promise no passkey.
 pub fn proof_word() -> &'static str {
     if cfg!(target_os = "macos") {
         "Touch ID"
     } else if cfg!(windows) {
         "Windows Hello"
     } else {
-        "your passkey"
+        "your owner key"
     }
 }
 
@@ -2918,6 +2932,64 @@ mod tests {
         let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});
         assert!(!fleet(Some(&cut), None, None, "x").here);
         assert!(!fleet(None, None, None, "x").here, "no owner store");
+    }
+
+    /// No platform passkey on Linux: the proof words never promise one.
+    #[test]
+    fn the_proof_words_name_a_method_this_os_has() {
+        let w = proof_word();
+        if cfg!(target_os = "macos") {
+            assert_eq!(w, "Touch ID");
+        } else if cfg!(windows) {
+            assert_eq!(w, "Windows Hello");
+        } else {
+            assert_eq!(w, "your owner key");
+            assert!(!w.contains("passkey"));
+        }
+    }
+
+    /// The intended primary setup: a Touch ID owner key here and no file
+    /// key (the owner's Mac, `tunlion owner list --json` as it printed it).
+    /// It holds an owner key: Fleet and join keys are offered.
+    #[test]
+    fn a_touch_id_key_here_is_an_owner_key_here() {
+        let owner = json!({
+            "credentials": [
+                {"kind": "passkey", "label": "Touch ID", "here": true, "live": true, "rank": 2},
+                {"kind": "phrase", "here": false, "live": true, "rank": 3}
+            ],
+            "touchid_offered": true
+        });
+        let f = fleet(Some(&owner), None, None, "This Mac");
+        assert!(f.here, "a Touch ID owner key here makes this device one that holds an owner key");
+        assert!(f.touchid);
+        assert_eq!(f.lines[0].2, "Touch ID on This Mac · recovery phrase");
+        let creds = owner["credentials"].as_array().unwrap();
+        assert!(owner_key_here(&creds[0]));
+        assert!(!owner_key_here(&creds[1]), "the phrase is never held");
+        assert!(!owner_key_here(&json!({"kind": "passkey", "label": "YubiKey", "here": false, "live": true})), "a passkey held elsewhere");
+        assert!(!owner_key_here(&json!({"kind": "passkey", "label": "Touch ID", "here": true, "live": false})), "a removed key");
+        assert!(!owner_key_here(&json!({"kind": "future", "here": true, "live": true})), "an unknown kind does not count");
+    }
+
+    /// One reader of a credential's kind decides "held here": no other
+    /// `kind == "device"` test in the desktop sources.
+    #[test]
+    fn only_owner_key_here_reads_a_credential_held_here() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut hits = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let text = std::fs::read_to_string(&p).unwrap();
+            // This module's tests hold the fixtures; cut them off.
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            for (n, l) in code.lines().enumerate() {
+                if l.contains(concat!("[\"kind\"] == \"", "device\"")) || l.contains(concat!("\"here\"] == ", "true")) {
+                    hits.push(format!("{}:{}", p.display(), n + 1));
+                }
+            }
+        }
+        assert!(hits.is_empty(), "read a credential held here through owner_key_here: {hits:?}");
     }
 
     /// The dialog says what will happen here before the click, by the CLI's
