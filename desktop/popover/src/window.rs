@@ -2407,6 +2407,16 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
     }
 }
 
+/// Open a terminal running `tunlion ARGV` (the argv as the CLI named it);
+/// false when no terminal could be started.
+fn terminal_with(argv: &[String]) -> bool {
+    let tl = common::which_cli::command_exe().display().to_string();
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    // The name is only checked (no device is named here): a plain word.
+    let cmds = wm::terminal_commands_for(os_key(), &tl, &args, "tunlion", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+    spawn_first(&cmds)
+}
+
 /// "Approve in a terminal": the same action, where the CLI offers every way.
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
@@ -2414,7 +2424,8 @@ fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
             let Some(first) = steps.first() else { return };
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = first.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, "", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            // An empty name made no terminal command at all.
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, "tunlion", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             access_ui::left_to_terminal(c, spawn_first(&cmds));
         }
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),

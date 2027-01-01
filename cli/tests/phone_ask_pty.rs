@@ -472,7 +472,11 @@ fn t10_sigterm_at_the_terminal_withdraws_the_ask() {
 fn t11_pending_confirm_json_takes_the_owner_unlock() {
     let o = owner("t11");
     let quiet = o.script(serde_json::json!([]));
-    let out = o.command(&["grant", "@all", "folders", "--on", "all", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
+    // Queued with `--yes`: an owner action run as `--json` alone takes the
+    // owner unlock where one is reachable (the phone here), as freeze,
+    // remove and rename do (the window's owner actions, a967744d4); `--yes`
+    // with no proof named is the queue, which is what this case needs first.
+    let out = o.command(&["grant", "@all", "folders", "--on", "all", "--yes", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(17), "queued: {}", String::from_utf8_lossy(&out.stdout));
     assert!(o.calls().is_empty(), "queueing asked the phone: {:?}", o.calls());
     let list = |o: &Owner| -> serde_json::Value {
