@@ -29,6 +29,8 @@ release build failed and nothing was published under it.
   device's page shares, renames and stops them; the Android app lists a
   device's services with Open.
 - `--off` stops a share everywhere: its name no longer resolves.
+- Only your own devices' services answer to a bare name; a paired
+  device's service answers only as `<service>.<its name>`.
 - The browser app does not reach named services.
 
 ## [0.9.10] - 2027-01-01
