@@ -38,6 +38,42 @@ const HEAD_MAX: usize = 16 * 1024;
 const HEAD_WITHIN: Duration = Duration::from_secs(10);
 /// How long the local target may take to accept.
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
+/// The most connections one peer device holds at the door at once; past
+/// this a new one is closed at once (what an undecided connection may cost
+/// is bounded per key, as every captured-port server must).
+pub const PER_PEER: usize = 64;
+
+/// The open connections per peer key, released when a connection ends.
+#[derive(Clone, Default)]
+pub struct Held(Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], usize>>>);
+
+/// One held connection: counted while it lives.
+pub struct Slot(Held, [u8; 32]);
+
+impl Held {
+    /// A slot for `peer`, or `None` when it already holds [`PER_PEER`].
+    pub fn take(&self, peer: [u8; 32]) -> Option<Slot> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(peer).or_default();
+        if *n >= PER_PEER {
+            return None;
+        }
+        *n += 1;
+        Some(Slot(self.clone(), peer))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
 
 /// What the first bytes of a connection name.
 #[derive(Debug, PartialEq, Eq)]
@@ -277,6 +313,8 @@ pub struct Door {
     /// The local target a published port is served at (`host:port`).
     pub target: Arc<dyn Fn(u16) -> String + Send + Sync>,
     pub changed: tokio::sync::watch::Receiver<u64>,
+    /// Connections held per peer key.
+    pub held: Held,
 }
 
 impl Door {
@@ -316,6 +354,7 @@ impl Door {
             v4 => v4,
         };
         let Some(peer) = (self.device_at)(src) else { return };
+        let Some(_slot) = self.held.take(peer) else { return };
         let mut buf = Vec::with_capacity(2048);
         let head = tokio::time::timeout(HEAD_WITHIN, async {
             let mut chunk = [0u8; 2048];
@@ -510,5 +549,15 @@ mod tests {
             bad[i] = 0xff;
             let _ = tls_server_name(&bad);
         }
+    }
+
+    #[test]
+    fn a_peer_holds_a_bounded_number_of_connections() {
+        let held = Held::default();
+        let slots: Vec<Slot> = (0..PER_PEER).map(|_| held.take([1; 32]).expect("under the bound")).collect();
+        assert!(held.take([1; 32]).is_none(), "past the bound a new connection is refused");
+        assert!(held.take([2; 32]).is_some(), "the bound is per peer");
+        drop(slots);
+        assert!(held.take([1; 32]).is_some(), "a connection that ends frees its slot");
     }
 }
