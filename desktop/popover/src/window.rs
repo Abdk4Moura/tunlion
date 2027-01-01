@@ -62,7 +62,12 @@ type SignedRow = model::SignedRow;
 /// the grants it revoked, each with the end it had.
 #[derive(Debug, Clone)]
 struct Undo {
+    /// The name commands take.
     device: String,
+    /// Its key (hex): how its grants are found again.
+    key: String,
+    /// Its name as the window draws it, for the lines that say it.
+    shown: String,
     /// (cap, its end in Unix seconds, or None for no end).
     caps: Vec<(String, Option<u64>)>,
     until: u64,
@@ -823,6 +828,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // The plain lines, and a person's access with End now and Extend.
     let mut lines: Vec<PlainRow> = vec![];
     let mut grant_line = -1;
+    let mut extendable = false;
     let remote = s.preview.as_ref().and_then(|p| p.pointer(&format!("/grants_elsewhere/{}", d.name))).cloned();
     if let Some(g) = &remote {
         let until = g["until"].as_u64().unwrap_or(0);
@@ -839,9 +845,15 @@ fn render_device(ui: &AppWindow, s: &State) {
         lines.push(PlainRow { subj: d.shown().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
         lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.shown()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
         ui.set_grant_remote(true);
+        extendable = true;
     } else {
         let p = wm::plain_lines(&d, &s.here, theirs.as_deref(), s.now);
-        if person && !d.caps.is_empty() && wm::first_end(&d).is_some() {
+        // End now and Extend are offered where the CLI said this device's
+        // access here is its own to end (`grants --json` `access`, the one
+        // decision); before grants are read, the line shows them waiting.
+        let own = s.grants.as_deref().map(|all| common::grants::of_device(all, &d.key));
+        extendable = own.as_ref().is_some_and(|g| !common::grants::extend_args(g, &d.name).is_empty());
+        if person && !d.caps.is_empty() && own.as_ref().map_or(wm::first_end(&d).is_some(), |g| !g.is_empty()) {
             grant_line = 0;
         }
         lines.extend(p.iter().map(plain_row));
@@ -861,6 +873,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     }
     ui.set_device_lines(list(lines));
     ui.set_grant_line(grant_line);
+    ui.set_grant_extend(extendable || s.grants.is_none());
     ui.set_grants_live(s.grants.is_some());
     ui.set_grant_busy(s.grant_busy);
     let paused = view.is_some_and(|v| v["outsiders_paused"].as_bool() == Some(true));
@@ -2676,18 +2689,19 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
                 let Some(all) = s.grants.as_ref() else { return };
-                let mine = common::grants::of_device(all, &d.name, &s.me);
+                let mine = common::grants::of_device(all, &d.key);
                 // Undo re-grants each with its own end, as `grants --json`
                 // says it. An end the CLI did not say is never read as no
                 // end: then there is no Undo at all.
                 // A grant whose verb Undo cannot name (a route) withholds
                 // Undo too: it would not come back.
-                let caps: Option<Vec<(String, Option<u64>)>> = mine.iter().map(|g| Some((common::grants::cap_of(g)?.to_string(), g.until?))).collect();
-                (d.name.clone(), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
+                let caps: Option<Vec<(String, Option<u64>)>> =
+                    mine.iter().map(|g| Some((Some(g.verb.clone()).filter(|v| matches!(v.as_str(), "files" | "folders" | "shell" | "connect"))?, g.until?))).collect();
+                ((d.name.clone(), d.key.clone(), d.shown()), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
             };
-            let (name, steps, caps) = plan;
+            let ((name, key, shown), steps, caps) = plan;
             if steps.is_empty() {
-                c.say(2, format!("No grant from {name} counts here to end; `tunlion grants` lists them."));
+                c.say(2, format!("Nothing {shown} holds here is its own to end; `tunlion grants` lists the rules."));
                 return;
             }
             c.grant_steps(steps, move |c, r| match r {
@@ -2697,15 +2711,15 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     let here = crate::lower_first(&c.st.borrow().here);
                     match &caps {
                         Some(caps) => {
-                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), caps: caps.clone(), until: now + UNDO_SECS });
-                            c.toast(format!("Ended {name}'s access to {here}."), "Undo", false);
+                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), key: key.clone(), shown: shown.clone(), caps: caps.clone(), until: now + UNDO_SECS });
+                            c.toast(format!("Ended {shown}'s access to {here}."), "Undo", false);
                             tick_undo(c);
                         }
-                        None => c.toast(format!("Ended {name}'s access to {here}. No Undo: tunlion did not say when it was to end."), "", false),
+                        None => c.toast(format!("Ended {shown}'s access to {here}. No Undo: tunlion did not say when it was to end."), "", false),
                     }
                 }
                 common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't end {name}'s access: {why}")),
+                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't end {shown}'s access: {why}")),
             });
         });
     }
@@ -2718,15 +2732,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
                 let Some(all) = s.grants.as_ref() else { return };
-                let steps = extend_steps(all, d, &s.me, s.now);
-                (d.name.clone(), steps)
+                (d.shown(), common::grants::extend_args(&common::grants::of_device(all, &d.key), &d.name))
             };
             if steps.is_empty() {
-                c.say(2, format!("No grant from {name} with an end counts here; `tunlion grants` lists them."));
+                c.say(2, format!("Nothing {name} holds here can be extended: it ends with its code, or has no end. `tunlion grants` lists them."));
                 return;
             }
             c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => c.say(1, format!("Extended {name}'s access by 1 hour.")),
+                common::grants::Outcome::Signed => c.say(1, format!("Extended {name}'s access.")),
                 common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
                 common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
             });
@@ -2771,21 +2784,19 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let Some(e) = s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned() else { return };
                 let Some(all) = s.grants.as_ref() else { return };
                 let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
-                let new_end = e.ends.max(s.now) + 3600;
-                let mut steps = vec![];
-                for cap in &caps {
-                    if let Some(old) = common::grants::for_cap(all, &e.name, &s.me, cap) {
-                        steps.push(common::grants::grant_args(&e.name, cap, Some(new_end)));
-                        steps.push(common::grants::revoke_args(&old.name));
-                    }
-                }
-                (format!("{}/{}", e.name, e.cap.clone().unwrap_or_default()), e.name, steps, new_end)
+                // Its grants by its key (`requests --json` names it); the
+                // command takes the name the window addresses it by.
+                let dev_key = e.key.clone().unwrap_or_default();
+                let addr = s.devices.iter().find(|d| !dev_key.is_empty() && d.key.eq_ignore_ascii_case(&dev_key)).map_or_else(|| e.name.clone(), |d| d.name.clone());
+                let grants: Vec<&common::grants::Grant> = caps.iter().filter_map(|cap| common::grants::for_cap(all, &dev_key, cap)).collect();
+                let new_end = grants.iter().filter_map(|g| g.access.as_ref()?.extends_to).min();
+                (format!("{}/{}", e.name, e.cap.clone().unwrap_or_default()), e.name, common::grants::extend_args(&grants, &addr), new_end)
             };
             let (key, name, steps, new_end) = plan;
-            if steps.is_empty() {
-                c.say(2, format!("No grant from {name} counts here to extend; `tunlion grants` lists them."));
+            let Some(new_end) = new_end.filter(|_| !steps.is_empty()) else {
+                c.say(2, format!("Nothing {name} holds here can be extended: it ends with its code, or has no end. `tunlion grants` lists them."));
                 return;
-            }
+            };
             c.grant_steps(steps, move |c, r| match r {
                 common::grants::Outcome::Signed => {
                     c.st.borrow_mut().ending_done.insert(key.clone(), format!("Extended to {}", wm::local(new_end, "%H:%M")));
@@ -2848,15 +2859,15 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     let missing: Vec<String> = u
                         .caps
                         .iter()
-                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.device, &s.me, cap).is_none()))
+                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.key, cap).is_none()))
                         .map(|(cap, _)| cap.clone())
                         .collect();
                     drop(s);
                     if missing.is_empty() {
                         c.st.borrow_mut().ended.remove(&u.device);
-                        c.say(1, format!("Undone. {}'s access is back as it was.", u.device));
+                        c.say(1, format!("Undone. {}'s access is back as it was.", u.shown));
                     } else {
-                        c.say(2, format!("Undo didn't bring back {}'s {}: tunlion lists no grant that counts. Grant it again with `tunlion grant`.", u.device, missing.join(", ")));
+                        c.say(2, format!("Undo didn't bring back {}'s {}: tunlion lists no grant that counts. Grant it again with `tunlion grant`.", u.shown, missing.join(", ")));
                     }
                 }
                 common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
@@ -3019,18 +3030,6 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
         }
     }
     None
-}
-
-/// Extend 1 hour for `d`: for each of its grants here with an end, a new
-/// grant an hour later, then the old one revoked by name.
-fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, me: &str, now: u64) -> Vec<Vec<String>> {
-    let mut steps = vec![];
-    for cap in &d.caps {
-        let (Some(end), Some(old)) = (wm::cap_end(d, cap), common::grants::for_cap(all, &d.name, me, cap)) else { continue };
-        steps.push(common::grants::grant_args(&d.name, cap, Some(end.max(now) + 3600)));
-        steps.push(common::grants::revoke_args(&old.name));
-    }
-    steps
 }
 
 /// The Undo countdown: one tick a second while it shows, then it goes.

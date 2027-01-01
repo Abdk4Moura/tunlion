@@ -330,6 +330,11 @@ pub struct EndingSoon {
     /// When its access (or `cap`) here ends, in Unix seconds.
     pub ends: u64,
     pub name: String,
+    /// The device's key (hex), from its `devices --json` row: how a client
+    /// finds that device's grants (`grants --json` `access.device`) without
+    /// matching names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// How long before an end the owner gets a heads-up (the tray's "ends in 10

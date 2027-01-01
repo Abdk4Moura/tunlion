@@ -351,19 +351,25 @@ component DeviceRow inherits Rectangle {
                 tone: root.device.online == 1 ? Theme.ok : Theme.sub;
             }
         }
-        // One quiet line: the name, and one word on the right.
-        Text {
+        // One quiet line: the name, and one word on the right. The name is
+        // what the row is for: it keeps at least 96px and the right word
+        // gives way first. An offline person's "14 hours ago" beside an
+        // end chip left the name no room at all, drawn as "…".
+        name-text := Text {
             text: root.device.name;
             font-size: TypeSize.body;
             font-weight: root.selected ? 600 : 500;
             color: Theme.ink;
             overflow: elide;
             horizontal-stretch: 1;
+            min-width: 96px;
             vertical-alignment: center;
             accessible-role: none;
         }
         Text {
             text: root.device.right;
+            overflow: elide;
+            min-width: 0px;
             font-size: TypeSize.small;
             color: root.device.warn ? Theme.warn-text : Theme.sub;
             horizontal-alignment: right;
@@ -1444,6 +1450,9 @@ export component AppWindow inherits Window {
     in property <string> grant-done;
     // Another device holds the access: End now and Extend need owner proof.
     in property <bool> grant-remote;
+    // Extend 1 hour is offered: the CLI can move an end of this device's
+    // own access here (a code pairing's grant cannot outlast the pairing).
+    in property <bool> grant-extend: true;
     // The CLI has access grants (`grants --json`, #1002): End now, Extend
     // and Undo run; without them they are not available yet.
     in property <bool> grants-live;
@@ -3622,7 +3631,7 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                             }
-                                            VerticalLayout {
+                                            if root.grant-extend: VerticalLayout {
                                                 alignment: center;
                                                 Button {
                                                     text: root.grant-remote ? "Extend 1 hour…" : "Extend 1 hour";

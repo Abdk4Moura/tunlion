@@ -181,14 +181,15 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     }
     assert_eq!(argv(&fake.dir), [format!("revoke {sam_grant} --json")], "nothing re-granted");
 
-    // A grant whose verb Undo cannot name (here a route): End now ends it
-    // with the rest, but no Undo is offered, as it would not come back.
+    // A grant the CLI says is not sam's own access here (a route; `access`
+    // null): End now leaves it alone and ends only what is sam's to end.
     fake.arm("denied", true);
     let mut g: serde_json::Value = serde_json::from_str(&fake.grants).unwrap();
     g["grants"].as_array_mut().unwrap().push(serde_json::json!({
         "name": "6b2f000000000000000000000000000000000000000000000000000000000000",
         "summary": "from sam may use the route lab-net on work-macbook-pro until revoked",
-        "until": null, "state": "counts", "counts": true, "signed_by_this_device": true, "signer": "device"
+        "until": null, "state": "counts", "counts": true, "signed_by_this_device": true, "signer": "device",
+        "verb": "route:10.0.0.0/8", "access": null
     }));
     std::fs::write(fake.dir.join("grants.json"), g.to_string()).unwrap();
     let ui = sam_page();
@@ -198,8 +199,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     let _ = std::fs::remove_file(fake.dir.join("argv.log"));
     btn(&ui, "End sam's access now").invoke_accessible_default_action();
     until("the toast", || ui.get_toast().starts_with("Ended sam's access"));
-    assert_eq!(ui.get_toast_action().as_str(), "", "Undo offered though the route grant would not come back");
-    assert_eq!(argv(&fake.dir).len(), 2, "both of sam's grants here ended: {:?}", argv(&fake.dir));
+    assert_eq!(argv(&fake.dir), [format!("revoke {sam_grant} --json")], "only sam's own grant here ended");
 
     // Queued: owner approval is needed; nothing happened, no Undo.
     fake.arm("queued", true);

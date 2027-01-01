@@ -930,27 +930,29 @@ impl Core {
             Cmd::Accept { .. } | Cmd::Decline(_) => {
                 self.answer(&cmd);
             }
-            // The heads-up's Extend: a new grant that ends an hour later, then
-            // the old one revoked by name (#1002's object commands; nothing
+            // The heads-up's Extend: a new grant ending where the CLI says
+            // Extend takes it (`grants --json` `access.extends_to`), then the
+            // old one revoked by name (#1002's object commands; nothing
             // writes the capability store). A change that needs owner proof
             // is queued and said so: it has not happened.
             Cmd::Extend { device, capability, window } => {
                 use common::grants::{self as g, Outcome};
                 let t = Duration::from_secs(20);
-                let me = self.snap.me.clone().unwrap_or_default();
-                let end = common::length::window_secs(&window).map(|s| common::now_secs() + s);
-                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &device, &me, &capability).cloned());
+                // Its grants by its key, as `requests --json` names it.
+                let key = self.snap.requests.as_ref().and_then(|r| r.ending_soon.iter().find(|e| e.name == device)).and_then(|e| e.key.clone()).unwrap_or_default();
+                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &key, &capability).cloned());
                 let run = |a: Vec<String>| {
                     let a: Vec<&str> = a.iter().map(String::as_str).collect();
                     let r = common::run_cli(&a, t);
                     g::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default())
                 };
-                let r = match (old, end) {
-                    (Some(old), Some(end)) => match run(g::grant_args(&device, &capability, Some(end))) {
-                        Outcome::Signed => run(g::revoke_args(&old.name)),
+                let r = match old.as_ref().map(|o| (o, g::extend_args(&[o], &device))) {
+                    Some((_, steps)) if !steps.is_empty() => match run(steps[0].clone()) {
+                        Outcome::Signed => run(steps[1].clone()),
                         other => other,
                     },
-                    _ => Outcome::Refused("no grant to extend here".into()),
+                    Some(_) => Outcome::Refused("it ends with its code, and cannot be extended past it".into()),
+                    None => Outcome::Refused("no grant to extend here".into()),
                 };
                 log(&format!("extend {device} {capability} by {window}: {r:?}"));
                 let n = crate::notice::extend_result(&device, &capability, &r);

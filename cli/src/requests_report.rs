@@ -126,6 +126,7 @@ pub(crate) fn report(
                 caps: d["caps"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default(),
                 ends: until,
                 name: name.to_string(),
+                key: d["key"].as_str().map(str::to_string),
             })
         })
         .collect();

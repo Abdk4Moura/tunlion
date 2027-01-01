@@ -751,7 +751,9 @@ pub fn until_word(t: u64, now: u64) -> String {
 /// The accent chip beside a row: its end, when that is under 24 h away.
 pub fn end_chip(d: &Device, now: u64) -> String {
     match first_end(d) {
-        Some(t) if t > now && t - now < 86_400 => when_word(t, now),
+        // Under 24 h the time alone is unambiguous, and short: the chip sits
+        // beside the name in a narrow row ("tomorrow 08:35" took its room).
+        Some(t) if t > now && t - now < 86_400 => local(t, "%H:%M"),
         _ => String::new(),
     }
 }

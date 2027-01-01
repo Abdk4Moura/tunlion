@@ -131,6 +131,7 @@
     },
     {
      "name": "sam",
+     "key": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
      "tier": "PAIRED",
      "online": true,
      "route": "relay",
@@ -450,7 +451,8 @@
     "caps": [
      "transfer"
     ],
-    "ends": 1796398200
+    "ends": 1796398200,
+    "key": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
    }
   ]
  },
@@ -1258,7 +1260,14 @@
      "state": "counts",
      "counts": true,
      "signed_by_this_device": true,
-     "signer": "device"
+     "signer": "device",
+     "verb": "files",
+     "access": {
+      "device": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "by": "grant",
+      "ends_by": "this device",
+      "extends_to": 1796401800
+     }
     },
     {
      "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
@@ -1267,7 +1276,9 @@
      "state": "counts",
      "counts": true,
      "signed_by_this_device": false,
-     "signer": "owner"
+     "signer": "owner",
+     "verb": "files",
+     "access": null
     }
    ]
   },

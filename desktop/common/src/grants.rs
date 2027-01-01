@@ -26,6 +26,24 @@ pub struct Grant {
     /// Its own end: Some(Some(t)) ends at t, Some(None) has no end (until
     /// revoked), None when the CLI did not say.
     pub until: Option<Option<u64>>,
+    /// The verb `grant` takes for it (`files`, `folders`, `shell`).
+    pub verb: String,
+    /// The CLI's decision (`grant_cmd::access_here`): whose own access on
+    /// this device the grant is and how it is ended and extended. None: it
+    /// is no one device's own access here.
+    pub access: Option<Access>,
+}
+
+/// `grants --json` `access`: a grant that is one device's own access here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    /// The device's key, lowercase hex (a `devices --json` row's `key`).
+    pub device: String,
+    /// Made under a code pairing.
+    pub by_pairing: bool,
+    /// The end "Extend 1 hour" gives it; None: Extend cannot move it (no
+    /// end, or it already ends with the code pairing it rests on).
+    pub extends_to: Option<u64>,
 }
 
 /// `grants --json`. None when the CLI has no such command (main before
@@ -49,6 +67,12 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
                         Some(t) => t.as_u64().map(Some),
                         None => None,
                     },
+                    verb: g["verb"].as_str().unwrap_or_default().to_string(),
+                    access: g["access"]["device"].as_str().map(|d| Access {
+                        device: d.to_ascii_lowercase(),
+                        by_pairing: g["access"]["by"].as_str() == Some("pairing"),
+                        extends_to: g["access"]["extends_to"].as_u64(),
+                    }),
                 })
             })
             .collect(),
@@ -65,38 +89,31 @@ pub fn verb(cap: &str) -> &str {
     }
 }
 
-/// The verb as a grant's summary says it.
-fn verb_text(verb: &str) -> String {
-    match verb {
-        "files" => "send files".into(),
-        "folders" => "open folders".into(),
-        "shell" => "open a shell".into(),
-        "connect" => "connect".into(),
-        other => other.replacen(':', " ", 1),
+/// The grants that are the device with key `key` (hex)'s own access on this
+/// device, as the CLI decided them (`access.device`): the ones its line
+/// offers End now and Extend for, and exactly what End now revokes. A grant
+/// to a group or to everyone is no one device's own and is left alone.
+pub fn of_device<'a>(all: &'a [Grant], key: &str) -> Vec<&'a Grant> {
+    all.iter().filter(|g| g.counts && !key.is_empty() && g.access.as_ref().is_some_and(|a| a.device.eq_ignore_ascii_case(key))).collect()
+}
+
+/// The grant for the device with key `key` and `cap` on this device, if one
+/// counts.
+pub fn for_cap<'a>(all: &'a [Grant], key: &str, cap: &str) -> Option<&'a Grant> {
+    of_device(all, key).into_iter().find(|g| g.verb == verb(cap))
+}
+
+/// The steps "Extend 1 hour" runs for these grants: for each the CLI can
+/// extend, a new grant to `device` (the name commands take) ending where the
+/// CLI said, then the old one revoked. Empty: nothing can be extended.
+pub fn extend_args(grants: &[&Grant], device: &str) -> Vec<Vec<String>> {
+    let mut steps = vec![];
+    for g in grants {
+        let Some(to) = g.access.as_ref().and_then(|a| a.extends_to) else { continue };
+        steps.push(grant_args(device, &g.verb, Some(to)));
+        steps.push(revoke_args(&g.name));
     }
-}
-
-/// The grants that count for `device` on this device (`here`, its name): the
-/// ones the window shows on that device's line, and exactly what End now
-/// revokes. A grant to a group or to everyone is not this device's alone and
-/// is left alone.
-pub fn of_device<'a>(all: &'a [Grant], device: &str, here: &str) -> Vec<&'a Grant> {
-    let from = format!("from {device} may ");
-    all.iter()
-        .filter(|g| g.counts && g.summary.starts_with(&from))
-        .filter(|g| g.summary.contains(&format!(" on {here} ")) || g.summary.contains(" on this device "))
-        .collect()
-}
-
-/// The grant for `device` and `cap` on this device, if one counts.
-pub fn for_cap<'a>(all: &'a [Grant], device: &str, here: &str, cap: &str) -> Option<&'a Grant> {
-    let v = format!(" may {} on ", verb_text(verb(cap)));
-    of_device(all, device, here).into_iter().find(|g| g.summary.contains(&v))
-}
-
-/// The cap a grant's summary names (for Undo): files, folders, shell.
-pub fn cap_of(g: &Grant) -> Option<&'static str> {
-    ["files", "folders", "shell", "connect"].into_iter().find(|v| g.summary.contains(&format!(" may {} on ", verb_text(v))))
+    steps
 }
 
 /// `grant DEVICE VERB --until WHEN --json`: WHEN is Unix seconds (an exact
@@ -167,26 +184,46 @@ mod tests {
         assert_eq!(outcome(Some(4), none), Outcome::Refused("tunlion said no (exit 4).".into()));
     }
 
+    const SAM: &str = "5a1c0000000000000000000000000000000000000000000000000000000000aa";
+
     fn rows() -> Vec<Grant> {
+        let access = |by: &str, to: Value| json!({"device": SAM, "by": by, "ends_by": "this device", "extends_to": to});
         parse(&json!({"ok": true, "grants": [
-            {"name": "aa11", "summary": "from sam may send files on macbook until 4 Dec 15:30", "state": "counts", "counts": true},
-            {"name": "bb22", "summary": "from sam may open a shell on dvps until revoked", "state": "counts", "counts": true},
-            {"name": "cc33", "summary": "from group home may send files on macbook until revoked", "state": "counts", "counts": true},
-            {"name": "dd44", "summary": "from sam may open folders on macbook until revoked", "state": "revoked", "counts": false},
-            {"name": "ee55", "summary": "from samuel may send files on macbook until revoked", "state": "counts", "counts": true}
+            {"name": "aa11", "summary": "from sam may send files on macbook until 4 Dec 15:30", "state": "counts", "counts": true, "verb": "files", "access": access("pairing", Value::Null)},
+            {"name": "bb22", "summary": "from sam may open a shell on dvps until revoked", "state": "counts", "counts": true, "verb": "shell", "access": null},
+            {"name": "cc33", "summary": "from group home may send files on macbook until revoked", "state": "counts", "counts": true, "verb": "files", "access": null},
+            {"name": "dd44", "summary": "from sam may open folders on macbook until revoked", "state": "revoked", "counts": false, "verb": "folders", "access": access("grant", Value::Null)},
+            {"name": "ee55", "summary": "from sam may open folders on macbook until 4 Dec 15:00", "state": "counts", "counts": true, "verb": "folders", "access": access("grant", json!(1800003600u64))}
         ]}))
         .unwrap()
     }
 
+    /// The device's grants are the ones the CLI says are its own access here,
+    /// found by its key: never by matching a name in the summary (a device
+    /// addressed by its key name matched none, and End now said "No grant").
     #[test]
     fn end_now_names_exactly_the_devices_own_grants_here() {
         let r = rows();
-        let mine: Vec<&str> = of_device(&r, "sam", "macbook").iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(mine, ["aa11"], "not on another device, not a group's, not revoked, not a longer name");
-        assert_eq!(for_cap(&r, "sam", "macbook", "transfer").map(|g| g.name.as_str()), Some("aa11"));
-        assert_eq!(for_cap(&r, "sam", "macbook", "shell"), None);
-        assert_eq!(cap_of(&r[0]), Some("files"));
+        let mine: Vec<&str> = of_device(&r, SAM).iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(mine, ["aa11", "ee55"], "not on another device, not a group's, not revoked");
+        assert_eq!(of_device(&r, &SAM.to_ascii_uppercase()).len(), 2, "hex in any case");
+        assert!(of_device(&r, "").is_empty());
+        assert_eq!(for_cap(&r, SAM, "transfer").map(|g| g.name.as_str()), Some("aa11"));
+        assert_eq!(for_cap(&r, SAM, "shell"), None);
+        assert_eq!(r[0].access.as_ref().map(|a| a.by_pairing), Some(true));
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
+    }
+
+    /// Extend runs only what the CLI said it can extend, to the end it said:
+    /// a code pairing's grant that ends with the pairing is left out.
+    #[test]
+    fn extend_runs_only_what_the_cli_can_extend() {
+        let r = rows();
+        assert_eq!(
+            extend_args(&of_device(&r, SAM), "5a1c00000000000000aa"),
+            [grant_args("5a1c00000000000000aa", "folders", Some(1800003600)), revoke_args("ee55")]
+        );
+        assert!(extend_args(&[&r[0]], "sam").is_empty(), "the code pairing's grant cannot outlast it");
     }
 
     /// A grant's own end, for Undo: a time, no end (null), or not said

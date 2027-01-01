@@ -645,11 +645,11 @@ pub(crate) fn attach_intro(
     now: u64,
 ) -> Result<()> {
     let Grantee::Device(subject) = grant.from else { return Ok(()) };
-    if queued_enrols.contains(&subject)
-        || filament_peerloop::access_store::member_keys(store, Some(&me), local, now).contains(&subject)
-    {
-        return Ok(());
-    }
+    let pair = match rests_on(store, local, me, subject, queued_enrols, now) {
+        RestsOn::Member => return Ok(()),
+        RestsOn::Pair(pair, until) => Some((pair, until)),
+        RestsOn::Nothing => None,
+    };
     let who = format!("{} ({})", label(&subject), device_id(&subject));
     let enrol = enrol_hint(crate::access_target::petname_of(&subject).as_deref());
     if !device_layer {
@@ -665,7 +665,7 @@ pub(crate) fn attach_intro(
             ),
         ));
     }
-    let Some((pair, pair_until)) = filament_peerloop::access_gate::live_pair_of(store, local, me, subject, now) else {
+    let Some((pair, pair_until)) = pair else {
         return Err(err(
             ExitKind::Denied,
             format!(
@@ -679,6 +679,91 @@ pub(crate) fn attach_intro(
         (a, b) => a.or(b),
     };
     Ok(())
+}
+
+/// What a new grant to `subject` on this device rests on ([`attach_intro`]):
+/// its membership of the mesh (or an enrolment queued with it), this device's
+/// live pairing of it (its hash and end), or nothing. Pure over its inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestsOn {
+    Member,
+    Pair(Hash, Option<u64>),
+    Nothing,
+}
+
+/// [`RestsOn`] for `subject`, as [`attach_intro`] and [`access_here`] both
+/// read it. Pure over its inputs.
+pub(crate) fn rests_on(
+    store: &tunlion_objects::Store,
+    local: &filament_peerloop::access_store::LocalState,
+    me: DeviceKey,
+    subject: DeviceKey,
+    queued_enrols: &[DeviceKey],
+    now: u64,
+) -> RestsOn {
+    if queued_enrols.contains(&subject) || filament_peerloop::access_store::member_keys(store, Some(&me), local, now).contains(&subject) {
+        return RestsOn::Member;
+    }
+    match filament_peerloop::access_gate::live_pair_of(store, local, me, subject, now) {
+        Some((pair, until)) => RestsOn::Pair(pair, until),
+        None => RestsOn::Nothing,
+    }
+}
+
+/// How long Extend moves an end: the app window's "Extend 1 hour".
+pub(crate) const EXTEND_SECS: u64 = 3600;
+
+/// What a grant is in one device's access here: whose access it is, what it
+/// rests on, how it is ended and where Extend moves its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccessHere {
+    /// The device whose own access on this device the grant is.
+    pub(crate) device: DeviceKey,
+    /// Made under a code pairing (an introduction), else a grant that rests on
+    /// membership of the mesh.
+    pub(crate) by_pairing: bool,
+    /// `revoke` signs its end as this device; false: it takes owner proof.
+    pub(crate) ends_here: bool,
+    /// The end "Extend 1 hour" gives it: `grant` caps a grant at the end of
+    /// the pairing it rests on, so a grant that already ends with its pairing
+    /// cannot be extended (None), nor can one with no end.
+    pub(crate) extends_to: Option<u64>,
+}
+
+/// THE decision of what gives a device its own access on this device and how
+/// that access is ended and extended: the app window offers End now and Extend
+/// from it (`grants --json` carries it on each row), and it is built from the
+/// same rules the commands those buttons run apply: `revoke`
+/// ([`revoke_is_device_layer`]) and `grant` ([`rests_on`], the cap
+/// [`attach_intro`] sets). A grant that counts, to one device, for a verb on
+/// this device is that device's own access: a code pairing's grants, a grant
+/// this device signed, one signed with owner proof. A grant to a group,
+/// everyone or a mesh (how a join-key member is let in) is not one device's
+/// own, and ending it is not this device's call for one device: None. Pure
+/// over its inputs.
+pub(crate) fn access_here(
+    row: &GrantRow,
+    store: &tunlion_objects::Store,
+    local: &filament_peerloop::access_store::LocalState,
+    me: &DeviceKey,
+    queued_enrols: &[DeviceKey],
+    now: u64,
+) -> Option<AccessHere> {
+    if !row.counts() {
+        return None;
+    }
+    let (device, _) = one_device_here(&row.grant, me)?;
+    let extends_to = row.grant.until.and_then(|until| {
+        let ceiling = match rests_on(store, local, *me, device, queued_enrols, now) {
+            RestsOn::Member => None,
+            RestsOn::Pair(_, end) => end,
+            RestsOn::Nothing => return None,
+        };
+        let to = until.max(now).saturating_add(EXTEND_SECS);
+        let to = ceiling.map_or(to, |c| to.min(c));
+        (to > until).then_some(to)
+    });
+    Some(AccessHere { device, by_pairing: row.grant.intro.is_some(), ends_here: revoke_is_device_layer(row, me), extends_to })
 }
 
 /// The owner-proof path every fleet-layer grant, revoke and never takes: ONE
@@ -737,7 +822,7 @@ fn report_queued(action: &str, text: &str, added: usize, count: usize, review: b
 
 use filament_peerloop::owner_plan::grant_state as row_state;
 
-fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
+fn row_json(r: &GrantRow, me: &DeviceKey, access: Option<AccessHere>) -> Value {
     json!({
         "name": hash_id(&r.name),
         "summary": grant_text(&r.grant),
@@ -748,6 +833,16 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
         "counts": r.counts(),
         "signed_by_this_device": r.signer.device_key().as_ref() == Some(me),
         "signer": filament_peerloop::access_store::cred_id(&r.signer),
+        "verb": grant_verb_word(&r.grant.verb),
+        // [`access_here`]: the device (its key, hex) whose own access here
+        // this grant is, what it rests on, how it is ended and the end
+        // Extend gives it; null when it is no one device's own access here.
+        "access": access.map(|a| json!({
+            "device": hex::encode(a.device),
+            "by": if a.by_pairing { "pairing" } else { "grant" },
+            "ends_by": if a.ends_here { "this device" } else { "owner proof" },
+            "extends_to": a.extends_to,
+        })),
     })
 }
 
@@ -783,7 +878,10 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     crate::access_target::set_group_labels(ps.store());
     let rows: Vec<GrantRow> = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     if json_out {
-        ui::json_out(&json!({ "ok": true, "grants": rows.iter().map(|r| row_json(r, &me)).collect::<Vec<_>>() }));
+        let queued = queued_enrolments(&config_dir)?;
+        let now = now_utc_secs();
+        let access = |r: &GrantRow| access_here(r, ps.store(), ps.local_state(), &me, &queued, now);
+        ui::json_out(&json!({ "ok": true, "grants": rows.iter().map(|r| row_json(r, &me, access(r))).collect::<Vec<_>>() }));
         return Ok(());
     }
     let show_all = ui::enabled(ui::Level::Debug);
@@ -1046,9 +1144,9 @@ mod tests {
         let _cfg = crate::tests::scratch_config_dir("grants_json_names_each_grants_own_end");
         let me = [1u8; 32];
         let mut r = row(Target::Device(me), PublicKey::ed25519(me));
-        assert_eq!(row_json(&r, &me)["until"], Value::Null, "no end: null, never absent");
+        assert_eq!(row_json(&r, &me, None)["until"], Value::Null, "no end: null, never absent");
         r.grant.until = Some(1_796_398_200);
-        let v = row_json(&r, &me);
+        let v = row_json(&r, &me, None);
         assert_eq!(v["until"], 1_796_398_200u64);
         assert_eq!(v["signed_by_this_device"], true);
     }
@@ -1473,6 +1571,98 @@ mod tests {
         assert!(revoke_is_device_layer(&row(Target::Device(other), PublicKey::ed25519(me)), &me));
         assert!(!revoke_is_device_layer(&row(Target::Device(other), cred.clone()), &me));
         assert!(!revoke_is_device_layer(&row(Target::All, cred), &me));
+    }
+
+    /// [`access_here`] for each kind of access a device holds here: a code
+    /// pairing's grant (ended here, not extendable past the pairing), a
+    /// shorter grant under a pairing (extendable up to the pairing's end), a
+    /// member's own grant (extendable by an hour), one signed with owner
+    /// proof (ended here, no end to move), and a rule for everyone (how a
+    /// join-key member is let in: no one device's own, so nothing). End now's
+    /// `revoke` of the code pairing's grant really ends that access.
+    #[test]
+    fn access_here_decides_each_kind_of_access() {
+        use filament_peerloop::access_store::{PersistentAccessStore, decide};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tunlion_objects::{CredKind, Credential, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let _cfg = crate::tests::scratch_config_dir("access-here-kinds");
+        let key = |seed: u8| {
+            let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            (kp, pk)
+        };
+        let dir = std::env::temp_dir().join(format!("tl-access-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let ppk = sk.public_key();
+        let by_phrase = |o: Object| Signed::sign(o, ppk.clone(), |m| sk.sign(m).to_vec());
+        let (me_kp, me) = key(1);
+        let by_me = |o: Object| Signed::sign(o, PublicKey::ed25519(me), |m| me_kp.sign(m).as_ref().to_vec());
+        let sign = |m: &[u8]| -> std::result::Result<[u8; 64], String> { Ok(me_kp.sign(m).as_ref().try_into().unwrap()) };
+        let ((_, member), (_, owned), (_, coded), (_, short)) = (key(2), key(3), key(4), key(5));
+        let now = 1_800_000_000;
+        let day = now + 86_400;
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&ppk)).unwrap();
+        let everyone = by_phrase(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::All, verb: GrantVerb::Use(Verb::Folders), target: Target::Device(me), until: None }));
+        let owner_grant = by_phrase(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(owned), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(me), until: None }));
+        let member_grant = by_me(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(member), verb: GrantVerb::Use(Verb::Files), target: Target::Device(me), until: Some(now + 600) }));
+        for o in [
+            by_phrase(Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } }),
+            by_phrase(Object::Mesh { window: 86_400, until: None }),
+            by_phrase(Object::Enrol { device: me, until: None, name: None }),
+            by_phrase(Object::Enrol { device: member, until: None, name: None }),
+            by_phrase(Object::Enrol { device: owned, until: None, name: None }),
+            everyone.clone(),
+            owner_grant.clone(),
+            member_grant.clone(),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.record_heard(now).unwrap();
+        // A person connected with a code for a day: their grant ends with it.
+        let (_, coded_grants) = filament_peerloop::access_gate::introduce_in(&mut ps, me, &sign, coded, day, &[tunlion_access::Verb::Files]).unwrap();
+        // A person paired for a day whose grant ends in ten minutes.
+        filament_peerloop::access_gate::introduce_in(&mut ps, me, &sign, short, day, &[]).unwrap();
+        filament_peerloop::access_gate::grant_here_in(&mut ps, me, &sign, short, tunlion_access::Verb::Files, Some(now + 600), now).unwrap();
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+        let of = |name: Hash| access_here(rows.iter().find(|r| r.name == name).unwrap(), ps.store(), ps.local_state(), &me, &[], now);
+        let of_device = |d: DeviceKey| rows.iter().filter_map(|r| access_here(r, ps.store(), ps.local_state(), &me, &[], now)).filter(|a| a.device == d).collect::<Vec<_>>();
+
+        assert_eq!(
+            of(coded_grants[0].1),
+            Some(AccessHere { device: coded, by_pairing: true, ends_here: true, extends_to: None }),
+            "a code pairing's grant ends here and cannot outlast the pairing"
+        );
+        assert_eq!(
+            of_device(short),
+            vec![AccessHere { device: short, by_pairing: true, ends_here: true, extends_to: Some(now + 600 + EXTEND_SECS) }],
+            "a shorter grant under a pairing extends by the hour, inside the pairing"
+        );
+        assert_eq!(of(member_grant.hash()), Some(AccessHere { device: member, by_pairing: false, ends_here: true, extends_to: Some(now + 600 + EXTEND_SECS) }));
+        assert_eq!(of(owner_grant.hash()), Some(AccessHere { device: owned, by_pairing: false, ends_here: true, extends_to: None }), "owner proof's grant on this device ends here; no end to move");
+        assert_eq!(of(everyone.hash()), None, "a rule for everyone is no one device's own access");
+
+        // The grant 'Extend 1 hour' asks for, under the same pairing cap:
+        // it reaches exactly `extends_to`, never past the pairing.
+        let mut g = Grant { accounts: None, intro: None, from: Grantee::Device(short), verb: GrantVerb::Use(Verb::Files), target: Target::Device(me), until: Some(day + 3600) };
+        attach_intro(&mut g, ps.store(), ps.local_state(), me, true, &[], now).unwrap();
+        assert_eq!(g.until, Some(day), "grant caps at the pairing's end, which access_here reads");
+
+        // End now: `revoke` of the code pairing's grant, signed here, ends
+        // that person's access.
+        let files = tunlion_access::Ask::Use(tunlion_access::Verb::Files);
+        assert!(decide(ps.store(), &me, ps.local_state(), &coded, &files, now).0, "the code pairing lets them send files");
+        let row = rows.iter().find(|r| r.name == coded_grants[0].1).unwrap();
+        assert!(revoke_is_device_layer(row, &me));
+        ps.insert_signed(&by_me(Object::Revoke { grant: row.name })).unwrap();
+        assert!(!decide(ps.store(), &me, ps.local_state(), &coded, &files, now).0, "End now ended it");
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+        assert!(rows.iter().filter_map(|r| access_here(r, ps.store(), ps.local_state(), &me, &[], now)).all(|a| a.device != coded), "nothing left to end");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

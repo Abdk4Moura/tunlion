@@ -260,3 +260,28 @@ fn a_second_telemetry_default_is_caught() {
         assert_eq!(hits.len(), 1, "{f}: {copy}");
     }
 }
+
+/// Whose own access on this device a grant is, and how it is ended and
+/// extended, is decided once: `grant_cmd::access_here`, carried on each
+/// `grants --json` row as `access`. No client finds a device's grants from
+/// the words of a grant's summary (a device the window addresses by its key
+/// name matched none, and End now said "No grant"), or moves an end itself:
+/// the window and tray extend only through `grants::extend_args`, to the end
+/// the CLI said.
+#[test]
+fn only_access_here_decides_a_devices_own_access_here() {
+    let cli = shipped(&["cli/src", "crates/tunlion-core/src", "crates/filament-peerloop/src"]);
+    let defs = calls(&cli, &["fn access_here("]);
+    assert_eq!(defs.len(), 1, "one function decides a device's own access here: {defs:?}");
+    assert!(defs[0].starts_with("cli/src/grant_cmd.rs:"), "{defs:?}");
+    let desktop = shipped(&["desktop"]);
+    let by_words = calls(&desktop, &["summary.starts_with(", "summary.contains(", "summary.find("]);
+    assert!(by_words.is_empty(), "a client finds grants by their summary words: {by_words:?}");
+    let grants = calls(&desktop, &["grant_args("]);
+    let allowed = |h: &String| h.starts_with("desktop/common/src/grants.rs:") || h.starts_with("desktop/popover/src/window.rs:");
+    assert!(grants.iter().all(allowed), "a new grant is asked for outside grants.rs (Extend) and the window's Undo: {grants:?}");
+    // The window's one other `grant_args`: Undo, which re-grants the end a
+    // grant had, never a moved one.
+    let window: Vec<&String> = grants.iter().filter(|h| h.starts_with("desktop/popover/src/window.rs:")).collect();
+    assert_eq!(window.len(), 1, "the window asks for a grant only in Undo: {window:?}");
+}
