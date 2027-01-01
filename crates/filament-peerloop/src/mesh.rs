@@ -420,6 +420,19 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn listen_addrs(&self) -> Vec<IpAddr> {
         overlay_bind_set(self.my_addr(), self.my_addr_v4())
     }
+    /// Listen on TCP `port` on this device's overlay addresses in front of
+    /// the host (the built-in ssh server): the peers' packets to it reach the
+    /// daemon's own stack, never the host's. A host without a packet plane
+    /// cannot.
+    async fn capture_listen(&self, _port: u16) -> Result<Box<dyn MeshListener>, String> {
+        Err("this overlay cannot serve a port of its own".to_string())
+    }
+    /// The device key behind a peer's overlay address, and this device's
+    /// name for it: who a connection [`MeshTunnel::capture_listen`] accepted
+    /// came from. `None`: unknown.
+    fn device_at(&self, _addr: IpAddr) -> Option<([u8; 32], String)> {
+        None
+    }
     /// Listen on `port` on ONE of [`MeshTunnel::listen_addrs`], and nowhere
     /// else. Any other address is refused.
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String>;

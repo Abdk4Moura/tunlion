@@ -433,7 +433,7 @@ fn rig(v: &Value) -> FilterRig {
     let world = world();
     let me = st(&setup["me"]);
     let relayed = setup["relayed"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap() as u16).collect();
-    let own = Own { addrs: world.interfaces[&me].addrs.clone(), overlays: world.overlays.clone(), relayed };
+    let own = Own { addrs: world.interfaces[&me].addrs.clone(), overlays: world.overlays.clone(), relayed, served: Vec::new() };
     let states = setup["states"]
         .as_object()
         .unwrap()

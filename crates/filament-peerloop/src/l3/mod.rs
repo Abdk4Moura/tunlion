@@ -603,6 +603,14 @@ pub struct L3 {
     /// When this device first verified each key: what decides who holds a
     /// shared v4 overlay address ([`v4_owner`]).
     v4_ledger: Arc<std::sync::Mutex<v4_owner::Ledger>>,
+    /// The daemon's own server stack (the built-in ssh server): a userspace
+    /// TCP stack holding only this device's overlay addresses, fed the peer
+    /// packets the gate says the daemon serves itself
+    /// ([`Gate::served_packet`]) instead of the host's. Set once, by
+    /// [`L3::capture_listen`]; every pump reads it.
+    capture: Arc<std::sync::OnceLock<Arc<NetstackTun>>>,
+    /// The ports [`L3::capture_listen`] serves, one listener each.
+    capture_ports: Mutex<Vec<u16>>,
 }
 
 /// What `status` says is in use: the exit whose routes the system reports
@@ -733,6 +741,45 @@ pub mod policy_route {
 /// (fd_limit).
 pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     crate::process::command(program)
+}
+
+/// Send one packet this device wants on the overlay to the peer whose route
+/// covers `dst`: recorded with the gate first (so its reply is recognised),
+/// and never a silent drop for size (too_big.rs). The one outbound path, for
+/// the host's packets and the daemon's own server's.
+async fn route_out(
+    pkt: &[u8],
+    dst: IpAddr,
+    routes: &Mutex<RouteTable>,
+    gate: &Gate,
+    endpoint: &Endpoint,
+    health: &health::Health,
+    size_counts: &TooBigCounts,
+) {
+    let peer = routes.lock().await.lookup_with_pid(dst);
+    let Some((t, pid)) = peer else {
+        gate.unrouted();
+        return;
+    };
+    gate.outbound(&pid, pkt);
+    match too_big::decide(pkt, t.max_datagram_size()) {
+        too_big::Fit::Send => {
+            let _ = t.send_datagram(pkt);
+        }
+        too_big::Fit::Reply(r) => {
+            size_counts.replied.fetch_add(1, Ordering::Relaxed);
+            let _ = endpoint.send_tun(&r, health).await;
+        }
+        too_big::Fit::Fragments(fs) => {
+            size_counts.fragmented.fetch_add(1, Ordering::Relaxed);
+            for f in fs {
+                let _ = t.send_datagram(&f);
+            }
+        }
+        too_big::Fit::Drop => {
+            size_counts.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl L3 {
@@ -920,6 +967,8 @@ impl L3 {
             access,
             upstream_dns,
             v4_ledger,
+            capture: Arc::new(std::sync::OnceLock::new()),
+            capture_ports: Mutex::new(Vec::new()),
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -997,35 +1046,29 @@ impl L3 {
                     }
                     continue;
                 }
-                let peer = routes.lock().await.lookup_with_pid(dst);
-                if let Some((t, pid)) = peer {
-                    // Recorded first, so the reply to it is recognised.
-                    gate.outbound(&pid, &buf[..n]);
-                    // Never a silent drop for size: a packet the link cannot
-                    // carry gets the answer a router gives (too_big.rs).
-                    match too_big::decide(&buf[..n], t.max_datagram_size()) {
-                        too_big::Fit::Send => {
-                            let _ = t.send_datagram(&buf[..n]);
-                        }
-                        too_big::Fit::Reply(r) => {
-                            size_counts.replied.fetch_add(1, Ordering::Relaxed);
-                            let _ = endpoint.send_tun(&r, &health).await;
-                        }
-                        too_big::Fit::Fragments(fs) => {
-                            size_counts.fragmented.fetch_add(1, Ordering::Relaxed);
-                            for f in fs {
-                                let _ = t.send_datagram(&f);
-                            }
-                        }
-                        too_big::Fit::Drop => {
-                            size_counts.dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                } else {
-                    gate.unrouted();
-                }
+                route_out(&buf[..n], dst, &routes, &gate, &endpoint, &health, &size_counts).await;
             }
         })
+    }
+
+    /// Carry the daemon's own server stack's replies ([`L3::capture_listen`])
+    /// to the peers, by the same routing every outbound packet takes.
+    fn spawn_capture_reader(&self, stack: Arc<NetstackTun>) {
+        let endpoint = self.endpoint.clone();
+        let routes = self.routes.clone();
+        let gate = self.gate.clone();
+        let size_counts = self.too_big.clone();
+        let health = self.health.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok(n) = stack.recv(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let Some(dst) = dest_ip(&buf[..n]) else { continue };
+                route_out(&buf[..n], dst, &routes, &gate, &endpoint, &health, &size_counts).await;
+            }
+        });
     }
 
     async fn start_reader(&self) {
@@ -1208,6 +1251,49 @@ impl L3 {
     /// [`crate::mesh::overlay_bind_set`]).
     pub fn listen_addrs(&self) -> Vec<IpAddr> {
         crate::mesh::overlay_bind_set(self.my_addr(), self.my_addr_v4())
+    }
+
+    /// Listen on TCP `port` on this device's overlay addresses IN FRONT of
+    /// the host: the peers' packets to it go to the daemon's own stack, never
+    /// the host's, so it works with an sshd listening on 0.0.0.0:22 and
+    /// leaves that sshd reachable on every other address. Both modes. The
+    /// gate then lets a peer's own packets reach it
+    /// (`tunlion_access::filter::Own::daemon_served`); the server decides.
+    pub async fn capture_listen(&self, port: u16) -> Result<OverlayListener> {
+        let id = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow!("this overlay has no identity, so no address of its own to serve"))?;
+        // Held to the end: callers registering ports at once open one stack.
+        let mut ports = self.capture_ports.lock().await;
+        // One server per port: a second listener would split its SYNs.
+        if ports.contains(&port) {
+            return Err(anyhow!("overlay port {port} is already served by this daemon"));
+        }
+        let stack = match self.capture.get() {
+            Some(s) => s.clone(),
+            None => {
+                let v6 = format!("{}/128", id.addr());
+                let v4 = format!("{}/32", id.addr_v4());
+                let stack = Arc::new(NetstackTun::open_dual("tunlion-served", &v6, Some(&v4), self.mtu)?);
+                if self.capture.set(stack.clone()).is_err() {
+                    return Err(anyhow!("the served stack was opened twice"));
+                }
+                self.spawn_capture_reader(stack.clone());
+                stack
+            }
+        };
+        let listener = stack.listen(port).await?;
+        ports.push(port);
+        // Only once the listener is armed: until then the port is the host's.
+        self.gate.capture(port);
+        Ok(OverlayListener::Netstack(listener))
+    }
+
+    /// The device key behind overlay address `addr`, and this device's name
+    /// for it ([`Gate::device_at`]).
+    pub fn device_at(&self, addr: IpAddr) -> Option<([u8; 32], String)> {
+        self.gate.device_at(addr)
     }
 
     /// Listen on `port` on ONE overlay address of this device, in both modes:
@@ -1460,6 +1546,7 @@ impl L3 {
         let same_transport = self.pump_links.pumping(pid, &t);
         let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone());
         let pumps = self.pump_links.clone();
+        let capture = self.capture.clone();
         let handle = tokio::spawn(async move {
             // One timer for the pump's life. A `sleep` inside the select was a
             // new timer registered and cancelled for every packet, on the
@@ -1475,7 +1562,13 @@ impl L3 {
                             for pkt in batch.drain(..) {
                                 gate.received(&pump_pid);
                                 if gate.inbound(&pump_pid, &pkt) {
-                                    if endpoint.send_tun(&pkt, &health).await {
+                                    // A port the daemon serves itself (ssh on
+                                    // the overlay): its stack, never the host's.
+                                    if let Some(stack) = capture.get().filter(|_| gate.served_packet(&pkt)) {
+                                        if stack.send(&pkt).await.is_ok() {
+                                            gate.delivered(&pump_pid);
+                                        }
+                                    } else if endpoint.send_tun(&pkt, &health).await {
                                         gate.delivered(&pump_pid);
                                     } else {
                                         tun_err.fetch_add(1, Ordering::Relaxed);
@@ -2161,6 +2254,15 @@ impl MeshTunnel for L3 {
     }
     fn listen_addrs(&self) -> Vec<IpAddr> {
         L3::listen_addrs(self)
+    }
+    async fn capture_listen(&self, port: u16) -> Result<Box<dyn MeshListener>, String> {
+        L3::capture_listen(self, port)
+            .await
+            .map(|l| Box::new(l) as Box<dyn MeshListener>)
+            .map_err(|e| e.to_string())
+    }
+    fn device_at(&self, addr: IpAddr) -> Option<([u8; 32], String)> {
+        L3::device_at(self, addr)
     }
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String> {
         L3::bind_on(self, addr, port)
@@ -3193,6 +3295,8 @@ mod tests {
             exit_refusal: std::sync::Mutex::new(None),
             next_seq: std::sync::Arc::new(|| 1),
             upstream_dns: Vec::new(),
+            capture: Arc::new(std::sync::OnceLock::new()),
+            capture_ports: tokio::sync::Mutex::new(Vec::new()),
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
                 None,
                 std::sync::Arc::new(super::HostAccess::default),
@@ -4166,6 +4270,68 @@ mod peerlink_tests {
             store.insert(&o, &v).unwrap();
         }
         store
+    }
+
+    /// The capture hook: a port the daemon serves itself on its overlay
+    /// address takes the peers' connections IN FRONT of the host's listener
+    /// on the same port (here B's own stack stands in for an sshd on
+    /// 0.0.0.0:22), whatever the engine says about that port (A holds no grant
+    /// for 22 on B); the server learns who it is from the source address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_captured_port_reaches_the_daemons_server_in_front_of_the_host() {
+        let a_id = identity();
+        let (b_id, b_kp) = identity_and_key();
+        let (a_addr, b_addr) = (a_id.addr(), b_id.addr());
+        let (a_key, b_key) = (a_id.pubkey(), b_id.pubkey());
+        let b_store = Arc::new(store_sharing(&b_id, &b_kp, a_key, 19110));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let a = L3::start(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace).await.unwrap();
+        let b = L3::start_with(
+            &format!("{b_addr}/128"),
+            1280,
+            Some(b_id),
+            L3Mode::Userspace,
+            L3Options {
+                access: Arc::new(move || HostAccess {
+                    self_key: Some(b_key),
+                    store: Some(b_store.clone()),
+                    local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
+                    now_utc: now,
+                }),
+                ..L3Options::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (ab, ba) = TestLink::pair();
+        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, Some(b_key), ab).await;
+        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, Some(a_key), ba).await;
+        a.note_link_verdicts(vec![("pid-b".into(), Liveness::Up { rtt_ms: 1 })]);
+        b.note_link_verdicts(vec![("pid-a".into(), Liveness::Up { rtt_ms: 1 })]);
+
+        let dial = |l3: Arc<L3>| async move { tokio::time::timeout(std::time::Duration::from_secs(10), l3.dial(b_addr, 22)).await };
+        let host = b.bind(22).await.expect("the host's own listener on 22");
+        let host_took = tokio::spawn(async move { host.accept().await.is_ok() });
+        let captured = b.capture_listen(22).await.expect("capture 22");
+        assert!(b.capture_listen(22).await.is_err(), "one server per port");
+        let server = tokio::spawn(async move {
+            let (mut stream, src) = captured.accept().await.expect("accept");
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(b"served").await.unwrap();
+            let _ = stream.shutdown().await;
+            (buf, src)
+        });
+        let mut conn = dial(a.clone()).await.expect("dial completes").expect("captured port reached");
+        conn.write_all(b"hello").await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), conn.read_to_end(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(reply, b"served");
+        let (got, src) = server.await.unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(b.device_at(src), Some((a_key, "alice".to_string())), "the server knows who by the source address");
+        assert!(!host_took.is_finished(), "the host's listener never saw it");
+        host_took.abort();
     }
 
     /// The acceptance path for a zero-privilege node: two userspace L3 endpoints
