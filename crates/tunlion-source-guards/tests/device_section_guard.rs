@@ -98,6 +98,25 @@ fn a_devices_section_and_details_are_decided_in_one_place() {
     let lets: Vec<String> = code_lines(&view).into_iter().filter(|l| l.starts_with("let tier =")).collect();
     assert_eq!(lets.len(), 1, "one `let tier =` in device_view.rs: {lets:#?}");
     assert!(lets[0].contains("row_tier("), "the row's tier is not row_tier's: {}", lets[0]);
+    // The pickers render the same section: `send`/`mount`'s picker word and
+    // the share picker's kind are read off `record_section`, no rule of their own.
+    let names = code_lines(&tunlion_source_scan::workspace_read("cli/src/device_names.rs")).join("\n");
+    let relation = &names[names.find("pub(crate) fn device_relation(").expect("device_relation is gone")..];
+    let relation = &relation[..relation.find("\n}").unwrap_or(relation.len())];
+    assert!(relation.contains("record_section(") && relation.contains("picker_word()"), "device_relation decides on its own:\n{relation}");
+    assert!(!relation.contains("cert_for_key") && !relation.contains("owner_device_here("), "device_relation reads a fact of its own:\n{relation}");
+    let expose = code_lines(&tunlion_source_scan::workspace_read("cli/src/expose.rs")).join("\n");
+    assert!(!expose.contains("fn classify("), "expose keeps a second rule (classify)");
+    assert!(expose.contains("kind_of(crate::device_view::record_section("), "the share picker's kind is not the listed section");
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+        if rel == SHARED || rel.contains("/tests/") || rel.ends_with("tests.rs") {
+            continue;
+        }
+        for t in code_lines(&text) {
+            assert!(!t.contains("\"MY DEVICE\""), "{rel}: a picker word outside the shared file: {t}");
+            assert!(!t.contains("row_tier(") || rel == "cli/src/device_view.rs", "{rel}: a section made outside device_view: {t}");
+        }
+    }
     // A removed device is in no section, in the shared rule.
     let shared = tunlion_source_scan::workspace_read(SHARED);
     assert!(shared.contains("if f.removed {\n        return None;"), "section_of no longer leaves a removed device out");

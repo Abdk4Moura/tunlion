@@ -205,6 +205,7 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
                         .and_then(filament_peerloop::recv::store::delegated_ceiling)
                         .unwrap_or_default(),
                     state: access["state"].as_str().filter(|s| *s != "active").map(str::to_string),
+                    access_ends: access["accessUntil"].as_u64(),
                     ..Default::default()
                 }),
                 // A fleet sibling has no pair secret, so no pair channel.
@@ -685,7 +686,12 @@ pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str
 /// `device_section::detail_rows` says them: the window shows these and adds
 /// none. Pure.
 pub(crate) fn details_json(f: &crate::device_section::DetailFacts) -> Value {
-    Value::Array(crate::device_section::detail_rows(f).into_iter().map(|(label, value)| json!({"label": label, "value": value})).collect())
+    Value::Array(
+        crate::device_section::detail_rows(f)
+            .into_iter()
+            .map(|r| json!({"label": r.label, "value": r.value, "at": r.at}))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

@@ -387,6 +387,27 @@ pub(crate) fn row_tier(f: &TierFacts) -> Option<fleet_ui::devices::DeviceTier> {
     })
 }
 
+pub(crate) use filament_peerloop::recv::store::record_is_temporary;
+
+/// THE section of one stored record (`Value::Null` for a device known only
+/// by `key`), by [`row_tier`]: what a picker (`device_names::device_relation`)
+/// and the share picker (`expose::reachers`) render, the same section
+/// `devices` lists it under. None: not listed (the owner removed it).
+pub(crate) fn record_section(record: &Value, key: Option<[u8; 32]>) -> Option<fleet_ui::devices::DeviceTier> {
+    let cert = filament_peerloop::recv::store::record_cert(record);
+    let key = key.or_else(|| cert.as_ref().map(|c| c.device_pub)).or_else(|| filament_peerloop::recv::store::record_key(record));
+    row_tier(&TierFacts {
+        cert: cert.as_ref(),
+        holds_identity: same_owner_key().is_some(),
+        owner_enrolled: key.is_some_and(|k| crate::device_names::owner_device_listed_here(&k)),
+        invited_as_person: record["invitedAs"].as_str() == Some("person"),
+        ephemeral: record_is_temporary(record),
+        standing: key
+            .map(|k| crate::device_names::standing_here(&k))
+            .unwrap_or(filament_peerloop::access_store::Standing::Outside),
+    })
+}
+
 /// Whether Forget is offered for a listed row (`canForget` in `devices
 /// --json`; no client decides it): a person or a paired device this device
 /// holds a record of (`Section::forgettable`). `devices forget` then drops
@@ -468,7 +489,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let cert = filament_peerloop::recv::store::record_cert(own_record);
             let record = first.get(name.as_str()).copied();
             let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
-            let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
+            let ephemeral = record.is_some_and(record_is_temporary);
             let device_key = cert
                 .as_ref()
                 .map(|c| c.device_pub)

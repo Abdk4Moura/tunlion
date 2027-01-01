@@ -236,19 +236,16 @@ pub(crate) struct Reacher {
     pub(crate) kind: Kind,
 }
 
-/// Which kind a device record is. Short-lived devices (ephemeral, or invited
-/// as a runner) are runners and never `mine`; a device
-/// certified by this owner, and not recorded as joined as a person, is the
-/// owner's own; anything else is a person's. Pure.
-pub(crate) fn classify(own_cert: bool, invited_as: Option<&str>, ephemeral: bool) -> Kind {
-    // The same test as the devices list (tunlion-core `devices.rs`): a
-    // record marked ephemeral, or one invited as a runner, is temporary.
-    if ephemeral || invited_as == Some("runner") {
-        Kind::Runner
-    } else if own_cert && invited_as != Some("person") {
-        Kind::Own
-    } else {
-        Kind::Person
+/// The kind a device's section is, to the share picker: the section
+/// `devices` lists it under (`device_view::record_section`), never a rule of
+/// its own. A runner is never `mine`; the owner's own devices are; anyone
+/// else's, paired or not yet certified, is a person's. Pure.
+pub(crate) fn kind_of(section: crate::device_section::Section) -> Kind {
+    use crate::device_section::Section;
+    match section {
+        Section::Ephemeral => Kind::Runner,
+        Section::Fleet => Kind::Own,
+        Section::External | Section::Paired | Section::NeedsReview => Kind::Person,
     }
 }
 
@@ -271,12 +268,8 @@ pub(crate) fn reachers() -> Vec<Reacher> {
             if Some(key) == me {
                 return None;
             }
-            let own_cert = crate::device_names::owner_device_here(&key);
-            let kind = classify(
-                own_cert,
-                r["invitedAs"].as_str().filter(|k| matches!(*k, "person" | "runner")),
-                filament_peerloop::recv::store::record_is_ephemeral(r),
-            );
+            // Not listed (the owner removed it): not offered either.
+            let kind = kind_of(crate::device_view::record_section(r, Some(key))?);
             Some(Reacher { name, key, kind })
         })
         .collect();
@@ -1015,6 +1008,24 @@ mod tests {
 
     #[test]
     fn devices_are_classified_own_person_runner() {
+        // The share picker's kind is the section `devices` lists it under
+        // (`device_section::section_of`, the one rule), read off a record's
+        // facts as `device_view::record_section` reads them.
+        let classify = |owner: bool, invited_as: Option<&str>, ephemeral: bool| {
+            let record = serde_json::json!({"invitedAs": invited_as, "ephemeral": ephemeral});
+            kind_of(
+                crate::device_section::section_of(&crate::device_section::SectionFacts {
+                    owner_device: owner,
+                    invited_as_person: invited_as == Some("person"),
+                    ephemeral: crate::device_view::record_is_temporary(&record),
+                    certified: true,
+                    holds_identity: true,
+                    removed: false,
+                })
+                .expect("listed"),
+            )
+        };
+        assert_eq!(crate::device_section::section_of(&crate::device_section::SectionFacts { removed: true, ..Default::default() }), None, "a removed device is not offered");
         // A runner is never `mine`: neither an ephemeral record nor one invited
         // as a runner, even with this owner's certificate (as the devices list).
         assert_eq!(classify(true, Some("runner"), false), Kind::Runner);

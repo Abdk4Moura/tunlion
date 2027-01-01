@@ -116,6 +116,21 @@ pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
     crate::access_book::read_active(read).unwrap_or(false)
 }
 
+/// Is the device `key` one of the owner's devices for a LISTING: enrolled,
+/// or enrolled and frozen (`access_store::is_owner_device_listed`). The fact
+/// `device_view::record_section` files a device by. `false` when this device
+/// holds no access store.
+pub(crate) fn owner_device_listed_here(key: &[u8; 32]) -> bool {
+    use filament_peerloop::access_store::{is_owner_device_listed, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| is_owner_device_listed(ps.store(), me.as_ref(), ps.local_state(), key, now);
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or(false);
+    }
+    crate::access_book::read_active(read).unwrap_or(false)
+}
+
 /// The key of the device a person calls `name` (as the CLI resolves names: the
 /// paired name, the owner's given name, a key name).
 pub(crate) fn key_called(name: &str) -> Option<[u8; 32]> {
@@ -127,15 +142,17 @@ pub(crate) fn owner_device_named(name: &str) -> bool {
     key_called(name).is_some_and(|key| owner_device_here(&key))
 }
 
-/// How a picker labels a device: one of the owner's own (`MY DEVICE`, by the
-/// store), one that carries another owner's certificate (`EXTERNAL`), or one
-/// only paired with (`PAIRED`).
+/// How a picker labels a device: the word of the section `devices` files it
+/// under (`Section::picker_word`, by `device_view::record_section`), so the
+/// picker and the list never disagree. Empty for a device no list shows.
 pub(crate) fn device_relation(name: &str) -> &'static str {
-    match key_called(name) {
-        Some(key) if owner_device_here(&key) => "MY DEVICE",
-        Some(key) if crate::device_view::cert_for_key(&key).is_some() => "EXTERNAL",
-        _ => "PAIRED",
-    }
+    let key = key_called(name);
+    let records = crate::devices_store::store().devices_records();
+    let record = records
+        .iter()
+        .find(|r| key.is_some() && filament_peerloop::recv::store::record_key(r) == key)
+        .or_else(|| records.iter().find(|r| filament_peerloop::recv::store::record_label(r) == Some(name)));
+    crate::device_view::record_section(record.unwrap_or(&serde_json::Value::Null), key).map_or("", |s| s.picker_word())
 }
 
 /// The refusal for a command aimed at a device the owner removed or froze, in

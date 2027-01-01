@@ -22,7 +22,10 @@ pub enum DeviceRelationship {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DetailRow {
     pub label: String,
+    /// The words; empty for a row that is only a time.
     pub value: String,
+    /// A time the client writes after the words, in its own time words.
+    pub at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -599,7 +602,7 @@ fn project_with(
     let section = crate::device_section::section_of(&crate::device_section::SectionFacts {
         owner_device: key.as_ref().is_some_and(enrolled),
         removed: standing.listed_apart(),
-        ephemeral: filament_peerloop::recv::store::record_is_ephemeral(record) || record["invitedAs"].as_str() == Some("runner"),
+        ephemeral: filament_peerloop::recv::store::record_is_temporary(record),
         invited_as_person: record["invitedAs"].as_str() == Some("person"),
         certified: cert.is_some() || member_key.is_some(),
         holds_identity: owner.is_some(),
@@ -740,10 +743,16 @@ fn project_with(
                 .map(|a| a.action.label().to_string())
                 .collect(),
             state: cut_word.map(str::to_string).or_else(|| facts.revoked.then(|| "revoked".to_string())).or_else(|| facts.expired.then(|| "expired".to_string())),
+            access_ends: expires_at,
+            last_change: match profile.delivery.kind {
+                DeliveryKind::Pending => Some(crate::device_section::LastChange::OnItsWay),
+                DeliveryKind::Delivered => Some(crate::device_section::LastChange::Delivered(profile.delivery.at)),
+                DeliveryKind::NotTracked => None,
+            },
             ..Default::default()
         })
         .into_iter()
-        .map(|(label, value)| DetailRow { label: label.to_string(), value })
+        .map(|r| DetailRow { label: r.label.to_string(), value: r.value, at: r.at })
         .collect(),
         section_heading: section.map(|s| s.heading().to_string()),
         own: section.is_some_and(|s| s.is_own()),

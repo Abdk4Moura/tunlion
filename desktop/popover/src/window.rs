@@ -908,7 +908,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_check(ck);
     ui.set_check_text(text.into());
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
-    sync(ui.get_device_facts(), wm::facts(&d).iter().map(fact).collect(), |m| ui.set_device_facts(m));
+    sync(ui.get_device_facts(), wm::facts(&d, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
     // No command to copy for a name with hidden characters.
     let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(d.command_name(), person) };
     ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));

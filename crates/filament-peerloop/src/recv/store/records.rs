@@ -249,6 +249,13 @@ pub fn record_is_ephemeral(record: &Value) -> bool {
     record["ephemeral"].as_bool() == Some(true)
 }
 
+/// Whether a record names a runner for a device list (a CI lease, a
+/// borrowed box): it says ephemeral, or it was invited as a runner. The one
+/// test every list files a temporary device by. Pure.
+pub fn record_is_temporary(record: &Value) -> bool {
+    record_is_ephemeral(record) || record["invitedAs"].as_str() == Some("runner")
+}
+
 /// Has this ephemeral record ended: lapsed (offline past its budget, or
 /// departed), or past its lease or certificate end? A revoked ephemeral record
 /// is kept, because revoking is the owner's own explicit decision. Pure.

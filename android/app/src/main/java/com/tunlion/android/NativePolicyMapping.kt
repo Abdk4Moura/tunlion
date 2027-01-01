@@ -123,7 +123,10 @@ internal fun mapDevicePolicy(policy: NativeDevicePolicy) = CoreDevicePolicy(
     enrollment = mapEnrollment(policy.enrollment),
     delivery = mapDelivery(policy.delivery),
     actions = policy.actions.map(::mapActionPolicy),
-    details = policy.details.map { it.label to it.value },
+    // The core's rows; a row's time is written in the phone's time words.
+    details = policy.details.map { row ->
+        row.label to listOfNotNull(row.value.takeIf { it.isNotEmpty() }, row.at?.let { whenWords(it.toLong()) }).joinToString(" ")
+    },
 )
 
 private fun mapLiftedBlock(block: NativeLiftedKeyBlock) = CoreLiftedKeyBlock(

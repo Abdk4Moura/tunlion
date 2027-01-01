@@ -90,8 +90,10 @@ pub struct Device {
     /// `devices forget` then drops this device's record of it and nothing
     /// else. Rendered, never decided here.
     pub can_forget: bool,
-    /// `details`: its Details rows as the CLI says them (`device_section::detail_rows`).
-    pub details: Vec<(String, String)>,
+    /// `details`: its Details rows as the CLI says them
+    /// (`device_section::detail_rows`): label, words, and a time to write
+    /// after them.
+    pub details: Vec<(String, String, Option<u64>)>,
 }
 
 /// Why a device is offline, as the CLI says it (`offlineWhy.kind`).
@@ -370,7 +372,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|r| Some((safe_text(r["label"].as_str()?), safe_text(r["value"].as_str()?))))
+                    .filter_map(|r| Some((safe_text(r["label"].as_str()?), safe_text(r["value"].as_str().unwrap_or_default()), r["at"].as_u64())))
                     .collect(),
             })
         })
@@ -1070,9 +1072,18 @@ pub fn reach_rtt(v: Option<&Value>) -> Option<u64> {
 
 /// A device's facts, folded under Details: the rows the CLI says
 /// (`details`, from `device_section::detail_rows`), shown as they come. This
-/// window decides none. Pure.
-pub fn facts(d: &Device) -> Vec<(String, String)> {
-    d.details.clone()
+/// window decides none; it only writes a row's time in its own time words
+/// (`when_words`). Pure.
+pub fn facts(d: &Device, now: u64) -> Vec<(String, String)> {
+    d.details
+        .iter()
+        .map(|(label, value, at)| {
+            let when = at.map(|t| when_words(t, now)).unwrap_or_default();
+            let said = [value.as_str(), when.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            (label.clone(), said)
+        })
+        .filter(|(_, said)| !said.is_empty())
+        .collect()
 }
 
 pub(crate) fn local(t: u64, fmt: &str) -> String {
@@ -2579,7 +2590,7 @@ mod tests {
     #[test]
     fn facts_carry_no_raw_keys_and_say_how_it_joined() {
         let d = devs();
-        let f = facts(d.iter().find(|x| x.name == "studio").unwrap());
+        let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), 10_000);
         assert!(f.iter().all(|(l, _)| l != "Address"), "addresses are on the page, copyable");
         assert_eq!(addresses(d.iter().find(|x| x.name == "studio").unwrap()), [("Name on your mesh".to_string(), "studio.lion".to_string()), ("Address".to_string(), "fd00::1".to_string())]);
         assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
@@ -2673,10 +2684,16 @@ mod tests {
     fn details_are_the_clis_rows() {
         let d = devices(&serde_json::json!({"data": {"devices": [
             {"name": "pi", "tier": "FLEET", "details": [{"label": "Joined", "value": "Your device"}, {"label": "State", "value": "Frozen by your owner"}]},
-            {"name": "x", "tier": "PAIRED", "state": "revoked"}
+            {"name": "x", "tier": "PAIRED", "state": "revoked"},
+            {"name": "g", "tier": "EXTERNAL", "details": [{"label": "Last change", "value": "Delivered", "at": 5000}, {"label": "Access ends", "value": "", "at": 9000}]}
         ]}}));
-        assert_eq!(facts(&d[0]), [("Joined".to_string(), "Your device".to_string()), ("State".to_string(), "Frozen by your owner".to_string())]);
-        assert!(facts(&d[1]).is_empty(), "no rows said, none made up");
+        assert_eq!(facts(&d[0], 1000), [("Joined".to_string(), "Your device".to_string()), ("State".to_string(), "Frozen by your owner".to_string())]);
+        assert!(facts(&d[1], 1000).is_empty(), "no rows said, none made up");
+        // A time is written in this window's words, after the CLI's words.
+        let timed = facts(&d[2], 1000);
+        assert_eq!(timed[0].0, "Last change");
+        assert_eq!(timed[0].1, format!("Delivered {}", when_words(5000, 1000)));
+        assert_eq!(timed[1], ("Access ends".to_string(), when_words(9000, 1000)));
     }
 
     #[test]
@@ -2919,7 +2936,7 @@ mod tests {
             plain_of("a device name", &d.shown());
             plain_of("a status line", &status_line(d, now));
             plain_of("a short status", &short_status(d, now));
-            for (k, v) in facts(d).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
+            for (k, v) in facts(d, now).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
                 if !["Address", "Mesh", "Name on your mesh"].contains(&k.as_str()) {
                     plain_of(&format!("the fact {k}"), v);
                 }

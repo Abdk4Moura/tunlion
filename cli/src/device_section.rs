@@ -73,6 +73,15 @@ impl Section {
         matches!(self, Section::Fleet | Section::Ephemeral)
     }
 
+    /// The word a device picker shows beside a name (`send`, `mount`).
+    pub fn picker_word(self) -> &'static str {
+        match self {
+            Section::Fleet | Section::Ephemeral => "MY DEVICE",
+            Section::External => "EXTERNAL",
+            Section::Paired | Section::NeedsReview => "PAIRED",
+        }
+    }
+
     /// Whether `devices forget` of a device here drops only this device's
     /// record of it: people and paired devices. Forgetting one of the
     /// owner's devices would be removing it (`remove`).
@@ -139,12 +148,41 @@ pub struct DetailFacts {
     /// Its state word when not active: "frozen", "revoked", "expired",
     /// "lapsed" (`Standing::word`, the record's state).
     pub state: Option<String>,
+    /// When all its access here ends, if it does.
+    pub access_ends: Option<u64>,
+    /// What became of the last change made here for it, when that is known.
+    pub last_change: Option<LastChange>,
 }
 
-/// THE rows a device's folded Details show, as (label, value): only facts
-/// that are known and apply. Nothing is listed as unknown or unsupported,
-/// and no raw key. Every client renders these and adds none. Pure.
-pub fn detail_rows(f: &DetailFacts) -> Vec<(&'static str, String)> {
+/// What became of the last change made here for a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastChange {
+    /// Recorded here, not yet delivered to it.
+    OnItsWay,
+    /// Delivered to it, at this time when known.
+    Delivered(Option<u64>),
+}
+
+/// One Details row: a label, the words, and a time the client writes in its
+/// own time words after them (`at`). Writing a time is rendering: which rows
+/// there are, and what they say, is decided here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailRow {
+    pub label: &'static str,
+    pub value: String,
+    pub at: Option<u64>,
+}
+
+impl DetailRow {
+    fn says(label: &'static str, value: impl Into<String>) -> DetailRow {
+        DetailRow { label, value: value.into(), at: None }
+    }
+}
+
+/// THE rows a device's folded Details show: only facts that are known and
+/// apply. Nothing is listed as unknown or unsupported, and no raw key. Every
+/// client renders these and adds none. Pure.
+pub fn detail_rows(f: &DetailFacts) -> Vec<DetailRow> {
     let mut rows = Vec::new();
     let joined = match (f.through_join_key, f.section) {
         (true, _) => Some("Through a join key"),
@@ -156,16 +194,25 @@ pub fn detail_rows(f: &DetailFacts) -> Vec<(&'static str, String)> {
         (false, None) => None,
     };
     if let Some(j) = joined {
-        rows.push(("Joined", j.to_string()));
+        rows.push(DetailRow::says("Joined", j));
     }
     if !f.groups.is_empty() {
-        rows.push(("Groups", f.groups.join(", ")));
+        rows.push(DetailRow::says("Groups", f.groups.join(", ")));
     }
     if !f.invitation_allows.is_empty() {
-        rows.push(("Invitation allows", f.invitation_allows.join(", ")));
+        rows.push(DetailRow::says("Invitation allows", f.invitation_allows.join(", ")));
     }
     if !f.on_its_way.is_empty() {
-        rows.push(("On its way to it", f.on_its_way.join(", ")));
+        rows.push(DetailRow::says("On its way to it", f.on_its_way.join(", ")));
+    }
+    match f.last_change {
+        // Said once: the pending actions above already say it.
+        Some(LastChange::OnItsWay) if f.on_its_way.is_empty() => rows.push(DetailRow::says("Last change", "On its way to it")),
+        Some(LastChange::Delivered(at)) => rows.push(DetailRow { label: "Last change", value: "Delivered".into(), at }),
+        _ => {}
+    }
+    if let Some(at) = f.access_ends {
+        rows.push(DetailRow { label: "Access ends", value: String::new(), at: Some(at) });
     }
     let state = match f.state.as_deref() {
         Some("frozen") => Some("Frozen by your owner"),
@@ -175,7 +222,7 @@ pub fn detail_rows(f: &DetailFacts) -> Vec<(&'static str, String)> {
         _ => None,
     };
     if let Some(s) = state {
-        rows.push(("State", s.to_string()));
+        rows.push(DetailRow::says("State", s));
     }
     rows
 }
@@ -225,18 +272,39 @@ mod tests {
             for state in [None, Some("frozen"), Some("revoked"), Some("expired"), Some("lapsed"), Some("active"), Some("??")] {
                 for groups in [vec![], vec!["ci".to_string()]] {
                     let f = DetailFacts { section, state: state.map(str::to_string), groups, ..Default::default() };
-                    for (label, value) in detail_rows(&f) {
+                    for DetailRow { label, value, at } in detail_rows(&f) {
                         let text = format!("{label} {value}").to_lowercase();
-                        assert!(!value.trim().is_empty(), "{section:?}/{state:?}: empty {label}");
+                        assert!(!value.trim().is_empty() || at.is_some(), "{section:?}/{state:?}: empty {label}");
                         assert!(banned.iter().all(|b| !text.contains(b)), "{section:?}/{state:?}: {text}");
                     }
                 }
             }
         }
         let frozen = detail_rows(&DetailFacts { section: Some(Section::Fleet), state: Some("frozen".into()), ..Default::default() });
-        assert_eq!(frozen, [("Joined", "Your device".to_string()), ("State", "Frozen by your owner".to_string())]);
+        assert_eq!(frozen, [DetailRow::says("Joined", "Your device"), DetailRow::says("State", "Frozen by your owner")]);
         assert!(detail_rows(&DetailFacts::default()).is_empty(), "nothing known, nothing said");
         let key = detail_rows(&DetailFacts { through_join_key: true, groups: vec!["ci".into()], ..Default::default() });
-        assert_eq!(key, [("Joined", "Through a join key".to_string()), ("Groups", "ci".to_string())]);
+        assert_eq!(key, [DetailRow::says("Joined", "Through a join key"), DetailRow::says("Groups", "ci")]);
+        // When its access ends, and what became of the last change: a time the
+        // client writes in its own words; "on its way" said once.
+        let timed = detail_rows(&DetailFacts {
+            section: Some(Section::External),
+            invitation_allows: vec!["shell".into()],
+            last_change: Some(LastChange::Delivered(Some(5))),
+            access_ends: Some(9),
+            ..Default::default()
+        });
+        assert_eq!(
+            timed,
+            [
+                DetailRow::says("Joined", "With an invitation"),
+                DetailRow::says("Invitation allows", "shell"),
+                DetailRow { label: "Last change", value: "Delivered".into(), at: Some(5) },
+                DetailRow { label: "Access ends", value: String::new(), at: Some(9) },
+            ]
+        );
+        let pending = |on: Vec<String>| detail_rows(&DetailFacts { on_its_way: on, last_change: Some(LastChange::OnItsWay), ..Default::default() });
+        assert_eq!(pending(vec![]), [DetailRow::says("Last change", "On its way to it")]);
+        assert_eq!(pending(vec!["Terminal".into()]), [DetailRow::says("On its way to it", "Terminal")]);
     }
 }
