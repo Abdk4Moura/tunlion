@@ -2123,18 +2123,48 @@ pub(crate) fn stdin_is_pipe() -> bool {
 /// The helpers a release archive carries beside the CLI.
 pub const HELPER_NAMES: [&str; 2] = ["tunlion-touchid", "tunlion-fido"];
 
+/// Write a program to `path`, runnable once written: 0755 on unix, where a
+/// file is not a program until its mode says so; elsewhere the write is all.
+/// How `tunlion update` stages the new build (which it then runs, to ask it
+/// about this device's state, before the swap) and the helpers beside it.
+pub fn write_executable_blocking(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Put the staged build at `exe`, the path of the binary running now. Unix:
+/// rename over it (the kernel keeps the old inode alive for the running
+/// process). Windows: rename the running exe out of the way to `.old` first
+/// (MoveFile on the same volume succeeds on an in-use .exe), then the new
+/// build into place; the `.old` file is removed on the next update.
+pub fn swap_in_running_exe_blocking(staging: &Path, exe: &Path) -> Result<()> {
+    use anyhow::Context;
+    #[cfg(windows)]
+    {
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(exe, &old).with_context(|| format!("renaming {} -> {}", exe.display(), old.display()))?;
+        std::fs::rename(staging, exe).with_context(|| format!("installing new {}", exe.display()))?;
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(staging, exe).with_context(|| format!("replacing {}", exe.display()))?;
+    Ok(())
+}
+
 /// After `tunlion update` replaced the binary: install the helpers the same
 /// archive carried, beside the new CLI. Nothing elsewhere.
 pub fn install_updated_helpers(exe: &std::path::Path, helpers: Vec<(&'static str, Vec<u8>)>) {
     #[cfg(unix)]
     for (name, helper) in helpers {
-        use std::os::unix::fs::PermissionsExt;
         let what = if name == "tunlion-touchid" { "Touch ID" } else { "security key" };
         let dest = exe.with_file_name(name);
         let staging = dest.with_extension("update-staging");
-        let installed = std::fs::write(&staging, &helper)
-            .and_then(|_| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
-            .and_then(|_| std::fs::rename(&staging, &dest));
+        let installed = write_executable_blocking(&staging, &helper).and_then(|_| std::fs::rename(&staging, &dest));
         match installed {
             Ok(()) => crate::render::helper_installed(what, &dest),
             Err(e) => {

@@ -20,7 +20,7 @@ use crate::platform::{Channel, DetectedBy, Detection, InstallSource, UpdateActio
 use crate::release_target;
 use crate::sha256_hex;
 use crate::ui;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 use std::io::Read;
 use std::time::Duration;
@@ -259,12 +259,7 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     // Atomic replace: write staging file next to current exe, then swap.
     let me = std::env::current_exe()?;
     let staging = me.with_extension("update-staging");
-    std::fs::write(&staging, &new_bin)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
-    }
+    crate::platform::write_executable_blocking(&staging, &new_bin)?;
     // The new build must read the state this one reads, or the daemon it
     // restarts refuses to start and a headless device is locked out.
     if let Some(why) = new_build_refuses_state(&me, &staging, &latest_ver).await {
@@ -279,21 +274,7 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("cap_net_admin"))
         .unwrap_or(false);
-    // On Unix, rename over the running binary (the kernel keeps the old inode
-    // alive for the running process). On Windows, rename the running exe out of
-    // the way first (MoveFile on the same volume succeeds even on an in-use .exe),
-    // then put the new binary in place. The .old file is cleaned up on next update.
-    #[cfg(windows)]
-    {
-        let old = me.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(&me, &old)
-            .with_context(|| format!("renaming {} -> {}", me.display(), old.display()))?;
-        std::fs::rename(&staging, &me)
-            .with_context(|| format!("installing new {}", me.display()))?;
-    }
-    #[cfg(unix)]
-    std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
+    crate::platform::swap_in_running_exe_blocking(&staging, &me)?;
     println!("updated to {latest_ver} -> {}", me.display());
     crate::platform::install_updated_helpers(&me, new_helpers);
     crate::platform::network_helper_after_update();
@@ -653,13 +634,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_builds_are_asked_by_running_them() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("tunlion-update-ask-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = |name: &str, code: i32| {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = id ] || exit 2\nexit {code}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let text = format!("#!/bin/sh\n[ \"$1\" = id ] || exit 2\nexit {code}\n");
+            crate::platform::write_executable_blocking(&p, text.as_bytes()).unwrap();
             p
         };
         let reads = script("reads", 0);
@@ -672,7 +652,7 @@ mod tests {
         let src = tunlion_source_scan::source!("update_cmd.rs");
         let body = src.split("pub(crate) async fn update_cmd(").nth(1).unwrap();
         let asked = body.find("new_build_refuses_state(").expect("update asks the new build");
-        let swapped = body.find("std::fs::rename(&staging, &me)").expect("the swap");
+        let swapped = body.find("platform::swap_in_running_exe_blocking(&staging, &me)").expect("the swap");
         assert!(asked < swapped, "the new build is asked after the swap");
     }
 

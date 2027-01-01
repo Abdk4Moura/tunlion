@@ -48,7 +48,10 @@ fn budget() -> BTreeMap<&'static str, usize> {
         ("file_io.rs", 5),
         // 5 -> 4: the reload answer is portable (ctl's Windows stub says
         // None) and the daemon's argv and launchd job moved into platform/.
-        ("update_cmd.rs", 4),
+        // 4 -> 3: staging the new build as a program and swapping it over the
+        // running one moved into platform/ (write_executable_blocking,
+        // swap_in_running_exe_blocking).
+        ("update_cmd.rs", 3),
         ("mount_cmd.rs", 4),
         ("dispatch.rs", 3),
         ("exec_send.rs", 3),
