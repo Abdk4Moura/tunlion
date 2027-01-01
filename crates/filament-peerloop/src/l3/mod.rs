@@ -1725,8 +1725,10 @@ impl L3 {
     async fn sync_exit_route(&self, defaults: &[(IpAddr, u8)]) {
         let capture = exit_route::Capture::here();
         let chosen = self.exits().chosen;
+        self.log.debug(&format!("  exit pass: chosen {chosen:?}, {} live default route(s)", defaults.len()));
         // One pass at a time.
         let mut decided = self.split_decided.lock().await;
+        self.log.debug("  exit pass: started");
         let (exit_addrs, relay) = if defaults.is_empty() { (Vec::new(), false) } else { self.default_route_underlay().await };
         // Where tunlion's own sockets go while an exit is on: Linux marks them
         // (it must be able to), macOS binds them to the physical interface.
@@ -1745,6 +1747,7 @@ impl L3 {
             capture,
             &exit_route::ExitInputs { defaults, exit_underlay: (!relay).then_some(&exit_addrs[..]), bypass_ready },
         );
+        self.log.debug(&format!("  exit pass: bypass ready {bypass_ready}, physical {physical:?}, plan {plan:?}"));
         let (desired, mut refusal) = match plan {
             exit_route::ExitPlan::Idle => (None, None),
             exit_route::ExitPlan::Refused(why) => (None, Some(why)),
