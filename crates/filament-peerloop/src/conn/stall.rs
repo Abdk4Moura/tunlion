@@ -1153,6 +1153,7 @@ impl Conn {
         self.resil.iface_snapshot = snap;
         if changed {
             self.resil.net_changed_at = Some(Instant::now());
+            self.forget_build_pacing();
         }
         changed
     }

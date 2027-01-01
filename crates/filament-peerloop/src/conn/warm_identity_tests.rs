@@ -10009,6 +10009,57 @@ async fn a_restarted_fleet_sibling_in_cooldown_is_dialed_on_webrtc() {
     assert!(!conn.direct_pending.contains_key("sid-new"));
 }
 
+/// A peer whose links never prove is built again only when the one pacing
+/// decision allows, from every path alike: a WebRTC build (or a responder to
+/// its offer), a direct dial (or the answer to its direct dial), a LAN link,
+/// and the retry ladder's next rung. Each unproven end doubles the wait, up to
+/// the heal bound; the peer signalling us again (which lifts its sid's
+/// retirement) does not shorten it; a proof or a network change clears it.
+/// On the live mesh (2027-01-01) the Mac and dovm rebuilt a link that could
+/// not prove every 15 to 20 s from both ends for twelve minutes, each side's
+/// offers restarting the other's builds.
+#[tokio::test]
+async fn a_peer_whose_links_never_prove_is_rebuilt_on_one_backed_off_schedule() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let (never, fresh) = ("sid-never-proves", "sid-fresh");
+    // Control: a peer with no history is built at once by each path.
+    conn.roster.insert(fresh.into(), mac_entry(fresh));
+    assert_eq!(conn.may_build(fresh), crate::conn::Pace::Now);
+    conn.start_direct_fleet(fresh, "fleet-rv").await;
+    assert!(conn.direct_pending.contains_key(fresh), "precondition: the direct path dials a fresh peer");
+
+    // The peer's link never proved and was given up.
+    conn.roster.insert(never.into(), mac_entry(never));
+    conn.links.insert(never.into(), relay_link(never, "mac", "user@mac", FlapQuic::healthy()));
+    conn.retire_link(never, DropReason::StuckLadder);
+    assert!(!conn.links.contains_key(never));
+    assert_eq!(conn.may_build(never), crate::conn::Pace::Now, "the first rebuild is free");
+    conn.note_build_unproven(never, 100);
+    let crate::conn::Pace::NotBefore(at) = conn.may_build(never) else { panic!("a second unproven end paces the next build") };
+    assert!(at > Instant::now() && at <= Instant::now() + Duration::from_secs(1));
+    // Its signal lifts the sid's retirement; it does not make a build due.
+    conn.note_sid_contact(never);
+    assert!(matches!(conn.may_build(never), crate::conn::Pace::NotBefore(_)), "the peer's contact restarted the build");
+    // Every path asks and builds nothing.
+    conn.start_direct_fleet(never, "fleet-rv").await;
+    assert!(!conn.direct_pending.contains_key(never), "the direct dial was not paced");
+    conn.establish_as(json!({ "id": never, "name": "user@mac", "uid": "uid-mac" }), None).await.unwrap();
+    assert!(!conn.links.contains_key(never) && !conn.build_pending(never), "the WebRTC build was not paced");
+    // Each further unproven end doubles the wait, to the heal bound.
+    for (generation, wait) in [(101u32, 2u64), (102, 4), (103, 8), (104, 16), (105, 30), (106, 30)] {
+        conn.note_build_unproven(never, generation);
+        let crate::conn::Pace::NotBefore(at) = conn.may_build(never) else { panic!("paced") };
+        let left = at.saturating_duration_since(Instant::now());
+        assert!(left <= Duration::from_secs(wait) && left + Duration::from_secs(1) > Duration::from_secs(wait), "gen {generation}: {left:?}");
+    }
+    // A proof clears it; so does a local network change.
+    conn.note_link_proved(never, 107);
+    assert_eq!(conn.may_build(never), crate::conn::Pace::Now);
+    conn.note_build_unproven(never, 108);
+    conn.forget_build_pacing();
+    assert_eq!(conn.may_build(never), crate::conn::Pace::Now);
+}
+
 /// A sibling met on the fleet channel is bound to the fleet label and the
 /// fleet rendezvous secret; no pairing holds that secret. Re-dialling its
 /// binding (heartbeat Down, a wedged link's rebuild, a ladder rung) dials it
