@@ -37,15 +37,18 @@ One registry, in the packet path, for every mode (kernel TUN and userspace):
   accepts the connection asks the engine itself, per connection, and refuses in
   words. Lockdown does not drop these packets either (the server refuses a
   locked device itself), so a refusal always reaches the client.
-- Under lockdown a new connection (a plain SYN) to a captured port is answered
-  by the gate with a TCP reset on the link it came by, so the client says
-  "connection refused" at once and no server parses anything. A flow opened
-  before lockdown still reaches its server, which ends it in words.
-- The daemon's stack bounds connections from their first SYN: a connection
-  counts against its source while half-open, a fresh listening socket takes its
-  backlog slot at once, and a handshake not completed (or an unanswered
-  segment while half-open) within `HANDSHAKE_LIFE` (30 s) is reset. So SYNs
-  nobody completes cannot take a port from another peer.
+- Under lockdown no segment carrying a SYN reaches a captured port, whatever
+  extension headers it carries: a plain SYN is answered by the gate with a TCP
+  reset on the link it came by (the client says "connection refused" at once),
+  any other is dropped. Only a flow the peer opened before lockdown still
+  reaches its server, which ends it in words.
+- The daemon's stack budgets connections per peer device (both its addresses;
+  the pump names the device with each packet): at most 32 per device, 8 of them
+  half-open, and the last 64 sockets only for a device holding none. A SYN
+  over budget is refused with a reset before the stack answers it. A fresh
+  listening socket takes a backlog slot at once, and a handshake not completed
+  within `HANDSHAKE_LIFE` (30 s) is reset. So a few peers flooding SYNs cannot
+  take a port from another.
 - `Gate::device_at(src)` names who a connection came from: the key (and this
   device's name for it) of the peer whose overlay address is `src`. Overlay
   addresses derive from device keys and the filter admits a peer's packets only
