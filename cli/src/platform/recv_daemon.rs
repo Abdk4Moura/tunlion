@@ -22,8 +22,8 @@ pub(crate) async fn complete_warm_bootstrap(
     crate::daemon_ctl::complete_warm_bootstrap(pending, pid, reply).await
 }
 
-pub(crate) fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
-    crate::daemon_ctl::reap_warm_bootstraps(pending)
+pub(crate) fn reap_warm_bootstraps(pending: &mut PendingBootstraps, tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {
+    crate::daemon_ctl::reap_warm_bootstraps(pending, tx)
 }
 
 pub(crate) async fn list_warm(conn: &Conn, req: Req) {
