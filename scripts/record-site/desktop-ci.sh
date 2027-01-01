@@ -45,6 +45,7 @@ concl=$(gh run view "$RS_RUN" -R "$RS_REPO" --json conclusion --jq .conclusion)
 say "run finished: $concl"
 
 # ---- artifacts to disk, then to build-1
+mkdir -p /root/scratch
 DL=$(mktemp -d /root/scratch/desktop-ci.XXXXXX)
 trap 'rm -rf "$DL"' EXIT
 for os in windows macos; do

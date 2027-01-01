@@ -47,7 +47,9 @@ WIDTH, HEIGHT = 920, 700  # logical, as on Linux (1840x1400 at scale 2)
 SHOTS = [
     # name, deep link, what it shows
     ("home", "this", "Devices home: This computer (laptop), with studio and nas"),
-    ("device-studio", "device=studio", "a device page (studio)"),
+    # A device's page is opened from its row in the sidebar (the deep link
+    # to a device is not taken once the window is open).
+    ("device-studio", "press:studio, .*", "a device page (studio)"),
     ("rules", "rules", "Rules: who can do what"),
     ("settings", "settings", "Settings"),
 ]
@@ -252,11 +254,14 @@ class WindowsPlatform(Platform):
             except Exception:
                 continue
             if re.fullmatch(name, t or ""):
-                try:
-                    el.invoke()
-                except Exception:
-                    el.iface_legacy_iaccessible.DoDefaultAction()
-                return True
+                for how in (lambda: el.invoke(), lambda: el.select(),
+                            lambda: el.iface_legacy_iaccessible.DoDefaultAction()):
+                    try:
+                        how()
+                        return True
+                    except Exception:
+                        pass
+                return False
         return False
 
     def texts(self, pid):
@@ -540,6 +545,11 @@ class Run:
             time.sleep(0.7)
         return False
 
+    # What the window's text must hold for each shot to be the right page.
+    EXPECT = {"home": r"this (PC|Mac) · running", "device-studio": r"^\[\w+\] studio$",
+              "rules": r"(?i)who can do what", "settings": r"This device's name",
+              "letin": r"Show pairing code", "letin-code": r"The code: ", "letin-qr": r"A QR code of the link"}
+
     def shot(self, name, theme, what, page_key):
         from PIL import Image
         self.p.park_pointer()
@@ -556,6 +566,8 @@ class Run:
         if (mean < 110) != (theme == "dark"):
             self.problems.append(f"{name}-{theme}: the window is not {theme} (mean brightness {mean:.0f})")
         texts = self.p.texts(self.proc.pid)
+        if name in self.EXPECT and not any(re.search(self.EXPECT[name], t) for t in texts):
+            self.problems.append(f"{name}-{theme}: the window does not show what it should (/{self.EXPECT[name]}/)")
         with open(os.path.join(self.out, f"tree-{name}-{theme}.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(texts) + "\n")
         self.shots.append({
@@ -579,7 +591,11 @@ class Run:
                 self.problems.append(f"{theme}: studio never showed in the window")
             time.sleep(2)
             for name, link, what in SHOTS:
-                self.route(link)
+                if link.startswith("press:"):
+                    if not self.p.press(self.proc.pid, link[6:]):
+                        self.problems.append(f"{theme}: could not open {name}")
+                else:
+                    self.route(link)
                 time.sleep(2.5)
                 self.shot(name, theme, what, name)
             # Let someone in: My own new device, then its code and QR.
