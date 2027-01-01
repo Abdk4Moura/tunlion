@@ -1030,6 +1030,58 @@
       ],
       "guard": "crates/filament-transport/src/direct/tests.rs::an_older_build_is_refused_at_the_handshake_with_a_version_reason",
       "second_sources": []
+    },
+    "service_live": {
+      "says": "What a device serves: a publish signed by that device, not revoked (by it or owner proof), on a device not cut; the newest on a port or of a name holds. Engine::services is the one rule; access_gate::services_in reads it for the names zone, the front door and every listing.",
+      "model": null,
+      "model_gap": "the model has no services plane",
+      "code": [
+        "crates/tunlion-access/src/engine.rs::live_services",
+        "crates/filament-peerloop/src/access_gate.rs::services_in"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_rule_says_what_a_device_serves",
+      "second_sources": []
+    },
+    "service_name": {
+      "says": "Which device or service a name means: dns::Zone::lookup, for devices and services alike. A bare name two devices or services share means nothing; a service is always reachable as <service>.<device>.",
+      "model": null,
+      "model_gap": "names are display in the model",
+      "code": [
+        "crates/filament-peerloop/src/dns.rs::lookup"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_resolver_matches_a_name_to_a_service",
+      "second_sources": []
+    },
+    "implied_port": {
+      "says": "Where a connection to the front door (overlay 80/443) goes: the service the Host header or TLS server name names on this device, if the peer may use its shared port (the engine's localhost-port decision); else one sentence.",
+      "model": null,
+      "model_gap": "the model has no packet plane",
+      "code": [
+        "crates/filament-peerloop/src/l3/service_door.rs::route"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_decision_routes_an_implied_port",
+      "second_sources": []
+    },
+    "share_name": {
+      "says": "The name a shared port is offered under (container, page title, process, well-known port, port-<n>) and which listening ports are worth offering: share_name::suggest / worth_offering over facts the platform adapters gather.",
+      "model": null,
+      "model_gap": "a suggestion is not an access decision",
+      "code": [
+        "crates/filament-peerloop/src/share_name.rs::suggest"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_table_suggests_a_name",
+      "second_sources": []
+    },
+    "share_writer": {
+      "says": "The one writer of a share: owner_proof::share_in_store publishes a port under a name, retracts the old publish on a rename and moves its grants, and reconciles the audience; unshare_in_store retracts it.",
+      "model": null,
+      "model_gap": "the model has no services plane",
+      "code": [
+        "cli/src/owner_proof.rs::share_in_store",
+        "cli/src/owner_proof.rs::unshare_in_store"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_writer_signs_a_publish",
+      "second_sources": []
     }
   },
   "observations": {
