@@ -746,7 +746,7 @@ fn read_line_max(s: &mut impl std::io::Read, max: usize) -> Option<Result<String
     let mut b = [0u8; 1];
     loop {
         match s.read(&mut b) {
-            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("line longer than {max} bytes"))),
+            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {max} bytes"))),
             Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
             Ok(1) if line.len() < max => line.push(b[0]),
             Ok(1) => too_long = true,

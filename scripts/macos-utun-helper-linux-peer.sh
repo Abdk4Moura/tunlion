@@ -136,10 +136,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(b"bad key\n")
             try:
                 phrase = subprocess.check_output(["sudo", "-n", "cat", PHRASE])
-                g = subprocess.run(owner_argv("grant", key, "route:0.0.0.0/0", "--on", OWNER_KEY,
-                                              "--phrase-file", "-", "--yes", "--json"),
-                                   input=phrase, capture_output=True)
-                if g.returncode == 17:
+                # Unattended, a grant only queues (owner_sign::mode); the
+                # phrase signs it at `pending confirm`.
+                g = subprocess.run(owner_argv("grant", key, "route:0.0.0.0/0", "--on", OWNER_KEY, "--json"),
+                                   capture_output=True)
+                if g.returncode in (0, 17):
                     g = subprocess.run(owner_argv("pending", "confirm", "--phrase-file", "-", "--yes", "--json"),
                                        input=phrase, capture_output=True)
                 if g.returncode != 0:
