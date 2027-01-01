@@ -128,12 +128,14 @@ pub fn read_file_for(daemon: Option<u32>) -> Value {
 /// The live state: ask the daemon on a platform with a control socket, else
 /// read the PID-checked record. Never blocks on a missing daemon for long.
 pub async fn current() -> Value {
-    if let Some(l3) = crate::platform::l3_state_over_control().await {
-        if l3.is_object() {
-            return l3;
+    match crate::platform::l3_state_over_control().await {
+        crate::ctl::DaemonReply::Answered(l3) if l3.is_object() => l3,
+        // The daemon's own record, PID-checked, says what it published last;
+        // with no daemon it says down.
+        crate::ctl::DaemonReply::Answered(_) | crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => {
+            read_file_for(crate::daemon_alive())
         }
     }
-    read_file_for(crate::daemon_alive())
 }
 
 /// Is this state live enough to bind/dial?

@@ -1851,9 +1851,9 @@ mod stdin;
 pub(crate) use stdin::{read_stdin_timeout, spawn_stdin, RawStdin};
 
 /// Ask the running daemon for its live L3 state over the control socket.
-/// `None` when no daemon answered; the caller then reads the PID-checked
-/// `l3-state.json` record.
-pub async fn l3_state_over_control() -> Option<serde_json::Value> {
+/// Without an answer the caller reads the PID-checked `l3-state.json`
+/// record the daemon wrote.
+pub async fn l3_state_over_control() -> crate::ctl::DaemonReply<serde_json::Value> {
     crate::ctl::try_l3_state().await
 }
 

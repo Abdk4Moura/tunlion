@@ -75,11 +75,14 @@ impl Transport for SocketTransport {
 /// sees the ack and may return a frame to send now it is in (mount's
 /// `mount-cap-ack`).
 pub(crate) async fn open(peer: &str, open: &Value, after: impl FnOnce(&Value) -> Option<Value>) -> Opened {
-    use tunlion_client::StreamOpen;
+    use crate::ctl::{DaemonNo, DaemonReply};
     match crate::ctl::try_stream(peer, open).await {
-        StreamOpen::NoPath(why) => Opened::NoPath(why),
-        StreamOpen::Refused(said) => Opened::Refused(crate::refusal::from_client(said)),
-        StreamOpen::Opened(mut sock, ack) => {
+        // The daemon's own no (it holds no link): the caller may use another
+        // way if the peer has one.
+        DaemonReply::Refused(DaemonNo::Daemon(why)) => Opened::NoPath(why),
+        DaemonReply::NoAnswer(why) => Opened::NoPath(why.sentence().to_string()),
+        DaemonReply::Refused(DaemonNo::Peer(said)) => Opened::Refused(crate::refusal::from_client(said)),
+        DaemonReply::Answered((mut sock, ack)) => {
             let line = match after(&ack) {
                 Some(frame) => serde_json::json!({ "control": frame }),
                 None => serde_json::json!({}),

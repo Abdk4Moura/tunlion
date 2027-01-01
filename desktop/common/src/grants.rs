@@ -150,15 +150,40 @@ pub enum Outcome {
     Queued,
     /// Refused or failed, with the CLI's own message in full.
     Refused(String),
+    /// No answer came: whether it happened is not known.
+    NoAnswer(crate::NoAnswer),
+}
+
+/// The line for a change whose command gave no answer: `done` is what
+/// would have happened ("sam's access was extended"). Whether it did is
+/// not known, so it is never said as a no.
+pub fn no_answer_line(done: &str, why: crate::NoAnswer) -> String {
+    format!("Couldn't confirm that {done}: {}. Check `tunlion grants`.", why.sentence())
+}
+
+/// `grants --json`, read now: the grants, the CLI's refusal, or why no
+/// answer came.
+pub fn read(limit: std::time::Duration) -> crate::DaemonReply<Vec<Grant>> {
+    match crate::run_json(&["grants", "--json"], limit) {
+        crate::DaemonReply::Answered(v) => match parse(&v) {
+            Some(all) => crate::DaemonReply::Answered(all),
+            None => crate::DaemonReply::NoAnswer(crate::NoAnswer::Mismatch),
+        },
+        crate::DaemonReply::Refused(why) => crate::DaemonReply::Refused(why),
+        crate::DaemonReply::NoAnswer(n) => crate::DaemonReply::NoAnswer(n),
+    }
 }
 
 /// The exit code a queued change returns.
 pub const QUEUED_EXIT: i32 = 17;
 
-/// Read a command's exit and output (its JSON is the last JSON line).
-/// None for the exit: it did not finish in time.
-pub fn outcome(exit: Option<i32>, out: &str) -> Outcome {
-    let Some(code) = exit else { return Outcome::Refused("tunlion did not answer in time; check `tunlion grants`.".into()) };
+/// Read how a command ended (its JSON is the last JSON line of its output).
+pub fn outcome(ran: &crate::Ran) -> Outcome {
+    let (code, out) = match ran {
+        crate::DaemonReply::Answered(out) => (0, out.as_str()),
+        crate::DaemonReply::Refused(e) => (e.code, e.out.as_str()),
+        crate::DaemonReply::NoAnswer(n) => return Outcome::NoAnswer(*n),
+    };
     let json = out.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(Value::is_object));
     match (&json, code) {
         (Some(v), _) if v["queued"].as_bool() == Some(true) => Outcome::Queued,
@@ -183,12 +208,19 @@ mod tests {
     /// A refusal is read from the CLI's real `--json` failure envelope
     /// (`exit_codes::json_error`) through `cli_error`: the message, cleaned,
     /// and the exit fallback when it carries none.
+    fn exit(code: i32, out: &str) -> Outcome {
+        outcome(&match code {
+            0 => crate::DaemonReply::Answered(out.to_string()),
+            code => crate::DaemonReply::Refused(crate::Exited { code, out: out.to_string() }),
+        })
+    }
+
     #[test]
     fn a_refusal_reads_the_cli_failure_envelope() {
         let env = r#"{"ok":false,"verb":"grant","error":{"code":"denied","exit":4,"message":"phone is not a member of your mesh\u001b[31m"}}"#;
-        assert_eq!(outcome(Some(4), env), Outcome::Refused("phone is not a member of your mesh[31m".into()));
+        assert_eq!(exit(4, env), Outcome::Refused("phone is not a member of your mesh[31m".into()));
         let none = r#"{"ok":false,"verb":"grant","error":{"code":"denied","exit":4,"message":""}}"#;
-        assert_eq!(outcome(Some(4), none), Outcome::Refused("tunlion said no (exit 4).".into()));
+        assert_eq!(exit(4, none), Outcome::Refused("tunlion said no (exit 4).".into()));
     }
 
     const SAM: &str = "5a1c0000000000000000000000000000000000000000000000000000000000aa";
@@ -258,11 +290,17 @@ mod tests {
 
     #[test]
     fn a_queued_change_is_not_done_and_a_refusal_is_said_in_full() {
-        assert_eq!(outcome(Some(0), "{\"ok\":true,\"action\":\"revoke\",\"hash\":\"x\",\"signed_by\":\"this device\"}\n"), Outcome::Signed);
-        assert_eq!(outcome(Some(17), "{\"ok\":true,\"queued\":true,\"added\":1,\"pending\":1,\"needs_review\":false}"), Outcome::Queued);
+        assert_eq!(exit(0, "{\"ok\":true,\"action\":\"revoke\",\"hash\":\"x\",\"signed_by\":\"this device\"}\n"), Outcome::Signed);
+        assert_eq!(exit(17, "{\"ok\":true,\"queued\":true,\"added\":1,\"pending\":1,\"needs_review\":false}"), Outcome::Queued);
         let long = "no grant abc123 here (see `tunlion grants --all`); and a warning that must not be cut off";
-        assert_eq!(outcome(Some(2), &format!("warn: x\n{{\"ok\":false,\"error\":{{\"code\":\"usage\",\"exit\":2,\"message\":\"{long}\"}}}}")), Outcome::Refused(long.into()));
-        assert!(matches!(outcome(Some(4), "plain text"), Outcome::Refused(s) if s == "plain text"));
-        assert!(matches!(outcome(None, ""), Outcome::Refused(_)));
+        assert_eq!(exit(2, &format!("warn: x\n{{\"ok\":false,\"error\":{{\"code\":\"usage\",\"exit\":2,\"message\":\"{long}\"}}}}")), Outcome::Refused(long.into()));
+        assert!(matches!(exit(4, "plain text"), Outcome::Refused(s) if s == "plain text"));
+        // No answer is its own outcome, never a refusal.
+        let silent = outcome(&crate::DaemonReply::NoAnswer(crate::NoAnswer::TimedOut));
+        assert_eq!(silent, Outcome::NoAnswer(crate::NoAnswer::TimedOut));
+        assert_eq!(
+            no_answer_line("sam's access was extended", crate::NoAnswer::TimedOut),
+            "Couldn't confirm that sam's access was extended: tunlion did not answer in time. Check `tunlion grants`."
+        );
     }
 }

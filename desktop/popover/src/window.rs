@@ -153,6 +153,9 @@ pub struct State {
     /// `grants --json` (#1002): None where the CLI has no such command,
     /// and End now, Extend and Undo are then not available.
     grants: Option<Vec<common::grants::Grant>>,
+    /// Why `grants` is None when it is for want of an answer (the read did
+    /// not answer: why). None: the CLI has no `grants`, or they were read.
+    grants_unread: Option<String>,
     /// A grant change is under way: a second press waits.
     grant_busy: bool,
     /// The states whose commands have not landed, for --preview renders.
@@ -302,6 +305,7 @@ impl State {
             undo: None,
             ended: HashMap::new(),
             grants: None,
+            grants_unread: None,
             grant_busy: false,
             preview: None,
             home: home(),
@@ -630,6 +634,8 @@ fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[wm::Signed], next_key: &mut 
 
 fn render_asks(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
+    ui.set_grants_missing(s.grants_unread.as_deref().unwrap_or(GRANTS_MISSING).into());
+    ui.set_grants_missing_device(s.grants_unread.as_deref().unwrap_or(GRANTS_MISSING_DEVICE).into());
     ui.set_requests_failed(s.requests_failed);
     let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none() && r.req.card_here()).count();
     ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
@@ -1084,12 +1090,12 @@ fn open_act(c: &Ctx, key: &str) {
         c.run(argv, move |c, r| {
             c.st.borrow_mut().open_busy = false;
             match r {
-                Some((0, _)) => {
+                common::DaemonReply::Answered(_) => {
                     c.say(1, "Invitation withdrawn: nobody can use it now.");
                     c.load(false, false, false);
                 }
-                Some((_, said)) => c.say(2, format!("Not withdrawn: {}", wm::failure(&said))),
-                None => c.say(2, "Couldn't confirm the withdrawal; tunlion devices lists what is still open."),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Not withdrawn: {}", wm::failure(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, "Couldn't confirm the withdrawal; tunlion devices lists what is still open."),
             }
         });
         return;
@@ -1107,20 +1113,28 @@ fn open_act(c: &Ctx, key: &str) {
     }
 }
 
-/// One read of what the window shows (None: that verb did not answer).
+/// Where the grant buttons would be, when the CLI has no `grants`: the
+/// requests page's Ending soon, and a device's page.
+const GRANTS_MISSING: &str = "Extending access from the window arrives with access grants on this device.";
+const GRANTS_MISSING_DEVICE: &str = "Ending and extending access from the window arrive with access grants on this device.";
+
+/// How a read of one verb ended: its answer, its refusal, or no answer.
+type Got = common::DaemonReply<Value>;
+
+/// One read of what the window shows. The outer `Option`: the verb was
+/// not asked this time.
 struct Read {
     me: Option<String>,
-    devices: Option<Value>,
-    requests: Option<Value>,
-    status: Option<Value>,
-    settings: Option<Value>,
-    owner: Option<Option<Value>>,
-    pending: Option<Value>,
-    keys: Option<Value>,
-    /// `grants --json` (#1002), when asked: Some(None) where the CLI has no
-    /// such command.
-    grants: Option<Option<Value>>,
-    view: Option<(String, Option<Value>)>,
+    devices: Got,
+    requests: Got,
+    status: Got,
+    settings: Option<Got>,
+    owner: Option<Got>,
+    pending: Option<Got>,
+    keys: Option<Got>,
+    /// `grants --json` (#1002), when asked.
+    grants: Option<Got>,
+    view: Option<(String, Got)>,
     /// `rules --json`, `groups --json` and `pending list --json`, when asked.
     access: Option<access_ui::Reads>,
 }
@@ -1143,7 +1157,9 @@ fn read(w: Want) -> Read {
         let me = w.me.then(|| sc.spawn(crate::read_me));
         let devices = run(&bridge::devices::ARGV);
         let requests = run(&["requests", "--json"]);
-        let status = run(&["status", "--json"]);
+        // `status --json` says a daemon that is down with `ok: false` and
+        // its fields: the document is the answer.
+        let status = sc.spawn(|| common::run_json_document(&["status", "--json"], READ));
         let settings = w.settings.then(|| run(&["set", "--json"]));
         // `owner list` fails where there is no owner store: no Fleet here.
         let owner = w.fleet.then(|| run(&["owner", "list", "--json"]));
@@ -1157,18 +1173,18 @@ fn read(w: Want) -> Read {
         });
         let access = w.access.then(|| sc.spawn(access_ui::read));
         // A read whose thread died is a read with no answer.
-        let got = |h: std::thread::ScopedJoinHandle<'_, Option<Value>>| h.join().ok().flatten();
+        let got = |h: std::thread::ScopedJoinHandle<'_, Got>| h.join().unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
         Read {
             me: me.and_then(|h| h.join().ok().flatten()),
             devices: got(devices),
             requests: got(requests),
             status: got(status),
-            settings: settings.and_then(got).filter(Value::is_array),
-            owner: owner.map(|h| got(h).filter(|v| v["ok"] != false)),
-            pending: pending.and_then(got),
-            keys: keys.and_then(got),
-            grants: grants.map(|h| got(h).filter(|v| v["ok"] == true)),
-            view: view.map(|(n, h)| (n, got(h).filter(|v| v.get("lines").is_some()))),
+            settings: settings.map(got),
+            owner: owner.map(got),
+            pending: pending.map(got),
+            keys: keys.map(got),
+            grants: grants.map(got),
+            view: view.map(|(n, h)| (n, got(h))),
             access: access.and_then(|h| h.join().ok()),
         }
     })
@@ -1186,7 +1202,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
         s.me = me;
     }
     match r.devices {
-        Some(v) => {
+        common::DaemonReply::Answered(v) => {
             s.devices = wm::devices(&v);
             s.invitations = v.pointer("/data/invitations").cloned().unwrap_or(Value::Null);
             // "ended HH:MM" lasts while the device holds nothing here: once
@@ -1197,14 +1213,21 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             s.read_at = s.now;
             s.leave_gone_page();
         }
-        None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
+        common::DaemonReply::Refused(why) => s.read_failed = Some(format!("{}.", why.trim_end_matches('.'))),
+        common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut) => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
+        common::DaemonReply::NoAnswer(n) => s.read_failed = Some(format!("{n}.")),
     }
-    if let Some(v) = r.status {
-        s.running = wm::running(&v);
-        s.status = v;
+    // A status that did not answer keeps the last one read; `read_failed`
+    // (from the devices read) says tunlion is not answering.
+    match r.status {
+        common::DaemonReply::Answered(v) => {
+            s.running = wm::running(&v);
+            s.status = v;
+        }
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => {}
     }
     match r.requests {
-        Some(raw) => {
+        common::DaemonReply::Answered(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
             let signed = wm::signed_requests(&raw);
@@ -1217,7 +1240,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             }
             s.requests_failed = false;
         }
-        None => s.requests_failed = true,
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => s.requests_failed = true,
     }
     // Answered asks leave after a minute; each row's own item goes, so the
     // others keep theirs (and focus).
@@ -1240,22 +1263,55 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             }
         }
     }
-    if let Some(v) = r.settings {
-        s.settings = wm::settings(&v);
+    // Settings that did not answer keep the ones shown.
+    if let Some(common::DaemonReply::Answered(v)) = r.settings.as_ref().map(Got::as_ref)
+        && v.is_array()
+    {
+        s.settings = wm::settings(v);
     }
-    if r.owner.is_some() {
-        s.keys = r.keys.clone();
+    // The Fleet reads. `owner list` refuses where there is no owner store:
+    // that refusal is "no Fleet here". One that did not answer changes
+    // nothing shown.
+    let answered = |g: &Option<Got>| match g {
+        Some(common::DaemonReply::Answered(v)) => Some(v.clone()),
+        Some(common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_)) | None => None,
+    };
+    let owner = match &r.owner {
+        Some(common::DaemonReply::Answered(v)) if v["ok"] != false => Some(Some(v.clone())),
+        Some(common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_)) => Some(None),
+        Some(common::DaemonReply::NoAnswer(_)) | None => None,
+    };
+    if owner.is_some() {
+        s.keys = answered(&r.keys);
     }
-    if let Some(owner) = r.owner {
+    if let Some(owner) = owner {
         let here = s.here.clone();
-        s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
+        s.fleet = wm::fleet(owner.as_ref(), answered(&r.pending).as_ref(), answered(&r.keys).as_ref(), &here);
         s.leave_fleet_page();
     }
-    if let Some((n, v)) = r.view {
-        s.view = v.map(|v| (n, v));
+    // #964's view of one device: where the CLI has none (it refused, or
+    // its answer has no lines), none is shown; no answer keeps the last.
+    match r.view {
+        Some((n, common::DaemonReply::Answered(v))) if v.get("lines").is_some() => s.view = Some((n, v)),
+        Some((_, common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_))) => s.view = None,
+        Some((_, common::DaemonReply::NoAnswer(_))) | None => {}
     }
-    if let Some(g) = r.grants {
-        s.grants = g.as_ref().and_then(common::grants::parse);
+    // The grants: a CLI with no `grants` refuses (or answers no list);
+    // one that did not answer says so where the buttons would be.
+    match r.grants {
+        Some(common::DaemonReply::Answered(v)) => {
+            s.grants = common::grants::parse(&v);
+            s.grants_unread = None;
+        }
+        Some(common::DaemonReply::Refused(_)) => {
+            s.grants = None;
+            s.grants_unread = None;
+        }
+        Some(common::DaemonReply::NoAnswer(n)) => {
+            s.grants = None;
+            s.grants_unread = Some(format!("This device's grants couldn't be read: {n}."));
+        }
+        None => {}
     }
     if let Some(reads) = r.access {
         access_ui::apply(&mut s, reads);
@@ -1332,12 +1388,12 @@ impl Ctx {
 
     /// Run one CLI verb off the UI thread, then say what it said and read
     /// again.
-    fn run(&self, argv: Vec<String>, done: impl Fn(&Ctx, Option<(i32, String)>) + 'static) {
+    fn run(&self, argv: Vec<String>, done: impl Fn(&Ctx, common::Ran) + 'static) {
         self.run_for(argv, Duration::from_secs(20), done)
     }
 
     /// `run`, waiting at most `limit` for the verb.
-    fn run_for(&self, argv: Vec<String>, limit: Duration, done: impl Fn(&Ctx, Option<(i32, String)>) + 'static) {
+    fn run_for(&self, argv: Vec<String>, limit: Duration, done: impl Fn(&Ctx, common::Ran) + 'static) {
         let generation = self.st.borrow_mut().begin();
         let c = self.clone();
         crate::off_thread(
@@ -1355,7 +1411,8 @@ impl Ctx {
                         done(&c, r);
                         apply(&ui, &c.st, generation, fresh);
                     }
-                    None => done(&c, None),
+                    // The worker died before it could say how the run ended.
+                    None => done(&c, common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch)),
                 }
             },
         );
@@ -1381,10 +1438,12 @@ impl Ctx {
         crate::off_thread(
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-                let r = common::run_cli_said(&a, Duration::from_secs(20));
-                let said = r.as_ref().map(|x| x.1.as_str()).unwrap_or_default();
-                let outcome = common::grants::outcome(r.as_ref().map(|x| x.0), said);
-                let answer = (outcome == common::grants::Outcome::Signed).then(|| common::grants::done(said)).flatten();
+                let ran = common::run_cli_said(&a, Duration::from_secs(20));
+                let outcome = common::grants::outcome(&ran);
+                let answer = match (&outcome, &ran) {
+                    (common::grants::Outcome::Signed, common::DaemonReply::Answered(said)) => common::grants::done(said),
+                    _ => None,
+                };
                 (outcome, answer, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
             },
             move |out| {
@@ -1700,9 +1759,9 @@ fn join_code(c: &Ctx, code: String) {
             ui.set_sheet("".into());
         }
         match r {
-            Some((0, _)) => c.say(1, "Joined with the code."),
-            Some((_, said)) => c.say(2, format!("Didn't join: {}", wm::failure(&said))),
-            None => c.say(2, "The join did not finish in 2 minutes; tunlion devices shows whether it did."),
+            common::DaemonReply::Answered(_) => c.say(1, "Joined with the code."),
+            common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Didn't join: {}", wm::failure(&said))),
+            common::DaemonReply::NoAnswer(_) => c.say(2, "The join did not finish in 2 minutes; tunlion devices shows whether it did."),
         }
     });
 }
@@ -1722,12 +1781,12 @@ fn rename_device(c: &Ctx, new: String) {
     let old_shown = c.st.borrow().device(&old).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(&old));
     c.say(3, format!("Renaming {old_shown}…"));
     c.run_for(argv, OWNER_PROOF, move |c, r| match r {
-        Some((0, _)) => {
+        common::DaemonReply::Answered(_) => {
             c.say(1, format!("Renamed {old_shown} to {new}."));
             c.select(&new);
         }
-        Some((_, said)) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
-        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
+        common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
+        common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
     });
 }
 
@@ -1833,7 +1892,12 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
         move || {
             use common::answer::{Outcome, outcome, plan};
             let today = common::length::today_minutes(req.at);
-            let r = match plan(&req, crate::read_requests().as_ref(), common::now_secs(), today) {
+            // `plan` reads none as "the service didn't answer": nothing is done.
+            let fresh = match crate::read_requests() {
+                common::DaemonReply::Answered(r) => Some(r),
+                common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => None,
+            };
+            let r = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
                 Ok(args) => {
                     let a: Vec<&str> = args.iter().map(String::as_str).collect();
                     outcome(&req, common::run_cli_said(&a, Duration::from_secs(20)))
@@ -2112,7 +2176,9 @@ fn read_asks(c: &Ctx) {
         move |v| {
             let mut s = c2.st.borrow_mut();
             s.asks_reading = false;
-            if let Some(Some(v)) = v {
+            // A read that did not answer keeps the asks shown; the next
+            // read asks again.
+            if let Some(common::DaemonReply::Answered(v)) = v {
                 s.asks_mine = bridge::owner_ask::rows(&v);
                 s.phone_ok = bridge::owner_ask::phone_offered(&v);
             }
@@ -2398,7 +2464,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             c.say(3, format!("Opening folders on {name}…"));
             let n2 = name.clone();
             c.run(vec!["mount".into(), "--".into(), name.clone()], move |c, r| match r {
-                Some((0, said)) => {
+                common::DaemonReply::Answered(said) => {
                     let line = wm::said_line(&said);
                     let dir = home().map(|h| format!("{h}/Tunlion Mounts/{n2}")).unwrap_or_default();
                     let opener = if cfg!(target_os = "macos") {
@@ -2411,8 +2477,8 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     spawn_first(&[(opener.to_string(), vec![dir])]);
                     c.say(1, if line.is_empty() { format!("Opened folders on {n2}.") } else { line });
                 }
-                Some((_, said)) => c.say(2, format!("Couldn't open folders on {n2}: {}", wm::said_line(&said))),
-                None => c.say(2, format!("Couldn't confirm that folders on {n2} opened; check tl mount.")),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Couldn't open folders on {n2}: {}", wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm that folders on {n2} opened; check tl mount.")),
             });
         });
     }
@@ -2427,12 +2493,12 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let n2 = name.clone();
             // --request waits up to 2 minutes for the answer.
             c.run_for(argv, ASK, move |c, r| match r {
-                Some((0, said)) => c.say(1, {
+                common::DaemonReply::Answered(said) => c.say(1, {
                     let l = wm::said_line(&said);
                     if l.is_empty() { ux::waiting_line(&n2) } else { l }
                 }),
-                Some((_, said)) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
-                None => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
             });
         });
     }
@@ -2448,12 +2514,12 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             };
             let n2 = argv.get(1).cloned().unwrap_or_default();
             c.run_for(argv, ASK, move |c, r| match r {
-                Some((0, said)) => c.say(1, {
+                common::DaemonReply::Answered(said) => c.say(1, {
                     let l = wm::said_line(&said);
                     if l.is_empty() { ux::waiting_line(&n2) } else { l }
                 }),
-                Some((_, said)) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
-                None => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
             });
         });
     }
@@ -2478,9 +2544,12 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             crate::off_thread(
                 move || bridge::reach::read(&n, REACH_SECS),
                 move |v| {
-                    let v = v.flatten();
-                    let r = wm::reach_result(&name, v.as_ref(), REACH_SECS);
-                    if let Some(ms) = v.as_ref().map(bridge::reach::parse).and_then(|x| x.rtt_ms) {
+                    // The worker ended without a result: no answer.
+                    let v = v.unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+                    let r = wm::reach_reply(&name, &v, REACH_SECS);
+                    if let common::DaemonReply::Answered(v) = &v
+                        && let Some(ms) = bridge::reach::parse(v).rtt_ms
+                    {
                         c2.st.borrow_mut().rtt.insert(name.clone(), ms);
                     }
                     c2.st.borrow_mut().check.insert(name.clone(), r);
@@ -2644,9 +2713,9 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     ui.set_lock_confirm(false);
                 }
                 match r {
-                Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
-                Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
-                None => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
+                common::DaemonReply::Answered(_) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
                 }
             });
         });
@@ -2714,10 +2783,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         // by its key), one change; the window shows what it said, and offers
         // Undo only when the CLI said it can bring the grants back.
         ui.on_end_now(move || {
-            let (name, key) = {
+            let (name, key, shown) = {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
-                (d.name.clone(), d.key.clone())
+                (d.name.clone(), d.key.clone(), d.shown())
             };
             c.access_action(common::grants::end_args(&key), move |c, r, answer| match (r, answer) {
                 (common::grants::Outcome::Signed, Some(a)) => {
@@ -2735,6 +2804,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
                 (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
                 (common::grants::Outcome::Refused(why), _) => c.say(2, why),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line(&format!("{shown}'s access was ended"), n)),
             });
         });
     }
@@ -2743,17 +2813,18 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         // Extend 1 hour: the CLI moves the end (`grants extend`, by key), one
         // change, to what the engine allows, and says where it is now.
         ui.on_extend(move || {
-            let Some(key) = ({
+            let Some((key, shown)) = ({
                 let s = c.st.borrow();
-                s.device(&s.sel).map(|d| d.key.clone())
+                s.device(&s.sel).map(|d| (d.key.clone(), d.shown()))
             }) else {
                 return;
             };
-            c.access_action(common::grants::extend_args(&key, None), |c, r, answer| match (r, answer) {
+            c.access_action(common::grants::extend_args(&key, None), move |c, r, answer| match (r, answer) {
                 (common::grants::Outcome::Signed, Some(a)) => c.say(1, a.message),
                 (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
                 (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
                 (common::grants::Outcome::Refused(why), _) => c.say(2, why),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line(&format!("{shown}'s access was extended"), n)),
             });
         });
     }
@@ -2809,6 +2880,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
                 (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
                 (common::grants::Outcome::Refused(why), _) => c.say(2, why),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line(&format!("{}'s access was extended", e.name), n)),
             });
         });
     }
@@ -2865,6 +2937,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
                 (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
                 (common::grants::Outcome::Refused(why), _) => c.say(2, format!("Couldn't undo: {why}")),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line("the undo was done", n)),
             });
         });
     }
@@ -3056,12 +3129,12 @@ fn change(c: &Ctx, key: String, args: Vec<String>) {
             ui.set_busy_key("".into());
         }
         match r {
-            Some((0, said)) => {
+            common::DaemonReply::Answered(said) => {
                 let line = wm::said_line(&said);
                 c.say(1, if line.is_empty() { format!("Saved {key}.") } else { line });
             }
-            Some((_, said)) => c.say(2, format!("Not saved: {}", wm::said_line(&said))),
-            None => c.say(2, format!("Couldn't confirm that {key} was saved; check tunlion set {key}.")),
+            common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Not saved: {}", wm::said_line(&said))),
+            common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm that {key} was saved; check tunlion set {key}.")),
         }
     });
 }
@@ -3611,14 +3684,22 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         generation,
         Read {
             me: None,
-            devices: (!matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail")).then(|| devices.clone()),
-            requests: (key != "error").then(|| requests.clone()),
-            status: Some(status),
-            settings: Some(settings),
-            owner: Some(Some(v["owner"].clone())),
-            pending: Some(v["pending"].clone()),
-            keys: Some(v["keys"].clone()),
-            grants: Some(grants),
+            devices: if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
+                common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut)
+            } else {
+                common::DaemonReply::Answered(devices.clone())
+            },
+            requests: if key == "error" { common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut) } else { common::DaemonReply::Answered(requests.clone()) },
+            status: common::DaemonReply::Answered(status),
+            settings: Some(common::DaemonReply::Answered(settings)),
+            owner: Some(common::DaemonReply::Answered(v["owner"].clone())),
+            pending: Some(common::DaemonReply::Answered(v["pending"].clone())),
+            keys: Some(common::DaemonReply::Answered(v["keys"].clone())),
+            // A preview with no grants is a CLI that has no `grants`.
+            grants: Some(match grants {
+                Some(g) => common::DaemonReply::Answered(g),
+                None => common::DaemonReply::Refused("this tunlion has no grants command".into()),
+            }),
             view: None,
             access: None,
         },

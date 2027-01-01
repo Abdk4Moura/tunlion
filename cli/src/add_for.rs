@@ -97,8 +97,9 @@ pub(crate) async fn add_for_cmd(
     // device came back as a second record beside its stale self. Say so now,
     // while forgetting the old record first is still one command.
     if let Some(name) = _invitee_name.as_deref() {
+        // Data only: the names the daemon's links carry, when it answered.
         let warm = crate::ctl::try_list_warm().await;
-        if let Some(why) = crate::device_names::member_named_refusal(name, warm.as_ref()) {
+        if let Some(why) = crate::device_names::member_named_refusal(name, warm.answered()) {
             return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
         }
     }

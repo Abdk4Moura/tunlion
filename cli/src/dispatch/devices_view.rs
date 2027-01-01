@@ -60,23 +60,42 @@ pub(crate) async fn devices_json_rows_in(
     // list-warm lists only the links the registry holds Up (a peer daemon
     // that answered within the window): that is the whole of "online".
     let warm = ctl::try_list_warm().await;
-    let signaling = if warm.is_some() { crate::daemon_health::signaling().await } else { None };
-    let mut rows = listing.run(|| devices_json_rows_from(warm.as_ref()));
-    set_offline_why(&mut rows, warm.as_ref(), signaling.as_ref());
+    let signaling = match &warm {
+        ctl::DaemonReply::Answered(_) => crate::daemon_health::signaling().await,
+        ctl::DaemonReply::Refused(_) | ctl::DaemonReply::NoAnswer(_) => None,
+    };
+    let mut rows = listing.run(|| devices_json_rows_from(warm.answered()));
+    set_offline_why(&mut rows, &warm, signaling.as_ref());
     rows
+}
+
+/// The line the human `devices` screen adds when the daemon's links are not
+/// known: it refused to list them, or it runs and gave no answer. None when
+/// it answered, or when nothing runs (the screen says so itself). Pure.
+pub(crate) fn links_unknown(warm: &ctl::DaemonReply<Value>) -> Option<String> {
+    match warm {
+        ctl::DaemonReply::Answered(_) | ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning) => None,
+        ctl::DaemonReply::Refused(why) => Some(format!("online is not known: the daemon did not list its links ({why})")),
+        ctl::DaemonReply::NoAnswer(why) => Some(format!("online is not known: {why}")),
+    }
 }
 
 /// Why a device that is not online here is offline, as far as this device
 /// knows: the first known failure, in this order: tunlion is not running
-/// here (`not_running`), this device is off the tunlion server
+/// here (`not_running`), the daemon runs but gave no answer (`no_answer`,
+/// with its `reason` sentence), this device is off the tunlion server
 /// (`off_server`, with the signaling `state`), the device refused its last
 /// link with this one (`refused`, with its `reason` and `at`), its access
 /// here is not active (`access`, with its `state`). None: no failure is
 /// known. The one order every surface renders (`devices --json`
 /// `offlineWhy`). Pure.
-pub(crate) fn offline_why(running: bool, signaling: Option<&str>, refused: Option<&Value>, state: &str) -> Option<Value> {
-    if !running {
-        return Some(json!({ "kind": "not_running" }));
+/// `daemon` is how the daemon answered the listing of its links.
+pub(crate) fn offline_why(daemon: ctl::DaemonReply<(), &str>, signaling: Option<&str>, refused: Option<&Value>, state: &str) -> Option<Value> {
+    match daemon {
+        ctl::DaemonReply::Answered(()) => {}
+        ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning) => return Some(json!({ "kind": "not_running" })),
+        ctl::DaemonReply::NoAnswer(why) => return Some(json!({ "kind": "no_answer", "reason": why.sentence() })),
+        ctl::DaemonReply::Refused(words) => return Some(json!({ "kind": "no_answer", "reason": words })),
     }
     if let Some(s) = signaling.filter(|s| *s != "connected") {
         return Some(json!({ "kind": "off_server", "state": s }));
@@ -91,15 +110,17 @@ pub(crate) fn offline_why(running: bool, signaling: Option<&str>, refused: Optio
 }
 
 /// [`offline_why`] as each row's `offlineWhy`, for the rows not online
-/// here, from the daemon's `list-warm` (`warm`; None: no daemon answered)
-/// and `cap-status` `signaling`.
-pub(crate) fn set_offline_why(rows: &mut [Value], warm: Option<&Value>, signaling: Option<&Value>) {
+/// here, from the daemon's `list-warm` (`warm`) and `cap-status`
+/// `signaling`.
+pub(crate) fn set_offline_why(rows: &mut [Value], warm: &ctl::DaemonReply<Value>, signaling: Option<&Value>) {
+    let daemon = warm.as_ref().map(|_| ()).map_refusal(String::as_str);
+    let warm = warm.answered();
     let sig = signaling.and_then(|s| s["state"].as_str());
     for row in rows.iter_mut().filter(|r| r["online"].as_bool() != Some(true)) {
         let key = row["key"].as_str().and_then(|k| <[u8; 32]>::try_from(hex::decode(k).ok()?).ok());
         let addr = row["keyName"].as_str().filter(|k| !k.is_empty()).or_else(|| row["name"].as_str()).unwrap_or_default().to_string();
         let refused = crate::daemon_health::refused_entry(warm, &crate::device_names::DeviceAddr::new(addr), key.as_ref());
-        let why = offline_why(warm.is_some(), sig, refused, row["state"].as_str().unwrap_or_default());
+        let why = offline_why(daemon.clone(), sig, refused, row["state"].as_str().unwrap_or_default());
         if let Some(why) = why {
             row["offlineWhy"] = why;
         }
@@ -320,20 +341,25 @@ mod row_fields_tests {
     #[test]
     fn an_offline_rows_reason_is_the_first_known_failure() {
         let refused = json!({"name": "pixel", "reason": "it did not run the link key exchange", "at": 5});
-        assert_eq!(offline_why(false, Some("reconnecting"), Some(&refused), "revoked"), Some(json!({"kind": "not_running"})));
-        assert_eq!(offline_why(true, Some("reconnecting"), Some(&refused), "revoked"), Some(json!({"kind": "off_server", "state": "reconnecting"})));
+        assert_eq!(offline_why(ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning), Some("reconnecting"), Some(&refused), "revoked"), Some(json!({"kind": "not_running"})));
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), Some("reconnecting"), Some(&refused), "revoked"), Some(json!({"kind": "off_server", "state": "reconnecting"})));
+        // A daemon that runs and timed out is not "not running": it says so.
         assert_eq!(
-            offline_why(true, Some("connected"), Some(&refused), "revoked"),
+            offline_why(ctl::DaemonReply::NoAnswer(ctl::NoAnswer::TimedOut), Some("connected"), None, "active"),
+            Some(json!({"kind": "no_answer", "reason": ctl::NoAnswer::TimedOut.sentence()}))
+        );
+        assert_eq!(
+            offline_why(ctl::DaemonReply::Answered(()), Some("connected"), Some(&refused), "revoked"),
             Some(json!({"kind": "refused", "reason": "it did not run the link key exchange", "at": 5}))
         );
-        assert_eq!(offline_why(true, None, None, "revoked"), Some(json!({"kind": "access", "state": "revoked"})));
-        assert_eq!(offline_why(true, Some("connected"), None, "active"), None);
-        assert_eq!(offline_why(true, None, None, ""), None, "an older daemon with no signaling word claims nothing");
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), None, None, "revoked"), Some(json!({"kind": "access", "state": "revoked"})));
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), Some("connected"), None, "active"), None);
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), None, None, ""), None, "an older daemon with no signaling word claims nothing");
         // Only rows not online carry it, matched to the refusal by key.
         let k = [9u8; 32];
         let warm = json!({"ok": true, "links": [], "refused": [{"key": hex::encode(k), "name": "x", "reason": "no", "at": 0}]});
         let mut rows = vec![json!({"name": "pixel", "key": hex::encode(k), "online": false}), json!({"name": "mac", "online": true})];
-        set_offline_why(&mut rows, Some(&warm), Some(&json!({"state": "connected"})));
+        set_offline_why(&mut rows, &ctl::DaemonReply::Answered(warm.clone()), Some(&json!({"state": "connected"})));
         assert_eq!(rows[0]["offlineWhy"], json!({"kind": "refused", "reason": "no", "at": null}));
         assert!(rows[1].get("offlineWhy").is_none());
     }

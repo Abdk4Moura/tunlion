@@ -149,14 +149,15 @@ async fn probe_mode(
 /// link, so it is what there is to diagnose. With `--repeat`/`--watch`, one
 /// sample of the link per run; a run that finds no link fails like reach.
 async fn daemon_link_mode(device: &crate::device_names::DeviceAddr, shown: &str, first: Value, runs: u32, json_out: bool) -> Result<()> {
-    let mut samples = vec![Some(first)];
+    let mut samples = vec![crate::ctl::DaemonReply::Answered(first)];
     for _ in 1..runs {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         samples.push(crate::ctl::try_ping(device.address_form()).await);
     }
-    let lost = samples.iter().filter(|s| s.is_none()).count();
+    // A sample the daemon answered "no link" to, or did not answer, is lost.
+    let lost = samples.iter().filter(|s| !matches!(s, crate::ctl::DaemonReply::Answered(_))).count();
     if json_out {
-        let detail: Vec<Value> = samples.iter().map(|s| daemon_link_json(shown, s.as_ref())).collect();
+        let detail: Vec<Value> = samples.iter().map(|s| daemon_link_json(shown, s.answered())).collect();
         if detail.len() == 1 {
             ui::json_out(&detail[0]);
         } else {
@@ -176,12 +177,15 @@ async fn daemon_link_mode(device: &crate::device_names::DeviceAddr, shown: &str,
         crate::outln!();
         for s in &samples {
             match s {
-                Some(v) => crate::outln!("{}", crate::ping::warm_line(v)),
-                None => crate::outln!("  {}", ui::paint(Tone::Err, &crate::ping::probe_line(&crate::ping::Probe::NoLink))),
+                crate::ctl::DaemonReply::Answered(v) => crate::outln!("{}", crate::ping::warm_line(v)),
+                crate::ctl::DaemonReply::Refused(_) => {
+                    crate::outln!("  {}", ui::paint(Tone::Err, &crate::ping::probe_line(&crate::ping::Probe::NoLink)))
+                }
+                crate::ctl::DaemonReply::NoAnswer(why) => crate::outln!("  {}", ui::paint(Tone::Err, &format!("no answer: {why}"))),
             }
         }
         crate::outln!();
-        let line = daemon_link_verdict(shown, samples.last().and_then(|s| s.as_ref()), lost, samples.len());
+        let line = daemon_link_verdict(shown, samples.last().and_then(|s| s.answered()), lost, samples.len());
         let tone = if lost == 0 { Tone::Ok } else { Tone::Err };
         crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &line));
         crate::outln!();
@@ -634,8 +638,10 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let log = daemon_log_facts(&crate::platform::Paths::config_path("daemon.log"));
     // The UDP port the running daemon's direct connections use (its
     // `cap-status`), and the one the setting asks for.
+    // Data only: the port row is blank when the daemon gave no report.
     let held_port = crate::ctl::try_cap_status()
         .await
+        .answered()
         .and_then(|r| filament_transport::direct::port::from_report(&r["direct_port"]));
     let wanted_port = filament_transport::direct::port::wanted(
         context.setting(filament_transport::direct::port::SETTING, None).as_deref(),

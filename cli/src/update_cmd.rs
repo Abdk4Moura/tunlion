@@ -292,10 +292,14 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     // and `up --detach` with the flags it was started with. Windows has no
     // control socket, so it always takes the second path.
     let answer = ctl::try_reload().await;
-    let reloading = matches!(answer, Some(ref v) if v["reloading"].as_bool() == Some(true));
+    let reloading = matches!(&answer, ctl::DaemonReply::Answered(v) if v["reloading"].as_bool() == Some(true));
+    // A daemon is there unless nothing serves the socket: one that declined,
+    // refused or went silent still runs the previous binary, and the advice
+    // below says to restart it.
+    let daemon_there = !matches!(answer, ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning));
     if reloading {
         println!("reloading the daemon onto the new binary (graceful restart, no sudo)");
-    } else if let Some(advice) = restart_advice(old_daemon.as_ref(), answer.is_some(), &latest_ver) {
+    } else if let Some(advice) = restart_advice(old_daemon.as_ref(), daemon_there, &latest_ver) {
         println!("{advice}");
     }
     Ok(())

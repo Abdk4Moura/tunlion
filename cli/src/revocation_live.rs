@@ -113,12 +113,13 @@ pub(crate) enum DaemonAnswer {
 /// Ask the running daemon to apply the store now.
 pub(crate) async fn tell_daemon() -> DaemonAnswer {
     match crate::ctl::try_revocation_sync().await {
-        Some(v) if v["ok"].as_bool() == Some(true) => DaemonAnswer::Applied {
+        crate::ctl::DaemonReply::Answered(v) => DaemonAnswer::Applied {
             closed: v["closed"].as_u64().unwrap_or(0),
             refused: v["refused"].as_u64().unwrap_or(0),
         },
-        _ if crate::ctl::daemon_present().await => DaemonAnswer::Unconfirmed,
-        _ => DaemonAnswer::NoDaemon,
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => DaemonAnswer::NoDaemon,
+        // It runs and refused or said nothing: nothing proves it is live.
+        crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => DaemonAnswer::Unconfirmed,
     }
 }
 

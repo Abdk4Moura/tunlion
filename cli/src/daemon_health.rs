@@ -14,44 +14,37 @@ use crate::ui::Tone;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+use crate::ctl::DaemonReply;
+
 /// How long `doctor` waits for the daemon to answer.
 pub(crate) const PROBE: Duration = Duration::from_millis(1500);
 
-/// The daemon's `signaling` object, or None when no daemon answered or it is
-/// too old to report one.
+/// The daemon's `signaling` object as data: None when it is too old to
+/// report one, and when it gave no answer (its callers then say only what
+/// their own probe saw; none tells a person the daemon's state from this).
 pub(crate) async fn signaling() -> Option<Value> {
-    let reply = crate::ctl::try_cap_status().await?;
-    let sig = reply.get("signaling")?.clone();
-    (!sig.is_null()).then_some(sig)
+    match crate::ctl::try_cap_status().await {
+        DaemonReply::Answered(reply) => reply.get("signaling").filter(|s| !s.is_null()).cloned(),
+        DaemonReply::Refused(_) | DaemonReply::NoAnswer(_) => None,
+    }
 }
 
 /// The daemon's `signaling`, `read_lane`, `priority_lane`, `store_lane`, and
 /// `loop_tick` progress counter from one `cap-status`.
-pub(crate) async fn health_lanes() -> (
-    Option<Value>,
-    Option<Value>,
-    Option<Value>,
-    Option<Value>,
-    Option<u64>,
-) {
-    let Some(reply) = crate::ctl::try_cap_status().await else {
-        return (None, None, None, None, None);
-    };
-    let field = |k: &str| reply.get(k).filter(|v| !v.is_null()).cloned();
-    (
-        field("signaling"),
-        field("read_lane"),
-        field("priority_lane"),
-        field("store_lane"),
-        reply.get("loop_tick").and_then(|v| v.as_u64()),
-    )
-}
+type Lanes = (Option<Value>, Option<Value>, Option<Value>, Option<Value>, Option<u64>);
 
-/// The daemon's `signaling` and `read_lane` objects, from one `cap-status`
-/// (either None when no daemon answered or it is too old to report it).
-pub(crate) async fn health() -> (Option<Value>, Option<Value>) {
-    let (sig, read_lane, _, _, _) = health_lanes().await;
-    (sig, read_lane)
+/// [`Lanes`] from one `cap-status`, or why the daemon did not give them.
+pub(crate) async fn health_lanes() -> DaemonReply<Lanes> {
+    crate::ctl::try_cap_status().await.map(|reply| {
+        let field = |k: &str| reply.get(k).filter(|v| !v.is_null()).cloned();
+        (
+            field("signaling"),
+            field("read_lane"),
+            field("priority_lane"),
+            field("store_lane"),
+            reply.get("loop_tick").and_then(|v| v.as_u64()),
+        )
+    })
 }
 
 /// One line for a person from a `read_lane` object: None when its store reads
@@ -376,8 +369,12 @@ pub(crate) fn classify_health(
 pub(crate) async fn check() -> DaemonHealth {
     let pid = crate::daemon_alive();
     let suspended = pid.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
-    let responding = match pid {
-        Some(_) => crate::ctl::daemon_responds(PROBE).await,
+    let mut responding = match pid {
+        Some(_) => match crate::ctl::daemon_responds(PROBE).await {
+            DaemonReply::Answered(()) => Some(true),
+            // Silent, unreadable or gone: it does not respond.
+            DaemonReply::Refused(_) | DaemonReply::NoAnswer(_) => Some(false),
+        },
         None => Some(false),
     };
     let election_holder = if pid.is_none() {
@@ -385,12 +382,20 @@ pub(crate) async fn check() -> DaemonHealth {
     } else {
         None
     };
-    let pidfile_young = pid.is_some() && responding == Some(false) && !suspended && crate::up_logs::pidfile_is_young();
     let (sig, read_lane, priority_lane, store_lane, loop_tick) = if responding == Some(true) {
-        health_lanes().await
+        match health_lanes().await {
+            DaemonReply::Answered(lanes) => lanes,
+            // It answered the probe and then not this: it does not respond
+            // now, rather than serving with lanes nobody read.
+            DaemonReply::Refused(_) | DaemonReply::NoAnswer(_) => {
+                responding = Some(false);
+                (None, None, None, None, None)
+            }
+        }
     } else {
         (None, None, None, None, None)
     };
+    let pidfile_young = pid.is_some() && responding == Some(false) && !suspended && crate::up_logs::pidfile_is_young();
     classify_health(
         pid,
         election_holder,

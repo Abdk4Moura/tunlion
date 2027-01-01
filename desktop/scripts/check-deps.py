@@ -33,6 +33,7 @@ SHARED = {
     os.path.join(ROOT, "cli", "src", "api_types.rs"): ("serde", "std", "core"),
     os.path.join(ROOT, "cli", "src", "let_in.rs"): ("std", "core"),
     os.path.join(ROOT, "cli", "src", "request_words.rs"): ("std", "core"),
+    os.path.join(ROOT, "crates", "tunlion-client", "src", "reply.rs"): ("std", "core"),
 }
 SLINT_ONLY_IN = "tunlion-popover"
 INCLUDER = os.path.join(DESKTOP, "common", "src", "lib.rs")

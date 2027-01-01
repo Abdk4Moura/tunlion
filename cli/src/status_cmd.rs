@@ -300,7 +300,8 @@ pub(crate) async fn gather() -> Gathered {
     let degraded = h.degraded.clone();
     // The peers it holds a live link to: those links do not need the server,
     // so while it is off the server they are what still works (#940).
-    let warm = if responding == Some(true) { crate::ctl::try_list_warm().await } else { None };
+    // Data only: null in the report when the daemon gave no list of them.
+    let warm = if responding == Some(true) { crate::ctl::try_list_warm().await.answered().cloned() } else { None };
     let linked = crate::daemon_health::linked_names(warm.as_ref());
     // Links the daemon refused because the peer did not run the link key
     // exchange, with the reason (empty when none; null when no daemon answered).
@@ -1056,30 +1057,32 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
         None | Some(RequestsAction::List { all: false }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
+                crate::ctl::DaemonReply::Answered(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, false,
                 ))),
-                // `None` means the control socket did not answer, which is not
-                // the same as "no daemon". Saying "not running" while `status`
-                // shows it up is the contradiction a first-time-user test hit.
-                None => match crate::shell_support::daemon_alive() {
-                    _ if !signed.is_empty() => say_list(fleet_ui::requests::render_empty()),
-                    Some(pid) => ui::say(&format!(
-                        "  the daemon is running (pid {pid}) but did not answer on its control socket at {}; \
-                         check `tunlion up`'s output for why",
-                        crate::ctl::control_sock_path().display()
-                    )),
-                    None => ui::say("  daemon not running; no pending request state"),
-                },
+                _ if !signed.is_empty() => say_list(fleet_ui::requests::render_empty()),
+                crate::ctl::DaemonReply::Refused(why) => ui::say(&format!("  the daemon did not list its requests: {why}")),
+                // Not running is not the same as a daemon that runs and
+                // gave no answer. Saying "not running" while `status` shows
+                // it up is the contradiction a first-time-user test hit.
+                crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {
+                    ui::say("  daemon not running; no pending request state")
+                }
+                crate::ctl::DaemonReply::NoAnswer(why) => ui::say(&format!(
+                    "  the daemon gave no answer on its control socket at {} ({why}); check `tunlion up`'s output for why",
+                    crate::ctl::control_sock_path().display()
+                )),
             }
         }
         Some(RequestsAction::List { all: true }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
+                crate::ctl::DaemonReply::Answered(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, true,
                 ))),
-                None => ui::say("  daemon not running; no request state"),
+                crate::ctl::DaemonReply::Refused(why) => ui::say(&format!("  the daemon did not list its requests: {why}")),
+                crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => ui::say("  daemon not running; no request state"),
+                crate::ctl::DaemonReply::NoAnswer(why) => ui::say(&format!("  no request state: {why}")),
             }
         }
         Some(RequestsAction::Approve {
@@ -1105,7 +1108,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
             let allow = match (allow, req.as_ref()) {
                 (Some(a), _) => a,
                 (None, Some(r)) => r.capability.clone(),
-                (None, None) => return Err(request_reply_missing(id, "approve")),
+                (None, None) => return Err(request_not_here(id, "approve")),
             };
             let asked = req.as_ref().and_then(|r| r.ask());
             let plan = approve_window(duration.as_deref(), asked, now, approve_can_confirm())
@@ -1143,7 +1146,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
             }
             let reply = crate::ctl::try_approve_request(id, &allow, expires).await;
             match reply {
-                Some(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
+                crate::ctl::DaemonReply::Answered(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
                     // The device already holds it at least as long: an
                     // approval only widens, so nothing was written.
                     let peer = v.get("peer").and_then(|v| v.as_str()).unwrap_or("the device");
@@ -1153,7 +1156,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
                         filament_peerloop::consent::approval_unchanged_line(peer, cap, v.get("expires").and_then(|e| e.as_u64()))
                     ));
                 }
-                Some(v) => {
+                crate::ctl::DaemonReply::Answered(v) => {
                     let peer = v.get("peer").and_then(|v| v.as_str());
                     let cap = v.get("capability").and_then(|v| v.as_str());
                     // `expires: null` is a grant with no end (only after the
@@ -1187,7 +1190,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
                         }
                     }
                 }
-                None => return Err(request_reply_missing(id, "approve")),
+                not_done => return Err(request_reply_missing(id, "approve", not_done.map(|_| ()))),
             }
         }
         Some(RequestsAction::Deny { id }) => {
@@ -1208,7 +1211,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
             let peer = local_request(id).map(|request| request.peer);
             let reply = crate::ctl::try_deny_request(id).await;
             match reply {
-                Some(_) => {
+                crate::ctl::DaemonReply::Answered(_) => {
                     if let Some(peer) = peer {
                         ui::say(&fleet_ui::requests::render_deny_success(&crate::device_names::DeviceAddr::new(peer.as_str())));
                     } else {
@@ -1218,7 +1221,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> R
                         ));
                     }
                 }
-                None => return Err(request_reply_missing(id, "deny")),
+                not_done => return Err(request_reply_missing(id, "deny", not_done.map(|_| ()))),
             }
         }
     }
@@ -1371,14 +1374,27 @@ fn confirm_no_end(peer: &crate::device_names::DeviceAddr, cap: &str) -> Result<b
 /// Why an approve/deny got no ok reply, as an error (nonzero exit). The two
 /// causes are told apart, because one is fixed by `tunlion up` and the other
 /// by picking an id from `tunlion requests`.
-fn request_reply_missing(id: u64, verb: &str) -> anyhow::Error {
+/// The error for a request this device holds no record of and no daemon
+/// named: it is not pending here.
+fn request_not_here(id: u64, verb: &str) -> anyhow::Error {
     match daemon_alive() {
         None => anyhow!(
             "could not {verb} request {id}: the daemon is not running (pending requests live in the daemon; start it with `tunlion up`)"
         ),
-        Some(pid) => anyhow!(
-            "could not {verb} request {id}: the daemon (pid {pid}) has no pending request with that id, or refused it; `tunlion requests` lists the pending ones"
+        Some(_) => anyhow!("could not {verb} request {id}: no pending request has that id; `tunlion requests` lists the pending ones"),
+    }
+}
+
+/// The error when the daemon did not do `verb` to request `id`: its refusal
+/// in its own words, or why it gave no answer. Never a guess between them.
+fn request_reply_missing(id: u64, verb: &str, reply: crate::ctl::DaemonReply<()>) -> anyhow::Error {
+    match reply {
+        crate::ctl::DaemonReply::Refused(why) => anyhow!("could not {verb} request {id}: the daemon refused: {why}"),
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => anyhow!(
+            "could not {verb} request {id}: the daemon is not running (pending requests live in the daemon; start it with `tunlion up`)"
         ),
+        crate::ctl::DaemonReply::NoAnswer(why) => anyhow!("could not {verb} request {id}: {why}"),
+        crate::ctl::DaemonReply::Answered(()) => anyhow!("could not {verb} request {id}"),
     }
 }
 

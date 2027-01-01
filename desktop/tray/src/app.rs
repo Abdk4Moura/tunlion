@@ -10,7 +10,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tunlion_desktop_common as common;
-use tunlion_desktop_common::{DaemonStatus, Shared};
+use tunlion_desktop_common::{DaemonReply, Shared};
 
 /// How often the CLI is asked, while the app runs (never when it does not).
 pub const POLL: Duration = Duration::from_secs(5);
@@ -65,23 +65,42 @@ impl Poller {
     pub fn poll(&mut self) -> Snapshot {
         let t = Duration::from_secs(8);
         let status = common::daemon_status();
-        let (choice, why) = self.cli.update(status.as_ref());
+        let (choice, why) = self.cli.update(&status);
         if let Some(why) = why {
             log(&format!("cli: {why}"));
         }
-        let requests = common::run_json(&["requests", "--json"], t).and_then(|v| serde_json::from_value(v).ok());
-        let up = status.as_ref().is_some_and(DaemonStatus::up);
+        // The menu's counts: a read that did not answer shows none (the
+        // menu line then names no counts), and the log says why.
+        let requests = match common::read_requests(t) {
+            DaemonReply::Answered(r) => Some(r),
+            DaemonReply::Refused(why) => {
+                log(&format!("requests: {why}"));
+                None
+            }
+            DaemonReply::NoAnswer(n) => {
+                log(&format!("requests: {n}"));
+                None
+            }
+        };
+        let up = matches!(&status, DaemonReply::Answered(s) if s.up());
         if self.n % DEVICES_EVERY == 0 || (up && self.devices.is_empty()) {
-            if let Some(v) = common::run_json(&["devices", "--json"], t) {
-                self.devices = parse_devices(&v);
+            // A read that did not answer keeps the devices last read.
+            match common::run_json(&["devices", "--json"], t) {
+                DaemonReply::Answered(v) => self.devices = parse_devices(&v),
+                DaemonReply::Refused(why) => log(&format!("devices: {why}")),
+                DaemonReply::NoAnswer(n) => log(&format!("devices: {n}")),
             }
         }
         if self.me.is_none() || self.n % DEVICES_EVERY == 0 {
             // This device's name: `set name --json` answers the name other
             // devices list it by (read, not changed, when stdin is not a
             // terminal), read as often as the devices so a rename shows.
-            if let Some(v) = common::run_json(&["set", "name", "--json"], t) {
-                self.me = v.get("value").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).or(self.me.take());
+            match common::run_json(&["set", "name", "--json"], t) {
+                DaemonReply::Answered(v) => {
+                    self.me = v.get("value").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).or(self.me.take());
+                }
+                DaemonReply::Refused(why) => log(&format!("name: {why}")),
+                DaemonReply::NoAnswer(n) => log(&format!("name: {n}")),
             }
         }
         self.n += 1;
@@ -214,7 +233,7 @@ impl Core {
     }
 
     pub fn mode(&self) -> &'static str {
-        let up = self.snap.status.as_ref().is_some_and(DaemonStatus::up);
+        let up = self.snap.up();
         if self.owned.is_some() {
             "app"
         } else if up {
@@ -235,8 +254,8 @@ impl Core {
         let rec = common::read_json::<serde_json::Value>(&common::state_file(common::OWNED_DAEMON));
         let recorded: Option<u32> = rec.as_ref().and_then(|v| v.get("pid").and_then(|p| p.as_u64())).map(|p| p as u32);
         let rec_start = rec.as_ref().and_then(|v| v.get("start").and_then(|s| s.as_str()).map(str::to_string));
-        match st {
-            Some(s) if s.up() || s.running => {
+        match &st {
+            DaemonReply::Answered(s) if s.up() || s.running => {
                 let same_start = rec_start.is_some() && recorded.and_then(common::process_start_id) == rec_start;
                 if recorded.is_some() && recorded == s.pid && same_start {
                     log(&format!("adopted the daemon this app started, pid {}", s.pid.unwrap_or(0)));
@@ -245,13 +264,25 @@ impl Core {
                     log("attached to a running tunlion; it keeps running on Quit");
                     let _ = std::fs::remove_file(common::state_file(common::OWNED_DAEMON));
                 }
-                self.snap.status = Some(s);
             }
-            _ => {
+            DaemonReply::Answered(_) => {
+                let _ = std::fs::remove_file(common::state_file(common::OWNED_DAEMON));
+                self.start_daemon();
+            }
+            // Not known whether one runs: start ours all the same. `up`
+            // itself finds a running daemon and never starts a second.
+            DaemonReply::Refused(why) => {
+                log(&format!("status: {why}; starting tunlion"));
+                let _ = std::fs::remove_file(common::state_file(common::OWNED_DAEMON));
+                self.start_daemon();
+            }
+            DaemonReply::NoAnswer(n) => {
+                log(&format!("status: {n}; starting tunlion"));
                 let _ = std::fs::remove_file(common::state_file(common::OWNED_DAEMON));
                 self.start_daemon();
             }
         }
+        self.snap.status = st;
     }
 
     /// Start the bundled `tunlion up` as this user, with the inherited HOME,
@@ -300,14 +331,33 @@ impl Core {
         // when `status --json`, asked right now, names OUR pid. If our `up`
         // lost a start race, it only follows another daemon's log: then just
         // our own child is stopped, never the other daemon.
-        let named = common::daemon_status().and_then(|s| s.pid) == Some(o.pid);
+        let named = match common::daemon_status() {
+            DaemonReply::Answered(s) => s.pid == Some(o.pid),
+            // Not known to be ours: `down` could stop someone else's.
+            DaemonReply::Refused(why) => {
+                log(&format!("status: {why}"));
+                false
+            }
+            DaemonReply::NoAnswer(n) => {
+                log(&format!("status: {n}"));
+                false
+            }
+        };
         let still_ours = child_alive || named;
         if named {
             log(&format!("stopping the daemon this app started, pid {}", o.pid));
-            let down = common::run_cli(&["down", "--yes"], Duration::from_secs(20));
-            if !matches!(down, Some((0, _))) && child_alive {
-                log("`tunlion down` did not answer; signalling our child directly");
-                terminate(o.pid);
+            match common::run_cli(&["down", "--yes"], Duration::from_secs(20)) {
+                DaemonReply::Answered(_) => {}
+                DaemonReply::Refused(e) if child_alive => {
+                    log(&format!("`tunlion down` said no ({e}); signalling our child directly"));
+                    terminate(o.pid);
+                }
+                DaemonReply::NoAnswer(n) if child_alive => {
+                    log(&format!("`tunlion down`: {n}; signalling our child directly"));
+                    terminate(o.pid);
+                }
+                DaemonReply::Refused(e) => log(&format!("`tunlion down` said no: {e}")),
+                DaemonReply::NoAnswer(n) => log(&format!("`tunlion down`: {n}")),
             }
         } else if child_alive {
             log(&format!("our `up` (pid {}) is not the running daemon; stopping only it", o.pid));
@@ -338,7 +388,11 @@ impl Core {
         // someone else's and gets attached.
         if let Some(o) = self.owned.as_mut() {
             if let Some(c) = o.child.as_mut() {
-                let other = snap.status.as_ref().and_then(|s| s.pid).filter(|p| *p != o.pid && snap.status.as_ref().is_some_and(|s| s.running));
+                let other = match &snap.status {
+                    DaemonReply::Answered(s) if s.running => s.pid.filter(|p| *p != o.pid),
+                    // Only a status that answered names another daemon.
+                    DaemonReply::Answered(_) | DaemonReply::Refused(_) | DaemonReply::NoAnswer(_) => None,
+                };
                 if let Ok(Some(st)) = c.try_wait() {
                     log(&format!("tunlion up exited: {st}"));
                     self.owned = None;
@@ -353,11 +407,11 @@ impl Core {
                     self.owned = None;
                     let _ = std::fs::remove_file(common::state_file(common::OWNED_DAEMON));
                 }
-            } else if snap.status.as_ref().is_some_and(|s| s.pid != Some(o.pid) && s.running) {
+            } else if matches!(&snap.status, DaemonReply::Answered(s) if s.pid != Some(o.pid) && s.running) {
                 self.owned = None;
             }
         }
-        if snap.status.as_ref().is_some_and(DaemonStatus::up) {
+        if snap.up() {
             self.starting_since = None;
         }
         let asks = snap.requests.as_ref().map(|r| r.asks.len()).unwrap_or(0);
@@ -444,12 +498,24 @@ impl Core {
             // tray's event loop (AppKit's main thread on macOS) never waits.
             let (key, tx, poll_now) = (key.to_string(), self.events.clone(), self.poll_now.clone());
             std::thread::spawn(move || {
-                let fresh = common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+                // A read that did not answer is passed as none: `resolve`
+                // then says it couldn't check the ask, and nothing is done.
+                let fresh = match common::read_requests(Duration::from_secs(8)) {
+                    DaemonReply::Answered(r) => Some(r),
+                    DaemonReply::Refused(why) => {
+                        log(&format!("notifications: {key}: requests: {why}"));
+                        None
+                    }
+                    DaemonReply::NoAnswer(n) => {
+                        log(&format!("notifications: {key}: requests: {n}"));
+                        None
+                    }
+                };
                 let r = resolve(&key, shown.as_ref(), act, fresh.as_ref());
                 let n = match r {
                     Resolution::Answer(cmd, p) => {
                         log(&format!("notifications: {key} {act:?}: answering"));
-                        let ok = answer_cli(&cmd);
+                        let ran = answer_cli(&cmd);
                         let _ = poll_now.send(());
                         let clock = match &cmd {
                             Cmd::Accept { window, .. } => {
@@ -457,7 +523,7 @@ impl Core {
                             }
                             _ => None,
                         };
-                        crate::notice::answered(&key, &cmd, &p, ok, clock.as_deref())
+                        crate::notice::answered(&key, &cmd, &p, &ran, clock.as_deref())
                     }
                     Resolution::Refuse(n) => {
                         log(&format!("notifications: {key} {act:?}: not acted on: the ask is gone, changed or unknown"));
@@ -496,13 +562,23 @@ impl Core {
             use common::answer::{outcome, plan};
             // "Today" runs to the local midnight after the press.
             let today = common::length::today_minutes(req.at);
-            let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
-                common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+            // `plan` reads none as "the service didn't answer": nothing is done.
+            let fresh = match common::read_requests(Duration::from_secs(8)) {
+                DaemonReply::Answered(r) => Some(r),
+                DaemonReply::Refused(why) => {
+                    log(&format!("popover answer {}: requests: {why}", req.id));
+                    None
+                }
+                DaemonReply::NoAnswer(n) => {
+                    log(&format!("popover answer {}: requests: {n}", req.id));
+                    None
+                }
+            };
             let result = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
                 Ok(args) => {
                     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
                     let cli = common::run_cli_said(&argv, Duration::from_secs(20));
-                    log(&format!("popover answer {}: {} {}: exit {:?}", req.id, args[1], args.get(5).map(String::as_str).unwrap_or(""), cli.as_ref().map(|c| c.0)));
+                    log(&format!("popover answer {}: {} {}: {}", req.id, args[1], args.get(5).map(String::as_str).unwrap_or(""), ran_words(&cli)));
                     let _ = poll_now.send(());
                     outcome(&req, cli)
                 }
@@ -550,10 +626,10 @@ impl Core {
 
     /// Accept or Decline from the menu: the same command a notification's
     /// buttons run (`answer_cli`).
-    fn answer(&mut self, cmd: &Cmd) -> bool {
-        let ok = answer_cli(cmd);
+    fn answer(&mut self, cmd: &Cmd) -> common::Ran {
+        let ran = answer_cli(cmd);
         let _ = self.poll_now.send(());
-        ok
+        ran
     }
 
     pub fn starting(&self) -> bool {
@@ -932,16 +1008,18 @@ impl Core {
             }
             // The heads-up's Extend: the CLI moves the end (`grants extend`,
             // by the device's key, one change) and says where it is now; a
-            // refusal or a timeout is said in the CLI's words, never one made
-            // up here.
+            // refusal is said in the CLI's words, never one made up here,
+            // and no answer is said as that, never as a no.
             Cmd::Extend { device, key, capability } => {
                 use common::grants as g;
                 let argv = g::extend_args(&key, Some(&capability));
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-                let said = common::run_cli(&a, Duration::from_secs(20));
-                let out = said.as_ref().map(|x| x.1.as_str()).unwrap_or_default();
-                let r = g::outcome(said.as_ref().map(|x| x.0), out);
-                let to = (r == g::Outcome::Signed).then(|| g::done(out)).flatten().and_then(|d| d.until);
+                let ran = common::run_cli(&a, Duration::from_secs(20));
+                let r = g::outcome(&ran);
+                let to = match (&r, &ran) {
+                    (g::Outcome::Signed, DaemonReply::Answered(out)) => g::done(out).and_then(|d| d.until),
+                    _ => None,
+                };
                 log(&format!("extend {device} {capability}: {r:?}"));
                 let n = crate::notice::extend_result(&device, &capability, &r, to);
                 if self.notifier.is_none() {
@@ -964,13 +1042,19 @@ impl Core {
                     log(&format!("popover extend {}: not from a popover this tray started; ignored", req.extend));
                     return true;
                 }
-                let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
-                    common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
-                match common::answer::extend_key(&req, fresh.as_ref(), common::now_secs()) {
-                    Some(key) => return self.run(Cmd::Extend { device: req.extend, key, capability: req.capability }),
-                    None => {
-                        log(&format!("popover extend {}: nothing of it ends soon now", req.extend));
-                        let n = crate::notice::extend_result(&req.extend, &req.capability, &common::grants::Outcome::Refused("nothing of it ends soon any more".into()), None);
+                // Only a read that answered can say nothing ends soon; one
+                // that did not answer is said as that.
+                let key = match common::read_requests(Duration::from_secs(8)) {
+                    DaemonReply::Answered(fresh) => common::answer::extend_key(&req, Some(&fresh), common::now_secs())
+                        .ok_or_else(|| common::grants::Outcome::Refused("nothing of it ends soon any more".into())),
+                    DaemonReply::Refused(why) => Err(common::grants::Outcome::Refused(why)),
+                    DaemonReply::NoAnswer(n) => Err(common::grants::Outcome::NoAnswer(n)),
+                };
+                match key {
+                    Ok(key) => return self.run(Cmd::Extend { device: req.extend, key, capability: req.capability }),
+                    Err(why) => {
+                        log(&format!("popover extend {}: not extended: {why:?}", req.extend));
+                        let n = crate::notice::extend_result(&req.extend, &req.capability, &why, None);
                         if self.notifier.is_none() {
                             self.notifier = self.events.clone().and_then(crate::notifier::backend);
                         }
@@ -995,8 +1079,13 @@ impl Core {
                 log("restarting the running tunlion on this app's copy");
                 let _ = common::run_cli(&["down", "--yes"], Duration::from_secs(20));
                 for _ in 0..40 {
-                    if !common::daemon_status().is_some_and(|s| s.running) {
-                        break;
+                    // Wait while a status that answered says it still runs;
+                    // a status that did not answer is asked again.
+                    match common::daemon_status() {
+                        DaemonReply::Answered(s) if !s.running => break,
+                        DaemonReply::Answered(_) => {}
+                        DaemonReply::Refused(why) => log(&format!("status: {why}")),
+                        DaemonReply::NoAnswer(n) => log(&format!("status: {n}")),
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }
@@ -1051,25 +1140,33 @@ fn terminate(pid: u32) {
 }
 
 /// Accept or Decline an ask: the one command the menu and the
-/// notifications share. True when the CLI said it was done. Blocks for up
-/// to 20 s.
-pub fn answer_cli(cmd: &Cmd) -> bool {
+/// notifications share. How its run ended. Blocks for up to 20 s.
+pub fn answer_cli(cmd: &Cmd) -> common::Ran {
     let r = match cmd {
         Cmd::Accept { id, capability, window } => {
             let id = id.to_string();
             let r = common::run_cli(&["requests", "approve", &id, "--allow", capability, "--for", window], Duration::from_secs(20));
-            log(&format!("accept {id}: {:?}", r.as_ref().map(|x| x.0)));
+            log(&format!("accept {id}: {}", ran_words(&r)));
             r
         }
         Cmd::Decline(id) => {
             let id = id.to_string();
             let r = common::run_cli(&["requests", "deny", &id], Duration::from_secs(20));
-            log(&format!("decline {id}: {:?}", r.as_ref().map(|x| x.0)));
+            log(&format!("decline {id}: {}", ran_words(&r)));
             r
         }
-        _ => return false,
+        _ => return DaemonReply::Refused(common::Exited { code: 2, out: "only Accept and Decline answer an ask".into() }),
     };
-    matches!(r, Some((0, _)))
+    r
+}
+
+/// How a run ended, for the log.
+fn ran_words(r: &common::Ran) -> String {
+    match r {
+        DaemonReply::Answered(_) => "done".into(),
+        DaemonReply::Refused(e) => format!("exit {}: {e}", e.code),
+        DaemonReply::NoAnswer(n) => n.to_string(),
+    }
 }
 
 /// A running popover: its process, its number, and the pipe its answers'

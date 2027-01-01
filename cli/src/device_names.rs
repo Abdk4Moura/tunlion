@@ -606,7 +606,9 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
     if !takes_device(cmd) {
         return None;
     }
-    let warm = crate::ctl::try_list_warm().await;
+    // Data only: what the daemon answered; with no answer the command
+    // resolves names from this device's own records.
+    let warm = crate::ctl::try_list_warm().await.answered().cloned();
     // The daemon's answers about this device's access store, so this command
     // reads none of it itself (daemon_view.rs).
     crate::daemon_view::install(warm.as_ref());

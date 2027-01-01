@@ -32,6 +32,11 @@ pub mod let_in;
 /// file the CLI lists by and the phone's core reads too.
 #[path = "../../../cli/src/device_section.rs"]
 pub mod device_section;
+/// THE shape of an answer from tunlion: answered, refused with its words,
+/// or no answer with the reason. The same file the client crate compiles.
+#[path = "../../../crates/tunlion-client/src/reply.rs"]
+pub mod reply;
+pub use reply::{DaemonReply, NoAnswer};
 /// The one version order, from the one shared file.
 pub mod version_order {
     pub use crate::api_types::Version;
@@ -427,30 +432,62 @@ pub fn no_window(c: &mut Command) {
     let _ = c;
 }
 
-/// Run `tunlion ARGS`, wait at most `limit`, and return its exit code and
-/// stdout. A command that overruns is killed: a hung CLI must never hang the
-/// tray.
-pub fn run_cli(args: &[&str], limit: Duration) -> Option<(i32, String)> {
+/// How a `tunlion` run that finished said no: its non-zero exit code and
+/// what it printed (stdout, then stderr for [`run_cli_said`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exited {
+    pub code: i32,
+    pub out: String,
+}
+
+impl std::fmt::Display for Exited {
+    /// The CLI's own words for it: the `--json` failure envelope's message
+    /// ([`cli_error`]), else what it printed, else its exit code.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let envelope = self.out.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok().filter(serde_json::Value::is_object));
+        if let Some(m) = envelope.as_ref().and_then(cli_error) {
+            return f.write_str(&m);
+        }
+        match clean_line(self.out.trim()) {
+            s if s.is_empty() => write!(f, "tunlion said no (exit {})", self.code),
+            s => f.write_str(&s),
+        }
+    }
+}
+
+/// What a finished `tunlion` run said: `Answered(stdout)` on exit 0,
+/// `Refused(Exited)` on any other exit, `NoAnswer` when it could not be
+/// started or overran its limit.
+pub type Ran = DaemonReply<String, Exited>;
+
+/// Run `tunlion ARGS`, wait at most `limit`, and say how it ended. A command
+/// that overruns is killed: a hung CLI must never hang the tray.
+pub fn run_cli(args: &[&str], limit: Duration) -> Ran {
     run_cmd(cli_command(args), limit)
 }
 
 /// [`run_cli`] with a given binary (`--version` of a candidate).
-pub fn run_exe(exe: &Path, args: &[&str], limit: Duration) -> Option<(i32, String)> {
+pub fn run_exe(exe: &Path, args: &[&str], limit: Duration) -> Ran {
     run_cmd(command_with(exe, args), limit)
 }
 
-fn run_cmd(mut cmd: Command, limit: Duration) -> Option<(i32, String)> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
+/// The three ways a finished run is read, from its exit code (None: it was
+/// killed at its limit) and what it printed. Pure.
+pub fn ran(code: Option<i32>, out: String) -> Ran {
+    match code {
+        None => DaemonReply::NoAnswer(NoAnswer::TimedOut),
+        Some(0) => DaemonReply::Answered(out),
+        Some(code) => DaemonReply::Refused(Exited { code, out }),
+    }
+}
+
+/// Wait for `child` at most `limit`: its exit code, or None when it was
+/// killed at the limit.
+fn wait_bounded(child: &mut std::process::Child, limit: Duration) -> Option<i32> {
     let start = Instant::now();
-    let code = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(st)) => break st.code().unwrap_or(-1),
+            Ok(Some(st)) => return Some(st.code().unwrap_or(-1)),
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(15)),
             _ => {
                 let _ = child.kill();
@@ -458,15 +495,33 @@ fn run_cmd(mut cmd: Command, limit: Duration) -> Option<(i32, String)> {
                 return None;
             }
         }
+    }
+}
+
+fn run_cmd(mut cmd: Command, limit: Duration) -> Ran {
+    let Ok(mut child) = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return DaemonReply::NoAnswer(NoAnswer::CouldNotStart);
     };
-    Some((code, reader.join().unwrap_or_default()))
+    let Some(mut out) = child.stdout.take() else {
+        let _ = child.kill();
+        return DaemonReply::NoAnswer(NoAnswer::CouldNotStart);
+    };
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let code = wait_bounded(&mut child, limit);
+    ran(code, if code.is_some() { reader.join().unwrap_or_default() } else { String::new() })
 }
 
 /// Like [`run_cli`], with what it said on stderr after its stdout: the
 /// CLI's human replies (`requests approve`: what was granted, until when, or
 /// that the device already held it) go to stderr.
-pub fn run_cli_said(args: &[&str], limit: Duration) -> Option<(i32, String)> {
-    let mut child = cli_command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+pub fn run_cli_said(args: &[&str], limit: Duration) -> Ran {
+    let Ok(mut child) = cli_command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+        return DaemonReply::NoAnswer(NoAnswer::CouldNotStart);
+    };
     let read = |mut r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -474,34 +529,80 @@ pub fn run_cli_said(args: &[&str], limit: Duration) -> Option<(i32, String)> {
             s
         })
     };
-    let out = read(Box::new(child.stdout.take()?));
-    let err = read(Box::new(child.stderr.take()?));
-    let start = Instant::now();
-    let code = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st.code().unwrap_or(-1),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(15)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let (Some(o), Some(e)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        return DaemonReply::NoAnswer(NoAnswer::CouldNotStart);
     };
-    let mut said = out.join().unwrap_or_default();
-    said.push_str(&err.join().unwrap_or_default());
-    Some((code, said))
+    let out = read(Box::new(o));
+    let err = read(Box::new(e));
+    let code = wait_bounded(&mut child, limit);
+    let mut said = String::new();
+    if code.is_some() {
+        said = out.join().unwrap_or_default();
+        said.push_str(&err.join().unwrap_or_default());
+    }
+    ran(code, said)
 }
 
-/// The last JSON object `tunlion ARGS --json` printed on stdout. That is its
-/// answer, even on failure.
-pub fn run_json(args: &[&str], limit: Duration) -> Option<serde_json::Value> {
-    let (_, out) = run_cli(args, limit)?;
-    // Some verbs print one indented document, others NDJSON lines: try the
-    // whole output first, then the last line that parses.
+/// `tunlion ARGS --json`'s answer: the last JSON document it printed on
+/// stdout, whatever its exit. Its `--json` failure envelope
+/// (`{"ok":false,"error":{"message":..}}`, or a plain `error`/`err` string)
+/// is a refusal with that message; output with no JSON is `Mismatch`.
+pub fn run_json(args: &[&str], limit: Duration) -> DaemonReply<serde_json::Value> {
+    match run_cli(args, limit) {
+        DaemonReply::Answered(out) | DaemonReply::Refused(Exited { out, .. }) => json_answer(&out),
+        DaemonReply::NoAnswer(n) => DaemonReply::NoAnswer(n),
+    }
+}
+
+/// `tunlion ARGS --json` for a verb whose document is its answer even when
+/// it says `ok: false` (`status --json` reports a daemon that is down with
+/// its fields and a `not_running` error): the last JSON document, as it
+/// is. No JSON is `Mismatch`; no answer says why.
+pub fn run_json_document(args: &[&str], limit: Duration) -> DaemonReply<serde_json::Value> {
+    match run_cli(args, limit) {
+        DaemonReply::Answered(out) | DaemonReply::Refused(Exited { out, .. }) => match last_json(&out) {
+            Some(v) => DaemonReply::Answered(v),
+            None => DaemonReply::NoAnswer(NoAnswer::Mismatch),
+        },
+        DaemonReply::NoAnswer(n) => DaemonReply::NoAnswer(n),
+    }
+}
+
+/// The JSON document `--json` printed: the whole output, else its last
+/// line that parses (some verbs print NDJSON lines). Pure.
+fn last_json(out: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(out.trim())
         .ok()
         .or_else(|| out.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok()))
+}
+
+/// `requests --json`, read now: the report, the CLI's refusal, or why no
+/// answer came (a report this build cannot read is `Mismatch`).
+pub fn read_requests(limit: Duration) -> DaemonReply<api_types::RequestsReport> {
+    match run_json(&["requests", "--json"], limit) {
+        DaemonReply::Answered(v) => match serde_json::from_value(v) {
+            Ok(r) => DaemonReply::Answered(r),
+            Err(_) => DaemonReply::NoAnswer(NoAnswer::Mismatch),
+        },
+        DaemonReply::Refused(why) => DaemonReply::Refused(why),
+        DaemonReply::NoAnswer(n) => DaemonReply::NoAnswer(n),
+    }
+}
+
+/// Read what `--json` printed. Pure.
+pub fn json_answer(out: &str) -> DaemonReply<serde_json::Value> {
+    let Some(v) = last_json(out) else { return DaemonReply::NoAnswer(NoAnswer::Mismatch) };
+    if v.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        let said = cli_error(&v)
+            .or_else(|| v.get("error").and_then(serde_json::Value::as_str).map(clean_line))
+            .or_else(|| v.get("err").and_then(serde_json::Value::as_str).map(clean_line))
+            .filter(|m| !m.is_empty());
+        if let Some(said) = said {
+            return DaemonReply::Refused(said);
+        }
+    }
+    DaemonReply::Answered(v)
 }
 
 /// What `tunlion status --json` says about the daemon.
@@ -559,14 +660,15 @@ pub fn parse_status(v: &serde_json::Value) -> DaemonStatus {
     }
 }
 
-pub fn daemon_status() -> Option<DaemonStatus> {
-    let st = run_json(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v));
-    if st.is_none() && which_cli::chosen().is_some() {
+/// What `tunlion status --json` says, or why it said nothing.
+pub fn daemon_status() -> DaemonReply<DaemonStatus> {
+    let st = run_json_document(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v));
+    if matches!(st, DaemonReply::NoAnswer(_)) && which_cli::chosen().is_some() {
         // The daemon's binary did not answer (removed, replaced by
         // something else): back to the sidecar, which the next decision
         // starts from.
         which_cli::set_chosen(None);
-        return run_json(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v));
+        return run_json_document(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v));
     }
     st
 }
@@ -889,6 +991,29 @@ pub fn is_system_package() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a `--json` run is read: its answer, the CLI's failure envelope
+    /// as a refusal with its message, output with no JSON as a mismatch,
+    /// and a run killed at its limit as no answer: never one for another.
+    #[test]
+    fn a_json_reply_keeps_its_three_states_apart() {
+        let v = serde_json::json!({"ok": true, "devices": []});
+        assert_eq!(json_answer(&format!("warn: x\n{v}\n")), DaemonReply::Answered(v));
+        let env = r#"{"ok":false,"verb":"grants","error":{"code":"denied","exit":4,"message":"not yours"}}"#;
+        assert_eq!(json_answer(env), DaemonReply::Refused("not yours".into()));
+        assert_eq!(json_answer(r#"{"ok":false,"err":"no link"}"#), DaemonReply::Refused("no link".into()));
+        // ok:false with no words is an answer the caller reads (reach).
+        let bare = serde_json::json!({"ok": false, "data": {"direct": false}});
+        assert_eq!(json_answer(&bare.to_string()), DaemonReply::Answered(bare));
+        assert_eq!(json_answer("error: unrecognized subcommand 'rules'"), DaemonReply::NoAnswer(NoAnswer::Mismatch));
+        assert_eq!(json_answer(""), DaemonReply::NoAnswer(NoAnswer::Mismatch));
+        assert_eq!(ran(None, String::new()), DaemonReply::NoAnswer(NoAnswer::TimedOut));
+        assert_eq!(ran(Some(0), "done".into()), DaemonReply::Answered("done".to_string()));
+        assert_eq!(ran(Some(4), "x".into()), DaemonReply::Refused(Exited { code: 4, out: "x".into() }));
+        assert_eq!(Exited { code: 4, out: env.into() }.to_string(), "not yours");
+        assert_eq!(Exited { code: 4, out: String::new() }.to_string(), "tunlion said no (exit 4)");
+    }
+
 
     #[cfg(unix)]
     #[test]

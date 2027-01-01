@@ -374,9 +374,10 @@ pub(crate) async fn async_main() -> Result<()> {
             // An own device that says it is locked down gets its way back on
             // the same list, after the everyday actions.
             if owner || joined {
+                // Data only: devices whose links say they are locked down.
                 let warm = crate::ctl::try_list_warm().await;
                 let at = actions.len().min(3);
-                for (i, (label, verb)) in lockdown_off_actions(warm.as_ref()).into_iter().enumerate() {
+                for (i, (label, verb)) in lockdown_off_actions(warm.answered()).into_iter().enumerate() {
                     actions.insert(at + i, (label, verb));
                 }
             }
@@ -1196,11 +1197,18 @@ pub(crate) async fn async_main() -> Result<()> {
             // a box that cannot say goodbye still stops.
             let key_ephemeral = crate::auth_keys::self_ephemeral();
             if crate::enrollment::joined_ephemeral() || key_ephemeral {
-                if let Some(reply) = crate::ctl::try_depart().await {
-                    if reply["told"].as_u64().unwrap_or(0) > 0 {
+                match crate::ctl::try_depart().await {
+                    crate::ctl::DaemonReply::Answered(reply) if reply["told"].as_u64().unwrap_or(0) > 0 => {
                         crate::ui::say("  told the owner this ephemeral device is leaving");
                         // Let the goodbye leave before the links close.
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    crate::ctl::DaemonReply::Answered(_) | crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {}
+                    crate::ctl::DaemonReply::Refused(why) => {
+                        crate::ui::say(&format!("  the owner was not told this device is leaving: {why}"))
+                    }
+                    crate::ctl::DaemonReply::NoAnswer(why) => {
+                        crate::ui::say(&format!("  the owner was not told this device is leaving: {why}"))
                     }
                 }
             }
@@ -1506,8 +1514,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 // `add_for_cmd`): one name, one device.
                 if kind == "device" {
                     if let Some(who) = name.as_deref().or(named.as_deref()) {
+                        // Data only: the names the daemon's links carry, when it answered.
                         let warm = crate::ctl::try_list_warm().await;
-                        if let Some(why) = crate::device_names::member_named_refusal(who, warm.as_ref()) {
+                        if let Some(why) = crate::device_names::member_named_refusal(who, warm.answered()) {
                             return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
                         }
                     }
@@ -1662,7 +1671,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
                         let (entries, key_rows) = listing.run(|| {
-                            (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
+                            (device_entries(warm.answered()), devices_view::key_member_rows_here(warm.answered()))
                         });
                         // The owner's signed name is the name shown, even where a
                         // pairing record still holds the name it paired under.
@@ -1687,7 +1696,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         );
                         let rendered = fleet_ui::devices::render_devices_for(
                             &entries,
-                            pending_request_count(pending.as_ref()),
+                            pending_request_count(pending.answered()),
                             crate::identity_role::Role::current().is_owner(),
                             w,
                         );
@@ -1702,6 +1711,11 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
+                        // A daemon that runs but gave no answer: nothing is
+                        // known to be online, and that is said, not implied.
+                        if let Some(why) = devices_view::links_unknown(&warm) {
+                            crate::outln!("\n  {why}");
+                        }
                         // THIS device was cut by its owner: say so, in the words
                         // `status` and every refusal use.
                         if let Some((_, text)) = crate::device_names::own_standing_here() {

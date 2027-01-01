@@ -49,13 +49,16 @@ async fn daemon_flags(pid: u32) -> Result<Vec<String>> {
     {
         return Ok(flags);
     }
-    if let Some(reply) = crate::ctl::try_cap_status().await {
-        if let Some(opts) = crate::up_logs::DaemonOpts::from_launch_report(&reply) {
-            return Ok(opts.daemon_argv().into_iter().skip(1).collect());
-        }
-    }
+    let why = match crate::ctl::try_cap_status().await {
+        crate::ctl::DaemonReply::Answered(reply) => match crate::up_logs::DaemonOpts::from_launch_report(&reply) {
+            Some(opts) => return Ok(opts.daemon_argv().into_iter().skip(1).collect()),
+            None => "it does not report them".to_string(),
+        },
+        crate::ctl::DaemonReply::Refused(words) => words,
+        crate::ctl::DaemonReply::NoAnswer(why) => why.sentence().to_string(),
+    };
     bail!(
-        "the daemon (pid {pid}) is running detached, but its start flags could not be read; \
+        "the daemon (pid {pid}) is running detached, but its start flags could not be read ({why}); \
          stop it with `tunlion down --yes`, then start it with `up --detach` and the flags it used"
     )
 }

@@ -1464,6 +1464,10 @@ export component AppWindow inherits Window {
     // The CLI has access grants (`grants --json`, #1002): End now, Extend
     // and Undo run; without them they are not available yet.
     in property <bool> grants-live;
+    // Why grants-live is false, in words (no `grants` here, or the read
+    // that did not answer, and why).
+    in property <string> grants-missing;
+    in property <string> grants-missing-device;
     // A grant change is under way: the buttons wait.
     in property <bool> grant-busy;
     in property <string> reach;
@@ -2147,7 +2151,7 @@ export component AppWindow inherits Window {
                                     Rule { }
                                 }
                                 if root.ending.length > 0 && !root.grants-live: Text {
-                                    text: "Extending access from the window arrives with access grants on this device.";
+                                    text: root.grants-missing;
                                     font-size: TypeSize.small;
                                     color: Theme.sub;
                                     wrap: word-wrap;
@@ -3692,7 +3696,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 if root.grant-line >= 0 && !root.grant-remote && !root.grants-live: Why {
-                                    text: "Ending and extending access from the window arrive with access grants on this device.";
+                                    text: root.grants-missing-device;
                                 }
                                 if root.grant-step == 2: Why {
                                     text: root.grant-confirm-sub;

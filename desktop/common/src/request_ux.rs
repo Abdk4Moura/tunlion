@@ -433,6 +433,16 @@ pub fn unconfirmed_result(asker: &str, accepted: bool) -> String {
     format!("Couldn't confirm that {}'s request was {}. Check the Requests page.", shown(asker), if accepted { "accepted" } else { "declined" })
 }
 
+/// [`unconfirmed_result`] when no answer came, with why.
+pub fn unconfirmed_because(asker: &str, accepted: bool, why: crate::NoAnswer) -> String {
+    format!(
+        "Couldn't confirm that {}'s request was {}: {}. Check the Requests page.",
+        shown(asker),
+        if accepted { "accepted" } else { "declined" },
+        why.sentence()
+    )
+}
+
 // ---------------------------------------------------------------------------
 // The asker's waiting line (spec 2.5).
 

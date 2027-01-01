@@ -238,20 +238,30 @@ async fn bootstrap_key(
 ) -> Result<BootstrapInfo> {
     if !relay {
         let reply = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref()).await;
-        if let Some(answer) = reply.as_ref().and_then(|v| warm_bootstrap_answer(peer, v)) {
-            if answer.is_ok() {
-                crate::ui::trace(&format!(
-                    "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
-                    peer = peer.address_form()
-                ));
-            }
-            return answer;
-        }
+        // What the daemon said when it did not relay the peer's verdict: its
+        // own no, or why it gave no answer (none when nothing runs: the
+        // member's error below finds that itself).
+        let said = match &reply {
+            crate::ctl::DaemonReply::Answered(v) => match warm_bootstrap_answer(peer, v) {
+                Some(answer) => {
+                    if answer.is_ok() {
+                        crate::ui::trace(&format!(
+                            "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
+                            peer = peer.address_form()
+                        ));
+                    }
+                    return answer;
+                }
+                None => None,
+            },
+            crate::ctl::DaemonReply::Refused(said) => Some(said.clone()),
+            crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning | crate::ctl::NoAnswer::NotUsed) => None,
+            crate::ctl::DaemonReply::NoAnswer(why) => Some(why.sentence().to_string()),
+        };
         // A member has no cold path: what the daemon said is the answer, as
-        // for exec.
+        // for exec. A paired device is dialed cold below.
         if !crate::l2::dials_cold_to(peer) {
-            let said = reply.as_ref().and_then(|v| v["err"].as_str());
-            let (kind, text) = crate::l2::key_member_error(peer, said).await;
+            let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
             return Err(crate::exit_codes::err(kind, text));
         }
     }
@@ -549,9 +559,11 @@ fn probe_sshd(addr: std::net::SocketAddr, to: std::time::Duration) -> bool {
 /// nudge. Bounded (ctl's open has no internal timeout).
 #[cfg(target_os = "linux")]
 async fn revive_l3(peer: &crate::device_names::DeviceAddr, rport: u16) {
+    // The open is the nudge; its answer changes nothing here, and the
+    // overlay wait that follows says what came of it.
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        crate::ctl::try_open(peer.address_form(), rport),
+        crate::ctl::try_open_reason(peer.address_form(), rport),
     )
     .await;
 }

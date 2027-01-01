@@ -1310,17 +1310,22 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
     // once none is left (never a re-read of a file a session could still edit).
     let sent = (key == "lockdown").then_some(value);
     let (tone, msg) = match crate::ctl::try_reconfigure_to(key, sent).await {
-        Some(v) if v["live"].as_bool() == Some(true) => {
+        crate::ctl::DaemonReply::Answered(v) if v["live"].as_bool() == Some(true) => {
             if let Some(line) = lockdown_left_line(sent, v["left"].as_u64().unwrap_or(0)) {
                 ui::say(&format!("  {}", ui::paint_when(color, ui::Tone::Warn, &line)));
             }
             (ui::Tone::Ok, "applied to the running daemon".to_string())
         }
-        Some(_) => (ui::Tone::Dim, "takes effect on next `tunlion up`".to_string()),
-        None => (
+        crate::ctl::DaemonReply::Answered(_) => (ui::Tone::Dim, "takes effect on next `tunlion up`".to_string()),
+        crate::ctl::DaemonReply::Refused(why) => (
+            ui::Tone::Warn,
+            format!("NOT applied: the running daemon refused it: {why}"),
+        ),
+        crate::ctl::DaemonReply::NoAnswer(why) => (
             ui::Tone::Warn,
             format!(
-                "NOT applied: the running daemon did not answer on its control socket ({}); restart it to apply: {}",
+                "NOT applied: {} ({}); restart it to apply: {}",
+                why.sentence(),
                 crate::ctl::control_sock_path().display(),
                 crate::update_cmd::restart_line(None)
             ),
