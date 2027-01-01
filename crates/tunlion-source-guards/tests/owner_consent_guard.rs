@@ -118,6 +118,10 @@ fn the_owner_keys_in_software_are_reached_only_through_the_consent_module() {
         ("crates/tunlion-core/src/join_codes.rs", "OPEN: the phone core's join code certificate"),
         ("crates/tunlion-core/src/owner_join.rs", "OPEN: the phone core's owned join"),
         ("crates/filament-peerloop/src/sim/world.rs", "the simulator's scripted owner"),
+        // `production` keeps a `cfg(any(test, feature = "test-hooks"))`
+        // module: the pty gates' scripted phone signs with its script's
+        // phrase, in gate builds only (test-hooks), never in a release.
+        ("cli/src/phone_ask.rs", "the scripted phone of the pty gates, feature test-hooks only"),
     ];
     let bad = hits(&["cli/src", "crates", "desktop"], &needles, allowed);
     assert!(bad.is_empty(), "an owner key held in software is reached outside cli/src/consent.rs: {bad:#?}");
