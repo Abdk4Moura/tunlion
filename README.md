@@ -100,7 +100,7 @@ Builds from main are in the `edge` suite: `Suites: edge` for apt, or
 install only `tunlion`, not `tl`. Upgrade with your package manager (`tunlion
 update` prints the command and leaves the file alone).
 
-Prebuilt binaries for each CLI release (`tunlion-x86_64-unknown-linux-musl.tar.gz`, `tunlion-aarch64-apple-darwin.tar.gz`, `tunlion-x86_64-apple-darwin.tar.gz`, `tunlion-x86_64-pc-windows-msvc.zip`) are published on [GitHub Releases](https://github.com/Abdk4Moura/tunlion/releases/latest) with `SHA256SUMS` and build-provenance attestations. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary.
+Prebuilt binaries for each CLI release (`tunlion-x86_64-unknown-linux-musl.tar.gz`, `tunlion-aarch64-apple-darwin.tar.gz`, `tunlion-x86_64-apple-darwin.tar.gz`, `tunlion-x86_64-pc-windows-msvc.zip`) are published on [GitHub Releases](https://github.com/Abdk4Moura/tunlion/releases) with `SHA256SUMS` and build-provenance attestations. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary.
 
 ## Common commands
 
