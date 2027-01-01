@@ -468,7 +468,13 @@ impl RecvLoop<'_> {
                             sync_tasks.cancel_sync_for_pid(old, log.as_ref()).await;
                         }
                         identity_nonces.remove(&pid);
-                        if access_cache.is_peer_cut(&cert.device_pub) {
+                        let standing = access_cache.peer_standing(&cert.device_pub);
+                        if standing == crate::access_store::PeerStanding::Unknown {
+                            // Not read just now: refused (fail closed), never
+                            // told it was revoked (`Conn::cut_link`).
+                            crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);
+                            conn.cut_link(&pid, Some((&cert.device_pub, "")));
+                        } else if standing == crate::access_store::PeerStanding::Cut {
                             // Nothing is released for a cut device's link, not
                             // even at the deadline.
                             crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);

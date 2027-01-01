@@ -227,13 +227,11 @@ impl EnrollmentService {
 
         match payload.verify(&owner_pub, &nonce, &verifier_pub) {
             Ok((enroll_pub, device_pub, ak)) => {
-                if conn.is_peer_cut(&device_pub) {
-                    self.log.debug(&format!(
-                        "enroll response refused: device {pid} is cut in access store"
-                    ));
-                    self.deny(&t, "this device is frozen or removed; enrollment denied")
-                        .await;
-                    conn.cut_link(&pid, None);
+                let standing = conn.peer_standing(&device_pub);
+                if standing.refuses() {
+                    self.log.debug(&format!("enroll response refused: device {pid}: {standing}"));
+                    self.deny(&t, &enroll_refusal(standing)).await;
+                    conn.cut_link(&pid, Some((&device_pub, "")));
                     return;
                 }
                 // Burn ON SUCCESS only (never-reset live counter).
@@ -1252,5 +1250,35 @@ mod own_device_tests {
         assert!(own_device_needs_proof(true, true));
         assert!(!own_device_needs_proof(true, false), "not recorded as a device: nothing offered (fail closed)");
         assert!(!own_device_needs_proof(false, true), "a runner leaves; it is never enrolled");
+    }
+}
+
+/// What a joiner refused by the access store is told. Only a device the
+/// owner cut is told it is frozen or removed; a store this device did not
+/// read just now says so and claims nothing about the joiner. Pure.
+pub(crate) fn enroll_refusal(standing: crate::access_store::PeerStanding) -> String {
+    match standing {
+        crate::access_store::PeerStanding::Cut => "this device is frozen or removed; enrollment denied".to_string(),
+        _ => format!("{}; enrollment denied, try again", crate::access_store::STANDING_UNKNOWN),
+    }
+}
+
+#[cfg(test)]
+mod enroll_refusal_tests {
+    use crate::access_store::PeerStanding;
+
+    /// A joiner is told it is frozen or removed only when the owner cut it;
+    /// a store not read just now refuses in its own words. Before, a 0.9.10
+    /// daemon on 0.9.9 state refused every joiner as "frozen or removed".
+    #[test]
+    fn only_a_cut_joiner_is_told_it_is_frozen_or_removed() {
+        assert!(super::enroll_refusal(PeerStanding::Cut).contains("frozen or removed"));
+        let unknown = super::enroll_refusal(PeerStanding::Unknown);
+        assert!(!unknown.contains("frozen") && !unknown.contains("removed") && !unknown.contains("revoked"), "{unknown}");
+        assert!(unknown.contains(crate::access_store::STANDING_UNKNOWN), "{unknown}");
+        let src = tunlion_source_scan::source!("enrollment.rs");
+        let body = src.split("Ok((enroll_pub, device_pub, ak)) => {").nth(1).unwrap();
+        let body = &body[..body.find("// Burn ON SUCCESS").unwrap()];
+        assert!(body.contains("self.deny(&t, &enroll_refusal(standing))"), "the joiner's refusal is not the standing's words:\n{body}");
     }
 }

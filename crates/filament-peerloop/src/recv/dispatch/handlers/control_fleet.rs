@@ -397,7 +397,7 @@ impl RecvLoop<'_> {
                     Ok(ok) => Some(crate::recv::fleet::verified_hello(
                         fleet_bind::is_own_hello(&ok.device_pub, own_overlay, own_cert_key),
                         sibling_link,
-                        || super::control_links::check_peer_cut(access_cache, &ok.device_pub),
+                        || super::control_links::check_peer_cut(access_cache, &ok.device_pub).refuses(),
                         || ports.identity.device_cert_revoked(&ok.device_pub),
                         || ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()),
                     )),
@@ -971,7 +971,7 @@ impl RecvLoop<'_> {
                         // objects that cut it, and the device never learnt it.
                         let cut_claimant = identity::DeviceCert::from_json(&v["cert"])
                             .map(|c| c.device_pub)
-                            .filter(|k| access_cache.is_peer_cut(k));
+                            .filter(|k| access_cache.peer_standing(k).refuses());
                         if let Some(k) = cut_claimant {
                             conn.cut_link(&pid, Some((&k, v["name"].as_str().unwrap_or(""))));
                         } else {
@@ -1192,7 +1192,7 @@ impl RecvLoop<'_> {
                                     seq: ann.seq,
                                     own_device_key: fleet_bind::is_own_device(&ann.pubkey, host.overlay_pubkey().ok()),
                                     key_refused: overlay_key_refused(&ports, host.as_ref(), &ann.pubkey),
-                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey),
+                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey).refuses(),
                                     route_carries_datagrams: true,
                                     admission: crate::access_gate::OverlayAdmission::Route,
                                     seq_fresh: l3.seq_is_fresh(&ann.pubkey, ann.seq).await,

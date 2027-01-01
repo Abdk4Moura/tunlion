@@ -171,6 +171,12 @@ def main() -> int:
         code = line.strip()
         if "systemctl" in code and not code.startswith(("echo ", "#")):
             errors.append(f"{rel}:{n}: the package script must only print restart advice, never run systemctl")
+    # An upgrade asks the new binary and the running daemon's binary the
+    # state question `tunlion update` asks before it swaps, and says when the
+    # new one cannot read what the running daemon reads.
+    post = read(rel)
+    for needle in ('"/proc/$pid/exe" id', '/usr/bin/tunlion id', '[ "$old" -eq 0 ] && [ "$new" -eq 9 ]', "do not restart that daemon"):
+        require(rel, post, needle)
 
     # ------------------------------------------------- desktop `tl` surfaces
     # The desktop puts the same two names on the command line (the tray's

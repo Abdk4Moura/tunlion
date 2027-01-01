@@ -12,7 +12,7 @@
 
 /// File, unbounded calls in it (outside its tests), and where they run.
 const UNBOUNDED: &[(&str, usize, &str)] = &[
-    ("access_store.rs", 2, "refresh_cut_snapshot and check_peer_admitted, called only below"),
+    ("access_store.rs", 1, "refresh_cut_snapshot (check_peer_admitted reads through it), called only below"),
     ("recv/dispatch.rs", 1, "the daemon's start, before the event loop runs"),
     ("recv/dispatch/phases/upkeep.rs", 1, "the access tick, on a store lane (spawn_blocking)"),
     ("recv/dispatch/phases/ctl.rs", 1, "access-sync, on a store lane (spawn_blocking)"),
@@ -21,6 +21,7 @@ const UNBOUNDED: &[(&str, usize, &str)] = &[
 
 /// Callers of the two unbounded helpers in access_store.rs.
 const UNBOUNDED_HELPERS: &[(&str, usize, &str)] = &[
+    ("access_store.rs", 1, "check_peer_admitted reads through refresh_cut_snapshot, the snapshot's one refresher"),
     ("recv/dispatch.rs", 1, "refresh_cut_snapshot at the daemon's start, before the event loop runs"),
 ];
 

@@ -1676,10 +1676,9 @@ impl Conn {
         if !self.direct_ok {
             return;
         }
-        if self.peer_is_cut(pid) {
-            self.log.debug(&format!(
-                "direct: not dialling {pid}: frozen or removed in access store"
-            ));
+        let standing = self.peer_standing_of(pid);
+        if standing.refuses() {
+            self.log.debug(&format!("direct: not dialling {pid}: {standing}"));
             return;
         }
         // Browser peers announced `direct:false` before their SDP. There is no
@@ -2833,10 +2832,10 @@ impl Conn {
                 .identity_device_pub
                 .into_iter()
                 .chain(prior_key)
-                .any(|dk| self.access_cache.is_peer_cut(&dk))
+                .any(|dk| self.access_cache.peer_standing(&dk).refuses())
             {
                 self.cut_link(pid, None);
-                self.discard_held(pid, "peer is frozen or removed");
+                self.discard_held(pid, "peer is refused by the access store");
                 return DirectAdoption::Rejected;
             }
             // (`expected_secret` and `lan_binding` were set above, before the
@@ -2907,10 +2906,10 @@ impl Conn {
                 .links
                 .get(pid)
                 .and_then(|l| l.identity_device_pub)
-                .is_some_and(|dk| self.is_peer_cut(&dk))
+                .is_some_and(|dk| self.peer_standing(&dk).refuses())
             {
                 self.cut_link(pid, None);
-                self.discard_held(pid, "peer is frozen or removed");
+                self.discard_held(pid, "peer is refused by the access store");
                 return DirectAdoption::Rejected;
             }
         }

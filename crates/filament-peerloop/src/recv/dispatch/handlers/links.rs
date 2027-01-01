@@ -225,10 +225,9 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
-        if conn.peer_is_cut(&pid) {
-            log.debug(&format!(
-                "direct link from {pid} refused: frozen or removed in access store"
-            ));
+        let standing = conn.peer_standing_of(&pid);
+        if standing.refuses() {
+            log.debug(&format!("direct link from {pid} refused: {standing}"));
             t.force_close();
             return Ok(Step::NextPass);
         }
@@ -276,7 +275,7 @@ impl RecvLoop<'_> {
             crate::identity::resolve_peer_identity_in(l, view.as_deref());
         }
         if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
-            if super::control_links::check_peer_cut(access_cache, &dk) {
+            if super::control_links::check_peer_cut(access_cache, &dk).refuses() {
                 conn.cut_link(&pid, None);
                 return Ok(Step::NextPass);
             }

@@ -169,7 +169,7 @@ impl RecvLoop<'_> {
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {
-                            cache.set_cut_snapshot(crate::access_store::CutSnapshot::Inactive);
+                            cache.publish_no_store();
                             return StoreDone::AccessSynced {
                                 req,
                                 newly_cut_devices: Vec::new(),
@@ -181,20 +181,8 @@ impl RecvLoop<'_> {
                         }
                         match cache.with_store(&config_dir, |ps| {
                             let now = host_now;
-                            let newly_cut_devices = crate::access_store::all_cut_devices(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            );
-                            let privs = crate::access_store::privileged_signers(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            );
-                            let held = crate::access_store::held_hashes_from_store(ps.store());
-                            cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
+                            let newly_cut_devices =
+                                cache.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key.as_ref(), now);
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -230,10 +218,6 @@ impl RecvLoop<'_> {
                             );
                             Ok((
                                 newly_cut_devices,
-                                privs,
-                                held,
-                                ps.revision(),
-                                now,
                                 gossip_messages,
                                 ak_chans,
                                 mesh_ch,
@@ -242,24 +226,11 @@ impl RecvLoop<'_> {
                         }) {
                             Ok((
                                 newly_cut_devices,
-                                privs,
-                                held,
-                                rev,
-                                now,
                                 gossip_messages,
                                 authkey_channels,
                                 mesh_channel,
                                 lapsed_devices,
                             )) => {
-                                cache.set_snapshots_for_rev(
-                                    crate::access_store::CutSnapshot::Active(
-                                        newly_cut_devices.iter().copied().collect(),
-                                    ),
-                                    privs,
-                                    held,
-                                    rev,
-                                    now,
-                                );
                                 StoreDone::AccessSynced {
                                     req,
                                     newly_cut_devices,
@@ -270,7 +241,7 @@ impl RecvLoop<'_> {
                                 }
                             }
                             Err(_) => {
-                                cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                                cache.publish_unreadable();
                                 StoreDone::AccessSynced {
                                     req,
                                     newly_cut_devices: Vec::new(),

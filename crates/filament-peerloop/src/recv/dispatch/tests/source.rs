@@ -278,7 +278,7 @@ fn the_access_sync_and_tick_read_the_hosts_clock_not_the_process_clock() {
 /// step reaches it first: the cut before its hello (the link's named keys
 /// asked of the store, `Conn::cut_link`), or the refusal of its hello
 /// (`check_peer_cut` in the fleet-hello arm). Both ask the access store's
-/// `is_peer_cut`; neither judges the standing from a record field or a
+/// `peer_standing`; neither judges the standing from a record field or a
 /// `Standing` pair of its own, so the two steps cannot disagree about who is
 /// out (the dst_sim removed-member test accepts either step's refusal).
 #[test]
@@ -290,7 +290,7 @@ fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
     let decision = fleet.matches("crate::recv::fleet::verified_hello(").count();
     assert_eq!(decision, 1, "the verified hello has one decision");
     for (needle, why) in [
-        ("super::control_links::check_peer_cut(access_cache, &ok.device_pub)", "the decision asks the access store's cut verdict"),
+        ("super::control_links::check_peer_cut(access_cache, &ok.device_pub).refuses()", "the decision asks the access store's cut verdict"),
         ("ports.identity.device_cert_revoked(&ok.device_pub)", "the decision asks the broader revoked verdict"),
         ("ports.identity.sibling_admissible(&ok.device_pub, host.now_secs())", "the decision asks the store membership"),
     ] {
@@ -334,20 +334,20 @@ fn the_cut_before_hello_and_the_hello_refusal_take_one_verdict() {
         "say_key_refusals says the refused key's step and its transplant refusal:\n{said}"
     );
     let check = tunlion_source_scan::body_of(&links, "fn check_peer_cut(", "}");
-    assert!(check.contains("access_cache.is_peer_cut(peer_key)"), "check_peer_cut is the store's is_peer_cut and nothing else:\n{check}");
+    assert!(check.contains("access_cache.peer_standing(peer_key)"), "check_peer_cut is the store's peer_standing and nothing else:\n{check}");
     let conn_rs = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src"])
         .into_iter()
         .find(|(rel, _)| rel.ends_with("filament-peerloop/src/conn.rs"))
         .map(|(_, t)| tunlion_source_scan::production(&t))
         .expect("conn.rs is scanned");
     let bind = tunlion_source_scan::body_of(&conn_rs, "pub fn cut_link(", "    }");
-    assert!(bind.contains("access.is_peer_cut(k)"), "the cut before hello must ask the store's is_peer_cut:\n{bind}");
+    assert!(bind.contains("access.peer_standing(k)"), "the cut before hello must ask the store's peer_standing:\n{bind}");
     for (path, text) in PRODUCTION {
         if matches!(*path, "dispatch/handlers/control_fleet.rs" | "dispatch/handlers/control_links.rs") {
             let code = tunlion_source_scan::production(text);
             assert!(
                 !code.contains("Standing::Removed") && !code.contains("Standing::Frozen") && !code.contains(".is_cut()"),
-                "{path} judges a cut from a standing of its own; ask is_peer_cut"
+                "{path} judges a cut from a standing of its own; ask peer_standing"
             );
         }
     }

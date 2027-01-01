@@ -2474,8 +2474,10 @@ impl Conn {
         &self.access_cache
     }
 
-    pub fn is_peer_cut(&self, device_pub: &[u8; 32]) -> bool {
-        self.access_cache.is_peer_cut(device_pub)
+    /// `device_pub`'s standing in the published cut snapshot
+    /// ([`crate::access_store::PeerStanding`]).
+    pub fn peer_standing(&self, device_pub: &[u8; 32]) -> crate::access_store::PeerStanding {
+        self.access_cache.peer_standing(device_pub)
     }
 
     /// End `pid`'s link because its device is cut: the one cut, whichever step
@@ -2486,32 +2488,35 @@ impl Conn {
     /// the refusal is recorded once ([`Conn::refuse_key`]). `hello`: the key
     /// and name a fleet hello proved and claimed, when the cut is its verdict.
     pub fn cut_link(&mut self, pid: &str, hello: Option<(&[u8; 32], &str)>) {
+        use crate::access_store::PeerStanding;
         let access = self.access_cache.clone();
-        // A store this device did not read just now (it was busy, or it
-        // failed) cuts nobody: every link is refused until it reads again
-        // (fail closed), but the peer is not told it was revoked, nothing is
-        // recorded against its key, and no local sender is told "revoked"
-        // (`cut_senders`): the link's end ends what rides it. Told, a device
-        // that was never revoked recorded the refusal and read "device
-        // revoked" (the owner's Mac on 0.9.9 state under 0.9.10, closing
-        // build-1 every few seconds). The line names no remedy: a busy store
-        // needs none, and state that is truly unreadable is refused with its
-        // remedy before the daemon starts (`access_store::state_refusal`).
-        if access.cut_snapshot() == crate::access_store::CutSnapshot::FailClosed {
+        // The key this link is refused for and its standing: the hello's, or
+        // the first key the link names that the snapshot cuts.
+        let (cut, standing) = match hello {
+            Some((key, _)) => (Some(*key), access.peer_standing(key)),
+            None => {
+                let keys: Vec<[u8; 32]> =
+                    self.links.get(pid).map(|l| crate::access_gate::link_named_keys(l).collect()).unwrap_or_default();
+                match keys.iter().find(|k| access.peer_standing(k) == PeerStanding::Cut) {
+                    Some(k) => (Some(*k), PeerStanding::Cut),
+                    None => (None, keys.first().map_or(PeerStanding::Unknown, |k| access.peer_standing(k))),
+                }
+            }
+        };
+        // Only a device the owner cut is told it was revoked. A store this
+        // device did not read just now (busy, or failed: `Unknown`) cuts
+        // nobody: the link is refused (fail closed), but the peer is not told
+        // it was revoked, nothing is recorded against its key, and no local
+        // sender is told "revoked" (`cut_senders`): the link's end ends what
+        // rides it. Told, a device that was never revoked recorded the
+        // refusal and read "device revoked" (the owner's Mac on 0.9.9 state
+        // under 0.9.10, closing build-1 every few seconds).
+        if standing != PeerStanding::Cut {
             let shown = self.links.get(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
             self.retire_link(pid, DropReason::Refused);
-            self.log.say(&format!(
-                "closed the link to '{shown}': this device could not read its access store just now, so it admits no device until it can"
-            ));
+            self.log.say(&format!("closed the link to '{shown}': {}", crate::access_store::STANDING_UNKNOWN));
             return;
         }
-        let cut = match hello {
-            Some((key, _)) => Some(*key),
-            None => self
-                .links
-                .get(pid)
-                .and_then(|l| crate::access_gate::link_named_keys(l).find(|k| access.is_peer_cut(k))),
-        };
         self.refuse_key(pid, cut, hello.map(|(_, claimed)| claimed));
         let f = crate::access_store::cert_revoked_frame(&access, cut.as_ref());
         let shown = self.links.get(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
@@ -2640,17 +2645,19 @@ impl Conn {
         }
     }
 
-    /// Is the peer `pid` a device the access store knows is frozen or
-    /// removed? Reads the link's keys (or another sid of the same device),
-    /// then the keys remembered for its sid and uid; the verdict is the
-    /// access store's cut snapshot. A name alone is never an identity.
-    pub fn peer_is_cut(&self, pid: &str) -> bool {
-        self.peer_is_cut_with(pid, self.roster.get(pid))
+    /// The standing of the peer `pid` in the access store's cut snapshot
+    /// ([`crate::access_store::PeerStanding`]): `Cut` when any key it is
+    /// known by is cut, else `Unknown` when the snapshot could not say, else
+    /// `Admitted`. Reads the link's keys (or another sid of the same
+    /// device), then the keys remembered for its sid and uid. A name alone
+    /// is never an identity.
+    pub fn peer_standing_of(&self, pid: &str) -> crate::access_store::PeerStanding {
+        self.peer_standing_with(pid, self.roster.get(pid))
     }
 
-    /// [`Self::peer_is_cut`] with the presence entry `entry` (a known-peer
-    /// event before it is filed in the roster).
-    pub fn peer_is_cut_with(&self, pid: &str, entry: Option<&Value>) -> bool {
+    /// [`Self::peer_standing_of`] with the presence entry `entry` (a
+    /// known-peer event before it is filed in the roster).
+    pub fn peer_standing_with(&self, pid: &str, entry: Option<&Value>) -> crate::access_store::PeerStanding {
         let entry = entry.or_else(|| self.roster.get(pid));
         let uid = self
             .links
@@ -2671,7 +2678,15 @@ impl Conn {
                 keys.push(*k);
             }
         }
-        keys.iter().any(|k| self.access_cache.is_peer_cut(k))
+        use crate::access_store::PeerStanding;
+        let standings: Vec<PeerStanding> = keys.iter().map(|k| self.access_cache.peer_standing(k)).collect();
+        if standings.contains(&PeerStanding::Cut) {
+            PeerStanding::Cut
+        } else if standings.contains(&PeerStanding::Unknown) {
+            PeerStanding::Unknown
+        } else {
+            PeerStanding::Admitted
+        }
     }
 
     /// Install the session's terminal presentation. The constructor leaves the
@@ -3140,10 +3155,9 @@ impl Conn {
         // first thing every new user tries).
         self.builds.departed.remove(&peer_id);
         self.roster.insert(peer_id.clone(), v.clone());
-        if self.peer_is_cut(&peer_id) {
-            self.log.debug(&format!(
-                "tunlion: ADOPT peer={peer_id} skipped: frozen or removed in access store"
-            ));
+        let standing = self.peer_standing_of(&peer_id);
+        if standing.refuses() {
+            self.log.debug(&format!("tunlion: ADOPT peer={peer_id} skipped: {standing}"));
             return Ok(false);
         }
         self.log.debug(&format!(
