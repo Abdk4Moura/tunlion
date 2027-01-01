@@ -584,9 +584,14 @@ impl RecvServers for CliRecv {
     async fn start_expose(&mut self, tunnel: Arc<dyn MeshTunnel>) -> usize {
         #[cfg(feature = "mesh")]
         {
-            let ex = crate::expose::Exposer::new(tunnel);
+            let ex = crate::expose::Exposer::new(tunnel.clone());
             let n = ex.reconcile().await;
             self.exposer = Some(ex);
+            // The named-services front door: `http://<service>` with the
+            // port implied, forwarded where `expose` serves that port.
+            for (port, why) in tunnel.start_service_door(std::sync::Arc::new(crate::expose::local_target)).await {
+                self.log.say(&format!("  services by name without a port need overlay port {port}: {why}"));
+            }
             n
         }
         #[cfg(not(feature = "mesh"))]

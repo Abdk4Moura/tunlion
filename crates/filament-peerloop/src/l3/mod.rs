@@ -144,6 +144,7 @@ impl PumpLinks {
 pub mod exit_route;
 mod health;
 mod names_svc;
+pub mod service_door;
 pub mod resolve1;
 pub mod v4_owner;
 pub use crate::access_store::mesh_label_of;
@@ -611,6 +612,9 @@ pub struct L3 {
     capture: Arc<std::sync::OnceLock<Arc<NetstackTun>>>,
     /// The ports [`L3::capture_listen`] serves, one listener each.
     capture_ports: Mutex<Vec<u16>>,
+    /// Bumped whenever the access inputs are re-read: the services front
+    /// door re-decides its live connections on it.
+    access_changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// What `status` says is in use: the exit whose routes the system reports
@@ -969,6 +973,7 @@ impl L3 {
             v4_ledger,
             capture: Arc::new(std::sync::OnceLock::new()),
             capture_ports: Mutex::new(Vec::new()),
+            access_changed: tokio::sync::watch::channel(0).0,
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -1145,6 +1150,7 @@ impl L3 {
         {
             apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
         }
+        self.access_changed.send_modify(|n| *n = n.wrapping_add(1));
         // A publish, rename or stop (here or arriving by gossip) changes the
         // names served: rebuild the zone now rather than at its next tick.
         let names = self.names_svc.clone();
@@ -1307,6 +1313,35 @@ impl L3 {
         self.gate.device_at(addr)
     }
 
+    /// Open the named-services front door: serve overlay ports 80 and 443
+    /// ([`service_door`]), forwarding each named service to `target(port)`.
+    /// Returns why a port could not be served, per port.
+    pub async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> String + Send + Sync>) -> Vec<(u16, String)> {
+        let Some(id) = self.identity.as_ref() else {
+            return vec![(service_door::HTTP_PORT, "this overlay has no identity".into())];
+        };
+        let names = self.names_svc.clone();
+        let gate = self.gate.clone();
+        let door = service_door::Door {
+            access: self.access.clone(),
+            zone: Arc::new(move || names.zone()),
+            me: id.addr(),
+            device_at: Arc::new(move |a| gate.device_at(a).map(|(k, _)| k)),
+            target,
+            changed: self.access_changed.subscribe(),
+        };
+        let mut failed = Vec::new();
+        for port in [service_door::HTTP_PORT, service_door::TLS_PORT] {
+            match self.capture_listen(port).await {
+                Ok(l) => {
+                    tokio::spawn(door.clone().serve(port, Box::new(l)));
+                }
+                Err(e) => failed.push((port, format!("{e:#}"))),
+            }
+        }
+        failed
+    }
+
     /// Listen on `port` on ONE overlay address of this device, in both modes:
     /// a kernel `TcpListener` bound to exactly that address, or a userspace
     /// listener that takes only SYNs to it. `expose` binds each address of
@@ -1369,7 +1404,13 @@ impl L3 {
             .map(|(n, v6, v4)| dns::Entry { name: n.clone(), v6: *v6, v4: *v4 })
             .collect();
         let entries = self.names_svc.with_known(entries);
-        dns::Zone::new(zone.mesh(), entries, &Default::default()).with_local_name(zone.local_name()).resolve(name).cloned()
+        // A service name means the device that serves it.
+        dns::Zone::new(zone.mesh(), entries, &Default::default())
+            .with_local_name(zone.local_name())
+            .with_own(zone.own().cloned())
+            .with_services(zone.services().to_vec())
+            .resolve(name)
+            .cloned()
     }
 
     /// The names served right now (for status and the proxy).
@@ -2286,6 +2327,9 @@ impl MeshTunnel for L3 {
     }
     fn device_at(&self, addr: IpAddr) -> Option<([u8; 32], String)> {
         L3::device_at(self, addr)
+    }
+    async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> String + Send + Sync>) -> Vec<(u16, String)> {
+        L3::start_service_door(self, target).await
     }
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String> {
         L3::bind_on(self, addr, port)
@@ -3320,6 +3364,7 @@ mod tests {
             upstream_dns: Vec::new(),
             capture: Arc::new(std::sync::OnceLock::new()),
             capture_ports: tokio::sync::Mutex::new(Vec::new()),
+            access_changed: tokio::sync::watch::channel(0).0,
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
                 None,
                 std::sync::Arc::new(super::HostAccess::default),

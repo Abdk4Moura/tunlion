@@ -477,6 +477,11 @@ impl Zone {
             .collect()
     }
 
+    /// This device's own entry, when the zone holds it.
+    pub fn own(&self) -> Option<&Entry> {
+        self.own.as_ref()
+    }
+
     /// The services the zone serves.
     pub fn services(&self) -> &[Svc] {
         &self.services
