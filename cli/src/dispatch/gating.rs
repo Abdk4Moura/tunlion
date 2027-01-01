@@ -13,6 +13,8 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Join { .. }
             | Cmd::Id { .. }
             | Cmd::Status { .. }
+            | Cmd::Expose { list: true, .. }
+            | Cmd::Expose { port: None, off: false, .. }
             | Cmd::Set { .. }
             | Cmd::Reach { .. }
             | Cmd::Send { .. }
