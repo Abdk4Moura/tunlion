@@ -1,7 +1,7 @@
 # C30 — The convergent session: ending the lost-emit disease class
 
 Status: DESIGN (approved direction 2026-06-07; implementation follows
-cli-v0.2.1-beta.2). Companion to `cli-resilience.md` (the instances) — this
+cli-v0.2.1-beta.2). Companion to `resilience-cli.md` (the instances) — this
 is the cure for the class.
 
 ## The disease, named precisely

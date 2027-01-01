@@ -273,7 +273,7 @@ and `global_pty_cap_is_enforced` cover the caps.
 **M-1, Owner-equivalent shell authority.** `shell_support.rs:shell_argv`,
 `l2.rs:serve_pty`. **STATUS: decided by the access engine.** There is no
 startup acknowledgement any more: a device opens a shell only when the access
-engine allows it `Use(Shell)` (docs/design-access.md), and `up` warns when its
+engine allows it `Use(Shell)` (docs/design/access.md), and `up` warns when its
 store holds a shell grant naming this device. `up --shell-user <name>`
 drops the web-shell/ssh PTY to a named account via `runuser -l <user>`. Without
 that flag the PTY is owner-equivalent. This applies at **any uid** because the PTY runs

@@ -539,7 +539,7 @@ pub(super) fn passwd_home() -> Option<PathBuf> {
 }
 
 /// Tighten a directory we just created to owner-only, where the platform has
-/// POSIX modes. BOTH ARMS LIVE HERE, per docs/architecture/PLATFORM.md: on
+/// POSIX modes. BOTH ARMS LIVE HERE, per docs/design/platform-boundaries.md: on
 /// Windows a directory created under the user's profile inherits an ACL that is
 /// already owner-only, so there is nothing to set, and saying so in code is the
 /// difference between "portable" and "never tested on the other platform".
@@ -1459,7 +1459,7 @@ pub fn folder_download_supported() -> bool {
 /// Policy routing for exit nodes, kept behind the platform adapter so the rest
 /// of the tree stays free of `cfg(target_os)`.
 ///
-/// The exit-node design (docs/design-subnet-routes.md) is expressed in iproute2
+/// The exit-node design (docs/design/subnet-routes.md) is expressed in iproute2
 /// terms: a dedicated table, a rule, and carve-outs. That vocabulary is Linux's.
 /// macOS and Windows have policy routing, but neither speaks these commands, so
 /// the honest portable contract is "supported, or say so", not a silent no-op
@@ -1760,7 +1760,7 @@ pub fn pty_mode_test_argv(before: &str, after: &str) -> Option<Vec<String>> {
 
 /// Create a symlink, for tests that need a symlinked entry in a fixture.
 ///
-/// Both arms live here because platform differences belong in `platform/` (docs/architecture/PLATFORM.md):
+/// Both arms live here because platform differences belong in `platform/` (docs/design/platform-boundaries.md):
 /// the budget for platform-conditional blocks in every file outside this directory is 0, so moving the
 /// branch here is exactly what that budget asks for. The `Result` is the point: creating a symlink on
 /// Windows needs SeCreateSymbolicLinkPrivilege (or Developer Mode), so a caller checks the capability

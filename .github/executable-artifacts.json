@@ -975,7 +975,7 @@
       "path": "cli/tests/reliability_test.sh",
       "disposition": "retired",
       "reason": "It targets a hard-coded live peer and exits zero after failed operations.",
-      "reference": "docs/executable-artifact-registry.md#retired-artifacts"
+      "reference": "docs/contributing/testing/artifact-registry.md#retired-artifacts"
     },
     {
       "path": "cli/tests/membership-gates.sh",

@@ -441,7 +441,7 @@ impl Conn {
         // byte yet) is judged by the generous grace and a FLOWING one by the tight
         // stall threshold. This makes "judge a still-establishing link by the 6 s
         // flowing threshold" - the high-RTT relay repair loop - unrepresentable.
-        // See docs/transfer-state-machine.md.
+        // See docs/design/transfer-state-machine.md.
         // Do not infer liveness from presence or idle sentinels.
         let link = self.links.get(pid);
         let transport = link.and_then(|l| l.transport.as_ref());

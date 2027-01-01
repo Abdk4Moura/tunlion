@@ -1,5 +1,5 @@
 //! Ratchet on platform-conditional code outside `platform/`. See
-//! docs/architecture/PLATFORM.md.
+//! docs/design/platform-boundaries.md.
 //!
 //! The rule: platform differences live in `platform/`; everything else calls a
 //! portable function. We had that structure and routed around it. At the time
@@ -170,7 +170,7 @@ fn platform_conditionals_outside_the_adapter_do_not_grow() {
             over.push(format!(
                 "  {file}: {n} platform-conditional blocks, budget {allowed}. \
                  Put the branch in platform/ and call a portable function; \
-                 write BOTH arms in the same commit (see docs/architecture/PLATFORM.md)."
+                 write BOTH arms in the same commit (see docs/design/platform-boundaries.md)."
             ));
         } else if n < allowed {
             under.push(format!("  {file}: {n}, budget {allowed} — lower it"));

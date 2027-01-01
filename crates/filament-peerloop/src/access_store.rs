@@ -1,5 +1,5 @@
 //! Persistent access object store, engine bridge, anti-entropy gossip codec,
-//! and per-device history hash-chain auditing (docs/design-access.md sections 6,
+//! and per-device history hash-chain auditing (docs/design/access.md sections 6,
 //! 14, and 18).
 //!
 //! Functional core, imperative shell:
@@ -2350,7 +2350,7 @@ pub fn effective_grant_end(
 
 /// One held signed request and its state, with every routing and card input
 /// the engine knows: the bridge half of the one request model
-/// (docs/requests-contract.md). The CLI only reads these and adds names.
+/// (docs/protocol/requests.md). The CLI only reads these and adds names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
     /// The request's hash: its id everywhere.
@@ -2486,7 +2486,7 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
 }
 
 /// The rows `tunlion requests` and the phone list here (the listing rule,
-/// docs/requests-contract.md section 4): every request whose target is this
+/// docs/protocol/requests.md section 4): every request whose target is this
 /// device or one of the owner's devices (the owner answers from anywhere)
 /// while it is pending; and every request this device asked (`mine`, its
 /// waiting line) until `expires_at + SKEW` in any status, and for as long as
@@ -2765,7 +2765,7 @@ pub fn asker_kind_here(store: &Store, local_device: &DeviceKey, local_state: &Lo
     asker_kind(store, &engine, &device_id(asker), &device_id(local_device))
 }
 
-/// The asker's relation to this mesh's owner (docs/requests-contract.md):
+/// The asker's relation to this mesh's owner (docs/protocol/requests.md):
 /// one of the owner's own devices, another person's device, or a device with
 /// temporary access.
 fn asker_kind(store: &Store, engine: &Engine, asker: &str, target: &str) -> AskerKind {
@@ -6587,7 +6587,7 @@ impl PersistentAccessStore {
         if let Inserted::New(_) = ins {
             // This device's own audit record: durable in the next batch, so
             // neither the exec it records nor the store's lock waits on the
-            // disk for it (docs/design-access.md, section 6).
+            // disk for it (docs/design/access.md, section 6).
             self.loaded_log_offset +=
                 append_object_log_as(&self.objects_path, &[raw.as_slice()], Durability::Batched)?;
             if self.loaded_log_ino.is_none() {
@@ -6699,7 +6699,7 @@ impl PersistentAccessStore {
         // batch, like this device's own; anything that can change a decision
         // is durable before the append returns. A gossip apply fsynced every
         // peer's history record, one per exec per device, under the store's
-        // lock (docs/design-access.md, section 6).
+        // lock (docs/design/access.md, section 6).
         let durability = if inserted
             .iter()
             .filter_map(|h| self.store.get(h))
@@ -7514,7 +7514,7 @@ enum Durability {
 
 /// How long a batched append may wait to be made durable. The records of a
 /// box that loses power within it are lost; a crash of the daemon alone
-/// loses nothing (the kernel holds the write). docs/design-access.md, section 6.
+/// loses nothing (the kernel holds the write). docs/design/access.md, section 6.
 pub const HISTORY_SYNC_BATCH: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Object logs written past their last fsync, made durable by the batch

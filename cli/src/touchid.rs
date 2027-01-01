@@ -1,6 +1,6 @@
 //! The macOS Touch ID owner key: a Secure Enclave P-256 key that signs a
 //! WebAuthn-shaped assertion, the same object a passkey produces
-//! (docs/design-access.md section 4).
+//! (docs/design/access.md section 4).
 //!
 //! The key itself is created and used by a small helper (`tunlion-touchid`)
 //! installed beside the tunlion binary. This module builds the assertion

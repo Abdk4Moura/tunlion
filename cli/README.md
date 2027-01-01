@@ -28,7 +28,7 @@ tunlion send x.bin --server https://your-instance.example
 
 ## Fleet devices and permissions
 
-Use the [fleet usage and security guide](../docs/fleet.md) for enrollment,
+Use the [fleet usage and security guide](../docs/user/fleet.md) for enrollment,
 automatic sibling connections, grants and removal. `add --for device` enrolls
 one of your devices; ordinary pairing and `--for person` do not make the peer a
 fleet member. Siblings get inbox transfer by default, not shell. Withdrawing an
@@ -232,7 +232,7 @@ Protocol reference: `../CONTRACT.md` and `../docs/resilience.md`.
 ## Failure modes & tests
 
 Every known failure mode is tracked with a status in
-[`../docs/cli-resilience.md`](../docs/cli-resilience.md); the standing test
+[`../docs/cli-resilience.md`](../docs/design/resilience-cli.md); the standing test
 suite is `tests/gates.sh` (13 checks: code pairing + burn, kill-mid-transfer
 resume chaos, corruption guard, both browser directions via Playwright,
 `--to` selection, consent, throughput floor, TURN relay via coturn).

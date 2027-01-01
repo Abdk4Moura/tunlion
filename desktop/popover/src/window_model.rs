@@ -2851,7 +2851,7 @@ mod tests {
         assert!(!none.card_here());
     }
 
-    /// The contract's shape (docs/requests-contract.md section 4): the spec's
+    /// The contract's shape (docs/protocol/requests.md section 4): the spec's
     /// field names, the kind 2 card wherever proofs are at hand, and the
     /// answer with the request's own id.
     #[test]

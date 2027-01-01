@@ -4,7 +4,7 @@
 //! later move of `Conn` itself is a `git mv`. Everything here decides something
 //! about the LINKS, and nothing here has an opinion about how a peer was found,
 //! authenticated or named, where files live on this machine, or how anything is
-//! rendered to a terminal. That is the test `docs/design-libfilament.md` sets for
+//! rendered to a terminal. That is the test `docs/design/libtunlion.md` sets for
 //! what may leave the CLI, and it is why this crate calls back into nothing: the
 //! caller builds the observation, asks in here, and carries out the answer.
 //!

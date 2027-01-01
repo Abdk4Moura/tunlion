@@ -3,7 +3,7 @@ name: Fast lane tools
 # Unit tests for the fast-lane planner (scripts/fast_lane_plan.py) and the
 # warm pool's prewarm (scripts/test_warm_pool.py), and a
 # syntax check of the warm-pool scripts. Not a required check; the pool itself
-# runs on leases (docs/fast-test-loop.md).
+# runs on leases (docs/contributing/ci-fast-lane.md).
 on:
   push:
     branches: [main]

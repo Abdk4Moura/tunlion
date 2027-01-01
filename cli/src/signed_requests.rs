@@ -687,7 +687,7 @@ mod tests {
         assert!(src.contains("requests_report::ago("));
     }
 
-    /// A4: the listing rule (docs/requests-contract.md section 4). The asker
+    /// A4: the listing rule (docs/protocol/requests.md section 4). The asker
     /// keeps its own requests in any status until `expires_at + SKEW`, and an
     /// accepted one for as long as it is accepted; another's request is
     /// listed only while pending.

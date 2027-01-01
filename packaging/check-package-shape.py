@@ -128,7 +128,7 @@ def main() -> int:
         errors.append("README.md: the `tl` install-scope paragraph changed; re-check the brew/npm/winget caveats")
 
     # ------------------------------------------------ Linux .deb and .rpm
-    # The ownership rule in docs/packaging-repos.md: `tunlion` owns
+    # The ownership rule in docs/operations/packaging-repos.md: `tunlion` owns
     # /usr/bin/tunlion and its receipt, provides the virtual tunlion-cli, and
     # ships no `tl` (a system path cannot do the installers' "only if free"
     # check, and dpkg/rpm would refuse to install over another owner's tl).
@@ -222,7 +222,7 @@ def main() -> int:
         "packaging/npm/scripts/postinstall.js",
         "packaging/linux/postinstall.sh",
         "packaging/linux/nfpm.yaml",
-        "docs/packaging-repos.md",
+        "docs/operations/packaging-repos.md",
         "desktop/packaging/linux-tl-postinst.sh",
         "desktop/packaging/linux-tl-prerm.sh",
         "desktop/packaging/nsis-hooks.nsh",

@@ -54,7 +54,7 @@ three fixes as independent booleans and checks all 2³ combinations, proving:
 - **Degraded** (real mid-transfer drops): the liveness-aware re-dial (`guard`)
   becomes *independently* necessary; all fixes on → self-heals in bounded steps.
 
-The design write-up is [`docs/transport-lifecycle-state-machine.md`](../docs/transport-lifecycle-state-machine.md).
+The design write-up is [`docs/design/transport-lifecycle.md`](../docs/design/transport-lifecycle.md).
 
 ## Companion: the transport-upgrade proof
 
@@ -254,7 +254,7 @@ should update the model + mapping first, re-run this, and stay green.
 ## Companion: the fleet auto-mesh proof
 
 `fleet_automesh_model.py` model-checks auto-mesh on the access objects
-(`docs/design-access.md` sections 2, 5, 6 and 14): every device enrolled with
+(`docs/design/access.md` sections 2, 5, 6 and 14): every device enrolled with
 owner proof links with every other one. Membership is `Enrol`, `Remove` and
 `Freeze` objects signed by owner credentials (a rank-2 passkey and a rank-1
 key held on the mac), spread by gossip between linked devices, with removal
@@ -412,7 +412,7 @@ a tenth of a second.
 
 ## Companion: the access objects reference codec
 
-`object_vectors.py` does for the signed access objects (design-access.md
+`object_vectors.py` does for the signed access objects (access.md
 sections 6, 14 and 18) what `card_vectors.py` does for the card: a second,
 pure-Python encoder for the object envelope and every body, the store's verify
 path, the history hash chain and the gossip set fingerprint. It writes
@@ -432,7 +432,7 @@ python3 object_vectors.py --check   # self-check and fail on drift (the CI gate)
 ## Companion: the access model (design, not yet implemented)
 
 `access_model.py` is the reference for the access rules in
-`docs/design-access.md` (CONTRACT.md "Access model"). `Engine.decide` is the
+`docs/design/access.md` (CONTRACT.md "Access model"). `Engine.decide` is the
 reference decision (with a reason); the checks are invariants stated from the
 rules and ground truth: per-decision invariants over seeded random scenarios,
 an adversarial enumeration of everything a thief on a stolen primary device can

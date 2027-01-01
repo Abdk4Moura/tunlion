@@ -51,7 +51,7 @@ const DTLS_BIND_LABEL: &[u8] = b"filament/dtls-link-binding/v1\0";
 /// terminates DTLS on each leg, so each leg has a DIFFERENT fingerprint pair
 /// and a binding computed on one leg never verifies on the other. The nonce is
 /// kept for freshness, because the fingerprint pair alone is stable across
-/// reconnects between the same two peers (docs/design-l3-over-relay.md).
+/// reconnects between the same two peers (docs/design/l3-over-relay.md).
 ///
 /// The fingerprints are sorted, so both ends (which see them as local/remote
 /// in opposite order) compute the same bytes. They are trimmed and uppercased

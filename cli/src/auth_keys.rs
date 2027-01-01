@@ -1,4 +1,4 @@
-//! Join keys (docs/design-access.md section 9): `tunlion join-key create`,
+//! Join keys (docs/design/access.md section 9): `tunlion join-key create`,
 //! `tunlion join-keys`, `tunlion join-key revoke`, and joining with
 //! `tunlion up --join-key <token>`.
 //!

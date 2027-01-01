@@ -251,7 +251,7 @@ let _tid = 0
 const nextTransferId = () =>
   TEST.fixedId ? `webtest-${++_tid}` : `t${++_tid}_${Math.random().toString(36).slice(2, 7)}`
 
-// Content identity for resume (docs/cli-resilience.md C7): sha256 over the
+// Content identity for resume (docs/design/resilience-cli.md C7): sha256 over the
 // first 256 KiB, carried in file-offer. Disk-based receivers (the CLI) use it
 // to reject a different file wearing the same name + size before offsetting
 // into it. Returns null where crypto.subtle is unavailable (insecure origins);
@@ -430,7 +430,7 @@ export class PeerLink {
     this.peerUid = peerUid || null
     this.stores = stores || { partials: new Map(), outgoing: new Map() }
 
-    // Perfect negotiation (docs/resilience.md RED-1): exactly one peer per pair
+    // Perfect negotiation (docs/design/resilience-browser.md RED-1): exactly one peer per pair
     // is "impolite" and owns the offer; the polite peer yields on a glare.
     this.polite = polite
     this._makingOffer = false
@@ -626,7 +626,7 @@ export class PeerLink {
   }
 
   // --------------------------------------------------------------- signaling
-  // Relayed signals are processed STRICTLY IN ORDER per peer (docs/resilience.md
+  // Relayed signals are processed STRICTLY IN ORDER per peer (docs/design/resilience-browser.md
   // RED-2): otherwise an offer and the candidates that follow it race, and a
   // candidate applied before the remote description is set gets dropped.
   enqueueSignal(data) {

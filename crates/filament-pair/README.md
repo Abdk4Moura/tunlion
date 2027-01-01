@@ -30,7 +30,7 @@ Production randomness is `OsRng` (getrandom / `crypto.getRandomValues`).
 ## Status
 
 Pre-1.0; API may change between minor versions. Security-reviewed, not independently
-audited. See `docs/L1-pake-protocol.md` in the tunlion repo for the protocol.
+audited. See `docs/protocol/pake-pairing.md` in the tunlion repo for the protocol.
 
 ## License
 

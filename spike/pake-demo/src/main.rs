@@ -132,7 +132,7 @@ fn run_pake_over_relay(
 
     // --- KDF: derive the pinned 32-byte device secret from K (item: binding) --
     // K is AGREED, never transmitted. Same HKDF-info pattern as
-    // design-direct-cli-transport.md.
+    // docs/design/direct-transport.md.
     Ok((derive_secret(&k_a), derive_secret(&k_b)))
 }
 

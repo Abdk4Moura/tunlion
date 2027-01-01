@@ -1,6 +1,6 @@
 # Access fixture for PowerShell gates: the same steps as lib/access.sh. What a
 # device may do on another is the access engine's decision over signed objects
-# (docs/design-access.md). Dot-source it; it uses $Bin and $server.
+# (docs/design/access.md). Dot-source it; it uses $Bin and $server.
 #
 #   Access-Init  DIR NAME                   an identity, once
 #   Access-Pair  A_DIR A_NAME B_DIR B_NAME  paired with a code (identity, not authority)

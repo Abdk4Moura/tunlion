@@ -1,4 +1,4 @@
-//! How the access commands sign (docs/design-access.md sections 1, 4 and 5).
+//! How the access commands sign (docs/design/access.md sections 1, 4 and 5).
 //!
 //! - **Device layer:** a change to this device's own access (a grant on it, a
 //!   revoke of one, its own never switch) is signed with this device's key.

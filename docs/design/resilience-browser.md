@@ -16,7 +16,7 @@ problem, then solution — so the reasoning isn't lost.
 
 > The Rust CLI (`../cli/`) reimplements the client side of this protocol and
 > keeps its own ledger — including which of the 11 fixes below it has and
-> hasn't earned yet: [`cli-resilience.md`](cli-resilience.md).
+> hasn't earned yet: [`resilience-cli.md`](resilience-cli.md).
 
 ---
 

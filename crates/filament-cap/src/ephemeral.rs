@@ -16,7 +16,7 @@
 //! deliberately does not depend on. Those two share a static (PENDING_ENROLLS)
 //! and therefore stay together in the CLI.
 //!
-//! Design: docs/design-access.md section 9 (join keys, ephemeral enrolment)
+//! Design: docs/design/access.md section 9 (join keys, ephemeral enrolment)
 
 use anyhow::{anyhow, bail, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};

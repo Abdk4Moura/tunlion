@@ -220,6 +220,6 @@ def public_config() -> dict:
         # stream-id header and SCTP's default max message size is 65535 —
         # 64 KiB + 4 overflows it. Chrome tolerates the overage between
         # browsers, but strict stacks (webrtc-rs, i.e. the CLI) reject it.
-        # See docs/cli-resilience.md C1.
+        # See docs/design/resilience-cli.md C1.
         "chunkSize": int(os.environ.get("FIL_CHUNK_SIZE", 60 * 1024)),
     }

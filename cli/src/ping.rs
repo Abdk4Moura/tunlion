@@ -394,7 +394,7 @@ pub(crate) fn cold_failure_kind(error: Option<&str>) -> ExitKind {
 
 /// One probe, for whichever audience asked: the envelope on stdout under
 /// `--json`, the one-line shape otherwise. A route label is must-see output
-/// (docs/ui/OUTPUT.md), so it goes through `ui::critical`.
+/// (docs/contributing/output-rules.md), so it goes through `ui::critical`.
 fn emit_probe(p: &Probe, json_out: bool) {
     if json_out {
         crate::render::raw_out(&probe_envelope(p).to_string());

@@ -1,5 +1,5 @@
 # tunlion-core — the library the Android app calls. It owns a reduced receive
-# engine over an explicit config dir. See docs/android-ffi.md.
+# engine over an explicit config dir. See docs/design/core-library.md.
 [package]
 name = "tunlion-core"
 version = "0.1.0"

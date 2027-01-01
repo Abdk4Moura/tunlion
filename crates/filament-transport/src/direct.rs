@@ -8,7 +8,7 @@ macro_rules! dlog {
 //
 // Why this exists: WebRTC/ICE/STUN/TURN is browser machinery, two CLIs are
 // full network stacks and, when either end is directly reachable, should dial
-// each other with no relay tax. See docs/design-direct-cli-transport.md (the
+// each other with no relay tax. See docs/design/direct-transport.md (the
 // doc proposes Noise-over-TCP; we use QUIC instead: TLS encryption + multiplexed
 // streams + connection migration for free).
 //

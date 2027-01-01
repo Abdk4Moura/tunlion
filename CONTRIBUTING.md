@@ -1,6 +1,6 @@
 # Contributing to Tunlion
 
-Thanks for contributing. Start with [docs/CODE-MAP.md](docs/CODE-MAP.md) to find the crate or directory for your change.
+Thanks for contributing. Start with [docs/contributing/code-map.md](docs/contributing/code-map.md) to find the crate or directory for your change.
 
 ## Quick start
 

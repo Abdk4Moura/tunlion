@@ -989,7 +989,7 @@ mod tests {
         std::fs::write(d.join("sub/small"), b"hello").unwrap();
         // Symlink support is CHECKED, not assumed from the platform: creating one on Windows needs
         // SeCreateSymbolicLinkPrivilege (or Developer Mode), and the arms live in platform/ because
-        // platform branching outside it has a budget of 0 (docs/architecture/PLATFORM.md).
+        // platform branching outside it has a budget of 0 (docs/design/platform-boundaries.md).
         let linked = crate::platform::symlink(Path::new("/etc/passwd"), &d.join("link")).is_ok();
         if !linked {
             crate::ui::say(

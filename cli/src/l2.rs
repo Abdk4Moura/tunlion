@@ -697,7 +697,7 @@ async fn bring_up_to_known_in_span(
     crate::diag::Attempt,
 )> {
     // A paired device has its own secret. A FLEET sibling is indexed WITHOUT one
-    // (design-fleet-automesh.md), so fall back to the fleet secret, which is what
+    // (docs/design/fleet-automesh.md), so fall back to the fleet secret, which is what
     // the daemon dials such peers with. `fleet_mode` matters at the return sites:
     // that secret proves MEMBERSHIP, not identity, so the certificate has to be
     // checked before the link is handed to the caller.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The runner side of the warm CI pool (docs/fast-test-loop.md, "Warm pool").
+# The runner side of the warm CI pool (docs/contributing/ci-fast-lane.md, "Warm pool").
 #
 # Runs ON a leased worker (a ci-dogfood worker lease, joined to the owner's
 # fleet), driven by scripts/warm-pool/pool.py over `tunlion exec`. The owner box

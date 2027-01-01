@@ -1,6 +1,6 @@
 //! Auth keys (`tlk_` tokens, mesh-held `AuthKey` records, joiner-signed
 //! redemptions, use counts settled by recorder time, and ephemeral departures).
-//! Design: `docs/design-access.md` section 9 and `CONTRACT.md` A10.
+//! Design: `docs/design/access.md` section 9 and `CONTRACT.md` A10.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

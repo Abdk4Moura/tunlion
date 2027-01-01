@@ -1,6 +1,6 @@
 //! Every daemon access decision: shell, exec, folders (mount, and a sync that
 //! may delete), files (file offers, a sync that only writes) and forwards. One question to the engine (`tunlion_access::Engine`) over the
-//! verified objects this device holds (docs/design-access.md sections 3, 17
+//! verified objects this device holds (docs/design/access.md sections 3, 17
 //! and 18). Nothing else allows: no capability file, no grant set, no pair
 //! secret, no launch flag and no user id.
 //!

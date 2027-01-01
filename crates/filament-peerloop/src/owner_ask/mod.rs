@@ -1,4 +1,4 @@
-//! "Ask my phone": the bridge for owner asks (`docs/requests-contract.md`
+//! "Ask my phone": the bridge for owner asks (`docs/protocol/requests.md`
 //! section 7, `proofs/access_model.py` ASK-*).
 //!
 //! One of the owner's devices that needs owner proof signs an

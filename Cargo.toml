@@ -66,7 +66,7 @@ incremental = true
 opt-level = 2
 codegen-units = 16
 
-# Interactive edit-to-run loop for humans and agents (docs/dev-fast-loop.md).
+# Interactive edit-to-run loop for humans and agents (docs/contributing/dev-loop.md).
 # fast-test plus line tables, so panics and debuggers show file:line, and
 # unpacked split debuginfo, so the linker does not copy debug sections.
 # Opt-in only: release, ci-test and pr-build are unaffected. scripts/dev.sh

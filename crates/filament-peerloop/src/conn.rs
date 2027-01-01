@@ -32,7 +32,7 @@
 //! Two helpers whose callers live in frozen modules (`recv_cmd`,
 //! `renewal_lifecycle`) are defined in `host_impl` and re-exported here.
 //!
-//! What is still imported, and why (see docs/design-libfilament.md, "the rule
+//! What is still imported, and why (see docs/design/libtunlion.md, "the rule
 //! for what may leave"):
 //!   - `crate::resilience` / `crate::link_manager`: PURE policy, no host opinion;
 //!     they leave with `Conn` itself, not behind a trait.

@@ -176,7 +176,7 @@ effective everywhere. Do not silently restart services as a workaround.
   admission and access decisions, with mutation controls (the fleet grant set
   model retired with the grant sets). Models are not proof
   of every runtime path or network topology.
-- `design-fleet-automesh.md`: implementation history, including superseded
+- `fleet-automesh.md`: implementation history, including superseded
   behavior. Use this guide for present usage, not its historical command tables.
 
 Different versions enforce their own receiver policy; an older peer does not

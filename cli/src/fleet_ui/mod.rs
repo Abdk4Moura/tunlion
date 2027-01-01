@@ -6,7 +6,7 @@
 // outcomes). They do NOT call the capability/identity/signaling layers and do
 // NOT wire into main.rs's Commands enum — that integration is a separate step.
 //
-// Design: docs/design-access.md (pairing, grants, the device view).
+// Design: docs/design/access.md (pairing, grants, the device view).
 //
 // Reuses the token/glyph machinery from cli/src/ui.rs (Brand/Ok/Warn/Err/Dim/Bold
 // styling, NO_COLOR, unicode->ascii fallback). Every glyph has its ascii fallback

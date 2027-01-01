@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference model of the tunlion access rules (design, not yet built).
 
-Design: docs/design-access.md. Contract: CONTRACT.md "Access model (design
+Design: docs/design/access.md. Contract: CONTRACT.md "Access model (design
 for, not yet implemented)". The Rust engine (`tunlion-access`) must reproduce
 this model's decisions and reasons (proofs/access_vectors.json).
 

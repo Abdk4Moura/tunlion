@@ -1,6 +1,6 @@
 # CLI failure modes & resilience ledger
 
-Companion to [`resilience.md`](resilience.md) (the browser's 11 fixes), for the
+Companion to [`resilience-browser.md`](resilience-browser.md) (the browser's 11 fixes), for the
 Rust CLI in `cli/`. Same discipline, made explicit:
 
 > **The rule.** Every known failure mode lives in this file with a status.
@@ -423,7 +423,7 @@ points at `tunlion add` / `tunlion join` (SPAKE2), and the running daemon picks 
 up from the store within ~2 s.
 
 ### C30. The lost-emit disease class — **PHASE 1 VERIFIED (gate 19)**
-Design: `design-c30-convergent-session.md`. Five field incidents shared one
+Design: `convergent-session.md`. Five field incidents shared one
 shape — edge-triggered session emits with no convergence loop. Phase 1 lands
 the cure: a `sync` protocol (server ensures room/channels/lease idempotently,
 acks + emits its digest) and per-client session modules (browser
@@ -623,6 +623,6 @@ the relay can't bind host network, revisit with a compose file then.
 
 ---
 
-*Cross-references: protocol contract in [`../CONTRACT.md`](../CONTRACT.md);
-browser failure modes in [`resilience.md`](resilience.md); CLI usage in
-[`../cli/README.md`](../cli/README.md).*
+*Cross-references: protocol contract in [`../CONTRACT.md`](../../CONTRACT.md);
+browser failure modes in [`resilience-browser.md`](resilience-browser.md); CLI usage in
+[`../cli/README.md`](../../cli/README.md).*

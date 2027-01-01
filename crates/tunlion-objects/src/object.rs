@@ -1,4 +1,4 @@
-//! The objects of docs/design-access.md section 14, and their bodies in CBOR.
+//! The objects of docs/design/access.md section 14, and their bodies in CBOR.
 //!
 //! Field names and meanings follow `proofs/access_model.py`. Devices are named
 //! by their Ed25519 device key, objects by their hash, meshes by their owner's

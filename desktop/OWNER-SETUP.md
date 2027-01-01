@@ -4,7 +4,7 @@ These are one-time steps only the repo owner can do. Nothing here is done by
 CI or by an agent in the owner's name.
 
 The checklist covers the desktop app (its updater key, first release and
-signing) and the CLI package repositories (#853, `docs/packaging-repos.md` on
+signing) and the CLI package repositories (#853, `docs/operations/packaging-repos.md` on
 `work/pkg-repos-cli`).
 
 Before you start, replace `<domain>`, `<ACCOUNT_ID>`, `<ZONE_ID>` and

@@ -1,7 +1,7 @@
 # Observability: the session state machine (allowlist monitoring)
 
 Status: DESIGN + LIVE (`scripts/tel-watch.py`). Sibling of
-`design-c30-convergent-session.md`: C30 makes divergence *self-correct*;
+`convergent-session.md`: C30 makes divergence *self-correct*;
 this makes divergence *visible*. The two are the same philosophy at two
 layers — convergence in the product, allowlist in the observatory.
 

@@ -1,5 +1,5 @@
 //! C30: the convergent session, the CLI's half of "no emit is ever
-//! load-bearing; only convergence is" (docs/design-c30-convergent-session.md).
+//! load-bearing; only convergence is" (docs/design/convergent-session.md).
 //!
 //! Each command loop owns a `Session` describing the DESIRED signaling state
 //! (room, identity, presence channels) and calls `tick()` every loop

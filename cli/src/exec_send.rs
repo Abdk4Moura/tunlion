@@ -185,7 +185,7 @@ fn settle_retryable(err: &anyhow::Error) -> bool {
 }
 
 /// Exit codes `exec` produces itself, beside the remote command's own status
-/// (docs/ui/OUTPUT.md, Exit codes). 127 and 126 are what a shell returns for
+/// (docs/contributing/output-rules.md, Exit codes). 127 and 126 are what a shell returns for
 /// a command it cannot find or cannot execute; the remote daemon refuses
 /// those before spawning, so they are produced here from its refusal. They
 /// were 4, "denied", which sent people to check permissions for a typo.

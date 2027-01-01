@@ -1,5 +1,5 @@
 //! Owner-proof CLI: `tunlion setup`, `tunlion owner`, and `tunlion pending`
-//! (docs/design-access.md sections 4 and 7, CONTRACT.md A2, A3, and A11).
+//! (docs/design/access.md sections 4 and 7, CONTRACT.md A2, A3, and A11).
 //!
 //! Functional core, imperative shell:
 //! - Pure batch decoding, object summary rendering, credential liveness /
@@ -2419,7 +2419,7 @@ pub(crate) fn open_store_for_share() -> Result<(PersistentAccessStore, crate::ov
     Ok((ps, id))
 }
 
-/// One owner credential `tunlion setup` creates (docs/design-access.md
+/// One owner credential `tunlion setup` creates (docs/design/access.md
 /// section 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupKey {

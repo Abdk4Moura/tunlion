@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plan the fast-lane run for one commit: which crates to build and test.
 
-The fast lane (docs/fast-test-loop.md) gates every push on a warm runner. It
+The fast lane (docs/contributing/ci-fast-lane.md) gates every push on a warm runner. It
 builds the crates a change can affect and runs their unit tests and the
 simulated-time tests; the real-kernel, real-network and real-platform suites
 stay in the "final boss" lane that gates merge.

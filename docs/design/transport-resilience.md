@@ -4,8 +4,8 @@
 
 *Design doc. Decision-grade, no code in this change. Targets the Rust CLI in
 `cli/src/` and the browser client in `frontend/src/`. Companion to the failure
-ledgers [`../cli-resilience.md`](../cli-resilience.md) (C-series) and
-[`../resilience.md`](../resilience.md) (browser's 11 fixes), and to the runner
+ledgers [`../cli-resilience.md`](resilience-cli.md) (C-series) and
+[`../resilience.md`](resilience-browser.md) (browser's 11 fixes), and to the runner
 post-mortem [`../runner/jobrunner-challenges.md`](../runner/jobrunner-challenges.md).*
 
 ---
@@ -264,7 +264,7 @@ loop while a transfer is in flight (`by_sid` non-empty):
    `last_activity` (a 1-byte chunk resets it); "hung" does not. The threshold is
    on *time since the last byte*, never on throughput — so we never punish a slow
    link, only a frozen one. (This mirrors the determinism rule in
-   `cli-resilience.md` Part 4: never assert MB/s; assert *progress*.)
+   `resilience-cli.md` Part 4: never assert MB/s; assert *progress*.)
 3. **Liveness cross-check.** Before declaring bad, fire a cheap **liveness probe**
    on the control channel (a `ping` control frame; WebRTC/QUIC both reliable and
    ordered). If the peer answers but bytes still don't move, the *data path* is
@@ -552,7 +552,7 @@ generalized from "runner result transfers" to "any transfer":
   GAP-1 specifically — that's the 0% hang the proxy doesn't yet reproduce (it
   drops the *link*; we also need "alive but frozen").
 - New deterministic gates in `cli/tests/gates.sh` style (the determinism rule
-  from `cli-resilience.md` Part 4 applies: assert *progress/correctness*, never
+  from `resilience-cli.md` Part 4 applies: assert *progress/correctness*, never
   MB/s):
   - **Gate (stall-detect):** inject a data-path freeze mid-transfer (a test hook
     like `TUNLION_TEST_FREEZE_AFTER_BYTES`); assert the bytes-moved watchdog
@@ -644,7 +644,7 @@ standby, GAP-5 core integrity) follows, each independently shippable.
 - **Five-nines is asserted by construction, not by sampling.** We do not claim a
   measured 99.999%; we claim a deterministic gate per failure mode so the
   uncovered space is small and *reasoned about*, exactly the discipline
-  `cli-resilience.md` already enforces ("one green never proves it, but you can
+  `resilience-cli.md` already enforces ("one green never proves it, but you can
   reason it cannot flake").
 - **The stall threshold is a tuned constant.** Too low punishes a genuinely slow
   mobile uplink (false reroute, churn); too high makes the user wait. 5–8 s is the
@@ -654,8 +654,8 @@ standby, GAP-5 core integrity) follows, each independently shippable.
 ---
 
 *Cross-references: protocol contract in [`../../CONTRACT.md`](../../CONTRACT.md);
-CLI failure ledger in [`../cli-resilience.md`](../cli-resilience.md); browser
-fixes in [`../resilience.md`](../resilience.md); runner post-mortem in
+CLI failure ledger in [`../cli-resilience.md`](resilience-cli.md); browser
+fixes in [`../resilience.md`](resilience-browser.md); runner post-mortem in
 [`../runner/jobrunner-challenges.md`](../runner/jobrunner-challenges.md). The
 runner code under `runner/` is owned separately and is not modified by this
 design — its patterns are referenced as proven prior art to lift into the core.*

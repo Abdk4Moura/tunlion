@@ -24,7 +24,7 @@
 **TURN is a separate tier, not part of "be a rendezvous."**
 `turn.tunlion.autumated.com` (`deploy/README.md:11`) is a bulk relay, obtained
 dynamically via `/api/config`, kept regional and metered per
-`docs/design-edge-signaling.md:92`. Being a rendezvous is signaling + presence +
+`docs/design/edge-signaling.md:92`. Being a rendezvous is signaling + presence +
 config, none of which touch peer bytes.
 
 **Trust does not flow through the server.** Pairing is SPAKE2 PAKE over the
@@ -85,9 +85,9 @@ server-as-raced-list.
 **Capacity is a non-issue.** A rendezvous is control-plane only: bytes never
 touch it (the data plane is P2P). Load is bursty (first-contact, plus
 reconnect-after-address-change), known peers skip signaling entirely via
-cache-and-dial (`docs/design-edge-signaling.md:70`), and LAN / known-address
+cache-and-dial (`docs/design/edge-signaling.md:70`), and LAN / known-address
 peers never signal at all. Its one bit of state, per-channel presence keyed by
-`channel_of(secret)`, shards perfectly (`docs/design-edge-signaling.md:53`, "it
+`channel_of(secret)`, shards perfectly (`docs/design/edge-signaling.md:53`, "it
 already shards").
 
 **The real ceiling is selection**: two peers must independently pick the *same*
@@ -148,4 +148,4 @@ Global, Sybil-resistant stranger discovery (open DHT rendezvous). That is the
 unsolved frontier; the hosted floor covers the no-shared-context case until it
 is solved elsewhere.
 
-See also: `docs/design-edge-signaling.md` (per-channel sharding and cache-and-dial).
+See also: `docs/design/edge-signaling.md` (per-channel sharding and cache-and-dial).

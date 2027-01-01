@@ -1,7 +1,7 @@
 # L3 over relay, and L3 on by default
 
 > Status: built (2026-08-25). Closes the two gaps that remained after
-> `docs/design-fleet-automesh.md`: the overlay was opt-in, and a pair that could
+> `docs/design/fleet-automesh.md`: the overlay was opt-in, and a pair that could
 > not go direct had no overlay path at all.
 
 ## 1. L3 is on by default

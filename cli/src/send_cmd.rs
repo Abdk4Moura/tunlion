@@ -2077,7 +2077,7 @@ pub(crate) async fn send_cmd(
                 let full = format!("{send_words}-{send_nameplate}");
                 // Under --json the code is data a script needs BEFORE the
                 // send ends: an event line on stdout now, the result object
-                // at the end (docs/ui/OUTPUT.md). It was on stderr only.
+                // at the end (docs/contributing/output-rules.md). It was on stderr only.
                 if exit_codes::json_mode() {
                     ui::json_event(&json!({
                         "event": "code",

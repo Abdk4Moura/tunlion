@@ -16,7 +16,7 @@
 //! dispatch. It waits for the publish-once readiness edge before publishing
 //! `Running`; absent PTY/exec/sshd/mount/forward/sync/proxy/wireguard endpoints
 //! are named refusals. The optional fleet service is composed only with the
-//! `fleet` feature. See `docs/engine-driver.md` and `docs/android-ffi.md`.
+//! `fleet` feature. See `docs/design/engine-driver.md` and `docs/design/core-library.md`.
 
 mod host;
 mod devices;

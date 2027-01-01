@@ -149,7 +149,7 @@ pub struct LiftedKeyBlock {
 /// `local_only` is always `true` and is deliberately a field, not an inference:
 /// this receipt says nothing about the peer's copy of the record, the peer's
 /// grants, or a live session. See the module docs and
-/// `docs/removal-service.md` for the full non-claims.
+/// `docs/design/removal-service.md` for the full non-claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalReceipt {
     pub mode: RemovalMode,

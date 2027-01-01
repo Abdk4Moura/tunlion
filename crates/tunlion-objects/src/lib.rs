@@ -1,5 +1,5 @@
 //! tunlion's signed access objects: one object format, one append-only store,
-//! one verify path (docs/design-access.md sections 6, 14 and 18).
+//! one verify path (docs/design/access.md sections 6, 14 and 18).
 //!
 //! A functional core with no I/O, no clock and no network. The access engine
 //! (`tunlion-access`) decides from what this store holds; this crate decides

@@ -1,5 +1,5 @@
 # Contributor container for tunlion: the Rust workspace, the Vite/React
-# frontend, and the Python proofs. See docs/DEVCONTAINER.md.
+# frontend, and the Python proofs. See docs/contributing/devcontainer.md.
 FROM mcr.microsoft.com/devcontainers/base:noble
 
 # The repo has no rust-toolchain.toml: CI builds with the current stable

@@ -164,7 +164,7 @@ pub fn card_lengths(wants: Option<&str>) -> Vec<(String, String)> {
 /// asked until it expires, whatever its status (the asker's waiting line
 /// reads it here). One shape for the CLI card, the window and the popover.
 /// The field names and meanings are the requests UX spec's (section 1);
-/// where each comes from is docs/requests-contract.md. Every field reads as
+/// where each comes from is docs/protocol/requests.md. Every field reads as
 /// its default when absent, so a reader takes a line from an older CLI.
 ///
 /// Names: a device or person this device has no name for is shown as

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tunlion CLI — standing test gates (docs/cli-resilience.md Part 4).
+# Tunlion CLI — standing test gates (docs/design/resilience-cli.md Part 4).
 #
 # Every ledger item that claims VERIFIED is exercised here. Run against a
 # local backend (default http://127.0.0.1:8077, started for you if absent
@@ -8,7 +8,7 @@
 #   ./gates.sh              run gates 0-9 (no docker needed)
 #   ./gates.sh --with-relay also run gate 10 (TURN relay via local coturn; docker)
 #
-# TWO TIERS (docs/cli-resilience.md Part 4):
+# TWO TIERS (docs/design/resilience-cli.md Part 4):
 #   SKIP_BROWSER=1 ./gates.sh --with-relay   the DETERMINISTIC CORE — every
 #       gate here is deterministic BY CONSTRUCTION (CLI-only, seeded loss,
 #       fixture-pinned). This is the commit/merge gate; it must be 100%.
@@ -1326,7 +1326,7 @@ lan_unlock
 fi  # want 19
 
 # ============================================================================
-# L1-a — PAKE first-pairing gates (spec docs/L1-pake-protocol.md §10)
+# L1-a — PAKE first-pairing gates (spec docs/protocol/pake-pairing.md §10)
 # ----------------------------------------------------------------------------
 # These SEVEN gates verify the SPAKE2 first-pairing change. They are validated
 # by STANDALONE scripts under /root/.claude/jobs/330c2366/tmp/wt-l1a-gates/ on

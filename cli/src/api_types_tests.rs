@@ -95,7 +95,7 @@ fn owner_ask_rows() {
 }
 
 /// The signed request's wire shape (the requests UX spec's fields,
-/// docs/requests-contract.md): what the CLI card, the window and the
+/// docs/protocol/requests.md): what the CLI card, the window and the
 /// popover all read. A shell ask made at `asked_at` expires an hour later.
 #[test]
 fn access_request() {

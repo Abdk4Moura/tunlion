@@ -1,7 +1,7 @@
 //! Portable wrappers for the daemon control operations. Where a branch is
 //! left (a supervised reload, a mount record) it lives here; the receive
 //! adapter calls one function name on every target
-//! (docs/architecture/PLATFORM.md).
+//! (docs/design/platform-boundaries.md).
 
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;

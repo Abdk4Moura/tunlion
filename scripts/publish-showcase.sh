@@ -2,7 +2,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # publish-showcase.sh — publish the "dev-effort + reels" showcase to R2.
 #
-# Architecture (see showcase/ and docs/SHOWCASE.md):
+# Architecture (see showcase/ and docs/operations/showcase.md):
 #   • Media + the page live in Cloudflare R2 (bucket: filament-showcase).
 #   • A dedicated Worker (filament-showcase) serves them at
 #       https://tunlion.autumated.com/showcase/*

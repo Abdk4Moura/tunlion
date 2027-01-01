@@ -10,9 +10,9 @@ No implementation item is asserted in flight from repository history alone. Add 
 
 ## Next
 
-1. **Make the local product interface real.** Turn the existing control-socket seam into a versioned, documented local API only after its contract and authorization boundary are approved. Source: [`docs/design-product-interface.md`](docs/design-product-interface.md).
-2. **Choose and scope the next L2 transport slice.** Per-stream QUIC is proposal material, not an active implementation claim. Confirm its benefit and compatibility constraints before work begins. Source: [`docs/design-l2-perstream-quic.md`](docs/design-l2-perstream-quic.md).
-3. **Continue cross-platform capability parity from measured failures.** Keep platform behavior behind portable adapters and extend capability CI with every user-facing capability change. Sources: [`docs/architecture/PLATFORM.md`](docs/architecture/PLATFORM.md) and [`docs/design-per-os-ci.md`](docs/design-per-os-ci.md).
+1. **Make the local product interface real.** Turn the existing control-socket seam into a versioned, documented local API only after its contract and authorization boundary are approved. Source: [`docs/design/product-interface.md`](docs/design/product-interface.md).
+2. **Choose and scope the next L2 transport slice.** Per-stream QUIC is proposal material, not an active implementation claim. Confirm its benefit and compatibility constraints before work begins. Source: [`docs/design/l2-perstream-quic.md`](docs/design/l2-perstream-quic.md).
+3. **Continue cross-platform capability parity from measured failures.** Keep platform behavior behind portable adapters and extend capability CI with every user-facing capability change. Sources: [`docs/design/platform-boundaries.md`](docs/design/platform-boundaries.md) and [`docs/contributing/testing/per-os-ci.md`](docs/contributing/testing/per-os-ci.md).
 
 ## Backlog / exploration
 

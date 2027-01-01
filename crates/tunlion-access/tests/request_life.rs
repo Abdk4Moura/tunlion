@@ -2,10 +2,10 @@
 //! `requests::state` (REQ-WITHDRAW, REQ-ONCE, REQ-STALE, REQ-EXPIRY,
 //! REQ-CARD, REQ-OWNER). The state comes from the set of signed objects
 //! held, never from the order they arrived in, so every row gives the same
-//! answer whatever order its objects are listed in; docs/requests-contract.md
+//! answer whatever order its objects are listed in; docs/protocol/requests.md
 //! section 2 has the rules.
 //!
-//! Every row runs: the life is M2's proof (docs/requests-contract.md).
+//! Every row runs: the life is M2's proof (docs/protocol/requests.md).
 
 use tunlion_access::requests::*;
 use tunlion_access::Verb;

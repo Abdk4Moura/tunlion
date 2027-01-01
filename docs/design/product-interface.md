@@ -138,7 +138,7 @@ Surface sketch:
 3. Registration (service discovery + consent routing) and wire `open` to grants:
    outbound-request / remote-authorize, inbound grant-check + consent-route.
 4. The grant ops (`grant`/`revoke`/`check`) as first-class API, tied to the
-   access model (`docs/design-access.md`).
+   access model (`docs/design/access.md`).
 5. The Python SDK; port the lend-gpu MVP from CLI-shell-out to the SDK as the first
    real consumer and the proof the boundary works.
 

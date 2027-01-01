@@ -596,7 +596,7 @@ re-export shim. The library owns link state and adoption. The CLI still owns
 argument parsing, terminal copy, the pidfile, service install, the control
 socket, and `/etc` writes. `Core::start` now runs the library dispatch with the
 reduced host; the remaining server/daemon handlers and the optional fleet
-profile are listed in `docs/engine-driver.md`.
+profile are listed in `docs/design/engine-driver.md`.
 Lookups use the petname (`verified_name`), never the broadcast display name. A
 signaling close is current only when it carries the live client id and the same
 link generation.

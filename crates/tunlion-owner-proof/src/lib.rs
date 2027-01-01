@@ -1,6 +1,6 @@
 //! Owner proof for tunlion, as pure functions over bytes.
 //!
-//! The design is `docs/design-access.md` section 4 and `CONTRACT.md` A2, A3
+//! The design is `docs/design/access.md` section 4 and `CONTRACT.md` A2, A3
 //! and A11. Owner proof signs an object's signed bytes
 //! (`tunlion_objects::Signed::signing_bytes`), one object or a batch:
 //!

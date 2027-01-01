@@ -1,4 +1,4 @@
-//! What is left of the retired capability layer (docs/design-access.md
+//! What is left of the retired capability layer (docs/design/access.md
 //! section 17): the capability words an invitation ceiling still names, CIDR
 //! containment for a route ceiling, and the identity facts a link carries.
 //! Nothing here decides access; the access engine (`tunlion-access`) does.

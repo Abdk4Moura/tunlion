@@ -6,7 +6,7 @@
 //! whose `target_owner` disagrees with it fails the test, so the two cannot
 //! drift apart silently.
 //!
-//! Every row runs: the replay is M2's proof (docs/requests-contract.md).
+//! Every row runs: the replay is M2's proof (docs/protocol/requests.md).
 
 use serde_json::Value;
 use tunlion_access::requests::{route, Asked, AtHand, CredKind, Refusal, Route, RouteQuery, TargetUi};

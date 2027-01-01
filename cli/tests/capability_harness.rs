@@ -1,4 +1,4 @@
-//! Per-OS capability CI harmer (docs/design-per-os-ci.md steps 1-2).
+//! Per-OS capability CI harmer (docs/contributing/testing/per-os-ci.md steps 1-2).
 //!
 //! Integration test that starts a local tunlion backend + two tunlion
 //! daemons, pairs them, and runs smoke tests. Needs the tunlion binary
@@ -8,7 +8,7 @@
 //! The compiler strips it from default/release builds, so the signaling-bypass
 //! path can NEVER end up in a published binary (security gate per Claude).
 //!
-//! ACCESS: every daemon decision is the access engine's (docs/design-access.md).
+//! ACCESS: every daemon decision is the access engine's (docs/design/access.md).
 //! A cell that opens a shell on a peer grants it there first through the
 //! owner-proof CLI (`setup`, `enrol`, `grant`, `pending confirm`), in
 //! `access_allow` below; a cell that cuts a device freezes it the same way.
@@ -1365,7 +1365,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
 
     // 1. REAL pairing first: `add --word` mints, `add <code>` claims, and B
     // stores A's record with the REAL code-derived secret. This is the
-    // pair-for-real rule (USER-FLOWS.md): a seeded placeholder secret is
+    // pair-for-real rule (docs/contributing/testing/user-flows.md): a seeded placeholder secret is
     // exactly what made the first version of this test stall forever (the
     // pair-proof over the link failed, the link dropped and re-established,
     // silent until a happy path ran next to it). Do not reseed a store here.

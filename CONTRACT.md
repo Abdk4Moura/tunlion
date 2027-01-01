@@ -29,7 +29,7 @@ Firebase mode mirrors these exact events client-side via Firestore.
 
 Two servers implement this section: the Flask relay (`backend/signaling.py`)
 and its Cloudflare Durable Object port (`edge/signal`, the failover duplicate,
-see `docs/cf-signaling.md`). `backend/conformance` runs one wire-level suite
+see `docs/operations/cf-signaling.md`). `backend/conformance` runs one wire-level suite
 against both; a change here lands in both, with a conformance test.
 
 **client → server**
@@ -638,7 +638,7 @@ same lost-message class as the ceremony frames above, fixed the same way:
   the browser's non-acknowledging path, bounded loss, with mutants including
   send-once, ack-to-old and no-promise), until step 4 deletes this exchange.
   `proofs/identity_expose_model.py` checks the delivery that replaces it (the
-  signed `Enrol` and `Pair` objects of docs/design-access.md).
+  signed `Enrol` and `Pair` objects of docs/design/access.md).
 
 ### Post-PAKE promotion is make-before-break (`path-promote`)
 
@@ -1078,7 +1078,7 @@ stream kinds are refused, never misinterpreted.
 Every daemon access decision (shell, exec, ssh-sign, folders and mount, files
 and sync, forwards, installing an advertised route) is one question to the
 access engine (`tunlion-access`) over the verified objects this device holds
-(docs/design-access.md sections 3, 17 and 18). The daemon's adapter is
+(docs/design/access.md sections 3, 17 and 18). The daemon's adapter is
 `filament_peerloop::access_gate`. The peer is named only by the device key its
 link authenticated; a user id is never a device key. No capability file, grant
 set, pair secret, launch flag or setting allows anything. A device with no
@@ -1380,7 +1380,7 @@ an explicit grant exactly as before.
 ## Access model (design for, not yet implemented)
 
 **Status: DESIGN FOR. Nothing below is implemented.** It is normative for the
-implementation PRs in `docs/design-access.md` (section 19), which also has the
+implementation PRs in `docs/design/access.md` (section 19), which also has the
 user flows and formats. The Python reference model `proofs/access_model.py`
 (a required Proof step) states the same rules; the Rust engine must reproduce
 `proofs/access_vectors.json`. When it lands it **retires**, with no
@@ -1405,7 +1405,7 @@ device's local settings or switches.
   creates that key with `owner add --passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
-  writes, not an attestation (docs/design-access.md section 4). A key held on a
+  writes, not an attestation (docs/design/access.md section 4). A key held on a
   device counts for nothing while that device is cut, at any rank: a rank-1
   freeze of the primary suspends its key until its rank-2 counter-freeze of
   the freezing key's device ends that freeze. The genesis is always the

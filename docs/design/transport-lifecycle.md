@@ -7,8 +7,8 @@ leaves off: a pair is already CONNECTED and must now **carry a file over a
 transport, confirm whole-file delivery, and tear the transport down** — possibly
 reusing it for a second transfer to the same remembered peer.
 
-Model + proof: [`proofs/transport_lifecycle_model.py`](../proofs/transport_lifecycle_model.py).
-Liveness classifier it composes with: [`docs/transfer-state-machine.md`](transfer-state-machine.md)
+Model + proof: [`proofs/transport_lifecycle_model.py`](../../proofs/transport_lifecycle_model.py).
+Liveness classifier it composes with: [`docs/design/transfer-state-machine.md`](transfer-state-machine.md)
 (`resilience.rs::classify`).
 
 ## Why this exists

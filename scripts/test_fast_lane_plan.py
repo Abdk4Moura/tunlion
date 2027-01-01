@@ -65,7 +65,7 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(p["packages"], ["tunlion"])
 
     def test_docs_only_selects_nothing(self):
-        p = impact(["docs/fast-test-loop.md", "README.md", "frontend/src/App.tsx"])
+        p = impact(["docs/contributing/ci-fast-lane.md", "README.md", "frontend/src/App.tsx"])
         self.assertEqual(p["scope"], "none")
         self.assertEqual(plan.commands(p, GRAPH), [])
 

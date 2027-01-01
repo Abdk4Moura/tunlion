@@ -16,7 +16,7 @@
 #     shell PID and shell state must survive and PTY-reattach on the peer
 #
 # Missing prerequisites (binary, backend deps, fixture) are failures, never
-# skips. See docs/testing/durability-soak.md for the evidence and the manual
+# skips. See docs/contributing/testing/durability-soak.md for the evidence and the manual
 # Windows<->Linux matrix this cannot cover on one Linux runner.
 
 name: Durability soak

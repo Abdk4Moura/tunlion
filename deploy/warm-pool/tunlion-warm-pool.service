@@ -1,6 +1,6 @@
 # The warm CI pool manager (scripts/warm-pool/pool.py). It only coordinates:
 # git ls-remote, gh, tunlion exec. It never runs cargo; the leases build.
-# Installed by scripts/warm-pool/install.sh; see docs/fast-test-loop.md.
+# Installed by scripts/warm-pool/install.sh; see docs/contributing/ci-fast-lane.md.
 [Unit]
 Description=tunlion warm CI pool (coordinator only; builds run on leases)
 After=network-online.target tunlion.service

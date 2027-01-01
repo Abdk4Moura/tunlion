@@ -29,7 +29,7 @@ the `secret` in transit at step 3. **The C20 reconnect proof
 (`proof_for`, HMAC over the secret + sorted DTLS fingerprints) protects
 pairing #2+, NOT #1**: on the very first pairing there is no secret yet to key
 the HMAC with. The whole trust chain (`channel_of`, `proof_for`, the
-direct-TCP PSK in `design-direct-cli-transport.md`) is rooted in a secret that
+direct-TCP PSK in `direct-transport.md`) is rooted in a secret that
 the server may have learned at enrollment.
 
 **A PAKE over the spoken code closes this**: both sides derive a strong key K
@@ -221,7 +221,7 @@ secret = HKDF-SHA256(ikm = K, salt = none,
 The 32-byte device identity is now **AGREED**, not sent over the DataChannel.
 The `pair-keep` secret-over-DataChannel step is **removed** from the v2 path.
 This is the same HKDF-info construction already used for the direct-TCP PSK
-(`design-direct-cli-transport.md` §"Key derivation"), keeping a single,
+(`direct-transport.md` §"Key derivation"), keeping a single,
 auditable KDF pattern. The resulting `secret` drops straight into the existing
 `devices.json` `{name, secret}` store, `channel_of`, and `proof_for` — **no
 downstream change**; pairing #2+ keeps working exactly as today.
@@ -239,7 +239,7 @@ now extended to pairing #1.
 
 ## 6. Version negotiation and back-compat
 
-**Additive, never regressing** (per `design-direct-cli-transport.md`
+**Additive, never regressing** (per `direct-transport.md`
 "NON-NEGOTIABLE: must match DTLS, not regress from it").
 
 - **Remembered devices are untouched.** They already hold a `secret` and use
@@ -324,7 +324,7 @@ The pinned device record grows a capability list, **deny-by-default**:
   agreed secret; presence (C12) works identically.
 - **`proof_for(secret, ...)`**: unchanged for reconnect. The PAKE confirmation
   MAC is its pairing-#1 analogue keyed by K.
-- **Direct-TCP PSK** (`design-direct-cli-transport.md`):
+- **Direct-TCP PSK** (`direct-transport.md`):
   `HKDF(secret, "filament-direct-transport-v1")` — unchanged; it now keys off a
   secret that was *agreed*, not server-readable, strengthening that path too.
 - **Cross-context separation:** K → secret uses info

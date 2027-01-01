@@ -1,7 +1,7 @@
 # Fleet auto-mesh: same-owner devices connect without pairwise pairing
 
 > Status: implementation history, partly superseded. For current commands,
-> defaults and security boundaries, read [Fleet usage and security](fleet.md).
+> defaults and security boundaries, read [Fleet usage and security](../user/fleet.md).
 > The #609 stage below was superseded in part by #616; both landed before 0.9.2.
 > Do not read this chronological record as one consistent current specification.
 
@@ -60,7 +60,7 @@ and the roster is the OWNER's signed statement, never a peer's. The primary devi
 and paired devices are not governed by it. `proofs/fleet_automesh_v1_model.py` models
 exactly this roster and stays a gate until step 4 deletes it;
 `proofs/fleet_automesh_model.py` models auto-mesh on `Enrol`, `Remove` and
-`Freeze` objects (docs/design-access.md section 17).
+`Freeze` objects (docs/design/access.md section 17).
 
 Out of scope for this release, deliberately: ungranted fleet-scope transfer and
 owner-signed grant distribution as designed features. Two things already in the
@@ -105,7 +105,7 @@ held.
 
 ### 2. Owner-signed grant distribution
 
-> SUPERSEDED: deleted with the access engine ([design-access.md](design-access.md)).
+> SUPERSEDED: deleted with the access engine ([access.md](access.md)).
 > History only.
 
 `tunlion grant <subject> <cap> --on <target>` on the primary device (and
@@ -135,7 +135,7 @@ compromise can author is bounded per device by `fleet.owner_grants` (below).
 
 ### 3. `fleet.owner_grants`: each device caps what the owner may grant it
 
-> SUPERSEDED: deleted with the access engine ([design-access.md](design-access.md)).
+> SUPERSEDED: deleted with the access engine ([access.md](access.md)).
 > History only.
 
 `tunlion set fleet.owner_grants off|files|all` (default `files`), in the typed
@@ -196,7 +196,7 @@ Everything below preserves the original investigation, not current operating
 instructions. In particular, rendezvous rotation was never implemented; the
 empty-ceiling/FleetDevice stages, old grant relay and unfinished sibling-send
 tables were superseded. Current removal uses signed-roster admission and link
-closure, not rendezvous rotation. See [the maintained guide](fleet.md).
+closure, not rendezvous rotation. See [the maintained guide](../user/fleet.md).
 
 ### Original problem
 
@@ -262,7 +262,7 @@ increase over per-pair channels and is stated honestly here rather than hidden.
 ### 3. Discovery reuses the presence machinery, so there is no CRDT
 
 > SUPERSEDED where it names capabilities, grants or ceilings: what a device
-> may do is the access engine's decision ([design-access.md](design-access.md)).
+> may do is the access engine's decision ([access.md](access.md)).
 
 The `known-peer` push plus the `peers` roster returned in the subscribe ACK
 already deliver the live member list deterministically
@@ -276,7 +276,7 @@ and the live set is the channel roster.
 ### 4. Admission is by certificate, never by channel
 
 > SUPERSEDED where it names capabilities, grants or ceilings: what a device
-> may do is the access engine's decision ([design-access.md](design-access.md)).
+> may do is the access engine's decision ([access.md](access.md)).
 
 Presence on the fleet channel authorizes nothing. A accepts C only when all of
 the following hold:
@@ -454,7 +454,7 @@ See `proofs/README.md`. The implementation carries the same property one level
 down: an unverified fleet link is refused an L3 route AND its `l3-announce` is
 not cached for replay, so presence alone never buys reachability either.
 
-See also: `docs/design-l3-over-relay.md` (the overlay on by default, and over
+See also: `docs/design/l3-over-relay.md` (the overlay on by default, and over
 the relay).
 
 ## Fleet peers are indexed, not addressable

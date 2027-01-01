@@ -1,7 +1,7 @@
 # Local discovery protocol, version 1
 
 Status: normative for tunlion clients (CLI/daemon, Android, browser, third
-parties). Design rationale: `docs/design-local-discovery.md`. Reference core:
+parties). Design rationale: `docs/design/local-discovery.md`. Reference core:
 `crates/tunlion-lan` (sans-IO Rust). Second, independent implementation and
 test vectors: `crates/tunlion-lan/vectors/gen_vectors.py` and `vectors/v1.json`.
 A client conforms when it reproduces every vector in `v1.json`.

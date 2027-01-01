@@ -11,7 +11,7 @@
 // punched std socket in a quinn Endpoint. The QUIC handshake + pair-secret MAC +
 // drain are rung-1's race (`direct::race_connect_legs`), run verbatim as a leg.
 //
-// THE LOAD-BEARING CONSTRAINT (see docs/design-rung2-holepunch.md): a srflx
+// THE LOAD-BEARING CONSTRAINT (see docs/design/holepunch.md): a srflx
 // candidate belongs to ONE specific UDP socket's NAT mapping, and quinn takes
 // OWNERSHIP of the std socket it is built on. So rung-2 uses its OWN second raw
 // socket, bound + STUN'd at offer time, kept raw until the punch, then handed to

@@ -1,5 +1,5 @@
 //! `tunlion grant`, `tunlion grants`, `tunlion revoke` and `tunlion never`
-//! (docs/design-access.md sections 2, 3 and 5).
+//! (docs/design/access.md sections 2, 3 and 5).
 //!
 //! A grant on this device, a revoke of a grant on it or signed by it, and
 //! this device's own never switch are device layer: this device signs them,

@@ -8,7 +8,7 @@
 //! are the read-side and metadata counterparts: stat, readlink and readdir
 //! that never follow the final component and never re-resolve a path.
 //!
-//! Both arms live here, per docs/architecture/PLATFORM.md. On unix the parent
+//! Both arms live here, per docs/design/platform-boundaries.md. On unix the parent
 //! is an `OwnedFd` and the name a `CStr`; on other platforms (where the live
 //! mount surface is WinFsp, so this is defense in depth) the parent is a
 //! canonicalized directory path and the name a plain path, mirroring

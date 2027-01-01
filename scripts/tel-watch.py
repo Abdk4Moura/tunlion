@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Allowlist telemetry monitor — flags DIVERGENCE from the legal session
-state machine (docs/observability-state-machine.md), not predefined bad
+state machine (docs/design/observability.md), not predefined bad
 patterns. A denylist can only catch failures already seen; this catches the
 absence case too (a ceremony that fails by *not happening*).
 

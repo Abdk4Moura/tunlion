@@ -103,7 +103,7 @@ not a why.
 
 Documentation alone would not hold this. The rules that should have prevented
 #198 and #202 were already written down; what caught the dead verbs in the end
-was a test that reads the source. Same reasoning as `docs/ui/OUTPUT.md`, which
+was a test that reads the source. Same reasoning as `docs/contributing/output-rules.md`, which
 carries its own ratchet for the same reason.
 
 ## Paying it down

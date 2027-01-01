@@ -3242,7 +3242,7 @@ fn printed_hints_name_verbs_that_exist() {
     }
     assert!(
         bad.is_empty(),
-        "printed hints name verbs that do not exist (see docs/ui/OUTPUT.md):\n{}",
+        "printed hints name verbs that do not exist (see docs/contributing/output-rules.md):\n{}",
         bad.join("\n")
     );
 }

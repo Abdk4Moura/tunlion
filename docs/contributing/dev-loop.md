@@ -10,7 +10,7 @@ and CI itself are untouched. Nothing here is release evidence: the evidence
 boundary in `docs/feedback-loop.md` applies to `fast-dev` as it does to
 `measure`.
 
-Related: `docs/fast-test-loop.md` covers CI, the lease fast lane and the
+Related: `docs/contributing/ci-fast-lane.md` covers CI, the lease fast lane and the
 first Linux Cranelift and mold measurements. `docs/remote-build.md` covers
 remote builds.
 
@@ -110,7 +110,7 @@ What this says:
 - **fast-dev is the main win.** On Linux it halves peerloop (7.5 s to 3.8 s)
   and the CLI (5.3 s to 2.2 s). The dev-profile row ran at a higher load
   (14 to 17 against 8 to 13), so part of that gap is load; the earlier
-  measurements in `docs/fast-test-loop.md` (mold against GNU ld: 22 percent)
+  measurements in `docs/contributing/ci-fast-lane.md` (mold against GNU ld: 22 percent)
   agree on the direction. On the Mac, where the linker does not change, it
   takes about 0.4 s off access and 1.8 s off peerloop.
 - **Cranelift adds 10 to 15 percent** on top for the big crate (peerloop),
@@ -132,7 +132,7 @@ With `-Ztime-passes` on the CLI crate after a `main.rs` edit (Mac,
 Cranelift dependencies), linking took 0.39 to 0.45 s with Apple's ld, and
 0.72 to 0.74 s with `ld64.lld`, out of about 2.3 s of compile. On Linux,
 mold links the peerloop and CLI test binaries in about 0.3 s
-(`docs/fast-test-loop.md`). Linking workspace crates as dylibs, or `-C
+(`docs/contributing/ci-fast-lane.md`). Linking workspace crates as dylibs, or `-C
 prefer-dynamic`, can therefore save at most 0.3 to 0.4 s per edit. It also
 needs `crate-type` changes that would apply to release builds. Not done.
 
@@ -192,7 +192,7 @@ owner decision, so it is not wired here.
 
 sccache caches compiled third-party crates. It does not cache incremental
 workspace crates, binaries, proc-macros or test harnesses, the same limit CI
-hits (`docs/fast-test-loop.md`, section 5.1). sccache 0.20 also refuses to
+hits (`docs/contributing/ci-fast-lane.md`, section 5.1). sccache 0.20 also refuses to
 run under incremental compilation unless told to: set
 `SCCACHE_ALLOW_INCREMENTAL=1` and it caches the dependencies and passes the
 workspace crates through. `scripts/dev.sh` sets it when `RUSTC_WRAPPER` is

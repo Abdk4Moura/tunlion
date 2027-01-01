@@ -2,7 +2,7 @@
 
 > Status: proposed. Design only; the Flask + Socket.IO backend remains the shipped implementation.
 > A Durable Object duplicate of the CURRENT protocol (socket.io, one hub, as
-> a failover behind a router) is built: see docs/cf-signaling.md. This page's
+> a failover behind a router) is built: see docs/operations/cf-signaling.md. This page's
 > per-channel sharding and raw-WS protocol remain a proposal.
 
 **Status:** design. The one rearchitecture that fixes *speed*, *presence reliability*,

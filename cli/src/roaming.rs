@@ -1,6 +1,6 @@
 //! Roaming owner keys: a security key (USB, or NFC on Windows) or a phone
 //! (hybrid: QR plus Bluetooth), held on no device and usable from any of them
-//! (docs/design-access.md section 4).
+//! (docs/design/access.md section 4).
 //!
 //! A roaming key is a rank-2 passkey credential whose declaration names no
 //! holder. Its assertions are the same WebAuthn shape the fleet's verifier

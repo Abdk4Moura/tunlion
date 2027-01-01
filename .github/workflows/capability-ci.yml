@@ -1,4 +1,4 @@
-# Per-OS capability smoke tests (docs/design-per-os-ci.md).
+# Per-OS capability smoke tests (docs/contributing/testing/per-os-ci.md).
 #
 # Test each capability END TO END on ubuntu/macos/windows at ZERO privilege
 # (userspace netstack, no TUN/admin, stock GitHub runners). Uses the

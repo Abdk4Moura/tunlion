@@ -6,7 +6,7 @@
 # deadlocked, or cannot self-heal to CONNECTED. See proofs/README.md.
 #
 # proofs/access_model.py is the reference model of the access rules
-# (docs/design-access.md). Its fast tier runs here with --self-test, which
+# (docs/design/access.md). Its fast tier runs here with --self-test, which
 # breaks one rule at a time and requires the model to catch each. A green model
 # that cannot go red is not evidence.
 #

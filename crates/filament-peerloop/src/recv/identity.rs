@@ -12,7 +12,7 @@
 //! methods (auth-key enrolment, roster/depart, fleet rendezvous) still need
 //! per-instance enrollment/nonce/burn state and the fleet files; they stay on
 //! the CLI adapter until those stores move, and are named in
-//! `docs/engine-driver.md`.
+//! `docs/design/engine-driver.md`.
 //!
 //! Certificates, capability ceilings, revocation and expiry are unchanged: the
 //! only edits from `cli/src/identity_lifecycle.rs` are the host facts

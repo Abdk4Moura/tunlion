@@ -8,7 +8,7 @@
 //! model's answer for every row of `proofs/request_route_vectors.json`
 //! (`tests/request_route.rs`), and `state` must hold the rows of
 //! `tests/request_life.rs`. Who fills in what, and the tests that define
-//! done, are in docs/requests-contract.md.
+//! done, are in docs/protocol/requests.md.
 //!
 //! Objects: a request is the signed `Request` (one thing asked, [`Asked`]:
 //! a device verb, or the use of the target's network as its router, signed by
@@ -304,7 +304,7 @@ pub fn lockdown(local: &Local) -> bool {
 /// Whether `target` shows the card itself. No signal for a live acceptance
 /// UI exists yet, so this is `Unknown`, which routes as headless (the
 /// model's rule for unknown liveness). The signal that replaces it is an
-/// open question for the orchestrator (docs/requests-contract.md).
+/// open question for the orchestrator (docs/protocol/requests.md).
 pub fn target_ui(_target: &str) -> TargetUi {
     TargetUi::Unknown
 }

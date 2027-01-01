@@ -3,7 +3,7 @@
 - Status: Proposed
 - Date: 2026-07-25
 - Deciders: project owner (Abdk4Moura)
-- Related: `docs/design-adaptive-transport-portfolio.md`
+- Related: `docs/design/adaptive-transport.md`
 
 ## Context
 

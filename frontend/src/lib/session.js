@@ -1,6 +1,6 @@
 // session.js: the convergent session (C30).
 //
-// The cure for the lost-emit disease class (docs/design-c30-convergent-session.md):
+// The cure for the lost-emit disease class (docs/design/convergent-session.md):
 // session state is no longer held in N edge-triggered belts (rejoin belt #14,
 // subscribeKnown's ack-retry + 45s reconcile, pair-create lease refresh, …).
 // Instead ONE level-triggered loop keeps a single `desired` snapshot converged

@@ -1,7 +1,7 @@
 // Unix FUSE client adapter for the mesh-native mount protocol (Linux FUSE and
 // macOS macFUSE).
 //
-// This is the `MountHost` piece from docs/design-cross-platform-capabilities.md:
+// This is the `MountHost` piece from docs/design/cross-platform.md:
 // the mesh serves a uniform SFTP-like file protocol (see mount_proto.rs), and
 // this adapter presents that protocol as a real local filesystem via FUSE. The
 // server needs no FUSE; only the client mount does. macOS reuses this same crate

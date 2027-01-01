@@ -21,7 +21,7 @@
 # What reaches the worker is the access engine's decision over the owner's
 # standing grant to group:ci (shell and files from the owner device's key). The key is the
 # same one the Linux leases use, minted once with owner proof
-# (docs/design-access.md section 9):
+# (docs/design/access.md section 9):
 #
 #   tunlion join-key create --group ci --reusable --ephemeral --expires 30d
 #

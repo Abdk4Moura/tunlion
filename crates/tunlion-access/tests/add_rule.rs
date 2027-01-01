@@ -1,4 +1,4 @@
-//! ADD: who may add an owner credential (docs/design-access.md section 4,
+//! ADD: who may add an owner credential (docs/design/access.md section 4,
 //! "Adding and removing"): a signer of at least its rank, rank 3 only the
 //! genesis. `may_add` is the one rule; the engine admits by it, and so do the
 //! store and the CLI. The audit's case (2026-12-30): a passkey adds a roaming

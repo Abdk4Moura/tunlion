@@ -114,7 +114,7 @@ S_ENV=(env TUNLION_CONFIG_DIR="$WORK/steady")
 
 # The guest is one of the owner's devices with grants that end. The setup's
 # `files` posture is a standing grant to Everyone (every device enrolled with
-# owner proof, docs/design-access.md section 7), and any rule allows: with it
+# owner proof, docs/design/access.md section 7), and any rule allows: with it
 # in force the guest's files access never ends, whatever its own grant says.
 # Revoked here, with owner proof, so the guest's files access is its own grant
 # and X6 measures that grant's end. Nothing below needs Everyone's files.

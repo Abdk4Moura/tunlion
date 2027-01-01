@@ -12,7 +12,7 @@ macro_rules! dlog {
 // a QUIC transport for CLI<->CLI bulk speed slots in later without touching
 // the transfer logic.
 //
-// Resilience parity with the browser (docs/cli-resilience.md):
+// Resilience parity with the browser (docs/design/resilience-cli.md):
 //   C3 establishment watchdog  -> Peer::connect spawns a 15s timer -> Ev::Stuck
 //   C4 transient 'disconnected'-> surfaced as PcState; main loop graces + retries
 //   C8a backpressure           -> event-driven via on_buffered_amount_low
@@ -245,7 +245,7 @@ pub fn establish_grace_ms() -> u64 {
 // It had been off by default since v0.4.1 and carried its own defects: a
 // file's end rode the primary while its last range rode a worker, so nothing
 // ordered the end after that range, and a primary-death bug that was never
-// confirmed fixed. See docs/design-adaptive-transport-portfolio.md.
+// confirmed fixed. See docs/design/adaptive-transport.md.
 
 /// P2 (GAP-2): how long a long-lived acceptor's signaling link may go SILENT
 /// (no inbound socket.io event AND no successful `sync` ack) before the outer

@@ -1,5 +1,5 @@
 //! `tunlion freeze`, `tunlion unfreeze` and `tunlion remove`
-//! (docs/design-access.md sections 4, 5 and 13). All three need owner proof.
+//! (docs/design/access.md sections 4, 5 and 13). All three need owner proof.
 //!
 //! - **Freeze** is instant: the frozen device's sessions close everywhere and
 //!   nothing its keys sign counts. The screen offers to revoke the join keys

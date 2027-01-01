@@ -1,4 +1,4 @@
-//! The Touch ID helper process (docs/design-access.md section 4).
+//! The Touch ID helper process (docs/design/access.md section 4).
 //!
 //! The helper is `tunlion-touchid`, installed beside the tunlion binary by the
 //! same artifact. The CLI runs it from that directory only, never from `PATH`,

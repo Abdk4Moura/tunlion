@@ -1,5 +1,5 @@
 //! `tunlion history [device]`: what a device recorded about who used it
-//! (docs/design-access.md sections 6 and 13). Metadata only.
+//! (docs/design/access.md sections 6 and 13). Metadata only.
 //!
 //! Nothing is shown as fact before it is verified here: the entries are
 //! walked by their hash chain and checked against the head this device held

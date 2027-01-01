@@ -139,7 +139,7 @@ export function useTunlion() {
   const pageHiddenRef = useRef(false)
   const closedGenRef = useRef(null) // the generation our own pagehide closed
   const rejoinFreshRef = useRef(null) // rotate the generation and rejoin (set below)
-  // Resume stores, deliberately OUTLIVE individual PeerLinks (see docs/resilience.md):
+  // Resume stores, deliberately OUTLIVE individual PeerLinks (see docs/design/resilience-browser.md):
   const partialsRef = useRef(new Map()) // transferId -> { received, buffers, size, mime, name }
   const outgoingRef = useRef(new Map()) // transferId -> { file, name, size, mime, peerUid }
   const transferStatusRef = useRef(new Map()) // transferId -> latest status

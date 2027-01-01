@@ -203,7 +203,7 @@ Push-to-verdict from outside (`bench.py`): a one-line code change committed on a
 |---|---:|---:|---:|---:|
 | one line in `cli/src/main.rs` | 7 | 17.7 s | 16.4 s | 18.3 s |
 | one line in `crates/filament-peerloop/src/lib.rs` | 7 | 29.5 s | 24.5 s | 31.0 s |
-| one line in `docs/fast-test-loop.md` | 7 | 4.8 s | 3.5 s | 5.7 s |
+| one line in `docs/contributing/ci-fast-lane.md` | 7 | 4.8 s | 3.5 s | 5.7 s |
 
 Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a555a96b, 5 runs each, started right after `main` had moved: cli median 21.7 s (15.2 to 45.9), peerloop 28.2 s (26.4 to 78.5), docs 4.7 s (4.0 to 4.8). The slow runs are each runner's first job after the move, which rebuilds what changed on `main` since its last checkout; later runs match the table above.
 
