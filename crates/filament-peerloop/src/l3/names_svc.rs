@@ -527,7 +527,9 @@ impl NameService {
         let own = Entry {
             name,
             v6: filament_overlay::addr_from_pubkey(me),
-            v4: Some(filament_overlay::addr_v4_from_pubkey(me)),
+            // Its own services answer with its v6 address: a v4 alias is
+            // the v4 holder's to name (l3::v4_owner), not this zone's.
+            v4: None,
         };
         (Some(own), svcs)
     }
