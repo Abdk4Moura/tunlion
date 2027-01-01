@@ -36,7 +36,7 @@ const RULES: &[Rule] = &[
         allowed: &["Connect.kt", "DevicePage.kt", "AskMyPhone.kt", "Feedback.kt"],
     },
     Rule { needle: "chunked(4)", also: None, use_instead: "the key words the core gives (DeviceFacts), never formatted from a key here", allowed: &[] },
-    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint PhoneName.hint hands Core.suggest_device_name", allowed: &["PhoneName.kt"] },
+    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint PhoneName.hint hands Core.proposed_name and Core.default_device_name", allowed: &["PhoneName.kt"] },
     Rule { needle: "DEVICE_NAME", also: None, use_instead: "PhoneName.hint, the one choice of this phone's own word for itself", allowed: &["PhoneName.kt"] },
     Rule { needle: "devices.count {", also: None, use_instead: "Core.device_counts(), the one count behind \"N of M online\"", allowed: &[] },
     Rule { needle: "canAttemptSend", also: None, use_instead: "DeviceAccess.may_send from the core", allowed: &[] },
@@ -183,18 +183,25 @@ fn the_phone_makes_no_code_for_an_unattended_device() {
 }
 
 /// Every way this phone introduces itself (a code, a join key, an invitation)
-/// proposes a name through the adapter's one `proposedName`: the typed name,
-/// else the suggestion. A blank name left to the core becomes a key suffix
-/// (`device-557a`), which is what the owner saw on 2027-01-01.
+/// is a core call from the adapter alone, handing the core the typed name and
+/// PhoneName.hint: the core's `Core::proposed_name` chooses, so a blank never
+/// becomes a key suffix (`device-557a`, what the owner saw).
 #[test]
-fn every_join_proposes_the_phones_name() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/app/src/main/java/com/tunlion/android/NativeTunlionCore.kt");
-    let source = tunlion_source_scan::read(&root);
-    for call in ["session.redeemJoinCode(", "session.joinWithKey(", "session.joinInvitation("] {
-        let lines: Vec<&str> = source.lines().filter(|l| !is_comment(l) && l.contains(call)).collect();
-        assert!(!lines.is_empty(), "{call} not found in NativeTunlionCore.kt");
-        for l in lines {
-            assert!(l.contains("proposedName("), "{call} must propose proposedName(name): {}", l.trim());
+fn every_join_hands_the_core_the_phones_hint() {
+    let calls = ["session.redeemJoinCode(", "session.joinWithKey(", "session.joinInvitation("];
+    let mut seen = std::collections::BTreeMap::new();
+    for (rel, path) in tunlion_source_scan::workspace_files_with(&["android"], "kt") {
+        if rel.split('/').any(|c| c == "uniffi" || c == "build") {
+            continue;
+        }
+        let source = tunlion_source_scan::read(&path);
+        for l in source.lines().filter(|l| !is_comment(l)) {
+            for call in calls.iter().filter(|c| l.contains(*c)) {
+                assert!(rel.ends_with("/NativeTunlionCore.kt"), "{call} outside the adapter: {rel}: {}", l.trim());
+                assert!(l.contains("PhoneName.hint(context)"), "{call} must hand the core PhoneName.hint: {}", l.trim());
+                *seen.entry(*call).or_insert(0) += 1;
+            }
         }
     }
+    assert_eq!(seen.len(), calls.len(), "a join call is missing from the adapter: {seen:?}");
 }

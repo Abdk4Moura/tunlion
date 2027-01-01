@@ -749,12 +749,12 @@ mod win_ifaces {
 /// for untrusted_app), so polling them every scan only fills logcat; the phone
 /// sweeps from its interface addresses alone. Elsewhere there is no such file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkTables {
+enum LinkTables {
     ProcNet,
     Unavailable,
 }
 
-pub fn link_tables_for(os: &str) -> LinkTables {
+fn link_tables_for(os: &str) -> LinkTables {
     match os {
         "linux" => LinkTables::ProcNet,
         _ => LinkTables::Unavailable,
@@ -1703,9 +1703,6 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
 
-    /// The interface listing reads the OS on every platform: the loopback is
-    /// there, up, flagged loopback, with its address, and never marked as a
-    /// Public network (Windows reads that from the Network List Manager).
     /// Android never opens /proc/net/route or /proc/net/arp: SELinux denies an
     /// app both, and each denied read was logged every 5 s. Only Linux reads them.
     #[test]
@@ -1718,14 +1715,19 @@ mod tests {
             }
             assert_eq!(link_table("linux", path, |p| Some(p.to_string())).as_deref(), Some(path));
         }
-        // The one reader of each path is link_table's gate.
-        let source = include_str!("lan.rs");
-        let shipped = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
-        for needle in ["\"/proc/net/route\"", "\"/proc/net/arp\"", "read_to_string(PROC_NET", "File::open(PROC_NET"] {
-            let uses = shipped.lines().filter(|l| l.contains(needle)).count();
-            let want = usize::from(needle.starts_with('"'));
-            assert_eq!(uses, want, "{needle}");
+        // The one reader of the PROC_NET tables is link_table's gate: no other
+        // production line names a path constant or the literal paths.
+        let shipped = tunlion_source_scan::production(&tunlion_source_scan::source!("lan.rs"));
+        let reads: Vec<&str> = shipped
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(&["PROC_", "NET_"].concat()) || l.contains(&["/proc", "/net/"].concat()))
+            .collect();
+        assert_eq!(reads.len(), 4, "only the two consts and the two gated reads: {reads:#?}");
+        for l in reads {
+            assert!(l.contains("const ") || l.contains("read_link_table("), "ungated read: {}", l.trim());
         }
+    }
     }
 
     #[test]
@@ -1741,6 +1743,9 @@ mod tests {
         assert_eq!(neighbors_from(arp), vec!["192.168.1.1".parse::<IpAddr>().unwrap()]);
     }
 
+    /// The interface listing reads the OS on every platform: the loopback is
+    /// there, up, flagged loopback, with its address, and never marked as a
+    /// Public network (Windows reads that from the Network List Manager).
     #[cfg(any(unix, windows))]
     #[test]
     fn the_os_listing_has_the_loopback() {

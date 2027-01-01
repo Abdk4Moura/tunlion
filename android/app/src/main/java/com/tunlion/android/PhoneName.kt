@@ -5,8 +5,8 @@ import android.os.Build
 import android.provider.Settings
 
 /**
- * This phone's own word for itself: the one place the app chooses it. The core turns it into a
- * servable name (Core.suggest_device_name); the person may still type another, which always wins.
+ * This phone's own word for itself: the one place the app reads it. It is only the hint the core's
+ * Core.proposed_name and Core.default_device_name take; a name the person typed always wins there.
  */
 internal object PhoneName {
     /** The name the owner gave the phone (Settings > About phone > Device name) when set, else the model. */
@@ -14,7 +14,4 @@ internal object PhoneName {
 
     fun hint(context: Context): String =
         hint(Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME), Build.MODEL)
-
-    /** The name this phone proposes when it introduces itself: what the person typed, else [default]. */
-    suspend fun proposed(typed: String, default: suspend () -> String): String = typed.trim().ifEmpty { default() }
 }

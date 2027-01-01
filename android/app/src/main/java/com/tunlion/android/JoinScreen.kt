@@ -482,18 +482,21 @@ private fun Details(text: String) {
 }
 
 /**
- * The name field's start: the name this phone is known by, else the core's suggestion for it
- * (TunlionCore.suggestDeviceName). Filled once, only while the field is still blank, so a typed name wins.
+ * The name field's start: the name this phone is known by, else the core's default for it
+ * (TunlionCore.suggestDeviceName). Filled at most once per field, saved across recreation, and only
+ * while the field is still blank, so a typed or cleared name stays as the person left it.
  */
 @Composable
 internal fun rememberPhoneName(core: TunlionCore, known: String?): MutableState<String> {
     val name = rememberSaveable { mutableStateOf(known.orEmpty()) }
+    var filled by rememberSaveable { mutableStateOf(!known.isNullOrBlank()) }
     LaunchedEffect(Unit) {
-        if (name.value.isBlank()) {
-            // No suggestion leaves the field blank; the join still proposes the core's default.
+        if (!filled) {
+            // No default leaves the field blank; the core still proposes its default on join.
             val suggested = try { core.suggestDeviceName() } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { "" }
             if (name.value.isBlank()) name.value = suggested
+            filled = true
         }
     }
     return name
