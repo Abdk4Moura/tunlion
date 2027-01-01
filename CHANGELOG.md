@@ -13,18 +13,6 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
-- Builds say which versions they speak and read, and refuse by version.
-  The direct link protocol is one number (now 5: `filament-direct/5`), the
-  ALPN and the transport-offer's `"v"` are derived from it, and a device
-  whose offer states another version is refused in one sentence instead of
-  a silent failed handshake. The saved state carries its format (`format`
-  in the access store's local state); a build refuses state a newer one
-  wrote, by version. `tunlion --version` ends with
-  `tunlion-versions: state <oldest>-<newest> link <n>;`, and `tunlion
-  update` reads that stamp from the download and compares it with this
-  device's state before installing, instead of running the new build.
-  A new CI job runs two daemons of different builds (the PR head against the
-  last release and the previous commit) through pairing, exec and a send.
 ## [0.9.10] - 2027-01-01
 
 ### Set every device up again
@@ -317,9 +305,21 @@ release build failed and nothing was published under it.
   When a link falls back to the relay although the other device has a
   public address that never answered, the log and `tunlion reach` say that
   it may be blocking incoming UDP and which port to open there. The direct
-  link protocol is now `filament-direct/4` (its auth tags name both devices);
+  link protocol changed (its auth tags name both devices);
   a device on an older build links to it only through the relay until both
   are updated.
+- Builds say which versions they speak and read, and refuse by version.
+  The direct link protocol is one number (now 5: `filament-direct/5`), the
+  ALPN and the transport-offer's `"v"` are derived from it, and a device
+  whose offer states another version is refused in one sentence instead of
+  a silent failed handshake. The saved state carries its format (`format`
+  in the access store's local state); a build refuses state a newer one
+  wrote, by version. `tunlion --version` ends with
+  `tunlion-versions: state <oldest>-<newest> link <n>;`, and `tunlion
+  update` reads that stamp from the download and compares it with this
+  device's state before installing, instead of running the new build.
+  A new CI job runs two daemons of different builds (the PR head against the
+  last release and the previous commit) through pairing, exec and a send.
 
 ## [0.9.9] - 2026-12-27
 
