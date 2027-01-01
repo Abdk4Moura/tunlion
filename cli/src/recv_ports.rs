@@ -213,11 +213,8 @@ impl PtyBackend for CliPty {
         shell_argv(None, shell_user.as_deref()).0
     }
     fn user_drop_available(&self, shell_user: &Option<String>) -> bool {
-        // One source for the admission fact: `--shell-user` is set, this
-        // process is not root, and the platform can actually drop to it.
-        shell_user.is_some()
-            && shell_root_note().is_empty()
-            && shell_argv(None, shell_user.as_deref()).1
+        // Named for the opposite: the library refuses when this is true.
+        crate::shell_support::user_drop_unavailable(shell_user)
     }
     async fn evict_detached(
         &self,
