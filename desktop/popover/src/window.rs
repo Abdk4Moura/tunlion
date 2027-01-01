@@ -2239,6 +2239,10 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
             return;
         }
     };
+    // A person is at this window, and has already been asked here: the
+    // run's first stdin line says so, so an owner action with no unlock to
+    // reach signs for them with this device's owner key instead of queueing.
+    run.send_line(&format!("{}\n", wm::PERSON_HERE));
     // Touch ID chosen over the phone: the person's own choice goes to the run
     // on its stdin, so it withdraws its ask and goes on to Touch ID itself.
     // (A withdraw sent over the wire, `requests deny`, ends the run.)

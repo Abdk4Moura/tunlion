@@ -403,4 +403,9 @@ fn every_owner_action_reaches_the_person() {
     assert!(plain.is_empty(), "a Rules or Groups change runs as a plain command, not the owner proof run: {plain:?}");
     let runners = calls(&pages, &["super::start_proof("]);
     assert!(!runners.is_empty(), "the pages' changes run through the window's owner proof run");
+    // The run says its person is there, first: where no unlock reaches the
+    // owner, the one rule (`owner_way`) signs for them rather than queue.
+    let window = shipped(&["desktop/popover/src/window.rs"]);
+    assert!(!calls(&window, &["wm::PERSON_HERE))"]).is_empty(), "the owner proof run does not say its person is there");
+    assert_eq!(calls(&cli, &["fn owner_way("]).len(), 1, "one rule for how an unattended owner action reaches the owner");
 }

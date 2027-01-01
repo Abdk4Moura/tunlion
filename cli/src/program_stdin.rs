@@ -54,6 +54,8 @@ pub(crate) struct Heard {
     answers: Mutex<Option<mpsc::Receiver<bool>>>,
     /// Run once when the stdin ends (the process's: stop a waiting phone ask).
     on_close: fn(),
+    /// The first line was read, or the stdin ended ([`Heard::wait_first`]).
+    first: (Mutex<bool>, std::sync::Condvar),
 }
 
 impl Heard {
@@ -65,6 +67,7 @@ impl Heard {
             next_proof: AtomicBool::new(false),
             answers: Mutex::new(None),
             on_close,
+            first: (Mutex::new(false), std::sync::Condvar::new()),
         }
     }
 
@@ -79,7 +82,8 @@ impl Heard {
         std::thread::spawn(move || {
             for line in src.lines() {
                 let Ok(line) = line else { break };
-                match classify(&line) {
+                let said = classify(&line);
+                match said {
                     Line::PersonHere => self.person.store(true, SeqCst),
                     Line::Answer(yes) => {
                         let _ = tx.send(yes);
@@ -87,11 +91,33 @@ impl Heard {
                     Line::NextProof => self.next_proof.store(true, SeqCst),
                     Line::Other => {}
                 }
+                self.heard_first();
             }
             self.closed.store(true, SeqCst);
+            self.heard_first();
             (self.on_close)();
         });
         true
+    }
+
+    fn heard_first(&self) {
+        let (m, c) = &self.first;
+        *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        c.notify_all();
+    }
+
+    /// Wait until the program's first line was read, or its stdin ended: a
+    /// program that holds the pipe says first whether its person is there.
+    /// At once when nothing is being read (no held pipe).
+    pub(crate) fn wait_first(&self) {
+        if !self.reading() {
+            return;
+        }
+        let (m, c) = &self.first;
+        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+        while !*g {
+            g = c.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     /// The program is being read (a held pipe).
@@ -177,6 +203,23 @@ pub(crate) mod tests {
             assert!(std::time::Instant::now() < end, "never heard {what}");
             std::thread::yield_now();
         }
+    }
+
+    /// The first line is waited for: the person line the window writes
+    /// first is heard before the decision; an ended pipe ends the wait.
+    #[test]
+    fn the_first_line_is_waited_for() {
+        let (heard, feed) = fed();
+        let waited = std::thread::spawn(move || {
+            heard.wait_first();
+            heard.person_here()
+        });
+        feed.send(b"{\"person\":\"here\"}\n".to_vec()).unwrap();
+        assert!(waited.join().unwrap(), "the person line was heard before the wait ended");
+        let (closed, feed) = fed();
+        drop(feed);
+        closed.wait_first();
+        assert!(!closed.person_here());
     }
 
     #[test]

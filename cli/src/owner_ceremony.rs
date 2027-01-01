@@ -53,12 +53,47 @@ pub(crate) enum Outcome {
     Challenged,
 }
 
+/// How an unattended owner action (`--json`, no `--yes`) reaches the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerWay {
+    /// The owner unlock: the phone, then Touch ID, Windows Hello or the OS
+    /// password.
+    Unlock,
+    /// The person at the program that ran it (the desktop window, which
+    /// asked them) and this device's own owner key: signed here, as at a
+    /// terminal.
+    SignForProgram,
+    /// Nobody to reach: queued for `tunlion pending confirm`.
+    Queue,
+}
+
+/// THE rule for how an unattended owner action reaches the owner: the
+/// unlock where one is reachable; else, when the program that ran it has its
+/// person there ([`crate::pair_cmd::person_at_program`], the one
+/// `ask_channel` rule) and this device holds an owner key, signed for them;
+/// else the queue. On the primary device the window once queued End now
+/// ("Waiting for your primary device to confirm") with nothing to confirm
+/// it. Pure.
+pub(crate) fn owner_way(unlock_reachable: bool, person_at_program: bool, owner_key_here: bool) -> OwnerWay {
+    if unlock_reachable {
+        OwnerWay::Unlock
+    } else if person_at_program && owner_key_here {
+        OwnerWay::SignForProgram
+    } else {
+        OwnerWay::Queue
+    }
+}
+
 pub(crate) struct Ceremony {
     mode: Mode,
     /// The person already answered the consent question on the screen, so the
     /// signer does not ask again. False only where the screen has no question
     /// of its own and the signer's single prompt is the consent.
     consent_given: bool,
+    /// The person is at the program that ran this (the desktop window,
+    /// which asked them before it ran it): the screen is theirs, so nothing
+    /// is asked here.
+    by_program: bool,
 }
 
 impl Ceremony {
@@ -66,7 +101,7 @@ impl Ceremony {
     /// run with no --yes and no named proof unlocks the owner key (phone,
     /// then Touch ID / Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
-        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
+        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true, by_program: false })
     }
 
     /// [`Ceremony::begin_owner_unlock`] with the unlock settled for `objects`:
@@ -81,7 +116,15 @@ impl Ceremony {
             return self;
         }
         let reachable = !objects.is_empty() && objects.iter().all(|o| crate::owner_proof::unattended_unlock_reachable(config_dir, ps, me, o));
-        self.queue_without_unlock(reachable)
+        // Only where no unlock reaches the owner is the program asked whether
+        // its person is there (its first stdin line): the window says so
+        // before anything else.
+        let (person, key) = if reachable { (false, false) } else { (crate::pair_cmd::person_at_program(), crate::owner_proof::owner_key_here(config_dir, ps)) };
+        match owner_way(reachable, person, key) {
+            OwnerWay::Unlock => self,
+            OwnerWay::SignForProgram => Ceremony { mode: Mode::Sign, consent_given: true, by_program: true },
+            OwnerWay::Queue => self.queue_without_unlock(false),
+        }
     }
 
     /// [`Ceremony::begin_owner_unlock`]'s run, queued instead where the
@@ -98,12 +141,12 @@ impl Ceremony {
     /// A run whose person already said yes to this exact change (a code join's
     /// "Add it?"): the consent step is over, the signer will not ask again.
     pub(crate) fn consented() -> Ceremony {
-        Ceremony { mode: Mode::Sign, consent_given: true }
+        Ceremony { mode: Mode::Sign, consent_given: true, by_program: false }
     }
 
     /// A person is at the prompt: names may be asked for, the screen is shown.
     pub(crate) fn attended(&self) -> bool {
-        self.mode == Mode::Sign
+        self.mode == Mode::Sign && !self.by_program
     }
 
     /// Show the screen and take the choices; the answers come back in the
@@ -111,6 +154,7 @@ impl Ceremony {
     /// the defaults. A "no" to the consent is "cancelled".
     pub(crate) fn ask(&self, screen: &Screen) -> Result<Vec<bool>> {
         let mut answers = Vec::new();
+        // No person at a terminal, or one at the program that already asked.
         if !self.attended() {
             for e in &screen.entries {
                 if let Entry::Ask { default_yes, .. } = e {
@@ -233,7 +277,7 @@ pub(crate) async fn confirm_queue(
     let mut ps = op::open_initialized_store(config_dir, verifier.clone())?;
     let way = confirm_way(interactive, yes, auth)?;
     let attended = way == ConfirmWay::Attended;
-    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended };
+    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended, by_program: false };
     if attended {
         ui::say(&format!("Pending changes ({}):", plan.items.len()));
         for line in op::pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
@@ -345,6 +389,19 @@ pub(crate) fn sign_after_program_yes(
 mod tests {
     use super::*;
 
+    /// The primary device's window: a person there, an owner key here, no
+    /// unlock to reach (a file owner key on Linux) signs for them; a script
+    /// with nobody there queues; a reachable unlock (phone, Touch ID) is
+    /// taken first.
+    #[test]
+    fn an_owner_action_reaches_the_person_who_asked() {
+        assert_eq!(owner_way(false, true, true), OwnerWay::SignForProgram);
+        assert_eq!(owner_way(false, false, true), OwnerWay::Queue, "a script: nobody to ask");
+        assert_eq!(owner_way(false, true, false), OwnerWay::Queue, "no owner key here: the owner confirms elsewhere");
+        assert_eq!(owner_way(true, false, false), OwnerWay::Unlock);
+        assert_eq!(owner_way(true, true, true), OwnerWay::Unlock);
+    }
+
     #[test]
     fn the_consent_prompt_shows_its_default() {
         assert_eq!(prompt_with_choice("  Remove b now?", false), "  Remove b now? [y/N]: ");
@@ -355,7 +412,7 @@ mod tests {
     /// in order.
     #[test]
     fn an_unattended_run_answers_the_defaults_and_asks_nothing() {
-        let c = Ceremony { mode: Mode::Queue, consent_given: true };
+        let c = Ceremony { mode: Mode::Queue, consent_given: true, by_program: false };
         let screen = Screen {
             entries: vec![
                 Entry::Say("Remove b".into()),

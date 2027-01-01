@@ -29,10 +29,11 @@ case "$1" in
   requests) cat "$d/requests.json" ;;
   status) cat "$d/status.json" ;;
   grants)
-    # The owner unlock needs a person to reach: the window's owner proof run
-    # holds the CLI's stdin for them (a pipe). A plain run holds nothing, and
-    # the CLI can only queue it, as it did on the primary device.
-    if [ -p /dev/stdin ]; then echo '{"ok":true,"action":"revoke","summary":"s","hash":"h","signed_by":"owner proof"}'
+    # The owner action needs a person to reach: the window's owner proof run
+    # holds the CLI's stdin (a pipe) and says first that its person is there.
+    # A plain run holds nothing, and the CLI can only queue it, as it did on
+    # the primary device.
+    if [ -p /dev/stdin ] && read -r first && [ "$first" = '{"person":"here"}' ]; then echo '{"ok":true,"action":"revoke","summary":"s","hash":"h","signed_by":"owner proof"}'
     else echo '{"ok":false,"queued":true,"error":{"code":"queued","exit":17,"message":"queued"}}'; exit 17; fi ;;
   *) exit 2 ;;
 esac
