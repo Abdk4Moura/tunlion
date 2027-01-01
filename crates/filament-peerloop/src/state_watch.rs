@@ -205,6 +205,7 @@ mod imp {
 
 /// A file's identity as the polling watcher compares it: length and
 /// modification time, or none when it is gone.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 type Print = Option<(u64, Option<std::time::SystemTime>)>;
 
 /// One poll: the files whose identity differs from the last poll's. A file
@@ -213,6 +214,7 @@ type Print = Option<(u64, Option<std::time::SystemTime>)>;
 /// it in between. (The poller used to compare only files this process had
 /// itself changed, so a setting another process wrote, `tunlion set
 /// exit-node`, was never seen by the daemon on macOS.) Pure.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn poll_changes(seen: &mut HashMap<PathBuf, Print>, now: impl IntoIterator<Item = (PathBuf, Print)>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for (f, print) in now {
