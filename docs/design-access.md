@@ -1,9 +1,9 @@
 # Access: identity, grants and fleets
 
-Status: **agreed design, not yet built.** Settled with the owner on 2026-12-02,
+Status: **built.** The engine is `crates/tunlion-access`. Settled with the owner on 2026-12-02,
 including the review decisions that followed. It replaces the earlier
 "multiple primaries" design and the mechanisms listed in section 17. The rules
-are pinned in `CONTRACT.md` ("Access model (design for, not yet implemented)")
+are pinned in `CONTRACT.md` ("Access model")
 and in a Python reference model, `proofs/access_model.py`. The Rust engine
 must reproduce that model's decisions (`proofs/access_vectors.json`).
 
