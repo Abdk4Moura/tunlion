@@ -113,7 +113,9 @@ if [ "$rcR2j" = 4 ] && grep -q "needs your approval from a person at this device
    && ! grep -qi "recovery phrase to" "$WORK/R2j.out"; then
   ok "gateR2j: with --json and no Touch ID the remote off is refused (exit 4), no phrase prompt"
 else bad "gateR2j: rc=$rcR2j: $(tail -2 "$WORK/R2j.out" | tr '\n' ' ')"; fi
-# A served session is refused before anything is asked.
+# A served session is refused before anything is asked. The marker names a
+# server this config directory records (served_procs::ROOTS_DIR).
+mkdir -p "$WORK/charlie/served" && printf 'daemon 1 -1 -1\n' >"$WORK/charlie/served/1"
 TUNLION_REMOTE_SESSION=1 as_node charlie set lockdown off --device bravo --json >"$WORK/R2s.out" 2>&1 </dev/null; rcR2s=$?
 if [ "$rcR2s" = 4 ] && grep -q "never from a remote session" "$WORK/R2s.out"; then
   ok "gateR2s: from a served session the remote off is refused before any prompt"

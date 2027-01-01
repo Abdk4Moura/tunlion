@@ -67,7 +67,7 @@ const UNMARKED_SYNC_IO: &[(&str, usize)] = &[
     ("cli/src/main.rs", 3),
     ("cli/src/mount.rs", 8),
     ("cli/src/mount_winfsp.rs", 1),
-    ("cli/src/owner_proof.rs", 6),
+    ("cli/src/owner_proof.rs", 5),
     ("cli/src/phone_ask.rs", 2),
     ("cli/src/platform/control.rs", 2),
     ("cli/src/platform/fido.rs", 5),

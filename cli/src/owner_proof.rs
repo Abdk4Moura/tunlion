@@ -10,7 +10,6 @@
 //!   logged or printed in `--json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,8 +21,6 @@ use filament_peerloop::access_store::{
     HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, PersistentAccessStore, bridge_store, cred_id, device_id,
     effective_now, hash_id, is_owner_enrolled, now_utc_secs, parse_device_id, repair_store,
 };
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tunlion_access::{DeclState, Signer as AccessSigner};
@@ -374,9 +371,10 @@ fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
 
 /// Sign `object` with this Mac's Touch ID key, the prompt naming it
 /// ([`touch_reason`]).
-pub(crate) fn sign_object_named(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
+pub(crate) fn sign_object_named(config_dir: &Path, object: Object, verifier: &OwnerVerifier, consent: &crate::consent::Consent) -> Result<Signed> {
+    consent.require(crate::consent::Way::OsUnlock)?;
     let reason = touch_reason(&object);
-    crate::touchid::sign_object_for(config_dir, object, verifier, &reason)
+    crate::touchid::sign_object_for(config_dir, object, verifier, &reason, consent)
 }
 
 pub(crate) fn verifier_from_args(auth: &OwnerAuthArgs) -> Result<OwnerVerifier> {
@@ -911,7 +909,7 @@ pub(crate) fn access_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(ACCESS_DIR)
 }
 
-fn owner_device_key_path(config_dir: &Path) -> PathBuf {
+pub(crate) fn owner_device_key_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(OWNER_DEVICE_KEY_FILE)
 }
 
@@ -960,18 +958,9 @@ fn save_webauthn_counters(config_dir: &Path, counters: &BTreeMap<String, u32>) -
 /// A fresh owner-device key, in memory only: its PKCS#8 bytes and public key.
 /// Nothing is written until the credential naming it is in the store.
 fn new_owner_device_key() -> Result<(Zeroizing<Vec<u8>>, [u8; 32])> {
-    let rng = SystemRandom::new();
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| anyhow!("generate owner keypair"))?;
-    let pkcs8_bytes = Zeroizing::new(pkcs8.as_ref().to_vec());
-    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
-        .map_err(|_| anyhow!("parse generated owner key"))?;
-    let pub_bytes: [u8; 32] = kp
-        .public_key()
-        .as_ref()
-        .try_into()
-        .expect("Ed25519 public key is 32 bytes");
-    Ok((pkcs8_bytes, pub_bytes))
+    let (key, pkcs8) = crate::consent::new_file_key()?;
+    let pub_bytes: [u8; 32] = key.public().key.as_slice().try_into().expect("Ed25519 public key is 32 bytes");
+    Ok((pkcs8, pub_bytes))
 }
 
 fn write_owner_device_key_file(config_dir: &Path, pkcs8: &[u8]) -> Result<()> {
@@ -981,9 +970,9 @@ fn write_owner_device_key_file(config_dir: &Path, pkcs8: &[u8]) -> Result<()> {
 
 /// The owner-device key in its file and its public key, read once; `None`
 /// when there is no readable key.
-fn read_owner_device_key(config_dir: &Path) -> Option<(Ed25519KeyPair, [u8; 32])> {
-    let kp = load_owner_device_key(config_dir).ok()?;
-    let public: [u8; 32] = kp.public_key().as_ref().try_into().ok()?;
+fn read_owner_device_key(config_dir: &Path) -> Option<(crate::consent::OwnerKey, [u8; 32])> {
+    let kp = crate::consent::file_key_on_disk_blocking(config_dir).ok()?;
+    let public: [u8; 32] = kp.public().key.as_slice().try_into().ok()?;
     Some((kp, public))
 }
 
@@ -1001,8 +990,8 @@ pub(crate) fn offered_owner_device_key(
     config_dir: &Path,
     ps: &PersistentAccessStore,
     self_dev: Option<&DeviceKey>,
-) -> Option<Ed25519KeyPair> {
-    filament_peerloop::owner_authority::owner_device_signer_for(config_dir, ps, self_dev?)
+) -> Option<crate::consent::OwnerKey> {
+    crate::consent::file_key_here(config_dir, ps, self_dev)
 }
 
 /// The owner-device key the interactive prompt may offer: the one
@@ -1012,7 +1001,7 @@ fn interactive_offer(
     ps: &PersistentAccessStore,
     self_dev: Option<&DeviceKey>,
     allow_rank1: bool,
-) -> Option<Ed25519KeyPair> {
+) -> Option<crate::consent::OwnerKey> {
     if !allow_rank1 {
         return None;
     }
@@ -1326,27 +1315,20 @@ fn add_local_owner_device_key(
         }
     }
     let enrol_name = existing_enrolment_name(ps.store(), &target_dev).map_err(|msg| err(ExitKind::Denied, msg))?;
-    let (pkcs8, pub_bytes) = new_owner_device_key()?;
-    let obj = Object::CredAdd {
-        cred: Credential {
-            kind: CredKind::Device,
-            key: PublicKey::ed25519(pub_bytes),
-            label: label.to_string(),
-            held_on: Some(target_dev),
-        },
-    };
+    let (kp, pkcs8) = crate::consent::new_file_key()?;
+    let pub_bytes: [u8; 32] = kp.public().key.as_slice().try_into().expect("Ed25519 public key is 32 bytes");
+    let cred = Credential { kind: CredKind::Device, key: kp.public(), label: label.to_string(), held_on: Some(target_dev) };
+    let obj = Object::CredAdd { cred: cred.clone() };
     let signed = sign(&*ps, obj.clone())?;
     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     // The new key declares itself (KEYDECL): a key only other keys declared
     // does not count, unless the phrase declared it.
-    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner key"))?;
-    ps.insert_signed(&self_declaration(obj, &kp)).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    ps.insert_signed(&self_declaration(obj, &kp)?).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     // The device holding the new key is one of the owner's devices by this
     // credential: enrol it under the key with the name it already has, so its
     // membership does not depend on the older owner credential that signed its
     // earlier Enrol and promotion never renames it.
-    let enrol = Object::Enrol { device: target_dev, until: None, name: Some(enrol_name) };
-    let signed_enrol = Signed::sign(enrol, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec());
+    let signed_enrol = kp.enrol_holder(&cred, enrol_name).ok_or_else(|| anyhow!("the new owner key could not enrol its device"))?;
     ps.insert_signed(&signed_enrol).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
     let _ = tunlion_client::tell_daemon_access_changed(config_dir, tunlion_client::Confirm::DoNotWait);
@@ -1363,9 +1345,8 @@ fn add_local_owner_device_key(
 /// The key's own declaration: the same credential object, signed by the
 /// owner-device key it declares. A key declared only by other keys counts
 /// once it has declared itself (KEYDECL).
-fn self_declaration(obj: Object, kp: &Ed25519KeyPair) -> Signed {
-    let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-    Signed::sign(obj, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec())
+fn self_declaration(obj: Object, kp: &crate::consent::OwnerKey) -> Result<Signed> {
+    kp.declare_self(obj).ok_or_else(|| anyhow!("an owner key declares only its own credential"))
 }
 
 /// [`record_own_declaration`] for this device, at `up` (the daemon's path;
@@ -1384,16 +1365,6 @@ fn declare_own_key_as(config_dir: &Path, me: &DeviceKey) -> bool {
     }
     let Ok(mut ps) = open_initialized_store_only(config_dir, OwnerVerifier::tunlion()) else { return false };
     record_own_declaration(config_dir, &mut ps, me)
-}
-
-fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
-    let path = owner_device_key_path(config_dir);
-    let raw = Zeroizing::new(
-        std::fs::read(&path)
-            .with_context(|| format!("owner key not found at {}", path.display()))?,
-    );
-    Ed25519KeyPair::from_pkcs8(&raw)
-        .map_err(|_| anyhow!("corrupt owner key at {}", path.display()))
 }
 
 /// The only accepted `--phrase-file` value: `-`, standard input. A path
@@ -1420,22 +1391,6 @@ pub(crate) enum PhraseRead {
 
 pub(crate) fn phrase_read(stdin_is_terminal: bool) -> PhraseRead {
     if stdin_is_terminal { PhraseRead::HiddenLine } else { PhraseRead::ToEnd }
-}
-
-fn read_phrase_input(source: &str) -> Result<RecoveryPhrase> {
-    use std::io::IsTerminal;
-    phrase_source_stdin_only(source).map_err(|e| err(ExitKind::Usage, e))?;
-    let raw = match phrase_read(std::io::stdin().is_terminal()) {
-        PhraseRead::HiddenLine => Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?),
-        PhraseRead::ToEnd => {
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .context("read recovery phrase from stdin")?;
-            Zeroizing::new(s)
-        }
-    };
-    RecoveryPhrase::parse(&raw).map_err(|e| err(ExitKind::Usage, format!("{e}")))
 }
 
 fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
@@ -1492,7 +1447,7 @@ fn prompt_touchid(
     verifier: &OwnerVerifier,
     offered: bool,
     confirm: impl FnOnce() -> Result<bool>,
-    sign: impl FnOnce(&Path, Object, &OwnerVerifier) -> Result<Signed>,
+    sign: impl FnOnce(&Path, Object, &OwnerVerifier, &crate::consent::Consent) -> Result<Signed>,
 ) -> Result<Option<Signed>> {
     if !offered {
         return Ok(None);
@@ -1500,7 +1455,9 @@ fn prompt_touchid(
     if !confirm()? {
         return Ok(None);
     }
-    match sign(config_dir, object.clone(), verifier) {
+    // The touch itself is the person's consent: the OS asks at the signature.
+    let consent = crate::consent::os_unlock()?;
+    match sign(config_dir, object.clone(), verifier, &consent) {
         Ok(signed) => Ok(Some(signed)),
         Err(e) => {
             ui::say(&touchid_failure_line(&e));
@@ -1509,6 +1466,12 @@ fn prompt_touchid(
     }
 }
 
+/// `given`: the person already said yes to this exact change (a command's
+/// screen, `pending confirm`'s, a code join's "Add it?"), so a key held here
+/// signs without asking a second time (Touch ID still asks for the touch).
+/// After a hardware prompt that did not sign, the owner key's question comes
+/// back, defaulting to No. `None`: the signer's own prompt is the consent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_with_owner_auth(
     config_dir: &Path,
     ps: &PersistentAccessStore,
@@ -1517,6 +1480,7 @@ pub(crate) fn sign_with_owner_auth(
     allow_rank1: bool,
     allow_touchid: bool,
     verifier: &OwnerVerifier,
+    given: Option<crate::consent::Consent>,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
     sign_with_owner_auth_for(
@@ -1528,35 +1492,7 @@ pub(crate) fn sign_with_owner_auth(
         allow_rank1,
         allow_touchid,
         verifier,
-        false,
-    )
-}
-
-/// [`sign_with_owner_auth`] after the person already said yes to this exact
-/// change at the prompt (`pending confirm`'s screen): a key held here signs
-/// without asking a second time (Touch ID still asks for the touch). After a
-/// hardware prompt that did not sign, the owner key's question comes back,
-/// defaulting to No.
-pub(crate) fn sign_with_owner_auth_confirmed(
-    config_dir: &Path,
-    ps: &PersistentAccessStore,
-    object: Object,
-    auth: &OwnerAuthArgs,
-    allow_rank1: bool,
-    allow_touchid: bool,
-    verifier: &OwnerVerifier,
-) -> Result<(Signed, Option<(String, u32)>)> {
-    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-    sign_with_owner_auth_for(
-        config_dir,
-        ps,
-        self_dev.as_ref(),
-        object,
-        auth,
-        allow_rank1,
-        allow_touchid,
-        verifier,
-        true,
+        given,
     )
 }
 
@@ -1581,9 +1517,9 @@ pub(crate) fn sign_with_owner_auth_unattended(
     let phone_core = crate::phone_ask::core(config_dir);
     match unattended_way(config_dir, &*phone_core, ps, self_dev, &object, allow_touchid, verifier) {
         UnattendedWay::Phone(payload) => {
-            phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, &payload)
+            phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, &payload, &crate::consent::phone()?)
         }
-        UnattendedWay::TouchId => sign_object_named(config_dir, object, verifier)
+        UnattendedWay::TouchId => sign_object_named(config_dir, object, verifier, &crate::consent::os_unlock()?)
             .map(|signed| (signed, None))
             .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}"))),
         UnattendedWay::None => Err(err(ExitKind::Denied, OWNER_UNLOCK_NEEDED)),
@@ -1616,7 +1552,7 @@ pub(crate) fn unattended_way(
         phone_core,
         tunlion_objects::AskPayload::Object(Box::new(object.clone())),
         allow_touchid,
-        crate::phone_ask::served_marked(),
+        crate::consent::remote_session(),
         now_utc_secs(),
     ) {
         return UnattendedWay::Phone(payload);
@@ -1689,9 +1625,11 @@ fn sign_with_owner_auth_for(
     allow_rank1: bool,
     allow_touchid: bool,
     verifier: &OwnerVerifier,
-    confirmed: bool,
+    mut given: Option<crate::consent::Consent>,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     if let Some(ref assertion_path) = auth.assertion_file {
+        // The passkey asked its person when it made the assertion.
+        crate::consent::os_unlock()?.require(crate::consent::Way::OsUnlock)?;
         let raw = std::fs::read_to_string(assertion_path)
             .with_context(|| format!("read passkey assertion {}", assertion_path.display()))?;
         let input: WebAuthnAssertionInput = serde_json::from_str(&raw)
@@ -1729,19 +1667,17 @@ fn sign_with_owner_auth_for(
                 ),
             )
         })?;
-        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-        let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
-            kp.sign(m).as_ref().to_vec()
-        });
-        return Ok((signed, None));
+        // The person's yes on this run's screen, else the flag itself.
+        let consent = match given.take() {
+            Some(c) => c,
+            None => crate::consent::primary_device_flag(auth)?.ok_or_else(|| err(ExitKind::Denied, "refused: no consent; nothing was signed"))?,
+        };
+        return Ok((kp.sign(object, &consent)?, None));
     }
 
     if let Some(ref phrase_path) = auth.phrase_file {
-        let phrase = read_phrase_input(phrase_path)?;
-        let sk = phrase.signing_key();
-        let pk = sk.public_key();
-        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
-        return Ok((signed, None));
+        let (key, consent) = crate::consent::piped_phrase(phrase_path)?;
+        return Ok((key.sign(object, &consent)?, None));
     }
 
     // "Ask my phone" (design spec section 3): first in every owner-proof
@@ -1753,16 +1689,16 @@ fn sign_with_owner_auth_for(
         &*phone_core,
         tunlion_objects::AskPayload::Object(Box::new(object.clone())),
         allow_touchid,
-        crate::phone_ask::served_marked(),
+        crate::consent::remote_session(),
         now_utc_secs(),
     );
     if let Some(payload) = &phone {
         let json = crate::exit_codes::json_mode();
         if !json && interactive_allowed() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-            return phone_first_at_terminal(config_dir, ps, self_dev, object, allow_rank1, allow_touchid, verifier, &*phone_core, payload);
+            return phone_first_at_terminal(config_dir, ps, self_dev, object, allow_rank1, allow_touchid, verifier, &*phone_core, payload, &crate::consent::phone()?);
         }
         if json {
-            return phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, payload);
+            return phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, payload, &crate::consent::phone()?);
         }
         // A pipe: nobody can read the number, so no ask is sent (C8).
         return Err(crate::phone_ask::no_terminal_error());
@@ -1797,7 +1733,7 @@ fn sign_with_owner_auth_for(
                         &object,
                         verifier,
                         touchid.is_some(),
-                        || if confirmed { Ok(true) } else { confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true) },
+                        || if given.is_some() { Ok(true) } else { confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true) },
                         sign_object_named,
                     )? {
                         return Ok((signed, None));
@@ -1807,23 +1743,23 @@ fn sign_with_owner_auth_for(
                     hardware_declined = true;
                     let counters = load_webauthn_counters(config_dir)?;
                     let stored = |k: &str| counters.get(k).copied().unwrap_or(0);
-                    if let Some(signed) = crate::roaming::sign_offered(&roaming, &object, verifier, &stored)? {
+                    if let Some(signed) = crate::roaming::sign_offered(&roaming, &object, verifier, &stored, &crate::consent::os_unlock()?)? {
                         return Ok(signed);
                     }
                 }
                 PromptedSigner::OwnerDevice => {
                     let Some(kp) = owner_device.as_ref() else { continue };
-                    if !owner_key_signs_unasked(confirmed, hardware_declined) {
-                        let (question, default_yes) = owner_device_question(hardware_declined);
-                        if !confirm_yes_no(question, default_yes)? {
-                            continue;
+                    let consent = match given.take() {
+                        Some(c) if owner_key_signs_unasked(true, hardware_declined) => c,
+                        _ => {
+                            let (question, default_yes) = owner_device_question(hardware_declined);
+                            match crate::consent::at_terminal(question, default_yes)? {
+                                Some(c) => c,
+                                None => continue,
+                            }
                         }
-                    }
-                    let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-                    let signed = Signed::sign(object.clone(), PublicKey::ed25519(pub_bytes), |m| {
-                        kp.sign(m).as_ref().to_vec()
-                    });
-                    return Ok((signed, None));
+                    };
+                    return Ok((kp.sign(object.clone(), &consent)?, None));
                 }
                 PromptedSigner::Phrase => break,
             }
@@ -1837,15 +1773,8 @@ fn sign_with_owner_auth_for(
         if no_key_line_shown(&object, allow_rank1, touchid.is_some() || !roaming.is_empty() || owner_device.is_some(), &holders) {
             ui::say(&no_owner_key_here_line(&holders));
         }
-        let words = Zeroizing::new(
-            crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
-        );
-        let phrase = RecoveryPhrase::parse(&words)
-            .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-        let sk = phrase.signing_key();
-        let pk = sk.public_key();
-        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
-        return Ok((signed, None));
+        let (key, consent) = crate::consent::typed_phrase("  Enter 12-word recovery phrase: ")?;
+        return Ok((key.sign(object, &consent)?, None));
     }
 
     if allow_rank1 {
@@ -1874,8 +1803,10 @@ fn phone_first_at_terminal(
     verifier: &OwnerVerifier,
     core: &dyn crate::phone_ask::AskCore,
     payload: &tunlion_objects::AskPayload,
+    phone: &crate::consent::Consent,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     use crate::phone_ask::{Approval, Chosen, Way};
+    phone.require(crate::consent::Way::Phone)?;
     let touchid = if allow_touchid { offered_touchid_key(config_dir, ps, self_dev, verifier) } else { None };
     let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
     let mut others = Vec::new();
@@ -1887,8 +1818,10 @@ fn phone_first_at_terminal(
     }
     others.push(Way::Phrase);
     let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
-    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet, None)
-        .map_err(crate::phone_ask::stop_error)?;
+    // The row the person picks at this terminal is their consent.
+    let (chosen, picked) = crate::consent::terminal_pick(|| {
+        crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet, None).map_err(crate::phone_ask::stop_error)
+    })?;
     match chosen {
         Chosen::Phone(Approval::Object(signed)) => Ok((signed, None)),
         Chosen::Phone(Approval::LockdownOff { .. }) => {
@@ -1904,14 +1837,11 @@ fn phone_first_at_terminal(
         }
         Chosen::Way(Way::OwnerKey) => {
             let kp = owner_device.ok_or_else(|| err(ExitKind::Denied, "this device's owner key is not usable here"))?;
-            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-            Ok((Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec()), None))
+            Ok((kp.sign(object, &picked)?, None))
         }
         Chosen::Way(Way::Phrase | Way::Phone) => {
-            let words = Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?);
-            let phrase = RecoveryPhrase::parse(&words).map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-            let sk = phrase.signing_key();
-            Ok((Signed::sign(object, sk.public_key(), |m| sk.sign(m).to_vec()), None))
+            let (key, consent) = crate::consent::typed_phrase("  Enter 12-word recovery phrase: ")?;
+            Ok((key.sign(object, &consent)?, None))
         }
     }
 }
@@ -1953,8 +1883,10 @@ fn phone_first_unattended(
     verifier: &OwnerVerifier,
     core: &dyn crate::phone_ask::AskCore,
     payload: &tunlion_objects::AskPayload,
+    phone: &crate::consent::Consent,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     use crate::phone_ask::{Approval, Unattended};
+    phone.require(crate::consent::Way::Phone)?;
     let watch = crate::phone_ask::ParentWatch::start();
     let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
     let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
@@ -1975,7 +1907,7 @@ fn phone_first_unattended(
     // The next proof: this device's chip key, an OS prompt that asks a
     // person at every signature.
     if allow_touchid && offered_touchid_key(config_dir, ps, self_dev, verifier).is_some() {
-        return sign_object_named(config_dir, object, verifier)
+        return sign_object_named(config_dir, object, verifier, &crate::consent::os_unlock()?)
             .map(|signed| (signed, None))
             .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}")));
     }
@@ -2029,7 +1961,8 @@ fn record_own_declaration(config_dir: &Path, ps: &mut PersistentAccessStore, sel
     let Some(obj) = own_declaration_due(ps.store(), ps.local_state(), self_dev, &key_pub, now_utc_secs()) else {
         return false;
     };
-    let new = matches!(ps.insert_signed(&self_declaration(obj, &kp)), Ok(Inserted::New(_)));
+    let Ok(declaration) = self_declaration(obj, &kp) else { return false };
+    let new = matches!(ps.insert_signed(&declaration), Ok(Inserted::New(_)));
     if new {
         // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
         let _ = tunlion_client::tell_daemon_access_changed(config_dir, tunlion_client::Confirm::DoNotWait);
@@ -2154,14 +2087,7 @@ pub(crate) fn print_or_json_challenge(
 
 // ---- Command Entry Points ---------------------------------------------------
 
-fn record_signed_object(
-    ps: &mut PersistentAccessStore,
-    signer_pk: &PublicKey,
-    sign: impl FnOnce(&[u8]) -> Vec<u8>,
-    obj: Object,
-    inserted_count: &mut usize,
-) -> Result<()> {
-    let s = Signed::sign(obj, signer_pk.clone(), sign);
+fn record_signed_object(ps: &mut PersistentAccessStore, s: Signed, inserted_count: &mut usize) -> Result<()> {
     if matches!(ps.insert_signed(&s)?, Inserted::New(_)) {
         *inserted_count += 1;
         // Written here, not by the daemon: tell it (cli/tests/access_sync_guard.rs).
@@ -2298,10 +2224,10 @@ pub(crate) fn share_port_in_store(
     let target = Target::Service(self_dev, svc.clone());
     let (live, revoked) = live_share_grants(ps, &self_dev, &target);
     let mut n = 0usize;
-    record_signed_object(ps, &self_pk, &sign_device, Object::Publish { service: svc, port }, &mut n)?;
+    record_signed_object(ps, Signed::sign(Object::Publish { service: svc, port }, self_pk.clone(), &sign_device), &mut n)?;
     for (h, g) in &live {
         if !grantees.contains(&g.from) {
-            record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
+            record_signed_object(ps, Signed::sign(Object::Revoke { grant: *h }, self_pk.clone(), &sign_device), &mut n)?;
         }
     }
     for who in grantees {
@@ -2337,7 +2263,7 @@ pub(crate) fn share_port_in_store(
             grant.until = Some(end);
             end += 1;
         }
-        record_signed_object(ps, &self_pk, &sign_device, Object::Grant(grant), &mut n)?;
+        record_signed_object(ps, Signed::sign(Object::Grant(grant), self_pk.clone(), &sign_device), &mut n)?;
     }
     Ok(n)
 }
@@ -2357,7 +2283,7 @@ pub(crate) fn unshare_port_in_store(
     let (live, _) = live_share_grants(ps, &self_dev, &target);
     let mut n = 0usize;
     for (h, _) in &live {
-        record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
+        record_signed_object(ps, Signed::sign(Object::Revoke { grant: *h }, self_pk.clone(), &sign_device), &mut n)?;
     }
     Ok(n)
 }
@@ -2545,7 +2471,7 @@ impl SetupChip for MacChip<'_> {
         crate::touchid::create_key(self.0)
     }
     fn sign(&mut self, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
-        sign_object_named(self.0, object, verifier)
+        sign_object_named(self.0, object, verifier, &crate::consent::os_unlock()?)
     }
 }
 
@@ -2576,8 +2502,7 @@ pub(crate) const TOUCHID_LABEL: &str = "Touch ID";
 /// key's own. The same two objects `owner add --passkey` records.
 fn record_touchid_key(
     ps: &mut PersistentAccessStore,
-    genesis_pk: &PublicKey,
-    sign_phrase: &dyn Fn(&[u8]) -> Vec<u8>,
+    sign_owner: &dyn Fn(Object) -> Result<Signed>,
     self_dev: DeviceKey,
     chip: &mut dyn SetupChip,
     verifier: &OwnerVerifier,
@@ -2592,7 +2517,7 @@ fn record_touchid_key(
     if declaration.signer != key || declaration.object != obj {
         bail!("the Touch ID key signed something other than its own declaration; nothing was recorded");
     }
-    record_signed_object(ps, genesis_pk, sign_phrase, obj, inserted_count)?;
+    record_signed_object(ps, sign_owner(obj)?, inserted_count)?;
     if matches!(ps.insert_signed(&declaration)?, Inserted::New(_)) {
         *inserted_count += 1;
     }
@@ -2605,8 +2530,7 @@ fn record_touchid_key(
 fn record_setup_keys(
     config_dir: &Path,
     ps: &mut PersistentAccessStore,
-    genesis_pk: &PublicKey,
-    sign_phrase: &dyn Fn(&[u8]) -> Vec<u8>,
+    sign_owner: &dyn Fn(Object) -> Result<Signed>,
     self_dev: DeviceKey,
     keys: &SetupKeys,
     resumed: bool,
@@ -2628,7 +2552,7 @@ fn record_setup_keys(
                 if say {
                     ui::say("  Creating this Mac's Touch ID key: touch the sensor once. The recovery phrase approves it; there is nothing to type.");
                 }
-                match record_touchid_key(ps, genesis_pk, sign_phrase, self_dev, chip, verifier, inserted_count) {
+                match record_touchid_key(ps, sign_owner, self_dev, chip, verifier, inserted_count) {
                     Ok(public) => out.touchid = Some(public),
                     // Never a weaker key instead: setup finishes and says how
                     // to add it.
@@ -2637,13 +2561,13 @@ fn record_setup_keys(
             }
             SetupKey::OwnerKeyFile => {
                 let kp = if resumed && owner_device_key_path(config_dir).exists() {
-                    load_owner_device_key(config_dir)?
+                    crate::consent::file_key_on_disk_blocking(config_dir)?
                 } else {
                     let (pkcs8, _) = new_owner_device_key()?;
                     write_owner_device_key_file(config_dir, &pkcs8)?;
-                    load_owner_device_key(config_dir)?
+                    crate::consent::file_key_on_disk_blocking(config_dir)?
                 };
-                let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+                let pub_bytes: [u8; 32] = kp.public().key.as_slice().try_into().expect("Ed25519 pubkey 32B");
                 let obj = Object::CredAdd {
                     cred: Credential {
                         kind: CredKind::Device,
@@ -2652,8 +2576,8 @@ fn record_setup_keys(
                         held_on: Some(self_dev),
                     },
                 };
-                record_signed_object(ps, genesis_pk, sign_phrase, obj.clone(), inserted_count)?;
-                if matches!(ps.insert_signed(&self_declaration(obj, &kp))?, Inserted::New(_)) {
+                record_signed_object(ps, sign_owner(obj.clone())?, inserted_count)?;
+                if matches!(ps.insert_signed(&self_declaration(obj, &kp)?)?, Inserted::New(_)) {
                     *inserted_count += 1;
                 }
                 out.owner_device = Some(pub_bytes);
@@ -2662,16 +2586,14 @@ fn record_setup_keys(
                 let Some((pk_bytes, ref label)) = given_passkey else { continue };
                 record_signed_object(
                     ps,
-                    genesis_pk,
-                    sign_phrase,
-                    Object::CredAdd {
+                    sign_owner(Object::CredAdd {
                         cred: Credential {
                             kind: CredKind::Passkey,
                             key: PublicKey { alg: Alg::P256, key: pk_bytes.to_vec() },
                             label: label.clone(),
                             held_on: None,
                         },
-                    },
+                    })?,
                     inserted_count,
                 )?;
                 out.passkey = Some(pk_bytes);
@@ -2724,6 +2646,7 @@ pub(crate) async fn setup_cmd(
     yes: bool,
 ) -> Result<()> {
     let config_dir = crate::settings::config_dir();
+    crate::consent::refuse_remote()?;
     if window_secs == 0 {
         bail_usage!("--window-secs must be greater than zero");
     }
@@ -2827,7 +2750,7 @@ pub(crate) async fn setup_cmd(
 
     let (phrase, generated) = if resumed {
         let p = match phrase_file {
-            Some(ref path) => read_phrase_input(path)?,
+            Some(ref path) => crate::consent::read_phrase_input(path)?,
             None => {
                 let words = Zeroizing::new(crate::prompt_secret(
                     "  Resuming incomplete setup; enter your 12-word recovery phrase: ",
@@ -2836,7 +2759,7 @@ pub(crate) async fn setup_cmd(
                     .map_err(|e| err(ExitKind::Usage, format!("{e}")))?
             }
         };
-        let got_root = owner_fingerprint(&p.signing_key().public_key());
+        let got_root = owner_fingerprint(&crate::consent::phrase_public(&p));
         if Some(got_root) != existing_root {
             return Err(err(
                 ExitKind::Denied,
@@ -2846,7 +2769,7 @@ pub(crate) async fn setup_cmd(
         (p, false)
     } else {
         match phrase_file {
-            Some(ref p) => (read_phrase_input(p)?, false),
+            Some(ref p) => (crate::consent::read_phrase_input(p)?, false),
             None => (
                 RecoveryPhrase::generate().map_err(|e| anyhow!("generate recovery phrase: {e}"))?,
                 true,
@@ -2894,19 +2817,20 @@ pub(crate) async fn setup_cmd(
     let overlay_id = crate::overlay::load_identity()
         .context("load or create local overlay device key")?;
     let self_dev = overlay_id.pubkey().as_ref().try_into().unwrap();
-    let sk = phrase.signing_key();
-    let genesis_pk = sk.public_key();
+    // The phrase in hand is setup's consent: every object below is signed
+    // with it, through the one signer.
+    let (phrase_key, phrase_consent) = crate::consent::phrase_in_hand(&phrase)?;
+    let genesis_pk = phrase_key.public();
     let root = owner_fingerprint(&genesis_pk);
     ps.set_root_cas(root)?;
 
     let mut inserted_count = 0usize;
-    let sign_phrase_fn = |m: &[u8]| sk.sign(m).to_vec();
+    let sign_phrase_fn = |o: Object| phrase_key.sign(o, &phrase_consent);
 
     if !resumed {
         record_signed_object(
             &mut ps,
-            &genesis_pk,
-            sign_phrase_fn,
+            sign_phrase_fn(
             Object::Genesis {
                 cred: Credential {
                     kind: CredKind::Phrase,
@@ -2914,22 +2838,20 @@ pub(crate) async fn setup_cmd(
                     label: "recovery-phrase".to_string(),
                     held_on: None,
                 },
-            },
+            })?,
             &mut inserted_count,
         )?;
     }
     record_signed_object(
         &mut ps,
-        &genesis_pk,
-        sign_phrase_fn,
-        Object::Mesh { window: window_secs, until: None },
+        sign_phrase_fn(
+        Object::Mesh { window: window_secs, until: None })?,
         &mut inserted_count,
     )?;
     record_signed_object(
         &mut ps,
-        &genesis_pk,
-        sign_phrase_fn,
-        crate::device_names::enrol_named_among(&mut Default::default(), self_dev, None, &crate::display_name()),
+        sign_phrase_fn(
+        crate::device_names::enrol_named_among(&mut Default::default(), self_dev, None, &crate::display_name()))?,
         &mut inserted_count,
     )?;
 
@@ -2943,15 +2865,14 @@ pub(crate) async fn setup_cmd(
         });
         record_signed_object(
             &mut ps,
-            &genesis_pk,
-            sign_phrase_fn,
+            sign_phrase_fn(
             Object::Grant(Grant { accounts: None,
                 intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(v),
                 target: Target::All,
                 until: None,
-            }),
+            }))?,
             &mut inserted_count,
         )?;
     }
@@ -2959,7 +2880,6 @@ pub(crate) async fn setup_cmd(
     let recorded = record_setup_keys(
         &config_dir,
         &mut ps,
-        &genesis_pk,
         &sign_phrase_fn,
         self_dev,
         &keys,
@@ -3154,10 +3074,10 @@ async fn add_touchid_key_cmd(
     // KEYDECL: the key's own declaration, signed by the key with one Touch ID
     // touch, made before the approval is asked for so a refused prompt records
     // nothing. Its adder names this device and the same rank, so it counts.
-    let declaration = sign_object_named(config_dir, obj.clone(), verifier)?;
+    let declaration = sign_object_named(config_dir, obj.clone(), verifier, &crate::consent::os_unlock()?)?;
     // Approved by a passkey (a security key, the phone, an assertion) or the
     // phrase; never the owner key in a file (`tunlion_access::may_add`).
-    let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: true }, verifier)?;
+    let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { given: None, owner_key: false, touchid: true }, verifier)?;
     require_may_add(ps, &signed, CredKind::Passkey)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     ps.insert_signed(&declaration).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -3413,7 +3333,7 @@ pub(crate) async fn owner_cmd(
                 },
             };
             foreign_add_needs_phrase(&auth, &key_hex)?;
-            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)?;
+            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { given: None, owner_key: false, touchid: false }, &verifier)?;
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
@@ -3457,7 +3377,7 @@ pub(crate) async fn owner_cmd(
                 Some(ref pk_hex) => {
                     let (signed, pub_bytes) =
                         add_remote_owner_device_key(&mut ps, &label, target_dev, pk_hex, &auth, |ps, obj| {
-                            crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)
+                            crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { given: None, owner_key: false, touchid: false }, &verifier)
                         })?;
                     (signed, pub_bytes, Ok(()))
                 }
@@ -3466,7 +3386,7 @@ pub(crate) async fn owner_cmd(
                         bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
                     }
                     let added = add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
-                        crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)
+                        crate::owner_ceremony::sign_blocking(&config_dir, ps, obj, &auth, crate::owner_ceremony::Proof { given: None, owner_key: true, touchid: true }, &verifier)
                     })?;
                     (added.signed, added.public, added.key_file)
                 }
@@ -3575,7 +3495,7 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, &verifier)?;
+            let (signed, counter_upd) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, obj, &auth, crate::owner_ceremony::Proof { given: None, owner_key: false, touchid: false }, &verifier)?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             check_cred_removal_allowed(
@@ -3853,6 +3773,7 @@ pub(crate) async fn pending_cmd(
             Ok(())
         }
         PendingAction::Confirm { name, auth, review } => {
+            crate::consent::refuse_remote()?;
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
                 bail_usage!("no pending changes to confirm");
@@ -3955,6 +3876,8 @@ pub(crate) use tests::{gen_p256, sign_webauthn_assertion};
 mod tests {
     use tunlion_access::Engine;
     use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     /// `owner remove` takes a credential by its label, a unique prefix of its
     /// key, or its full key; an ambiguous label or prefix is refused with the
@@ -4580,7 +4503,7 @@ mod tests {
             let e = phrase_source_stdin_only(p).expect_err("a path must be refused");
             assert!(e.contains("--phrase-file -"), "{e}");
         }
-        let e = read_phrase_input("/nonexistent/phrase.txt").err().expect("path refused");
+        let e = crate::consent::read_phrase_input("/nonexistent/phrase.txt").err().expect("path refused");
         assert!(e.to_string().contains("standard input"), "{e}");
     }
 
@@ -4880,7 +4803,7 @@ mod tests {
         let z = Object::CredAdd {
             cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) },
         };
-        ps.insert_signed(&Signed::sign(z, PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&first_kp.sign(z, &crate::consent::test_support::consent(crate::consent::Way::Terminal)).unwrap()).unwrap();
         let added = keys_added_by(ps.store(), &PublicKey::ed25519(first));
         assert_eq!(added, vec![AddedKey { key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) }]);
         // freezes by the key, or by a key that counts only through it, lift with it
@@ -4913,7 +4836,7 @@ mod tests {
         let w = Object::CredAdd {
             cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(w_pub), label: "w".into(), held_on: Some(dev2) },
         };
-        ps.insert_signed(&Signed::sign(w.clone(), PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&first_kp.sign(w.clone(), &crate::consent::test_support::consent(crate::consent::Way::Terminal)).unwrap()).unwrap();
         ps.insert_signed(&sign_phrase(&phrase, w)).unwrap();
         ps.insert_signed(&Signed::sign(Object::Freeze { device: w_frozen }, PublicKey::ed25519(w_pub), |m| {
             w_kp.sign(m).as_ref().to_vec()
@@ -5000,7 +4923,7 @@ mod tests {
         assert_eq!(added.signed.0.signer, phrase.signing_key().public_key());
         assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(added.public)]);
         let offered = offered_owner_device_key(&dir.0, &ps, Some(&dev)).expect("live key offered");
-        assert_eq!(offered.public_key().as_ref(), &added.public[..]);
+        assert_eq!(offered.public().key.as_slice(), &added.public[..]);
         // Held on another device, the same file is not offered here.
         let (_kp, other) = gen_ed();
         assert!(offered_owner_device_key(&dir.0, &ps, Some(&other)).is_none());
@@ -5037,7 +4960,7 @@ mod tests {
         let (_kp, dev2) = gen_ed();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev2, until: None, name: Some("desk".into()) })).unwrap();
         let added = add_local_owner_device_key(&dir2.0, &mut ps, "desk", dev2, |_ps, obj| {
-            Ok((Signed::sign(obj, PublicKey::ed25519(first_pub), |m| first_kp.sign(m).as_ref().to_vec()), None))
+            Ok((first_kp.sign(obj, &crate::consent::test_support::consent(crate::consent::Way::Terminal))?, None))
         })
         .unwrap();
         added.key_file.unwrap();
@@ -5067,10 +4990,7 @@ mod tests {
             held_on: Some(dev2),
         };
         // as recorded before: the adder's declaration only
-        ps.insert_signed(&Signed::sign(Object::CredAdd { cred: cred.clone() }, PublicKey::ed25519(first_pub), |m| {
-            first_kp.sign(m).as_ref().to_vec()
-        }))
-        .unwrap();
+        ps.insert_signed(&first_kp.sign(Object::CredAdd { cred: cred.clone() }, &crate::consent::test_support::consent(crate::consent::Way::Terminal)).unwrap()).unwrap();
         let state = |ps: &PersistentAccessStore| {
             let creds = collect_credentials(ps.store(), Some(&dev2), ps.local_state(), now_utc_secs());
             let c = creds.into_iter().find(|c| c.key == PublicKey::ed25519(new_pub)).expect("listed");
@@ -5080,7 +5000,7 @@ mod tests {
         assert!(own_declaration_due(ps.store(), ps.local_state(), &dev, &new_pub, now_utc_secs()).is_none());
         let obj = own_declaration_due(ps.store(), ps.local_state(), &dev2, &new_pub, now_utc_secs()).expect("due");
         assert_eq!(obj, Object::CredAdd { cred });
-        ps.insert_signed(&self_declaration(obj, &new_kp)).unwrap();
+        ps.insert_signed(&Signed::sign(obj, PublicKey::ed25519(new_pub), |m| new_kp.sign(m).as_ref().to_vec())).unwrap();
         assert_eq!(state(&ps), (true, "live"));
         assert!(own_declaration_due(ps.store(), ps.local_state(), &dev2, &new_pub, now_utc_secs()).is_none());
     }
@@ -5111,7 +5031,7 @@ mod tests {
             let mut signed_anything = false;
             let e = add_remote_owner_device_key(&mut ps, "desk", dev2, &pk_hex, &auth, |ps, obj| {
                 signed_anything = true;
-                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, false, &verifier, false)
+                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, false, &verifier, None)
             })
             .unwrap_err();
             assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
@@ -5424,7 +5344,7 @@ mod tests {
         let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
         let obj = || Object::Enrol { device: [9; 32], until: None, name: None };
         let sign = |ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>| {
-            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion(), false)
+            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion(), None)
         };
         // An unrecorded key file is not used.
         let (pkcs8, _) = new_owner_device_key().unwrap();
@@ -5450,7 +5370,7 @@ mod tests {
         std::fs::remove_file(owner_device_key_path(&dir.0)).unwrap();
         let public = add_with_phrase(&dir, &mut ps, &phrase, dev);
         let kp = interactive_offer(&dir.0, &ps, Some(&dev), true).expect("live key offered");
-        assert_eq!(kp.public_key().as_ref(), &public[..]);
+        assert_eq!(kp.public().key.as_slice(), &public[..]);
         assert!(interactive_offer(&dir.0, &ps, Some(&dev), false).is_none(), "offered where rank 1 may not sign");
     }
 
@@ -5568,7 +5488,7 @@ mod tests {
         let public = chip.public;
         let plan = setup_keys(Ok(()), true, true, false);
         let mut n = 0;
-        let rec = record_setup_keys(&dir.0, &mut ps, &genesis, &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
+        let rec = record_setup_keys(&dir.0, &mut ps, &|o| Ok(Signed::sign(o, genesis.clone(), &sign)), dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
             .unwrap();
         assert_eq!(rec.touchid, Some(public), "{rec:?}");
         assert!(rec.owner_device.is_none() && rec.touchid_failed.is_none(), "{rec:?}");
@@ -5604,7 +5524,7 @@ mod tests {
         let before = ps.store().len();
         let mut chip = SoftChip::new(true);
         let mut n = 0;
-        let rec = record_setup_keys(&dir.0, &mut ps, &sk.public_key(), &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
+        let rec = record_setup_keys(&dir.0, &mut ps, &|o| Ok(Signed::sign(o, sk.public_key(), &sign)), dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
             .unwrap();
         assert!(rec.touchid.is_none() && rec.owner_device.is_none(), "{rec:?}");
         assert!(rec.touchid_failed.as_deref().is_some_and(|w| w.contains("cancel")), "{rec:?}");
@@ -5627,7 +5547,7 @@ mod tests {
         let mut chip = SoftChip::new(false);
         let plan = setup_keys(Err(crate::touchid::Unready::NoHelperInBuild), true, true, false);
         let mut n = 0;
-        let rec = record_setup_keys(&dir.0, &mut ps, &sk.public_key(), &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
+        let rec = record_setup_keys(&dir.0, &mut ps, &|o| Ok(Signed::sign(o, sk.public_key(), &sign)), dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
             .unwrap();
         assert_eq!(chip.touches, 0);
         let file = rec.owner_device.expect("the file key");
@@ -5745,7 +5665,7 @@ mod tests {
             true,
             true,
             &OwnerVerifier::tunlion(),
-            false,
+            None,
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("owner proof required in non-interactive mode"), "{e}");
@@ -5805,7 +5725,7 @@ mod tests {
                 asked = true;
                 Ok(true)
             },
-            |_, o, v| crate::touchid::signed_object_with(&public, o, v, &mut sign),
+            |_, o, v, _c| crate::touchid::signed_object_with(&public, o, v, &mut sign),
         )
         .unwrap()
         .expect("a confirmed Touch ID prompt signs");
@@ -5821,7 +5741,7 @@ mod tests {
             &verifier,
             true,
             || Ok(false),
-            |_, _, _| {
+            |_, _, _, _| {
                 called = true;
                 panic!("a declined prompt signed")
             },
@@ -5840,7 +5760,7 @@ mod tests {
                 prompted = true;
                 Ok(true)
             },
-            |_, _, _| panic!("a phrase-only operation signed with Touch ID"),
+            |_, _, _, _| panic!("a phrase-only operation signed with Touch ID"),
         )
         .unwrap();
         assert!(phrase_only.is_none() && !prompted);
@@ -5853,7 +5773,7 @@ mod tests {
             &verifier,
             true,
             || Ok(true),
-            |_, _, _| Err(anyhow::anyhow!("cancelled, nothing signed")),
+            |_, _, _, _| Err(anyhow::anyhow!("cancelled, nothing signed")),
         )
         .unwrap();
         assert!(failed.is_none());

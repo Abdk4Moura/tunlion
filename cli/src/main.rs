@@ -20,6 +20,7 @@
 mod build_profile;
 mod doc_commands;
 mod codeentry;
+mod consent;
 mod owner_ceremony;
 mod keys;
 mod version_order;
@@ -2017,6 +2018,10 @@ fn main_inner() -> std::process::ExitCode {
     // The owner's authority here counts this Mac's Touch ID key only while
     // this program can sign with it (the helper it pins, ready).
     filament_peerloop::owner_authority::register_passkey_signer(crate::owner_proof::touchid_signs);
+    // Every session this process serves (the daemon's shells and execs, a
+    // foreground `pair`'s temporary access) is recorded where the CLI reads
+    // it: an owner action is never taken inside one (`consent::remote_session`).
+    filament_peerloop::served_procs::record_roots_in(crate::consent::served_dir);
     // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();

@@ -412,6 +412,9 @@ fn t8_a_served_session_never_asks_the_phone() {
     let s = o.script(serde_json::json!([[{"at_poll": 1, "kind": "accepted"}]]));
     let mut args = KC.to_vec();
     args.push("--json");
+    // The serving daemon's record (served_procs::ROOTS_DIR): the marker names it.
+    std::fs::create_dir_all(o.cfg().join("served")).unwrap();
+    std::fs::write(o.cfg().join("served").join("1"), "daemon 1 -1 -1\n").unwrap();
     let out = o.command(&args, &s).env("TUNLION_REMOTE_SESSION", "1").stdin(Stdio::null()).output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());

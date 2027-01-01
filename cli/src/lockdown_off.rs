@@ -193,14 +193,8 @@ fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str, at_termina
     dispatch_approval(
         at_terminal,
         touch_id_here(dir),
-        || crate::touchid::sign_bytes(dir, message, &what, &verifier),
-        || {
-            let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
-            let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
-                .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-            let sk = phrase.signing_key();
-            Ok((sk.public_key(), sk.sign(message).to_vec()))
-        },
+        || crate::touchid::sign_bytes(dir, message, &what, &verifier, &crate::consent::os_unlock()?),
+        || phrase_approval(message, &what),
     )
 }
 
@@ -228,11 +222,8 @@ pub(crate) fn dispatch_approval<T>(
 }
 
 fn phrase_approval(message: &[u8], what: &str) -> Result<(PublicKey, Vec<u8>)> {
-    let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
-    let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
-        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-    let sk = phrase.signing_key();
-    Ok((sk.public_key(), sk.sign(message).to_vec()))
+    let (key, consent) = crate::consent::typed_phrase(&format!("  Recovery phrase to {what}: "))?;
+    key.sign_bytes(message, &consent)
 }
 
 /// Whether this Mac's Touch ID owner key signs here (the owner's one
@@ -279,18 +270,11 @@ pub(crate) fn prompt_name(device: &str) -> Option<&str> {
 }
 
 /// A served shell or exec never turns lockdown off, nor raises the prompt
-/// that would: refused before anything is asked.
-///
-/// An accident guard, not a boundary: it reads the served-session marker,
-/// which a process can drop (`env -u`, a `setsid` orphan). The boundary is
-/// the person's finger at every signature, and the prompt naming the action.
+/// that would: refused before anything is asked. Served is the one rule,
+/// `consent::remote_session` (the served tree or the serving daemon's
+/// marker), so dropping the marker does not leave it.
 fn refuse_served() -> Result<()> {
-    served_refusal(served_marked(), crate::settings::LOCKDOWN_REMOTE_OFF)
-}
-
-/// This process carries the served-session marker.
-pub(crate) fn served_marked() -> bool {
-    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
+    served_refusal(crate::consent::remote_session(), crate::settings::LOCKDOWN_REMOTE_OFF)
 }
 
 /// The refusal `why` for a process a served session started (`marked`).
@@ -315,7 +299,7 @@ fn done_json(device: Option<&str>) -> Value {
 /// Whether one of the owner's phones may be asked from here at all (never
 /// from a served session), before a challenge is fetched.
 fn phone_possible(core: &dyn crate::phone_ask::AskCore) -> bool {
-    !crate::phone_ask::served_marked() && !core.receivers(filament_peerloop::access_store::now_utc_secs()).is_empty()
+    !crate::consent::remote_session() && !core.receivers(filament_peerloop::access_store::now_utc_secs()).is_empty()
 }
 
 /// The approval, asking the owner's phone first when it may be asked for
@@ -333,7 +317,7 @@ fn approve(
 ) -> Result<(PublicKey, Vec<u8>)> {
     use crate::phone_ask::{Approval, Chosen, Unattended, Way};
     let now = filament_peerloop::access_store::now_utc_secs();
-    let served = crate::phone_ask::served_marked();
+    let served = crate::consent::remote_session();
     let Some(payload) = crate::phone_ask::offer(core, payload, true, served, now) else {
         // No phone: as before (#1112): Touch ID or the Mac password, or the
         // phrase at a terminal.
@@ -356,7 +340,7 @@ fn approve(
         {
             Chosen::Phone(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
             Chosen::Phone(Approval::Object(_)) => other_answer(),
-            Chosen::Way(Way::Chip) => crate::touchid::sign_bytes(dir, message, &what, &verifier),
+            Chosen::Way(Way::Chip) => crate::touchid::sign_bytes(dir, message, &what, &verifier, &crate::consent::os_unlock()?),
             Chosen::Way(_) => phrase_approval(message, &what),
         };
     }
@@ -376,7 +360,7 @@ fn approve(
         Unattended::Next(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
             Err(err(ExitKind::Unreachable, crate::phone_ask::WINDOW_CLOSED_LINE))
         }
-        Unattended::Next(_) if touch_id => crate::touchid::sign_bytes(dir, message, &what, &verifier),
+        Unattended::Next(_) if touch_id => crate::touchid::sign_bytes(dir, message, &what, &verifier, &crate::consent::os_unlock()?),
         Unattended::Next(failure) => Err(failure),
     }
 }

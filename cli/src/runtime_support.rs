@@ -103,6 +103,8 @@ pub(crate) fn recover_identity(
     words_file: Option<PathBuf>,
     words_fd: Option<i32>,
 ) -> Result<()> {
+    // Recovery with the phrase is an owner action: never from a remote session.
+    crate::consent::refuse_remote()?;
     let cfg = crate::settings::config_dir();
     let phrase = Zeroizing::new(if let Some(path) = words_file.as_deref() {
         read_owner_only_file(path)?

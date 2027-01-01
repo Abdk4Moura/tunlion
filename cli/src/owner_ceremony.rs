@@ -55,10 +55,11 @@ pub(crate) enum Outcome {
 
 pub(crate) struct Ceremony {
     mode: Mode,
-    /// The person already answered the consent question on the screen, so the
-    /// signer does not ask again. False only where the screen has no question
-    /// of its own and the signer's single prompt is the consent.
-    consent_given: bool,
+    /// The person's yes to the screen's consent question ([`Ceremony::ask`]),
+    /// which the signer takes so it does not ask again. Empty where the
+    /// screen has no question of its own and the signer's single prompt is
+    /// the consent.
+    consent: std::cell::RefCell<Option<crate::consent::Consent>>,
 }
 
 impl Ceremony {
@@ -66,7 +67,10 @@ impl Ceremony {
     /// run with no --yes and no named proof unlocks the owner key (phone,
     /// then Touch ID / Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
-        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
+        // An owner action is never taken from a remote session: refused
+        // before anything is shown, asked or queued.
+        crate::consent::refuse_remote()?;
+        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent: Default::default() })
     }
 
     /// [`Ceremony::begin_owner_unlock`] with the unlock settled for `objects`:
@@ -95,12 +99,6 @@ impl Ceremony {
         self.mode == Mode::Unlock
     }
 
-    /// A run whose person already said yes to this exact change (a code join's
-    /// "Add it?"): the consent step is over, the signer will not ask again.
-    pub(crate) fn consented() -> Ceremony {
-        Ceremony { mode: Mode::Sign, consent_given: true }
-    }
-
     /// A person is at the prompt: names may be asked for, the screen is shown.
     pub(crate) fn attended(&self) -> bool {
         self.mode == Mode::Sign
@@ -127,8 +125,9 @@ impl Ceremony {
                 }
             }
         }
-        if !confirm_yes_no(&prompt_with_choice(&screen.question, screen.default_yes), screen.default_yes)? {
-            return Err(err(ExitKind::Usage, "cancelled"));
+        match crate::consent::at_terminal(&prompt_with_choice(&screen.question, screen.default_yes), screen.default_yes)? {
+            Some(consent) => *self.consent.borrow_mut() = Some(consent),
+            None => return Err(err(ExitKind::Usage, "cancelled")),
         }
         Ok(answers)
     }
@@ -153,7 +152,7 @@ impl Ceremony {
                 let (added, count, review) = owner_sign::queue(objects, me)?;
                 Ok(Outcome::Queued { added, count, review })
             }
-            Mode::Sign => Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, auth, allow_rank1, self.consent_given).await?)),
+            Mode::Sign => Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, auth, allow_rank1, self.consent.borrow_mut().take()).await?)),
             Mode::Unlock => Ok(Outcome::Signed(owner_sign::sign_now_unattended(ps, objects, me, auth, crate::owner_proof::objects_allow_touchid(objects)).await?)),
         }
     }
@@ -233,7 +232,8 @@ pub(crate) async fn confirm_queue(
     let mut ps = op::open_initialized_store(config_dir, verifier.clone())?;
     let way = confirm_way(interactive, yes, auth)?;
     let attended = way == ConfirmWay::Attended;
-    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended };
+    crate::consent::refuse_remote()?;
+    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent: Default::default() };
     if attended {
         ui::say(&format!("Pending changes ({}):", plan.items.len()));
         for line in op::pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
@@ -278,7 +278,7 @@ pub(crate) async fn confirm_queue(
                 &ps,
                 plan.batch_object.clone(),
                 auth,
-                Proof { confirmed: attended, owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
+                Proof { given: c.consent.borrow_mut().take(), owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
                 verifier,
             )?
         }
@@ -294,10 +294,10 @@ pub(crate) async fn confirm_queue(
 }
 
 /// How a blocking signer is allowed to prove the owner.
-#[derive(Clone, Copy)]
 pub(crate) struct Proof {
-    /// The person already confirmed this exact change on a screen.
-    pub confirmed: bool,
+    /// The person already confirmed this exact change on a screen: their
+    /// consent, which the signer takes instead of asking again.
+    pub given: Option<crate::consent::Consent>,
     /// The owner-device key may sign.
     pub owner_key: bool,
     /// Touch ID may sign.
@@ -315,30 +315,32 @@ pub(crate) fn sign_blocking(
     proof: Proof,
     verifier: &tunlion_owner_proof::OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
-    if proof.confirmed {
-        crate::owner_proof::sign_with_owner_auth_confirmed(config_dir, ps, object, auth, proof.owner_key, proof.touchid, verifier)
-    } else {
-        crate::owner_proof::sign_with_owner_auth(config_dir, ps, object, auth, proof.owner_key, proof.touchid, verifier)
-    }
+    crate::owner_proof::sign_with_owner_auth(config_dir, ps, object, auth, proof.owner_key, proof.touchid, verifier, proof.given)
 }
 
-/// Sign `object` after a person said yes to it in a program's window, not at
-/// a terminal (the desktop's "Add it?" for a code join): the owner-device key
-/// held here, as the terminal's confirmed yes signs; else the unattended
-/// owner unlock (the phone, then Touch ID, Windows Hello or the OS password).
-/// Never the phrase. The same signers, through the ceremony's one door.
-pub(crate) fn sign_after_program_yes(
+/// Sign `object` after a person said yes to it (`consent`: a code join's
+/// "Add it?", at the terminal or in a program's window such as the desktop):
+/// the owner-device key held here signs with that yes, asking nothing more.
+/// Without one, a yes in a program's window takes the unattended owner unlock
+/// (the phone, then Touch ID, Windows Hello or the OS password), never the
+/// phrase; a terminal's yes takes the signer's prompt with the yes given. The
+/// same signers, through the ceremony's one door.
+pub(crate) fn sign_after_yes(
     config_dir: &std::path::Path,
     ps: &PersistentAccessStore,
     object: Object,
     auth: &OwnerAuthArgs,
     verifier: &tunlion_owner_proof::OwnerVerifier,
+    consent: crate::consent::Consent,
 ) -> Result<(Signed, Option<(String, u32)>)> {
-    if auth.owner_device {
-        return crate::owner_proof::sign_with_owner_auth_confirmed(config_dir, ps, object, auth, true, true, verifier);
-    }
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    crate::owner_proof::sign_with_owner_auth_unattended(config_dir, ps, me.as_ref(), object, true, verifier)
+    if let Some(key) = crate::consent::file_key_here(config_dir, ps, me.as_ref()) {
+        return Ok((key.sign(object, &consent)?, None));
+    }
+    if consent.way() == crate::consent::Way::Program {
+        return crate::owner_proof::sign_with_owner_auth_unattended(config_dir, ps, me.as_ref(), object, true, verifier);
+    }
+    sign_blocking(config_dir, ps, object, auth, Proof { given: Some(consent), owner_key: true, touchid: true }, verifier)
 }
 
 #[cfg(test)]
@@ -355,7 +357,7 @@ mod tests {
     /// in order.
     #[test]
     fn an_unattended_run_answers_the_defaults_and_asks_nothing() {
-        let c = Ceremony { mode: Mode::Queue, consent_given: true };
+        let c = Ceremony { mode: Mode::Queue, consent: Default::default() };
         let screen = Screen {
             entries: vec![
                 Entry::Say("Remove b".into()),
@@ -375,7 +377,7 @@ mod tests {
     fn a_confirmed_ceremony_signs_without_a_second_question() {
         let src = tunlion_source_scan::source!("owner_ceremony.rs");
         let finish = &src[src.find("pub(crate) async fn finish").unwrap()..src.find("pub(crate) fn queue_only").unwrap()];
-        assert!(finish.contains("self.consent_given"), "finish signs as confirmed exactly when the screen asked");
+        assert!(finish.contains("self.consent.borrow_mut().take()"), "finish signs with the consent the screen took, exactly when it asked");
     }
 
     /// No command signs an owner object, queues one or prints its challenge

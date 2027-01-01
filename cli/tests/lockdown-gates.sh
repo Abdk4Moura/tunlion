@@ -194,6 +194,9 @@ if [ "$rcK1" = 4 ] && grep -q "a join key is made only with Touch ID" "$WORK/K1.
    && ! grep -q "tlk_" "$WORK/K1.out" && ! grep -qi "recovery phrase:" "$WORK/K1.out"; then
   ok "gateK1: without a terminal and Touch ID, join-key create is refused (exit 4), no key made"
 else bad "gateK1: rc=$rcK1: $(tail -2 "$WORK/K1.out" | tr '\n' ' ')"; fi
+# A served session: the marker names a server this config directory records
+# (served_procs::ROOTS_DIR), as a daemon serving a shell or exec writes it.
+mkdir -p "$DA/served" && printf 'daemon 1 -1 -1\n' >"$DA/served/1"
 TUNLION_REMOTE_SESSION=1 at_alpha join-key create --group ci >"$WORK/K2.out" 2>&1 </dev/null; rcK2=$?
 if [ "$rcK2" = 4 ] && grep -q "never from a remote session" "$WORK/K2.out" && ! grep -q "tlk_" "$WORK/K2.out"; then
   ok "gateK2: from a served session, join-key create is refused before any prompt"

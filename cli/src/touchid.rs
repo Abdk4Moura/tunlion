@@ -252,7 +252,9 @@ pub(crate) fn sign_bytes(
     message: &[u8],
     reason: &str,
     verifier: &OwnerVerifier,
+    consent: &crate::consent::Consent,
 ) -> Result<(PublicKey, Vec<u8>)> {
+    consent.require(crate::consent::Way::OsUnlock)?;
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
     let sealed = paths(config_dir).sealed;
     let input =
@@ -269,7 +271,8 @@ pub(crate) fn sign_bytes(
 /// built by the caller from the action, never from outside text). The words
 /// inform the person; they are no boundary (the helper shows whatever reason
 /// it is given). The boundary is the touch.
-pub(crate) fn sign_object_for(config_dir: &Path, object: Object, verifier: &OwnerVerifier, reason: &str) -> Result<Signed> {
+pub(crate) fn sign_object_for(config_dir: &Path, object: Object, verifier: &OwnerVerifier, reason: &str, consent: &crate::consent::Consent) -> Result<Signed> {
+    consent.require(crate::consent::Way::OsUnlock)?;
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
     let sealed = paths(config_dir).sealed;
     signed_object_with(&public, object, verifier, &mut |message| {
