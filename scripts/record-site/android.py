@@ -89,6 +89,9 @@ def free_port():
 
 
 class Ctx:
+    def known_exits(self):
+        return {EXIT, "build-1", "nas"}
+
     def __init__(self, a):
         self.sha = a.sha
         self.out = Path(a.outdir)
@@ -492,7 +495,7 @@ def pair_phone(c):
         owner.cli("pending", "confirm", "--phrase-file", "-", "--yes", input=(owner.root / "phrase.txt").read_text(),
                   timeout=90, check=False)
         try:
-            wait_for("the phone never took its new name", lambda: (launch(c), c.has(rf"^{PHONE}$"))[1], 60, 5)
+            wait_for("the phone never took its new name", lambda: (launch(c), c.has(rf"^{PHONE}\b"))[1], 120, 5)
         except Fail as e:
             c.failed.append(f"rename: {e}")
         c.phone_row = next((r for r in owner.devices() if r.get("name") == PHONE), c.phone_row)
@@ -518,6 +521,10 @@ def shot(c, what, theme, source, command, notes, redactions=None, settle=2.0):
     c.raw.mkdir(parents=True, exist_ok=True)
     png = c.raw / f"android-{what}-{theme}.png"
     c.screencap(png)
+    # No public address may be on a published screen (the mesh uses private and ULA addresses only).
+    public = [t for t in c.texts() if PUBLIC_IP.search(t)]
+    if public:
+        raise Fail(f"{what} ({theme}) shows a public address: {public[:3]}")
     c.shots[(what, theme)] = dict(png=png, source=source, command=command, notes=notes,
                                   redactions=redactions or [])
     log(f"shot {png.name} ({source})")
@@ -609,33 +616,39 @@ def demo_screen(c, what, theme, why):
 
 
 def record_pick(c, source):
-    """A few seconds of choosing an exit node (light): open the sheet, pick, the row changes."""
+    """A few seconds of choosing an exit node (light): open the sheet, pick one, the row shows it.
+    Where to tap is read before the recording starts (a UI dump takes seconds and would stall the video)."""
     c.raw.mkdir(parents=True, exist_ok=True)
     dev_mp4 = "/sdcard/pick.mp4"
     home_top(c)
-    rec = subprocess.Popen([*c.adb_argv, "shell", "screenrecord", "--time-limit", "9", "--bit-rate", "8000000",
+    row = c.find(r"(?s)Exit node.*")
+    open_exit_picker(c)
+    rows = [n for n in c.nodes() if n["bounds"] and n["text"] and n["bounds"][1] > 1000]
+    current = c.find(r"(?s)Exit node.*")
+    target = next((n for n in rows if n["text"] == EXIT), None) or next(
+        (n for n in rows if n["text"] in c.known_exits()), None)
+    close_sheet(c)
+    time.sleep(1)
+    if not (row and target):
+        return None, False
+    center = lambda n: (str((n["bounds"][0] + n["bounds"][2]) // 2), str((n["bounds"][1] + n["bounds"][3]) // 2))
+    rec = subprocess.Popen([*c.adb_argv, "shell", "screenrecord", "--time-limit", "7", "--bit-rate", "8000000",
                             dev_mp4], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.5)
-    open_exit_picker(c)
-    time.sleep(1.2)
-    rows = [n for n in c.nodes() if n["bounds"] and n["text"] and n["text"] not in ("Exit node",)
-            and n["bounds"][1] > 1000]
-    target = next((n for n in rows if n["text"] == EXIT), None) or next(
-        (n for n in rows if re.fullmatch(r"nas|build-1", n["text"])), None)
-    if target:
-        x1, y1, x2, y2 = target["bounds"]
-        c.tap_xy((x1 + x2) // 2, (y1 + y2) // 2)
+    c.adb("shell", "input", "tap", *center(row))
+    time.sleep(2.0)
+    c.adb("shell", "input", "tap", *center(target))
     rec.wait(20)
     time.sleep(1)
     mp4 = c.raw / "android-exit-node-pick.mp4"
     c.adb("pull", dev_mp4, mp4, timeout=60)
-    return mp4, target is not None
+    return mp4, True
 
 
 # =========================================================================
 # Publishing: WebP (and AVIF) from the PNGs, WebM from the recording, the manifest.
 
-REDACT_RX = re.compile(r"\b(?!10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)"
+PUBLIC_IP = re.compile(r"\b(?!0\.|10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)"
                        r"(\d{1,3}\.){3}\d{1,3}\b")
 
 
@@ -694,6 +707,10 @@ def main():
         shutil.rmtree(c.scratch, ignore_errors=True)
     c.scratch.mkdir(parents=True)
     c.logf = open(c.scratch / "android.log", "w")
+    # A re-run replaces this part's files whole: nothing stale from an earlier run is left to publish.
+    shutil.rmtree(c.raw, ignore_errors=True)
+    for f in list(c.pub.glob("android-*")) + [c.pub / "manifest-android.json"]:
+        f.unlink(missing_ok=True)
     c.raw.mkdir(parents=True, exist_ok=True)
     apks = [Path(a.apk)] if a.apk else sorted((c.cache / "apk").glob("**/*.apk"))
     c.cli = c.cache / "cli" / "tunlion"
@@ -764,7 +781,7 @@ def main():
         mp4, picked = record_pick(c, src)
         s = dict(c.shots[("exit-node", "light")])
         s["command"] = s["command"] + "; adb screenrecord"
-        c.video = (mp4, s)
+        c.video = (mp4, s) if picked else None
         if not picked:
             c.failed.append("exit-node-pick: no exit node row to pick in the recording")
         publish(c)
