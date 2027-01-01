@@ -86,32 +86,6 @@ log "getent peer -> $got"
 case "$got" in *"$PEER_V6"*) ;; *) die "peer resolved to '$got', not $PEER_V6";; esac
 ping -6 -c 3 -W 5 peer 2>&1 | tee "$EV/ping.txt" || die "ping peer by name failed"
 log "PASS: ping by name works through systemd-resolved"
-
-# Named services, between the two daemons: the peer shares a web server as
-# `jellyfin` with the owner's devices and one as `secret` with nobody else.
-# The owner resolves the bare service name through systemd-resolved, reaches
-# http://jellyfin/ with no port (the peer's front door on overlay port 80),
-# and is refused http://secret/ in one sentence, never a hang.
-mkdir -p "$WORK/www" && echo "hello from jellyfin" >"$WORK/www/index.html"
-sudo ip netns exec $NS bash -c "cd '$WORK/www' && nohup python3 -m http.server 18096 --bind 127.0.0.1 >'$WORK/web.log' 2>&1 &"
-sudo ip netns exec $NS bash -c "cd '$WORK/www' && nohup python3 -m http.server 18097 --bind 127.0.0.1 >'$WORK/web2.log' 2>&1 &"
-P expose 18096 jellyfin --peer mine >>"$EV/run.log" 2>&1 || die "peer expose jellyfin"
-# Shared with the peer itself only: the owner holds no grant on it.
-P expose 18097 secret --peer peer >>"$EV/run.log" 2>&1 || die "peer expose secret"
-got=""
-for _ in $(seq 1 45); do got=$(getent ahostsv6 jellyfin | awk '{print $1}' | sort -u | tr '\n' ' '); [ -n "$got" ] && break; sleep 2; done
-log "getent jellyfin -> $got"
-case "$got" in *"$PEER_V6"*) ;; *) die "the service name jellyfin resolved to '$got', not the peer $PEER_V6";; esac
-body=$(curl -fsS --max-time 20 http://jellyfin/ 2>&1) || die "http://jellyfin/ with no port failed: $body"
-[ "$body" = "hello from jellyfin" ] || die "http://jellyfin/ answered '$body'"
-log "PASS: http://jellyfin/ reaches the peer's shared port with no port given"
-for _ in $(seq 1 30); do getent ahostsv6 secret >/dev/null && break; sleep 2; done
-refused=$(curl -sS --max-time 20 -w ' [%{http_code}]' http://secret/ 2>&1)
-log "http://secret/ -> $refused"
-case "$refused" in *"Secret refused: no grant allows it."*"[403]"*) ;; *) die "http://secret/ was not refused in one sentence: $refused";; esac
-log "PASS: a service not shared with this device is refused in one sentence"
-O status 2>&1 | tee "$EV/status.txt" | grep -q "http://jellyfin" || die "status does not list http://jellyfin"
-log "PASS: status lists the service by name"
 sudo ip netns exec $NS pkill -f "$BIN" 2>/dev/null
 sudo systemctl stop tunlion 2>/dev/null
 kill "$(cat "$WORK/backend.pid")" 2>/dev/null

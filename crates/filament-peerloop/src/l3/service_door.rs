@@ -202,7 +202,10 @@ pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -
         },
         Lookup::Ambiguous => Route::Refuse {
             status: 404,
-            sentence: format!("More than one device shares {host}: add the device to the name, for example {host}.{}.", own_name(zone, me)),
+            sentence: match zone.own().map(|e| e.name.as_str()).filter(|n| !n.is_empty()) {
+                Some(here) => format!("More than one device shares {host}: add the device to the name, for example {host}.{here}."),
+                None => format!("More than one device shares {host}: add the device's name after it."),
+            },
         },
         _ => {
             let usable = usable(zone, me, may);
@@ -226,10 +229,6 @@ fn sentence(text: &str) -> String {
         s.push('.');
     }
     s
-}
-
-fn own_name(zone: &Zone, me: Ipv6Addr) -> String {
-    zone.service_names().into_iter().find(|(_, e, _)| e.v6 == me).map(|(_, e, _)| e.name.clone()).unwrap_or_default()
 }
 
 /// The names of this device's services the peer may use, as the zone
