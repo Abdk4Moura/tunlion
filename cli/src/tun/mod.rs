@@ -25,8 +25,9 @@ pub(crate) fn overlay_preference() -> OverlayPreference {
 
 /// Acquire the missing kernel-overlay privilege with one consent step at a
 /// terminal, before `up` starts or installs a daemon. Reuses the existing
-/// platform installers: the macOS network helper offer and Linux's one-time
-/// setcap grant plus the installer's resolved polkit rule. Declining or having
+/// platform installers: the macOS network helper and Windows overlay service
+/// offers, and Linux's one-time setcap grant plus the installer's resolved
+/// polkit rule. Declining or having
 /// no terminal leaves the right missing, so the decision falls back to userspace.
 pub(crate) fn prepare_overlay(caps: &crate::UiCapability, refresh_helper: bool) -> OverlayPrep {
     let overlay_off = crate::settings::get_str("tun-addr", None).is_some_and(|v| v.trim().is_empty());
@@ -34,12 +35,13 @@ pub(crate) fn prepare_overlay(caps: &crate::UiCapability, refresh_helper: bool) 
         return OverlayPrep::Ready;
     }
     let platform = OverlayPlatform::host();
-    if platform == OverlayPlatform::Macos && refresh_helper {
+    let helper = matches!(platform, OverlayPlatform::Macos | OverlayPlatform::Windows);
+    if helper && refresh_helper {
         crate::platform::network_helper_offer(caps);
     }
     let rights = filament_peerloop::l3::tun::kernel_rights();
     let mut reexec = false;
-    if matches!(platform, OverlayPlatform::Linux | OverlayPlatform::Macos)
+    if matches!(platform, OverlayPlatform::Linux | OverlayPlatform::Macos | OverlayPlatform::Windows)
         && rights == KernelRights::Missing
     {
         if caps.interactive && std::env::var_os(crate::platform::GRANT_ATTEMPTED_ENV).is_none() {
@@ -51,7 +53,7 @@ pub(crate) fn prepare_overlay(caps: &crate::UiCapability, refresh_helper: bool) 
                         reexec = filament_peerloop::l3::tun::kernel_rights() != KernelRights::Present;
                     }
                 }
-                OverlayPlatform::Macos => {
+                OverlayPlatform::Macos | OverlayPlatform::Windows => {
                     if !refresh_helper {
                         crate::platform::network_helper_offer(caps);
                     }

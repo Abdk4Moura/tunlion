@@ -36,7 +36,7 @@
 //! (`exit_route::split_halves`) on this connection's utun. `exit off`
 //! removes both; `exit check` moves the pins to a new default gateway (a
 //! new network, sleep and wake); `exit status` answers what this session
-//! has installed as the routing table holds it now ([`exit_status_line`]):
+//! has installed as the routing table holds it now (`helper::exit_status_line`):
 //! the helper is the one owner of that answer, and the daemon reads it
 //! rather than remembering. All of it is the connection's, removed when
 //! it ends; the pins are also recorded in [`EXIT_PINS`] so a helper killed
@@ -60,9 +60,17 @@
 //! Parsing and validation are pure and tested on every platform; the socket,
 //! the utun and the commands are the macOS shell below them.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 
 use tunlion_access::Prefix;
+
+// The protocol both privileged helpers speak lives in `super::helper`;
+// this file is the macOS helper's mechanics.
+pub use super::helper::{
+    exit_pin_allowed, install_allow_route, one_line, parse, validate, DnsDomains, DnsLabel, ExitRequest, Host, Refused, Request,
+    UNKNOWN_REQUEST,
+};
+use super::helper::{ExitStatus, MAX_LINE};
 
 /// launchd label, also the stem of the installed files.
 pub const LABEL: &str = "autumated.tunlion.utun-helper";
@@ -93,64 +101,10 @@ pub fn launchd_sockets(owner: u32) -> String {
     )
 }
 
-/// The helper's protocol and behaviour version, recorded in its plist at
-/// install. Bump it ONLY when what the helper accepts or does changes; a
-/// tunlion of another build with the same protocol needs no reinstall.
-/// 1: `dns set <label>`. 2: `dns set <label> [<local name>]`, the DNS keys
-/// removed on SIGTERM, and a long line refused without ending the session.
-/// 3: the helper owns each utun for its connection's life: it removes the
-/// interface and its routes when the connection ends, and every descriptor it
-/// creates or hands over is close-on-exec. An older helper refuses what it
-/// does not know (its parser is strict), so a newer request fails closed
-/// there; the daemon then registers the label alone. 4: launchd holds the
-/// socket (the plist's `Sockets`), so it exists and listens whenever the job
-/// is loaded and a client never races the helper's start. 5: `exit` (split
-/// default routes to an exit node, and host routes around them). 6: `exit
-/// status` (the installed exit routes, read back), and replies longer than a
-/// request.
-pub const PROTOCOL: u32 = 6;
-
 /// Where the helper records the exit pins it installed, so a helper that was
 /// killed before it could remove them removes them at its next start. In
 /// /var/run, so a reboot (which clears the routes too) clears it.
 pub const EXIT_PINS: &str = "/var/run/autumated.tunlion.utun-helper.exit-pins";
-
-/// The helper's reply reason for a request form it does not know. Every
-/// protocol so far has sent exactly this, so a newer request to an older
-/// helper is told apart from a refusal of its contents.
-pub const UNKNOWN_REQUEST: &str = "unknown request";
-
-/// A request the helper refused, with its reason as the helper sent it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refused {
-    pub request: String,
-    pub reason: String,
-}
-
-impl Refused {
-    /// The helper does not know this request form (an older protocol).
-    pub fn unknown_request(&self) -> bool {
-        self.reason == UNKNOWN_REQUEST
-    }
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the network helper refused `{}`: {}", self.request, self.reason)
-    }
-}
-
-impl std::error::Error for Refused {}
-
-/// Longest request line accepted: longer than the longest valid request
-/// (`dns set` with two 63-byte labels,
-/// 135 bytes); a longer line gets an error reply, never the end of the session.
-const MAX_LINE: usize = 160;
-/// Shortest route prefix accepted, per family. Anything shorter is a default
-/// route or one of its halves (`0.0.0.0/1` + `128.0.0.0/1`), which would
-/// capture the traffic that carries the overlay.
-const MIN_V4_LEN: u8 = 8;
-const MIN_V6_LEN: u8 = 16;
 
 /// The dynamic-store key `dns set` writes. One per helper (one session).
 pub const DNS_KEY: &str = "State:/Network/Service/autumated.tunlion.utun-helper/DNS";
@@ -159,130 +113,6 @@ pub const DNS_KEY: &str = "State:/Network/Service/autumated.tunlion.utun-helper/
 /// told not to, per resolver, and ignores its `SearchDomains`; so the mesh
 /// (not searched) and `b.<mesh>` (searched, last) need one key each.
 pub const DNS_KEY_BARE: &str = "State:/Network/Service/autumated.tunlion.utun-helper.bare/DNS";
-
-/// A mesh name the helper may register: one DNS label passing
-/// [`crate::l3::dns::mesh_name_problem`]. Fixed-size so a request stays `Copy`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct DnsLabel {
-    len: u8,
-    buf: [u8; 63],
-}
-
-impl DnsLabel {
-    pub fn new(s: &str) -> Result<DnsLabel, String> {
-        if let Some(why) = crate::l3::dns::mesh_name_problem(s) {
-            return Err(why);
-        }
-        // Exactly as given: the canonical form is the daemon's to send.
-        if s != crate::l3::dns::canonical(s) {
-            return Err("the mesh name must be sent lower-case, without a trailing dot".into());
-        }
-        let mut buf = [0u8; 63];
-        buf[..s.len()].copy_from_slice(s.as_bytes());
-        Ok(DnsLabel { len: s.len() as u8, buf })
-    }
-
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len as usize]).expect("validated ASCII")
-    }
-}
-
-impl std::fmt::Debug for DnsLabel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.as_str())
-    }
-}
-
-/// The domains one `dns set` names: the mesh label, and at most one more
-/// (the local mesh name), different from it. Fixed-size so a request stays `Copy`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DnsDomains {
-    first: DnsLabel,
-    second: Option<DnsLabel>,
-}
-
-impl DnsDomains {
-    /// One or two labels, each valid, the two different.
-    pub fn new(labels: &[&str]) -> Result<DnsDomains, String> {
-        match labels {
-            [a] => Ok(DnsDomains { first: DnsLabel::new(a)?, second: None }),
-            [a, b] if a == b => Err("the two domains must differ".into()),
-            [a, b] => Ok(DnsDomains { first: DnsLabel::new(a)?, second: Some(DnsLabel::new(b)?) }),
-            _ => Err("dns set takes one or two domains".into()),
-        }
-    }
-
-    /// The label first, then the local mesh name.
-    pub fn labels(&self) -> Vec<DnsLabel> {
-        std::iter::once(self.first).chain(self.second).collect()
-    }
-
-    /// The label, whose `b.<label>` is searched.
-    pub fn first(&self) -> DnsLabel {
-        self.first
-    }
-}
-
-/// One parsed request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Request {
-    Open { addr: Ipv6Addr, mtu: u32 },
-    Addr(Ipv4Addr),
-    Route { add: bool, net: Prefix },
-    /// `Some`: route the domains to the responder; `None`: withdraw them.
-    Dns(Option<DnsDomains>),
-    Exit(ExitRequest),
-}
-
-/// One `exit` request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExitRequest {
-    /// Keep this prefix on the ordinary path, through the default gateway.
-    Pin(Prefix),
-    Unpin(Prefix),
-    /// The split default routes of these families on this connection's utun.
-    On { v4: bool, v6: bool },
-    /// Remove the split routes and every pin.
-    Off,
-    /// Re-pin to the current default gateway if it changed.
-    Check,
-    /// What this session has installed, as the routing table holds it.
-    Status,
-}
-
-/// What `exit status` answers: the split halves this session's utun
-/// carries and the pins that keep addresses off them, each as the routing
-/// table holds it now.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExitStatus {
-    pub halves: Vec<String>,
-    pub pins: Vec<String>,
-}
-
-/// The `exit status` reply's text after `ok `. Pure.
-pub fn exit_status_line(st: &ExitStatus) -> String {
-    let list = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(",") };
-    format!("halves={} pins={}", list(&st.halves), list(&st.pins))
-}
-
-/// [`exit_status_line`] read back; strict. Pure.
-pub fn parse_exit_status(text: &str) -> Result<ExitStatus, String> {
-    let bad = || format!("not an exit status: {text:?}");
-    let (h, p) = text.split_once(' ').ok_or_else(bad)?;
-    let list = |v: &str| -> Result<Vec<String>, String> {
-        if v == "-" {
-            return Ok(Vec::new());
-        }
-        v.split(',').map(|x| x.parse::<Prefix>().map(|p| p.to_string())).collect()
-    };
-    Ok(ExitStatus {
-        halves: list(h.strip_prefix("halves=").ok_or_else(bad)?)?,
-        pins: list(p.strip_prefix("pins=").ok_or_else(bad)?)?,
-    })
-}
-
-/// The longest reply a daemon reads: an `exit status` lists every pin.
-const MAX_REPLY: usize = 16 * 1024;
 
 /// How a pin leaves: through the default route's gateway, or straight out of
 /// its interface when that route names none. Read from the system, never
@@ -411,154 +241,6 @@ pub fn parse_pins_record(text: &str) -> Vec<Pin> {
         .collect()
 }
 
-/// May `net` be pinned? A public host address, or exactly one of the private
-/// IPv4 ranges an exit route leaves local. Pure.
-pub fn exit_pin_allowed(net: Prefix) -> bool {
-    let host = net.len == if net.addr.is_ipv4() { 32 } else { 128 };
-    (host && crate::l3::exit_route::pinnable(net.addr)) || crate::l3::exit_route::PRIVATE_V4.contains(&net.to_string().as_str())
-}
-
-/// Parse one request line (without its newline). Strict: exact token count,
-/// canonical prefixes, nothing else.
-pub fn parse(line: &str) -> Result<Request, String> {
-    if line.len() > MAX_LINE {
-        return Err("request too long".into());
-    }
-    let words: Vec<&str> = line.split(' ').collect();
-    match words.as_slice() {
-        ["open", cidr, mtu] => {
-            let p: Prefix = cidr.parse()?;
-            let IpAddr::V6(addr) = p.addr else {
-                return Err("open takes the overlay IPv6 address".into());
-            };
-            if p.len != 128 {
-                return Err("open takes a /128".into());
-            }
-            let mtu: u32 = mtu.parse().map_err(|_| format!("bad mtu {mtu}"))?;
-            Ok(Request::Open { addr, mtu })
-        }
-        ["addr", cidr] => {
-            let p: Prefix = cidr.parse()?;
-            match p.addr {
-                IpAddr::V4(a) if p.len == 32 => Ok(Request::Addr(a)),
-                _ => Err("addr takes the overlay IPv4 address as a /32".into()),
-            }
-        }
-        ["route", verb @ ("add" | "del"), cidr] => {
-            let net: Prefix = cidr.parse()?;
-            if masked(net) != net.addr {
-                return Err(format!("{cidr} has host bits set"));
-            }
-            Ok(Request::Route { add: *verb == "add", net })
-        }
-        ["dns", "set", rest @ ..] if !rest.is_empty() => Ok(Request::Dns(Some(DnsDomains::new(rest)?))),
-        ["dns", "clear"] => Ok(Request::Dns(None)),
-        ["exit", verb @ ("pin" | "unpin"), cidr] => {
-            let net: Prefix = cidr.parse()?;
-            if masked(net) != net.addr {
-                return Err(format!("{cidr} has host bits set"));
-            }
-            Ok(Request::Exit(if *verb == "pin" { ExitRequest::Pin(net) } else { ExitRequest::Unpin(net) }))
-        }
-        ["exit", "on", fam] => match *fam {
-            "4" => Ok(Request::Exit(ExitRequest::On { v4: true, v6: false })),
-            "6" => Ok(Request::Exit(ExitRequest::On { v4: false, v6: true })),
-            "46" => Ok(Request::Exit(ExitRequest::On { v4: true, v6: true })),
-            f => Err(format!("exit on takes 4, 6 or 46, not {f}")),
-        },
-        ["exit", "off"] => Ok(Request::Exit(ExitRequest::Off)),
-        ["exit", "check"] => Ok(Request::Exit(ExitRequest::Check)),
-        ["exit", "status"] => Ok(Request::Exit(ExitRequest::Status)),
-        _ => Err(UNKNOWN_REQUEST.into()),
-    }
-}
-
-/// The network address of `p` (host bits cleared).
-fn masked(p: Prefix) -> IpAddr {
-    match p.addr {
-        IpAddr::V4(a) => {
-            let m = if p.len == 0 { 0 } else { u32::MAX << (32 - p.len) };
-            IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
-        }
-        IpAddr::V6(a) => {
-            let m = if p.len == 0 { 0 } else { u128::MAX << (128 - p.len) };
-            IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
-        }
-    }
-}
-
-/// Do two prefixes share any address? Families never overlap.
-fn overlaps(a: Prefix, b: Prefix) -> bool {
-    Prefix { addr: a.addr, len: a.len.min(b.len) }.contains(b.addr)
-}
-
-fn overlay_v6() -> Prefix {
-    filament_overlay::prefix_cidr().parse().expect("overlay prefix")
-}
-
-fn overlay_v4() -> Prefix {
-    filament_overlay::prefix_v4_cidr().parse().expect("overlay v4 prefix")
-}
-
-/// Address space a route may use without the installer's allowlist: the
-/// overlay, RFC 1918, shared address space (100.64/10) and IPv6 ULA. A route
-/// into public space would capture every local user's traffic to it.
-fn private_prefixes() -> [Prefix; 5] {
-    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
-        .map(|s| s.parse().expect("built-in prefix"))
-}
-
-/// Is all of `net` inside `outer`?
-fn within(net: Prefix, outer: Prefix) -> bool {
-    outer.len <= net.len && outer.contains(net.addr)
-}
-
-/// What the host already has, minus what this connection itself owns.
-pub struct Host<'a> {
-    /// Every interface's addresses and IPv4 subnets (`gate::interface_addrs`).
-    pub addrs: &'a [IpAddr],
-    pub subnets: &'a [Prefix],
-    /// The routing table: each route and its interface ([`parse_routes`]).
-    pub routes: &'a [(Prefix, String)],
-    /// Addresses this connection put on its own utun.
-    pub own: &'a [IpAddr],
-    /// Exit pins this connection installed (through the default gateway).
-    pub own_pins: &'a [Prefix],
-    /// This connection's utun, once open.
-    pub own_if: Option<&'a str>,
-    /// Public prefixes the installer allowed (root-owned, from the plist).
-    pub allow: &'a [Prefix],
-    /// The installer allowed exit nodes (`--allow-exit` in the plist): only
-    /// then may a session capture all traffic (`exit on`) or pin around it.
-    pub allow_exit: bool,
-    /// For `dns set`: the domains other resolvers already handle
-    /// ([`parse_resolver_domains`]), and what the upstream DNS says about
-    /// each requested domain, in request order.
-    pub resolver_domains: &'a [String],
-    pub upstream: [crate::l3::dns::Upstream; 2],
-}
-
-impl Host<'_> {
-    /// The first address, subnet or route held by something other than this
-    /// connection that `net` would overlap. Default routes do not count; the
-    /// host routes macOS adds for our own addresses do not either.
-    fn foreign_overlap(&self, net: Prefix) -> Option<String> {
-        let mine = |a: &IpAddr| self.own.contains(a);
-        if let Some(a) = self.addrs.iter().filter(|a| !mine(*a)).find(|a| net.contains(**a)) {
-            return Some(format!("{a} on another interface"));
-        }
-        if let Some(s) = self.subnets.iter().filter(|s| !mine(&s.addr)).find(|s| overlaps(net, **s)) {
-            return Some(format!("{}/{} on another interface", masked(*s), s.len));
-        }
-        self.routes
-            .iter()
-            .filter(|(r, dev)| r.len > 0 && Some(dev.as_str()) != self.own_if && !self.own_pins.contains(r))
-            .filter(|(r, _)| !(r.len == if r.addr.is_ipv4() { 32 } else { 128 } && mine(&r.addr)))
-            .find(|(r, _)| overlaps(net, *r))
-            .map(|(r, dev)| format!("the existing route {}/{} via {dev}", masked(*r), r.len))
-    }
-}
-
 /// Parse `netstat -rnW` into (prefix, interface) pairs, STRICTLY: the helper
 /// decides on this table, so an unreadable one refuses the request rather
 /// than passing every overlap check.
@@ -631,82 +313,6 @@ pub fn parse_routes(netstat: &str) -> Result<Vec<(Prefix, String)>, String> {
     Ok(routes)
 }
 
-/// May `req` run now? `opened` is whether this connection already has a utun.
-/// Pure: the helper's whole policy.
-pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> {
-    match req {
-        Request::Open { .. } if opened => return Err("already open".into()),
-        Request::Open { .. } => {}
-        _ if !opened => return Err("open first".into()),
-        _ => {}
-    }
-    match *req {
-        Request::Open { addr, mtu } => {
-            if !overlay_v6().contains(IpAddr::V6(addr)) {
-                return Err(format!("{addr} is not an overlay address"));
-            }
-            if !(1280..=9000).contains(&mtu) {
-                return Err(format!("mtu {mtu} out of range 1280-9000"));
-            }
-            if host.addrs.contains(&IpAddr::V6(addr)) {
-                return Err(format!("{addr} is already on another interface"));
-            }
-        }
-        Request::Addr(a) => {
-            if !overlay_v4().contains(IpAddr::V4(a)) {
-                return Err(format!("{a} is not an overlay address"));
-            }
-            if host.addrs.contains(&IpAddr::V4(a)) && !host.own.contains(&IpAddr::V4(a)) {
-                return Err(format!("{a} is already on another interface"));
-            }
-        }
-        Request::Route { net, .. } => {
-            let min = if net.addr.is_ipv4() { MIN_V4_LEN } else { MIN_V6_LEN };
-            if net.len < min {
-                return Err(format!("{net} is a default route or wider than /{min}"));
-            }
-            if let Some(s) = tunlion_access::net::special_prefixes().into_iter().find(|s| overlaps(net, *s)) {
-                return Err(format!("{net} overlaps reserved {s}"));
-            }
-            let permitted = within(net, overlay_v6())
-                || within(net, overlay_v4())
-                || private_prefixes().into_iter().chain(host.allow.iter().copied()).any(|p| within(net, p));
-            if !permitted {
-                return Err(format!("{net} is public address space and not in the installed allowlist"));
-            }
-            if let Some(other) = host.foreign_overlap(net) {
-                return Err(format!("{net} overlaps {other}"));
-            }
-        }
-        Request::Exit(ExitRequest::Pin(_) | ExitRequest::On { .. }) if !host.allow_exit => {
-            return Err("exit nodes were not allowed when the network helper was installed; refresh it: tunlion up --install".into());
-        }
-        Request::Exit(ExitRequest::Pin(net) | ExitRequest::Unpin(net)) => {
-            if !exit_pin_allowed(net) {
-                return Err(format!("{net} is neither a public host address nor a private range an exit route leaves local"));
-            }
-        }
-        Request::Exit(_) => {}
-        Request::Dns(None) => {}
-        Request::Dns(Some(domains)) => {
-            for (label, upstream) in domains.labels().iter().zip(host.upstream) {
-                let l = label.as_str();
-                // Fail closed: only a name the upstream DNS says does not
-                // exist, now or within `label_record::SETTLED_FOR_SECS`.
-                match upstream {
-                    crate::l3::dns::Upstream::Absent => {}
-                    crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
-                    crate::l3::dns::Upstream::Unknown => return Err(format!("could not check that {l} is not a public domain")),
-                }
-                if let Some(d) = crate::l3::dns::domain_taken(l, host.resolver_domains) {
-                    return Err(format!("this host already resolves {d} (a search domain or another resolver's domain)"));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Every domain `scutil --dns` lists, for every resolver: match domains
 /// (`domain : x`) and search domains (`search domain[n] : x`), lower-case,
 /// without a trailing dot, EXCEPT our own: a resolver whose nameserver is the
@@ -768,11 +374,6 @@ pub fn dns_script(domains: Option<DnsDomains>) -> String {
 /// that is already gone). Pure.
 pub fn scutil_complaints(stdout: &str) -> Vec<String> {
     stdout.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "No such key").map(str::to_string).collect()
-}
-
-/// A reply on one line: the protocol is one reply per request. Pure.
-pub fn one_line(s: &str) -> String {
-    s.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ")
 }
 
 /// Only the uid the helper was installed for may connect. Not root either:
@@ -1137,7 +738,7 @@ fn read_line(s: &mut impl std::io::Read) -> Option<Result<String, String>> {
     read_line_max(s, MAX_LINE)
 }
 
-/// [`read_line`] with its bound: a request's, or a reply's ([`MAX_REPLY`]).
+/// [`read_line`] with its bound: a request's, or a reply's (`helper::MAX_REPLY`).
 #[cfg(unix)]
 fn read_line_max(s: &mut impl std::io::Read, max: usize) -> Option<Result<String, String>> {
     let mut line = Vec::new();
@@ -1220,7 +821,7 @@ impl HelperSession {
         let mut incoming = stream.try_clone()?;
         let reader = std::thread::Builder::new().name("utun-helper-session".into()).spawn(move || {
             let _end = end;
-            while let Some(line) = read_line_max(&mut incoming, MAX_REPLY) {
+            while let Some(line) = read_line_max(&mut incoming, super::helper::MAX_REPLY) {
                 if tx.send(line).is_err() {
                     return;
                 }
@@ -1795,7 +1396,7 @@ mod shell {
             ExitRequest::Status => {
                 let table = routing_table().map_err(e)?;
                 let lease = ownership().live_for(conn).cloned().ok_or("open first")?;
-                Ok(Some(exit_status_line(&exit_status_of(&lease, &table))))
+                Ok(Some(crate::l3::tun::helper::exit_status_line(&exit_status_of(&lease, &table))))
             }
         }
     }
@@ -3173,12 +2774,12 @@ ff00::/8                                ::1                                     
         let st = exit_status_of(&lease, &table);
         assert_eq!(st.halves, vec!["0.0.0.0/1".to_string()], "128.0.0.0/1 was dropped");
         assert_eq!(st.pins, vec!["10.0.0.0/8".to_string(), "162.35.114.254/32".to_string()]);
-        let line = exit_status_line(&st);
-        assert_eq!(parse_exit_status(&line), Ok(st));
-        assert_eq!(parse_exit_status("halves=- pins=-"), Ok(ExitStatus::default()));
-        assert!(parse_exit_status("halves=0.0.0.0/1").is_err());
+        let line = super::super::helper::exit_status_line(&st);
+        assert_eq!(super::super::helper::parse_exit_status(&line), Ok(st));
+        assert_eq!(super::super::helper::parse_exit_status("halves=- pins=-"), Ok(ExitStatus::default()));
+        assert!(super::super::helper::parse_exit_status("halves=0.0.0.0/1").is_err());
         assert_eq!(parse("exit status"), Ok(Request::Exit(ExitRequest::Status)));
-        assert!(line.len() < MAX_REPLY);
+        assert!(line.len() < super::super::helper::MAX_REPLY);
     }
 
     #[test]

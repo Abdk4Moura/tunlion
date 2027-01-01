@@ -90,10 +90,8 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item 'target/release/tunlion.exe' "$stage/tunlion.exe" -Force
           Copy-Item 'packaging/windows/tl.cmd' "$stage/tl.cmd" -Force
-          $names = (Get-ChildItem $stage -File | Sort-Object Name | ForEach-Object Name) -join ','
-          if ($names -ne 'tl.cmd,tunlion.exe,wintun.dll') {
-            throw "unexpected stage payload: $names"
-          }
+          # Exactly what packaging/windows-payload.txt ships, and the pinned DLL.
+          ./scripts/check-windows-payload.ps1 -Dir $stage -Exact
 
       - name: Compile the installer
         shell: pwsh

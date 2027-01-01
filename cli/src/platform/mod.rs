@@ -21,6 +21,17 @@ mod overlay;
 pub(crate) use overlay::{prepare_overlay, reexec_after_overlay_grant, GRANT_ATTEMPTED_ENV};
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// The Windows overlay service: installing it, removing it, its SCM entry.
+#[cfg(windows)]
+mod overlay_service;
+
+/// Should this privileged step go ahead? Asked at a terminal; `--yes`
+/// answers it; a non-interactive run without `--yes` only reports. The one
+/// consent rule for the macOS network helper and the Windows overlay service.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn agreed(caps: &crate::UiCapability, action: &str) -> bool {
+    caps.yes || (caps.interactive && caps.confirm(action).is_ok())
+}
 /// Whether the macOS network helper an install loaded serves.
 #[cfg(any(target_os = "macos", test))]
 mod helper_serves;
@@ -2051,53 +2062,65 @@ fn a_stop_request_is_pid_scoped_and_dies_with_the_daemon() {
     assert_eq!(ask_daemon_to_stop(pid).unwrap(), StopAsk::NoListener);
 }
 
-/// The macOS network helper's entry (`tunlion utun-helper ...`), checked
-/// before any other start-up. `None` when argv is not that, and everywhere
-/// but macOS.
+/// The privileged overlay helper's entry, checked before any other
+/// start-up: the macOS network helper (`tunlion utun-helper ...`) or the
+/// Windows overlay service (`tunlion overlay-service ...`). `None` when argv
+/// is not that, and on other systems.
 pub fn network_helper_entry() -> Option<std::process::ExitCode> {
     #[cfg(target_os = "macos")]
     if std::env::args().nth(1).as_deref() == Some("utun-helper") {
         return Some(utun_helper::main(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("overlay-service") {
+        return Some(overlay_service::main(&std::env::args().skip(2).collect::<Vec<_>>()));
+    }
     None
 }
 
-/// `up --install`: offer the macOS network helper (kernel overlay for a user
-/// daemon). Nothing to offer elsewhere.
+/// `up --install`: offer the privileged overlay helper (kernel overlay for a
+/// user daemon): the macOS network helper, the Windows overlay service.
+/// Nothing to offer elsewhere.
 pub fn network_helper_offer(caps: &crate::UiCapability) {
     #[cfg(target_os = "macos")]
     utun_helper::offer(caps);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    overlay_service::offer(caps);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = caps;
 }
 
-/// `tunlion uninstall`: remove the macOS network helper. Nothing elsewhere.
+/// `tunlion uninstall`: remove the macOS network helper or the Windows
+/// overlay service. Nothing elsewhere.
 pub fn network_helper_remove(caps: &crate::UiCapability) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     return utun_helper::remove(caps);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return overlay_service::remove(caps);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = caps;
         Ok(())
     }
 }
 
-/// A note when the installed macOS network helper needs a refresh (another
-/// protocol than this binary, which `tunlion update` does not update, or
-/// installed without exit nodes allowed). None elsewhere, or when it is
-/// current or absent.
+/// A note when the installed helper needs a refresh (another protocol than
+/// this binary, which `tunlion update` does not update; on macOS installed
+/// without exit nodes allowed; on Windows installed for another account).
+/// None elsewhere, or when it is current or absent.
 pub fn network_helper_note() -> Option<String> {
     #[cfg(target_os = "macos")]
     return utun_helper::stale_note();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return overlay_service::stale_note();
+    #[cfg(not(any(target_os = "macos", windows)))]
     None
 }
 
-/// After `tunlion update` replaced the binary: say how to refresh the macOS
-/// network helper, only when it needs one (`utun_helper::stale_note`).
+/// After `tunlion update` replaced the binary: say how to refresh the
+/// helper, only when it needs one ([`network_helper_note`]).
 pub fn network_helper_after_update() {
-    #[cfg(target_os = "macos")]
-    if let Some(note) = utun_helper::stale_note() {
+    if let Some(note) = network_helper_note() {
         crate::render::line(&note);
     }
 }

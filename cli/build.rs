@@ -49,6 +49,16 @@ fn build_profile() -> String {
 }
 
 fn main() {
+    // Windows: the loader resolves tunlion.exe's static imports from
+    // System32 only, never from the folder it runs from. A per-user install
+    // folder is writable by every program the user runs, and the same
+    // binary runs elevated once to install the overlay service
+    // (platform/overlay_service.rs): a planted DLL there must never load.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=tunlion=/DEPENDENTLOADFLAG:0x800");
+    }
     let sha = std::env::var("TUNLION_BUILD_SHA")
         .ok()
         .or_else(|| git(&["rev-parse", "--short", "HEAD"]));

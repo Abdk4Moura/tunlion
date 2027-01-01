@@ -436,12 +436,12 @@ pub fn physical_interface_index() -> Option<u32> {
 }
 
 /// `exit status` for this daemon's overlay: what the helper has installed,
-/// as the routing table holds it (`utun_helper::ExitStatus`).
-pub fn exit_status() -> Result<utun_helper::ExitStatus> {
+/// as the routing table holds it (`helper::ExitStatus`).
+pub fn exit_status() -> Result<super::helper::ExitStatus> {
     if is_root() {
         bail!("an exit node on macOS goes through the network helper; this daemon runs as root");
     }
-    utun_helper::parse_exit_status(&utun_helper::client_query("exit status")?).map_err(anyhow::Error::msg)
+    super::helper::parse_exit_status(&utun_helper::client_query("exit status")?).map_err(anyhow::Error::msg)
 }
 
 /// Assign an ADDITIONAL (alias) address `cidr` to `dev` (the node's v4 overlay

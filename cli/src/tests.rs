@@ -3137,6 +3137,9 @@ fn printed_hints_name_verbs_that_exist() {
     // `utun-helper` is the macOS network helper's entry, routed in `main`
     // before clap so the root process parses nothing else (platform/utun_helper.rs).
     valid.insert("utun-helper".into());
+    // `overlay-service` is the Windows overlay service's entry, routed the
+    // same way (platform/overlay_service.rs).
+    valid.insert("overlay-service".into());
     // "tunlion" is also an ordinary noun in our own prose: "the tunlion
     // daemon", "local tunlion state", "no active tunlion mounts". These
     // are the words that legitimately follow it there. A NEW one trips this

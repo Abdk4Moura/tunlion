@@ -709,7 +709,7 @@ struct HelperSplit;
 /// matched from its words.
 #[cfg(target_os = "macos")]
 fn helper_fault(e: anyhow::Error) -> exit_route::HelperFault {
-    if e.downcast_ref::<tun::utun_helper::Refused>().is_some_and(|r| r.unknown_request()) {
+    if e.downcast_ref::<tun::helper::Refused>().is_some_and(|r| r.unknown_request()) {
         exit_route::HelperFault::Predates
     } else {
         exit_route::HelperFault::Refused(format!("{e:#}"))
@@ -729,7 +729,7 @@ impl exit_route::SplitHost for HelperSplit {
         }
     }
 
-    fn status(&mut self) -> Result<tun::utun_helper::ExitStatus, exit_route::HelperFault> {
+    fn status(&mut self) -> Result<tun::helper::ExitStatus, exit_route::HelperFault> {
         #[cfg(target_os = "macos")]
         {
             tun::exit_status().map_err(helper_fault)
@@ -3051,7 +3051,8 @@ mod tests {
         let banner = diagnose_tun_failure(&denied, false);
         assert!(banner.contains("not elevated"), "{banner}");
         assert!(banner.contains(super::tun::kernel_overlay_how(super::tun::OverlayPlatform::Windows)), "{banner}");
-        assert!(!banner.contains("--install"), "{banner}");
+        // The fix is the overlay service, which `up --install` offers.
+        assert!(banner.contains("overlay service") && banner.contains("tunlion up --install"), "{banner}");
         assert!(banner.contains(&denied), "keep the original error: {banner}");
         assert!(!banner.contains("wintun.dll is missing"), "{banner}");
 

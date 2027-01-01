@@ -176,7 +176,7 @@ mod tests {
         // The sentence names what registers names on THIS system, and why
         // they are not registered when the overlay is refused.
         let unregistered = |os| status_names_line(os, &with(|r| r.registered = false));
-        for (os, how, not) in [("linux", "--install", "running as root"), ("windows", "Program Files", "--install"), ("macos", "network helper", "root")] {
+        for (os, how, not) in [("linux", "--install", "running as root"), ("windows", "overlay service", "running as root"), ("macos", "network helper", "root")] {
             let tools = unregistered(os);
             assert!(tools.contains(how) && !tools.contains(not), "{os}: {tools}");
         }
@@ -200,12 +200,12 @@ mod tests {
     #[test]
     fn system_wide_only_when_registered() {
         assert_eq!(row("linux", &with(|r| r.in_path = false)).unwrap().1, "PARTIAL");
-        for (os, how) in [("linux", "--install"), ("windows", "Program Files"), ("macos", "network helper")] {
+        for (os, how) in [("linux", "--install"), ("windows", "overlay service"), ("macos", "network helper")] {
             let (_, word, detail, _) = row(os, &with(|r| r.registered = false)).unwrap();
             assert_eq!(word, "NOT REGISTERED", "{os}");
             assert!(detail.contains(how) && !detail.contains("polkit"), "{os}: {detail}");
-            // Windows has no service: never point a user at one (#177).
-            assert!(os != "windows" || !detail.contains("--install"), "{os}: {detail}");
+            // Windows: the overlay service, which `up --install` offers.
+            assert!(os != "windows" || detail.contains("tunlion up --install"), "{os}: {detail}");
             assert_eq!(row(os, &ok()).unwrap().1, "system-wide", "{os}");
         }
         assert_eq!(row("linux", &Facts { names: vec![], ..ok() }), None);

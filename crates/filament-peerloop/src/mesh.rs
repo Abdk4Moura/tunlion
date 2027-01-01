@@ -121,19 +121,19 @@ pub fn overlay_mode(platform: OverlayPlatform, rights: KernelRights, preference:
 
 /// What gives this platform the kernel overlay and system-wide device names
 /// (both need the same privilege): the one hint every message prints. On
-/// Windows there is no service yet (#177) and the per-user autostart is not
-/// elevated, so only a daemon started as Administrator, from a folder only
-/// administrators can change, has them. Pure.
+/// Windows the per-user daemon is not elevated; the overlay service
+/// (`l3::tun::overlay_svc`), installed once with an administrator's
+/// approval, gives it both. Pure.
 pub const fn kernel_overlay_how(platform: OverlayPlatform) -> &'static str {
     match platform {
         OverlayPlatform::Linux => "the installed service (`tunlion up --install`, asks for sudo once)",
         OverlayPlatform::Macos => "the network helper (`tunlion up --install`)",
-        // Never the per-user install: an elevated tunlion.exe in a folder the
-        // user can change lets any program the user runs act as Administrator
-        // (`l3::tun::user_writable_refusal`), so it must run from an
-        // administrators-only folder.
+        // Never an elevated per-user install: a tunlion.exe in a folder the
+        // user can change, run as Administrator, lets any program the user
+        // runs act as Administrator (`l3::tun::user_writable_refusal`). The
+        // service runs its own copy from Program Files.
         OverlayPlatform::Windows => {
-            "a daemon that runs as Administrator from a folder only administrators can change (no tunlion installer sets that up yet, and Windows has no tunlion service): stop the current one with `tunlion down` in a normal terminal, as Administrator copy tunlion.exe and wintun.dll into C:\\Program Files\\tunlion, then run `& 'C:\\Program Files\\tunlion\\tunlion.exe' up --detach` in an Administrator terminal"
+            "the overlay service (`tunlion up --install`, one administrator approval; the desktop installer offers it too)"
         }
         OverlayPlatform::Android => "the tunlion app's VPN, on in the app",
         OverlayPlatform::Other => "nothing on this system yet",

@@ -441,7 +441,10 @@ pub enum HelperFault {
 impl std::fmt::Display for HelperFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HelperFault::Predates => f.write_str("the network helper predates exit nodes; refresh it: tunlion up --install"),
+            HelperFault::Predates => {
+                let helper = crate::l3::tun::helper::HELPER_NAME;
+                f.write_str(&crate::l3::tun::helper::refresh(&format!("{helper} predates exit nodes")))
+            }
             HelperFault::Refused(r) => f.write_str(r),
         }
     }
@@ -455,7 +458,7 @@ pub trait SplitHost {
     fn request(&mut self, line: &str) -> Result<(), HelperFault>;
     /// `exit status`: what the helper has installed, as the routing table
     /// holds it now.
-    fn status(&mut self) -> Result<crate::l3::tun::utun_helper::ExitStatus, HelperFault>;
+    fn status(&mut self) -> Result<crate::l3::tun::helper::ExitStatus, HelperFault>;
 }
 
 /// The split exit routes wanted for one exit node.
@@ -482,7 +485,7 @@ pub struct SplitPass {
 
 /// Does the helper's report hold exactly `want`: its halves and every
 /// wanted pin (extra pins of ours are taken down by the pass)? Pure.
-fn holds(st: &crate::l3::tun::utun_helper::ExitStatus, want: Option<&SplitInstalled>) -> bool {
+fn holds(st: &crate::l3::tun::helper::ExitStatus, want: Option<&SplitInstalled>) -> bool {
     match want {
         None => st.halves.is_empty(),
         Some(w) => st.halves == w.routes.capture && w.routes.bypass.iter().all(|b| st.pins.contains(b)),
@@ -929,7 +932,7 @@ mod tests {
         all.push("exit unpin 104.16.0.1/32".to_string());
         for line in &all {
             assert!(
-                matches!(crate::l3::tun::utun_helper::parse(line), Ok(crate::l3::tun::utun_helper::Request::Exit(_))),
+                matches!(crate::l3::tun::helper::parse(line), Ok(crate::l3::tun::helper::Request::Exit(_))),
                 "{line}"
             );
         }
@@ -1134,7 +1137,7 @@ mod tests {
             }
             Ok(())
         }
-        fn status(&mut self) -> Result<crate::l3::tun::utun_helper::ExitStatus, HelperFault> {
+        fn status(&mut self) -> Result<crate::l3::tun::helper::ExitStatus, HelperFault> {
             if self.predates {
                 return Err(HelperFault::Predates);
             }

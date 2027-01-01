@@ -6,8 +6,11 @@
 //! reader thread drains `receive_blocking()` into a channel that the async `recv`
 //! awaits; `send` allocates from the ring and is effectively non-blocking. Wintun
 //! packets are bare IP (no framing), like Linux with IFF_NO_PI, so callers exchange
-//! plain packets. Requires Administrator (adapter creation) and `wintun.dll` beside
-//! tunlion.exe.
+//! plain packets. Creating the adapter needs Administrator and `wintun.dll`
+//! beside tunlion.exe: a daemon running as Administrator from an
+//! administrators-only folder does it itself; any other daemon asks the
+//! overlay service (`overlay_svc`, installed once with an administrator's
+//! approval), which owns the adapter and moves its packets over a pipe.
 
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
@@ -58,7 +61,7 @@ fn user_writable_install() -> Option<String> {
 
 /// Is this process running with an elevated token? (Same query the CLI's
 /// platform layer used; kept here so the backend is self-contained.)
-fn process_is_elevated() -> bool {
+pub(crate) fn process_is_elevated() -> bool {
     unsafe {
         unsafe extern "system" {
             fn GetCurrentProcess() -> isize;
@@ -92,13 +95,71 @@ fn process_is_elevated() -> bool {
     }
 }
 
-/// A Wintun adapter session plus the async plumbing. Dropping it shuts the session
-/// down (unblocking the reader thread) and removes the adapter.
+use super::overlay_svc::{source_from, Source};
+
+/// [`Source`] for this process now.
+pub(crate) fn source() -> Source {
+    let elevated = process_is_elevated();
+    let user_writable = elevated && user_writable_install().is_some();
+    // The service query only matters when this process will not own Wintun.
+    let service = !(elevated && !user_writable) && super::overlay_svc::serves_this_user();
+    source_from(elevated, user_writable, service)
+}
+
+/// A kernel overlay device: this process's own Wintun session, or the
+/// overlay service's, reached over its pipe.
 pub struct KernelTun {
-    session: Arc<wintun::Session>,
     name: String,
-    rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    _reader: std::thread::JoinHandle<()>,
+    backend: Backend,
+}
+
+enum Backend {
+    Own {
+        session: Arc<wintun::Session>,
+        rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+        _reader: std::thread::JoinHandle<()>,
+    },
+    Service(super::overlay_svc::Attached),
+}
+
+/// Create the `name` adapter (or, with `take_existing`, open one of that
+/// name), start its session with the largest ring, and give it `cidr` and
+/// `mtu`. Shared by an elevated daemon and the overlay service. The service
+/// never takes an existing adapter: one of that name belongs to someone else.
+pub(crate) fn wintun_adapter(
+    name: &str,
+    cidr: &str,
+    mtu: u32,
+    take_existing: bool,
+) -> Result<(Arc<wintun::Adapter>, Arc<wintun::Session>)> {
+    // The service (which never takes an existing adapter) loads only the
+    // pinned DLL.
+    let wintun = load_wintun(!take_existing)?;
+    // Wintun 0.5 does not surface GetLastError: every adapter/session
+    // failure is "Failed to create adapter" / "WintunStartSession failed".
+    // The token state is therefore the only reliable separator between the
+    // not-elevated case and a genuinely unrelated adapter error.
+    let elevated = process_is_elevated();
+    let existing = wintun::Adapter::open(&wintun, name);
+    let adapter = match existing {
+        Ok(a) if take_existing => a,
+        Ok(_) => bail!("a network adapter named '{name}' already exists; the overlay service creates its own"),
+        Err(_) => wintun::Adapter::create(&wintun, name, "Tunlion", None)
+            .map_err(|e| wintun_error(&format!("create Wintun adapter '{name}'"), &e, elevated))?,
+    };
+    let session = Arc::new(
+        adapter
+            .start_session(wintun::MAX_RING_CAPACITY)
+            .map_err(|e| wintun_error(&format!("start Wintun session on '{name}'"), &e, elevated))?,
+    );
+    // Configure addr/mtu via netsh (route for the overlay prefix is add_route's
+    // job, called by l3.rs with the device name).
+    let (addr, prefixlen) = split_cidr(cidr);
+    let proto = if addr.contains(':') { "ipv6" } else { "ipv4" };
+    assign_addr(&addr, &prefixlen, name)?;
+    // MTU is best-effort (a Wintun default is fine if this fails).
+    let _ = netsh(&["interface", proto, "set", "subinterface", name, &format!("mtu={mtu}"), "store=active"]);
+    Ok((adapter, session))
 }
 
 impl KernelTun {
@@ -106,32 +167,23 @@ impl KernelTun {
         &self.name
     }
 
-    /// Open (or create) the `name` adapter, assign `cidr`, set `mtu`, and start
-    /// pumping. Needs Administrator + wintun.dll.
+    /// Open the kernel overlay device carrying `cidr` with `mtu`: this
+    /// process's own Wintun adapter `name` when it may own one, else the
+    /// overlay service's (which names it).
     pub fn open(name: &str, cidr: &str, mtu: u32) -> Result<KernelTun> {
-        if process_is_elevated() {
-            if let Some(dir) = user_writable_install() {
+        match source() {
+            Source::Service => {
+                let (attached, name) = super::overlay_svc::attach(cidr, mtu)?;
+                return Ok(KernelTun { name, backend: Backend::Service(attached) });
+            }
+            Source::UserWritable => {
+                let dir = user_writable_install().unwrap_or_default();
                 bail!("{}", super::user_writable_refusal(&dir));
             }
+            // Missing: try anyway, so the error says why (not elevated).
+            Source::Own | Source::Missing => {}
         }
-        let wintun = load_wintun()?;
-        // Wintun 0.5 does not surface GetLastError: every adapter/session
-        // failure is "Failed to create adapter" / "WintunStartSession failed".
-        // The token state is therefore the only reliable separator between the
-        // not-elevated case and a genuinely unrelated adapter error.
-        let elevated = process_is_elevated();
-        let adapter = wintun::Adapter::open(&wintun, name)
-            .or_else(|_| wintun::Adapter::create(&wintun, name, "Tunlion", None))
-            .map_err(|e| {
-                wintun_error(&format!("create Wintun adapter '{name}'"), &e, elevated)
-            })?;
-        let session = Arc::new(
-            adapter
-                .start_session(wintun::MAX_RING_CAPACITY)
-                .map_err(|e| {
-                    wintun_error(&format!("start Wintun session on '{name}'"), &e, elevated)
-                })?,
-        );
+        let (_adapter, session) = wintun_adapter(name, cidr, mtu, true)?;
 
         // Blocking ring -> channel: a reader thread feeds recv() so the overlay's
         // async loop never blocks. shutdown() (on Drop) makes receive_blocking()
@@ -148,42 +200,41 @@ impl KernelTun {
                 Err(_) => break, // session shut down or adapter removed
             }
         });
-
-        // Configure addr/mtu via netsh (route for the overlay prefix is add_route's
-        // job, called by l3.rs with the device name).
-        let (addr, prefixlen) = split_cidr(cidr);
-        let proto = if addr.contains(':') { "ipv6" } else { "ipv4" };
-        assign_addr(&addr, &prefixlen, name)?;
-        // MTU is best-effort (a Wintun default is fine if this fails).
-        let _ = netsh(&["interface", proto, "set", "subinterface", name, &format!("mtu={mtu}"), "store=active"]);
-
-        Ok(KernelTun { session, name: name.to_string(), rx: Mutex::new(rx), _reader: reader })
+        Ok(KernelTun {
+            name: name.to_string(),
+            backend: Backend::Own { session, rx: Mutex::new(rx), _reader: reader },
+        })
     }
 
     /// Await one IP packet from the reader thread's channel.
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
-        let mut rx = self.rx.lock().await;
-        match rx.recv().await {
-            Some(pkt) => {
-                let n = pkt.len().min(buf.len());
-                buf[..n].copy_from_slice(&pkt[..n]);
-                Ok(n)
-            }
-            None => bail!("wintun reader stopped"),
-        }
+        let pkt = match &self.backend {
+            Backend::Own { rx, .. } => rx.lock().await.recv().await.ok_or_else(|| anyhow::anyhow!("wintun reader stopped"))?,
+            Backend::Service(a) => a.recv().await?,
+        };
+        let n = pkt.len().min(buf.len());
+        buf[..n].copy_from_slice(&pkt[..n]);
+        Ok(n)
     }
 
     /// Send one IP packet: allocate from the ring, copy, transmit (non-blocking).
     pub async fn send(&self, packet: &[u8]) -> Result<usize> {
-        let len = packet.len();
-        let mut p = self
-            .session
-            .allocate_send_packet(len as u16)
-            .map_err(|e| anyhow::anyhow!("wintun allocate_send_packet: {e}"))?;
-        p.bytes_mut().copy_from_slice(packet);
-        self.session.send_packet(p);
-        Ok(len)
+        match &self.backend {
+            Backend::Own { session, .. } => inject(session, packet),
+            Backend::Service(a) => a.send(packet).await,
+        }
     }
+}
+
+/// Put one IP packet on a Wintun session's send ring.
+pub(crate) fn inject(session: &Arc<wintun::Session>, packet: &[u8]) -> Result<usize> {
+    let len = packet.len();
+    let mut p = session
+        .allocate_send_packet(u16::try_from(len).map_err(|_| anyhow::anyhow!("packet of {len} bytes"))?)
+        .map_err(|e| anyhow::anyhow!("wintun allocate_send_packet: {e}"))?;
+    p.bytes_mut().copy_from_slice(packet);
+    session.send_packet(p);
+    Ok(len)
 }
 
 // Expose the Wintun device through the overlay's device seam (fully-qualified
@@ -204,8 +255,11 @@ impl crate::l3::tun::TunDevice for KernelTun {
 impl Drop for KernelTun {
     fn drop(&mut self) {
         // Unblock the reader thread's receive_blocking() so it exits; the adapter is
-        // removed when the last Arc<Session>/Adapter drops.
-        let _ = self.session.shutdown();
+        // removed when the last Arc<Session>/Adapter drops. A service session
+        // ends when its pipe closes (dropping `Attached`).
+        if let Backend::Own { session, .. } = &self.backend {
+            let _ = session.shutdown();
+        }
     }
 }
 
@@ -222,7 +276,7 @@ impl Drop for KernelTun {
 /// so honoring CWD/PATH would be a classic DLL-planting privilege-escalation
 /// vector - an attacker drops a malicious `wintun.dll` and gets code execution as
 /// Administrator. Refuse to run instead.
-fn load_wintun() -> Result<wintun::Wintun> {
+pub(crate) fn load_wintun(pinned: bool) -> Result<wintun::Wintun> {
     let exe = std::env::current_exe().context("resolve current exe")?;
     let beside = exe.parent().context("exe directory")?.join("wintun.dll");
     let system32 = {
@@ -238,6 +292,14 @@ fn load_wintun() -> Result<wintun::Wintun> {
             "{WINTUN_DLL_ABSENT}; refusing to search CWD/PATH (DLL-hijack guard)"
         );
     };
+    // The overlay service runs only the wintun.dll tunlion ships, byte for
+    // byte (`overlay_svc::wintun_pinned`).
+    if pinned {
+        let bytes = std::fs::read(&dll).with_context(|| format!("read {}", dll.display()))?;
+        if !super::overlay_svc::wintun_pinned(&bytes) {
+            bail!("{} is not the wintun.dll released with tunlion (SHA-256 differs); refusing to load it", dll.display());
+        }
+    }
     unsafe { wintun::load_from_path(&dll) }.map_err(|e| anyhow::anyhow!("load {}: {e}", dll.display()))
 }
 
@@ -262,7 +324,7 @@ fn wintun_error(context: &str, e: &dyn std::fmt::Display, elevated: bool) -> any
 }
 
 /// Split `addr/prefixlen`; a bare address defaults to a host route (/128 or /32).
-fn split_cidr(cidr: &str) -> (String, String) {
+pub(crate) fn split_cidr(cidr: &str) -> (String, String) {
     match cidr.split_once('/') {
         Some((a, p)) => (a.to_string(), p.to_string()),
         None => (cidr.to_string(), if cidr.contains(':') { "128".into() } else { "32".into() }),
@@ -272,9 +334,17 @@ fn split_cidr(cidr: &str) -> (String, String) {
 /// Route `cidr` at `dev` (the overlay prefix -> the Wintun adapter). An existing
 /// identical route ("already exists") is treated as success.
 pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
+    if super::overlay_svc::attached() {
+        return super::overlay_svc::request(&format!("route add {cidr}"));
+    }
+    netsh_route_add(cidr, dev)
+}
+
+/// The netsh half of [`add_route`], also the overlay service's.
+pub(crate) fn netsh_route_add(cidr: &str, dev: &str) -> Result<()> {
     let proto = if cidr.contains(':') { "ipv6" } else { "ipv4" };
-    let out = crate::l3::command("netsh")
-        .args(["interface", proto, "add", "route", cidr, &format!("interface={dev}")])
+    let out = netsh_command()
+        .args(["interface", proto, "add", "route", cidr, &format!("interface={dev}"), "store=active"])
         .output()
         .context("exec netsh")?;
     if !out.status.success() {
@@ -297,8 +367,16 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
 /// every advertisement, and a peer that withdraws a prefix twice must not turn
 /// into a stream of failures.
 pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
+    if super::overlay_svc::attached() {
+        return super::overlay_svc::request(&format!("route del {cidr}"));
+    }
+    netsh_route_del(cidr, dev)
+}
+
+/// The netsh half of [`del_route`], also the overlay service's.
+pub(crate) fn netsh_route_del(cidr: &str, dev: &str) -> Result<()> {
     let proto = if cidr.contains(':') { "ipv6" } else { "ipv4" };
-    let out = crate::l3::command("netsh")
+    let out = netsh_command()
         .args(["interface", proto, "delete", "route", cidr, &format!("interface={dev}")])
         .output()
         .context("exec netsh delete route")?;
@@ -320,6 +398,14 @@ pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
 /// alongside the primary v6 ULA). `set` first (idempotent for an existing adapter),
 /// then `add`, mirroring `open`.
 pub fn add_addr(cidr: &str, dev: &str) -> Result<()> {
+    if super::overlay_svc::attached() {
+        return super::overlay_svc::request(&format!("addr {cidr}"));
+    }
+    add_addr_here(cidr, dev)
+}
+
+/// The netsh half of [`add_addr`], also the overlay service's.
+pub(crate) fn add_addr_here(cidr: &str, dev: &str) -> Result<()> {
     let (addr, prefixlen) = split_cidr(cidr);
     assign_addr(&addr, &prefixlen, dev)
 }
@@ -340,7 +426,7 @@ pub fn add_addr(cidr: &str, dev: &str) -> Result<()> {
 /// status (which is 0 even for a rejected command): the listing is read back
 /// (briefly waiting for readiness) and a missing address is an error carrying
 /// the captured output.
-fn assign_addr(addr: &str, prefixlen: &str, dev: &str) -> Result<()> {
+pub(crate) fn assign_addr(addr: &str, prefixlen: &str, dev: &str) -> Result<()> {
     let v6 = addr.contains(':');
     let proto = if v6 { "ipv6" } else { "ipv4" };
     if v6 {
@@ -369,7 +455,7 @@ fn verify_listed(proto: &str, dev: &str, addr: &str) -> Result<()> {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let out = crate::l3::command("netsh")
+        let out = netsh_command()
             // Positional name: ipv4 takes `name=` and ipv6 `interface=`, but
             // both accept the bare adapter name.
             .args(["interface", proto, "show", "addresses", dev])
@@ -430,49 +516,72 @@ fn address_listed(listing: &str, addr: &str) -> bool {
         .any(|t| t == want)
 }
 
-/// Windows has no capability model; Wintun adapter creation needs Administrator.
-/// We can't self-elevate, so guide; the real check is the adapter-create error.
+/// Windows has no capability model: the kernel overlay is an elevated
+/// daemon's own Wintun adapter or the overlay service's. Guide; the real
+/// check is the open.
 pub fn ensure_net_admin_for_l3() -> bool {
+    if matches!(source(), Source::Own | Source::Service) {
+        return true;
+    }
     eprintln!(
-        "  L3 on Windows needs wintun.dll beside tunlion.exe and {}.",
+        "  L3 on Windows needs {}.",
         super::kernel_overlay_how(super::OverlayPlatform::Windows)
     );
     true
 }
 
-/// No one-time grant exists on Windows (Wintun needs an elevated daemon), so
-/// there is nothing to offer at `init`.
+/// The service is offered by `up --install` and the desktop installer, not
+/// at `init`, so there is nothing to offer there.
 pub fn l3_grant_pending() -> Option<String> {
     None
 }
 
 /// What blocks the kernel overlay whatever is granted: an elevated daemon
-/// running from a folder the user can change (`open` refuses it there).
+/// running from a folder the user can change, with no overlay service to
+/// ask (`open` refuses it there).
 pub fn l3_blocker() -> Option<String> {
-    if process_is_elevated() {
-        user_writable_install().map(|dir| super::user_writable_refusal(&dir))
-    } else {
-        None
+    match source() {
+        Source::UserWritable => user_writable_install().map(|dir| super::user_writable_refusal(&dir)),
+        _ => None,
     }
 }
 
-/// Wintun adapter creation needs an elevated token, and an elevated token
-/// must not run from a folder the user can change (see `open`): there the
-/// right is unavailable and `auto` uses the userspace overlay.
+/// The kernel-TUN right ([`source`]): an elevated daemon outside the user's
+/// folders, or the overlay service installed for this user, has it; a
+/// standard user without the service can get it with one approval.
 pub fn kernel_rights() -> super::KernelRights {
-    if process_is_elevated() {
-        if user_writable_install().is_some() {
-            return super::KernelRights::Unavailable;
-        }
-        super::KernelRights::Present
-    } else {
-        super::KernelRights::Missing
+    match source() {
+        Source::Own | Source::Service => super::KernelRights::Present,
+        Source::UserWritable => super::KernelRights::Unavailable,
+        Source::Missing => super::KernelRights::Missing,
     }
 }
 
+/// The System32 folder, from the system (never PATH or the environment):
+/// every program the overlay service or an elevated daemon runs comes from
+/// here, so a planted `netsh.exe` or `powershell.exe` on PATH is never run.
+pub(crate) fn system_dir() -> std::path::PathBuf {
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".to_string() };
+    std::path::PathBuf::from(dir)
+}
+
+/// `netsh`, by its absolute System32 path.
+pub(crate) fn netsh_command() -> std::process::Command {
+    crate::l3::command(system_dir().join("netsh.exe"))
+}
+
+/// Windows PowerShell, by its absolute System32 path.
+pub(crate) fn powershell() -> std::process::Command {
+    crate::l3::command(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"))
+}
 
 fn netsh(args: &[&str]) -> Result<()> {
-    let out = crate::l3::command("netsh").args(args).output().context("exec netsh")?;
+    let out = netsh_command().args(args).output().context("exec netsh")?;
     if !out.status.success() {
         let msg = format!(
             "{}{}",

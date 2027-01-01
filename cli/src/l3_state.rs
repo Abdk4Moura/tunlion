@@ -286,8 +286,7 @@ mod tests {
         use filament_peerloop::mesh::OverlayPlatform;
         for platform in [OverlayPlatform::Linux, OverlayPlatform::Macos, OverlayPlatform::Windows] {
             let note = userspace_note(platform);
-            // The `tunlion ...` ones; Windows also names a PowerShell line
-            // that runs the Program Files copy by its path.
+            // The `tunlion ...` ones.
             let cmds: Vec<&str> = note.split('`').skip(1).step_by(2).filter(|c| c.starts_with("tunlion ")).collect();
             assert!(!cmds.is_empty(), "{platform:?}: {note}");
             for cmd in cmds {
