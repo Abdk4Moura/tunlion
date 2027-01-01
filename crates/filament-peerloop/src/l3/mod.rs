@@ -1801,6 +1801,10 @@ impl L3 {
                 self.log.paint(Tone::Ok, self.log.glyph_ok()),
                 in_use.as_deref().unwrap_or("the exit node"),
             ));
+            if let Some(i) = filament_transport::underlay::physical_interface() {
+                let (live, bound) = filament_transport::underlay::registered();
+                self.log.debug(&format!("  exit: {bound} of {live} underlay socket(s) bound to interface {i}"));
+            }
         } else if in_use.is_none() && was.is_some() {
             self.log.say("  exit route withdrawn; traffic uses the ordinary path again");
         }
