@@ -63,7 +63,7 @@ pub fn lookups_use_resolved(etc_resolv: Option<&str>, stub: Option<&str>, nsswit
 /// Linux: (systemd-resolved runs, the host's lookups go through it), read
 /// from the files. Blocking: call it off the async workers.
 #[cfg(target_os = "linux")]
-pub fn linux_lookup_path() -> (bool, bool) {
+pub fn linux_lookup_path_blocking() -> (bool, bool) {
     let read = |p: &str| std::fs::read_to_string(p).ok();
     let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
     let in_path = lookups_use_resolved(

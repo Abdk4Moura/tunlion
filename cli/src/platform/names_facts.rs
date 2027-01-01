@@ -31,7 +31,7 @@ pub(crate) async fn resolver() -> Resolver {
     {
         // The resolver's files read on a blocking thread, never this worker.
         let (resolved, in_path) =
-            tokio::task::spawn_blocking(filament_peerloop::names_reach::linux_lookup_path).await.unwrap_or((false, false));
+            tokio::task::spawn_blocking(filament_peerloop::names_reach::linux_lookup_path_blocking).await.unwrap_or((false, false));
         let registered = filament_peerloop::l3::resolve1::has_dns(filament_peerloop::mesh::IFNAME, filament_peerloop::dns::RESPONDER_V6).await;
         Resolver { resolved, in_path, registered }
     }

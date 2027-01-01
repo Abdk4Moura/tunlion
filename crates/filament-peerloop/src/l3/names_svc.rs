@@ -764,7 +764,7 @@ impl NameService {
         // Read here, on the blocking pool: whether the host's lookups would
         // reach the registration at all.
         #[cfg(target_os = "linux")]
-        let (resolved, in_path) = crate::names_reach::linux_lookup_path();
+        let (resolved, in_path) = crate::names_reach::linux_lookup_path_blocking();
         #[cfg(not(target_os = "linux"))]
         let (resolved, in_path) = (true, true);
         let reach = crate::names_reach::reach(
