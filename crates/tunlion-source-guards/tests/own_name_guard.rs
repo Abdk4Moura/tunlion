@@ -1,54 +1,102 @@
-//! This device's name is one notion (2027-01-01: the Mac's `name` setting
-//! said `mac` while every other device listed the owner-signed
-//! `macs-macbook-pro`, and `exec mac` failed on them).
+//! This device's name has one owner: `filament_peerloop::device_name::this_device`.
 //!
-//! - Read: `display_name_of` (cli/src/main.rs) is the one place the CLI names
-//!   this device, through `device_name::my_name`: the owner-signed name
-//!   first, the one other devices list it by.
-//! - Write: `set name` on one of the owner's devices is the signed rename of
-//!   this device (`settings::set_own_name` -> `freeze_cmd::rename_self`), the
-//!   same run as `devices rename`, and that run keeps the setting in step. The
-//!   setting is otherwise written only by setup, before any name is signed,
-//!   and by the signed read (`signed_name_read`), so the setting is the last
-//!   signed name known and a silent store never changes the name.
-//! - Cost: `display_name_of` reads the signed name only from what the
-//!   process holds (`signed_name_held`), never opening the store.
-//! - The setting's help says so.
+//! The name other devices list a device by is the one the owner signed (its
+//! `Enrol`, or the newest `Rename`). Before enrolment it is the proposed name
+//! (the `name` setting, `TUNLION_NAME`, the host's, the key's). The CLI, the
+//! daemon and the core (Android) each used to put that together themselves:
+//! the core never read the signed name (2027-01-01 root-cause pass, bug 5 and
+//! D item 8), and the CLI kept the signed name copied into its `name` setting
+//! with a marker key saying whether the copy was current. Now every surface
+//! asks `this_device`, nothing caches the answer, and a second decider fails
+//! here.
+//!
+//! - `my_name(` (signed first) is called only in device_name.rs.
+//! - `own_name(` with a configured name (this device's proposal) is called
+//!   only in device_name.rs; `own_name(None, ..)` names another device by its
+//!   key and is not this decision.
+//! - The CLI (`display_name_of`), the core (`own_device_name`,
+//!   `Core::device_name`) and the daemon's own answer name ask `this_device(`.
+//! - No cache: no marker key, and the `name` setting is written only as the
+//!   proposal (setup, `set name` before enrolment, the core's chosen name).
 //!
 //! The model side (a rename on one device is what a second device lists) is
 //! `access_store::tests::the_name_a_device_answers_as_is_the_one_another_lists`.
 
 use tunlion_source_scan::{body_of, production, workspace_read, workspace_sources};
 
-fn cli_production() -> Vec<(String, String)> {
-    workspace_sources(&["cli/src"])
+const HOME: &str = "crates/filament-peerloop/src/device_name.rs";
+
+fn production_sources() -> Vec<(String, String)> {
+    workspace_sources(&["cli/src", "crates/tunlion-core/src", "crates/filament-peerloop/src", "desktop"])
         .into_iter()
-        .filter(|(rel, _)| !rel.ends_with("tests.rs") && !rel.contains("/tests/"))
+        .filter(|(rel, _)| {
+            !rel.ends_with("tests.rs") && !rel.contains("/tests/") && !rel.contains("/sim/") && !rel.contains("/target")
+        })
         .map(|(rel, text)| (rel, production(&text)))
         .collect()
 }
 
-#[test]
-fn the_cli_names_this_device_in_one_place() {
-    let main = production(&workspace_read("cli/src/main.rs"));
-    let body = body_of(&main, "pub(crate) fn display_name_of(", "}");
-    assert!(body.contains("device_name::my_name("), "display_name_of must name this device with device_name::my_name");
-    assert!(body.contains("signed_name_held"), "display_name_of must read the owner-signed name");
-    let held = body_of(&main, "fn signed_name_held(", "}");
-    assert!(held.contains("held_active_now(") && !held.contains("given_names_here") && !held.contains("access_book::read"), "the cheap read never opens the store: {held}");
-    let mut makers = Vec::new();
-    for (rel, text) in cli_production() {
+fn calls(needle: &str, skip: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut at = Vec::new();
+    for (rel, text) in production_sources() {
+        if rel == HOME {
+            continue;
+        }
         for (i, l) in text.lines().enumerate() {
-            if l.contains("device_name::my_name(") {
-                makers.push(format!("{rel}:{}", i + 1));
+            let t = l.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let mut rest = l;
+            while let Some(p) = rest.find(needle) {
+                let after = &rest[p + needle.len()..];
+                if !skip(after) {
+                    at.push(format!("{rel}:{}: {}", i + 1, t));
+                }
+                rest = after;
             }
         }
     }
-    assert_eq!(makers.len(), 1, "one caller of my_name in the CLI (display_name_of): {makers:?}");
-    // The setting's read answers the same name.
-    let settings = production(&workspace_read("cli/src/settings.rs"));
-    let resolve = body_of(&settings, "pub fn resolve(", "}");
-    assert!(resolve.contains("own_signed_name()"), "`set name` must read the owner-signed name first");
+    at
+}
+
+#[test]
+fn one_function_decides_this_devices_name() {
+    let signed_first = calls("my_name(", |_| false);
+    assert!(signed_first.is_empty(), "name this device with device_name::this_device, not my_name:\n{}", signed_first.join("\n"));
+    let proposals = calls("own_name(", |after| after.trim_start().starts_with("None"));
+    assert!(proposals.is_empty(), "name this device with device_name::this_device, not own_name(configured, ..):\n{}", proposals.join("\n"));
+
+    let main = production(&workspace_read("cli/src/main.rs"));
+    assert!(body_of(&main, "pub(crate) fn display_name_of(", "}").contains("this_device("), "the CLI's name asks this_device");
+    let lib = production(&workspace_read("crates/tunlion-core/src/lib.rs"));
+    assert!(body_of(&lib, "    pub(crate) fn own_device_name(", "    }").contains("this_device("), "the core's name asks this_device");
+    let enrollment = production(&workspace_read("crates/tunlion-core/src/enrollment.rs"));
+    assert!(body_of(&enrollment, "    pub fn device_name(", "    }").contains("this_device("), "Core::device_name asks this_device");
+    let dispatch = production(&workspace_read("crates/filament-peerloop/src/recv/dispatch.rs"));
+    assert!(dispatch.contains("device_name::this_device("), "the daemon's own name asks this_device");
+}
+
+#[test]
+fn nothing_caches_this_devices_name() {
+    for (rel, text) in production_sources() {
+        for gone in ["SIGNED_NAME_MARK", "\"name-signed\"", "fn signed_name_held", "fn signed_name_of_self"] {
+            assert!(!text.contains(gone), "{rel}: {gone}: this device's name is asked from device_name::this_device, never cached");
+        }
+    }
+    // The `name` setting is the proposal only: written by setup, and by
+    // `set name` before the owner names the device (the registry's plain
+    // write), never as a copy of the signed name.
+    let mut writers = Vec::new();
+    for (rel, text) in production_sources() {
+        for (i, l) in text.lines().enumerate() {
+            if l.contains("config_set(\"name\"") {
+                writers.push(format!("{rel}:{}", i + 1));
+            }
+        }
+    }
+    let files: Vec<&str> = writers.iter().map(|w| w.split(':').next().unwrap()).collect();
+    assert_eq!(files, ["cli/src/owner_proof.rs"], "the name setting's writers: {writers:?}");
 }
 
 #[test]
@@ -66,23 +114,6 @@ fn a_name_change_on_an_owners_device_is_the_signed_rename() {
     }
     let run = body_of(&freeze, "async fn rename_as(", "}");
     assert!(run.contains("begin_owner_unlock("), "an unattended rename asks for the owner unlock, as freeze and remove do");
-    assert!(run.contains("if dev == me") && run.contains("config_set(\"name\""), "a signed rename of this device keeps the setting in step");
-
-    let mut writers = Vec::new();
-    for (rel, text) in cli_production() {
-        for (i, l) in text.lines().enumerate() {
-            if l.contains("config_set(\"name\"") {
-                writers.push(format!("{rel}:{}", i + 1));
-            }
-        }
-    }
-    writers.sort();
-    let files: Vec<&str> = writers.iter().map(|w| w.split(':').next().unwrap()).collect();
-    // Setup (before any name is signed), the signed rename of this device,
-    // and the signed read that keeps the setting in step (`signed_name_read`).
-    assert_eq!(files, ["cli/src/freeze_cmd.rs", "cli/src/main.rs", "cli/src/owner_proof.rs"], "the name setting's writers: {writers:?}");
-    let main = production(&workspace_read("cli/src/main.rs"));
-    assert!(body_of(&main, "pub(crate) fn signed_name_read(", "}").contains("config_set(\"name\""), "the signed read keeps the setting in step");
 }
 
 #[test]
