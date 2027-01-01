@@ -77,11 +77,13 @@ export global FocusVisible {
     }
 }
 
-// Where the keyboard goes when the control that had it is gone (a sheet
-// closed by a press or a key): the page underneath, at its tab in the
-// sidebar. The window's land() asks; the selected tab answers.
+// Where the keyboard goes when the control that had it may be gone (the
+// page changed, a sheet opened or closed, a page moved a step): the
+// window's land() decides and asks; the selected tab in the sidebar
+// answers, or, with in-page, the page's own picked item.
 export global Landing {
     in-out property <int> asked;
+    in-out property <bool> in-page;
 }
 
 // The mark: an arch with the accent door.
@@ -768,7 +770,7 @@ export component NavItem inherits Rectangle {
     callback clicked;
     property <int> landing: Landing.asked;
     changed landing => {
-        if (root.selected) {
+        if (root.selected && !Landing.in-page) {
             fs.focus();
         }
     }
