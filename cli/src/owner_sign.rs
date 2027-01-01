@@ -75,6 +75,19 @@ pub(crate) fn mode_unlock(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> 
     mode(can_prompt, yes, auth)
 }
 
+/// The mode for a rename ([`mode_unlock`]'s), except that an unattended run
+/// with no unlock reachable here (no phone to ask, no Touch ID key) queues
+/// for `tunlion pending confirm` instead of refusing. A rename is not a
+/// lost-device action that must land now, and queueing signs nothing: an
+/// owner device whose only owner key is a file still never signs
+/// unattended, it confirms at its terminal. Pure.
+pub(crate) fn unlock_or_queue(mode: Mode, unlock_reachable: bool) -> Mode {
+    match mode {
+        Mode::Unlock if !unlock_reachable => Mode::Queue,
+        m => m,
+    }
+}
+
 /// [`mode_unlock`] for this process.
 pub(crate) fn mode_here_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Mode> {
     mode_unlock(!json && interactive_allowed(), yes, auth)

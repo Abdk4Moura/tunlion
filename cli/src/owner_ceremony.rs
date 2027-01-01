@@ -75,6 +75,17 @@ impl Ceremony {
         Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
     }
 
+    /// [`Ceremony::begin_owner_unlock`]'s run, queued instead where the
+    /// unlock has nothing to use here ([`owner_sign::unlock_or_queue`]).
+    pub(crate) fn queue_without_unlock(self, unlock_reachable: bool) -> Ceremony {
+        Ceremony { mode: owner_sign::unlock_or_queue(self.mode, unlock_reachable), ..self }
+    }
+
+    /// Whether this run would sign through the unattended owner unlock.
+    pub(crate) fn unlocks(&self) -> bool {
+        self.mode == Mode::Unlock
+    }
+
     /// A run whose person already said yes to this exact change (a code join's
     /// "Add it?"): the consent step is over, the signer will not ask again.
     pub(crate) fn consented() -> Ceremony {

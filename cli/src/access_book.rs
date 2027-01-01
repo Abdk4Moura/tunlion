@@ -124,6 +124,36 @@ pub(crate) fn read<R>(f: impl FnOnce(&PersistentAccessStore) -> R) -> Option<R> 
     current().map(|ps| f(&ps))
 }
 
+/// Run `f` on the store this process already holds for the files as they
+/// stand, when it is active: never an open (a fresh command would pay for the
+/// whole log's verification). `None`: no store held now, or none active.
+pub(crate) fn held_active_now<R>(f: impl FnOnce(&PersistentAccessStore) -> R) -> Option<R> {
+    let dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return None;
+    }
+    if let Some(held) = filament_peerloop::access_store::daemon_store(&dir) {
+        return Some(f(&held));
+    }
+    let stamp = Stamp::of(&dir, &STORE_FILES);
+    let store = {
+        let book = BOOK.lock().unwrap_or_else(|p| p.into_inner());
+        book.as_ref().filter(|h| h.dir == dir && h.stamp == stamp).and_then(|h| h.store.clone())
+    };
+    store.map(|ps| f(&ps))
+}
+
+/// [`read_active`] that tells "no active store" from "a store that did not
+/// answer". With no active store `f` is not run and the answer is
+/// `Some(R::default())`; `None` only when the store is active and did not
+/// open (busy, unreadable).
+pub(crate) fn answer_active<R: Default>(f: impl FnOnce(&PersistentAccessStore) -> R) -> Option<R> {
+    if !PersistentAccessStore::exists(&crate::settings::config_dir()) {
+        return Some(R::default());
+    }
+    read(f)
+}
+
 /// Run `f` on the opened store when it is active (setup finished), as the
 /// readers that ask `PersistentAccessStore::exists` first see it. `None`
 /// otherwise.

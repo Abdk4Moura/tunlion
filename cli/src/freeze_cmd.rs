@@ -199,8 +199,11 @@ pub(crate) async fn rename_self(new_name: String, json_out: bool, yes: bool) -> 
 
 /// The one rename run: `device` named, or this device (`None`). Without a
 /// person at the prompt (the desktop app) it asks for the owner unlock, the
-/// phone then Touch ID, as `freeze` and `remove` do. A signed rename of this
-/// device is also this device's `name` setting, so the two never part.
+/// phone then Touch ID, as `freeze` and `remove` do; where neither is here
+/// (an owner key held only in a file) it queues for `pending confirm`, which
+/// signs at the terminal ([`owner_sign::unlock_or_queue`]). `--yes` queues,
+/// as [`owner_sign::mode`] says for every owner action. A signed rename of
+/// this device is also this device's `name` setting, so the two never part.
 async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     if let Some(why) = not_the_owner_says(&config_dir) {
@@ -219,6 +222,11 @@ async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs
         return Err(err(ExitKind::Usage, format!("'{new_name}' leaves no usable name (letters, digits and dashes)")));
     };
     let Object::Rename { name: to, .. } = object.clone() else { unreachable!() };
+    let c = if c.unlocks() {
+        c.queue_without_unlock(crate::owner_proof::unattended_unlock_reachable(&config_dir, &ps, &me, &object))
+    } else {
+        c
+    };
     let from = crate::access_target::label(&dev);
     c.ask(&Screen {
         entries: vec![Entry::Say(format!("Rename {from} ({}) to {to}.", crate::pending_view::fingerprint_long(&dev)))],
