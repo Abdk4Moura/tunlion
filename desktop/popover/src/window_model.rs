@@ -1704,16 +1704,20 @@ pub fn this_word() -> &'static str {
     }
 }
 
-/// The owner proof this OS offers in a button ("Confirm with Touch ID"):
-/// Touch ID on a Mac, Windows Hello on a Windows PC (each holds an owner
-/// key); elsewhere the owner's passkey.
+/// The owner proof this OS offers in a button ("Confirm with Touch ID"),
+/// the one place the window's proof words come from. A Mac holds an owner
+/// key behind Touch ID, a Windows PC behind Windows Hello. Linux (and any
+/// other OS) has no platform passkey: the CLI signs there with this
+/// device's owner key, or a security key when one is plugged in (both owner
+/// keys, `owner_proof::prompted_signers`), so the words name the owner key
+/// and promise no passkey.
 pub fn proof_word() -> &'static str {
     if cfg!(target_os = "macos") {
         "Touch ID"
     } else if cfg!(windows) {
         "Windows Hello"
     } else {
-        "your passkey"
+        "your owner key"
     }
 }
 
@@ -2928,6 +2932,20 @@ mod tests {
         let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});
         assert!(!fleet(Some(&cut), None, None, "x").here);
         assert!(!fleet(None, None, None, "x").here, "no owner store");
+    }
+
+    /// No platform passkey on Linux: the proof words never promise one.
+    #[test]
+    fn the_proof_words_name_a_method_this_os_has() {
+        let w = proof_word();
+        if cfg!(target_os = "macos") {
+            assert_eq!(w, "Touch ID");
+        } else if cfg!(windows) {
+            assert_eq!(w, "Windows Hello");
+        } else {
+            assert_eq!(w, "your owner key");
+            assert!(!w.contains("passkey"));
+        }
     }
 
     /// The intended primary setup: a Touch ID owner key here and no file
