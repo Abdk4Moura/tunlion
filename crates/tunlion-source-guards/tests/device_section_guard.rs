@@ -36,7 +36,8 @@ fn production_lines(text: &str) -> Vec<String> {
 /// The lines of the top-level item that starts with `start`, up to its
 /// closing brace in the first column, trimmed.
 fn body_of(text: &str, start: &str) -> Vec<String> {
-    let lines: Vec<&str> = tunlion_source_scan::production(text).lines().collect();
+    let production = tunlion_source_scan::production(text);
+    let lines: Vec<&str> = production.lines().collect();
     let at = lines.iter().position(|l| l.starts_with(start)).unwrap_or_else(|| panic!("{start} is gone"));
     let end = lines[at + 1..].iter().position(|l| *l == "}").map_or(lines.len() - 1, |e| at + 1 + e);
     lines[at..=end].iter().map(|l| l.trim_start().to_string()).filter(|l| !l.starts_with("//")).collect()

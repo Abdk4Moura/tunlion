@@ -220,7 +220,9 @@ enum ProofFor {
     /// Revoke a join key: its argv (`join-key revoke ID --json`) and id.
     KeyRevoke { argv: Vec<String>, key_id: String },
     /// Freeze or remove a lost device: the CLI's own verb and argv.
-    Cut { action: &'static str, argv: Vec<String>, name: String },
+    /// `name` addresses the device (its key name, where the CLI gives one);
+    /// `shown` is the name every line about it says, never a key fragment.
+    Cut { action: &'static str, argv: Vec<String>, name: String, shown: String },
 }
 
 impl ProofFor {
@@ -1974,11 +1976,9 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
     if c.st.borrow().proof.is_some() {
         return;
     }
-    if !c.st.borrow().device(&name).is_some_and(wm::is_mine) {
-        return;
-    }
+    let Some(shown) = c.st.borrow().device(&name).filter(|d| wm::is_mine(d)).map(|d| d.shown()) else { return };
     let argv = bridge::cut::argv(action, &name);
-    start_proof(c, ProofFor::Cut { action, argv, name }, false);
+    start_proof(c, ProofFor::Cut { action, argv, name, shown }, false);
 }
 
 /// Forget a device on this device: the CLI's own `devices forget`, once the
@@ -2159,7 +2159,9 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
-        ProofFor::Cut { action, name, .. } => {
+        // Said by the device's shown name: after a removal its row can carry
+        // only its key name, and "key 9b25 0fdc is removed." named nothing.
+        ProofFor::Cut { action, shown: name, .. } => {
             use bridge::cut::Outcome;
             match bridge::cut::outcome(action, &name, Some((code.unwrap_or(-1), said))) {
                 Outcome::Frozen(line) | Outcome::Removed(line) => {

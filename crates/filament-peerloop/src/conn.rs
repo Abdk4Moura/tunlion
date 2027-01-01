@@ -1066,6 +1066,8 @@ pub fn peer_name_of_binding(name: &str) -> Option<&str> {
 }
 
 pub fn shown_direct_route(label: &str, t: &Arc<dyn Transport>) -> String {
+    // A LAN-transport link at a public address is direct (`daemon_ctl::direct_label`).
+    let label = crate::daemon_ctl::direct_label(label, t.remote_addr());
     match (label, t.remote_addr()) {
         ("direct-quic", Some(remote)) => filament_transport::net::direct_route_label(remote),
         // Met by local discovery, no server: "lan (direct over wlan0)".
