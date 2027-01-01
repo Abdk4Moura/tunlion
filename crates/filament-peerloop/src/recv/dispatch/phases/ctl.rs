@@ -374,10 +374,16 @@ impl RecvLoop<'_> {
                                     .unwrap_or(0),
                                 _ => 0,
                             };
-                            let unusable = crate::mesh::route::unusable_exits(l3_claims.claims().map(|c| {
-                                let advertises = c.advertised.iter().any(|a| crate::access_gate::is_exit_cidr(a));
-                                (c.who.as_str(), rank(&c.via), advertises, &c.facts)
-                            }));
+                            // This device's own block first: on the userspace
+                            // overlay no exit route installs here at all.
+                            let here = m.is_userspace().then_some(crate::mesh::route::ForwardBlock::Userspace);
+                            let unusable = crate::mesh::route::unusable_exits(
+                                l3_claims.claims().map(|c| {
+                                    let advertises = c.advertised.iter().any(|a| crate::access_gate::is_exit_cidr(a));
+                                    (c.who.as_str(), rank(&c.via), advertises, &c.facts)
+                                }),
+                                here,
+                            );
                             let unusable: Vec<Value> = unusable.iter().map(|u| json!({ "router": u.router, "why": u.why })).collect();
                             o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use, "unusable": unusable }));
                         }

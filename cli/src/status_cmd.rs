@@ -784,7 +784,13 @@ mod status_exit_node_tests {
         for b in filament_peerloop::mesh::route::ForwardBlock::ALL {
             let w = crate::api_types::exit_unusable_words("r", b.code());
             assert!(w != fallback && !w.contains('\u{2014}'), "{b:?}: {w}");
+            let here = crate::api_types::exit_unusable_words("r", &b.here_code());
+            assert!(here != fallback && here != w && here.contains("this device"), "{b:?} here: {here}");
         }
+        assert_eq!(
+            crate::api_types::exit_unusable_words("nas", &filament_peerloop::mesh::route::ForwardBlock::Userspace.here_code()),
+            "Granted, but this device cannot use nas: this device runs without the kernel overlay."
+        );
         assert_eq!(line(json!({"mode": "kernel"})), None);
     }
 }

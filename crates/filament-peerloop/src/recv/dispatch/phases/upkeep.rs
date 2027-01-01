@@ -1356,7 +1356,7 @@ impl RecvLoop<'_> {
         let Some(snap) = self.reads.access_cache.decision_snapshot(&dir) else { return };
         let now = self.host.now_secs();
         let connected = crate::mesh::route::connected_prefixes();
-        let basis = crate::mesh::route::RouteBasis { revision: snap.revision, connected, epoch: now / 30 };
+        let basis = crate::mesh::route::RouteBasis { revision: snap.revision, connected, kernel_routes: !l3.is_userspace(), epoch: now / 30 };
         let verified = &self.mesh.l3_verified;
         let changes = self.mesh.l3_claims.judge(
             basis,

@@ -3402,7 +3402,7 @@ mod tests {
                         };
                         let step = |book: &mut RouteBook<_>, revision: u64, rank: u8| {
                             book.judge(
-                                RouteBasis { revision, connected: Vec::new(), epoch: 0 },
+                                RouteBasis { revision, connected: Vec::new(), kernel_routes: true, epoch: 0 },
                                 |_| true,
                                 move |_, _| rank,
                             )

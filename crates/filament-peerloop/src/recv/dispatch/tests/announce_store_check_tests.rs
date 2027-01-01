@@ -316,6 +316,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
                 paired: true,
                 advertised: &[],
                 connected: &[],
+                kernel_routes: true,
             },
         );
         StoreDone::L3AnnounceChecked(L3AnnounceChecked {

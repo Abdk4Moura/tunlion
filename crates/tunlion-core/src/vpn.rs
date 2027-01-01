@@ -519,7 +519,7 @@ mod tests {
     ) -> Installed {
         use filament_peerloop::mesh::route::RouteBasis;
         book.claim("pid-desk", DESK, "desk", advertised.iter().map(|a| a.to_string()).collect(), link);
-        book.judge(RouteBasis { revision, connected: Vec::new(), epoch: 0 }, |_| true, move |_, _| rank);
+        book.judge(RouteBasis { revision, connected: Vec::new(), kernel_routes: true, epoch: 0 }, |_| true, move |_, _| rank);
         let accepted = book.claims().next().map(|c| c.last.accepted.clone()).unwrap_or_default();
         let prefixes = accepted
             .iter()

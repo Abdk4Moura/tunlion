@@ -589,6 +589,15 @@ pub fn route_offer_words(router: &str, o: &RouteOffer) -> String {
 /// `l3.exits.unusable` (`mesh::route::ForwardBlock::code`, or
 /// `not-serving`). Pure.
 pub fn exit_unusable_words(router: &str, why: &str) -> String {
+    // This device's own reason (`ForwardBlock::here_code`: "here-" and the
+    // block's code), not the router's.
+    if let Some(code) = why.strip_prefix("here-") {
+        let reason = match code {
+            "userspace" => "this device runs without the kernel overlay",
+            _ => "this device cannot route through an exit node",
+        };
+        return format!("Granted, but this device cannot use {router}: {reason}.");
+    }
     let reason = match why {
         "userspace" => "it runs without the kernel overlay",
         "platform" => "only Linux devices can be exit nodes",

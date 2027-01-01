@@ -48,6 +48,9 @@ pub enum RouteRefusal {
     /// It overlaps a range that is never routed (loopback, link-local,
     /// multicast, the unspecified or limited-broadcast address).
     Reserved(Prefix),
+    /// Granted and sound, but this device's overlay runs in userspace: no
+    /// kernel route can carry it here (`RouteFacts::kernel_routes`).
+    NoKernelRoute,
 }
 
 impl RouteRefusal {
@@ -67,6 +70,9 @@ impl RouteRefusal {
             RouteRefusal::Reserved(net) => {
                 format!("route {cidr} via {via} refused: it overlaps {net}, which is never routed")
             }
+            RouteRefusal::NoKernelRoute => format!(
+                "route {cidr} via {via} not installed: this device runs without the kernel overlay, so no route can carry it here"
+            ),
         }
     }
 
@@ -87,6 +93,11 @@ pub struct RouteFacts<'a> {
     /// The networks this device is directly connected to: its interfaces'
     /// subnets, both families, the overlay's own included.
     pub connected: &'a [Prefix],
+    /// This device installs routes in the kernel (the kernel TUN, or the
+    /// phone's VPN interface): false on the userspace overlay
+    /// (`MeshTunnel::is_userspace`), where no route is ever installed, so
+    /// none is accepted and the clients say why (`unusable_exits`).
+    pub kernel_routes: bool,
 }
 
 /// Do two prefixes share any address? Family-aware.
@@ -107,13 +118,16 @@ pub fn decide_route(cidr: &str, facts: &RouteFacts<'_>) -> Result<Prefix, RouteR
         return Err(RouteRefusal::ExitBelowRank2 { rank: facts.rank });
     }
     if p.is_exit() {
-        return Ok(p);
+        return if facts.kernel_routes { Ok(p) } else { Err(RouteRefusal::NoKernelRoute) };
     }
     if let Some(net) = tunlion_access::net::special_prefixes().iter().find(|r| overlaps(&p, r)) {
         return Err(RouteRefusal::Reserved(*net));
     }
     if let Some(net) = facts.connected.iter().find(|c| overlaps(&p, c)) {
         return Err(RouteRefusal::OverlapsConnected(*net));
+    }
+    if !facts.kernel_routes {
+        return Err(RouteRefusal::NoKernelRoute);
     }
     Ok(p)
 }
@@ -146,7 +160,17 @@ impl ForwardBlock {
             ForwardBlock::Platform => "platform",
         }
     }
+
+    /// The same block said of THIS device (the one granted the exit), in an
+    /// unusable row: its code after [`HERE`].
+    pub fn here_code(self) -> String {
+        format!("{HERE}{}", self.code())
+    }
 }
+
+/// The prefix of an unusable row's reason that is this device's own, not
+/// the router's ([`ForwardBlock::here_code`]).
+pub const HERE: &str = "here-";
 
 /// What the router side of an exit grant says when the router advertises
 /// nothing that grant names: the router is linked and forwards, but is not
@@ -188,13 +212,24 @@ pub struct UnusableExit {
 /// advertises an exit route, and its signed facts. Granted (rank at least
 /// `EXIT_MIN_RANK`) and advertising none: unusable, with the router's own
 /// reason. Sorted by router, each once. Pure.
-pub fn unusable_exits<'a>(routers: impl IntoIterator<Item = (&'a str, u8, bool, &'a filament_overlay::Facts)>) -> Vec<UnusableExit> {
+///
+/// `here`: why THIS device cannot install an exit route at all (its overlay
+/// runs in userspace: [`RouteRefusal::NoKernelRoute`]); then every granted
+/// exit is unusable for that reason ([`ForwardBlock::here_code`]), whatever
+/// the router says.
+pub fn unusable_exits<'a>(
+    routers: impl IntoIterator<Item = (&'a str, u8, bool, &'a filament_overlay::Facts)>,
+    here: Option<ForwardBlock>,
+) -> Vec<UnusableExit> {
     let mut out: Vec<UnusableExit> = routers
         .into_iter()
-        .filter(|(_, rank, advertises, _)| *rank >= tunlion_access::net::EXIT_MIN_RANK && !*advertises)
+        .filter(|(_, rank, advertises, _)| *rank >= tunlion_access::net::EXIT_MIN_RANK && (here.is_some() || !*advertises))
         .map(|(router, _, _, facts)| UnusableExit {
             router: router.to_string(),
-            why: facts.cannot_forward.clone().unwrap_or_else(|| NOT_SERVING.to_string()),
+            why: match here {
+                Some(b) => b.here_code(),
+                None => facts.cannot_forward.clone().unwrap_or_else(|| NOT_SERVING.to_string()),
+            },
         })
         .collect();
     out.sort_by(|a, b| a.router.cmp(&b.router));
@@ -357,11 +392,11 @@ pub struct RouteAcceptance {
 
 /// [`decide_route`] for every prefix one peer advertised. `ranks[i]` is the
 /// owner rank behind `advertised[i]` (a missing rank is 0: not granted).
-pub fn accept_advertised(advertised: &[String], ranks: &[u8], connected: &[Prefix]) -> RouteAcceptance {
+pub fn accept_advertised(advertised: &[String], ranks: &[u8], connected: &[Prefix], kernel_routes: bool) -> RouteAcceptance {
     let mut out = RouteAcceptance { accepted: Vec::new(), refused: Vec::new() };
     for (i, cidr) in advertised.iter().enumerate() {
         let rank = ranks.get(i).copied().unwrap_or(0);
-        match decide_route(cidr, &RouteFacts { rank, connected }) {
+        match decide_route(cidr, &RouteFacts { rank, connected, kernel_routes }) {
             Ok(p) => {
                 let s = p.to_string();
                 if !out.accepted.contains(&s) {
@@ -440,6 +475,8 @@ pub struct RouteClaim<T: ?Sized> {
 pub struct RouteBasis {
     pub revision: u64,
     pub connected: Vec<Prefix>,
+    /// [`RouteFacts::kernel_routes`].
+    pub kernel_routes: bool,
     pub epoch: u64,
 }
 
@@ -541,7 +578,7 @@ impl<T: ?Sized> RouteBook<T> {
             let Some(transport) = c.transport.upgrade() else { continue };
             c.due = false;
             let ranks: Vec<u8> = c.advertised.iter().map(|x| rank(&c.via, x)).collect();
-            let acceptance = accept_advertised(&c.advertised, &ranks, &basis.connected);
+            let acceptance = accept_advertised(&c.advertised, &ranks, &basis.connected, basis.kernel_routes);
             let news = route_news(&c.last, &acceptance);
             let moved = acceptance.accepted != c.last.accepted;
             c.last = acceptance;
@@ -609,19 +646,22 @@ mod tests {
     ];
 
     /// What the decision must be, stated from the rules alone.
-    fn oracle(cidr: &str, rank: u8, connected: &[&str]) -> Result<(), &'static str> {
+    fn oracle(cidr: &str, rank: u8, connected: &[&str], kernel: bool) -> Result<(), &'static str> {
         let Some((_, _, _, len)) = range(cidr) else { return Err("malformed") };
         if rank == 0 {
             return Err("not granted");
         }
-        if len == 0 {
-            return if rank >= 2 { Ok(()) } else { Err("exit below rank 2") };
+        if len == 0 && rank < 2 {
+            return Err("exit below rank 2");
         }
-        if RESERVED.iter().any(|r| oracle_overlap(cidr, r)) {
+        if len != 0 && RESERVED.iter().any(|r| oracle_overlap(cidr, r)) {
             return Err("reserved");
         }
-        if connected.iter().any(|c| oracle_overlap(cidr, c)) {
+        if len != 0 && connected.iter().any(|c| oracle_overlap(cidr, c)) {
             return Err("overlaps connected");
+        }
+        if !kernel {
+            return Err("no kernel route");
         }
         Ok(())
     }
@@ -634,13 +674,15 @@ mod tests {
             Err(RouteRefusal::ExitBelowRank2 { .. }) => Err("exit below rank 2"),
             Err(RouteRefusal::Reserved(_)) => Err("reserved"),
             Err(RouteRefusal::OverlapsConnected(_)) => Err("overlaps connected"),
+            Err(RouteRefusal::NoKernelRoute) => Err("no kernel route"),
         }
     }
 
     /// THE GUARD: every prefix shape x every rank x every connected set, the
     /// decision equals the rules. Install exactly when there is an owner
-    /// grant, an exit route only at rank 2 or more, and a non-exit route only
-    /// when it touches neither this device's own networks nor a reserved range.
+    /// grant, an exit route only at rank 2 or more, a non-exit route only
+    /// when it touches neither this device's own networks nor a reserved
+    /// range, and either only on a device that installs kernel routes.
     #[test]
     fn the_decision_is_the_rules_for_every_combination() {
         let prefixes = [
@@ -689,33 +731,35 @@ mod tests {
         for cidr in prefixes {
             for rank in 0..=3u8 {
                 for set in connected_sets {
-                    let connected: Vec<Prefix> = set.iter().map(|c| pf(c)).collect();
-                    let got = decide_route(cidr, &RouteFacts { rank, connected: &connected });
-                    let want = oracle(cidr, rank, set);
-                    assert_eq!(kind(&got), want, "{cidr} rank {rank} connected {set:?}");
-                    cases += 1;
-                    installed += usize::from(got.is_ok());
+                    for kernel_routes in [true, false] {
+                        let connected: Vec<Prefix> = set.iter().map(|c| pf(c)).collect();
+                        let got = decide_route(cidr, &RouteFacts { rank, connected: &connected, kernel_routes });
+                        let want = oracle(cidr, rank, set, kernel_routes);
+                        assert_eq!(kind(&got), want, "{cidr} rank {rank} connected {set:?} kernel {kernel_routes}");
+                        cases += 1;
+                        installed += usize::from(got.is_ok());
+                    }
                 }
             }
         }
-        assert_eq!(cases, 27 * 4 * 5);
+        assert_eq!(cases, 27 * 4 * 5 * 2);
         assert!(installed > 0 && installed < cases, "both answers occur ({installed} of {cases})");
     }
 
     #[test]
     fn no_grant_no_route_whatever_else_holds() {
         for cidr in ["192.168.1.0/24", "0.0.0.0/0", "::/0", "10.0.0.0/8"] {
-            assert_eq!(decide_route(cidr, &RouteFacts { rank: 0, connected: &[] }), Err(RouteRefusal::NotGranted), "{cidr}");
+            assert_eq!(decide_route(cidr, &RouteFacts { rank: 0, connected: &[], kernel_routes: true }), Err(RouteRefusal::NotGranted), "{cidr}");
         }
     }
 
     #[test]
     fn an_exit_route_needs_rank_two() {
-        let f = |rank| decide_route("0.0.0.0/0", &RouteFacts { rank, connected: &[pf("192.168.1.0/24")] });
+        let f = |rank| decide_route("0.0.0.0/0", &RouteFacts { rank, connected: &[pf("192.168.1.0/24")], kernel_routes: true });
         assert_eq!(f(1), Err(RouteRefusal::ExitBelowRank2 { rank: 1 }), "the owner key in a file is not enough");
         assert_eq!(f(2), Ok(pf("0.0.0.0/0")), "a passkey or Touch ID is");
         assert_eq!(f(3), Ok(pf("0.0.0.0/0")), "so is the phrase");
-        assert_eq!(decide_route("::/0", &RouteFacts { rank: 1, connected: &[] }), Err(RouteRefusal::ExitBelowRank2 { rank: 1 }));
+        assert_eq!(decide_route("::/0", &RouteFacts { rank: 1, connected: &[], kernel_routes: true }), Err(RouteRefusal::ExitBelowRank2 { rank: 1 }));
     }
 
     /// The laptop on 192.168.1.0/24 at home must not send its own LAN through
@@ -725,12 +769,12 @@ mod tests {
         let lan = [pf("192.168.1.0/24")];
         for cidr in ["192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16"] {
             assert_eq!(
-                decide_route(cidr, &RouteFacts { rank: 3, connected: &lan }),
+                decide_route(cidr, &RouteFacts { rank: 3, connected: &lan, kernel_routes: true }),
                 Err(RouteRefusal::OverlapsConnected(lan[0])),
                 "{cidr}"
             );
         }
-        assert!(decide_route("192.168.2.0/24", &RouteFacts { rank: 1, connected: &lan }).is_ok(), "a neighbour is fine");
+        assert!(decide_route("192.168.2.0/24", &RouteFacts { rank: 1, connected: &lan, kernel_routes: true }).is_ok(), "a neighbour is fine");
         let words = RouteRefusal::OverlapsConnected(lan[0]).words("192.168.1.0/24", "studio");
         assert!(words.contains("192.168.1.0/24") && words.contains("studio") && words.contains("this device's own network"), "{words}");
     }
@@ -744,8 +788,8 @@ mod tests {
     fn a_new_refusal_is_news_even_when_nothing_installed_changes() {
         let lan = pf("192.168.1.0/24");
         let adv = vec!["192.168.1.0/24".to_string()];
-        let before = accept_advertised(&adv, &[0], &[lan]);
-        let after = accept_advertised(&adv, &[1], &[lan]);
+        let before = accept_advertised(&adv, &[0], &[lan], true);
+        let after = accept_advertised(&adv, &[1], &[lan], true);
         assert_eq!(before.accepted, after.accepted, "nothing installed either way");
         assert_eq!(
             route_news(&before, &after),
@@ -764,7 +808,7 @@ mod tests {
     #[test]
     fn a_claim_made_after_its_basis_was_judged_is_still_judged() {
         let lan = pf("192.168.1.0/24");
-        let basis = RouteBasis { revision: 7, connected: vec![lan], epoch: 1 };
+        let basis = RouteBasis { revision: 7, connected: vec![lan], kernel_routes: true, epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
         let link = std::sync::Arc::new(0u8);
         book.claim("mac", [1; 32], "mac", Vec::new(), &link);
@@ -779,7 +823,7 @@ mod tests {
     /// The same order on the phone: a replayed, granted prefix installs.
     #[test]
     fn a_replayed_granted_prefix_installs() {
-        let basis = RouteBasis { revision: 3, connected: Vec::new(), epoch: 1 };
+        let basis = RouteBasis { revision: 3, connected: Vec::new(), kernel_routes: true, epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
         let link = std::sync::Arc::new(0u8);
         assert!(book.judge(basis.clone(), |_| true, |_, _| 0).is_empty());
@@ -796,11 +840,11 @@ mod tests {
     /// direct links' sockets held until the daemon exited).
     #[test]
     fn a_claim_never_keeps_its_link_alive() {
-        let basis = RouteBasis { revision: 1, connected: Vec::new(), epoch: 1 };
+        let basis = RouteBasis { revision: 1, connected: Vec::new(), kernel_routes: true, epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
         let link = std::sync::Arc::new(0u8);
         book.claim("studio", [2; 32], "studio", vec!["10.0.0.0/8".into()], &link);
-        let acceptance = accept_advertised(&["10.0.0.1/32".to_string()], &[1], &[]);
+        let acceptance = accept_advertised(&["10.0.0.1/32".to_string()], &[1], &[], true);
         book.decided("mac", [1; 32], "mac", vec!["10.0.0.1/32".into()], &link, acceptance);
         assert_eq!(std::sync::Arc::strong_count(&link), 1, "the book owns no transport");
         assert_eq!(book.claims().count(), 2);
@@ -814,7 +858,7 @@ mod tests {
 
     #[test]
     fn a_peer_no_longer_verified_leaves_the_book() {
-        let basis = RouteBasis { revision: 1, connected: Vec::new(), epoch: 1 };
+        let basis = RouteBasis { revision: 1, connected: Vec::new(), kernel_routes: true, epoch: 1 };
         let mut book: RouteBook<u8> = RouteBook::default();
         let link = std::sync::Arc::new(0u8);
         book.claim("studio", [2; 32], "studio", vec!["10.0.0.0/8".into()], &link);
@@ -825,8 +869,8 @@ mod tests {
     #[test]
     fn installs_and_withdrawals_are_news() {
         let adv = vec!["192.168.1.0/24".to_string()];
-        let none = accept_advertised(&adv, &[0], &[]);
-        let some = accept_advertised(&adv, &[1], &[]);
+        let none = accept_advertised(&adv, &[0], &[], true);
+        let some = accept_advertised(&adv, &[1], &[], true);
         assert_eq!(route_news(&none, &some), vec![RouteNews::Installed(adv.clone())]);
         assert_eq!(route_news(&some, &none), vec![RouteNews::Withdrawn(adv.clone())]);
     }
@@ -834,7 +878,7 @@ mod tests {
     #[test]
     fn acceptance_restates_the_whole_set_once_each_normalized() {
         let adv: Vec<String> = ["192.168.1.5/24", "192.168.1.0/24", "10.66.0.0/24", "0.0.0.0/0", "bad"].iter().map(|s| s.to_string()).collect();
-        let r = accept_advertised(&adv, &[1, 1, 0, 1], &[]);
+        let r = accept_advertised(&adv, &[1, 1, 0, 1], &[], true);
         assert_eq!(r.accepted, vec!["192.168.1.0/24".to_string()]);
         assert_eq!(
             r.refused,
@@ -844,7 +888,7 @@ mod tests {
                 ("bad".to_string(), RouteRefusal::Malformed),
             ]
         );
-        assert!(accept_advertised(&[], &[], &[]).accepted.is_empty(), "nothing advertised is a withdrawal");
+        assert!(accept_advertised(&[], &[], &[], true).accepted.is_empty(), "nothing advertised is a withdrawal");
     }
 
     /// The router serves exactly the granted prefixes it can carry: inside a
@@ -908,7 +952,7 @@ mod tests {
             ("lan", 1, false, &userspace),
             ("studio", 2, false, &forwarding),
             ("dovm", 3, false, &userspace),
-        ]);
+        ], None);
         assert_eq!(
             got,
             vec![
@@ -917,5 +961,21 @@ mod tests {
             ],
             "granted at rank 2 or more and advertising none; an advertising router is usable, a rank-1 grant is no exit grant"
         );
+    }
+
+    /// On a device whose overlay runs in userspace no exit route installs
+    /// (`decide_route` refuses it: `NoKernelRoute`), so every exit granted to
+    /// it is unusable, said as this device's reason, not the router's; a
+    /// rank-1 grant is still no exit grant.
+    #[test]
+    fn a_granted_exit_on_a_userspace_device_is_unusable_for_this_devices_reason() {
+        let forwarding = filament_overlay::Facts { forwards: true, ..Default::default() };
+        let got = unusable_exits([("nas", 3, true, &forwarding), ("lan", 1, true, &forwarding)], Some(ForwardBlock::Userspace));
+        assert_eq!(got, vec![UnusableExit { router: "nas".into(), why: "here-userspace".into() }]);
+        assert_eq!(
+            decide_route("0.0.0.0/0", &RouteFacts { rank: 3, connected: &[], kernel_routes: false }),
+            Err(RouteRefusal::NoKernelRoute)
+        );
+        assert!(RouteRefusal::NoKernelRoute.is_notable());
     }
 }

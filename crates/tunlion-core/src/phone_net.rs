@@ -423,7 +423,7 @@ pub(crate) fn networks(dir: &Path, claims: &[Claim], connected: &[tunlion_access
             let router = name(&c.key);
             let installed = c.installed.iter().any(|i| access_gate::parse_prefix(i) == access_gate::parse_prefix(&cidr));
             let rank = access_gate::route_rank_in(here.ps.store(), here.ps.local_state(), &here.me, &c.key, &cidr, here.now);
-            let (state, refusal) = match decide_route(&cidr, &RouteFacts { rank, connected }) {
+            let (state, refusal) = match decide_route(&cidr, &RouteFacts { rank, connected, kernel_routes: true }) {
                 _ if installed => (PhoneNetworkState::InUse, None),
                 Ok(_) => (PhoneNetworkState::Granted, None),
                 Err(RouteRefusal::NotGranted) if asked(&rows, &c.key, &cidr) => (PhoneNetworkState::Asked, None),

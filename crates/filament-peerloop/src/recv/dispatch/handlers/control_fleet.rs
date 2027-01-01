@@ -1292,6 +1292,7 @@ impl RecvLoop<'_> {
                                     l3_name.clone(),
                                     anchor.clone(),
                                 );
+                                let kernel_routes = !l3.is_userspace();
                                 priority_lane.write("l3-announce check", move || {
                                     let paired = crate::recv::fleet::secret_is_pairing(&host.pairings(), link_secret.as_deref());
                                     let connected = crate::mesh::route::connected_prefixes();
@@ -1307,6 +1308,7 @@ impl RecvLoop<'_> {
                                         paired,
                                         advertised: &advertised,
                                         connected: &connected,
+                                        kernel_routes,
                                     });
                                     StoreDone::L3AnnounceChecked(L3AnnounceChecked {
                                         pid: pid2,
@@ -1424,11 +1426,13 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
     /// The networks this device is directly connected to, read where the
     /// check runs (`mesh::route::connected_prefixes`).
     pub(in crate::recv::dispatch) connected: &'a [tunlion_access::Prefix],
+    /// `mesh::route::RouteFacts::kernel_routes`, read where the check is made.
+    pub(in crate::recv::dispatch) kernel_routes: bool,
 }
 
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
-    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised, connected } = check;
+    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised, connected, kernel_routes } = check;
     // ONE notion of "one of ours", of its kind: an owner's device may have an
     // overlay route; a member that joined with a group key is a member (no
     // refusal) and has none; a link that proves nothing else (no pair secret)
@@ -1499,7 +1503,7 @@ pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) 
         Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
     };
     L3AnnounceOutcome::Proceed {
-        acceptance: accept_advertised(advertised, &ranks, connected),
+        acceptance: accept_advertised(advertised, &ranks, connected, kernel_routes),
         advertised: advertised.to_vec(),
     }
 }

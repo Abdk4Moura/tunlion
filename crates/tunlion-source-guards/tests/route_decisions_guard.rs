@@ -207,3 +207,23 @@ fn route_rank_and_route_admission_read_one_iterator_and_one_rank_rule() {
         assert!(!body.contains("const PRIVATE_V4"), "{rel}: a second PRIVATE_V4");
     }
 }
+
+/// Whether this device installs kernel routes at all is a fact of THE route
+/// decision (`RouteFacts::kernel_routes`, refused as `NoKernelRoute`), read
+/// from the overlay itself (`is_userspace`) at each place a route is judged,
+/// so the installer's userspace return never drops a route the decision
+/// accepted, and the clients say why through the unusable rows.
+#[test]
+fn the_route_decision_knows_whether_this_device_installs_kernel_routes() {
+    let route = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("crates/filament-peerloop/src/mesh/route.rs"));
+    let decide = fn_body(&route, "decide_route");
+    assert!(decide.contains("facts.kernel_routes"), "decide_route reads the plane:\n{decide}");
+    for (rel, needle) in [
+        ("crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", "kernel_routes: !l3.is_userspace()"),
+        ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", "let kernel_routes = !l3.is_userspace();"),
+        ("crates/filament-peerloop/src/recv/dispatch/phases/ctl.rs", "m.is_userspace().then_some(crate::mesh::route::ForwardBlock::Userspace)"),
+    ] {
+        let text = tunlion_source_scan::production(&tunlion_source_scan::workspace_read(rel));
+        assert!(text.contains(needle), "{rel} judges routes without this device's plane (`{needle}`)");
+    }
+}
