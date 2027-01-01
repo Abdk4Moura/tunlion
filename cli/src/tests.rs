@@ -840,6 +840,30 @@ fn require_known_device_names_the_known_devices() {
 /// accept it, by key name here and by the name its link says once the daemon
 /// has one. The fresh-mesh run found `reach`/`exec` answering "no device named
 /// ..., you have not paired any devices yet" for a device `devices` listed.
+/// A join-key member this device has a record of, listed by that record's
+/// name (`dev-c`): `grant dev-c ...` takes it by that name, as `exec dev-c`
+/// does; the owner commands resolve a device through the same resolver.
+#[test]
+fn a_listed_join_key_member_is_granted_by_its_listed_name() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let _guard = lock_test_config();
+    let dir = std::env::temp_dir().join(format!("fil-listed-member-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+    let key = [0x6c; 32];
+    filament_peerloop::recv::store::write_devices_json(
+        dir.join(filament_peerloop::recv::store::DEVICES_FILE).parent().unwrap(),
+        serde_json::to_string(&json!([{"label": "dev-c", "deviceKey": hex::encode(key), "secret": "d".repeat(64)}])).unwrap(),
+    )
+    .unwrap();
+    assert!(require_known_device("dev-c").is_ok(), "exec takes it by its listed name");
+    let store = PersistentAccessStore::open(&dir).unwrap();
+    assert_eq!(crate::access_target::resolve_device("dev-c", store.store()).unwrap(), key, "grant takes it by the same name");
+    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     use filament_peerloop::access_store::PersistentAccessStore;

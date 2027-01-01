@@ -525,6 +525,24 @@ pub fn extend_args(r: &Rule, now: u64) -> Vec<Vec<String>> {
     vec![draft_args(&d, false), revoke_args(&r.name)]
 }
 
+/// The rule `was` as the CLI lists it now (`listed`, a `rules --json` read
+/// just before acting): itself while it counts or is queued; once revoked or
+/// ended, the one rule that replaced it (the same who, verb and on, counting
+/// now), as Extend replaces a rule by a new one. None: it is gone, or more
+/// than one rule could be it. The page acts on this, never on the id it drew
+/// from an older read. Pure.
+pub fn current_rule<'a>(listed: &'a [Rule], was: &Rule) -> Option<&'a Rule> {
+    let live = |r: &&Rule| r.state == "counts" || r.state == "queued";
+    if let Some(r) = listed.iter().filter(live).find(|r| r.name == was.name) {
+        return Some(r);
+    }
+    let same: Vec<&Rule> = listed.iter().filter(live).filter(|r| r.never == was.never && r.who == was.who && r.verb == was.verb && r.on == was.on).collect();
+    match same.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
 pub fn revoke_args(name: &str) -> Vec<String> {
     vec!["revoke".into(), name.into(), "--json".into()]
 }
@@ -1225,6 +1243,24 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page acts on the rule the CLI lists now: itself, the one rule that
+    /// replaced it, or nothing.
+    #[test]
+    fn a_rule_is_acted_on_as_the_cli_lists_it_now() {
+        let v = serde_json::from_str(include_str!("../access-contract/rules.json")).unwrap();
+        let all = rules(&v).unwrap();
+        let was = all.iter().find(|r| r.state == "counts").unwrap().clone();
+        assert_eq!(current_rule(&all, &was).map(|r| r.name.as_str()), Some(was.name.as_str()));
+        let mut later = all.clone();
+        later.iter_mut().find(|r| r.name == was.name).unwrap().state = "revoked".into();
+        let mut next = was.clone();
+        next.name = "f".repeat(64);
+        later.push(next);
+        assert_eq!(current_rule(&later, &was).map(|r| r.name.as_str()), Some("f".repeat(64).as_str()), "the replacement, never the revoked id");
+        later.pop();
+        assert_eq!(current_rule(&later, &was), None, "gone: nothing to act on");
+    }
 
     /// The rules' name meets a device row at its key only (any case): a row
     /// whose key name happens to equal the rules' label is another device.
