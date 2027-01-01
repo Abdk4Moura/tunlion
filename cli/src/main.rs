@@ -839,15 +839,15 @@ pub(crate) fn display_name() -> String {
 /// name this device read ([`signed_name_read`] keeps the setting in step), so
 /// a store that cannot answer now never turns this device into another name.
 ///
-/// `TUNLION_NAME` stands in for the setting only before this device is in a
-/// mesh: once its access store is active the owner has named it (an enrolment
-/// always carries a name), so the stored name, the last signed one, wins.
+/// `TUNLION_NAME` stands in for the setting, as the help says, except over a
+/// stored name that is the owner-signed one ([`SIGNED_NAME_MARK`]): that is
+/// this device's name, and no environment variable renames it.
 pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
     let env = || std::env::var("TUNLION_NAME").ok().filter(|n| !n.trim().is_empty());
-    let configured = if filament_peerloop::access_store::PersistentAccessStore::exists(&crate::settings::config_dir()) {
-        config_get("name").or_else(env)
-    } else {
-        env().or_else(|| config_get("name"))
+    let stored = config_get("name");
+    let configured = match stored {
+        Some(n) if config_get(SIGNED_NAME_MARK).as_deref() == Some(n.as_str()) => Some(n),
+        stored => env().or(stored),
     };
     let signed = key.and_then(signed_name_held);
     filament_peerloop::device_name::my_name(
@@ -901,13 +901,31 @@ pub(crate) fn signed_name_read(key: &[u8; 32]) -> SignedName {
             }
         }
     };
-    if let SignedName::Named(n) = &got {
-        if crate::overlay::existing_pubkey_bytes().as_ref() == Some(key) && config_get("name").as_deref() != Some(n.as_str()) {
-            let _ = config_set("name", n);
+    if crate::overlay::existing_pubkey_bytes().as_ref() == Some(key) {
+        match &got {
+            SignedName::Named(n) => {
+                if config_get("name").as_deref() != Some(n.as_str()) {
+                    let _ = config_set("name", n);
+                }
+                if config_get(SIGNED_NAME_MARK).as_deref() != Some(n.as_str()) {
+                    let _ = config_set(SIGNED_NAME_MARK, n);
+                }
+            }
+            // Not named (a key-joined device, or no mesh): the stored name is
+            // the person's own setting again.
+            SignedName::Unnamed if config_get(SIGNED_NAME_MARK).is_some() => {
+                let _ = config_set(SIGNED_NAME_MARK, "");
+            }
+            _ => {}
         }
     }
     got
 }
+
+/// The config key that records the owner-signed name [`signed_name_read`]
+/// last stored as `name`: while the two agree, the stored name is the signed
+/// one and `TUNLION_NAME` does not stand in for it ([`display_name_of`]).
+pub(crate) const SIGNED_NAME_MARK: &str = "name-signed";
 
 /// [`signed_name_read`] for this device, with no key made to find out.
 pub(crate) fn own_signed_name() -> SignedName {

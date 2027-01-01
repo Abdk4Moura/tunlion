@@ -6150,4 +6150,52 @@ fn this_devices_name_is_the_signed_one_and_a_silent_store_keeps_it() {
         None => unsafe { std::env::remove_var("TUNLION_NAME") },
     }
     assert_eq!(shown, "macs-macbook-pro", "the kept signed name wins over TUNLION_NAME");
+    assert_eq!(crate::config_get(crate::SIGNED_NAME_MARK).as_deref(), Some("macs-macbook-pro"), "the signed read marked the stored name");
+}
+
+/// A device in a mesh that the owner has not named (Enrol with no name, as a
+/// key-joined device has none): its stored name is the person's own setting,
+/// so TUNLION_NAME stands in for it, as the `name` help says. A mark left by
+/// an earlier signed name is cleared by the next read that finds none.
+#[test]
+fn an_unnamed_mesh_device_takes_tunlion_name_over_its_setting() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let scratch = scratch_config_dir("unnamed-name");
+    let dir = scratch.dir.clone();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    assert!(PersistentAccessStore::exists(&dir), "an active store, as a joined device has");
+    crate::config_set("name", "box").unwrap();
+    crate::config_set(crate::SIGNED_NAME_MARK, "box").unwrap();
+    assert_eq!(crate::signed_name_read(&me), crate::SignedName::Unnamed);
+    assert_eq!(crate::config_get(crate::SIGNED_NAME_MARK), None, "the read that finds no signed name clears the mark");
+    let previous = std::env::var_os("TUNLION_NAME");
+    unsafe { std::env::set_var("TUNLION_NAME", "from-env") };
+    let with_env = crate::display_name();
+    match previous {
+        Some(v) => unsafe { std::env::set_var("TUNLION_NAME", v) },
+        None => unsafe { std::env::remove_var("TUNLION_NAME") },
+    }
+    assert_eq!(with_env, "from-env", "TUNLION_NAME stands in for an unnamed device's setting");
+    assert_eq!(crate::display_name(), "box");
 }

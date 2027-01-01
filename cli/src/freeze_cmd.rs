@@ -250,6 +250,7 @@ async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs
         Outcome::Signed(signed) => {
             if dev == me {
                 crate::config_set("name", &to)?;
+                crate::config_set(crate::SIGNED_NAME_MARK, &to)?;
             }
             if json_out {
                 ui::json_out(&json!({ "ok": true, "action": "rename", "device": device_id(&dev), "name": to, "hash": hash_id(&signed.hash()) }));
