@@ -96,7 +96,8 @@ refused=$(curl -sS --max-time 20 -w ' [%{http_code}]' http://secret/ 2>&1)
 log "http://secret/ -> $refused ($(( $(date +%s) - t0 )) s)"
 case "$refused" in *"Secret refused: no grant allows it."*"[403]"*) ;; *) die "http://secret/ was not refused in one sentence: $refused";; esac
 log "PASS: a service not shared with this device is refused in one sentence"
-O status 2>&1 | tee "$EV/status.txt" | grep -q "http://jellyfin" || die "status does not list http://jellyfin"
+O status >"$EV/status.txt" 2>&1
+grep -q "http://jellyfin" "$EV/status.txt" || die "status does not list http://jellyfin"
 log "PASS: status lists the service by name"
 
 # A rename moves the name; who may use it follows.
