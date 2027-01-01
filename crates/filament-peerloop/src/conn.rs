@@ -563,7 +563,7 @@ impl Link {
     /// reads "webrtc" here and "direct over lo" on the `route:` line. The
     /// word in every link line (`link_facts`) and in `receive --json`.
     pub fn carrier(&self) -> String {
-        crate::daemon_ctl::route_label(self.direct, &self.direct_route, Some(net::ROUTE_WEBRTC.to_string()))
+        crate::daemon_ctl::route_label(self.direct, &self.direct_route, None, Some(net::ROUTE_WEBRTC.to_string()))
     }
 
     /// The device name its LAN reservation stands for now

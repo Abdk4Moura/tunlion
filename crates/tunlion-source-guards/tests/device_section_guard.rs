@@ -80,8 +80,11 @@ fn the_section_is_decided_in_one_place() {
     // and only `row_tier` calls the helper under it.
     let view_text = tunlion_source_scan::workspace_read("cli/src/device_view.rs");
     let view = production_lines(&view_text);
-    let lets: Vec<&String> = view.iter().filter(|l| l.starts_with("let tier =")).collect();
-    assert_eq!(lets.len(), 1, "one `let tier =` in device_view.rs: {lets:#?}");
+    // Every tier made in device_view.rs is row_tier's, but the one
+    // `list_tier` starts from (`tier_for`), which only row_tier reaches.
+    let list_tier = body_of(&view_text, "fn list_tier(");
+    let lets: Vec<&String> = view.iter().filter(|l| l.starts_with("let tier =") && !list_tier.contains(*l)).collect();
+    assert_eq!(lets.len(), 1, "one `let tier =` outside list_tier in device_view.rs: {lets:#?}");
     assert!(lets[0].contains("row_tier("), "the row's tier is not row_tier's: {}", lets[0]);
     let row_tier = body_of(&view_text, "pub(crate) fn row_tier(");
     assert!(row_tier.iter().any(|l| l.contains("listed_apart()")), "row_tier no longer asks listed_apart");
