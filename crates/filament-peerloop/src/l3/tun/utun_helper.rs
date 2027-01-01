@@ -1364,7 +1364,7 @@ mod shell {
         // split exit routes (only this helper restarted, the daemon's utun
         // lives on): then its pins are still needed, and go at the next open.
         match routing_table() {
-            Ok(t) if !split_routes_present(&t) => clear_recorded_pins(),
+            Ok(t) if !split_routes_present(&t) => clear_recorded_pins_blocking(),
             Ok(_) => eprintln!("a utun still carries exit routes: the recorded exit pins stay until the next open"),
             Err(e) => eprintln!("recorded exit pins kept, routing table unreadable: {e:#}"),
         }
@@ -1387,7 +1387,7 @@ mod shell {
                         eprintln!("could not remove {} on helper exit: {e}", lease.name);
                     }
                 }
-                let _ = std::fs::remove_file(EXIT_PINS);
+                forget_pin_record_blocking();
                 std::process::exit(0);
             });
         }
@@ -1471,7 +1471,7 @@ mod shell {
                     Err(e) => eprintln!("could not remove {} after its connection ended: {e}", lease.name),
                 }
                 if !lease.pins.is_empty() {
-                    record_pins();
+                    record_pins_blocking();
                 }
             }
             // Dropping the helper's copy closes the descriptor; the interface
@@ -1551,8 +1551,13 @@ mod shell {
         Ok(parse_route_get(&String::from_utf8_lossy(&out.stdout)))
     }
 
+    /// Remove [`EXIT_PINS`]: every pin it named is gone.
+    fn forget_pin_record_blocking() {
+        let _ = std::fs::remove_file(EXIT_PINS);
+    }
+
     /// Write every pin the helper owns to [`EXIT_PINS`] (none: remove it).
-    fn record_pins() {
+    fn record_pins_blocking() {
         let pins = ownership().all_pins();
         let r = if pins.is_empty() {
             std::fs::remove_file(EXIT_PINS).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
@@ -1565,7 +1570,7 @@ mod shell {
     }
 
     /// Remove the pins a helper that did not get to clean up recorded.
-    fn clear_recorded_pins() {
+    fn clear_recorded_pins_blocking() {
         let Ok(text) = std::fs::read_to_string(EXIT_PINS) else { return };
         for pin in parse_pins_record(&text) {
             if let Err(e) = route_pin(false, &pin) {
@@ -1593,14 +1598,14 @@ mod shell {
                 // ours: someone else's route keeps it local; leave it be.
                 if route_pin(true, &pin).map_err(e)? || ours {
                     ownership().add_pin(conn, pin)?;
-                    record_pins();
+                    record_pins_blocking();
                 }
                 Ok(())
             }
             ExitRequest::Unpin(net) => {
                 let taken = ownership().take_pin(conn, net)?;
                 if let Some(pin) = taken {
-                    record_pins();
+                    record_pins_blocking();
                     route_pin(false, &pin).map_err(e)?;
                 }
                 Ok(())
@@ -1637,7 +1642,7 @@ mod shell {
                         Err(err) => failed.push(format!("{}: {err:#}", pin.net)),
                     }
                 }
-                record_pins();
+                record_pins_blocking();
                 if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
             }
             ExitRequest::Check => {
@@ -1660,7 +1665,7 @@ mod shell {
                     }
                 }
                 if !moves.is_empty() {
-                    record_pins();
+                    record_pins_blocking();
                 }
                 // A pin the system dropped (its interface went down and came
                 // back on the same gateway) goes back.
@@ -1774,7 +1779,7 @@ mod shell {
             // that both died): left, it would send signaling or a relay to an
             // old gateway after a network change.
             if ownership().live().is_none() {
-                clear_recorded_pins();
+                clear_recorded_pins_blocking();
             }
         }
         let (addrs, subnets) = crate::l3::gate::interface_addrs();

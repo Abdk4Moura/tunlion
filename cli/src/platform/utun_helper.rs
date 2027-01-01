@@ -192,7 +192,7 @@ fn plan(exe: &Path, owner: u32) -> Vec<String> {
              --allow-route <prefix> at install. It is installed with exit nodes allowed \
              (--allow-exit): while this Mac uses an exit node its owner granted, the helper \
              sends all internet traffic into the utun (0.0.0.0/1 and 128.0.0.0/1, and the \
-             IPv6 halves when the exit serves IPv6) and keeps the addresses tunlion itself \
+             IPv6 halves when the exit serves IPv6) and keeps the addresses the daemon itself \
              needs on your gateway, until the session ends. It holds no keys. `tunlion uninstall` removes it."
         ),
         "The kernel overlay is machine-wide, as on Linux: other local users' apps reach the mesh \
