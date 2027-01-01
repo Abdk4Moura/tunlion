@@ -443,7 +443,13 @@ Remove work-macbook-pro
   newer entry can arrive before its predecessor, so a gap above the held head
   is an incomplete view, not a rewrite. A gap at or below the held head, a
   fork (two entries at one sequence number) or a hash mismatch at the held head
-  is still caught. Every device that can confirm owner actions then shows
+  is still caught. A gossiped head is a snapshot from when its message was
+  built, and the entries appended since can arrive first through a third
+  device, so a reported head shorter than the held one is a lagging view, not
+  a truncation; only a reported hash that differs from the one held here at
+  that length is evidence (`reported_head_contradicts`). A chain truly cut
+  back shows when the device appends again (the new entry forks the held one),
+  and the cut entries stay on every peer that held them. Every device that can confirm owner actions then shows
   "studio's history was changed after 14:02", and the device view flags it.
   Alerts are evidence and display-only: nothing is frozen automatically, and
   an alert is withdrawn when the alerted sequence later verifies contiguously
