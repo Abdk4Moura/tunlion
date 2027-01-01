@@ -19,6 +19,9 @@
 #   desktop-ci runners record-desktop.yml: the Windows and macOS desktop app
 #                      windows on fresh runners
 #   android   build-1  the Android app on an emulator (own AVD and port)
+#   agent     build-1  the agent-ready story: a scripted coding agent on tunlion exec,
+#                      its ask accepted in the desktop app, the owner ending it
+#                      (scripts/record-agent-demo.sh runs this part alone)
 #   browser   build-1  the browser app (the commit's frontend, served locally)
 #                      receiving a file and opening a shell from a code
 #
@@ -103,6 +106,7 @@ run_here net
 run_b1 desktop
 run_b1 android
 run_b1 browser
+run_b1 agent
 if [ -n "$DCI_PID" ]; then
   if wait "$DCI_PID"; then RC[desktop-ci]=ok; else RC[desktop-ci]="failed (see /var/tmp/record-site-desktop-ci.log)"; fi
 fi

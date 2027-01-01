@@ -1,0 +1,41 @@
+{
+ "*": {
+  "what": "The Linux desktop app window during the agent story",
+  "page": "use-cases/agents.html",
+  "device": "studio (the owner's desktop: Linux desktop app, AppImage, Xvfb at scale 2; throwaway mesh studio/build-box/agent)",
+  "command": "scripts/record-site/agent/record.py"
+ },
+ "ask-card": {
+  "what": "The agent's ask on the owner's desktop: shell on studio, for 1 hour, waiting in Requests",
+  "page": "use-cases/agents.html (agent-ready, step 3)",
+  "device": "studio (Linux desktop app)",
+  "command": "agent: tunlion exec studio --request --for 1h -- ...; the window's Requests page",
+  "notes": "The asker is shown by its key: a key-joined device has no name on the owner's devices in this build."
+ },
+ "approve": {
+  "what": "The owner accepts the agent's ask in the desktop app; the agent's waiting command then runs",
+  "page": "use-cases/agents.html (agent-ready, step 3)",
+  "device": "studio (Linux desktop app)",
+  "command": "Requests > the ask's accept button (the app runs tunlion requests approve)",
+  "frame_ms": 1600
+ },
+ "end-now": {
+  "what": "The Rules page before and after the owner ends the agent's shell on build-box",
+  "page": "use-cases/agents.html (agent-ready, step 4)",
+  "device": "studio (Linux desktop app)",
+  "command": "Rules page; the owner runs tunlion grants end-rule in a terminal",
+  "frame_ms": 1800
+ },
+ "rules-after": {
+  "what": "Rules after the owner ended it: the agent's shell on build-box is gone",
+  "page": "use-cases/agents.html (agent-ready, step 4)",
+  "device": "studio (Linux desktop app)",
+  "command": "Rules page after End now"
+ },
+ "rules-before": {
+  "what": "Rules while the agent works: its timed shell on build-box (and the one approved on studio)",
+  "page": "use-cases/agents.html (agent-ready, step 4); docs/access-rules.html",
+  "device": "studio (Linux desktop app)",
+  "command": "Rules page"
+ }
+}
