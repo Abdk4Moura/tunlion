@@ -2422,8 +2422,9 @@ pub(crate) enum Declarer {
 /// Why setup made no hardware key on this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoHardwareKey {
-    /// No Touch ID key can be made here (not a Mac, or no helper).
-    NoChip,
+    /// No Touch ID key can be made here, for the cause the one check names
+    /// (`touchid::readiness`).
+    NoTouchId(crate::touchid::Unready),
     /// The chip is here, but nobody is at the terminal to touch it.
     NoPerson,
 }
@@ -2432,7 +2433,7 @@ impl NoHardwareKey {
     /// Its `--json` name.
     pub(crate) fn code(self) -> &'static str {
         match self {
-            NoHardwareKey::NoChip => "no_chip",
+            NoHardwareKey::NoTouchId(u) => u.code(),
             NoHardwareKey::NoPerson => "no_person",
         }
     }
@@ -2468,7 +2469,8 @@ impl SetupKey {
 }
 
 /// Which owner keys `tunlion setup` makes, at which rank, declared by whom.
-/// `chip`: a Touch ID key can be made here; `person`: someone is at the
+/// `touchid`: whether a Touch ID key can be made here, and if not why
+/// (`touchid::readiness`); `person`: someone is at the
 /// terminal to touch it; `primary_device`: `--primary-device`;
 /// `given_passkey`: `--add-passkey`. Pure.
 ///
@@ -2478,16 +2480,24 @@ impl SetupKey {
 /// given, and no owner key file beside it (a file is what malware or a
 /// backup copies). Without either, `--primary-device` adds a rank-1 owner key
 /// in a file, and setup says that no hardware key was made.
-pub(crate) fn setup_keys(chip: bool, person: bool, primary_device: bool, given_passkey: bool) -> SetupKeys {
+pub(crate) fn setup_keys(
+    touchid: Result<(), crate::touchid::Unready>,
+    person: bool,
+    primary_device: bool,
+    given_passkey: bool,
+) -> SetupKeys {
     let mut keys = Vec::new();
-    let no_hardware = if chip && person {
+    let no_hardware = if touchid.is_ok() && person {
         keys.push(SetupKey::TouchId);
         None
     } else {
         if primary_device {
             keys.push(SetupKey::OwnerKeyFile);
         }
-        Some(if chip { NoHardwareKey::NoPerson } else { NoHardwareKey::NoChip })
+        Some(match touchid {
+            Ok(()) => NoHardwareKey::NoPerson,
+            Err(why) => NoHardwareKey::NoTouchId(why),
+        })
     };
     if given_passkey {
         keys.push(SetupKey::GivenPasskey);
@@ -2661,7 +2671,7 @@ pub(crate) fn setup_key_lines(keys: &SetupKeys, recorded: &SetupKeysRecorded) ->
         ));
     }
     match keys.no_hardware {
-        Some(NoHardwareKey::NoChip) => out.push("  no hardware key was made: this device has no Touch ID chip to make one with".to_string()),
+        Some(NoHardwareKey::NoTouchId(why)) => out.push(format!("  no Touch ID key was made: {}", why.why())),
         Some(NoHardwareKey::NoPerson) => out.push(
             "  no Touch ID key was made: nobody was at the terminal to touch it; add it with `tunlion owner add --passkey`".to_string(),
         ),
@@ -2785,7 +2795,7 @@ pub(crate) async fn setup_cmd(
     };
     // Which owner keys this setup makes, decided once, before the phrase is
     // shown: a bad --add-passkey stops here with nothing written.
-    let keys = setup_keys(crate::touchid::available(), interactive, owner_device, add_passkey.is_some());
+    let keys = setup_keys(crate::touchid::readiness(), interactive, owner_device, add_passkey.is_some());
     let given_passkey = match add_passkey {
         Some(ref h) => Some((decode_p256_compressed_hex(h, "--add-passkey")?, passkey_label.clone())),
         None => None,
@@ -3073,9 +3083,10 @@ async fn add_touchid_key_cmd(
              --assertion-file or --challenge, or pipe the phrase with --phrase-file -"
         );
     }
-    if !crate::touchid::available() {
+    if let Err(why) = crate::touchid::readiness() {
         bail_usage!(
-            "cannot create a Touch ID key on this device: pass the passkey public key as <HEX> (33-byte SEC1 compressed P-256, 66 hex chars)"
+            "cannot create a Touch ID key here: {}. Pass the passkey public key as <HEX> (33-byte SEC1 compressed P-256, 66 hex chars)",
+            why.why()
         );
     }
     let self_dev = crate::overlay::overlay_pubkey_bytes()?;
@@ -5438,7 +5449,8 @@ mod tests {
                 for primary in [false, true] {
                     for given in [false, true] {
                         let at = format!("chip={chip} person={person} --primary-device={primary} --add-passkey={given}");
-                        let p = setup_keys(chip, person, primary, given);
+                        let ready = if chip { Ok(()) } else { Err(crate::touchid::Unready::NoHelperInBuild) };
+                        let p = setup_keys(ready, person, primary, given);
                         let has = |k| p.keys.contains(&k);
                         assert_eq!(has(TouchId), chip && person, "{at}");
                         assert_eq!(has(OwnerKeyFile), primary && !(chip && person), "{at}");
@@ -5447,7 +5459,7 @@ mod tests {
                         let want_none = match (chip, person) {
                             (true, true) => None,
                             (true, false) => Some(NoHardwareKey::NoPerson),
-                            (false, _) => Some(NoHardwareKey::NoChip),
+                            (false, _) => Some(NoHardwareKey::NoTouchId(crate::touchid::Unready::NoHelperInBuild)),
                         };
                         assert_eq!(p.no_hardware, want_none, "{at}");
                         let mut seen = p.keys.clone();
@@ -5513,7 +5525,7 @@ mod tests {
         let sign = |m: &[u8]| sk.sign(m).to_vec();
         let mut chip = SoftChip::new(false);
         let public = chip.public;
-        let plan = setup_keys(true, true, true, false);
+        let plan = setup_keys(Ok(()), true, true, false);
         let mut n = 0;
         let rec = record_setup_keys(&dir.0, &mut ps, &genesis, &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
             .unwrap();
@@ -5540,7 +5552,7 @@ mod tests {
         assert!(rec.holds_owner_key());
         let lines = setup_key_lines(&plan, &rec).join("\n");
         assert!(lines.contains("Touch ID key added: ") && lines.contains("(rank 2, held on this Mac"), "{lines}");
-        assert!(!lines.contains("owner key added") && !lines.contains("no hardware key"), "{lines}");
+        assert!(!lines.contains("owner key added") && !lines.contains("no Touch ID key was made"), "{lines}");
 
         // A cancelled touch: nothing recorded, no file key instead, and setup
         // says how to add the key.
@@ -5572,7 +5584,7 @@ mod tests {
         let sk = phrase.signing_key();
         let sign = |m: &[u8]| sk.sign(m).to_vec();
         let mut chip = SoftChip::new(false);
-        let plan = setup_keys(false, true, true, false);
+        let plan = setup_keys(Err(crate::touchid::Unready::NoHelperInBuild), true, true, false);
         let mut n = 0;
         let rec = record_setup_keys(&dir.0, &mut ps, &sk.public_key(), &sign, dev, &plan, false, None, &mut chip, &OwnerVerifier::tunlion(), false, &mut n)
             .unwrap();
@@ -5583,7 +5595,12 @@ mod tests {
         assert_eq!((c.kind, c.rank, c.live), (CredKind::Device, 1, true));
         assert!(!creds.iter().any(|c| c.kind == CredKind::Passkey));
         let lines = setup_key_lines(&plan, &rec).join("\n");
-        assert!(lines.contains("no hardware key was made") && lines.contains("(rank 1, a file on this device)"), "{lines}");
+        assert!(
+            lines.contains("no Touch ID key was made: this build carries no Touch ID helper")
+                && lines.contains("(rank 1, a file on this device)"),
+            "{lines}"
+        );
+        assert!(!lines.contains("chip"), "the check never looked at the hardware: {lines}");
     }
 
     /// The assertion is built and verified with the verifier every device
