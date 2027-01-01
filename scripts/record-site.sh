@@ -13,8 +13,7 @@
 #                      throwaway quick tunnel), the owner device on dovm (as
 #                      nobody), and workflow record-net.yml: cross-network
 #                      reach (direct), a CI runner joining with an expiring
-#                      join key, tunlion doctor, the ssh 50-of-50 timing run,
-#                      and a real exit node (curl before and after)
+#                      join key, tunlion doctor and the ssh 50-of-50 timing run
 #   desktop   build-1  the Linux desktop app window (Xvfb, window only)
 #   exitnode  build-1  a real exit node in network namespaces made by the
 #                      owner-approved root helper (REHEARSAL_ROOT_HELPER): a
