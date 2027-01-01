@@ -559,7 +559,14 @@ class Run:
         size = self.p.capture(self.proc.pid, self.win, full)
         box = self.p.content_box(self.proc.pid, self.win, size)
         with Image.open(full) as im:
-            im.crop(box).save(os.path.join(self.out, f"{name}-{theme}.png"))
+            c = im.crop(box)
+            if c.mode in ("RGBA", "LA", "P"):
+                # macOS windows have rounded bottom corners, transparent in
+                # the capture: fill them with the window's own background.
+                c = c.convert("RGBA")
+                bg = Image.new("RGBA", c.size, c.getpixel((2, c.size[1] // 2))[:3] + (255,))
+                c = Image.alpha_composite(bg, c).convert("RGB")
+            c.save(os.path.join(self.out, f"{name}-{theme}.png"))
         with Image.open(os.path.join(self.out, f"{name}-{theme}.png")) as im:
             g = im.convert("L").resize((64, 64))
             mean = sum(g.getdata()) / 4096
