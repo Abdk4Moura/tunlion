@@ -1,8 +1,8 @@
-# Probe 5: stacks naming exit/helper/underlay code, and the helper log.
-P=$(cat "$CFG/up.pid")
-sample "$P" 2 -file /tmp/tl-s5.txt >/dev/null 2>&1
-grep -oE "(exit_route|split_pass|policy_pass|sync_exit_route|HelperSplit|utun_helper|helper[0-9A-Za-z_]*|underlay|set_physical|physical_interface|request_blocking|query_blocking|recv_with|exit_status)[0-9A-Za-z_]*" /tmp/tl-s5.txt | sort | uniq -c | sort -rn | head -30
-echo ---helper log
-sudo tail -30 /var/log/autumated.tunlion.utun-helper.log
-echo ---daemon exit lines
-grep -anE "exit|helper" "$CFG/daemon.log" | grep -v "TURN over\|pair-proof\|transport-offer" | tail -20 | cut -c1-200
+# Probe 6: rebuild with exit pass debug lines, restart, exit on.
+cargo build --locked -p tunlion --bin tunlion 2>&1 | tail -3
+T down --yes; sleep 2; T up --detach; sleep 15
+T set exit-node "$PEER_NAME"; sleep 30
+T status --json | json '(d.get("l3") or {}).get("exits")'
+grep -aE "exit pass|exit route|not using|underlay socket|link verdict.*ci-linux" "$CFG/daemon.log" | tail -30 | cut -c1-250
+curl -sS --max-time 8 https://ifconfig.me; echo " (exit $EXIT_IP)"
+T set exit-node none; sleep 5
