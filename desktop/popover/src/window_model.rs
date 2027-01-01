@@ -92,6 +92,9 @@ pub struct Device {
 pub enum OfflineWhy {
     /// tunlion is not running on this device.
     NotRunning,
+    /// The daemon here did not answer (timed out, or its answer could not
+    /// be read): the CLI's sentence for why.
+    NoAnswer(String),
     /// This device is off the tunlion server, in this signaling state.
     OffServer(String),
     /// The device refused its last link with this one: why, and when.
@@ -107,6 +110,7 @@ impl OfflineWhy {
         let text = |k: &str| safe_text(v[k].as_str().unwrap_or_default());
         Some(match v["kind"].as_str()? {
             "not_running" => OfflineWhy::NotRunning,
+            "no_answer" => OfflineWhy::NoAnswer(text("reason")),
             "off_server" => OfflineWhy::OffServer(text("state")),
             "refused" => OfflineWhy::Refused { reason: text("reason"), at: v["at"].as_u64().filter(|t| *t > 0) },
             "access" => OfflineWhy::Access(text("state")),
@@ -884,6 +888,11 @@ pub fn offline_facts(d: &Device, here: &str, person: bool, now: u64) -> Offline 
         Some(OfflineWhy::NotRunning) => {
             return known(format!("tunlion isn't running on {here_l}, so it can't reach {name}."), "Start tunlion from its menu bar icon.".into());
         }
+        Some(OfflineWhy::NoAnswer(reason)) => {
+            let reason = reason.trim_end_matches('.');
+            let reason = if reason.is_empty() { "it did not answer".to_string() } else { reason.to_string() };
+            return known(format!("tunlion on {here_l} did not answer ({reason}), so whether it can reach {name} is not known."), "Restart tunlion from its menu bar icon.".into());
+        }
         Some(OfflineWhy::OffServer(state)) => {
             return known(
                 format!("{} is off the tunlion server ({state}), so it can't find {name}.", crate::upper_first(&here_l)),
@@ -926,6 +935,18 @@ pub fn reach_result(name: &str, v: Option<&Value>, waited_secs: u64) -> (i32, St
         });
     }
     (3, "Still on a relay. Everything stays end-to-end encrypted.".into())
+}
+
+/// What Check now found, from how `reach NAME --json` ended: its answer
+/// ([`reach_result`]), its refusal in its own words, or why this device's
+/// tunlion gave no answer (never said as the device not answering). Pure.
+pub fn reach_reply(name: &str, r: &tunlion_desktop_common::DaemonReply<Value>, waited_secs: u64) -> (i32, String) {
+    use tunlion_desktop_common::DaemonReply;
+    match r {
+        DaemonReply::Answered(v) => reach_result(name, Some(v), waited_secs),
+        DaemonReply::Refused(why) => (4, format!("Couldn't reach {name}: {}.", why.trim_end_matches('.'))),
+        DaemonReply::NoAnswer(n) => (4, format!("Couldn't check {name}: {n}.")),
+    }
 }
 
 /// The link a code joins with (what Copy link copies and the QR holds).
@@ -2530,6 +2551,11 @@ mod tests {
         let none = json!({"ok": false, "data": {"route": null, "direct": false}});
         assert_eq!(reach_result("nas", Some(&none), 10), (4, "No answer from nas in 10 s.".to_string()));
         assert_eq!(reach_result("nas", None, 10).0, 4);
+        use tunlion_desktop_common::{DaemonReply, NoAnswer};
+        assert_eq!(reach_reply("nas", &DaemonReply::Answered(warm.clone()), 10).0, 2);
+        assert_eq!(reach_reply("nas", &DaemonReply::Refused("no device named nas".into()), 10), (4, "Couldn't reach nas: no device named nas.".to_string()));
+        // This device's tunlion not answering is never "no answer from nas".
+        assert_eq!(reach_reply("nas", &DaemonReply::NoAnswer(NoAnswer::TimedOut), 10), (4, "Couldn't check nas: tunlion did not answer in time.".to_string()));
     }
 
     #[test]
@@ -3269,6 +3295,10 @@ mod tests {
         let why = |w: Value| dev(json!({ "offlineWhy": w }));
         let f = offline_facts(&why(json!({"kind": "not_running"})), "This Mac", false, now);
         assert!(f.known && f.why.starts_with("tunlion isn't running on this Mac"), "{f:?}");
+        // A daemon that did not answer is never "isn't running".
+        let f = offline_facts(&why(json!({"kind": "no_answer", "reason": "tunlion did not answer in time"})), "This Mac", false, now);
+        assert_eq!(f.why, "tunlion on this Mac did not answer (tunlion did not answer in time), so whether it can reach pixel-6a is not known.");
+        assert!(f.known && !f.why.contains("isn't running"), "{f:?}");
         let f = offline_facts(&why(json!({"kind": "off_server", "state": "reconnecting"})), "This Mac", false, now);
         assert!(f.known && f.why == "This Mac is off the tunlion server (reconnecting), so it can't find pixel-6a.", "{f:?}");
         assert_eq!(f.next, "Check this Mac's internet connection.");

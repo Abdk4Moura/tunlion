@@ -21,7 +21,16 @@ $('choose').onclick = async () => { const p = await inv('pick_file'); if (p) set
 
 async function loadDevices() {
   const v = await inv('devices')
-  const d = (v && (v.data || v)) || {}
+  const box0 = $('devs')
+  // No list: say why (tunlion refused, or did not answer), never "No devices yet".
+  if (!v || (v.ok === false && v.error)) {
+    box0.textContent = ''
+    const p = document.createElement('p'); p.style.padding = '8px 10px'
+    p.textContent = 'Couldn\'t list your devices: ' + ((v && v.error && v.error.message) || 'tunlion did not answer') + '.'
+    box0.appendChild(p)
+    return
+  }
+  const d = v.data || v
   const list = (d.devices || []).filter((x) => !x.state || x.state === 'active')
   const box = $('devs')
   box.textContent = ''

@@ -73,6 +73,12 @@ pub fn extend_result(device: &str, cap: &str, r: &tunlion_desktop_common::grants
         },
         Outcome::Queued => Notice::info(&key, format!("Extending {device}'s {cap} waits for you"), QUEUED_LINE),
         Outcome::Refused(why) => Notice::info(&key, format!("Could not extend {device}'s {cap}"), why.clone()),
+        // No answer: not known whether it moved; never said as a no.
+        Outcome::NoAnswer(n) => Notice::info(
+            &key,
+            format!("Couldn't confirm {device}'s {cap} was extended"),
+            tunlion_desktop_common::grants::no_answer_line(&format!("{device}'s {cap} was extended"), *n),
+        ),
     }
 }
 
@@ -292,11 +298,20 @@ pub fn resolve(key: &str, shown: Option<&Shown>, act: Act, fresh: Option<&Reques
 
 /// The line after a press. `clock` is the local time the grant ends
 /// (`15:30`), when known; it is used for grants shorter than a day.
-pub fn answered(key: &str, cmd: &Cmd, p: &Pending, ok: bool, clock: Option<&str>) -> Notice {
+pub fn answered(key: &str, cmd: &Cmd, p: &Pending, ran: &tunlion_desktop_common::Ran, clock: Option<&str>) -> Notice {
+    use tunlion_desktop_common::DaemonReply;
     let accept = matches!(cmd, Cmd::Accept { .. });
-    if !ok {
-        let verb = if accept { "accept" } else { "decline" };
-        return Notice::info(key, format!("Couldn't {verb} {}'s ask", p.peer), "Open tunlion to try again");
+    match ran {
+        DaemonReply::Answered(_) => {}
+        DaemonReply::Refused(_) => {
+            let verb = if accept { "accept" } else { "decline" };
+            return Notice::info(key, format!("Couldn't {verb} {}'s ask", p.peer), "Open tunlion to try again");
+        }
+        // No answer: whether it was done is not known.
+        DaemonReply::NoAnswer(n) => {
+            let done = if accept { "accepted" } else { "declined" };
+            return Notice::info(key, format!("Couldn't confirm {}'s ask was {done}", p.peer), format!("{}. Open tunlion to check.", n.sentence()));
+        }
     }
     match cmd {
         Cmd::Accept { window, .. } => {
@@ -542,12 +557,18 @@ mod tests {
     fn the_confirmation_is_one_short_line() {
         let p = Pending::from(&ask(7, "studio", "shell", Some("1h")));
         let acc = Cmd::Accept { id: 7, capability: "shell".into(), window: "1h".into() };
-        assert_eq!(answered("ask-7", &acc, &p, true, Some("15:30")).title, "studio has shell until 15:30");
-        assert_eq!(answered("ask-7", &acc, &p, true, None).title, "studio has shell for 1 hour");
+        use tunlion_desktop_common::{DaemonReply, Exited, NoAnswer};
+        let ok = DaemonReply::Answered(String::new());
+        assert_eq!(answered("ask-7", &acc, &p, &ok, Some("15:30")).title, "studio has shell until 15:30");
+        assert_eq!(answered("ask-7", &acc, &p, &ok, None).title, "studio has shell for 1 hour");
         let long = Cmd::Accept { id: 7, capability: "shell".into(), window: "3d".into() };
-        assert_eq!(answered("ask-7", &long, &p, true, Some("15:30")).title, "studio has shell for 3 days");
-        assert_eq!(answered("ask-7", &Cmd::Decline(7), &p, true, None).title, "Declined studio's ask for shell");
-        assert_eq!(answered("ask-7", &acc, &p, false, None).title, "Couldn't accept studio's ask");
+        assert_eq!(answered("ask-7", &long, &p, &ok, Some("15:30")).title, "studio has shell for 3 days");
+        assert_eq!(answered("ask-7", &Cmd::Decline(7), &p, &ok, None).title, "Declined studio's ask for shell");
+        assert_eq!(answered("ask-7", &acc, &p, &DaemonReply::Refused(Exited { code: 4, out: String::new() }), None).title, "Couldn't accept studio's ask");
+        // A timeout is never said as "couldn't accept": it may have been.
+        let silent = answered("ask-7", &acc, &p, &DaemonReply::NoAnswer(NoAnswer::TimedOut), None);
+        assert_eq!(silent.title, "Couldn't confirm studio's ask was accepted");
+        assert_eq!(silent.body, "tunlion did not answer in time. Open tunlion to check.");
         assert_eq!(window_secs("30m"), Some(1800));
         assert_eq!(window_secs("never"), None);
     }
@@ -560,7 +581,7 @@ mod tests {
         // device name (12 characters) and the longest capability.
         let a = vec![ask(1, "macbook-pro2", "transfer", Some("never")), ask(2, "macbook-pro2", "transfer", Some("30m"))];
         let snap = Snapshot {
-            status: Some(DaemonStatus { running: true, responding: true, pid: Some(7), health: Some("serving".into()), info: None }),
+            status: tunlion_desktop_common::DaemonReply::Answered(DaemonStatus { running: true, responding: true, pid: Some(7), health: Some("serving".into()), info: None }),
             requests: Some(report(a.clone())),
             ..Default::default()
         };

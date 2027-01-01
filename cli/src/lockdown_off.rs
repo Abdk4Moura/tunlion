@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use tunlion_objects::{Alg, PublicKey, Verifier};
 
 use crate::exit_codes::{err, ExitKind};
+use crate::ctl::DaemonReply;
 use crate::owner_proof::CredentialSummary;
 
 /// What `set lockdown off` says without a terminal (C4: prose; no command
@@ -413,14 +414,13 @@ pub(crate) async fn run_remote(device: &crate::device_names::DeviceAddr, json_ou
             format!("reaching {device} goes through this device's daemon, which is not running:  tunlion up", device = device.shown()),
         ));
     }
-    let asked = crate::ctl::try_remote_lockdown(device.address_form(), None)
-        .await
-        .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
-    let refused = |v: &Value| v["refused"].as_str().or_else(|| v["err"].as_str()).map(str::to_string);
-    if asked["ok"].as_bool() != Some(true) {
-        let why = refused(&asked).unwrap_or_else(|| "no answer".into());
-        return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}", device = device.shown())));
-    }
+    let asked = match crate::ctl::try_remote_lockdown(device.address_form(), None).await {
+        DaemonReply::Answered(v) => v,
+        DaemonReply::Refused(why) => {
+            return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}", device = device.shown())));
+        }
+        DaemonReply::NoAnswer(why) => return Err(no_daemon_answer(why)),
+    };
     let nonce: [u8; 32] = hex::decode(asked["nonce"].as_str().unwrap_or_default())
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -442,13 +442,13 @@ pub(crate) async fn run_remote(device: &crate::device_names::DeviceAddr, json_ou
     let deadline = std::time::Instant::now() + REMOTE_CHALLENGE_WINDOW;
     let (signer, sig) = approve(&dir, &message, device.address_form(), terminal, &*core, payload, Some(deadline))?;
     let approval = approval_json(&signer, &sig, &nonce);
-    let done = crate::ctl::try_remote_lockdown(device.address_form(), Some(&approval))
-        .await
-        .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
-    if let Err(why) = off_confirmed(&done, &target) {
-        let why = refused(&done).unwrap_or(why);
-        return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}", device = device.shown())));
-    }
+    let stays_on = |why: String| err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}", device = device.shown()));
+    let done = match crate::ctl::try_remote_lockdown(device.address_form(), Some(&approval)).await {
+        DaemonReply::Answered(v) => v,
+        DaemonReply::Refused(why) => return Err(stays_on(why)),
+        DaemonReply::NoAnswer(why) => return Err(no_daemon_answer(why)),
+    };
+    off_confirmed(&done, &target).map_err(stays_on)?;
     if json_out {
         crate::ui::json_out(&done_json(Some(device.address_form())));
         return Ok(());
@@ -505,6 +505,12 @@ pub(crate) fn off_confirmed(done: &Value, target: &[u8; 32]) -> Result<(), Strin
     Ok(())
 }
 
+/// The error when this device's daemon gave no answer: why, in the one
+/// sentence for it.
+fn no_daemon_answer(why: crate::ctl::NoAnswer) -> anyhow::Error {
+    err(ExitKind::Unreachable, format!("this device's daemon gave no answer: {}", why.sentence()))
+}
+
 /// `tunlion set lockdown off --device` without a terminal.
 pub(crate) const NEEDS_A_PERSON_REMOTE: &str = "refused: turning lockdown off on another of your devices needs your approval from a person at this device (Touch ID or your recovery phrase); run the same command at its terminal";
 
@@ -528,9 +534,11 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     let (nonce, device) = if daemon {
         // A challenge for the phone lives as long as the ask (D4, v1.1).
         let key = if phone { "lockdown-challenge-ask" } else { "lockdown-challenge" };
-        let v = crate::ctl::try_reconfigure_to(key, None)
-            .await
-            .ok_or_else(|| err(ExitKind::Unreachable, "the running daemon did not answer on its control socket"))?;
+        let v = match crate::ctl::try_reconfigure_to(key, None).await {
+            DaemonReply::Answered(v) => v,
+            DaemonReply::Refused(why) => return Err(err(ExitKind::Denied, format!("refused: the daemon gave no challenge: {why}"))),
+            DaemonReply::NoAnswer(why) => return Err(no_daemon_answer(why)),
+        };
         let nonce: [u8; 32] = hex::decode(v["nonce"].as_str().unwrap_or_default())
             .ok()
             .and_then(|b| b.try_into().ok())
@@ -559,10 +567,11 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     };
     let approval = approval_json(&signer, &sig, &nonce);
     let refused = if daemon {
-        let v = crate::ctl::try_reconfigure_with("lockdown", Some("off"), Some(&approval))
-            .await
-            .ok_or_else(|| err(ExitKind::Unreachable, "the running daemon did not answer on its control socket"))?;
-        v["refused"].as_str().map(str::to_string)
+        match crate::ctl::try_reconfigure_with("lockdown", Some("off"), Some(&approval)).await {
+            DaemonReply::Answered(_) => None,
+            DaemonReply::Refused(why) => Some(why),
+            DaemonReply::NoAnswer(why) => return Err(no_daemon_answer(why)),
+        }
     } else {
         approve_here(Some(&approval), None).err()
     };

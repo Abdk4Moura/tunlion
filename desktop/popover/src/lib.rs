@@ -501,14 +501,14 @@ fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
 }
 
 /// Apply a fresh `requests --json` (None: the CLI did not answer).
-fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me: Option<String>) {
+fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: common::DaemonReply<RequestsReport>, me: Option<String>) {
     let mut s = st.borrow_mut();
     if let Some(me) = me {
         s.me = me;
     }
     let first = s.report.is_none();
     match rep {
-        Some(r) => {
+        common::DaemonReply::Answered(r) => {
             let now = s.now.unwrap_or_else(common::now_secs);
             let mut changed = model::merge(&mut s.rows, &r.asks);
             let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&r).into_iter().filter(|q| q.card_here()).collect();
@@ -520,7 +520,13 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
             s.report = Some(r);
             s.read_failed = false;
         }
-        None => {
+        // It said no: its own words.
+        common::DaemonReply::Refused(why) => {
+            s.read_failed = true;
+            ui.set_note(why.into());
+        }
+        // No answer: said as that, never as "nothing waiting".
+        common::DaemonReply::NoAnswer(_) => {
             s.read_failed = true;
             ui.set_note(ux::SERVICE_READ_RESULT.into());
         }
@@ -613,14 +619,18 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
     });
 }
 
-pub(crate) fn read_requests() -> Option<RequestsReport> {
-    common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
+pub(crate) fn read_requests() -> common::DaemonReply<RequestsReport> {
+    common::read_requests(Duration::from_secs(8))
 }
 
+/// This device's name, when `set name --json` answered one. A read that
+/// refused or did not answer changes no name shown (the caller keeps the
+/// one it has).
 pub(crate) fn read_me() -> Option<String> {
-    common::run_json(&["set", "name", "--json"], Duration::from_secs(8))
-        .and_then(|v| v.get("value").and_then(|x| x.as_str()).map(str::to_string))
-        .filter(|s| !s.is_empty())
+    match common::run_json(&["set", "name", "--json"], Duration::from_secs(8)) {
+        common::DaemonReply::Answered(v) => v.get("value").and_then(|x| x.as_str()).map(str::to_string).filter(|s| !s.is_empty()),
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => None,
+    }
 }
 
 thread_local! {
@@ -716,7 +726,9 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
     off_thread(
         || bridge::devices::read(Duration::from_secs(8)),
         move |d| {
-            if let (Some(ui), Some(Some(devs))) = (wd.upgrade(), d) {
+            // A read that refused or did not answer keeps the devices shown;
+            // the asks' own read says whether tunlion answers.
+            if let (Some(ui), Some(common::DaemonReply::Answered(devs))) = (wd.upgrade(), d) {
                 set_devices(&ui, &devs, common::now_secs());
             }
         },
@@ -729,7 +741,8 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
             (read_requests(), me)
         },
         move |r| {
-            let (rep, me) = r.unwrap_or_default();
+            // The worker ended without a result (it panicked): no answer.
+            let (rep, me) = r.unwrap_or((common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch), None));
             if let Some(ui) = w.upgrade() {
                 apply(&ui, &st, rep, me);
                 if let Some(t) = &timing {
@@ -1405,7 +1418,7 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
         model::merge_signed(&mut s.signed, &fresh, &mut next, -1, now.unwrap_or_else(common::now_secs));
         s.next_key = next;
     }
-    apply(ui, &st, Some(rep), None);
+    apply(ui, &st, common::DaemonReply::Answered(rep), None);
     if let Some((k, t)) = status {
         ui.set_status(k);
         ui.set_status_text(SharedString::from(t));
@@ -1421,8 +1434,10 @@ pub fn live_state(ui: &Popover, open_more: bool) {
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
     apply(ui, &st, read_requests(), None);
-    if let Some(d) = bridge::devices::read(Duration::from_secs(8)) {
-        set_devices(ui, &d, common::now_secs());
+    match bridge::devices::read(Duration::from_secs(8)) {
+        common::DaemonReply::Answered(d) => set_devices(ui, &d, common::now_secs()),
+        common::DaemonReply::Refused(why) => eprintln!("devices: {why}"),
+        common::DaemonReply::NoAnswer(n) => eprintln!("devices: {n}"),
     }
     ui.set_more_open(open_more);
     show_devices(ui);

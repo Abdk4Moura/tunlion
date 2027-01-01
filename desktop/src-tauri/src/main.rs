@@ -47,10 +47,17 @@ const INIT: &str = r#"
 #[tauri::command]
 async fn devices() -> Value {
     tauri::async_runtime::spawn_blocking(|| {
-        common::run_json(&["devices", "--json"], std::time::Duration::from_secs(10)).unwrap_or(Value::Null)
+        // The list, or why there is none, in the CLI's failure shape: a
+        // read that did not answer is never shown as "no devices".
+        let failed = |why: &str| serde_json::json!({ "ok": false, "error": { "message": why } });
+        match common::run_json(&["devices", "--json"], std::time::Duration::from_secs(10)) {
+            common::DaemonReply::Answered(v) => v,
+            common::DaemonReply::Refused(why) => failed(&why),
+            common::DaemonReply::NoAnswer(n) => failed(n.sentence()),
+        }
     })
     .await
-    .unwrap_or(Value::Null)
+    .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": { "message": common::NoAnswer::Mismatch.sentence() } }))
 }
 
 #[tauri::command]

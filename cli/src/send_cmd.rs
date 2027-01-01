@@ -702,16 +702,20 @@ pub(crate) async fn send_cmd(
     // the existing paths apply and nothing is lost.
     let brokered_target: Option<(DeviceAddr, String)> = match (to.as_ref().map(DeviceAddr::address_form), fleet::rv()) {
         (Some(t), Some(_)) if brokers_rendezvous(fleet_indexed_name(t), key_target.is_some()) => match ctl::try_fleet_rendezvous(t).await {
-            Some(sec) => {
+            ctl::DaemonReply::Answered(sec) => {
                 ui::debug(&format!(
                     "fleet: daemon brokered a private rendezvous with '{t}'"
                 ));
                 Some((DeviceAddr::new(t), sec))
             }
-            None => {
-                ui::debug(&format!(
-                    "fleet: no brokered rendezvous for '{t}'; falling back"
-                ));
+            // The daemon's no, or no daemon: the other paths below apply,
+            // and say their own words when none reaches the target.
+            ctl::DaemonReply::Refused(why) => {
+                ui::debug(&format!("fleet: the daemon brokered no rendezvous for '{t}' ({why}); falling back"));
+                None
+            }
+            ctl::DaemonReply::NoAnswer(why) => {
+                ui::debug(&format!("fleet: no brokered rendezvous for '{t}' ({why}); falling back"));
                 None
             }
         },

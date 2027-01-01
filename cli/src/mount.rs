@@ -177,14 +177,31 @@ pub async fn mount_cmd(
     #[cfg(unix)]
     if !foreground && crate::ctl::daemon_present().await {
         let port: u16 = std::env::var("TUNLION_SSH_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(22);
-        if let Some(_reply) = crate::ctl::try_mount(peer.address_form(), &remote_path, &local_path, read_only, auto_restore, port).await {
-            if let Some(g) = mp_guard.as_mut() { g.disarm(); }
-            crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (daemon-managed)", peer = peer.shown()));
-            crate::ui::say(&format!("  check with: tunlion mount --check {local_path}"));
-            crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
-            return Ok(());
+        match crate::ctl::try_mount(peer.address_form(), &remote_path, &local_path, read_only, auto_restore, port).await {
+            crate::ctl::DaemonReply::Answered(_) => {
+                if let Some(g) = mp_guard.as_mut() { g.disarm(); }
+                crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path} (daemon-managed)", peer = peer.shown()));
+                crate::ui::say(&format!("  check with: tunlion mount --check {local_path}"));
+                crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
+                return Ok(());
+            }
+            // The daemon's no is the answer: a second, unmanaged sshfs would
+            // only try what it refused.
+            crate::ctl::DaemonReply::Refused(why) => {
+                if let Some(g) = mp_guard.as_mut() { g.cleanup_now(); }
+                bail!("could not mount {peer}:{remote_path}: the daemon refused: {why}", peer = peer.shown());
+            }
+            // Gone since the probe: the direct spawn below is the way.
+            crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {}
+            // It runs and said nothing: it may still be mounting, so a second
+            // sshfs is not started beside it.
+            crate::ctl::DaemonReply::NoAnswer(why) => {
+                bail!(
+                    "could not mount {peer}:{remote_path}: {why}; check with: tunlion mount --check {local_path}",
+                    peer = peer.shown()
+                );
+            }
         }
-        // Daemon not available or mount failed, fall through to direct spawn.
     }
 
     if crate::platform::command("which")
@@ -582,9 +599,16 @@ pub async fn unmount_cmd_async(target: &str) -> Result<()> {
     #[cfg(unix)]
     {
         if crate::ctl::daemon_present().await {
-            if let Some(_reply) = crate::ctl::try_unmount(target).await {
-                crate::ui::say(&format!("unmounted {target} (daemon-managed)"));
-                return Ok(());
+            match crate::ctl::try_unmount(target).await {
+                crate::ctl::DaemonReply::Answered(_) => {
+                    crate::ui::say(&format!("unmounted {target} (daemon-managed)"));
+                    return Ok(());
+                }
+                // Not a mount the daemon manages (its words say which): the
+                // mount this device recorded itself is unmounted below.
+                crate::ctl::DaemonReply::Refused(why) => crate::ui::say(&format!("the daemon did not unmount {target}: {why}")),
+                crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {}
+                crate::ctl::DaemonReply::NoAnswer(why) => bail!("could not unmount {target}: {why}"),
             }
         }
     }

@@ -57,16 +57,22 @@ fn members_here() -> Vec<([u8; 32], String)> {
 pub(crate) async fn after_change() {
     let members = members_here();
     let dir = crate::platform::Paths::config_dir();
-    let reply = tokio::task::spawn_blocking(move || {
+    let reply = match tokio::task::spawn_blocking(move || {
         tunlion_client::tell_daemon_access_changed(&dir, tunlion_client::Confirm::Wait)
     })
     .await
-    .ok()
-    .flatten();
+    {
+        Ok(reply) => reply,
+        Err(_) => crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::CouldNotStart),
+    };
     let words = match reply {
-        Some(reply) => not_told_words(&members, &keys_of(&reply, "confirmed")),
-        None if members.is_empty() => None,
-        None => not_told_words(&members, &[]).map(|w| format!("{w}; no daemon runs here to tell them now")),
+        crate::ctl::DaemonReply::Answered(reply) => not_told_words(&members, &keys_of(&reply, "confirmed")),
+        _ if members.is_empty() => None,
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {
+            not_told_words(&members, &[]).map(|w| format!("{w}; no daemon runs here to tell them now"))
+        }
+        crate::ctl::DaemonReply::Refused(why) => not_told_words(&members, &[]).map(|w| format!("{w}; the daemon here refused: {why}")),
+        crate::ctl::DaemonReply::NoAnswer(why) => not_told_words(&members, &[]).map(|w| format!("{w}; {why}")),
     };
     if let Some(words) = words {
         crate::ui::say(&format!("  {words}"));

@@ -83,6 +83,9 @@ pub(super) struct AccessState {
     pub devices: Vec<(String, String)>,
     /// The group changes waiting for owner proof (`pending list --json`).
     pub waiting: Vec<ax::Waiting>,
+    /// Why there are no rules or groups to show, in words (empty: not read
+    /// yet).
+    pub missing: String,
     /// Revoke or End now pressed on this rule (by key): asked, not run.
     pub asking: Option<(ax::Taking, String)>,
 }
@@ -177,8 +180,8 @@ impl AccessState {
 }
 
 /// One read for these pages: `rules --json`, `groups --json` and `pending
-/// list --json`.
-pub(super) type Reads = (Option<Value>, Option<Value>, Option<Value>);
+/// list --json`, each as it ended.
+pub(super) type Reads = (common::DaemonReply<Value>, common::DaemonReply<Value>, common::DaemonReply<Value>);
 
 /// The CLI read for these pages.
 pub(super) fn read() -> Reads {
@@ -186,7 +189,8 @@ pub(super) fn read() -> Reads {
     std::thread::scope(|sc| {
         let run = |argv: &'static [&'static str]| sc.spawn(move || common::run_json(argv, super::READ));
         let (rules, groups, pending) = (run(&["rules", "--json"]), run(&["groups", "--json"]), run(&["pending", "list", "--json"]));
-        let got = |h: std::thread::ScopedJoinHandle<'_, Option<Value>>| h.join().ok().flatten();
+        // A read whose thread died is a read with no answer.
+        let got = |h: std::thread::ScopedJoinHandle<'_, common::DaemonReply<Value>>| h.join().unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
         (got(rules), got(groups), got(pending))
     })
 }
@@ -195,8 +199,12 @@ pub(super) fn read() -> Reads {
 /// renders and the tests: the rules and groups, and for `waiting` a queue of
 /// group changes.
 pub(super) fn contract(key: &str) -> Reads {
-    let p = |t: &str| Some(serde_json::from_str(t).expect("desktop/common/access-contract"));
-    let pending = if key == "waiting" { p(include_str!("../../common/access-contract/pending-groups.json")) } else { None };
+    let p = |t: &str| common::DaemonReply::Answered(serde_json::from_str(t).expect("desktop/common/access-contract"));
+    let pending = if key == "waiting" {
+        p(include_str!("../../common/access-contract/pending-groups.json"))
+    } else {
+        common::DaemonReply::Answered(serde_json::json!({"ok": true, "items": []}))
+    };
     (p(include_str!("../../common/access-contract/rules.json")), p(include_str!("../../common/access-contract/groups.json")), pending)
 }
 
@@ -259,12 +267,31 @@ pub(super) fn apply(s: &mut State, reads: Reads) {
 }
 
 fn apply_reads(a: &mut AccessState, (rules, groups, pending): Reads) {
+    // Why the pages have no rules or groups: a CLI without them (no JSON,
+    // or a document with none), or a read that did not answer, and why.
+    a.missing = match (&rules, &groups) {
+        (common::DaemonReply::NoAnswer(n), _) | (_, common::DaemonReply::NoAnswer(n)) if *n != common::NoAnswer::Mismatch => {
+            format!("Rules and groups couldn't be read: {n}.")
+        }
+        (common::DaemonReply::Refused(why), _) | (_, common::DaemonReply::Refused(why)) => {
+            format!("Rules and groups couldn't be read: {}.", why.trim_end_matches('.'))
+        }
+        _ => MISSING.into(),
+    };
+    let answered = |r: &common::DaemonReply<Value>| match r {
+        common::DaemonReply::Answered(v) => Some(v.clone()),
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => None,
+    };
+    let (rules, groups, pending) = (answered(&rules), answered(&groups), answered(&pending));
     a.rules = rules.as_ref().and_then(ax::rules);
     a.forms = rules.as_ref().and_then(ax::forms);
     a.groups = groups.as_ref().and_then(ax::groups);
     a.devices = groups.as_ref().map(ax::devices).unwrap_or_default();
     a.waiting = pending.as_ref().map(|p| ax::waiting(p, a.groups.as_deref().unwrap_or_default(), &a.devices)).unwrap_or_default();
 }
+
+/// The pages' line where the CLI has no `rules`/`groups`.
+const MISSING: &str = "Rules and groups need a newer tunlion: this one has no `tunlion rules` yet.";
 
 fn wait_rows<'a>(v: impl IntoIterator<Item = &'a ax::Waiting>) -> ModelRc<WaitRow> {
     ModelRc::new(VecModel::from(v.into_iter().map(|w| WaitRow { key: w.key().into(), words: w.words().into() }).collect::<Vec<_>>()))
@@ -343,7 +370,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     let a = &s.access;
     let live = a.rules.is_some() && a.groups.is_some();
     g.set_live(live);
-    g.set_missing("Rules and groups need a newer tunlion: this one has no `tunlion rules` yet.".into());
+    g.set_missing(if a.missing.is_empty() { MISSING.into() } else { a.missing.clone().into() });
     let rules = a.rules.clone().unwrap_or_default();
     let groups = a.groups.clone().unwrap_or_default();
     g.set_rules(rows(ax::rule_rows(&rules, s.now)));
@@ -598,8 +625,10 @@ fn ask_effect(c: &Ctx) {
                 return;
             }
             let pattern = s.access.who.clone().filter(|w| w.kind == "pattern").map(|w| w.name);
-            match v.flatten().map(|v| ax::preview(&v)) {
-                Some(Ok(p)) => {
+            // The worker died: no answer.
+            let v = v.unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+            match v.map(|v| ax::preview(&v)) {
+                common::DaemonReply::Answered(Ok(p)) => {
                     s.access.effect = (2, ax::effect_words(&p));
                     (s.access.gains, s.access.loses) = ax::effect_parts(&p);
                     let mut save = argv.clone();
@@ -610,12 +639,12 @@ fn ask_effect(c: &Ctx) {
                         _ => String::new(),
                     };
                 }
-                Some(Err(why)) => {
+                common::DaemonReply::Answered(Err(why)) | common::DaemonReply::Refused(why) => {
                     s.access.effect = (3, why);
                     s.access.effect_for = None;
                 }
-                None => {
-                    s.access.effect = (3, "tunlion did not answer; nothing was worked out.".into());
+                common::DaemonReply::NoAnswer(n) => {
+                    s.access.effect = (3, format!("Nothing was worked out: {n}."));
                     s.access.effect_for = None;
                 }
             }
@@ -661,8 +690,10 @@ fn ask_change(c: &Ctx, m: Move) {
             let now = s.now;
             let rules = s.access.rules.clone().unwrap_or_default();
             let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &rules_name(&s, &m.device));
-            match v.flatten().map(|v| ax::preview(&v)) {
-                Some(Ok(p)) => {
+            // The worker died: no answer.
+            let v = v.unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+            match v.map(|v| ax::preview(&v)) {
+                common::DaemonReply::Answered(Ok(p)) => {
                     let words = if m.at == "delete" {
                         ax::delete_effect(&p)
                     } else if m.rename.is_empty() {
@@ -673,8 +704,8 @@ fn ask_change(c: &Ctx, m: Move) {
                     s.access.change_effect = (2, words);
                     s.access.change_for = Some(change_args(&m, false));
                 }
-                Some(Err(why)) => s.access.change_effect = (3, why),
-                None => s.access.change_effect = (3, "tunlion did not answer; nothing was worked out.".into()),
+                common::DaemonReply::Answered(Err(why)) | common::DaemonReply::Refused(why) => s.access.change_effect = (3, why),
+                common::DaemonReply::NoAnswer(n) => s.access.change_effect = (3, format!("Nothing was worked out: {n}.")),
             }
             drop(s);
             redraw(&c2);
@@ -700,8 +731,7 @@ fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grant
             let mut last = common::grants::Outcome::Signed;
             for a in &steps {
                 let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-                let r = common::run_cli_said(&argv, Duration::from_secs(60));
-                last = common::grants::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
+                last = common::grants::outcome(&common::run_cli_said(&argv, Duration::from_secs(60)));
                 if last != common::grants::Outcome::Signed {
                     break;
                 }
@@ -728,8 +758,9 @@ fn said(c: &Ctx, r: &common::grants::Outcome, done: String) -> bool {
         common::grants::Outcome::Signed => (1, done),
         common::grants::Outcome::Queued => (3, common::grants::QUEUED_LINE.into()),
         common::grants::Outcome::Refused(why) => (2, why.clone()),
+        common::grants::Outcome::NoAnswer(n) => (2, format!("Couldn't confirm the change: {n}. `tunlion rules` shows what holds.")),
     };
-    !matches!(r, common::grants::Outcome::Refused(_))
+    !matches!(r, common::grants::Outcome::Refused(_) | common::grants::Outcome::NoAnswer(_))
 }
 
 fn rule(c: &Ctx, key: &str) -> Option<ax::Rule> {

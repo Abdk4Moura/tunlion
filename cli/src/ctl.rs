@@ -66,15 +66,17 @@ pub use filament_peerloop::control::{Req, ReqKind};
 pub use filament_peerloop::control::send_reply;
 
 pub use tunlion_client::WarmPtyEnd;
+/// THE answer to every request made of the daemon (`tunlion_client::reply`).
+pub use tunlion_client::{DaemonNo, DaemonReply, NoAnswer};
 #[cfg(test)]
 use tunlion_client::parse_warm_pty_end;
 
 #[allow(unused_imports)]
 pub use imp::{
     try_read, daemon_present, daemon_responds, forward_probe, serve_at, serve_read_at, read_sock_path, try_access_sync,
-    try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
+    try_approve_request, try_bootstrap, try_cap_status, try_deny_request,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
-    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown, try_stream,
+    try_mount, try_open_reason, try_ping, try_pty_reason, try_remote_lockdown, try_stream,
     try_reconfigure_to, try_reconfigure_with, try_reload, try_reload_expose, try_resize, try_revocation_sync,
     try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
@@ -87,7 +89,7 @@ mod imp {
     use serde_json::Value;
     use std::path::PathBuf;
     use tokio::io::AsyncWriteExt;
-    use tunlion_client::{Access, ControlListener, ControlStream, Peer};
+    use tunlion_client::{Access, ControlListener, ControlStream, DaemonNo, DaemonReply, NoAnswer};
     use tokio::sync::mpsc;
     use tunlion_client::read_line;
     #[cfg(test)]
@@ -107,49 +109,35 @@ mod imp {
         client().daemon_present().await
     }
 
-    pub async fn try_dial(peer: &str, port: u16) -> Option<ControlStream> {
-        client().try_dial(peer, port).await
-    }
-
-    pub async fn try_dial_reason(
-        peer: &str,
-        port: u16,
-    ) -> std::result::Result<ControlStream, Option<tunlion_client::DaemonNo>> {
+    pub async fn try_dial_reason(peer: &str, port: u16) -> DaemonReply<ControlStream, DaemonNo> {
         client().try_dial_reason(peer, port).await
     }
 
-    pub async fn try_open(peer: &str, rport: u16) -> Option<ControlStream> {
-        client().try_open(peer, rport).await
-    }
-
-    pub async fn try_open_reason(
-        peer: &str,
-        rport: u16,
-    ) -> std::result::Result<ControlStream, Option<tunlion_client::DaemonNo>> {
+    pub async fn try_open_reason(peer: &str, rport: u16) -> DaemonReply<ControlStream, DaemonNo> {
         client().try_open_reason(peer, rport).await
     }
 
-    pub async fn forward_probe(peer: &str, rport: u16) -> Option<std::result::Result<(), tunlion_client::PeerRefusal>> {
+    pub async fn forward_probe(peer: &str, rport: u16) -> DaemonReply<(), DaemonNo> {
         client().forward_probe(peer, rport).await
+    }
+
+    /// One stream to a member over the daemon's link (see `member_stream`).
+    pub async fn try_stream(peer: &str, open: &Value) -> DaemonReply<(ControlStream, Value), DaemonNo> {
+        client().try_stream(peer, open).await
     }
 
     /// Carries this process's pending access ask (`access_ask::pty_ask`) as
     /// the request's `ask`, as the call did before it moved.
-    /// One stream to a member over the daemon's link (see `member_stream`).
-    pub async fn try_stream(peer: &str, open: &Value) -> tunlion_client::StreamOpen {
-        client().try_stream(peer, open).await
-    }
-
     pub async fn try_pty_reason(
         peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
         resume_from: Option<u64>,
-    ) -> std::result::Result<ControlStream, Option<tunlion_client::DaemonNo>> {
+    ) -> DaemonReply<ControlStream, DaemonNo> {
         // A reattach asks for nothing: the session was granted when it opened.
         let ask = crate::access_ask::pty_ask().filter(|_| resume_from.is_none()).map(|ask| ask.to_json());
         client().try_pty_reason(peer, session, cols, rows, term, cmd, keep, ask, crate::login_target::requested().as_deref(), resume_from).await
     }
 
-    pub async fn warm_pty_end_reason(session: &str) -> Option<super::WarmPtyEnd> {
+    pub async fn warm_pty_end_reason(session: &str) -> DaemonReply<Option<super::WarmPtyEnd>> {
         client().warm_pty_end_reason(session).await
     }
 
@@ -157,142 +145,112 @@ mod imp {
         client().try_resize(session, cols, rows).await
     }
 
-    pub async fn try_bootstrap(peer: &str, ssh_port: u16, account: Option<&str>) -> Option<Value> {
+    pub async fn try_bootstrap(peer: &str, ssh_port: u16, account: Option<&str>) -> DaemonReply<Value> {
         client().try_bootstrap(peer, ssh_port, account).await
     }
 
-    pub async fn try_remote_lockdown(peer: &str, approval: Option<&Value>) -> Option<Value> {
+    pub async fn try_remote_lockdown(peer: &str, approval: Option<&Value>) -> DaemonReply<Value> {
         client().try_remote_lockdown(peer, approval).await
     }
 
-    pub async fn try_ping(peer: &str) -> Option<Value> {
+    pub async fn try_ping(peer: &str) -> DaemonReply<Value> {
         client().try_ping(peer).await
     }
 
-    pub async fn try_ping_verdict(peer: &str) -> Result<Value, String> {
-        client().try_ping_verdict(peer).await
-    }
-
-    pub async fn try_reconfigure_to(key: &str, value: Option<&str>) -> Option<Value> {
+    pub async fn try_reconfigure_to(key: &str, value: Option<&str>) -> DaemonReply<Value> {
         client().try_reconfigure_to(key, value).await
     }
 
-    pub async fn try_reconfigure_with(key: &str, value: Option<&str>, approval: Option<&Value>) -> Option<Value> {
+    pub async fn try_reconfigure_with(key: &str, value: Option<&str>, approval: Option<&Value>) -> DaemonReply<Value> {
         client().try_reconfigure_with(key, value, approval).await
     }
 
-    pub async fn try_reload_expose() -> Option<Value> {
+    pub async fn try_reload_expose() -> DaemonReply<Value> {
         client().try_reload_expose().await
     }
 
-    pub async fn try_l3_state() -> Option<Value> {
+    pub async fn try_l3_state() -> DaemonReply<Value> {
         client().try_l3_state().await
     }
 
-    pub async fn try_wake() -> Option<Value> {
+    pub async fn try_wake() -> DaemonReply<Value> {
         client().try_wake().await
     }
 
-    pub async fn try_depart() -> Option<Value> {
+    pub async fn try_depart() -> DaemonReply<Value> {
         client().try_depart().await
     }
 
-    pub async fn try_revocation_sync() -> Option<Value> {
+    pub async fn try_revocation_sync() -> DaemonReply<Value> {
         client().try_revocation_sync().await
     }
 
-    #[allow(dead_code)]
-    pub async fn try_access_sync() -> Option<Value> {
+    pub async fn try_access_sync() -> DaemonReply<Value> {
         client().try_access_sync().await
     }
 
-    pub async fn try_reload() -> Option<Value> {
+    pub async fn try_reload() -> DaemonReply<Value> {
         client().try_reload().await
     }
 
-    pub async fn try_mount(peer: &str, remote: &str, local: &str, read_only: bool, auto_restore: bool, port: u16) -> Option<Value> {
+    pub async fn try_mount(peer: &str, remote: &str, local: &str, read_only: bool, auto_restore: bool, port: u16) -> DaemonReply<Value> {
         client().try_mount(peer, remote, local, read_only, auto_restore, port).await
     }
 
-    pub async fn try_unmount(target: &str) -> Option<Value> {
+    pub async fn try_unmount(target: &str) -> DaemonReply<Value> {
         client().try_unmount(target).await
     }
 
-    pub async fn daemon_responds(wait: std::time::Duration) -> Option<bool> {
+    pub async fn daemon_responds(wait: std::time::Duration) -> DaemonReply<()> {
         client().daemon_responds(wait).await
     }
 
-    pub async fn try_cap_status() -> Option<Value> {
+    pub async fn try_cap_status() -> DaemonReply<Value> {
         client().try_cap_status().await
     }
 
-    /// Ask the running daemon for a read verb. `None` only when no daemon
-    /// answers the socket (the caller then builds the answer itself); a daemon
-    /// that answers wrongly, refuses, or goes silent is an error, never a
-    /// reason to read the stores behind its back.
-    pub async fn try_read(verb: &crate::dispatch::read_verbs::ReadVerb) -> Option<Result<Value>> {
-        use tokio::io::AsyncWriteExt;
+    /// Ask the running daemon for a read verb: its value, its refusal, or no
+    /// answer (the caller builds the answer itself only when none is
+    /// running). A daemon that refuses or goes silent is never a reason to
+    /// read the stores behind its back.
+    pub async fn try_read(verb: &crate::dispatch::read_verbs::ReadVerb) -> DaemonReply<Value> {
         // The control socket is the daemon's account's alone: another local
         // account asks on the read socket (the daemon's own account's read
         // socket sits beside it; the system service's is in /run/tunlion).
         // The read sockets answer only read verbs and may be another
         // account's (the system service's), so their owner is not checked.
         // An explicit config directory never tries the system service's.
-        let mut sock = None;
+        let mut reply = DaemonReply::NoAnswer(NoAnswer::NotRunning);
         for (path, peer) in crate::platform::read_sockets(
             &control_sock_path(),
             std::env::var_os("RUNTIME_DIRECTORY").as_deref(),
             crate::platform::Paths::config_dir_explicit(),
         ) {
-            if let Ok(s) = ControlStream::connect_to(&path, peer).await {
-                sock = Some(s);
+            reply = tunlion_client::Client::read_socket(path, peer).read_verb(&verb.wire()).await;
+            if reply != DaemonReply::NoAnswer(NoAnswer::NotRunning) {
                 break;
             }
         }
-        let Some(mut s) = sock else { return None };
-        let mut line = verb.wire().to_string();
-        line.push('\n');
-        let sent = async {
-            s.write_all(line.as_bytes()).await?;
-            s.flush().await
-        }
-        .await;
-        if sent.is_err() {
-            return Some(Err(anyhow!("the daemon closed the control socket before it was asked")));
-        }
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), tunlion_client::read_line(&mut s, 32 * 1024 * 1024)).await;
-        let line = match reply {
-            Ok(Ok(l)) => l,
-            _ => return Some(Err(anyhow!("the daemon did not answer the read request"))),
-        };
-        let v: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => return Some(Err(anyhow!("the daemon's answer was not understood"))),
-        };
-        if v["ok"].as_bool() == Some(true) {
-            return Some(Ok(v["value"].clone()));
-        }
-        let why = v["error"].as_str().unwrap_or("the daemon refused the read request").to_string();
-        Some(Err(crate::exit_codes::err(crate::exit_codes::classify_text(&why), why)))
+        reply
     }
 
-    pub async fn try_list_pending() -> Option<Value> {
+    pub async fn try_list_pending() -> DaemonReply<Value> {
         client().try_list_pending().await
     }
 
-    pub async fn try_list_warm() -> Option<Value> {
+    pub async fn try_list_warm() -> DaemonReply<Value> {
         client().try_list_warm().await
     }
 
-    pub async fn try_fleet_rendezvous(name: &str) -> Option<String> {
+    pub async fn try_fleet_rendezvous(name: &str) -> DaemonReply<String> {
         client().try_fleet_rendezvous(name).await
     }
 
-    pub async fn try_approve_request(id: u64, allow: &str, expires: Option<u64>) -> Option<Value> {
+    pub async fn try_approve_request(id: u64, allow: &str, expires: Option<u64>) -> DaemonReply<Value> {
         client().try_approve_request(id, allow, expires).await
     }
 
-    pub async fn try_deny_request(id: u64) -> Option<Value> {
+    pub async fn try_deny_request(id: u64) -> DaemonReply<Value> {
         client().try_deny_request(id).await
     }
 
@@ -706,7 +664,7 @@ mod imp {
             }
             let mut daemon_side = req.accept().await;
 
-            let mut client_side = client.await.unwrap().expect("client got ok");
+            let DaemonReply::Answered(mut client_side) = client.await.unwrap() else { panic!("client got ok") };
             client_side.write_all(b"ping").await.unwrap();
             client_side.flush().await.unwrap();
             let mut got = [0u8; 4];
@@ -740,7 +698,7 @@ mod imp {
                 "ok": true,
                 "links": [{"name": "box", "warm": true, "direct": true, "route": "direct-quic"}]
             })).await;
-            let reply = client.await.unwrap().expect("snapshot reply");
+            let DaemonReply::Answered(reply) = client.await.unwrap() else { panic!("snapshot reply") };
             assert_eq!(reply["links"][0]["warm"], true);
 
             server.abort();
@@ -751,7 +709,7 @@ mod imp {
         async fn list_warm_without_daemon_returns_none() {
             let path = std::env::temp_dir().join(format!("filament-ctl-warm-missing-{}", std::process::id()));
             let _ = std::fs::remove_file(&path);
-            assert!(try_list_warm_at(&path).await.is_none());
+            assert_eq!(try_list_warm_at(&path).await, DaemonReply::NoAnswer(NoAnswer::NotRunning));
         }
 
         /// The capability probe is answered by the socket server itself, so a
@@ -867,7 +825,10 @@ mod imp {
             let req = rx.recv().await.unwrap();
             req.reject("no warm link").await;
             let res = client.await.unwrap();
-            assert!(res.is_none(), "a reject yields None so the caller falls back");
+            assert!(
+                matches!(res, DaemonReply::Refused(DaemonNo::Daemon(ref w)) if w == "no warm link"),
+                "a reject is the daemon's own no, with its words, so the caller falls back"
+            );
             server.abort();
             let _ = std::fs::remove_dir_all(&dir);
         }

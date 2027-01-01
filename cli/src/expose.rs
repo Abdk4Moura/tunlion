@@ -688,27 +688,21 @@ async fn print_list() -> Result<()> {
 
 /// Push the change to the running daemon; fall back to a clear "next up" note.
 async fn notify_daemon() {
-    {
-        match crate::ctl::try_reload_expose().await {
-            Some(v) if v["live"].as_bool() == Some(true) => {
-                let n = v["count"].as_u64().unwrap_or(0);
-                ui::say(&ui::paint(
-                    ui::Tone::Dim,
-                    &format!("  applied to the running daemon ({n} port(s) bound on the overlay)"),
-                ));
-                return;
-            }
-            Some(_) => {
-                ui::say(&ui::paint(
-                    ui::Tone::Dim,
-                    "  saved; the daemon has no L3 overlay up (run: tunlion set tun-addr auto, then tunlion up)",
-                ));
-                return;
-            }
-            None => {}
+    let line = match crate::ctl::try_reload_expose().await {
+        crate::ctl::DaemonReply::Answered(v) if v["live"].as_bool() == Some(true) => {
+            let n = v["count"].as_u64().unwrap_or(0);
+            format!("  applied to the running daemon ({n} port(s) bound on the overlay)")
         }
-    }
-    ui::say(&ui::paint(ui::Tone::Dim, "  saved; takes effect on next `tunlion up`"));
+        crate::ctl::DaemonReply::Answered(_) => {
+            "  saved; the daemon has no L3 overlay up (run: tunlion set tun-addr auto, then tunlion up)".to_string()
+        }
+        crate::ctl::DaemonReply::Refused(why) => format!("  saved; the running daemon did not apply it ({why}); it takes effect on next `tunlion up`"),
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => "  saved; takes effect on next `tunlion up`".to_string(),
+        crate::ctl::DaemonReply::NoAnswer(why) => {
+            format!("  saved, NOT applied: {}; restart the daemon to apply it", why.sentence())
+        }
+    };
+    ui::say(&ui::paint(ui::Tone::Dim, &line));
 }
 
 // -------------------------------------------------------------- daemon side --

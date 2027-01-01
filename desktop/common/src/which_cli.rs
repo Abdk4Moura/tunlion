@@ -235,13 +235,13 @@ pub fn choose(sidecar: Option<&Build>, exe: Result<(PathBuf, Build), String>, ru
     (Choice { cli: None, skew }, format!("using the app's tunlion ({exe_why})"))
 }
 
-/// Run `exe --version` (bounded). None when it does not answer like tunlion.
+/// Run `exe --version` (bounded). None when it does not answer like tunlion:
+/// a candidate that refuses, says nothing or cannot run is never used.
 pub fn build_of(exe: &Path) -> Option<Build> {
-    let (code, out) = crate::run_exe(exe, &["--version"], Duration::from_secs(5))?;
-    if code != 0 {
-        return None;
+    match crate::run_exe(exe, &["--version"], Duration::from_secs(5)) {
+        crate::DaemonReply::Answered(out) => Build::parse(&out),
+        crate::DaemonReply::Refused(_) | crate::DaemonReply::NoAnswer(_) => None,
     }
-    Build::parse(&out)
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +307,13 @@ impl Resolver {
 
     /// The decision for this status, applied to the process (set_chosen).
     /// Returns it, and a log line when the reason changed.
-    pub fn update(&mut self, st: Option<&DaemonStatus>) -> (Choice, Option<String>) {
+    pub fn update(&mut self, st: &crate::DaemonReply<DaemonStatus>) -> (Choice, Option<String>) {
+        // Only a status that answered names a daemon to run commands with;
+        // a refusal or no answer leaves the app's own tunlion.
+        let st = match st {
+            crate::DaemonReply::Answered(s) => Some(s),
+            crate::DaemonReply::Refused(_) | crate::DaemonReply::NoAnswer(_) => None,
+        };
         let (choice, why) = self.decide(st);
         set_chosen(choice.cli.clone());
         self.last = choice.clone();
@@ -516,19 +522,19 @@ mod tests {
         };
         let st = DaemonStatus { running: true, responding: true, pid: Some(pid), health: Some("serving".into()), info: Some(info(pid)) };
         let mut r = Resolver::new();
-        let (c, why) = r.update(Some(&st));
+        let (c, why) = r.update(&crate::DaemonReply::Answered(st.clone()));
         assert_eq!(c.cli, None, "{why:?}");
         assert!(why.unwrap_or_default().contains("did not report a tunlion version"));
         assert_eq!(chosen(), None);
         // Steady state: nothing new to say, nothing run again.
-        assert_eq!(r.update(Some(&st)).1, None);
+        assert_eq!(r.update(&crate::DaemonReply::Answered(st.clone())).1, None);
         // The record names another pid: never followed.
         let other = DaemonStatus { info: Some(info(pid + 1)), ..st.clone() };
-        let (c, why) = r.update(Some(&other));
+        let (c, why) = r.update(&crate::DaemonReply::Answered(other.clone()));
         assert_eq!(c, Choice::default());
         assert!(why.unwrap_or_default().contains("another"));
         // No daemon: the sidecar.
-        assert_eq!(r.update(None).0, Choice::default());
+        assert_eq!(r.update(&crate::DaemonReply::NoAnswer(crate::NoAnswer::TimedOut)).0, Choice::default());
     }
 
     #[cfg(target_os = "linux")]

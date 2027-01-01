@@ -22,8 +22,8 @@ pub mod devices {
         crate::window_model::devices(v)
     }
 
-    /// Read them now (None: tunlion did not answer in `limit`).
-    pub fn read(limit: Duration) -> Option<Vec<Device>> {
+    /// Read them now: the list, the CLI's refusal, or why no answer came.
+    pub fn read(limit: Duration) -> common::DaemonReply<Vec<Device>> {
         common::run_json(&ARGV, limit).map(|v| parse(&v))
     }
 }
@@ -55,7 +55,7 @@ pub mod reach {
     }
 
     /// The raw answer too, for the sentence the window already words.
-    pub fn read(name: &str, secs: u64) -> Option<Value> {
+    pub fn read(name: &str, secs: u64) -> common::DaemonReply<Value> {
         let a = argv(name, secs);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         common::run_json(&a, Duration::from_secs(secs + 5))
@@ -239,13 +239,14 @@ pub mod join_key {
     pub fn create(argv: &[String], limit: Duration) -> Result<JoinKey, String> {
         let a: Vec<&str> = argv.iter().map(String::as_str).collect();
         match common::run_cli(&a, limit) {
-            Some((_, mut out)) => {
+            // Its answer or its failure envelope: `parse` reads either.
+            common::DaemonReply::Answered(mut out) | common::DaemonReply::Refused(common::Exited { mut out, .. }) => {
                 let r = parse(&out);
                 // SAFETY: zero bytes are valid UTF-8.
                 unsafe { out.as_mut_vec().fill(0) };
                 r
             }
-            None => Err("tunlion didn't answer in time".into()),
+            common::DaemonReply::NoAnswer(n) => Err(format!("Couldn't confirm a join key was made: {n}.")),
         }
     }
 }
