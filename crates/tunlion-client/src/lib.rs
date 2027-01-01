@@ -236,8 +236,9 @@ mod imp {
     /// a link in flight): `line` is the first line read. THE one wait on a
     /// held request, for every warm verb. It waits on the deadline the
     /// daemon stated in the held line (`answer_within_ms`) plus
-    /// [`crate::HELD_ANSWER_SLACK`], never a clock of its own; a hold on the
-    /// peer's own link build states none, and the build's end answers it.
+    /// [`crate::HELD_ANSWER_SLACK`], never a clock of its own. Every hold
+    /// states one (a build's too); a `held` line that states none is not an
+    /// answer this client can wait on, and is read as the daemon failing.
     pub async fn read_past_held<R: tokio::io::AsyncRead + Unpin>(
         s: &mut R,
         mut line: String,
@@ -253,7 +254,7 @@ mod imp {
                         Err(_) => return Err(crate::HeldEnd::NoAnswer),
                     }
                 }
-                None => next.await.map_err(|_| crate::HeldEnd::Closed)?,
+                None => return Err(crate::HeldEnd::Closed),
             };
         }
         Ok(line)
@@ -808,7 +809,13 @@ mod tests {
         let got = read_past_held(&mut client, r#"{"held":"x","answer_within_ms":1000}"#.to_string(), 4096).await;
         assert_eq!(got.as_deref(), Ok(r#"{"ok":true}"#), "the answer after held lines is read");
         drop(daemon);
-        assert_eq!(read_past_held(&mut client, r#"{"held":"x"}"#.to_string(), 4096).await, Err(HeldEnd::Closed));
+        assert_eq!(read_past_held(&mut client, r#"{"held":"x","answer_within_ms":1000}"#.to_string(), 4096).await, Err(HeldEnd::Closed));
+        // Every hold states its deadline (a build's too); a held line that
+        // states none is never waited on, even with the daemon still there
+        // (review of merge/0910-roots, M3: it was waited on forever).
+        let (_open, mut waiting) = tokio::io::duplex(64);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(3600), read_past_held(&mut waiting, r#"{"held":"x"}"#.to_string(), 4096)).await;
+        assert_eq!(got, Ok(Err(HeldEnd::Closed)), "a held line with no deadline was waited on");
     }
 
     /// A reply that is the last thing on the socket is read in a couple of

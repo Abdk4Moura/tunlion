@@ -148,7 +148,7 @@ impl Conn {
         secret: &str,
         role: PromoteRole,
     ) -> Promotion {
-        self.start_direct_inner(pid, name, secret, DirectIntent::Promote)
+        self.start_direct_inner(pid, name, secret, DirectIntent::Promote, super::BuildRole::Start)
             .await;
         // An armed promotion is exactly an ephemeral pending: every early return
         // in start_direct_inner (direct off, browser peer, bind failure) leaves

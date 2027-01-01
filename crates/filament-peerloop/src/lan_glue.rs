@@ -369,7 +369,10 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
                 }
             }
         }
-        if let crate::conn::Pace::NotBefore(at) = conn.may_build(&pid) {
+        // Only a link this end dialed is paced; one the peer dialed answers
+        // its attempt. Closed before it is filed, so no end is counted.
+        let role = if dialer { crate::conn::BuildRole::Start } else { crate::conn::BuildRole::Answer };
+        if let crate::conn::Pace::NotBefore(at) = conn.may_build(&pid, role) {
             conn.note_build_paced(&pid, "a LAN link", at);
             transport.transport().force_close();
             return;

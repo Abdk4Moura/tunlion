@@ -1509,13 +1509,23 @@ impl Conn {
     /// peer (a second call while pending is a no-op). The peer's own
     /// transport-offer (Ev::TransportOffer) drives the race.
     pub async fn start_direct(&mut self, pid: &str, secret: &str) {
+        self.direct_by_pairing(pid, secret, super::BuildRole::Start).await
+    }
+
+    /// [`Conn::start_direct`] answering the peer's direct dial (its
+    /// transport-offer): never paced (`Conn::may_build`, [`super::BuildRole`]).
+    pub async fn answer_direct(&mut self, pid: &str, secret: &str) {
+        self.direct_by_pairing(pid, secret, super::BuildRole::Answer).await
+    }
+
+    async fn direct_by_pairing(&mut self, pid: &str, secret: &str, role: super::BuildRole) {
         // The dial is keyed by the pair secret; the record that holds it
         // gives the label the handshake and the link show.
         let Some(name) = self.label_for_secret(secret) else {
             self.log.debug(&format!("direct: no record holds the pair secret for {pid}; not dialed"));
             return;
         };
-        self.start_direct_inner(pid, &name, secret, DirectIntent::Normal)
+        self.start_direct_inner(pid, &name, secret, DirectIntent::Normal, role)
             .await
     }
 
@@ -1560,7 +1570,14 @@ impl Conn {
     /// key into the capability store; `adopt_direct` leaves `verified_name`
     /// unset for fleet links regardless.
     pub async fn start_direct_fleet(&mut self, pid: &str, secret: &str) {
-        self.start_direct_inner(pid, FLEET_LINK_NAME, secret, DirectIntent::Fleet)
+        self.start_direct_inner(pid, FLEET_LINK_NAME, secret, DirectIntent::Fleet, super::BuildRole::Start)
+            .await
+    }
+
+    /// [`Conn::start_direct_fleet`] answering the peer's direct dial: never
+    /// paced.
+    pub async fn answer_direct_fleet(&mut self, pid: &str, secret: &str) {
+        self.start_direct_inner(pid, FLEET_LINK_NAME, secret, DirectIntent::Fleet, super::BuildRole::Answer)
             .await
     }
 
@@ -1609,7 +1626,7 @@ impl Conn {
         {
             return ProbeArm::Verifying;
         }
-        self.start_direct_inner(pid, name, secret, DirectIntent::Probe)
+        self.start_direct_inner(pid, name, secret, DirectIntent::Probe, super::BuildRole::Start)
             .await;
         // Capture the upstream attempt and authorization BEFORE any readiness can
         // arrive; the probe token is an authorization identity, never inferred
@@ -1686,6 +1703,7 @@ impl Conn {
         name: &str,
         secret: &str,
         intent: DirectIntent,
+        role: super::BuildRole,
     ) {
         let probe = intent == DirectIntent::Probe;
         // Rung (d) over QUIC: a probe the stall ladder armed to race only the
@@ -1704,7 +1722,7 @@ impl Conn {
             self.log.debug(&format!("direct: not dialling {pid}: {standing}"));
             return;
         }
-        if let super::Pace::NotBefore(at) = self.may_build(pid) {
+        if let super::Pace::NotBefore(at) = self.may_build(pid, role) {
             self.note_build_paced(pid, "a direct dial", at);
             return;
         }

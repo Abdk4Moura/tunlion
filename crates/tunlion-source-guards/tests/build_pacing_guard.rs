@@ -79,7 +79,7 @@ fn every_build_and_adoption_asks_the_one_pacing_decision() {
     // The ladder's next rung is timed by the decision, not a clock of its own.
     let builds = file(&files, &format!("{PEERLOOP}/conn/builds.rs"));
     let stuck = tunlion_source_scan::body_of(builds, "pub async fn on_stuck(", "    }");
-    assert!(stuck.contains("self.note_build_unproven(pid, generation);") && stuck.contains("match self.may_build(pid)"));
+    assert!(stuck.contains("self.note_build_unproven(pid, generation);") && stuck.contains("match self.may_build(pid, super::BuildRole::Start)"));
     assert!(!files.iter().any(|(_, t)| t.contains("fn stuck_backoff(")), "a second ladder backoff");
 }
 
@@ -101,4 +101,32 @@ fn the_peers_contact_does_not_make_a_build_due() {
         vec![format!("{PEERLOOP}/conn/heartbeat.rs:say_verdict_changes"), format!("{PEERLOOP}/conn/pacing.rs:note_link_proved")],
         "only a link's verdict reading Up counts as proof"
     );
+}
+
+/// Only the side that starts a build is paced; an answer to the peer's
+/// attempt never is (review of merge/0910-roots, M6). The answering paths are
+/// named, and nothing else calls them: the answer to the peer's direct dial
+/// (`answer_direct`, `answer_direct_fleet`) only from the transport-offer
+/// handlers, a WebRTC responder (`force_polite` answering) only from
+/// `ensure_responder`, and a LAN link is an answer only when the peer dialed.
+#[test]
+fn only_the_side_that_starts_a_build_is_paced() {
+    let files = shipped(&[PEERLOOP, "cli/src"]);
+    let pacing = file(&files, &format!("{PEERLOOP}/conn/pacing.rs"));
+    let pace = tunlion_source_scan::body_of(pacing, "pub fn pace(", "}");
+    assert!(pace.contains("if role == BuildRole::Answer {\n        return Pace::Now;"), "an answer is paced");
+    let mut answers = sites(&files, ".answer_direct(");
+    answers.extend(sites(&files, ".answer_direct_fleet("));
+    assert!(
+        !answers.is_empty() && answers.iter().all(|s| s.starts_with(&format!("{PEERLOOP}/recv/dispatch/handlers/signaling.rs:"))),
+        "the answer to a peer's direct dial comes only from its transport-offer: {answers:?}"
+    );
+    let mut responders = sites(&files, "Some(true)).await");
+    responders.dedup();
+    assert_eq!(responders, vec![format!("{PEERLOOP}/conn.rs:ensure_responder")], "an answering WebRTC build outside ensure_responder");
+    let builds = file(&files, &format!("{PEERLOOP}/conn/builds.rs"));
+    let prepare = tunlion_source_scan::body_of(builds, "pub(super) fn prepare_build(", "    }");
+    assert!(prepare.contains("if force_polite == Some(true) { super::BuildRole::Answer } else { super::BuildRole::Start }"));
+    let lan = file(&files, &format!("{PEERLOOP}/lan_glue.rs"));
+    assert!(lan.contains("if dialer { crate::conn::BuildRole::Start } else { crate::conn::BuildRole::Answer }"));
 }

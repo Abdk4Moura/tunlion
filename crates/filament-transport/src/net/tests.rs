@@ -236,6 +236,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
     let latches = DcLatches {
         dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         last_heard: Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
+        keepalive_heard: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let (l3_out_tx, _l3_out_rx) = mpsc::channel(1);
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
@@ -249,6 +250,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
         dead: latches.dead.clone(),
         last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_heard: latches.last_heard.clone(),
+        keepalive_heard: latches.keepalive_heard.clone(),
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         data_heard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         answerer: false,
@@ -263,6 +265,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
 struct DcLatches {
     dead: Arc<std::sync::atomic::AtomicBool>,
     last_heard: Arc<std::sync::atomic::AtomicU64>,
+    keepalive_heard: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// REAL constructor regression: build an actual `webrtc-data` channel over
@@ -309,12 +312,13 @@ async fn a_latched_data_channel_is_dead_through_the_trait() {
     assert!(transport.send_control(&json!({ "type": "ping" })).await.is_err());
 }
 
-/// The half-open link, on the real transport: every peer on a data channel
-/// speaks on it at least every keepalive period (a CLI end by its own
-/// keepalive, a browser by answering ours), so every peer reports how long
-/// it has been silent, a browser that has sent nothing included; and `sever`
-/// latches the channel dead through the trait. A browser reported nothing,
-/// and was kept Up by heartbeats alone.
+/// The half-open link, on the real transport. A peer's silence on the
+/// session channel counts only once it has spoken the keepalive on this link
+/// (a device's own, or a page's answer to ours): a page from before the
+/// answer (a cached tab, the CLI updated before the site) never has, and an
+/// idle web shell from it was cut after 20 s, again after every reconnect
+/// (review of merge/0910-roots, H1). Once latched, silence is reported;
+/// `sever` latches the channel dead through the trait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_peer_is_reported_and_severable() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -322,12 +326,12 @@ async fn a_silent_peer_is_reported_and_severable() {
     // only make a peer older by moving `last_heard` back to that epoch.
     let (browser, _, b) = real_data_channel_transport().await;
     b.last_heard.store(0, Relaxed);
-    let before = now_ms();
-    let quiet = browser.keepalive_silence_ms().expect("a quiet browser peer reports its silence");
-    assert!(quiet >= before, "a browser's silence is not measured from its last word: {quiet}ms < {before}ms");
+    assert_eq!(browser.keepalive_silence_ms(), None, "a page that never answered a keepalive was judged by its silence");
     assert!(!browser.is_dead(), "silence alone latched a channel");
 
     let (cli, _, c) = real_data_channel_transport().await;
+    assert_eq!(cli.keepalive_silence_ms(), None, "before its first keepalive");
+    c.keepalive_heard.store(true, Relaxed);
     let fresh = cli.keepalive_silence_ms().expect("a CLI peer reports its silence");
     assert!(!peer_silent(Some(fresh)), "a CLI peer heard just now reads silent: {fresh}ms");
     c.last_heard.store(0, Relaxed);
@@ -394,6 +398,10 @@ fn a_silent_keepalive_peer_is_half_open() {
     assert!(peer_silent(Some(bound)));
     assert!(peer_silent(Some(u64::MAX)));
     assert!(!peer_silent(None));
+    // What latches a peer's silence: its keepalive, or a page's answer.
+    assert!(is_keepalive(&json!({ "type": "ping", "reason": "keepalive" })));
+    assert!(!is_keepalive(&json!({ "type": "ping", "v": 1, "reason": "stall-probe" })));
+    assert!(!is_keepalive(&json!({ "type": "state", "v": 1 })));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

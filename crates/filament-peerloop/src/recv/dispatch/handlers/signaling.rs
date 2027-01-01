@@ -1026,7 +1026,7 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "answering re-dial transport-offer from {from} at once ('{name}')"
                         ));
-                        conn.start_direct(&from, &secret).await;
+                        conn.answer_direct(&from, &secret).await;
                         rearm_armed_nothing = !conn.direct_pending.contains_key(&from);
                     } else {
                         log.debug(&format!(
@@ -1076,7 +1076,7 @@ impl RecvLoop<'_> {
                             log.debug(&format!(
                                 "fleet: answering a one-shot dialer's transport-offer from {from}"
                             ));
-                            conn.start_direct_fleet(&from, &rv).await;
+                            conn.answer_direct_fleet(&from, &rv).await;
                         } else {
                             log.debug(&format!(
                                 "fleet: answer for {from} skipped, armed recently"
@@ -1180,7 +1180,7 @@ impl RecvLoop<'_> {
                                         "answer"
                                     }
                                 ));
-                                conn.start_direct_fleet(&from, &rv).await;
+                                conn.answer_direct_fleet(&from, &rv).await;
                             } else {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, armed recently"

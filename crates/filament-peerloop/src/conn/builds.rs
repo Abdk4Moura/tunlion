@@ -714,9 +714,12 @@ impl Conn {
             return Ok(None);
         }
         // The ladder's rung asked when it was scheduled (`on_stuck`), and
-        // runs when the decision said it may.
+        // runs when the decision said it may. A responder to the peer's offer
+        // answers: only `ensure_responder` builds with `force_polite` set to
+        // answering (`build_pacing_guard`).
+        let role = if force_polite == Some(true) { super::BuildRole::Answer } else { super::BuildRole::Start };
         if replace != Replace::StuckAttempt {
-            if let super::Pace::NotBefore(at) = self.may_build(&peer_id) {
+            if let super::Pace::NotBefore(at) = self.may_build(&peer_id, role) {
                 self.note_build_paced(&peer_id, "a WebRTC build", at);
                 return Ok(None);
             }
@@ -2310,7 +2313,7 @@ impl Conn {
         // The attempt that went stuck ended unproven: the next rung starts
         // when the one pacing decision allows (`Conn::may_build`).
         self.note_build_unproven(pid, generation);
-        let backoff = match self.may_build(pid) {
+        let backoff = match self.may_build(pid, super::BuildRole::Start) {
             super::Pace::Now => Duration::ZERO,
             super::Pace::NotBefore(at) => at.saturating_duration_since(Instant::now()),
         };

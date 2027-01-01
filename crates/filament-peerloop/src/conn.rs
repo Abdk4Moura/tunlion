@@ -47,7 +47,7 @@ mod digest;
 mod direct;
 mod heartbeat;
 mod pacing;
-pub use pacing::Pace;
+pub use pacing::{BuildRole, Pace};
 mod path_prober;
 pub(crate) use heartbeat::VerdictBoard;
 mod promote;
@@ -1620,7 +1620,10 @@ pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(
 /// when: the in-flight link's own deadline, never a hold constant of the
 /// request's. `Build`: a link for the peer is being built or proving; the
 /// build ends it (Up, or the link leaves), and each of those moves the link
-/// epoch, so a held request is looked at again then.
+/// epoch, so a held request is looked at again then. A build is bounded too
+/// (it proves within [`PROOF_IN_FLIGHT`] or is not going to, and the next one
+/// is paced, `Conn::may_build`), so a hold on it states that deadline like
+/// every other hold: a client never waits on an answer with no time.
 /// `Unkeyed`: the only link being built that could be the peer is one that
 /// has proved no key yet (it may be any device): a guess, so it is bounded
 /// by the proof window from when the request was first held, never by that
@@ -1635,22 +1638,17 @@ pub enum InFlight {
 
 impl InFlight {
     /// The hold deadline a request takes from it, given the deadline it
-    /// already holds (`held`, None when first held or held only on builds).
-    /// `None` is the build's end, which states no deadline. A deadline once
-    /// set is a promise the held answer told the client
-    /// (`answer_within_ms`), so it is never moved later: what the request
-    /// waits on next may end it sooner, never after.
-    pub fn deadline(self, held: Option<Instant>, now: Instant) -> Option<Instant> {
+    /// already holds (`held`, None when first held). Always a deadline: a
+    /// build's is the proof window from the first hold. A deadline once set
+    /// is a promise the held answer told the client (`answer_within_ms`), so
+    /// it is never moved later: what the request waits on next may end it
+    /// sooner, never after.
+    pub fn deadline(self, held: Option<Instant>, now: Instant) -> Instant {
         let wants = match self {
-            InFlight::Build => None,
-            InFlight::Until(at) => Some(at),
-            InFlight::Unkeyed => Some(now + PROOF_IN_FLIGHT),
+            InFlight::Build | InFlight::Unkeyed => now + PROOF_IN_FLIGHT,
+            InFlight::Until(at) => at,
         };
-        match (held, wants) {
-            (Some(h), Some(w)) => Some(h.min(w)),
-            (Some(h), None) => Some(h),
-            (None, w) => w,
-        }
+        held.map_or(wants, |h| h.min(wants))
     }
 }
 
@@ -1695,7 +1693,7 @@ impl Conn {
         let now = Instant::now();
         if let Some((peer, hold_until)) = req.kind.holdable() {
             let held = *hold_until;
-            *hold_until = link_in_flight(self, peer, now).and_then(|f| f.deadline(held, now));
+            *hold_until = link_in_flight(self, peer, now).map(|f| f.deadline(held, now));
         }
         let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
         held.held.push(req);
@@ -1810,7 +1808,7 @@ impl Conn {
                             // What it waits on now sets its deadline (a
                             // build that became a proving link, say).
                             Some(f) => {
-                                *hold_until = f.deadline(*hold_until, now);
+                                *hold_until = Some(f.deadline(*hold_until, now));
                                 false
                             }
                             None => true,
@@ -1973,17 +1971,18 @@ pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what
             // Relative to now: an absolute Instant in the trace differs from
             // run to run, so a simulated world logging one never replays.
             let held_for = match f {
-                InFlight::Build => "until its build ends".to_string(),
+                InFlight::Build => "until its build ends, within the proof window".to_string(),
                 InFlight::Unkeyed => "while a link with no proven key is built, within the proof window".to_string(),
                 InFlight::Until(at) => format!("for {} ms", at.saturating_duration_since(now).as_millis()),
             };
             conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({held_for})"));
-            // The answer's deadline, when there is one: the client waits on
-            // it, not on a clock of its own (`tunlion_client::read_past_held`).
-            let mut held = serde_json::json!({ "held": "its link is in flight" });
-            if let Some(by) = f.deadline(*hold_until, now) {
-                held["answer_within_ms"] = serde_json::json!(by.saturating_duration_since(now).as_millis() as u64);
-            }
+            // The answer's deadline: the client waits on it, not on a clock
+            // of its own (`tunlion_client::read_past_held`).
+            let by = f.deadline(*hold_until, now);
+            let held = serde_json::json!({
+                "held": "its link is in flight",
+                "answer_within_ms": by.saturating_duration_since(now).as_millis() as u64,
+            });
             crate::control::send_reply(&mut req.sock, &held).await;
             conn.hold_request(req);
             return;

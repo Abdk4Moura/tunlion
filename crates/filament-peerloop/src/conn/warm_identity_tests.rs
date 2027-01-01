@@ -796,8 +796,12 @@ async fn a_held_exec_waits_for_the_build_and_hears_why_it_ended() {
     assert_eq!(conn.held_count(), 1, "held for the build");
     let held = tunlion_client::read_line(&mut client, 4096).await.unwrap();
     assert!(tunlion_client::is_held(&held), "{held}");
-    let much_later = now + Duration::from_secs(600);
-    assert!(conn.take_ready_held(much_later).is_empty(), "the build still runs: no clock gives it back");
+    // A build's hold states its deadline, the proof window, like every hold
+    // (review of merge/0910-roots, M3: it stated none, and a client waited on
+    // it forever); within it the build, not a clock, ends the hold.
+    let stated = serde_json::from_str::<serde_json::Value>(&held).unwrap()["answer_within_ms"].as_u64();
+    assert!(stated.is_some_and(|ms| ms <= PROOF_IN_FLIGHT.as_millis() as u64 && ms > 0), "{held}");
+    assert!(conn.take_ready_held(now + Duration::from_secs(10)).is_empty(), "the build still runs within its window");
 
     conn.retire_sid(pid, false);
     conn.retire_link(pid, crate::conn::DropReason::StuckLadder);
@@ -962,12 +966,12 @@ async fn an_unkeyed_build_holds_a_request_by_key_for_the_proof_window_only() {
     let now = Instant::now();
     let b = crate::device_ref::DeviceRef::for_key(&[0x7d; 32], None).key_name;
     assert_eq!(link_in_flight(&conn, &b, now), Some(InFlight::Unkeyed));
-    assert_eq!(InFlight::Unkeyed.deadline(None, now), Some(now + PROOF_IN_FLIGHT), "first held: the proof window from now");
+    assert_eq!(InFlight::Unkeyed.deadline(None, now), now + PROOF_IN_FLIGHT, "first held: the proof window from now");
     let first = now + Duration::from_secs(3);
-    assert_eq!(InFlight::Unkeyed.deadline(Some(first), now + Duration::from_secs(9)), Some(first), "later looks keep the first deadline");
-    assert_eq!(InFlight::Build.deadline(None, now), None, "a build of the peer itself states no deadline: it ends the hold");
-    assert_eq!(InFlight::Build.deadline(Some(first), now), Some(first), "a stated deadline is kept across a build");
-    assert_eq!(InFlight::Until(first + PROOF_IN_FLIGHT).deadline(Some(first), now), Some(first), "never moved later");
+    assert_eq!(InFlight::Unkeyed.deadline(Some(first), now + Duration::from_secs(9)), first, "later looks keep the first deadline");
+    assert_eq!(InFlight::Build.deadline(None, now), now + PROOF_IN_FLIGHT, "a build of the peer itself states the proof window");
+    assert_eq!(InFlight::Build.deadline(Some(first), now), first, "a stated deadline is kept across a build");
+    assert_eq!(InFlight::Until(first + PROOF_IN_FLIGHT).deadline(Some(first), now), first, "never moved later");
     // The client's slack past a stated deadline is the daemon's own loop-pass
     // bound: a daemon that made no pass within it is wedged by its own rule.
     assert_eq!(tunlion_client::HELD_ANSWER_SLACK.as_millis() as u64, filament_transport::heartbeat::LOOP_ANSWER_BOUND_MS);
@@ -10077,7 +10081,7 @@ async fn a_peer_whose_links_never_prove_is_rebuilt_on_one_backed_off_schedule() 
     let (never, fresh) = ("sid-never-proves", "sid-fresh");
     // Control: a peer with no history is built at once by each path.
     conn.roster.insert(fresh.into(), mac_entry(fresh));
-    assert_eq!(conn.may_build(fresh), crate::conn::Pace::Now);
+    assert_eq!(conn.may_build(fresh, crate::conn::BuildRole::Start), crate::conn::Pace::Now);
     conn.start_direct_fleet(fresh, "fleet-rv").await;
     assert!(conn.direct_pending.contains_key(fresh), "precondition: the direct path dials a fresh peer");
 
@@ -10086,13 +10090,13 @@ async fn a_peer_whose_links_never_prove_is_rebuilt_on_one_backed_off_schedule() 
     conn.links.insert(never.into(), relay_link(never, "mac", "user@mac", FlapQuic::healthy()));
     conn.retire_link(never, DropReason::StuckLadder);
     assert!(!conn.links.contains_key(never));
-    assert_eq!(conn.may_build(never), crate::conn::Pace::Now, "the first rebuild is free");
+    assert_eq!(conn.may_build(never, crate::conn::BuildRole::Start), crate::conn::Pace::Now, "the first rebuild is free");
     conn.note_build_unproven(never, 100);
-    let crate::conn::Pace::NotBefore(at) = conn.may_build(never) else { panic!("a second unproven end paces the next build") };
+    let crate::conn::Pace::NotBefore(at) = conn.may_build(never, crate::conn::BuildRole::Start) else { panic!("a second unproven end paces the next build") };
     assert!(at > Instant::now() && at <= Instant::now() + Duration::from_secs(1));
     // Its signal lifts the sid's retirement; it does not make a build due.
     conn.note_sid_contact(never);
-    assert!(matches!(conn.may_build(never), crate::conn::Pace::NotBefore(_)), "the peer's contact restarted the build");
+    assert!(matches!(conn.may_build(never, crate::conn::BuildRole::Start), crate::conn::Pace::NotBefore(_)), "the peer's contact restarted the build");
     // Every path asks and builds nothing.
     conn.start_direct_fleet(never, "fleet-rv").await;
     assert!(!conn.direct_pending.contains_key(never), "the direct dial was not paced");
@@ -10101,16 +10105,46 @@ async fn a_peer_whose_links_never_prove_is_rebuilt_on_one_backed_off_schedule() 
     // Each further unproven end doubles the wait, to the heal bound.
     for (generation, wait) in [(101u32, 2u64), (102, 4), (103, 8), (104, 16), (105, 30), (106, 30)] {
         conn.note_build_unproven(never, generation);
-        let crate::conn::Pace::NotBefore(at) = conn.may_build(never) else { panic!("paced") };
+        let crate::conn::Pace::NotBefore(at) = conn.may_build(never, crate::conn::BuildRole::Start) else { panic!("paced") };
         let left = at.saturating_duration_since(Instant::now());
         assert!(left <= Duration::from_secs(wait) && left + Duration::from_secs(1) > Duration::from_secs(wait), "gen {generation}: {left:?}");
     }
     // A proof clears it; so does a local network change.
     conn.note_link_proved(never, 107);
-    assert_eq!(conn.may_build(never), crate::conn::Pace::Now);
+    assert_eq!(conn.may_build(never, crate::conn::BuildRole::Start), crate::conn::Pace::Now);
     conn.note_build_unproven(never, 108);
     conn.forget_build_pacing();
-    assert_eq!(conn.may_build(never), crate::conn::Pace::Now);
+    assert_eq!(conn.may_build(never, crate::conn::BuildRole::Start), crate::conn::Pace::Now);
+}
+
+/// Only the side that starts a build is paced: an answer to the peer's
+/// attempt (a responder to its offer, the answer to its direct dial) is never
+/// refused, however many of this peer's links ended unproven. When both ends
+/// paced their answers too, each refused the other's attempts in alternating
+/// windows and both could sit at the cap with nothing connecting (review of
+/// merge/0910-roots, M6).
+#[tokio::test]
+async fn a_paced_peer_is_still_answered() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-paced-dialer";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    for generation in 200..206 {
+        conn.note_build_unproven(pid, generation);
+    }
+    assert!(matches!(conn.may_build(pid, crate::conn::BuildRole::Start), crate::conn::Pace::NotBefore(_)));
+    assert_eq!(conn.may_build(pid, crate::conn::BuildRole::Answer), crate::conn::Pace::Now);
+    // This end's own dial waits ...
+    conn.start_direct_fleet(pid, "fleet-rv").await;
+    assert!(!conn.direct_pending.contains_key(pid), "this end's own dial was not paced");
+    // ... its answer to the peer's direct dial does not.
+    conn.answer_direct_fleet(pid, "fleet-rv").await;
+    assert!(conn.direct_pending.contains_key(pid), "the answer to the peer's direct dial was paced");
+    let _ = conn.take_direct_pending(pid);
+    // Nor does a responder to its offer; this end's own build does.
+    conn.establish_as(json!({ "id": pid, "name": "user@mac", "uid": "uid-mac" }), None).await.unwrap();
+    assert!(!conn.links.contains_key(pid) && !conn.build_pending(pid), "this end's own build was not paced");
+    conn.establish_as(json!({ "id": pid, "name": "user@mac", "uid": "uid-mac" }), Some(true)).await.unwrap();
+    assert!(conn.links.contains_key(pid) || conn.build_pending(pid), "the responder to the peer's offer was paced");
 }
 
 /// A sibling met on the fleet channel is bound to the fleet label and the

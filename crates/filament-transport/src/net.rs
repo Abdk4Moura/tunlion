@@ -160,6 +160,12 @@ fn heard_counts(closed: &std::sync::atomic::AtomicBool) -> bool {
     !closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a decoded control is the peer's keepalive (a device's own, or a
+/// page's answer to ours): what latches its silence as meaningful. Pure.
+fn is_keepalive(v: &Value) -> bool {
+    v["type"] == "ping" && v["reason"] == "keepalive"
+}
+
 /// The label `Peer::route` gives a path through a TURN relay. Callers that
 /// must react to a relayed path (the relay-honesty banner) compare against
 /// THIS, not a literal of their own: the CLI compared against "relayed" while
@@ -1106,6 +1112,9 @@ pub struct DataChannelTransport {
     // Monotonic ms-stamp of the last message the PEER sent, of any kind (see
     // `Transport::heard_ms`). Never stamped by our own writes.
     last_heard: Arc<std::sync::atomic::AtomicU64>,
+    // Latched the first time the peer speaks the keepalive on this channel:
+    // only then does its silence mean anything (`keepalive_silence_ms`).
+    keepalive_heard: Arc<std::sync::atomic::AtomicBool>,
     // Flips true the first time a DATA frame moves in either direction. Backs the
     // before-first-byte establishment grace (a link awaiting its first chunk over
     // a high-RTT relay is establishing, not stalled).
@@ -1143,7 +1152,9 @@ impl DataChannelTransport {
     /// before the channel is latched, so it is never the `u64::MAX` a dead
     /// channel reports.
     fn keepalive_silence_ms_live(&self) -> Option<u64> {
-        Some(now_ms().saturating_sub(self.last_heard.load(std::sync::atomic::Ordering::Relaxed)))
+        self.keepalive_heard
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| now_ms().saturating_sub(self.last_heard.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Mark the channel dead and wake every sender parked on it.
@@ -1445,12 +1456,18 @@ impl Transport for DataChannelTransport {
         DataChannelTransport::is_dead(self)
     }
 
-    /// Every peer on a data channel speaks on it at least every keepalive
-    /// period ([`DC_KEEPALIVE`]): a CLI end sends its own keepalive, a browser
-    /// answers ours (frontend `PeerLink._onControl`). So the channel's silence
-    /// always counts, and a peer whose session channel delivers nothing is not
-    /// kept Up by its heartbeat lane alone.
+    /// A peer that speaks the keepalive on this channel speaks it at least
+    /// every keepalive period ([`DC_KEEPALIVE`]): a CLI end sends its own, a
+    /// page of this build answers ours (frontend `PeerLink._onControl`). Once
+    /// it has on this link, its silence counts, and a session channel that
+    /// stops delivering is not kept Up by the heartbeat lane alone. A peer
+    /// that never has (a page from before the answer: a cached tab, or the
+    /// CLI updated before the site) reports nothing, so an idle shell from it
+    /// is never cut for silence it was never going to break.
     fn keepalive_silence_ms(&self) -> Option<u64> {
+        if !self.keepalive_heard.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.heard_ms()
     }
 
@@ -3458,6 +3475,7 @@ async fn open_keyed(
             let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
             // Seeded at open too: a link that just came up has just heard its peer.
             let last_heard = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
+            let keepalive_heard = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let first_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
             // L3-over-relay queues, created BEFORE the read loop so the reader
@@ -3491,6 +3509,7 @@ async fn open_keyed(
                 let drained = drained.clone();
                 let last_activity = last_activity.clone();
                 let last_heard = last_heard.clone();
+                let keepalive_heard = keepalive_heard.clone();
                 let first_data = first_data.clone();
                 let data_heard = data_heard.clone();
                 let peer_id = peer_id.clone();
@@ -3573,6 +3592,9 @@ async fn open_keyed(
                                                 }
                                             }
                                             continue;
+                                        }
+                                        if is_keepalive(&v) {
+                                            keepalive_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         let _ = tx.send(Ev::Sourced {
                                             pid: peer_id.clone(),
@@ -3714,7 +3736,7 @@ async fn open_keyed(
                     Arc::new(DataChannelTransport {
                         binding: link_binding,
                         heartbeat: Some(heartbeat),
-                        raw, source, drained, dead, last_activity, last_heard, first_data, data_heard,
+                        raw, source, drained, dead, last_activity, last_heard, keepalive_heard, first_data, data_heard,
                         pc: pc.clone(), answerer: polite,
                         write_gate,
                         l3_in: tokio::sync::Mutex::new(l3_in_rx),
