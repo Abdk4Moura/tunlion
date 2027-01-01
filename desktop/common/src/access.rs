@@ -763,6 +763,23 @@ pub fn rename_args(group: &str, to: &str, preview: bool) -> Vec<String> {
     a
 }
 
+/// `group ID delete [--preview] --json`: every member out and every rule
+/// that names it revoked, in one owner-proof change (the CLI decides what).
+pub fn delete_args(group: &str, preview: bool) -> Vec<String> {
+    let mut a = vec!["group".into(), group.into(), "delete".into()];
+    if preview {
+        a.push("--preview".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// A delete's confirmation: the CLI's sentence (the members that leave and
+/// each rule revoked), then who loses what.
+pub fn delete_effect(p: &Preview) -> String {
+    format!("{}. {}", p.sentence.trim_end_matches('.'), effect_words(p))
+}
+
 /// A rename's effect: who reaches what does not change, only the name.
 pub fn rename_effect(p: &Preview, from: &str, to: &str) -> String {
     let moved = !(p.gains.is_empty() && p.loses.is_empty());
@@ -1446,6 +1463,17 @@ mod tests {
         assert_eq!(rename_effect(&p, "servers", "hosts"), "servers becomes hosts. dovm loses open a shell on build-1.");
         assert_eq!(rename_effect(&Preview::default(), "servers", "hosts"), "servers becomes hosts. No device gains or loses access; rules that name it follow the new name.");
         assert_eq!(rename_args("0123", "hosts", true), ["group", "0123", "rename", "hosts", "--preview", "--json"]);
+    }
+
+    #[test]
+    fn a_delete_says_the_clis_sentence_then_who_loses_what() {
+        let p = preview(&serde_json::from_str(include_str!("../access-contract/preview-group-delete.json")).unwrap()).unwrap();
+        assert_eq!(
+            delete_effect(&p),
+            "Delete servers: build-1, dovm leave it; the 2 rules that name it are revoked: \"everyone may open a shell on servers\", \"guests never open a shell on servers\". mac loses open a shell on build-1, dovm."
+        );
+        assert_eq!(delete_args("0123", true), ["group", "0123", "delete", "--preview", "--json"]);
+        assert_eq!(delete_args("0123", false), ["group", "0123", "delete", "--json"]);
     }
 
     #[test]

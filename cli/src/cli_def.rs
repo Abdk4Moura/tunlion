@@ -962,21 +962,23 @@ pub(crate) enum Cmd {
     /// Every grant and never, with the devices each reaches now, the nevers
     /// that cut a grant, and its state.
     Rules,
-    /// Put devices in a group, or take them out (owner proof). A group is
-    /// made by its first member.
+    /// Put devices in a group, take them out, rename it, or delete it
+    /// (owner proof). A group is made by its first member; delete takes
+    /// every member out and revokes the rules that name it.
     ///
     ///   tunlion group servers add dovm build-1
     ///   tunlion group servers remove build-1
     ///   tunlion group laptops add mac --preview
+    ///   tunlion group guests delete --preview
     Group {
         /// The group
         #[arg(value_name = "GROUP")]
         group: String,
-        /// add, remove, or rename (one new name)
-        #[arg(value_name = "ACTION", value_parser = ["add", "remove", "rename"])]
+        /// add, remove, rename (one new name), or delete (no devices)
+        #[arg(value_name = "ACTION", value_parser = ["add", "remove", "rename", "delete"])]
         action: String,
         /// The devices
-        #[arg(value_name = "DEVICE", required = true, num_args = 1..)]
+        #[arg(value_name = "DEVICE", num_args = 0..)]
         devices: Vec<String>,
         /// Show who gains and loses what, and sign nothing
         #[arg(long)]

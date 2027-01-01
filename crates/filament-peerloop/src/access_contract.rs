@@ -279,8 +279,7 @@ pub fn rules_naming(rows: &[RuleRow], g: &GroupId, name: Option<&str>) -> Vec<St
     rows.iter()
         .filter(|r| {
             r.state != "revoked"
-                && (matches!(&r.who, Grantee::Group(n) if n == g)
-                    || matches!(&r.on, Target::Group(n) | Target::ServiceGroup(n) if n == g)
+                && (rules_view::names_group(&r.who, &r.on, g)
                     || matches!(&r.who, Grantee::Pattern(p) if by_pattern(p))
                     || matches!(&r.on, Target::Pattern(p) if by_pattern(p)))
         })
@@ -453,6 +452,76 @@ pub fn plan_rename(
         vec![Object::GroupRename { group, prev, name: new.to_string() }],
         crate::owner_words::shown(&format!("{old} is renamed {new}")),
     ))
+}
+
+/// Why the group `word` names cannot be deleted, for @default and @all (the
+/// sets tunlion computes); None for any other word.
+pub fn delete_refusal(word: &str) -> Option<&'static str> {
+    matches!(word.trim(), "@default" | "@all").then_some(
+        "@default and @all are not groups you made: tunlion computes them (the devices in no group, and every device), so they cannot be deleted",
+    )
+}
+
+/// The deletion of `group`, named `name`: one change that takes every member
+/// out (as `plan_members` takes one out) and revokes every rule that names
+/// the group by its id, so nothing holds it after (`rules_view::holds`) and
+/// no rule is left naming a group that is gone. The rules are revoked, not
+/// kept: the owner sees each one in the sentence and its effect in the
+/// preview before one owner proof signs the whole change. A join key still
+/// open that admits into it is refused by name (revoking it would also end
+/// joins into its other groups); so is a group of services, whose members
+/// no record takes out.
+pub fn plan_delete(
+    store: &tunlion_objects::Store,
+    me: Option<&DeviceKey>,
+    local: &LocalState,
+    now: u64,
+    group: GroupId,
+    name: &str,
+    l: &Labels,
+) -> Result<(Vec<Object>, String), String> {
+    if !rules_view::service_group_members(store, &group).is_empty() {
+        return Err(format!("{name} is a group of services: only a group of devices can be deleted"));
+    }
+    let h = rules_view::group_holds(store, me, local, now, &group);
+    if !h.keys.is_empty() {
+        return Err(format!(
+            "join key {} still admits new devices into {name}: revoke it first (`tunlion join-key revoke {}`), then delete the group",
+            h.keys.join(", "),
+            h.keys[0]
+        ));
+    }
+    if h.is_empty() {
+        return Err(format!("{name} has no members and no rule names it: there is nothing to delete"));
+    }
+    let members: Vec<DeviceKey> = h.members.iter().copied().collect();
+    let mut objects = if members.is_empty() {
+        Vec::new()
+    } else {
+        plan_members(store, me, local, now, group, name, None, false, &members, &mut || [0; 16], l)?.0
+    };
+    objects.extend(h.rules.iter().map(|r| Object::Revoke { grant: r.name }));
+    Ok((objects, delete_sentence(name, &h, l)))
+}
+
+/// A delete's sentence: who leaves, and each rule revoked in words. Each
+/// part is made safe to print on its own (`shown`), and the whole is not
+/// cut: the owner confirms every member and every rule it names.
+fn delete_sentence(name: &str, h: &rules_view::GroupHolds, l: &Labels) -> String {
+    use crate::owner_words::shown;
+    let who: Vec<String> = names(&h.members, l).iter().map(|n| shown(n)).collect();
+    let members = match who.len() {
+        0 => "no device is in it".to_string(),
+        1 => format!("{} leaves it", who[0]),
+        _ => format!("{} leave it", who.join(", ")),
+    };
+    let said: Vec<String> = h.rules.iter().map(|r| format!("\"{}\"", shown(&rule_sentence(r.kind, &r.who, &r.verb, &r.on, l)))).collect();
+    let rules = match said.len() {
+        0 => "no rule names it".to_string(),
+        1 => format!("the rule {} is revoked", said[0]),
+        n => format!("the {n} rules that name it are revoked: {}", said.join(", ")),
+    };
+    format!("Delete {}: {members}; {rules}", shown(name))
 }
 
 /// A grant's sentence.
