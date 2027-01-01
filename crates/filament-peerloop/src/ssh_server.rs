@@ -1314,7 +1314,10 @@ mod e2e {
         let (a_addr, b_addr) = (a_id.addr(), b_id.addr());
         let mesh = TestMesh::new(b_key, &[a_key]);
         let grant = grant.then(|| mesh.grant(a_key, tunlion_objects::Verb::Shell));
-        let a = L3::start(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace).await.unwrap();
+        let a = tokio::time::timeout(BOUND, L3::start(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace))
+            .await
+            .expect("A's overlay starts")
+            .unwrap();
         let b = L3::start_with(
             &format!("{b_addr}/128"),
             1280,
@@ -1336,15 +1339,24 @@ mod e2e {
         let host = Arc::new(Host { dir: mesh.dir.clone(), me: b_key, pkcs8: b_pkcs8 });
         let served = Arc::new(Served { host: host.clone(), cache: SharedAccessStore::new(), ssh: ssh.clone(), log: Arc::new(Lines(tx)) });
         let b_tunnel: Arc<dyn MeshTunnel> = b.clone();
+        let said = served.log.clone();
         let server = tokio::spawn(async move {
-            let _ = serve(b_tunnel, served).await;
+            if let Err(why) = serve(b_tunnel, served).await {
+                said.say(&format!("serve ended: {why}"));
+            }
         });
-        // Listening once it says so.
+        // Listening once it says so; a server that could not start says why.
+        let mut seen = Vec::new();
         loop {
-            let line = lines.recv().await.expect("the server says it listens");
+            let line = tokio::time::timeout(BOUND, lines.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the server never said it listens: {seen:?}"))
+                .expect("the server's log");
+            assert!(!line.starts_with("serve ended"), "{line}");
             if line.contains("ssh on the overlay") {
                 break;
             }
+            seen.push(line);
         }
         tokio::spawn(async move { while lines.recv().await.is_some() {} });
         // The client's way in: a loopback port bridged over A's overlay.
