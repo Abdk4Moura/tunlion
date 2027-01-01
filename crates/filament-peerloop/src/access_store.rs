@@ -1890,6 +1890,24 @@ pub fn owner_enrol_end(
     (end != 0 && end != tunlion_access::FOREVER).then(|| end.max(0) as u64)
 }
 
+/// The members of this device's mesh a live owner-signed route grant pairs it
+/// with, either way ([`Engine::route_relates`]): the routers it may route
+/// through and the devices it carries. Empty when this device is no member.
+pub fn route_paired_members(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeSet<DeviceKey> {
+    let Some(me) = local_device else { return BTreeSet::new() };
+    let members = mesh_members(store, local_device, local_state, clock_now);
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let me = device_id(me);
+    members.into_iter().filter(|d| engine.route_relates(&me, &device_id(d))).collect()
+}
+
 /// Every device enrolled with owner proof, live and not cut, in `store`, in
 /// key order: the owner's devices as the signed objects say, whichever
 /// device signed the `Enrol` (an approval on the phone, `enrol` on the Mac).
@@ -5267,6 +5285,10 @@ pub struct SharedAccessStore {
     /// members a certificate-free hello may be admitted as one of the owner's
     /// own. Published and cleared together with `mesh_members`.
     owner_devices: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
+    /// The members a live owner route grant pairs this device with
+    /// ([`route_paired_members`]): the router it may route through, or the
+    /// device it carries. Published and cleared together with `mesh_members`.
+    route_paired: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
     /// This device is itself a current, uncut member of its access mesh:
     /// published with `mesh_members`, read off the loop by the fleet
     /// exchange (a group-key joiner has no fleet rendezvous secret but is a
@@ -5329,6 +5351,8 @@ impl SharedAccessStore {
         self.self_owner
             .store(me.is_some_and(|m| owners.contains(m)), std::sync::atomic::Ordering::Release);
         *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(owners);
+        *self.route_paired.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(route_paired_members(store, me, local, now));
         *self.owner_keys.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(owner_user_keys(store, me, local, now));
     }
@@ -5374,14 +5398,17 @@ impl SharedAccessStore {
     /// (`peer_overlay_in`), for the places that must not wait on the store.
     /// Unknown is no.
     pub fn overlay_admission_now(&self, peer: &DeviceKey) -> crate::access_gate::OverlayAdmission {
-        use crate::access_gate::OverlayAdmission::{MemberNoRoute, NotMember, Route};
-        if !self.mesh_vouches_now(peer) {
-            NotMember
-        } else if self.owner_device_now(peer) && self.self_owner.load(std::sync::atomic::Ordering::Acquire) {
-            Route
-        } else {
-            MemberNoRoute
-        }
+        let paired = self
+            .route_paired
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|m| m.contains(peer));
+        crate::access_gate::overlay_admission(
+            self.mesh_vouches_now(peer),
+            self.owner_device_now(peer) && self.self_owner.load(std::sync::atomic::Ordering::Acquire),
+            paired,
+        )
     }
 
     /// Lock-free read of `peer`'s standing in the latest published cut
@@ -5464,6 +5491,7 @@ impl SharedAccessStore {
             self.self_member
                 .store(false, std::sync::atomic::Ordering::Release);
             *self.owner_devices.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *self.route_paired.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             *self.owner_keys.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let mut pguard = self
                 .privileged

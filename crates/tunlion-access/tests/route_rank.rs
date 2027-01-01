@@ -190,3 +190,24 @@ fn a_grant_ended_with_the_mesh_is_not_served() {
     assert!(served(&mesh_until(50), "studio").is_empty(), "the mesh ended at 50, the grant with it");
     assert_eq!(rank(&mesh_until(50), "192.168.1.0/24"), 0);
 }
+
+/// The pair a route grant names relates both ways (the router and the device
+/// that routes through it), by the same rule the rank counts: the router's
+/// own signature, a revoked grant and a third device relate nobody.
+#[test]
+fn a_route_grant_relates_the_router_and_its_user_both_ways() {
+    let relates = |objs: &[Object], a: &str, b: &str| {
+        let (w, local) = (world(), locals());
+        Engine::new(objs, &local, &w, 100).route_relates(a, b)
+    };
+    let g = route("0.0.0.0/0", cred("passkey"));
+    let objs = with(&[g.clone()]);
+    assert!(relates(&objs, "phone", "studio"), "the device that routes, to its router");
+    assert!(relates(&objs, "studio", "phone"), "the router, to the device it carries");
+    assert!(!relates(&objs, "mac", "studio"), "a device the grant does not name");
+    assert!(!relates(&base(), "phone", "studio"), "no grant, no relation");
+    assert!(!relates(&with(&[route("0.0.0.0/0", Signer::device("studio"))]), "phone", "studio"), "the router's own word");
+    let mut revoked = objs.clone();
+    revoked.push(Object::Revoke { of: Revoked::Grant(g), signer: cred("phrase") });
+    assert!(!relates(&revoked, "phone", "studio"), "a revoked grant");
+}

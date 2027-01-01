@@ -1726,6 +1726,21 @@ impl<'a> Engine<'a> {
         out
     }
 
+    /// Does a live owner-signed route grant name one of `a`, `b` the router
+    /// and the other a device that may route through it (any prefix), by the
+    /// one rule [`Engine::route_prefix_rank`] counts? The owner's word that
+    /// the two carry each other's packets: the overlay admits the pair
+    /// whatever admitted each to the mesh (a key-joined router included).
+    pub fn route_relates(&self, a: &str, b: &str) -> bool {
+        a != b
+            && self.device_ok(a)
+            && self.device_ok(b)
+            && self.shares_mesh(a, b).is_some()
+            && self.objs.iter().any(|o| {
+                self.live_route_grant(o, a, Some(b)).is_some() || self.live_route_grant(o, b, Some(a)).is_some()
+            })
+    }
+
     /// The filter's question for a new packet to one of `t`'s own addresses.
     pub fn port_allowed(&self, t: &str, s: &str, port: u16) -> (bool, Reason) {
         self.decide(t, s, &Ask::Connect(self.service_on(t, port)))

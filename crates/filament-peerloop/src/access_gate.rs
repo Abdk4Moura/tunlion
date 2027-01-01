@@ -913,8 +913,26 @@ pub enum OverlayAdmission {
     /// the mesh, its announce is no refusal, but it gets no overlay route (a
     /// temporary runner must not reach the owner's devices by address).
     MemberNoRoute,
-    /// One of the owner's devices: an overlay route.
+    /// One of the owner's devices, or a member an owner route grant pairs
+    /// with this device: an overlay route.
     Route,
+}
+
+/// The one admission rule, over the facts each reader gathers from its own
+/// source (the store, `peer_overlay_in`; the published snapshot,
+/// `SharedAccessStore::overlay_admission_now`): a member gets an overlay
+/// route when both ends are the owner's devices, or when a live owner route
+/// grant pairs the two (the owner's word that one carries the other's
+/// packets: a key-joined exit node or subnet router and its user). Any other
+/// member is one with no route.
+pub fn overlay_admission(member: bool, both_owner: bool, route_paired: bool) -> OverlayAdmission {
+    if !member {
+        OverlayAdmission::NotMember
+    } else if both_owner || route_paired {
+        OverlayAdmission::Route
+    } else {
+        OverlayAdmission::MemberNoRoute
+    }
 }
 
 /// [`OverlayAdmission`] of `peer`, by the engine's kind of membership. Pure
@@ -927,13 +945,14 @@ pub fn peer_overlay_in(store: &Store, local: &LocalState, self_key: &DeviceKey, 
     }
     use access_store::GossipPeerScope::{OwnerEnrolled, Outsider};
     let scope = |who: &DeviceKey| access_store::classify_peer_scope(store, Some(self_key), local, who, clock_now);
-    match (scope(peer), scope(self_key)) {
-        (Outsider(_), _) => OverlayAdmission::NotMember,
-        // A route needs an owner's device on BOTH ends: a device that is
-        // itself only key-joined holds none, whoever it is linked to.
-        (OwnerEnrolled, OwnerEnrolled) => OverlayAdmission::Route,
-        _ => OverlayAdmission::MemberNoRoute,
-    }
+    let (peer_scope, self_scope) = (scope(peer), scope(self_key));
+    // A route needs an owner's device on BOTH ends, or an owner route grant
+    // between the two: a device that is itself only key-joined holds none
+    // otherwise, whoever it is linked to.
+    let member = !matches!(peer_scope, Outsider(_));
+    let both_owner = matches!((peer_scope, self_scope), (OwnerEnrolled, OwnerEnrolled));
+    let paired = member && access_store::route_paired_members(store, Some(self_key), local, clock_now).contains(peer);
+    overlay_admission(member, both_owner, paired)
 }
 
 /// [`peer_overlay_in`] against the store this device holds. No store, no

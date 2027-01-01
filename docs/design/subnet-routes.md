@@ -44,6 +44,17 @@ that can forward, and "Use <router> as exit node". The grant review warns,
 before signing, when the router is not on that prefix, cannot forward, or is
 not known here, and lists its networks. None of it changes what installs.
 
+**The grant admits the pair, whoever joined how.** A device that joined
+with a group join key is a member with no overlay route to the owner's
+devices (F54), except where the owner's route grant pairs it with one: the
+router and the device that routes through it admit each other's announce,
+both ways (`access_gate::overlay_admission`, over `Engine::route_relates`),
+so a server joined into `servers` with a join key can be an exit node or a
+subnet router once it is granted. Every other member still gets no route.
+A revoke withdraws the routes at once (the route decision above) and admits
+no later announce; a peer already attached stays so until its link ends,
+and what it sends this device is still asked per packet.
+
 **Without owner proof, the device asks.** On a device that cannot give
 owner proof (no owner key held there, no phone to ask), `tunlion grant
 <this device> route:<cidr> --on <router>` files a signed request instead

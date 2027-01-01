@@ -93,7 +93,7 @@ impl AnnounceRefusal {
             Self::RelayedWithoutDatagrams => "relayed link and peer does not advertise relay datagrams".to_string(),
             Self::NotMember => "this device is not a member of the mesh, so it has no overlay route".to_string(),
             Self::MemberNoRoute => {
-                return format!("l3-announce from {pid}: a member that joined with a group key has no overlay route");
+                return format!("l3-announce from {pid}: a member that joined with a group key has no overlay route without an owner route grant with this device");
             }
             Self::StaleSequence(seq) => format!("stale sequence {seq}"),
         };
