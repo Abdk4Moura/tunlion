@@ -494,10 +494,6 @@ def pair_phone(c):
         owner.cli("devices", "rename", old, PHONE, timeout=60, check=False)
         owner.cli("pending", "confirm", "--phrase-file", "-", "--yes", input=(owner.root / "phrase.txt").read_text(),
                   timeout=90, check=False)
-        try:
-            wait_for("the phone never took its new name", lambda: (launch(c), c.has(rf"^{PHONE}\b"))[1], 120, 5)
-        except Fail as e:
-            c.failed.append(f"rename: {e}")
         c.phone_row = next((r for r in owner.devices() if r.get("name") == PHONE), c.phone_row)
 
 
@@ -562,6 +558,11 @@ def real_vpn_on(c, theme):
     # Every device online, not a half-drawn list.
     wait_for("the phone never reached every device", lambda: (lambda t: not any("not reached" in x or "offline" in x
              for x in t) and sum(x == "online" for x in t) >= len(c.devs))(c.texts()), 90, 3)
+    # The owner's name for the phone reaches it over the mesh (the hero shows it).
+    try:
+        wait_for("", lambda: c.has(rf"(?<![Tt]his ){PHONE}\b"), 90, 3)
+    except Fail:
+        c.failed.append(f"vpn-on ({theme}): the phone does not show the name {PHONE!r} the owner gave it")
     time.sleep(3)
     home_top(c)
     shot(c, "vpn-on", theme, "real", "tunlion: phone joined by the owner's code, then Available switched on",
@@ -632,14 +633,22 @@ def record_pick(c, source):
     if not (row and target):
         return None, False
     center = lambda n: (str((n["bounds"][0] + n["bounds"][2]) // 2), str((n["bounds"][1] + n["bounds"][3]) // 2))
-    rec = subprocess.Popen([*c.adb_argv, "shell", "screenrecord", "--time-limit", "7", "--bit-rate", "8000000",
+    c.shell(f"rm -f {dev_mp4}")
+    rec = subprocess.Popen([*c.adb_argv, "shell", "screenrecord", "--time-limit", "30", "--bit-rate", "8000000",
                             dev_mp4], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.5)
+    # The encoder starts seconds after the command on an emulator: act only once frames are being written.
+    def size():
+        out = c.shell(f"stat -c %s {dev_mp4}").stdout.strip()
+        return int(out) if out.isdigit() else 0
+    wait_for("screenrecord never started writing", lambda: size() > 0, 20, 0.3)
+    time.sleep(1.2)
     c.adb("shell", "input", "tap", *center(row))
     time.sleep(2.0)
     c.adb("shell", "input", "tap", *center(target))
+    time.sleep(2.5)
+    c.shell("pkill -INT screenrecord")
     rec.wait(20)
-    time.sleep(1)
+    time.sleep(1.5)
     mp4 = c.raw / "android-exit-node-pick.mp4"
     c.adb("pull", dev_mp4, mp4, timeout=60)
     return mp4, True
@@ -671,7 +680,7 @@ def publish(c):
         webm = c.pub / "android-exit-node-pick-light.webm"
         ff = shutil.which("ffmpeg") or os.environ.get("RS_FFMPEG")
         if ff:
-            c.sh(["nice", ff, "-y", "-loglevel", "error", "-i", mp4, "-vf", "scale=540:-2", "-an", "-c:v", "libvpx-vp9",
+            c.sh(["nice", ff, "-y", "-loglevel", "error", "-i", mp4, "-vf", "fps=30,scale=540:-2,tpad=stop_mode=clone:stop_duration=1.5", "-an", "-c:v", "libvpx-vp9",
                   "-b:v", "0", "-crf", "34", "-row-mt", "1", webm], timeout=600)
             c.entries.append(entry(c, webm.name, "exit-node-pick", "light", s))
         else:
