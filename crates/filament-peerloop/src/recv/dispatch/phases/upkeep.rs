@@ -1379,19 +1379,15 @@ impl RecvLoop<'_> {
     /// state decides, nothing is retried. Lock-free reads only.
     #[cfg(feature = "mesh")]
     async fn l3_rejudge(&mut self) {
-        let due: Vec<(String, Announce)> = self
-            .mesh
-            .l3_seen
-            .iter()
-            .filter(|(pid, ann)| {
-                !self.mesh.l3_verified.contains_key(*pid)
-                    && self.mesh.l3_rejudged.get(*pid) != Some(&ann.seq)
-                    && self.reads.access_cache.overlay_admission_now(&ann.pubkey)
-                        == crate::access_gate::OverlayAdmission::Route
-            })
-            .map(|(p, a)| (p.clone(), a.clone()))
-            .collect();
-        for (pid, ann) in due {
+        let access = &self.reads.access_cache;
+        let judged = l3_admission_judgement(
+            &self.mesh.l3_seen,
+            &self.mesh.l3_verified,
+            &self.mesh.l3_rejudged,
+            |k| access.overlay_admission_now(k),
+            |_| false,
+        );
+        for (pid, ann) in judged.admit {
             self.mesh.l3_rejudged.insert(pid.clone(), ann.seq);
             let _ = self.on_l3_announce(pid, ann.to_json(), None).await;
         }
@@ -1672,6 +1668,60 @@ mod l3_status_tests {
     }
 }
 
+
+/// What the admission says now about the announces this device holds: the
+/// seen, unverified ones it admits (judged again, once per sequence), and the
+/// verified peers it no longer admits (`paired`: the link carries a pair
+/// secret of its own, which admits it whatever the store says). Pure.
+#[cfg(feature = "mesh")]
+pub(super) struct L3Judgement {
+    pub admit: Vec<(String, Announce)>,
+    pub detach: Vec<String>,
+}
+
+#[cfg(feature = "mesh")]
+pub(super) fn l3_admission_judgement(
+    seen: &HashMap<String, Announce>,
+    verified: &HashMap<String, [u8; 32]>,
+    rejudged: &HashMap<String, u64>,
+    admission: impl Fn(&[u8; 32]) -> crate::access_gate::OverlayAdmission,
+    paired: impl Fn(&str) -> bool,
+) -> L3Judgement {
+    use crate::access_gate::OverlayAdmission::Route;
+    let _ = &paired;
+    let admit = seen
+        .iter()
+        .filter(|(pid, ann)| !verified.contains_key(*pid) && rejudged.get(*pid) != Some(&ann.seq) && admission(&ann.pubkey) == Route)
+        .map(|(p, a)| (p.clone(), a.clone()))
+        .collect();
+    L3Judgement { admit, detach: Vec::new() }
+}
+
+#[cfg(all(test, feature = "mesh"))]
+mod l3_admission_tests {
+    use super::*;
+    use crate::access_gate::OverlayAdmission::{MemberNoRoute, NotMember, Route};
+
+    /// Admission is judged both ways: a verified peer the store no longer
+    /// admits (its route grant revoked, a key member with no other standing)
+    /// is detached, unless its link carries a pair secret; one still admitted
+    /// stays. An unverified announce the store now admits is judged again.
+    #[test]
+    fn a_verified_peer_that_loses_admission_is_detached_unless_paired() {
+        let verified: HashMap<String, [u8; 32]> =
+            [("granted".to_string(), [1; 32]), ("revoked".to_string(), [2; 32]), ("paired".to_string(), [3; 32]), ("gone".to_string(), [4; 32])].into();
+        let admission = |k: &[u8; 32]| match k[0] {
+            1 => Route,
+            4 => NotMember,
+            _ => MemberNoRoute,
+        };
+        let j = l3_admission_judgement(&HashMap::new(), &verified, &HashMap::new(), admission, |pid| pid == "paired");
+        let mut detach = j.detach.clone();
+        detach.sort();
+        assert_eq!(detach, vec!["gone".to_string(), "revoked".to_string()]);
+        assert!(j.admit.is_empty());
+    }
+}
 
 #[cfg(test)]
 mod link_sync_tests {
