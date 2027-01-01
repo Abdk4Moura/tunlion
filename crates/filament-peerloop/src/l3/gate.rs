@@ -161,6 +161,15 @@ fn flow_owner(peers: &HashMap<String, Peer>, pid: &str) -> String {
     }
 }
 
+/// The gate's answer for one inbound packet.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Inbound {
+    Deliver,
+    Drop,
+    /// Dropped, and this reset goes back to the sender on the same link.
+    Reset(Vec<u8>),
+}
+
 pub struct Gate {
     epoch: Instant,
     state: Mutex<State>,
@@ -488,6 +497,12 @@ impl Gate {
 
     /// May this packet from `pid` be written to the TUN?
     pub fn inbound(&self, pid: &str, pkt: &[u8]) -> bool {
+        matches!(self.inbound_answer(pid, pkt), Inbound::Deliver)
+    }
+
+    /// What to do with this packet from `pid`: deliver it, drop it, or drop
+    /// it and answer the sender with a reset.
+    pub fn inbound_answer(&self, pid: &str, pkt: &[u8]) -> Inbound {
         let now = self.secs();
         let mut guard = self.lock();
         let st = &mut *guard;
@@ -512,6 +527,21 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
+                // Lockdown closes the daemon's own servers too: a new
+                // connection to a captured port from the peer's own address
+                // is answered at once with a reset (the client says
+                // "connection refused", never a hang). Flows it opened
+                // before lockdown still reach the server, which ends them
+                // with its own words.
+                Some(peer) if locked && st.own.serves_packet(&p) && peer.addrs.contains(&p.src) => {
+                    match packet::reset_for_syn(pkt) {
+                        Some(rst) => {
+                            st.drops.entry(pid.to_string()).or_insert([0; Drop::ALL.len()])[Drop::Port.index()] += 1;
+                            return Inbound::Reset(rst);
+                        }
+                        None => Ok(()),
+                    }
+                }
                 // The daemon's own server (ssh on the overlay) refuses a locked
                 // device's logins itself, in words, and ends its sessions; its
                 // packets are not dropped here, or the refusal could not reach
@@ -581,10 +611,10 @@ impl Gate {
             },
         };
         match verdict {
-            Ok(()) => true,
+            Ok(()) => Inbound::Deliver,
             Err(d) => {
                 st.drops.entry(pid.to_string()).or_insert([0; Drop::ALL.len()])[d.index()] += 1;
-                false
+                Inbound::Drop
             }
         }
     }
@@ -844,11 +874,12 @@ mod tests {
         assert!(g.inbound("pid1", &syn(22)));
     }
 
-    /// Under lockdown the ssh server's packets still pass, both ways of a
-    /// flow, so the refusal reaches the client instead of a hang; every
-    /// other port is refused as before.
+    /// Under lockdown a new connection to a captured port is answered with
+    /// a reset at once (no hang, and no server parses it); a flow opened
+    /// before it still reaches its server, which ends it in words; every
+    /// other port is dropped as before.
     #[test]
-    fn lockdown_leaves_a_captured_port_to_its_server() {
+    fn lockdown_resets_new_connections_to_a_captured_port() {
         let mut m = Mesh::new();
         let (_, mem) = gen_kp();
         m.owner(OObject::Enrol { device: mem, until: None, name: None });
@@ -856,8 +887,19 @@ mod tests {
         assert!(g.capture(22));
         assert!(g.inbound("pid1", &syn(22)));
         crate::access_gate::set_lockdown(true);
-        assert!(g.inbound("pid1", &syn(22)), "the flow keeps reaching the server");
-        assert!(g.inbound("pid1", &build::tcp(a(PEER4), 40001, a(ME4), 22)), "and a new one");
+        // A new connection is reset at once, never handed to the server.
+        let Inbound::Reset(rst) = g.inbound_answer("pid1", &build::tcp(a(PEER4), 40001, a(ME4), 22)) else {
+            panic!("a SYN under lockdown is answered with a reset")
+        };
+        let back = packet::parse(&rst).unwrap();
+        assert_eq!((back.src, back.dst), (a(ME4), a(PEER4)));
+        // The flow opened before lockdown still reaches its server (which
+        // ends it in words): its next segment is not a SYN.
+        let mut ack = syn(22);
+        ack[20 + 13] = 0x10;
+        assert_eq!(g.inbound_answer("pid1", &ack), Inbound::Deliver);
+        // Another port keeps lockdown's plain drop.
+        assert_eq!(g.inbound_answer("pid1", &syn(8080)), Inbound::Drop);
         crate::access_gate::set_lockdown(false);
     }
 

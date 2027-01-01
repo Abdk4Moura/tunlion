@@ -232,8 +232,9 @@ struct SockRec {
     /// For a listening socket: (port, sink to deliver the accepted stream). When it
     /// establishes we hand the stream to the sink and arm a fresh listen socket.
     listen: Option<(IpListenEndpoint, mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>)>,
-    /// The overlay SOURCE of an ACCEPTED (delivered) connection; used to budget
-    /// live sockets per peer so one paired peer can't exhaust the netstack.
+    /// The overlay SOURCE of a connection to one of our listeners, from its
+    /// first SYN (half-open included); used to budget live sockets per peer so
+    /// one paired peer can't exhaust the netstack.
     src: Option<OverlayAddr>,
 }
 
@@ -246,6 +247,10 @@ const MAX_PER_SOURCE: usize = 64;
 /// Listen sockets kept armed per exposed port, so simultaneous connections aren't
 /// refused for want of a pending accept slot.
 const LISTEN_BACKLOG: usize = 16;
+/// How long a connection to one of our listeners may stay half-open, or go
+/// without an answer while we wait for one, before the stack resets it: a SYN
+/// nobody completes has a bounded life, so it cannot hold a slot.
+const HANDSHAKE_LIFE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(30);
 
 // ----------------------------------------------------------------- phy device ---
 
@@ -700,6 +705,36 @@ async fn poll_loop(
         for (idx, rec) in socks.iter_mut().enumerate() {
             let s = sockets.get_mut::<tcp::Socket>(rec.handle);
 
+            // A listener's socket that left LISTEN (a SYN arrived): it is a
+            // connection from here on. It counts against its source at once,
+            // half-open or not, and a fresh socket takes its place in the
+            // backlog, so SYNs nobody completes never leave the port without
+            // a listening socket. Over budget: reset now.
+            if rec.listen.is_some() && rec.src.is_none() && !rec.established && s.state() != tcp::State::Listen {
+                let src = match s.remote_endpoint() {
+                    Some(IpEndpoint { addr: IpAddress::Ipv6(a), .. }) => Some(OverlayAddr::V6(a)),
+                    Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) => Some(OverlayAddr::V4(a)),
+                    _ => None,
+                };
+                if let Some((at, sink)) = rec.listen.as_ref() {
+                    if !sink.is_closed() {
+                        new_listens.push((*at, sink.clone()));
+                    }
+                }
+                match src {
+                    Some(src) if budget_left(&per_src, total_socks, src) => {
+                        *per_src.entry(src).or_default() += 1;
+                        rec.src = Some(src);
+                    }
+                    _ => {
+                        s.abort();
+                        rec.listen = None;
+                        remove.push(idx);
+                        continue;
+                    }
+                }
+            }
+
             // Establishment edge: hand out the stream (dial) or accept (listen).
             if !rec.established && s.state() == tcp::State::Established {
                 rec.established = true;
@@ -711,32 +746,17 @@ async fn poll_loop(
                     };
                     let _ = reply.send(Ok(stream));
                 }
-                if let Some((at, sink)) = rec.listen.take() {
-                    let src = match s.remote_endpoint() {
-                        Some(IpEndpoint { addr: IpAddress::Ipv6(a), .. }) => OverlayAddr::V6(a),
-                        Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) => OverlayAddr::V4(a),
-                        _ => OverlayAddr::V6(my_addr),
+                if let Some((_, sink)) = rec.listen.take() {
+                    // Counted (and its backlog slot refilled) when it left
+                    // LISTEN, above. Established: no more handshake life.
+                    s.set_timeout(None);
+                    let src = rec.src.unwrap_or(OverlayAddr::V6(my_addr));
+                    let stream = NetstackStream {
+                        out: rec.out.clone(),
+                        inp: rec.inp.clone(),
+                        wake: wake.clone(),
                     };
-                    // Re-arm the port either way so it keeps serving other peers.
-                    if !sink.is_closed() {
-                        new_listens.push((at, sink.clone()));
-                    }
-                    let over = total_socks >= MAX_SOCKETS
-                        || *per_src.get(&src).unwrap_or(&0) >= MAX_PER_SOURCE;
-                    if over {
-                        // Budget exceeded: RST this connection; the lifecycle check
-                        // below reaps the socket. Other peers are unaffected.
-                        s.abort();
-                    } else {
-                        *per_src.entry(src).or_default() += 1;
-                        rec.src = Some(src); // count it against this source
-                        let stream = NetstackStream {
-                            out: rec.out.clone(),
-                            inp: rec.inp.clone(),
-                            wake: wake.clone(),
-                        };
-                        let _ = sink.send((stream, src));
-                    }
+                    let _ = sink.send((stream, src));
                 }
             }
 
@@ -776,8 +796,9 @@ async fn poll_loop(
                 }
             }
 
-            // Lifecycle: a closed/reset socket EOFs the app pipes and is reaped.
-            if !s.is_active() && rec.established {
+            // Lifecycle: a closed/reset socket EOFs the app pipes and is
+            // reaped, a half-open one that ran out its handshake life too.
+            if !s.is_active() && (rec.established || rec.src.is_some()) {
                 mark_closed(&rec.inp);
                 mark_closed(&rec.out);
                 remove.push(idx);
@@ -786,6 +807,8 @@ async fn poll_loop(
         for (at, sink) in new_listens {
             let _ = arm_listen(sockets, socks, at, sink);
         }
+        remove.sort_unstable();
+        remove.dedup();
         for idx in remove.into_iter().rev() {
             let rec = socks.remove(idx);
             sockets.remove(rec.handle);
@@ -818,6 +841,12 @@ async fn poll_loop(
     }
 }
 
+/// May one more connection from `src` exist: the stack's total and the
+/// source's own share (half-open connections count). Pure.
+fn budget_left(per_src: &std::collections::HashMap<OverlayAddr, usize>, total: usize, src: OverlayAddr) -> bool {
+    total < MAX_SOCKETS && per_src.get(&src).copied().unwrap_or(0) < MAX_PER_SOURCE
+}
+
 /// Add a fresh listening socket for `port` with its accept sink.
 fn arm_listen(
     sockets: &mut SocketSet<'static>,
@@ -826,6 +855,7 @@ fn arm_listen(
     sink: mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>,
 ) -> Result<()> {
     let mut sock = new_tcp_socket();
+    sock.set_timeout(Some(HANDSHAKE_LIFE));
     sock.listen(at).map_err(|e| anyhow!("listen: {e}"))?;
     let handle = sockets.add(sock);
     let (out, inp, _placeholder) = wire_stream_placeholder();
@@ -998,6 +1028,83 @@ mod tests {
     /// Cross-wire two userspace stacks (A.recv -> B.send and vice versa) so they
     /// exchange real IP packets, then dial A -> B and round-trip bytes both ways.
     /// This is the M3 gate: the netstack can dial, accept, and move a byte stream.
+    /// A SYN from `src:sport` to `dst:dport`, checksummed (what a peer that
+    /// never completes the handshake sends).
+    fn syn_v6(src: Ipv6Addr, sport: u16, dst: Ipv6Addr, dport: u16) -> Vec<u8> {
+        use smoltcp::wire::{IpAddress, IpProtocol, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber};
+        let tcp = TcpRepr {
+            src_port: sport,
+            dst_port: dport,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1000),
+            ack_number: None,
+            window_len: 64240,
+            window_scale: None,
+            max_seg_size: Some(1200),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv6Repr { src_addr: src, dst_addr: dst, next_header: IpProtocol::Tcp, payload_len: tcp.buffer_len(), hop_limit: 64 };
+        let mut buf = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(&mut Ipv6Packet::new_unchecked(&mut buf[..]));
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut buf[40..]),
+            &IpAddress::Ipv6(src),
+            &IpAddress::Ipv6(dst),
+            &ChecksumCapabilities::default(),
+        );
+        buf
+    }
+
+    /// SYNs nobody completes never take a port from anyone else: each one
+    /// counts against its own source from the first SYN (so one source holds
+    /// at most its share), and a fresh listening socket takes its backlog
+    /// slot at once, so another peer still connects.
+    #[tokio::test]
+    async fn syns_nobody_completes_never_take_the_port_from_another_peer() {
+        let a_addr: Ipv6Addr = "fdf1:1af7:c30d:aaa::1".parse().unwrap();
+        let b_addr: Ipv6Addr = "fdf1:1af7:c30d:bbb::1".parse().unwrap();
+        let flood: Ipv6Addr = "fdf1:1af7:c30d:ccc::1".parse().unwrap();
+        let a = Arc::new(NetstackTun::open("tunlion0", &format!("{a_addr}/128"), 1280).unwrap());
+        let b = Arc::new(NetstackTun::open("tunlion0", &format!("{b_addr}/128"), 1280).unwrap());
+        let (a1, b1) = (a.clone(), b.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok(n) = a1.recv(&mut buf).await {
+                if n == 0 || b1.send(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // B's answers go to A's stack, which has no socket for the flooder's
+        // address and drops them: the flooder never completes a handshake.
+        let (a2, b2) = (a.clone(), b.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok(n) = b2.recv(&mut buf).await {
+                if n == 0 || a2.send(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let listener = b.listen(9100).await.unwrap();
+        for i in 0..(LISTEN_BACKLOG + MAX_PER_SOURCE + 8) as u16 {
+            b.send(&syn_v6(flood, 40000 + i, b_addr, 9100)).await.unwrap();
+        }
+        let mut client = tokio::time::timeout(Duration::from_secs(5), a.dial(b_addr, 9100))
+            .await
+            .expect("dial answered")
+            .expect("another peer still connects");
+        let (mut s, src) = tokio::time::timeout(Duration::from_secs(5), listener.accept_v6()).await.unwrap().unwrap();
+        assert_eq!(src, a_addr);
+        client.write_all(b"ok").await.unwrap();
+        let mut got = [0u8; 2];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
+    }
+
     #[tokio::test]
     async fn two_netstacks_dial_listen_roundtrip() {
         let a_addr: Ipv6Addr = "fdf1:1af7:c30d:aaa::1".parse().unwrap();

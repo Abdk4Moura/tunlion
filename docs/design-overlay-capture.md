@@ -37,6 +37,15 @@ One registry, in the packet path, for every mode (kernel TUN and userspace):
   accepts the connection asks the engine itself, per connection, and refuses in
   words. Lockdown does not drop these packets either (the server refuses a
   locked device itself), so a refusal always reaches the client.
+- Under lockdown a new connection (a plain SYN) to a captured port is answered
+  by the gate with a TCP reset on the link it came by, so the client says
+  "connection refused" at once and no server parses anything. A flow opened
+  before lockdown still reaches its server, which ends it in words.
+- The daemon's stack bounds connections from their first SYN: a connection
+  counts against its source while half-open, a fresh listening socket takes its
+  backlog slot at once, and a handshake not completed (or an unanswered
+  segment while half-open) within `HANDSHAKE_LIFE` (30 s) is reset. So SYNs
+  nobody completes cannot take a port from another peer.
 - `Gate::device_at(src)` names who a connection came from: the key (and this
   device's name for it) of the peer whose overlay address is `src`. Overlay
   addresses derive from device keys and the filter admits a peer's packets only
@@ -49,6 +58,9 @@ One registry, in the packet path, for every mode (kernel TUN and userspace):
   refused.
 - It must end a live connection when that decision turns (revocation,
   lockdown), as the ssh server does on the revocation ticker and at lockdown.
+- It must bound what an undecided connection can cost (a deadline before it is
+  decided, limits per peer key), because the filter lets every linked peer's
+  own traffic reach it.
 
 ## Tests
 

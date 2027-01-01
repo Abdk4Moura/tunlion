@@ -1630,18 +1630,25 @@ impl L3 {
                         Ok(()) => {
                             for pkt in batch.drain(..) {
                                 gate.received(&pump_pid);
-                                if gate.inbound(&pump_pid, &pkt) {
+                                match gate.inbound_answer(&pump_pid, &pkt) {
                                     // A port the daemon serves itself (ssh on
                                     // the overlay): its stack, never the host's.
-                                    if let Some(stack) = capture.get().filter(|_| gate.served_packet(&pkt)) {
-                                        if stack.send(&pkt).await.is_ok() {
+                                    gate::Inbound::Deliver => {
+                                        if let Some(stack) = capture.get().filter(|_| gate.served_packet(&pkt)) {
+                                            if stack.send(&pkt).await.is_ok() {
+                                                gate.delivered(&pump_pid);
+                                            }
+                                        } else if endpoint.send_tun(&pkt, &health).await {
                                             gate.delivered(&pump_pid);
+                                        } else {
+                                            tun_err.fetch_add(1, Ordering::Relaxed);
                                         }
-                                    } else if endpoint.send_tun(&pkt, &health).await {
-                                        gate.delivered(&pump_pid);
-                                    } else {
-                                        tun_err.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    // Back to the sender on the link it came by.
+                                    gate::Inbound::Reset(rst) => {
+                                        let _ = t_reader.send_datagram(&rst);
+                                    }
+                                    gate::Inbound::Drop => {}
                                 }
                             }
                         }
