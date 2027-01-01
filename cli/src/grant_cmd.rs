@@ -967,6 +967,110 @@ pub(crate) fn restore_change(
     Ok(AccessChange::Restore { grants })
 }
 
+/// The rule `name` (a grant's name or its first characters, as `tunlion
+/// rules` gives it) as it is listed now: itself while it counts; once revoked
+/// or ended, the one grant that replaced it (the same who, verb, on and
+/// accounts, counting now), as `grants extend-rule` replaces a rule. Err: it
+/// is gone, or more than one rule could be it. Pure.
+pub(crate) fn current_rule<'a>(rows: &'a [GrantRow], name: &str) -> std::result::Result<&'a GrantRow, String> {
+    let was = find_grant(rows, name).map_err(|e| e.to_string())?;
+    if was.counts() {
+        return Ok(was);
+    }
+    let g = &was.grant;
+    let same: Vec<&GrantRow> =
+        rows.iter().filter(|r| r.counts() && r.grant.from == g.from && r.grant.verb == g.verb && r.grant.target == g.target && r.grant.accounts == g.accounts).collect();
+    match same.as_slice() {
+        [one] => Ok(one),
+        _ => Err(format!("the rule {} is no longer listed; `tunlion rules` lists the rules as they are", owner_sign::short(&was.name))),
+    }
+}
+
+/// `grants extend-rule`: the rule `row` again, ending `by` later than it
+/// does now (a grant to a device this one paired, no later than the pairing,
+/// as `grant` caps it). Err when it has no end, or its end would not move.
+/// Pure over its inputs.
+pub(crate) fn extended_rule(
+    row: &GrantRow,
+    store: &tunlion_objects::Store,
+    local: &filament_peerloop::access_store::LocalState,
+    me: DeviceKey,
+    device_layer: bool,
+    queued: &[DeviceKey],
+    by: u64,
+    now: u64,
+) -> Result<Grant> {
+    let Some(until) = row.grant.until else {
+        return Err(err(ExitKind::Denied, format!("{} has no end to move", grant_text(&row.grant))));
+    };
+    let mut next = row.grant.clone();
+    next.intro = None;
+    next.until = Some(until.max(now).saturating_add(by));
+    attach_intro(&mut next, store, local, me, device_layer, queued, now)?;
+    if next.until <= Some(until) {
+        return Err(err(ExitKind::Denied, format!("{} already ends with the pairing it rests on, and cannot be extended past it", grant_text(&row.grant))));
+    }
+    Ok(next)
+}
+
+/// `tunlion grants end-rule|extend-rule RULE`: one rule, by the name `tunlion
+/// rules` gives it, acted on as it is listed now, as one change.
+pub(crate) async fn rule_cmd(action: crate::cli_def::GrantsAction, json_out: bool, yes: bool) -> Result<()> {
+    use crate::cli_def::GrantsAction;
+    let config_dir = crate::settings::config_dir();
+    let me = self_dev()?;
+    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    crate::access_target::set_group_labels(ps.store());
+    let now = now_utc_secs();
+    let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+    match action {
+        GrantsAction::EndRule { rule, auth } => {
+            // A grant by the name it is listed by now; a never or an
+            // allowance (no replacement) by its own name, as `revoke` takes it.
+            let name = match find_grant(&rows, &rule) {
+                Ok(_) => hash_id(&current_rule(&rows, &rule).map_err(|m| err(ExitKind::Denied, m))?.name),
+                Err(_) => rule,
+            };
+            drop(ps);
+            revoke_cmd(name, auth, json_out, yes).await
+        }
+        GrantsAction::ExtendRule { rule, by, auth } => {
+            let row = current_rule(&rows, &rule).map_err(|m| err(ExitKind::Denied, m))?.clone();
+            let Some(by) = crate::ask_window::duration_secs(&by.trim().to_ascii_lowercase()).filter(|s| *s > 0) else {
+                bail_usage!("--by {by}: a length such as 1h or 30m");
+            };
+            if let Some(msg) = revoke_refusal(&row) {
+                return Err(err(ExitKind::Denied, msg));
+            }
+            let device_layer = is_device_layer(&row.grant.target, &me) && revoke_is_device_layer(&row, &me);
+            let queued = queued_enrolments(&config_dir)?;
+            let next = extended_rule(&row, ps.store(), ps.local_state(), me, device_layer, &queued, by, now)?;
+            let until = next.until.unwrap_or(now);
+            let text = grant_text(&next);
+            let objects = vec![Object::Grant(next.clone()), Object::Revoke { grant: row.name }];
+            let out = |hash: Hash, by_whom: &str| {
+                json!({
+                    "ok": true, "action": "extend-rule", "rule": hash_id(&hash), "replaces": hash_id(&row.name), "until": until, "signed_by": by_whom,
+                    "summary": text, "message": format!("Extended: {text}."),
+                })
+            };
+            if device_layer && !matches!(next.verb, GrantVerb::Route(_)) {
+                let signed = owner_sign::sign_all_as_device(&mut ps, objects).await?;
+                let v = out(signed[0].hash(), "this device");
+                if json_out { ui::json_out(&v) } else { ui::say(v["message"].as_str().unwrap_or_default()) }
+                return Ok(());
+            }
+            let say = vec![format!("Extend: {text}, replacing {}?", grant_text(&row.grant))];
+            if let Some(signed) = through_the_ceremony(&mut ps, objects, me, &auth, json_out, yes, "extend-rule", &text, say, "  Sign it now?").await? {
+                let v = out(signed.hash(), "owner proof");
+                if json_out { ui::json_out(&v) } else { ui::say(v["message"].as_str().unwrap_or_default()) }
+            }
+            Ok(())
+        }
+        _ => unreachable!("rule_cmd takes end-rule and extend-rule"),
+    }
+}
+
 /// `tunlion grants end|extend|restore DEVICE`: one device's own access here,
 /// as one change, with its result in words and (with --json) as data.
 pub(crate) async fn access_cmd(action: crate::cli_def::GrantsAction, json_out: bool) -> Result<()> {
@@ -980,6 +1084,7 @@ pub(crate) async fn access_cmd(action: crate::cli_def::GrantsAction, json_out: b
     let queued = queued_enrolments(&config_dir)?;
     let input = match &action {
         GrantsAction::End { device } | GrantsAction::Extend { device, .. } | GrantsAction::Restore { device, .. } => device.clone(),
+        GrantsAction::EndRule { .. } | GrantsAction::ExtendRule { .. } => unreachable!("rule_cmd runs the rule actions"),
     };
     let device = resolve_device(&input, ps.store())?;
     let name = label(&device);
@@ -1003,6 +1108,7 @@ pub(crate) async fn access_cmd(action: crate::cli_def::GrantsAction, json_out: b
             extend_change(&rows, ps.store(), ps.local_state(), &me, &device, &name, cap, by, &queued, now)
         }
         GrantsAction::Restore { grants, .. } => restore_change(&rows, ps.store(), ps.local_state(), &me, &device, &name, grants, &queued, now),
+        GrantsAction::EndRule { .. } | GrantsAction::ExtendRule { .. } => unreachable!("rule_cmd runs the rule actions"),
     }
     .map_err(denied)?;
     let key = hex::encode(device);
@@ -2131,6 +2237,78 @@ mod tests {
         let bad = Signed::sign(Object::Revoke { grant: [8; 32] }, PublicKey::ed25519([9; 32]), |_| vec![0; 64]);
         assert!(ps.insert_all_or_none(&[good, bad]).is_err());
         assert_eq!(ps.store().iter().count(), before, "half a change was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `grants extend-rule` and `grants end-rule` act on a rule by its name as
+    /// it is listed now. The owner's rehearsal pressed End now on a rule that
+    /// Extend had just replaced and revoked the replaced rule's id, so the new
+    /// one kept counting: the name now follows the replacement, Extend signs
+    /// the later rule and revokes the old as one change, and a rule that is
+    /// gone is refused.
+    #[test]
+    fn a_rule_is_extended_and_ended_as_it_is_listed_now() {
+        use filament_peerloop::access_store::{PersistentAccessStore, decide};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tunlion_objects::{CredKind, Credential, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let _cfg = crate::tests::scratch_config_dir("rule-change");
+        let key = |seed: u8| {
+            let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            (kp, pk)
+        };
+        let dir = std::env::temp_dir().join(format!("tl-rule-change-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let ppk = sk.public_key();
+        let by_phrase = |o: Object| Signed::sign(o, ppk.clone(), |m| sk.sign(m).to_vec());
+        let (me_kp, me) = key(1);
+        let by_me = |o: Object| Signed::sign(o, PublicKey::ed25519(me), |m| me_kp.sign(m).as_ref().to_vec());
+        let (_, member) = key(2);
+        let now = 1_800_000_000;
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&ppk)).unwrap();
+        let shell = by_me(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(member), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(me), until: Some(now + 7200) }));
+        for o in [
+            by_phrase(Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } }),
+            by_phrase(Object::Mesh { window: 86_400, until: None }),
+            by_phrase(Object::Enrol { device: me, until: None, name: None }),
+            by_phrase(Object::Enrol { device: member, until: None, name: None }),
+            shell.clone(),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        ps.record_heard(now).unwrap();
+        let ask = tunlion_access::Ask::Use(tunlion_access::Verb::Shell);
+        let old = hash_id(&shell.hash());
+
+        // Extend: the later rule signed and the old revoked, one change.
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+        let row = current_rule(&rows, &old).unwrap().clone();
+        let next = extended_rule(&row, ps.store(), ps.local_state(), me, true, &[], 3600, now).unwrap();
+        assert_eq!(next.until, Some(now + 7200 + 3600));
+        let signed = ps.insert_all_or_none(&[by_me(Object::Grant(next)), by_me(Object::Revoke { grant: row.name })]).unwrap();
+        assert_eq!(signed.len(), 2, "both halves of the change");
+        let new = hash_id(&signed[0]);
+
+        // End now on the name the page drew before Extend: the CLI ends the
+        // rule that replaced it, and the shell ends.
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+        assert_eq!(hash_id(&current_rule(&rows, &old).unwrap().name), new, "the replaced name follows its replacement");
+        ps.insert_signed(&by_me(Object::Revoke { grant: current_rule(&rows, &old).unwrap().name })).unwrap();
+        assert!(!decide(ps.store(), &me, ps.local_state(), &member, &ask, now).0, "End now ended the extended rule");
+
+        // Gone: nothing replaced it; refused, never a revoke of a dead id.
+        let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+        let e = current_rule(&rows, &old).unwrap_err();
+        assert!(e.contains("no longer listed"), "{e}");
+        // No end: nothing to move.
+        let open = Grant { until: None, ..row.grant.clone() };
+        let open_row = GrantRow { grant: open, ..row.clone() };
+        assert!(extended_rule(&open_row, ps.store(), ps.local_state(), me, true, &[], 3600, now).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

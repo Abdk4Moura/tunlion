@@ -36,7 +36,7 @@ case "$1" in
   devices) cat "$d/devices.json" ;;
   requests) cat "$d/requests.json" ;;
   status) cat "$d/status.json" ;;
-  grant|never|revoke|pending|group)
+  grant|grants|never|revoke|pending|group)
     case "$(cat "$d/mode")" in
       signed) case "$1 $2" in "pending confirm") cat "$c/pending-confirm.json" ;; *) echo '{"ok":true,"action":"x","summary":"s","hash":"h","signed_by":"this device"}' ;; esac ;;
       queued) cat "$c/queued.json"; exit 17 ;;
@@ -79,7 +79,7 @@ fn until(what: &str, f: impl Fn() -> bool) {
 
 /// The changes the window ran (`pending list` is a read, not a change).
 fn changes(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| ["grant ", "never ", "revoke ", "pending confirm ", "pending discard ", "group "].iter().any(|p| l.starts_with(p))).map(str::to_string).collect()
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| ["grant ", "grants end-rule ", "grants extend-rule ", "never ", "revoke ", "pending confirm ", "pending discard ", "group "].iter().any(|p| l.starts_with(p))).map(str::to_string).collect()
 }
 
 fn btn(ui: &pop::AppWindow, label: &str) -> ElementHandle {
@@ -234,17 +234,15 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     assert!(g.get_effect().contains("needs owner proof (tunlion pending confirm)"), "{}", g.get_effect());
     assert_eq!(btn(&ui, &format!("Confirm with {}", proof(&ui))).accessible_enabled(), Some(false));
 
-    // Extend: the same grant an hour past its end, then the old one revoked;
-    // a refusal stops there and is said in full.
+    // Extend: the CLI's action on the rule by its name (it signs the later
+    // rule and revokes the old one as one change); a refusal is said in full.
     fake.arm("signed", "ok");
     let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     let laptops = g.get_rules().row_data(3).unwrap();
     btn(&ui, &format!("Extend by 1 hour: {}", laptops.spoken)).invoke_accessible_default_action();
     until("the extension", || g.get_said_kind() == 1);
-    let c = changes(&fake.dir);
-    assert_eq!(c[0], format!("grant group:{} folders --on dovm --until {} --json", gid("laptops"), 1796407200 + 3600));
-    assert!(c[1].starts_with("revoke ") && c[1].ends_with(" --json"));
+    assert_eq!(changes(&fake.dir), [format!("grants extend-rule {} --json", laptops.key)], "one CLI action, no grant or revoke composed here");
     fake.arm("denied", "ok");
     let ui = page("R/rules");
     let g = ui.global::<pop::Access>();

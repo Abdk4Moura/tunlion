@@ -752,14 +752,10 @@ fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grant
     );
 }
 
-/// The line when the rule a press was about is no longer listed.
-const RULE_GONE: &str = "That rule changed or is no longer listed; the list now shows the rules as they are.";
-
-/// Run `steps_for` on the rule `was` as the CLI lists it at the moment of
-/// acting: a fresh `rules --json` read, then [`ax::current_rule`] (itself, or
-/// the rule that replaced it, as Extend does). Never on an id from an older
-/// read: that revoked the replaced rule while its replacement kept counting.
-fn run_on_rule(c: &Ctx, was: ax::Rule, steps_for: impl Fn(&ax::Rule, u64) -> Vec<Vec<String>> + Send + 'static, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+/// Run one CLI rule action (`grants end-rule|extend-rule RULE`): the CLI
+/// acts on the rule as it lists it at that moment, as one change, and says
+/// what it did; then read the rules and groups again. One at a time.
+fn run_rule_action(c: &Ctx, argv: Vec<String>, done: impl Fn(&Ctx, common::grants::Outcome, Option<String>) + 'static) {
     {
         let mut s = c.st.borrow_mut();
         if s.access.busy {
@@ -769,35 +765,24 @@ fn run_on_rule(c: &Ctx, was: ax::Rule, steps_for: impl Fn(&ax::Rule, u64) -> Vec
         s.access.said = (3, "Working…".into());
     }
     redraw(c);
-    let now = c.st.borrow().now;
     let c2 = c.clone();
     crate::off_thread(
         move || {
-            let rules = common::run_json(&["rules", "--json"], super::READ);
-            let listed = rules.answered().and_then(ax::rules);
-            let last = match (rules.no_answer(), listed.as_deref().and_then(|l| ax::current_rule(l, &was))) {
-                (Some(n), _) => common::grants::Outcome::NoAnswer(n),
-                (None, None) => common::grants::Outcome::Refused(RULE_GONE.into()),
-                (None, Some(r)) => {
-                    let mut last = common::grants::Outcome::Signed;
-                    for a in &steps_for(r, now) {
-                        let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-                        last = common::grants::outcome(&common::run_cli_said(&argv, Duration::from_secs(60)));
-                        if last != common::grants::Outcome::Signed {
-                            break;
-                        }
-                    }
-                    last
-                }
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let ran = common::run_cli_said(&a, Duration::from_secs(60));
+            let outcome = common::grants::outcome(&ran);
+            let message = match (&outcome, &ran) {
+                (common::grants::Outcome::Signed, common::DaemonReply::Answered(out)) => common::grants::done(out).map(|d| d.message),
+                _ => None,
             };
-            (last, read())
+            (outcome, message, read())
         },
         move |out| {
             c2.st.borrow_mut().access.busy = false;
             match out {
-                Some((r, reads)) => {
+                Some((r, message, reads)) => {
                     apply(&mut c2.st.borrow_mut(), reads);
-                    done(&c2, r);
+                    done(&c2, r, message);
                 }
                 None => c2.st.borrow_mut().access.said = (2, "The change stopped unexpectedly; `tunlion rules` shows what holds.".into()),
             }
@@ -977,7 +962,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 return;
             };
             let done = taking.done(&r);
-            run_on_rule(&c, r, |r, _| vec![ax::revoke_args(&r.name)], move |c, o| {
+            run_rule_action(&c, ax::end_rule_args(&r.name), move |c, o, _| {
                 said(c, &o, done.clone());
             });
         });
@@ -987,8 +972,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         g.on_extend(move |key| {
             let Some(r) = rule(&c, &key) else { return };
             let words = ax::sentence(&r);
-            run_on_rule(&c, r, ax::extend_args, move |c, o| {
-                said(c, &o, format!("Extended by 1 hour: {words}."));
+            run_rule_action(&c, ax::extend_rule_args(&r.name), move |c, o, message| {
+                said(c, &o, message.unwrap_or_else(|| format!("Extended: {words}.")));
             });
         });
     }

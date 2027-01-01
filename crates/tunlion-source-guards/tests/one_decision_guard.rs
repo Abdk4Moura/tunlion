@@ -297,3 +297,18 @@ fn the_desktop_never_composes_an_access_end_or_extend() {
     let cli = shipped(&["cli/src"]);
     assert_eq!(calls(&cli, &["pub(crate) async fn access_cmd("]).len(), 1, "one CLI entry for grants end|extend|restore");
 }
+
+/// The Rules page's End now, Revoke and Extend are the CLI's actions by the
+/// rule's name (`grants end-rule|extend-rule RULE`: it acts on the rule as it
+/// lists it then, and signs the change as one). The page builds no revoke,
+/// and no grant-then-revoke, of its own: that once revoked a rule Extend had
+/// already replaced, so the replacement kept counting.
+#[test]
+fn the_rules_page_never_composes_a_rule_change() {
+    let page = shipped(&["desktop/popover/src/access_ui.rs", "desktop/common/src/access.rs"]);
+    assert_eq!(page.len(), 2, "the scan saw {} files", page.len());
+    let composed = calls(&page, &["revoke_args(", "extend_args(", "grant_args(", "vec![\"revoke\"", "[\"revoke\",", "\"revoke\".into()"]);
+    assert!(composed.is_empty(), "the Rules page composes a rule change the CLI owns: {composed:?}");
+    let asked = calls(&page, &["end_rule_args(", "extend_rule_args("]);
+    assert!(asked.len() >= 4, "the page asks the CLI's rule actions: {asked:?}");
+}
