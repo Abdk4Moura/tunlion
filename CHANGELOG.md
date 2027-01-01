@@ -43,6 +43,7 @@ release build failed and nothing was published under it.
 - `TUNLION_DIRECT_STREAMS` is gone: a file streams over its link's one
   transport. Striping over parallel connections gained about 1% and could
   end a file short.
+- `devices vouch` is removed: your devices already meet through the mesh.
 
 ### Routes and exit nodes by grant, from any device
 - A home network or an exit node is now one owner grant, made from any of

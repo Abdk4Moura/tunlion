@@ -2414,15 +2414,22 @@ async fn digest_absence_prunes_the_roster_after_two_digests() {
         "sid-here".into(),
         json!({ "id": "sid-here", "name": "user@y", "channel": "c2" }),
     );
+    // A build in flight toward a sid that leaves the digest ends with it
+    // (Conn::sid_left), as one toward a sid the server reports gone does.
+    conn.builds.builds.insert("sid-ch".into(), build_state(5));
+    conn.builds.current_intent.insert("sid-ch".into(), 5);
     let channel_present: HashSet<String> = ["sid-here".to_string()].into();
     let room_present: HashSet<String> = HashSet::new();
     assert!(conn.prune_roster_absent(&channel_present, &room_present).is_empty());
     assert_eq!(conn.roster.len(), 3, "one absent digest is not enough (hysteresis)");
+    assert!(conn.builds.builds.contains_key("sid-ch"), "one absent digest ended the build");
     let mut gone = conn.prune_roster_absent(&channel_present, &room_present);
     gone.sort();
     assert_eq!(gone, vec!["sid-ch".to_string(), "sid-room".to_string()]);
     assert!(conn.roster.contains_key("sid-here"));
     assert!(conn.digest.roster_absent.is_empty());
+    assert!(!conn.builds.builds.contains_key("sid-ch"), "the build toward a sid that left was kept");
+    assert!(conn.intent_retired("sid-ch", 5), "its candidate would still install at apply");
 }
 
 // --- digest reconcile liveness (PR512) --------------------------------
@@ -5322,6 +5329,49 @@ async fn an_up_incumbent_survives_a_released_candidate() {
         "an up incumbent was replaced by an unproven candidate"
     );
     assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
+}
+
+/// A candidate built toward a sid that then left is never installed: the
+/// departure retires the build's intent, and the candidate that completes
+/// afterwards (held, as in cli/tests/loop-stall-hold-gates.sh) is discarded at
+/// apply.
+#[tokio::test]
+async fn a_candidate_built_before_its_sid_left_is_not_installed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-left-while-built";
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "peer" }));
+    conn.builds.builds.insert(pid.to_string(), build_state(42));
+    conn.builds.current_intent.insert(pid.to_string(), 42);
+    let peer = net::Peer::connect(
+        pid.to_string(),
+        conn.my_uid.clone(),
+        true,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        conn.tx.clone(),
+        42,
+    )
+    .await
+    .expect("build a local candidate");
+    assert!(conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" })));
+    let source = peer.source();
+    conn.apply_built_peer(BuiltPeer {
+        peer_id: pid.to_string(),
+        generation: 42,
+        source,
+        peer,
+        info: json!({ "id": pid, "name": "peer" }),
+        name: "peer".to_string(),
+        uid: None,
+        carried_secret: None,
+        active_on_apply: false,
+        replace: Replace::NeverLive,
+        caller: std::panic::Location::caller(),
+        prior_generation: None,
+    });
+    assert!(!conn.links.contains_key(pid), "a link was installed to a sid that left");
+    assert!(conn.builds.builds.is_empty(), "the departed sid's build held its slot");
 }
 
 /// Cancelling a build releases the slot and the captured binding without
@@ -9369,6 +9419,8 @@ async fn a_binding_claim_joins_the_answered_candidate_and_reannounces_the_servin
 struct RefusalT {
     source: net::SourceId,
     sent: std::sync::Mutex<Vec<Value>>,
+    /// Woken on every `send_control` ([`first_sent`] waits on it).
+    sent_notify: tokio::sync::Notify,
     closes: AtomicUsize,
     hang: bool,
     fail: bool,
@@ -9378,6 +9430,7 @@ fn refusal_t(hang: bool) -> Arc<RefusalT> {
     Arc::new(RefusalT {
         source: net::SourceId::next(),
         sent: std::sync::Mutex::new(Vec::new()),
+        sent_notify: tokio::sync::Notify::new(),
         closes: AtomicUsize::new(0),
         hang,
         fail: false,
@@ -9388,6 +9441,7 @@ fn failing_refusal_t() -> Arc<RefusalT> {
     Arc::new(RefusalT {
         source: net::SourceId::next(),
         sent: std::sync::Mutex::new(Vec::new()),
+        sent_notify: tokio::sync::Notify::new(),
         closes: AtomicUsize::new(0),
         hang: false,
         fail: true,
@@ -9404,6 +9458,7 @@ impl Transport for RefusalT {
             anyhow::bail!("channel closed");
         }
         self.sent.lock().unwrap().push(msg.clone());
+        self.sent_notify.notify_waiters();
         Ok(())
     }
     async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> Result<()> {
@@ -9433,17 +9488,31 @@ fn refusal() -> Value {
     json!({ "type": "link-revoked", "reason": "forgotten" })
 }
 
+/// The first control frame written to `t`, once one is: waits on the
+/// transport's own write event (interest registered before the check, so a
+/// write between the check and the wait is not missed), bounded at 1 s.
+async fn first_sent(t: &RefusalT) -> Option<Value> {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let written = t.sent_notify.notified();
+            tokio::pin!(written);
+            written.as_mut().enable();
+            if let Some(v) = t.sent.lock().unwrap().first() {
+                return v.clone();
+            }
+            written.await;
+        }
+    })
+    .await
+    .ok()
+}
+
 /// The nonce of the `link-revoked` the closer task wrote, once it has.
 async fn written_refusal_nonce(t: &RefusalT) -> String {
-    for _ in 0..100 {
-        if let Some(v) = t.sent.lock().unwrap().first() {
-            assert_eq!(v["type"], "link-revoked", "the refusal is the first frame");
-            assert_eq!(v["reason"], "forgotten", "the refusal keeps its reason");
-            return v["nonce"].as_str().expect("the refusal carries a nonce").to_string();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the closer never wrote the refusal");
+    let v = first_sent(t).await.expect("the closer never wrote the refusal");
+    assert_eq!(v["type"], "link-revoked", "the refusal is the first frame");
+    assert_eq!(v["reason"], "forgotten", "the refusal keeps its reason");
+    v["nonce"].as_str().expect("the refusal carries a nonce").to_string()
 }
 
 fn revoked_ack(pid: &str, source: net::SourceId, nonce: &str) -> Ev {
@@ -9606,15 +9675,7 @@ async fn only_a_cut_standing_is_told_as_revoked() {
     let cut = refusal_t(false);
     conn.links.insert("sid-c".into(), direct_link("sid-c", "b", "user@b", cut.clone()));
     conn.cut_link("sid-c", Some((&[7; 32], "b")));
-    let mut told = None;
-    for _ in 0..100 {
-        told = cut.sent.lock().unwrap().first().cloned();
-        if told.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let told = told.expect("a cut device was not told why");
+    let told = first_sent(&cut).await.expect("a cut device was not told why");
     assert_eq!(told["type"], "link-revoked", "{told}");
     assert_eq!(told["code"], "cert-revoked", "{told}");
     assert_eq!(conn.key_refusals.len(), 1, "the cut key was not recorded");

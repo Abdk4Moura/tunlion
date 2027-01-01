@@ -51,7 +51,7 @@ use crate::l2;
 use crate::l3;
 use crate::local_device_cert;
 use crate::local_device_cert_path;
-use crate::membership::{depart_cmd, introduce_cmd};
+use crate::membership::depart_cmd;
 use crate::mount;
 #[cfg(any(
     target_os = "linux",
@@ -1823,9 +1823,6 @@ pub(crate) async fn async_main() -> Result<()> {
                             "renamed '{old}' -> '{new}' (local alias only, the secret, and the other side, are unchanged)"
                         );
                     }
-                }
-                Some(DevicesAction::Vouch { a, b }) => {
-                    introduce_cmd(&server, &a, &b, relay).await?;
                 }
             }
             Ok(())

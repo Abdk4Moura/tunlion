@@ -429,17 +429,6 @@ impl RecvStore for CliRecv {
     fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &identity::DeviceCert) -> Result<()> {
         crate::devices_store::store().devices_set_remembered_cert(name, secret, cert)
     }
-    fn devices_store_new(
-        &self,
-        name: &str,
-        secret: &str,
-        introduced_by: Option<&str>,
-    ) -> Result<String> {
-        crate::devices_store::devices_store_new(name, secret, introduced_by)
-    }
-    fn device_was_introduced(&self, name: &str) -> bool {
-        crate::devices_store::device_was_introduced(name)
-    }
     fn devices_sweep_lapsed(&self, now: u64) -> usize {
         crate::device_view::devices_sweep_lapsed(now)
     }

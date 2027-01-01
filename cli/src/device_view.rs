@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// the name it landed under (suffixed when `name` is taken). Never re-keys an
 /// existing record: see `devices_store::devices_store_new`.
 pub(crate) fn devices_store(name: &str, secret: &str) -> Result<String> {
-    crate::devices_store::devices_store_new(name, secret, None)
+    crate::devices_store::devices_store_new(name, secret)
 }
 
 /// L1-a (spec §8): store a v2 device record with its agreed capability set.

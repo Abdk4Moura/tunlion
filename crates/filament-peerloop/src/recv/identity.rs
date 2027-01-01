@@ -1465,7 +1465,7 @@ mod tests {
                             .unwrap();
                     }
                     None => {
-                        svc.store().devices_store_new(NAME, &secret, None).unwrap();
+                        svc.store().devices_store_new(NAME, &secret).unwrap();
                     }
                 }
                 let me = svc.overlay.public_key_bytes().unwrap();

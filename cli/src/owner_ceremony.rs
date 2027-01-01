@@ -81,9 +81,10 @@ pub(crate) fn confirm_here(unlock_reachable: bool, owner_key_here: bool) -> bool
 pub(crate) const CONFIRM_HERE_ARGV: [&str; 2] = ["pending", "confirm"];
 
 impl Ceremony {
-    /// [`Ceremony::begin`] for `freeze`, `remove` and `rename`: an unattended --json
-    /// run with no --yes and no named proof unlocks the owner key (phone,
-    /// then Touch ID / Windows Hello / the OS password) instead of queueing.
+    /// How this run goes, once, from the terminal and the flags
+    /// ([`owner_sign::mode_here_unlock`]): an unattended --json run with no
+    /// --yes and no named proof unlocks the owner key (phone, then Touch ID /
+    /// Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
         // An owner action is never taken from a remote session: refused
         // before anything is shown, asked or queued.

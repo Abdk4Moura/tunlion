@@ -508,22 +508,12 @@ pub fn insert_new_peer_record(
     arr: &mut Vec<Value>,
     name: &str,
     secret: &str,
-    introduced_by: Option<&str>,
 ) -> Result<String> {
     if arr.iter().any(|d| d["secret"].as_str() == Some(secret)) {
         anyhow::bail!("refusing to store a pair secret another device record already holds");
     }
     let free = free_device_name(arr, name);
-    let stored = upsert_peer_record(arr, &free, Some(secret), None, None, None, None, None);
-    if let Some(hub) = introduced_by {
-        if let Some(rec) = arr
-            .iter_mut()
-            .find(|d| record_label(&d) == Some(stored.as_str()))
-        {
-            rec["introducedBy"] = json!(hub);
-        }
-    }
-    Ok(stored)
+    Ok(upsert_peer_record(arr, &free, Some(secret), None, None, None, None, None))
 }
 
 /// Record the fleet owner a join acknowledgement certified, without re-keying

@@ -28,7 +28,6 @@ without success*. Divergence, not signature.
 | cli send | `cli-s-` | server `connect/join/sync/pair-create` | one-shot sender |
 | cli recv / up | `cli-r-` | server `connect/join/sync/subscribe` | listener / daemon |
 | cli pair | `cli-p-` | server `connect/join/sync/pair-create/pair-claim` | pairing ceremony |
-| cli introduce | (cli-s/p) | as above + dual channels | voucher |
 
 Signals (SDP/ICE) are deliberately NOT telemetered (too hot). So the
 WebRTC handshake is observed *indirectly*: a pairing that connects at the

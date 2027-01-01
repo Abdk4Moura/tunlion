@@ -476,28 +476,8 @@ mod wording {
         }
     }
 
-    pub(super) fn membership_waiting_pair(a_name: &str, b_name: &str) -> String {
-        format!(
-            "  waiting for {} and {} to be online...",
-            crate::ui::paint(crate::ui::Tone::Bold, a_name),
-            crate::ui::paint(crate::ui::Tone::Bold, b_name)
-        )
-    }
 
-    pub(super) fn membership_vouched_to(dev_name: &str) -> String {
-        format!(
-            "  {} vouched to {}",
-            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
-            crate::ui::paint(crate::ui::Tone::Bold, dev_name)
-        )
-    }
 
-    pub(super) fn membership_vouch_done(a_name: &str, b_name: &str) -> String {
-        format!(
-            "  {} {a_name} and {b_name} now know each other (no codes needed)",
-            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
-        )
-    }
 
     pub(super) fn service_installing(unit_path: &str) -> String {
         format!("tunlion: installing system service at {unit_path}")
@@ -1076,17 +1056,8 @@ pub(crate) fn membership_depart_ack(owner_name: &str, acked: bool) {
     ui::say(&wording::membership_depart_ack(owner_name, acked));
 }
 
-pub(crate) fn membership_waiting_pair(a_name: &str, b_name: &str) {
-    ui::say(&wording::membership_waiting_pair(a_name, b_name));
-}
 
-pub(crate) fn membership_vouched_to(dev_name: &str) {
-    ui::say(&wording::membership_vouched_to(dev_name));
-}
 
-pub(crate) fn membership_vouch_done(a_name: &str, b_name: &str) {
-    ui::say(&wording::membership_vouch_done(a_name, b_name));
-}
 
 pub(crate) fn service_installing(unit_path: &str, am_root: bool) {
     ui::say(&wording::service_installing(unit_path));

@@ -1028,7 +1028,7 @@ mod tests {
         let joiner = [4u8; 32];
         let end = now_utc_secs() + 3600;
         let caps: Vec<String> = ["transfer", "shell", "route:10.0.0.0/8", "port:22"].iter().map(|s| s.to_string()).collect();
-        store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
+        store.devices_store_new("beta", &"cd".repeat(32)).unwrap();
         let done = introduce_joiner(&store, &overlay, "beta", joiner, end, &caps).unwrap();
         assert!(matches!(done, Introduced::New(_)));
         let ps = PersistentAccessStore::open(&root).unwrap();
@@ -1055,7 +1055,7 @@ mod tests {
         // No device key to sign with: refused, and the record goes.
         let root = temp_root("inviter-fail");
         let store = DeviceStore::open(&root);
-        store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
+        store.devices_store_new("beta", &"cd".repeat(32)).unwrap();
         let unsigned = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         assert!(introduce_joiner(&store, &unsigned, "beta", joiner, end, &caps).is_err());
         assert!(store.devices_records().is_empty(), "the joiner's record is removed");

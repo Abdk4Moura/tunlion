@@ -1473,9 +1473,6 @@ pub(crate) enum DevicesAction {
     /// Rename a device (a member of your mesh: the owner's device signs it, no other
     /// device names devices)
     Rename { old: String, new: String },
-    /// Vouch between two known devices: mints a fresh secret and delivers it
-    /// to both over verified channels (run on the device that knows both)
-    Vouch { a: String, b: String },
 }
 
 /// `grant` with its WHO or VERB missing and no person at the terminal: the

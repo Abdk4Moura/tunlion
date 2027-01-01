@@ -213,12 +213,11 @@ fn no_handler_touches_disk_outside_the_allowlist() {
     //   removal on the offer path (inside run_blocking closures), and the
     //   cancel path's remove_part_blocking, called only from them.
     // - handlers/control_fleet.rs on_fleet_hello: upsert inside its StoreLane job.
-    // - handlers/control_pair.rs: provisional load on pair-keep, devices
-    //   store-new on pair-intro.
+    // - handlers/control_pair.rs: provisional load on pair-keep.
     // - handlers/stdin.rs on_stdin_line devices_remove: a local command.
     // Class A (snapshot decisions) removes the store reads behind these
     // entries; until then a new site fails here instead of spreading.
-    let allowlist: [(&str, &str, &str); 14] = [
+    let allowlist: [(&str, &str, &str); 13] = [
         ("dispatch/code_stream.rs", "apply_code_stream_action", ".sync_all("),
         ("dispatch/fleet_link.rs", "fleet_trace_append", "std::fs::"),
         ("dispatch/handlers/channel_ready.rs", "on_channel_ready", "devices_touch("),
@@ -244,7 +243,6 @@ fn no_handler_touches_disk_outside_the_allowlist() {
             "write_sibling_record",
             "devices_upsert_atomic(",
         ),
-        ("dispatch/handlers/control_pair.rs", "on_pair_intro", "devices_store_new("),
         ("dispatch/handlers/control_pair.rs", "on_pair_keep", "load_provisional_identity("),
         ("dispatch/handlers/stdin.rs", "on_stdin_line", "devices_remove("),
         ("dispatch/phases/store_done.rs", "store_lane", "devices_touch("),

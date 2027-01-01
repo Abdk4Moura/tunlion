@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Live publication race: hold an actual built WebRTC candidate, invalidate the
-# peer while it is held, then release it. A candidate must not install after a
-# forget, and the daemon must still answer.
+# peer while it is held, then release it, and the daemon must still answer.
+#
+#   ACTION=peerleft, shutdown  the peer's sid leaves signaling: the candidate
+#       toward it is discarded at apply, never installed (Conn::on_known_peer_left
+#       retires the build).
+#   ACTION=forget, freeze      the owner removes or freezes the device (owner
+#       proof, confirmed with the recovery phrase): its sid is still there and
+#       which device it is stays unknown until it proves itself, so the held
+#       candidate may finish its transport, but it is never admitted: its
+#       fleet-hello is refused as revoked, the link closes, and no link to it
+#       opens again.
 #
 #   TUNLION_BIN=target/measure/tunlion TUNLION_TEST_VENV=venv/bin/python \
 #     bash cli/tests/loop-stall-hold-gates.sh
@@ -62,9 +71,11 @@ echo "held: pid=$held_pid alpha_establish_before=$before_alpha bravo_establish_b
 # Invalidate the peer while its candidate is held.
 case "$ACTION" in
   forget)
-    out=$(fs_bounded 20 env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" "$BIN" devices forget bravo -y 2>&1)
-    state=$(fs_state)
-    [ "$state" = ok ] || echo "forget state=$state out=$out"
+    # Forgetting a device of the mesh is an owner removal: it queues here and
+    # the owner confirms it, as access_freeze does for freeze.
+    HOME="$WORK/home-alpha" access_owner_cmd env TUNLION_CONFIG_DIR="$DA" "$BIN" devices forget bravo -y \
+      && HOME="$WORK/home-alpha" access_confirm "$DA" >"$WORK/forget.log" 2>&1 \
+      || echo "forget failed: $(tail -3 "$WORK/forget.log" 2>/dev/null)"
     ;;
   peerleft)
     pid=$(pgrep -f "$WORK/bravo-drop" | head -1)
@@ -85,10 +96,29 @@ after_alpha=$(grep -c "tunlion: ESTABLISH peer=$held_pid" "$WORK/up.log" 2>/dev/
 after_bravo=$(grep -c "tunlion: ESTABLISH peer=$held_pid" "$WORK/up-bravo.log" 2>/dev/null || true)
 echo "released: alpha_establish_after=$after_alpha bravo_establish_after=$after_bravo"
 
-# The owner must not publish a new link for the forgotten peer, and it must
-# still answer its control socket.
-[ "$after_alpha" -le "$before_alpha" ] && ok "$ACTION held: no candidate installed after invalidation" \
-  || bad "a held candidate installed after $ACTION (alpha)"
+# The owner must not publish a link to the invalidated peer, and it must still
+# answer its control socket.
+case "$ACTION" in
+  peerleft|shutdown)
+    [ "$after_alpha" -le "$before_alpha" ] && ok "$ACTION held: no candidate installed after the sid left" \
+      || bad "a held candidate installed after $ACTION (alpha)"
+    ;;
+  forget|freeze)
+    refused=$(grep -n "refused fleet-hello from $held_pid: frozen or removed" "$WORK/up.log" | head -1 | cut -d: -f1)
+    if [ "$after_alpha" -le "$before_alpha" ]; then
+      ok "$ACTION held: no candidate installed after invalidation"
+    elif [ -n "$refused" ]; then
+      ok "$ACTION held: the candidate's hello was refused as revoked"
+      if grep -q "link opened.*pid=$held_pid" <<<"$(tail -n +"$refused" "$WORK/up.log")"; then
+        bad "a link to $held_pid opened again after the refusal"
+      else
+        ok "$ACTION held: no link to it opened after the refusal"
+      fi
+    else
+      bad "a held candidate installed after $ACTION and was not refused as revoked (alpha)"
+    fi
+    ;;
+esac
 timeout 3 env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" "$BIN" status --json >/dev/null 2>&1 \
   && ok "owner still answers after the held-build forget" \
   || bad "owner stopped answering after the held-build forget"

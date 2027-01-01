@@ -548,10 +548,6 @@ impl RecvLoop<'_> {
                 Step::Proceed
             }
             Some("pair-proof") => self.on_pair_proof(pid, v).await?,
-            Some("pair-intro") => {
-                self.on_pair_intro(pid, v).await;
-                Step::Proceed
-            }
             Some("file-offer") => self.on_file_offer(pid, v, event_source).await?,
             // The sender stopped streaming this transfer ON THIS LINK and
             // will resume it on another (a warm send that fell back to its
@@ -586,7 +582,6 @@ mod tests {
             ("shell-bootstrap", "shell-bootstrap-deny"),
             ("identity-cert-renew-request", "identity-cert-renew-error"),
             ("identity-auth-key-enroll-request", "identity-auth-key-enroll-error"),
-            ("pair-intro", "link-revoked"),
             ("fleet-rendezvous", "link-revoked"),
             ("wg-key", "link-revoked"),
             ("wg-key-ack", "link-revoked"),

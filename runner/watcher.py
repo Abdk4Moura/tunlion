@@ -4,7 +4,7 @@
 This REPLACES the interactive-PTY control plane (v1's `ctl` channel). The v1
 runner drove the box-side executor over a long-lived `tunlion pty` session; on
 the unstable Colab->dvps WAN link that PTY dropped every few seconds and the
-host hung forever in `open_session()` (see docs/runner/jobrunner-challenges.md).
+host hung forever in `open_session()`.
 
 The watcher needs NO inbound stream and NO shell. It is a LOCAL poll loop on the
 box. Its only network I/O is discrete, retry-tolerant FILE TRANSFERS — exactly
@@ -41,7 +41,7 @@ P4 RETIREMENT NOTE (transport-resilience §P4 / GAP-5) — the app-level integri
       sha256-verified result set has landed.
   It was built this way because the CORE `send`/`recv` had no whole-file integrity
   check and was fire-and-forget (a transfer could "complete" truncated/corrupt and
-  the sender never learned it landed) — see docs/runner/jobrunner-challenges.md.
+  the sender never learned it landed).
 
   As of P4 the CORE now provides exactly this for EVERY transfer: the sender puts
   the file's whole-file sha256 in the offer (`full`), the receiver verifies its

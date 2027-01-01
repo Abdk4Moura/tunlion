@@ -1841,13 +1841,6 @@ fn reset_remove(path: &std::path::Path) -> std::io::Result<bool> {
 }
 
 
-// ------------------------------------------------------------ introduce ----
-// Vouched pairing: the hub (which already trusts A and B) mints a fresh
-// secret and delivers it to both over channels it has PROVEN itself on
-// (fingerprint-bound, C20). Receivers only honor pair-intro from a verified
-// link, so a stranger, or the server, can't inject trust.
-
-
 // ----------------------------------------------------------------- pair ----
 // L1-a (PAKE v2): remembering a device is a first-class ceremony, no file
 // transfer to pretend through. The first-pairing now runs a real SPAKE2 PAKE

@@ -200,8 +200,9 @@ revisit with QUIC speeds).
 ### C12. No stable device identity across invocations: **VERIFIED (shipped in 0.2.0)**
 The persistent-pairing layer landed: `--remember` exchanges a pair secret
 END-TO-END over the DataChannel; presence via `subscribe` with hashed
-channels; `--to <device>` resolves by identity; `tunlion introduce A B`
-vouches two known devices to each other over C20-verified links; per-install
+channels; `--to <device>` resolves by identity; (`tunlion introduce A B`,
+later `devices vouch`, vouched two known devices to each other; removed in
+0.9.10, as a device's own devices meet through the mesh); per-install
 `device.id` keeps a sender from adopting its own daemon (presence-channel
 scope only: room loopback still works). **Verified by:** gate 14 plus the
 live 3-device introduce flow (hub pairs B and C, introduces them, B sends
