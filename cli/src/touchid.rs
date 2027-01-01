@@ -147,9 +147,67 @@ pub(crate) fn build_has_helper() -> bool {
     pinned_digest().is_some()
 }
 
-/// Whether the helper is installed beside this binary and this build pins it.
+/// Why no Touch ID key can be made or used on this device. Each case names
+/// what was actually checked: none of them looked at the hardware, so none
+/// says the chip is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unready {
+    /// This is not a Mac.
+    NotMac,
+    /// This build was made without a pinned Touch ID helper.
+    NoHelperInBuild,
+    /// The build pins a helper, but none is installed beside tunlion.
+    HelperMissing,
+    /// The file beside tunlion is not the helper this build pins.
+    HelperNotPinned,
+}
+
+impl Unready {
+    /// Its `--json` name.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Unready::NotMac => "not_mac",
+            Unready::NoHelperInBuild => "no_helper_in_build",
+            Unready::HelperMissing => "helper_missing",
+            Unready::HelperNotPinned => "helper_not_pinned",
+        }
+    }
+
+    /// The cause, in words, for the line that says no Touch ID key was made.
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Unready::NotMac => "this device is not a Mac",
+            Unready::NoHelperInBuild => "this build carries no Touch ID helper (a release build does)",
+            Unready::HelperMissing => "no Touch ID helper (tunlion-touchid) is installed beside this program",
+            Unready::HelperNotPinned => "the Touch ID helper beside this program is not the one this build was made with",
+        }
+    }
+}
+
+/// THE decision "can this device make and use a Touch ID key": a Mac, a build
+/// that pins a helper, that helper beside the binary, and it matching the pin.
+/// Every caller (`available`, setup's plan and its words) reads this.
+pub(crate) fn readiness() -> Result<(), Unready> {
+    readiness_of(
+        cfg!(target_os = "macos"),
+        pinned_digest(),
+        crate::platform::touchid::installed_helper().as_deref(),
+    )
+}
+
+/// [`readiness`] over its inputs. Pure but for reading the helper file.
+fn readiness_of(is_mac: bool, pinned: Option<&str>, helper: Option<&Path>) -> Result<(), Unready> {
+    if !is_mac {
+        return Err(Unready::NotMac);
+    }
+    let pinned = pinned.ok_or(Unready::NoHelperInBuild)?;
+    let helper = helper.ok_or(Unready::HelperMissing)?;
+    check_helper_against(helper, pinned).map_err(|_| Unready::HelperNotPinned)
+}
+
+/// Whether a Touch ID key can be made and used here ([`readiness`]).
 pub(crate) fn available() -> bool {
-    build_has_helper() && crate::platform::touchid::available()
+    readiness().is_ok()
 }
 
 /// Check a helper file against `pinned`: it must parse as the thin Mach-O the
@@ -324,6 +382,66 @@ mod tests {
         let e = check_helper_against(&dir.join("missing"), &pin).unwrap_err();
         assert!(e.contains("could not be read"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Why no Touch ID key can be made is decided by one function, one case
+    /// per cause it checked, and no case claims the hardware is missing: the
+    /// check never looks at the hardware (the owner's Mac with Touch ID was
+    /// told it had no chip by a build without the helper).
+    #[test]
+    fn touchid_readiness_names_the_cause_it_checked_never_the_chip() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunlion-touchid-ready-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tunlion-touchid");
+        let image = crate::touchid_digest::test_image();
+        std::fs::write(&path, &image).unwrap();
+        let pin = helper_digest(&image).unwrap();
+        assert_eq!(readiness_of(false, Some(&pin), Some(&path)), Err(Unready::NotMac));
+        assert_eq!(readiness_of(true, None, Some(&path)), Err(Unready::NoHelperInBuild));
+        assert_eq!(readiness_of(true, Some(&pin), None), Err(Unready::HelperMissing));
+        assert_eq!(readiness_of(true, Some(&"0".repeat(64)), Some(&path)), Err(Unready::HelperNotPinned));
+        assert_eq!(readiness_of(true, Some(&pin), Some(&path)), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let all = [Unready::NotMac, Unready::NoHelperInBuild, Unready::HelperMissing, Unready::HelperNotPinned];
+        let mut codes: Vec<_> = all.iter().map(|u| u.code()).collect();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len(), "each cause has its own code");
+        for u in all {
+            assert!(!u.why().contains("chip") && !u.why().contains("hardware"), "{u:?}: {}", u.why());
+        }
+        // One decision: only `readiness` asks for the installed helper.
+        let src = |f: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();
+        let needle = ["installed", "_helper()"].concat();
+        for entry in walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
+            let rel = entry.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().to_string_lossy().to_string();
+            let text = src(&rel);
+            let text = text.split("#[cfg(test)]").next().unwrap_or("");
+            let n = text.matches(&needle).count();
+            let allowed = match rel.as_str() {
+                "src/touchid.rs" => 1,
+                "src/platform/touchid.rs" => 2,
+                _ => 0,
+            };
+            assert!(n <= allowed, "{rel} asks for the Touch ID helper itself; read touchid::readiness");
+        }
+        let owner = src("src/owner_proof.rs");
+        assert!(!owner.contains(&["no Touch ID", " chip"].concat()), "a line claims the chip is missing");
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Run by the macOS helper workflow: this test binary was built with the

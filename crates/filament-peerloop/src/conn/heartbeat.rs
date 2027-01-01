@@ -150,6 +150,8 @@ impl Conn {
             let generation = Some((link.transport_id, t.source_id()));
             let cause = if t.is_dead() {
                 "transport dead"
+            } else if self.heartbeat.session_channel_gave_up(&pid, link.transport_id, t) {
+                "session channel silent while heartbeats answered"
             } else if !t.is_alive() {
                 "transport closed"
             } else if matches!(kind, "Suspect" | "Down") {

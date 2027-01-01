@@ -19,15 +19,16 @@ use anyhow::Result;
 #[cfg(target_os = "macos")]
 pub(crate) const HELPER_NAME: &str = "tunlion-touchid";
 
-/// Whether the helper is installed beside this binary.
+/// The helper installed beside this binary, if there is one. Whether it is
+/// the one this build pins is `crate::touchid::readiness`'s question.
 #[cfg(target_os = "macos")]
-pub(crate) fn available() -> bool {
-    helper_path().is_some()
+pub(crate) fn installed_helper() -> Option<std::path::PathBuf> {
+    helper_path()
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn available() -> bool {
-    false
+pub(crate) fn installed_helper() -> Option<std::path::PathBuf> {
+    None
 }
 
 /// The helper beside the running binary, never from `PATH`.

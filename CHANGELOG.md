@@ -13,6 +13,33 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- State this build cannot read (written by an older release, or damaged)
+  is refused in one sentence that names the fix: `up` does not start and
+  every command that reads this device's state (all but `down`, `reset`,
+  `update` and the ones that only print help or logs) says "the state on
+  this device was written by an older release or is damaged, and this
+  build cannot read it: run `tunlion down`, then `tunlion reset`, then
+  `tunlion setup` (or `tunlion join <code>`)" and exits 9. `doctor` lists
+  it with the state file problems. Before, a daemon ran on such state,
+  closed links to devices nobody revoked as "device revoked", and told
+  those devices they were revoked.
+- A daemon whose access store stops reading while it runs still refuses
+  every link, but no longer tells a peer it was revoked.
+- A link whose heartbeat answers while the channel sessions ride has
+  carried nothing from its peer for 20 s is no longer Up: it is given up and
+  dialled again. After a Mac woke on a new network, its shell reattached
+  every 2.5 s and `exec` failed for minutes on a link both ends called Up.
+- A control message larger than a peer accepts (256 KiB) is refused by the
+  sender on a direct link too, instead of ending the link at the peer (and
+  again each time it came back). Access gossip packs objects by size as well
+  as count, so a message of large objects always fits.
+- `setup` on a Mac says why no Touch ID key was made: this build carries no
+  Touch ID helper, the helper is not installed beside tunlion, or it is not
+  the one this build was made with. It no longer says the Mac has no Touch
+  ID chip when it never looked. `--json` names the cause in
+  `no_hardware_key` (`no_helper_in_build`, `helper_missing`,
+  `helper_not_pinned`, `not_mac`; `no_person` as before).
+
 - `tunlion devices`, `devices --json` and `requests --json` no longer take
   seconds to minutes on a mesh with a long access history or many devices:
   they read and verify the access store once per listing instead of once

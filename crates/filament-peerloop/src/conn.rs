@@ -2381,6 +2381,20 @@ impl Conn {
     /// and name a fleet hello proved and claimed, when the cut is its verdict.
     pub fn cut_link(&mut self, pid: &str, hello: Option<(&[u8; 32], &str)>) {
         let access = self.access_cache.clone();
+        // A store this device cannot read cuts nobody: it refuses every link
+        // until it reads again (fail closed), but the peer is not told it was
+        // revoked and nothing here says so. Told, a device that was never
+        // revoked recorded the refusal and read "device revoked" (the owner's
+        // Mac on 0.9.9 state under 0.9.10, closing build-1 every few seconds).
+        if access.cut_snapshot() == crate::access_store::CutSnapshot::FailClosed {
+            let shown = self.links.get(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
+            self.retire_link(pid, DropReason::Refused);
+            self.log.say(&format!(
+                "closed the link to '{shown}': {}",
+                crate::access_store::UNREADABLE_STATE
+            ));
+            return;
+        }
         let cut = match hello {
             Some((key, _)) => Some(*key),
             None => self

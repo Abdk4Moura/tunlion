@@ -101,7 +101,61 @@ pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
 }
 
 pub const MAX_GOSSIP_OBJECTS_PER_MSG: usize = 64;
+/// The encoded objects one gossip message carries at most, in bytes before
+/// base64 (which adds a third): half of what a peer accepts in one control
+/// (`control_limits::MAX_CONTROL_BYTES`), so a message of large objects fits
+/// with room for its envelope.
+pub const MAX_GOSSIP_OBJECT_BYTES_PER_MSG: usize = filament_transport::control_limits::MAX_CONTROL_BYTES / 2;
+
+/// THE packing of objects into gossip messages: in order, at most
+/// `MAX_GOSSIP_OBJECTS_PER_MSG` and `MAX_GOSSIP_OBJECT_BYTES_PER_MSG` to a
+/// message, an object larger than the byte bound alone. Counting objects
+/// only, 64 large ones made a message no peer accepts; a direct link's
+/// reader ended the link on it and the link came back to the same message.
+/// Pure.
+pub fn gossip_object_chunks(raws: &[Vec<u8>]) -> Vec<&[Vec<u8>]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0usize, 0usize);
+    for (i, raw) in raws.iter().enumerate() {
+        let full = i - start == MAX_GOSSIP_OBJECTS_PER_MSG || bytes + raw.len() > MAX_GOSSIP_OBJECT_BYTES_PER_MSG;
+        if i > start && full {
+            out.push(&raws[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += raw.len();
+    }
+    if start < raws.len() {
+        out.push(&raws[start..]);
+    }
+    out
+}
 pub const MAX_GOSSIP_HASHES_PER_MSG: usize = 256;
+#[cfg(test)]
+mod gossip_chunk_guard {
+    use super::*;
+
+    /// Every gossip message of objects fits in one control a peer accepts,
+    /// whatever the objects weigh; order is kept and nothing is lost.
+    #[test]
+    fn a_gossip_message_of_large_objects_fits_in_one_control() {
+        for size in [10usize, 4 * 1024, 9 * 1024, 40 * 1024, MAX_GOSSIP_OBJECT_BYTES_PER_MSG + 1] {
+            let raws: Vec<Vec<u8>> = (0..150u32).map(|i| { let mut v = vec![0u8; size]; v[..4].copy_from_slice(&i.to_be_bytes()); v }).collect();
+            let chunks = gossip_object_chunks(&raws);
+            let back: Vec<Vec<u8>> = chunks.iter().flat_map(|c| c.iter().cloned()).collect();
+            assert_eq!(back, raws, "size {size}: objects lost or reordered");
+            for c in &chunks {
+                assert!(!c.is_empty() && c.len() <= MAX_GOSSIP_OBJECTS_PER_MSG, "size {size}");
+                let msg = GossipMsg::Objects { root: [0; 32], objects: c.to_vec() }.to_json().to_string();
+                if c.len() > 1 || size <= MAX_GOSSIP_OBJECT_BYTES_PER_MSG {
+                    filament_transport::control_limits::control_fits(msg.len())
+                        .unwrap_or_else(|e| panic!("size {size}, {} objects: {e}", c.len()));
+                }
+            }
+        }
+        assert!(gossip_object_chunks(&[]).is_empty());
+    }
+}
+
 pub const HISTORY_RETENTION_SECS: u64 = 90 * 24 * 3600;
 pub const MAX_OWN_HISTORY_ENTRIES: usize = 4096;
 pub const HISTORY_DENIED_CAP: usize = 1024;
@@ -3754,7 +3808,7 @@ fn chunk_objects(root: Hash, mut raws: Vec<Vec<u8>>, out: &mut Vec<GossipMsg>) {
     let (deciding, audit): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
         raws.into_iter().partition(|raw| objects_msg_type(std::slice::from_ref(raw)) == GOSSIP_DECIDING_TYPE);
     for part in [deciding, audit] {
-        for chunk in part.chunks(MAX_GOSSIP_OBJECTS_PER_MSG) {
+        for chunk in gossip_object_chunks(&part) {
             out.push(GossipMsg::Objects { root, objects: chunk.to_vec() });
         }
     }
@@ -4660,7 +4714,8 @@ pub fn cut_objects_for(store: &Store, device: &DeviceKey) -> Vec<Vec<u8>> {
             out.push(s.encode());
         }
     }
-    out.truncate(MAX_GOSSIP_OBJECTS_PER_MSG);
+    let first = gossip_object_chunks(&out).first().map_or(0, |c| c.len());
+    out.truncate(first);
     out
 }
 
@@ -4714,7 +4769,31 @@ pub fn cert_revoked_frame(access: &SharedAccessStore, device: Option<&DeviceKey>
     f
 }
 
-/// Non-blocking snapshot of cut device keys published for event-loop reads.
+/// The one sentence for state on disk this build cannot read: written by an
+/// older release (0.9.10 reads no older state, by design) or damaged. It
+/// names the fix. Every client that finds such state says this, in these
+/// words ([`state_refusal`]).
+pub const UNREADABLE_STATE: &str = "the state on this device was written by an older release or is damaged, \
+and this build cannot read it: run `tunlion down`, then `tunlion reset`, then `tunlion setup` \
+(or `tunlion join <code>`)";
+
+/// THE decision "this build can read the state on disk at `config_dir`":
+/// `Some(UNREADABLE_STATE)` when an access store is there and does not open
+/// (an object this build cannot read makes it corrupt, whatever its kind).
+/// No store (a device not set up yet) is not a refusal. Every reader that
+/// must not run on a half-read identity asks this first: the CLI before any
+/// command but the ones that fix it, and the daemon before it serves. Before
+/// it, the owner's Mac ran a 0.9.10 daemon on 0.9.9 state: its status showed
+/// known devices and "names start after setup", it cut its own devices as
+/// "device revoked" and it dropped the others every 3 s.
+pub fn state_refusal(config_dir: &Path) -> Option<&'static str> {
+    let readable = config_dir.as_os_str().is_empty()
+        || !PersistentAccessStore::exists(config_dir)
+        || PersistentAccessStore::open_shared(config_dir).is_ok();
+    (!readable).then_some(UNREADABLE_STATE)
+}
+
+/// Non-blocking snapshot of cut device keys published for event-loop reads./// Non-blocking snapshot of cut device keys published for event-loop reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CutSnapshot {
     #[default]
@@ -7511,6 +7590,59 @@ mod tests {
             let e = PersistentAccessStore::open(&dir.0).err().expect("an unread object does not load");
             assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{kind}: {e}");
         }
+    }
+
+    /// State this build cannot read is refused by the one decision, in the
+    /// one sentence that names the fix; no store (not set up) and a store
+    /// that reads are not refused. And a store that cannot be read cuts
+    /// nobody as revoked: its snapshot is FailClosed, which `Conn::cut_link`
+    /// closes without telling the peer "device revoked".
+    #[test]
+    fn state_this_build_cannot_read_is_refused_in_one_sentence() {
+        use tunlion_objects::cbor::{encode, Value as C};
+        let dir = TempDir::new("state-refusal");
+        assert_eq!(state_refusal(&dir.0), None, "a device not set up is not refused");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, dev) = gen_ed25519();
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            for o in [
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: dev, until: None, name: None },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            ps.mark_setup_complete_and_activate(&dev).unwrap();
+        }
+        assert_eq!(state_refusal(&dir.0), None, "a store this build reads is not refused");
+        // An object an older release wrote, in a shape this build has not.
+        let sk = phrase.signing_key();
+        let mut env = vec![
+            ("v".to_string(), C::Uint(tunlion_objects::VERSION)),
+            ("kind".to_string(), C::Text("authkey".into())),
+            ("body".to_string(), C::Map(vec![("groups".into(), C::Array(vec![C::Text("ci".into())]))])),
+            ("signer".to_string(), sk.public_key().value()),
+        ];
+        let mut signing = tunlion_objects::OBJECT_DOMAIN.to_vec();
+        signing.extend(encode(&C::Map(env.clone())));
+        env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
+        let raw = encode(&C::Map(env));
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let mut with = fs::read(&log).unwrap();
+        with.extend((raw.len() as u32).to_be_bytes());
+        with.extend(&raw);
+        fs::write(&log, &with).unwrap();
+        let line = state_refusal(&dir.0).expect("state this build cannot read is refused");
+        assert_eq!(line, UNREADABLE_STATE);
+        for fix in ["`tunlion down`", "`tunlion reset`", "`tunlion setup`", "`tunlion join"] {
+            assert!(line.contains(fix), "the sentence names {fix}: {line}");
+        }
+        assert!(!line.contains('\u{2014}') && !line.contains("revoked"), "{line}");
+        let cache = SharedAccessStore::new();
+        assert_eq!(cache.refresh_cut_snapshot(&dir.0, Some(&dev), 100), CutSnapshot::FailClosed);
     }
 
     /// The snapshot holds the owner keys of this mesh (the live owner

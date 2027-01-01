@@ -312,6 +312,11 @@ async fn recv_run(
     cleanup.watchdog = crate::recv::lifecycle::LoopWatchdog::with_stall(ports.env.loop_stall_secs)
         .with_exit(ports.env.stall_exit.clone());
     validate_expect_sha256(expect_sha256.as_deref())?;
+    // A daemon never serves state this build cannot read: it would run on a
+    // half-read identity and take every device it cannot place for a cut one.
+    if let Some(line) = crate::access_store::state_refusal(&host.config_dir()) {
+        bail!("{line}");
+    }
     let opened_flow = !daemon
         && ports.env.interactive_allowed
         && (code.is_none() || ports.env.interactive_requested);

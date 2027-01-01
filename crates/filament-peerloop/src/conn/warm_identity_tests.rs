@@ -9403,6 +9403,31 @@ async fn a_cut_links_own_stream_ack_needs_no_loop_turn() {
     }
 }
 
+/// A device that cannot read its own access store cuts nobody as revoked:
+/// it refuses the link (fail closed) but never tells the peer "device
+/// revoked" and records no refusal of the peer's key. The owner's Mac ran a
+/// 0.9.10 daemon on 0.9.9 state and closed its link to build-1 as "frozen or
+/// removed in access store (device revoked)"; build-1 was never revoked.
+#[tokio::test]
+async fn an_unreadable_store_cuts_nobody_as_revoked() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let cache = crate::access_store::SharedAccessStore::new();
+    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+    conn.set_access_cache(cache);
+    let t = refusal_t(false);
+    conn.links.insert("sid-u".into(), direct_link("sid-u", "b", "user@b", t.clone()));
+    assert!(conn.is_peer_cut(&[7; 32]), "an unreadable store still refuses (fail closed)");
+    conn.cut_link("sid-u", Some((&[7; 32], "b")));
+    assert!(!conn.links.contains_key("sid-u"), "the link stayed routable");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sent = t.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter().all(|v| v["type"] != "link-revoked" && v["code"] != "cert-revoked"),
+        "the peer was told it is revoked: {sent:?}"
+    );
+    assert!(conn.key_refusals.is_empty(), "a refusal of the peer's key was recorded");
+}
+
 /// The cut link's reader ended (its stream's sender dropped) on a dead
 /// transport: no ack can arrive on any path, so the closer closes at once,
 /// not at the budget.
