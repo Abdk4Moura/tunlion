@@ -565,28 +565,27 @@ pub(crate) fn plain_caps(caps: &[String]) -> String {
     }
 }
 
-/// The line under the code that says what the other device becomes. Pure.
+/// The line under the code that says what the other device becomes. None for
+/// one of the owner's own devices: the line above the code said so
+/// (`render::wording_own_device_intro`). Pure.
 pub(crate) fn code_screen_promise(
     name: Option<&str>,
     will_certify: bool,
     for_person: bool,
     owner_can_ask: bool,
-    caps: &[String],
-) -> String {
+) -> Option<String> {
+    if will_certify {
+        return None;
+    }
     let who = name.map(|n| ui::paint(ui::Tone::Bold, n)).unwrap_or_else(|| "The device that joins".to_string());
-    let (head, detail) = if will_certify {
-        (
-            format!("{who} will be one of {} devices", ui::paint(ui::Tone::Bold, "YOUR")),
-            format!("certified with your owner key \u{b7} it may {}", plain_caps(caps)),
-        )
-    } else if for_person {
+    let (head, detail) = if for_person {
         (format!("{who} will be a person's device, not one of yours"), "you can send each other files".to_string())
     } else if owner_can_ask {
         (format!("{who} will be paired"), "you can send each other files \u{b7} if it is yours, you will be asked here".to_string())
     } else {
         (format!("{who} will be paired"), "you can send each other files".to_string())
     };
-    format!("  {head}\n  {}", ui::paint(ui::Tone::Dim, &detail))
+    Some(format!("  {head}\n  {}", ui::paint(ui::Tone::Dim, &detail)))
 }
 
 /// One step of a pairing, as `  ✓ Step`. Pure.
@@ -1322,7 +1321,7 @@ async fn pair_with_purpose(
     if internal {
         if code.is_none() {
             let requested = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
-            crate::enrollment_review::show(identity::enrollment::Relationship::OwnDevice, &requested);
+            crate::enrollment_review::show_named(identity::enrollment::Relationship::OwnDevice, &requested, name.as_deref());
         }
         match filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()) {
             filament_peerloop::owner_authority::OwnerAuthority::Bootstrap => {
@@ -2409,24 +2408,24 @@ async fn pair_with_purpose(
                 // this open. Everything else fits on one dim line.
                 // What the other device will BECOME, before anyone types the
                 // code: the wrong outcome must not be the easy one to miss.
-                let caps = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                 if temporary.is_some() && creator {
                     // Temporary access pairs nothing: the guest gets the scope
                     // reviewed above, and a browser can redeem the code too.
                     ui::say("  Whoever enters this code gets only what is listed above.");
                     ui::say(&format!("  On the other device: tunlion join, or enter it at {}",
                         crate::access_ui::terminal_label(server.trim_start_matches("https://").trim_end_matches('/'))));
+                    ui::say("  Enter this code there. Keep this window open.");
                 } else {
-                    ui::say(&code_screen_promise(
+                    if let Some(promise) = code_screen_promise(
                         petname.as_deref(),
                         internal && owner_authority_here(),
                         FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
                         owner_authority_here() && interactive_allowed(),
-                        &caps,
-                    ));
-                    ui::say("  On the other device: tunlion join");
+                    ) {
+                        ui::say(&promise);
+                    }
+                    ui::say(crate::render::wording_code_where());
                 }
-                ui::say("  Enter this code there. Keep this window open.");
                 if internal && temporary.is_none() {
                     ui::say(&ui::paint(ui::Tone::Dim, &format!("  or open https://tunlion.net/j#{full}")));
                 }
@@ -2440,11 +2439,9 @@ async fn pair_with_purpose(
                     ui::Tone::Dim,
                     &if let Some(session) = temporary.as_ref().filter(|_| creator) {
                         format!("  {}", session.code_window_line())
-                    } else if quick && !internal {
-                        // Your own device joins only by code (`add_for::own_device_file_refusal`).
-                        "  works once \u{b7} 10 min \u{b7} not both here? tunlion add --via file".to_string()
                     } else {
-                        "  works once \u{b7} 10 min \u{b7} or scan it in the Tunlion app".to_string()
+                        // Your own device joins only by code (`add_for::own_device_file_refusal`).
+                        crate::render::wording_code_lifetime(quick && !internal).to_string()
                     },
                 ));
                 // The same code is visible on the LAN while it is on screen,
@@ -3785,21 +3782,25 @@ mod enrol_flow_tests {
 
     #[test]
     fn the_code_screen_says_what_the_device_will_become() {
-        let caps = default_device_ceiling();
-        let own = ui::strip_ansi(&code_screen_promise(Some("studio"), true, false, true, &caps));
-        assert!(own.contains("studio will be one of YOUR devices"), "{own}");
-        assert!(own.contains("send you files"), "{own}");
-        assert!(!own.contains("shared folder"), "mount is not in the default: {own}");
-        let person = code_screen_promise(None, false, true, true, &caps);
+        // One of your own devices: the intro above the code said it, once.
+        assert!(code_screen_promise(Some("studio"), true, false, true).is_none());
+        let intro = ui::strip_ansi(&crate::render::wording_own_device_intro(Some("studio"), &default_device_ceiling()));
+        assert!(intro.contains("Adding studio as one of your own devices"), "{intro}");
+        assert!(intro.contains("send you files"), "{intro}");
+        assert!(!intro.contains("shared folder"), "mount is not in the default: {intro}");
+        let person = code_screen_promise(None, false, true, true).unwrap();
         assert!(person.contains("a person's device, not one of yours"), "{person}");
-        let plain = code_screen_promise(None, false, false, true, &caps);
+        let plain = code_screen_promise(None, false, false, true).unwrap();
         assert!(plain.contains("you will be asked here"), "{plain}");
-        let member = code_screen_promise(None, false, false, false, &caps);
+        let member = code_screen_promise(None, false, false, false).unwrap();
         assert!(!member.contains("asked"), "{member}");
-        for s in [own, person, plain, member] {
-            assert!(!s.contains('\u{2014}'), "no em dashes: {s}");
+        let once = crate::render::wording_code_lifetime(false);
+        assert!(once.contains("works once, for 10 minutes"), "{once}");
+        for s in [intro, person, plain, member, crate::render::wording_code_where().to_string(), once.to_string()] {
+            assert!(!s.contains('\u{2014}') && !s.contains('\u{b7}'), "no em dashes or dots: {s}");
         }
     }
+
 
     #[test]
     fn capabilities_read_as_words() {
