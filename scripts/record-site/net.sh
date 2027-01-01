@@ -67,17 +67,20 @@ as_vps ssh-keygen -q -t ed25519 -N "" -C vps -f "$V/home/.ssh/id_ed25519"
 phrase() { cat "$V/home/phrase.txt"; }
 vj() { as_vps "$L/tunlion" "$@" --json 2>/dev/null; }
 
-# ---- 3. keys (ci-runner: group ci, ephemeral; exit-box: group exit;
-#      laptop: one of the owner's own devices), grants, secrets, the runners
+# ---- 3. keys (ci-runner: group ci, ephemeral; exit-box and laptop: the
+#      owner's own devices), grants, secrets, the runners
 key() { phrase | as_vps "$L/tunlion" join-key create --group "$1" --expires 1h --uses 1 ${2:-} --phrase-file - --json \
   | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])'; }
 key ci --ephemeral | gh secret set RS_NET_KEY_CI -R "$RS_REPO" >/dev/null
-key exit | gh secret set RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null
+# exit-box is one of the owner's own devices too: a router serves an exit
+# route only when the owner's signed grant reaches it, and a temporary
+# key-joined device does not get the owner's rules.
+own_key() { phrase | as_vps "$L/tunlion" join-key create --own-devices --name "$1" --expires 1h --phrase-file - --json \
+  | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])'; }
+own_key exit-box | gh secret set RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null
 # laptop: one of the owner's own devices (a route grant reaches the owner's
 # devices; a temporary key-joined runner does not get one).
-phrase | as_vps "$L/tunlion" join-key create --own-devices --name laptop --expires 1h --phrase-file - --json \
-  | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])' \
-  | gh secret set RS_NET_KEY_LAPTOP -R "$RS_REPO" >/dev/null
+own_key laptop | gh secret set RS_NET_KEY_LAPTOP -R "$RS_REPO" >/dev/null
 vj grant group:ci shell >/dev/null                      # ci-runner may exec here (as nobody)
 r=0; vj grant vps shell --on group:ci >/dev/null || r=$?  # vps may ssh into ci-runner: owner proof
 [ $r = 0 ] || [ $r = 17 ] || { say "grant vps shell on group:ci failed ($r)"; exit 1; }
@@ -142,7 +145,7 @@ fi
 [ $r = 0 ] || [ $r = 17 ] || say "the exit route grant failed ($r)"
 end=$(( $(date +%s) + 600 ))
 until ls "$V/drop" | grep -q exit-done; do
-  [ "$(date +%s)" -lt "$end" ] || { say "ci-runner never reported its exit recording"; break; }
+  [ "$(date +%s)" -lt "$end" ] || { say "laptop never reported its exit recording"; break; }
   sleep 5
 done
 echo done > "$V/work/done"; chown $NOBODY "$V/work/done"
