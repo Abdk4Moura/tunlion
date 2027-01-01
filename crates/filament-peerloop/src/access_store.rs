@@ -2980,6 +2980,37 @@ pub fn audit_peer_history(
     )
 }
 
+/// Whether a peer's `reported` head of its own history contradicts what this
+/// device holds: the sequence number of the entry it contradicts, if so.
+/// The one place a reported head is judged (guarded by
+/// `a_reported_head_is_judged_in_one_place`).
+///
+/// A report is a snapshot of the sender's chain when it built the message,
+/// and a message can wait behind others (gossip rides a paced lane) while
+/// the entries the sender appended since reach this device another way. A
+/// device once took a peer's newest entry relayed by a third device, advanced
+/// its held head past it on the peer's next message, and then read a
+/// fingerprint the peer built before that entry as "truncated". So a report
+/// shorter than the held head is a lagging view, never evidence:
+/// only a hash is. A head no honest device ever reported is one with another
+/// hash at the held head's length, or at the sequence number of an entry
+/// stored here (`stored_hash_at`, on the contiguous prefix). A device whose
+/// chain was truly cut back is caught when it appends again (the new entry
+/// forks the one held here), and the entries cut from it stay here, shown.
+pub fn reported_head_contradicts(
+    held: Option<Head>,
+    reported: Head,
+    stored_hash_at: impl Fn(u64) -> Option<Hash>,
+) -> Option<u64> {
+    if reported.len == 0 {
+        return None;
+    }
+    let seq = reported.len - 1;
+    let held_at = held.filter(|h| h.len == reported.len).map(|h| h.hash);
+    let contradicted = held_at.into_iter().chain(stored_hash_at(seq)).any(|hash| hash != reported.hash);
+    contradicted.then_some(seq)
+}
+
 /// Check `peer`'s stored history chain and optional gossiped `reported` head
 /// against our previously `held` head at `now` with `retention_secs`.
 /// `Incomplete` (a gap above the held head) is `Unchanged`: no alert and no
@@ -3098,25 +3129,11 @@ pub fn audit_peer_history_at(
     };
 
     // The reported head is judged before an incomplete view returns: it does
-    // not depend on the stored chain, and a peer reporting a shorter or
-    // different head must still alert when our chain has a gap above the held
-    // head.
-    if let (Some(h), Some(r)) = (held, reported) {
-        if r.len < h.len {
-            return HistoryAudit::Tampered { seq: r.len, kind: "truncated" };
-        }
-        if h.len > 0 && r.len == h.len && r.hash != h.hash {
-            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
-        }
-    }
-
+    // not depend on the stored chain, and a peer reporting a different head
+    // must still alert when our chain has a gap above the held head.
     if let Some(r) = reported {
-        if r.len > 0 {
-            if let Some(l) = find_by_seq(r.len - 1) {
-                if l.hash != r.hash {
-                    return HistoryAudit::Tampered { seq: r.len - 1, kind: "rewritten" };
-                }
-            }
+        if let Some(seq) = reported_head_contradicts(held, r, |seq| find_by_seq(seq).map(|l| l.hash)) {
+            return HistoryAudit::Tampered { seq, kind: "rewritten" };
         }
     }
 
@@ -9364,11 +9381,16 @@ mod tests {
         let adv = b.audit_and_record_peer_history(&a_dev, Some(head3), 200).unwrap();
         assert_eq!(adv, HistoryAudit::Advanced(head3));
 
-        // 1. Peer reports truncated head (len=2 < held len=3).
+        // 1. A shorter head on the chain held here is a report built before
+        // the newer entries: lagging, not evidence (`reported_head_contradicts`).
         let head2 = Head { len: 2, hash: links[1].hash };
-        let trunc = b.audit_and_record_peer_history(&a_dev, Some(head2), 210).unwrap();
-        assert_eq!(trunc, HistoryAudit::Tampered { seq: 2, kind: "truncated" });
-        assert_eq!(b.local_state().tamper_alerts[&device_id(&a_dev)].kind, "truncated");
+        let lag = b.audit_and_record_peer_history(&a_dev, Some(head2), 210).unwrap();
+        assert_eq!(lag, HistoryAudit::Unchanged);
+        assert!(b.local_state().tamper_alerts.is_empty());
+        // A shorter head off the chain held here is: no honest device built it.
+        let off_chain = Head { len: 2, hash: [0x66; 32] };
+        let rew = b.audit_and_record_peer_history(&a_dev, Some(off_chain), 215).unwrap();
+        assert_eq!(rew, HistoryAudit::Tampered { seq: 1, kind: "rewritten" });
 
         // 2. Peer reports rewritten head at same length with different hash.
         let fake_head = Head { len: 3, hash: [0x55; 32] };
@@ -9596,6 +9618,66 @@ mod tests {
         );
     }
 
+    /// The 2027-01-01 false alarm: a peer's newest entry reached this device
+    /// relayed by a third device, a later exchange with the peer advanced the
+    /// held head past it, and then a fingerprint the peer built before that
+    /// entry arrived. Its head is shorter than the held one only because it is
+    /// older: no alert. A report off the chain held here still alerts.
+    #[test]
+    fn a_fingerprint_built_before_a_relayed_entry_is_not_a_truncation() {
+        let dir_a = TempDir::new("hist-stale-a");
+        let dir_b = TempDir::new("hist-stale-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for i in 0..3 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec())
+                .unwrap();
+        }
+        for (_, s) in a.store().iter() {
+            b.insert_signed(s).unwrap();
+        }
+        let held3 = chain::head(&a.store().history(&a_dev)).unwrap();
+        assert_eq!(b.audit_and_record_peer_history(&a_dev, Some(held3), 200).unwrap(), HistoryAudit::Advanced(held3));
+
+        // The peer builds a fingerprint (head 3), then serves a command.
+        let stale = make_fingerprint_msg(a.store(), Some(&a_dev), GossipPeerScope::OwnerEnrolled, 201);
+        assert!(matches!(stale, GossipMsg::Fingerprint { history_head: Some(h), .. } if h == held3));
+        let seq3 = a
+            .append_history(&a_dev, 202, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec())
+            .unwrap()
+            .unwrap();
+        // The new entry reaches this device relayed, and a message from the
+        // peer that carries no head moves the held head past it.
+        b.insert_signed(a.store().get(&seq3).unwrap()).unwrap();
+        let held4 = chain::head(&b.store().history(&a_dev)).unwrap();
+        assert_eq!(held4.len, 4);
+        assert_eq!(b.audit_and_record_peer_history(&a_dev, None, 203).unwrap(), HistoryAudit::Advanced(held4));
+
+        // The older fingerprint arrives now.
+        let (_, audit) = b
+            .apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, stale, 204)
+            .unwrap();
+        assert_eq!(audit, Some(HistoryAudit::Unchanged), "an older report read as tampering");
+        assert!(b.local_state().tamper_alerts.is_empty(), "{:?}", b.local_state().tamper_alerts);
+        assert_eq!(b.local_state().held_heads[&device_id(&a_dev)].to_head(), Some(held4), "the held head moved back");
+    }
+
+    /// One decision, one function: a reported head is judged only in
+    /// `reported_head_contradicts`. A second comparison of a reported head
+    /// against the held one (the rule that raised the false alarm) fails here.
+    #[test]
+    fn a_reported_head_is_judged_in_one_place() {
+        let src = include_str!("access_store.rs");
+        let src = &src[..src.find(concat!("// ---- Tests ", "---")).expect("tests marker")];
+        let callers = src.matches(concat!("reported_head_", "contradicts(")).count();
+        assert_eq!(callers, 2, "the definition and its one caller");
+        for needle in [concat!("r.len < ", "h.len"), concat!("reported.len < ", "h.len"), concat!("r.len == ", "h.len")] {
+            assert!(!src.contains(needle), "a second judgement of a reported head: {needle}");
+        }
+    }
+
     #[test]
     fn a_gap_above_the_held_head_still_checks_the_reported_head() {
         let dir = TempDir::new("hist-gap-reported");
@@ -9627,8 +9709,21 @@ mod tests {
                 500,
                 HISTORY_RETENTION_SECS,
             ),
-            HistoryAudit::Tampered { seq: 1, kind: "truncated" },
-            "a reported shorter head alerts even with a gap above the held head"
+            HistoryAudit::Unchanged,
+            "a reported shorter head on the held chain is lagging, gap or not"
+        );
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 1, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 0, kind: "rewritten" },
+            "a reported shorter head off the held chain alerts even with a gap above the held head"
         );
         assert_eq!(
             audit_peer_history_at(
