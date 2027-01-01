@@ -51,6 +51,16 @@ export struct Fact {
     value: string,
 }
 
+// A named service, as the CLI lists it: the name to open it by and the
+// CLI's words for where it is and who may use it.
+export struct ServiceLine {
+    name: string,
+    said: string,
+    port: int,
+    mine: bool,
+    usable: bool,
+}
+
 // "studio can use this Mac for: files, folders · no end set".
 export struct PlainRow {
     subj: string,
@@ -419,6 +429,101 @@ component DeviceRow inherits Rectangle {
 }
 
 // A label and its value, in two columns.
+// One named service: its name, the CLI's words, and what can be done from
+// here (open it; on this device rename or stop sharing; a port found here,
+// share it under the suggested name with one click).
+component ServiceRowView inherits VerticalLayout {
+    in property <ServiceLine> svc;
+    // A port found listening here, not shared yet.
+    in property <bool> found;
+    in property <bool> renaming;
+    callback open();
+    callback share();
+    callback rename-start();
+    callback rename(string);
+    callback rename-cancel();
+    callback stop();
+    padding-top: Space.s4;
+    padding-bottom: Space.s4;
+    if !root.renaming: HorizontalLayout {
+        spacing: Space.s12;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.svc.name + ", " + root.svc.said;
+        Text {
+            text: root.svc.name;
+            font-size: TypeSize.body;
+            font-family: Words.mono;
+            color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            text: root.svc.said;
+            font-size: TypeSize.body;
+            color: Theme.sub;
+            horizontal-stretch: 1;
+            overflow: elide;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.found: Button {
+            text: "Share";
+            spoken: "Share port " + root.svc.port + " as " + root.svc.name + " with all your devices";
+            clicked => {
+                root.share();
+            }
+        }
+        if !root.found && root.svc.usable: Button {
+            kind: ButtonKind.quiet;
+            text: "Open";
+            spoken: "Open " + root.svc.name + " in the browser";
+            clicked => {
+                root.open();
+            }
+        }
+        if !root.found && root.svc.mine: Button {
+            kind: ButtonKind.quiet;
+            text: "Rename";
+            spoken: "Rename " + root.svc.name;
+            clicked => {
+                root.rename-start();
+            }
+        }
+        if !root.found && root.svc.mine: Button {
+            kind: ButtonKind.quiet;
+            text: "Stop sharing";
+            spoken: "Stop sharing " + root.svc.name;
+            clicked => {
+                root.stop();
+            }
+        }
+    }
+    if root.renaming: HorizontalLayout {
+        spacing: Space.s8;
+        field := TextField {
+            text: root.svc.name;
+            spoken: "New name for " + root.svc.name + ", Enter renames it";
+            accepted(t) => {
+                root.rename(t);
+            }
+        }
+        Button {
+            text: "Rename";
+            spoken: "Rename " + root.svc.name + " to " + field.text;
+            clicked => {
+                root.rename(field.text);
+            }
+        }
+        Button {
+            kind: ButtonKind.quiet;
+            text: "Cancel";
+            clicked => {
+                root.rename-cancel();
+            }
+        }
+    }
+}
+
 component FactLine inherits HorizontalLayout {
     in property <Fact> fact;
     in property <length> label-width: 120px;
@@ -1483,6 +1588,19 @@ export component AppWindow inherits Window {
     // At a glance (Route, Latency, Last seen) and the addresses to copy.
     in property <[Fact]> device-glance;
     in property <[Fact]> device-addrs;
+    // Named services: on a device's page, on this device's page, and the
+    // ports found listening here that could be shared.
+    in property <[ServiceLine]> device-services;
+    in property <[ServiceLine]> here-services;
+    in property <[ServiceLine]> here-found;
+    // The port whose share is being renamed in place, or -1.
+    in-out property <int> renaming-port: -1;
+    in-out property <string> share-port-text;
+    callback open-service(string);
+    callback share-found(int, string);
+    callback share-port(string);
+    callback rename-service(int, string);
+    callback stop-service(int);
     in-out property <bool> addrs-open;
     // The device says it is locked down; turning it off waits for approval.
     in property <bool> device-lock;
@@ -3448,6 +3566,62 @@ export component AppWindow inherits Window {
                                     }
                                     Rule { }
                                 }
+                                SectionLabel {
+                                    text: "SERVICES";
+                                    spoken: "Services shared from here, " + root.here-services.length;
+                                }
+                                for sv in root.here-services: ServiceRowView {
+                                    svc: sv;
+                                    renaming: root.renaming-port == sv.port;
+                                    open => {
+                                        root.open-service(sv.name);
+                                    }
+                                    rename-start => {
+                                        root.renaming-port = sv.port;
+                                    }
+                                    rename(t) => {
+                                        root.renaming-port = -1;
+                                        root.rename-service(sv.port, t);
+                                    }
+                                    rename-cancel => {
+                                        root.renaming-port = -1;
+                                    }
+                                    stop => {
+                                        root.stop-service(sv.port);
+                                    }
+                                }
+                                if root.here-found.length > 0: Text {
+                                    text: root.here-found.length == 1 ? "Found 1 thing you could share" : "Found " + root.here-found.length + " things you could share";
+                                    font-size: TypeSize.body;
+                                    color: Theme.sub;
+                                }
+                                for sv in root.here-found: ServiceRowView {
+                                    svc: sv;
+                                    found: true;
+                                    share => {
+                                        root.share-found(sv.port, sv.name);
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-top: Space.s4;
+                                    spacing: Space.s8;
+                                    TextField {
+                                        text <=> root.share-port-text;
+                                        placeholder: "Share a port, e.g. 8096";
+                                        spoken: "Port to share with all your devices; Enter shares it under the suggested name";
+                                        accepted(t) => {
+                                            root.share-port(t);
+                                        }
+                                    }
+                                    Button {
+                                        text: "Share";
+                                        enabled: root.share-port-text != "";
+                                        spoken: "Share port " + root.share-port-text + " with all your devices";
+                                        clicked => {
+                                            root.share-port(root.share-port-text);
+                                        }
+                                    }
+                                }
                                 if root.here-recent.length > 0: SectionLabel {
                                     text: "RECENT HERE";
                                     spoken: "Recent here";
@@ -4004,6 +4178,16 @@ export component AppWindow inherits Window {
                                                 fact: f;
                                             }
                                         }
+                                    }
+                                }
+                                if root.device-services.length > 0: SectionLabel {
+                                    text: "SERVICES";
+                                    spoken: "Services, " + root.device-services.length;
+                                }
+                                for sv in root.device-services: ServiceRowView {
+                                    svc: sv;
+                                    open => {
+                                        root.open-service(sv.name);
                                     }
                                 }
                                 if root.device-recent.length > 0: SectionLabel {

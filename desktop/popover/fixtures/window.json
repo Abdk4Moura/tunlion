@@ -52,6 +52,7 @@
     },
     {
      "name": "nas",
+     "key": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
      "tier": "FLEET",
      "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
@@ -481,6 +482,11 @@
     "inUse": "studio"
    }
   },
+  "services": [
+   {"name": "jellyfin", "service": "jellyfin", "device": "work-macbook-pro", "device_key": "1111111111111111111111111111111111111111111111111111111111111111", "port": 8096, "mine": true, "who": ["all your devices"], "usable": true, "said": "port 8096, for all your devices"},
+   {"name": "photos", "service": "photos", "device": "nas", "device_key": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e", "port": 2283, "mine": false, "who": [], "usable": true, "said": "on nas, port 2283"},
+   {"name": "grafana.nas", "service": "grafana", "device": "nas", "device_key": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e", "port": 3000, "mine": false, "who": [], "usable": false, "said": "on nas, not shared with this device"}
+  ],
   "recent": [
    {
     "direction": "in",
@@ -516,6 +522,7 @@
    }
   ]
  },
+ "expose": {"found": [{"port": 3000, "name": "grafana"}, {"port": 8123, "name": "home-assistant"}]},
  "settings": [
   {
    "choices": [],
