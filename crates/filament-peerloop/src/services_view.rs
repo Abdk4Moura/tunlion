@@ -58,7 +58,7 @@ pub const EVERY_MEMBER: &str = "all your devices";
 pub fn rows(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<DeviceKey, String>, clock_now: u64) -> Vec<ServiceRow> {
     let zone = zone(store, local, me, names, clock_now);
     let by_v6: BTreeMap<std::net::Ipv6Addr, DeviceKey> =
-        names.keys().chain(std::iter::once(me)).map(|k| (filament_overlay::addr_from_pubkey(k), *k)).collect();
+        names.keys().chain(std::iter::once(me)).map(|k| (zone_id(k), *k)).collect();
     let may = |dev: &DeviceKey, port: u16| -> bool {
         if dev == me {
             return true;
@@ -113,20 +113,32 @@ pub fn implied_port(asked: u16, svc: &Svc) -> u16 {
 
 /// The names zone a process without the daemon's resolves by: the devices
 /// `names` gives (this one included) and the live services in `store`, under
-/// the mesh label. The same `Zone` and the same services the daemon serves.
+/// the mesh label. The same `Zone` rule and the same services the daemon
+/// serves; its entries carry an identity (`zone_id`), not the overlay address,
+/// so a caller compares against `Zone::own`, never a derived address.
 pub fn zone(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<DeviceKey, String>, clock_now: u64) -> Zone {
     let services = crate::access_gate::services_in(store, local, me, clock_now);
     let own_name = names.get(me).cloned().unwrap_or_default();
     let entries: Vec<Entry> = names
         .iter()
         .filter(|(k, _)| *k != me)
-        .map(|(k, n)| Entry { name: n.clone(), v6: filament_overlay::addr_from_pubkey(k), v4: None })
+        .map(|(k, n)| Entry { name: n.clone(), v6: zone_id(k), v4: None })
         .collect();
     let label = access_store::mesh_label_of(store);
     Zone::new(label.as_deref(), entries, &Default::default())
         .with_local_name(access_store::current_mesh_name(store, clock_now).as_deref())
-        .with_own(Some(Entry { name: own_name, v6: filament_overlay::addr_from_pubkey(me), v4: None }))
-        .with_services(services.iter().map(|(d, n, p)| Svc { name: n.clone(), device: filament_overlay::addr_from_pubkey(d), port: *p }))
+        .with_own(Some(Entry { name: own_name, v6: zone_id(me), v4: None }))
+        .with_services(services.iter().map(|(d, n, p)| Svc { name: n.clone(), device: zone_id(d), port: *p }))
+}
+
+/// A device's identity in a zone built here: its key's first 16 bytes. The
+/// zone keys devices and services by an address; these rows name no
+/// address, so any one-to-one map of keys serves, and this one needs no
+/// overlay library (the reduced sectors build this module too).
+fn zone_id(key: &DeviceKey) -> std::net::Ipv6Addr {
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&key[..16]);
+    std::net::Ipv6Addr::from(o)
 }
 
 /// Who holds a live connect grant on this device's service `name`, in words.
