@@ -139,10 +139,14 @@ pub struct State {
     now: u64,
     /// A poll's read is running: the next tick skips rather than pile up.
     loading: bool,
-    /// Reads are numbered when they start; one that ends after a newer one
-    /// was applied is dropped, so a slow poll never undoes a change.
+    /// Reads are numbered when they start. Each part of a read (the name,
+    /// the devices, the Fleet...) is applied unless a read that started
+    /// after it already answered that part: a slow poll never undoes a
+    /// change, and a read that ends after a newer one still gives what the
+    /// newer one did not ask for (the first read's name and Fleet, when a
+    /// focus read overtook it, left the window nameless for good).
     issued: u64,
-    applied: u64,
+    applied: Applied,
     /// The last devices read failed: (why, when the shown data was read).
     read_failed: Option<String>,
     read_at: u64,
@@ -309,7 +313,7 @@ impl State {
             now,
             loading: false,
             issued: 0,
-            applied: 0,
+            applied: Applied::default(),
             read_failed: None,
             read_at: now,
             undo: None,
@@ -334,14 +338,22 @@ impl State {
         self.issued
     }
 
-    /// Whether the read numbered `generation` may be applied: not when a
-    /// read that started after it already was.
-    fn fresh(&mut self, generation: u64) -> bool {
-        if generation < self.applied {
+    /// Whether `part` of the read numbered `generation` may be applied:
+    /// not when a read that started after it already answered that part.
+    /// Yes marks the part answered by this read.
+    fn fresh(&mut self, part: Part, generation: u64) -> bool {
+        let newest = self.applied.of(part);
+        if generation < *newest {
             return false;
         }
-        self.applied = generation;
+        *newest = generation;
         true
+    }
+
+    /// No read that started after `generation` answered `part` (a failed
+    /// part says so only then). Marks nothing.
+    fn newest(&mut self, part: Part, generation: u64) -> bool {
+        generation >= *self.applied.of(part)
     }
 
     fn device(&self, name: &str) -> Option<&wm::Device> {
@@ -1116,6 +1128,50 @@ fn open_act(c: &Ctx, key: &str) {
     }
 }
 
+/// The parts of a read, each applied on its own ([`State::fresh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Me,
+    Devices,
+    Requests,
+    Status,
+    Settings,
+    Fleet,
+    View,
+    Grants,
+    Access,
+}
+
+/// Per part, the number of the newest read that answered it.
+#[derive(Debug, Default)]
+struct Applied {
+    me: u64,
+    devices: u64,
+    requests: u64,
+    status: u64,
+    settings: u64,
+    fleet: u64,
+    view: u64,
+    grants: u64,
+    access: u64,
+}
+
+impl Applied {
+    fn of(&mut self, part: Part) -> &mut u64 {
+        match part {
+            Part::Me => &mut self.me,
+            Part::Devices => &mut self.devices,
+            Part::Requests => &mut self.requests,
+            Part::Status => &mut self.status,
+            Part::Settings => &mut self.settings,
+            Part::Fleet => &mut self.fleet,
+            Part::View => &mut self.view,
+            Part::Grants => &mut self.grants,
+            Part::Access => &mut self.access,
+        }
+    }
+}
+
 /// One read of what the window shows (None: that verb did not answer).
 struct Read {
     me: Option<String>,
@@ -1185,16 +1241,15 @@ fn read(w: Want) -> Read {
 
 fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     let mut s = st.borrow_mut();
-    if !s.fresh(generation) {
-        return;
-    }
     let first = s.report.is_none();
     let mut changed = false;
     s.now = common::now_secs();
-    if let Some(me) = r.me {
+    if let Some(me) = r.me.filter(|_| s.fresh(Part::Me, generation)) {
         s.me = me;
     }
     match r.devices {
+        Some(_) if !s.fresh(Part::Devices, generation) => {}
+        None if !s.newest(Part::Devices, generation) => {}
         Some(v) => {
             s.devices = wm::devices(&v);
             s.invitations = v.pointer("/data/invitations").cloned().unwrap_or(Value::Null);
@@ -1208,11 +1263,13 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
         }
         None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
     }
-    if let Some(v) = r.status {
+    if let Some(v) = r.status.filter(|_| s.fresh(Part::Status, generation)) {
         s.running = wm::running(&v);
         s.status = v;
     }
     match r.requests {
+        Some(_) if !s.fresh(Part::Requests, generation) => {}
+        None if !s.newest(Part::Requests, generation) => {}
         Some(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
@@ -1249,24 +1306,22 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             }
         }
     }
-    if let Some(v) = r.settings {
+    if let Some(v) = r.settings.filter(|_| s.fresh(Part::Settings, generation)) {
         s.settings = wm::settings(&v);
     }
-    if r.owner.is_some() {
+    if let Some(owner) = r.owner.filter(|_| s.fresh(Part::Fleet, generation)) {
         s.keys = r.keys.clone();
-    }
-    if let Some(owner) = r.owner {
         let here = s.here.clone();
         s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
         s.leave_fleet_page();
     }
-    if let Some((n, v)) = r.view {
+    if let Some((n, v)) = r.view.filter(|_| s.fresh(Part::View, generation)) {
         s.view = v.map(|v| (n, v));
     }
-    if let Some(g) = r.grants {
+    if let Some(g) = r.grants.filter(|_| s.fresh(Part::Grants, generation)) {
         s.grants = g.as_ref().and_then(common::grants::parse);
     }
-    if let Some(reads) = r.access {
+    if let Some(reads) = r.access.filter(|_| s.fresh(Part::Access, generation)) {
         access_ui::apply(&mut s, reads);
     }
     // A read that moved a card holds presses briefly, so a click aimed at
@@ -3500,6 +3555,24 @@ pub const STATES: &[(&str, bool)] = &[
 /// A headless render of the window from this device's own tunlion, read
 /// now, on `route` (`this`, `device=NAME`, ...); `open` lists folds to show
 /// open (`off`, `temp`, `addrs`, `group`). Review only (`--live`).
+/// The integration tests' window as [`run`] starts it, wired and read
+/// nothing yet (the name not known), on This Mac.
+#[cfg(feature = "renders")]
+pub fn unread(ui: &AppWindow) -> Rc<RefCell<State>> {
+    let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
+    st.borrow_mut().sel = "this".into();
+    wire(ui, &st);
+    render(ui, &st.borrow());
+    st
+}
+
+/// Start one of the window's reads as the live window does: with the name
+/// (`me`) and the Fleet (`fleet`) or without, as a focus or a poll reads.
+#[cfg(feature = "renders")]
+pub fn start_read(ui: &AppWindow, st: &Rc<RefCell<State>>, me: bool, fleet: bool) {
+    Ctx { ui: ui.as_weak(), st: st.clone() }.load(me, false, fleet);
+}
+
 pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<State>>, String> {
     let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
     let (sel, _) = route(route_to);
@@ -4090,14 +4163,17 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
+    fn a_read_that_ends_after_a_newer_one_gives_only_what_the_newer_did_not() {
         let mut s = State::new("me".into(), 0);
         let poll = s.begin();
         let after_change = s.begin();
-        assert!(s.fresh(after_change));
-        assert!(!s.fresh(poll), "the older poll would undo the change");
+        assert!(s.fresh(Part::Devices, after_change));
+        assert!(!s.fresh(Part::Devices, poll), "the older poll would undo the change");
+        // The newer read did not ask for the name: the older one still gives it.
+        assert!(s.fresh(Part::Me, poll));
+        assert!(!s.newest(Part::Devices, poll) && s.newest(Part::Fleet, poll));
         let (a, b) = (s.begin(), s.begin());
-        assert!(s.fresh(a) && s.fresh(b));
+        assert!(s.fresh(Part::Devices, a) && s.fresh(Part::Devices, b));
     }
 
     #[test]
