@@ -1568,42 +1568,47 @@ mod e2e {
         cmd.args(r.opts()).args(["-tt", "-p", &r.port.to_string(), "127.0.0.1", "stty size; read x; stty size; exit 5"]);
         let mut child = spawn_on_tty(&mut cmd, &slave);
         drop(slave);
-        let reader = Screen { file: std::fs::File::from(master.try_clone().unwrap()), seen: String::new() };
-        let mut writer = std::fs::File::from(master.try_clone().unwrap());
-        let reader = tokio::time::timeout(BOUND, tokio::task::spawn_blocking(move || reader.until("30 100")))
-            .await
-            .expect("the size the client has")
-            .unwrap();
+        let pid = child.id() as i32;
+        // The client's screen, read on a thread of its own (never joined: a
+        // terminal that stops talking fails the test, it cannot hang it).
+        let mut file = std::fs::File::from(master.try_clone().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = file.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut seen = String::new();
+        let mut until = async |needle: &str, seen: &mut String| {
+            while !seen.contains(needle) {
+                match tokio::time::timeout(BOUND, rx.recv()).await {
+                    Ok(Some(b)) => seen.push_str(&String::from_utf8_lossy(&b)),
+                    _ => {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                        panic!("the terminal never showed {needle:?}: {seen:?}");
+                    }
+                }
+            }
+        };
+        until("30 100", &mut seen).await;
         set_size(&master, 120, 40);
         {
             use std::io::Write;
-            writer.write_all(b"\n").unwrap();
+            std::fs::File::from(master.try_clone().unwrap()).write_all(b"\n").unwrap();
         }
-        let reader = tokio::time::timeout(BOUND, tokio::task::spawn_blocking(move || reader.until("40 120")))
+        until("40 120", &mut seen).await;
+        let status = tokio::time::timeout(BOUND, tokio::task::spawn_blocking(move || child.wait()))
             .await
-            .expect("the size after the resize")
+            .unwrap_or_else(|_| {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("the client never exited: {seen:?}")
+            })
+            .unwrap()
             .unwrap();
-        let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().unwrap();
-        assert_eq!(status.code(), Some(5), "{}", reader.seen);
-    }
-
-    /// What a terminal has shown, read until it shows `needle`.
-    struct Screen {
-        file: std::fs::File,
-        seen: String,
-    }
-
-    impl Screen {
-        fn until(mut self, needle: &str) -> Screen {
-            use std::io::Read;
-            let mut buf = [0u8; 1024];
-            while !self.seen.contains(needle) {
-                match self.file.read(&mut buf) {
-                    Ok(0) | Err(_) => panic!("the terminal ended before {needle:?}: {}", self.seen),
-                    Ok(n) => self.seen.push_str(&String::from_utf8_lossy(&buf[..n])),
-                }
-            }
-            self
-        }
+        assert_eq!(status.code(), Some(5), "{seen}");
     }
 }
