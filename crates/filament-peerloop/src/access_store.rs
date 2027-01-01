@@ -7952,6 +7952,50 @@ mod tests {
         }
     }
 
+    /// No consumer admits on `Unknown`: whether to refuse or end is asked as
+    /// `refuses()` (or `standing_end`, or "is it `Admitted`"), and
+    /// `PeerStanding::Cut` is named only where the refusal is already
+    /// decided and the words are chosen (what a peer, joiner or terminal is
+    /// told). A new `== PeerStanding::Cut` elsewhere is a decision that lets
+    /// an unread store through; it fails here. The live shell did: it ended
+    /// only on `Cut` while every other consumer refused on `Unknown`.
+    #[test]
+    fn no_consumer_admits_on_an_unread_store() {
+        let allowed: &[(&str, usize, &str)] = &[
+            ("crates/filament-peerloop/src/conn.rs", 5, "cut_link picks a cut key and its words; peer_standing_with aggregates"),
+            ("crates/filament-peerloop/src/recv/dispatch/phases/store_done.rs", 1, "the Cut branch after the Unknown branch"),
+            ("crates/filament-peerloop/src/recv/enrollment.rs", 1, "enroll_refusal's words"),
+            ("crates/filament-peerloop/src/liveness.rs", 1, "standing_end: Cut ends as revoked"),
+            ("cli/src/l2/pty_session.rs", 1, "the terminal line after standing_end ended the shell"),
+        ];
+        let needle = ["PeerStanding", "::Cut"].concat();
+        let mut found = Vec::new();
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "desktop"]) {
+            if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel == "crates/filament-peerloop/src/access_store.rs" {
+                continue;
+            }
+            let code = tunlion_source_scan::production(&text);
+            // A lookup compared straight to `Cut` is a decision that admits
+            // `Unknown`; only cut_link's choice of which key to name does it.
+            if rel != "crates/filament-peerloop/src/conn.rs" {
+                for line in code.lines() {
+                    assert!(
+                        !(line.contains(".peer_standing(") && line.contains(&needle)),
+                        "{rel}: decides on a standing lookup == Cut, which keeps a peer on an unread store: {line}"
+                    );
+                }
+            }
+            let n = code.matches(&needle).count();
+            if n > 0 {
+                found.push((rel, n));
+            }
+        }
+        found.sort();
+        let mut want: Vec<(String, usize)> = allowed.iter().map(|(f, n, _)| (f.to_string(), *n)).collect();
+        want.sort();
+        assert_eq!(found, want, "a consumer decides on PeerStanding::Cut: refuse on refuses() so an unread store is refused too");
+    }
+
     /// The cut snapshot has one publisher: `SharedAccessStore::publish_read`
     /// for a store that was read, `publish_unreadable` for one that was not,
     /// `publish_no_store` for none. No production code outside this file

@@ -1167,6 +1167,68 @@ async fn cutting_a_device_ends_all_its_sessions_and_no_others() {
     assert!(survivor.wait_ended(Duration::from_secs(3)).await);
 }
 
+/// A live shell ends when its peer is cut (as revoked) and when this device
+/// could not read its access store just now (fail closed, as busy, in the
+/// words that say so, never "revoked"). Before, a store not read just now
+/// was the one place a live shell was kept: every other consumer refuses on
+/// it. Both ends are told why on the wire.
+#[tokio::test]
+async fn the_session_ticker_ends_a_shell_on_an_unread_store_without_calling_it_revoked() {
+    let _cfg = crate::tests::scratch_config_dir("h1-ticker-unknown");
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let unread = filament_peerloop::access_store::SharedAccessStore::new();
+    unread.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::FailClosed);
+    let cut = filament_peerloop::access_store::SharedAccessStore::new();
+    cut.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Active(std::iter::once([5u8; 32]).collect()));
+    let sessions = PtySessions::new();
+    let bound = crate::revoke_recheck_interval() + Duration::from_secs(3);
+    for (id, sid, store, code) in [
+        ("unread\u{1}s", L2_SID_BASE | 97, unread, "busy"),
+        ("cutdev\u{1}s", L2_SID_BASE | 98, cut, "revoked"),
+    ] {
+        let t = CapTransport::new();
+        let guard = PtyGuard::try_acquire().expect("slot");
+        let s = spawn_pty_session(
+            sessions.clone(),
+            id.to_string(),
+            t.clone(),
+            sid,
+            80,
+            24,
+            "xterm-256color",
+            vec!["/bin/cat".to_string()],
+            guard,
+            Some([5u8; 32]),
+            None,
+            Some(store),
+        )
+        .await
+        .expect("spawn");
+        assert!(s.wait_ended(bound).await, "{id}: the live shell was kept");
+        let mut close = None;
+        for _ in 0..100 {
+            close = t.controls.lock().unwrap().iter().rev().find(|v| v["type"] == "l2-close").cloned();
+            if close.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let close = close.unwrap_or_else(|| panic!("{id}: no close was sent"));
+        assert_eq!(close["code"], code, "{id}: {close}");
+        let said = String::from_utf8_lossy(&t.bytes_for(sid)).to_string();
+        if code == "busy" {
+            let err = close["err"].as_str().unwrap_or_default();
+            assert!(err.contains(filament_peerloop::access_store::STANDING_UNKNOWN), "{id}: {close}");
+            assert!(!err.contains("revoked") && !said.contains("revoked"), "{id} was told it is revoked: {close} {said:?}");
+        }
+    }
+}
+
 /// #927 review S1: the session's own ticker reads the access store's cut set,
 /// so a cut that reaches the store but not the link teardown still ends the
 /// session within one recheck. Control: an uncut session keeps running.

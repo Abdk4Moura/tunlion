@@ -777,7 +777,7 @@ impl RecvLoop<'_> {
 
 /// `peer_key`'s standing in the published cut snapshot. A caller refuses on
 /// `.refuses()` and leaves the words to `Conn::cut_link`, which tells a
-/// revocation only for `PeerStanding::Cut`.
+/// revocation only for a cut standing.
 pub(in crate::recv::dispatch) fn check_peer_cut(
     access_cache: &crate::access_store::SharedAccessStore,
     peer_key: &[u8; 32],
