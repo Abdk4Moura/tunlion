@@ -6078,3 +6078,62 @@ fn a_request_is_judged_on_the_record_of_its_key_when_two_share_a_label() {
     assert_eq!(crate::request_bar_in(&arr, "box", Some(&new), now), None, "the replacement is not the revoked record");
     assert!(crate::request_bar_in(&arr, "box", Some(&old), now).is_some(), "the old device is still revoked");
 }
+
+/// This device's name is the owner-signed one, and a store that does not
+/// answer never turns it into another name (review of fix/device-rename):
+/// the `name` setting is kept in step with the last signed name read, so
+/// the cheap read (`display_name`, no store opened) and `set name` both say
+/// the signed name, and with the store silent `set name NEW` changes nothing
+/// instead of writing a setting nobody else would see.
+#[test]
+fn this_devices_name_is_the_signed_one_and_a_silent_store_keeps_it() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let scratch = scratch_config_dir("own-name");
+    let dir = scratch.dir.clone();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: Some("macs-macbook-pro".into()) },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    // The 2027-01-01 state: the setting says one name, the owner signed another.
+    crate::config_set("name", "mac").unwrap();
+    let name = crate::settings::find("name").unwrap();
+    assert_eq!(crate::signed_name_read(&me), crate::SignedName::Named("macs-macbook-pro".into()));
+    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "a signed read keeps the setting in step");
+    assert_eq!(crate::display_name(), "macs-macbook-pro");
+    let (shown, origin) = crate::settings::resolve(name, None);
+    assert_eq!((shown.as_str(), origin.label().as_str()), ("macs-macbook-pro", "owner-signed"));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let unset = format!("{:#}", rt.block_on(crate::settings::run_unset("name", &[])).unwrap_err());
+    assert!(unset.contains("nothing to reset"), "{unset}");
+    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"));
+
+    // The store stops answering (here: its log cannot be read).
+    let log = dir.join("access").join("objects.log");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert_eq!(crate::signed_name_read(&me), crate::SignedName::NoAnswer);
+    assert_eq!(crate::display_name(), "macs-macbook-pro", "a silent store keeps the last signed name");
+    assert_eq!(crate::settings::resolve(name, None).0, "macs-macbook-pro");
+    let said = rt.block_on(crate::settings::set_own_name("other", true, false));
+    let said = format!("{:#}", said.expect("a silent store is not an unnamed device").unwrap_err());
+    assert!(said.contains(crate::settings::NAME_UNKNOWN_NOW), "{said}");
+    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "nothing was written");
+}

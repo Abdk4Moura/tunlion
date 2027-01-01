@@ -8,7 +8,11 @@
 //! - Write: `set name` on one of the owner's devices is the signed rename of
 //!   this device (`settings::set_own_name` -> `freeze_cmd::rename_self`), the
 //!   same run as `devices rename`, and that run keeps the setting in step. The
-//!   setting is otherwise written only by setup, before any name is signed.
+//!   setting is otherwise written only by setup, before any name is signed,
+//!   and by the signed read (`signed_name_read`), so the setting is the last
+//!   signed name known and a silent store never changes the name.
+//! - Cost: `display_name_of` reads the signed name only from what the
+//!   process holds (`signed_name_held`), never opening the store.
 //! - The setting's help says so.
 //!
 //! The model side (a rename on one device is what a second device lists) is
@@ -29,7 +33,9 @@ fn the_cli_names_this_device_in_one_place() {
     let main = production(&workspace_read("cli/src/main.rs"));
     let body = body_of(&main, "pub(crate) fn display_name_of(", "}");
     assert!(body.contains("device_name::my_name("), "display_name_of must name this device with device_name::my_name");
-    assert!(body.contains("signed_name_of"), "display_name_of must read the owner-signed name");
+    assert!(body.contains("signed_name_held"), "display_name_of must read the owner-signed name");
+    let held = body_of(&main, "fn signed_name_held(", "}");
+    assert!(held.contains("held_active_now(") && !held.contains("given_names_here") && !held.contains("access_book::read"), "the cheap read never opens the store: {held}");
     let mut makers = Vec::new();
     for (rel, text) in cli_production() {
         for (i, l) in text.lines().enumerate() {
@@ -72,7 +78,11 @@ fn a_name_change_on_an_owners_device_is_the_signed_rename() {
     }
     writers.sort();
     let files: Vec<&str> = writers.iter().map(|w| w.split(':').next().unwrap()).collect();
-    assert_eq!(files, ["cli/src/freeze_cmd.rs", "cli/src/owner_proof.rs"], "the name setting's writers: {writers:?}");
+    // Setup (before any name is signed), the signed rename of this device,
+    // and the signed read that keeps the setting in step (`signed_name_read`).
+    assert_eq!(files, ["cli/src/freeze_cmd.rs", "cli/src/main.rs", "cli/src/owner_proof.rs"], "the name setting's writers: {writers:?}");
+    let main = production(&workspace_read("cli/src/main.rs"));
+    assert!(body_of(&main, "pub(crate) fn signed_name_read(", "}").contains("config_set(\"name\""), "the signed read keeps the setting in step");
 }
 
 #[test]
@@ -82,7 +92,7 @@ fn the_name_setting_says_what_happens() {
         .lines()
         .find(|l| l.contains("pub(crate) const NAME_HELP"))
         .expect("NAME_HELP");
-    for needed in ["other devices list it by", "signed rename", "owner proof", "devices rename", "this host's name"] {
+    for needed in ["other devices list it by", "signed rename", "owner proof", "devices rename", "this host's name", "TUNLION_NAME sets it only until the owner names this device"] {
         assert!(help.contains(needed), "NAME_HELP must say {needed:?}: {help}");
     }
     assert!(!help.contains('\u{2014}'), "no em dash in user text");

@@ -1596,22 +1596,62 @@ pub(crate) fn sign_with_owner_auth_unattended(
     verifier: &OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     let phone_core = crate::phone_ask::core(config_dir);
-    let phone = crate::phone_ask::offer(
-        &*phone_core,
+    match unattended_way(config_dir, &*phone_core, ps, self_dev, &object, allow_touchid, verifier) {
+        UnattendedWay::Phone(payload) => {
+            phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, &payload)
+        }
+        UnattendedWay::TouchId => sign_object_named(config_dir, object, verifier)
+            .map(|signed| (signed, None))
+            .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}"))),
+        UnattendedWay::None => Err(err(ExitKind::Denied, OWNER_UNLOCK_NEEDED)),
+    }
+}
+
+/// The owner proof an unattended run can get here, in the order it is tried.
+pub(crate) enum UnattendedWay {
+    /// The owner's phone can answer this ask.
+    Phone(tunlion_objects::AskPayload),
+    /// This device holds a Touch ID (or Windows Hello, OS password) owner key.
+    TouchId,
+    /// Neither: nothing held in a file and no phrase is ever offered here.
+    None,
+}
+
+/// The one reading of what an unattended owner unlock can use for `object`:
+/// the signer above, and a caller that queues instead when there is nothing
+/// ([`unattended_unlock_reachable`]), both ask here.
+pub(crate) fn unattended_way(
+    config_dir: &Path,
+    phone_core: &dyn crate::phone_ask::AskCore,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: &Object,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+) -> UnattendedWay {
+    if let Some(payload) = crate::phone_ask::offer(
+        phone_core,
         tunlion_objects::AskPayload::Object(Box::new(object.clone())),
         allow_touchid,
         crate::phone_ask::served_marked(),
         now_utc_secs(),
-    );
-    if let Some(payload) = &phone {
-        return phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, payload);
+    ) {
+        return UnattendedWay::Phone(payload);
     }
     if allow_touchid && offered_touchid_key(config_dir, ps, self_dev, verifier).is_some() {
-        return sign_object_named(config_dir, object, verifier)
-            .map(|signed| (signed, None))
-            .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}")));
+        return UnattendedWay::TouchId;
     }
-    Err(err(ExitKind::Denied, OWNER_UNLOCK_NEEDED))
+    UnattendedWay::None
+}
+
+/// Whether an unattended owner unlock could sign `object` here (a phone to
+/// ask, or a Touch ID key), read as the signer reads it.
+pub(crate) fn unattended_unlock_reachable(config_dir: &Path, ps: &PersistentAccessStore, self_dev: &DeviceKey, object: &Object) -> bool {
+    let core = crate::phone_ask::core(config_dir);
+    !matches!(
+        unattended_way(config_dir, &*core, ps, Some(self_dev), object, objects_allow_touchid(std::slice::from_ref(object)), &OwnerVerifier::tunlion()),
+        UnattendedWay::None
+    )
 }
 
 /// The line before the phrase prompt when this device holds no owner key:
@@ -5900,6 +5940,32 @@ mod tests {
         let ps = PersistentAccessStore::open(&dir.0).unwrap();
         assert_eq!(ps.store().len(), before, "the file key signed a confirmation");
         assert_eq!(load_pending_entries(&dir.0).unwrap().len(), 1, "the queue changed");
+    }
+
+    /// `devices rename` and `set name` without a terminal and without
+    /// `--yes` (the desktop) take the owner unlock; on a device whose only
+    /// owner key is the rank-1 file, with no phone to ask, there is nothing
+    /// for the unlock to use, so the rename queues for `pending confirm` at
+    /// the terminal and signs nothing: the file key never signs unattended.
+    /// `--yes` queues as every owner action does; a terminal signs.
+    #[test]
+    fn a_rename_without_a_terminal_unlocks_or_queues_never_the_file_key() {
+        use crate::owner_sign::{mode_unlock, unlock_or_queue, Mode};
+        let _cfg = crate::tests::scratch_config_dir("rename-unlock");
+        let dir = TempDir::new("rename-unlock");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let object = filament_peerloop::owner_plan::rename_object(ps.store(), &Default::default(), dev, "mac", now_utc_secs()).unwrap();
+        let reachable = unattended_unlock_reachable(&dir.0, &ps, &dev, &object);
+        assert!(!reachable, "no phone and no Touch ID key here, only the file key");
+        let auth = OwnerAuthArgs::default();
+        let rename = |can_prompt: bool, yes: bool, reachable: bool| unlock_or_queue(mode_unlock(can_prompt, yes, &auth).unwrap(), reachable);
+        assert_eq!(rename(false, false, true), Mode::Unlock, "the desktop asks the phone, then Touch ID");
+        assert_eq!(rename(false, false, reachable), Mode::Queue, "nothing to unlock here: queued, not signed");
+        assert_eq!(rename(true, false, reachable), Mode::Sign, "a person at the terminal signs");
+        for (can_prompt, r) in [(false, true), (false, false), (true, true), (true, false)] {
+            assert_eq!(rename(can_prompt, true, r), Mode::Queue, "--yes never signs (set name --yes and devices rename --yes alike)");
+        }
     }
 
     #[tokio::test]

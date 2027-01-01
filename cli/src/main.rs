@@ -831,9 +831,16 @@ pub(crate) fn display_name() -> String {
 /// signed for it when it is one of the owner's devices (the name every other
 /// device lists it by), else the configured name, else the host's, with the
 /// key's suffix when the mesh could not serve the bare one.
+///
+/// Cheap on every path: the signed name comes from what this process already
+/// holds (the daemon's view, the store it already opened, the daemon's own
+/// store), never from opening the store, which a fresh command would pay for
+/// (70-90 ms). Otherwise the configured name stands, and it is the last signed
+/// name this device read ([`signed_name_read`] keeps the setting in step), so
+/// a store that cannot answer now never turns this device into another name.
 pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
     let configured = std::env::var("TUNLION_NAME").ok().or_else(|| config_get("name"));
-    let signed = key.and_then(signed_name_of);
+    let signed = key.and_then(signed_name_held);
     filament_peerloop::device_name::my_name(
         signed.as_deref(),
         configured.as_deref(),
@@ -842,15 +849,63 @@ pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
     )
 }
 
-/// The name the owner signed for the device `key` (its `Enrol`, or the newest
-/// `Rename`), when the owner has named it: the name other devices list it by.
-pub(crate) fn signed_name_of(key: &[u8; 32]) -> Option<String> {
-    crate::device_names::given_names_here().remove(key)
+/// What a read of the owner-signed name of a device came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SignedName {
+    /// The owner named it (its `Enrol`, or the newest `Rename`).
+    Named(String),
+    /// The store answered: the owner has not named it (or there is no store).
+    Unnamed,
+    /// The store is there but did not answer (busy, unreadable): nothing is
+    /// known, which is not "unnamed".
+    NoAnswer,
 }
 
-/// [`signed_name_of`] this device, with no key made to find out.
-pub(crate) fn own_signed_name() -> Option<String> {
-    crate::overlay::existing_pubkey_bytes().as_ref().and_then(signed_name_of)
+/// The signed name of the device `key` from what this process already holds,
+/// never opening the store. None: nothing held names it.
+fn signed_name_held(key: &[u8; 32]) -> Option<String> {
+    if let Some(v) = crate::daemon_view::get().filter(|v| v.me == *key) {
+        return v.given_names.get(key).cloned();
+    }
+    let me = crate::overlay::existing_pubkey_bytes();
+    crate::access_book::held_active_now(|ps| {
+        filament_peerloop::access_store::owner_given_names(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs()).remove(key)
+    })
+    .flatten()
+}
+
+/// The owner-signed name of the device `key`, read from the store (opened if
+/// need be): what `set name` shows and decides by. A read that names this
+/// device keeps its `name` setting in step, so the setting is always the last
+/// signed name this device knew ([`display_name_of`]'s fallback).
+pub(crate) fn signed_name_read(key: &[u8; 32]) -> SignedName {
+    let got = match crate::daemon_view::get().filter(|v| v.me == *key) {
+        Some(v) => v.given_names.get(key).cloned().map_or(SignedName::Unnamed, SignedName::Named),
+        None => {
+            let me = crate::overlay::existing_pubkey_bytes();
+            match crate::access_book::answer_active(|ps| {
+                filament_peerloop::access_store::owner_given_names(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs()).remove(key)
+            }) {
+                None => SignedName::NoAnswer,
+                Some(None) => SignedName::Unnamed,
+                Some(Some(n)) => SignedName::Named(n),
+            }
+        }
+    };
+    if let SignedName::Named(n) = &got {
+        if crate::overlay::existing_pubkey_bytes().as_ref() == Some(key) && config_get("name").as_deref() != Some(n.as_str()) {
+            let _ = config_set("name", n);
+        }
+    }
+    got
+}
+
+/// [`signed_name_read`] for this device, with no key made to find out.
+pub(crate) fn own_signed_name() -> SignedName {
+    match crate::overlay::existing_pubkey_bytes() {
+        Some(k) => signed_name_read(&k),
+        None => SignedName::Unnamed,
+    }
 }
 
 /// The computed display name when nothing is configured: the short hostname

@@ -78,7 +78,7 @@ pub struct Setting {
 /// What the `name` setting is, in the words `set` and its help show. It says
 /// what happens: on one of the owner's devices the name others list is the
 /// owner-signed one, so a change signs a rename ([`set_own_name`]).
-pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename` does (default: this host's name)";
+pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename` does (default: this host's name). TUNLION_NAME sets it only until the owner names this device";
 
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
@@ -603,8 +603,10 @@ pub(crate) fn effective_default(s: &Setting) -> String {
 pub fn resolve(s: &Setting, peer: Option<&str>) -> (String, Origin) {
     // This device's name is the one maker's (`display_name`): once the owner
     // signed one, that is the name, whatever is stored here.
+    // A store that does not answer leaves the stored name, which is the last
+    // signed name this device read (`signed_name_read` keeps it in step).
     if s.key == "name" {
-        if let Some(signed) = crate::own_signed_name() {
+        if let crate::SignedName::Named(signed) = crate::own_signed_name() {
             return (signed, Origin::Signed);
         }
     }
@@ -1295,6 +1297,11 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
 /// one or more = remove each device's per-peer override.
 pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
     let s = lookup(key)?;
+    if s.key == "name" {
+        if let crate::SignedName::Named(n) = crate::own_signed_name() {
+            bail!("this device's name is {n}, the name the owner signed for it, so there is nothing to reset; rename it with `tunlion set name <new-name>`");
+        }
+    }
     if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
         if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
             bail!("{no}");
@@ -1343,9 +1350,18 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
 /// (`freeze_cmd::rename_self`, owner proof like every owner action); `None`:
 /// no signed name yet, the setting is the name setup and join will propose.
 pub(crate) async fn set_own_name(new: &str, json_out: bool, yes: bool) -> Option<Result<()>> {
-    crate::own_signed_name()?;
-    Some(crate::freeze_cmd::rename_self(new.to_string(), json_out, yes).await)
+    match crate::own_signed_name() {
+        crate::SignedName::Unnamed => None,
+        crate::SignedName::NoAnswer => Some(Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Other, NAME_UNKNOWN_NOW))),
+        crate::SignedName::Named(_) => Some(crate::freeze_cmd::rename_self(new.to_string(), json_out, yes).await),
+    }
 }
+
+/// Why `set name` changed nothing when the access store did not answer:
+/// whether the owner named this device is not known, so neither the signed
+/// rename nor the plain setting is the right write.
+pub(crate) const NAME_UNKNOWN_NOW: &str =
+    "nothing changed: this device's access store did not answer, so it is not known whether the owner named this device; try again in a moment";
 
 pub async fn run_set(
     key: Option<&str>,
@@ -1565,6 +1581,9 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
         global_remove(s.store)?;
     }
     let _ = std::fs::remove_file(peer_path());
+    // This device's name, once the owner signed one, is not a default to
+    // reset: the signed read writes it back, so the name never changes here.
+    let _ = crate::own_signed_name();
     eprintln!("{} reset all settings to defaults", ui::paint_when(color, ui::Tone::Ok, ui::glyph_ok()));
     Ok(())
 }
