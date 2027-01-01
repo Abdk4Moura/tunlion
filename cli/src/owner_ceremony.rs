@@ -278,6 +278,14 @@ pub(crate) async fn confirm_queue(
     op::persist_counter_update(config_dir, counter)?;
     // What was signed leaves the queue; what this plan left queued stays.
     op::save_pending_entries(config_dir, &plan.rest)?;
+    drop(ps);
+    // A queued rename of this device (`set name` without a terminal) is its
+    // name from now on: the signed read keeps the stored name in step, as a
+    // rename signed at once does (`freeze_cmd::rename_as`).
+    let renames_me = plan.items.iter().any(|it| matches!(&it.object, Object::Rename { device, .. } if *device == self_dev));
+    if renames_me {
+        let _ = crate::own_signed_name();
+    }
     crate::membership_confirm::after_change().await;
     Ok(signed)
 }
