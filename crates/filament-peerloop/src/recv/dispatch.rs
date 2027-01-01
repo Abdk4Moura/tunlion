@@ -320,6 +320,20 @@ async fn recv_run(
     {
         bail!("{line}");
     }
+    // Removal forgets: records of devices the owner removed before this
+    // build forgot them on arrival are dropped once, at start.
+    if daemon {
+        let dir = host.config_dir();
+        if crate::access_store::PersistentAccessStore::exists(&dir) {
+            let forgot = crate::access_store::PersistentAccessStore::open_shared(&dir)
+                .and_then(|ps| crate::recv::store::DeviceStore::open(&dir).forget_all_removed(&ps, crate::access_store::now_utc_secs()));
+            match forgot {
+                Ok(0) => {}
+                Ok(n) => log.note(&format!("forgot {n} record(s) of removed devices")),
+                Err(e) => log.note(&format!("could not forget the records of removed devices: {e:#}")),
+            }
+        }
+    }
     let opened_flow = !daemon
         && ports.env.interactive_allowed
         && (code.is_none() || ports.env.interactive_requested);

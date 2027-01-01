@@ -28,6 +28,10 @@ pub mod request_words;
 /// "Let someone in": the preview and the command, shared with the phone.
 #[path = "../../../cli/src/let_in.rs"]
 pub mod let_in;
+/// The section of a listed device (its heading, whether it is yours): the
+/// file the CLI lists by and the phone's core reads too.
+#[path = "../../../cli/src/device_section.rs"]
+pub mod device_section;
 /// The one version order, from the one shared file.
 pub mod version_order {
     pub use crate::api_types::Version;

@@ -1409,6 +1409,11 @@ export component AppWindow inherits Window {
     in property <bool> phone-running;
     // Turn on asks once (the owner's decision), and waits while it runs.
     in-out property <bool> lock-confirm;
+    // Forget (the CLI's `devices forget`): offered where `devices --json`
+    // says `canForget`; the one-line confirmation says what it does.
+    in property <bool> device-can-forget;
+    in property <string> forget-line;
+    in-out property <bool> forget-confirm;
     in property <bool> me-lock-on-busy;
     // The owner proof's name here ("Touch ID").
     in property <string> proof: "Touch ID";
@@ -1638,6 +1643,7 @@ export component AppWindow inherits Window {
     // Freeze or remove a lost device, by its exact name: the CLI's own verbs.
     callback freeze-device(string);
     callback remove-device(string);
+    callback forget-device(string);
     callback phone-cancel();
     callback phone-again();
     callback phone-other(string);
@@ -3896,7 +3902,7 @@ export component AppWindow inherits Window {
                                         Button {
                                             kind: ButtonKind.quiet;
                                             icon: root.details-open ? Icons.chev-down : Icons.chev-right;
-                                            text: "Details (groups, joined how)";
+                                            text: "Details";
                                             clicked => {
                                                 root.details-open = !root.details-open;
                                             }
@@ -3910,6 +3916,56 @@ export component AppWindow inherits Window {
                                         for f in root.device-facts: FactLine {
                                             fact: f;
                                             mono: f.label == "Address";
+                                        }
+                                    }
+                                }
+                                // Forget, where the CLI offers it: this device
+                                // drops its record and nothing else. It asks
+                                // first, in one line; Cancel is the default.
+                                if root.device-can-forget: VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    if !root.forget-confirm: HorizontalLayout {
+                                        padding-top: Space.s12;
+                                        Button {
+                                            text: "Forget…";
+                                            spoken: "Forget " + root.device.name + " on this device: asks first";
+                                            clicked => {
+                                                root.forget-confirm = true;
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.forget-confirm: VerticalLayout {
+                                        padding-top: Space.s12;
+                                        spacing: Space.s8;
+                                        Text {
+                                            text: root.forget-line;
+                                            color: Theme.ink;
+                                            wrap: word-wrap;
+                                            accessible-role: AccessibleRole.text;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.s8;
+                                            Button {
+                                                text: "Cancel";
+                                                is-default: true;
+                                                clicked => {
+                                                    root.forget-confirm = false;
+                                                }
+                                            }
+                                            Button {
+                                                text: "Forget";
+                                                spoken: "Forget " + root.device.name + " now";
+                                                clicked => {
+                                                    root.forget-device(root.device.key);
+                                                }
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                            }
                                         }
                                     }
                                 }
@@ -4787,7 +4843,7 @@ export component AppWindow inherits Window {
     // takes the control that had the keyboard with it.
     property <int> sheets-open: (Access.composing ? 1 : 0) + (Access.creating ? 1 : 0) + (Access.renaming ? 1 : 0)
         + (Access.adding ? 1 : 0) + (Access.joining ? 1 : 0) + (Access.ask-key != "" ? 1 : 0) + (Access.change-at != "" ? 1 : 0)
-        + (root.lock-confirm ? 1 : 0) + (root.confirm-reset ? 1 : 0) + (root.send != 0 ? 1 : 0) + (root.grant-confirm != "" ? 1 : 0)
+        + (root.lock-confirm ? 1 : 0) + (root.forget-confirm ? 1 : 0) + (root.confirm-reset ? 1 : 0) + (root.send != 0 ? 1 : 0) + (root.grant-confirm != "" ? 1 : 0)
         + (root.menu-open ? 1 : 0);
     property <int> sheets-was;
     changed sheets-open => {

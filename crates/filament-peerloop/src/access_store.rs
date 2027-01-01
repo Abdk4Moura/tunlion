@@ -1642,6 +1642,54 @@ pub fn mesh_vouches(
     mesh_members(store, local_device, local_state, clock_now).contains(peer)
 }
 
+/// The devices an object names as removed: a `Remove`, or the `Remove`s a
+/// batch carries. Pure.
+fn removed_in(o: &Object) -> Vec<DeviceKey> {
+    match o {
+        Object::Remove { device } => vec![*device],
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Remove { device } => Some(*device),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every device a `Remove` in `store` names (whether it applies is the
+/// engine's to say: `standing_of`).
+pub fn removed_devices_named(store: &Store) -> Vec<DeviceKey> {
+    let mut out: Vec<DeviceKey> = store.iter().flat_map(|(_, s)| removed_in(&s.object)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether `peer` is one of the owner's devices for a LISTING: enrolled and
+/// not cut ([`is_owner_enrolled`]), or enrolled and frozen. A frozen device
+/// is still the owner's (a freeze is lifted by an unfreeze), so every device
+/// list files it among the owner's devices, marked frozen
+/// (`Standing::Frozen`), never as a person's or a paired device. A removed
+/// one is not listed at all ([`Standing::listed_apart`]; frozen wins where both hold, as in
+/// [`standing_of`]). Never an access answer: the
+/// gates read the standing and refuse a frozen device. Both lists (the CLI's
+/// `device_view::row_tier`, the core's `relationship_of`) read this.
+pub fn is_owner_device_listed(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> bool {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let id = device_id(peer);
+    engine.owner_enrolled(&id) || (engine.is_frozen(&id) && engine.owner_device_even_if_cut(&id))
+}
+
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
 pub fn is_owner_enrolled(
     store: &Store,
@@ -1684,6 +1732,16 @@ impl Standing {
     /// Cut by the owner: removed or frozen. The one test of the pair.
     pub fn is_cut(self) -> bool {
         matches!(self, Standing::Removed | Standing::Frozen)
+    }
+
+    /// Not listed as a device at all: the owner removed it, and removal
+    /// forgets it (each device drops its record of it when the signed
+    /// `Remove` applies there, `DeviceStore::forget_removed_keys`). The
+    /// `Remove` stays in the store, where it refuses the old key; no list
+    /// files the device under any section (`device_section::section_of`). A
+    /// frozen device stays listed: it is still the owner's, only frozen.
+    pub fn listed_apart(self) -> bool {
+        matches!(self, Standing::Removed)
     }
 
     /// The word a listing or a state field says of a cut device; `None` for
@@ -6052,9 +6110,17 @@ impl PersistentAccessStore {
     /// One key, one relationship, at the one place an accepted object becomes
     /// effective here: a device whose `Enrol` was just applied is a member, so
     /// the pairing this device held for its key is retired (the device store
-    /// beside this one; a revoked record stays). Every write path that
+    /// beside this one; a revoked record stays). And removal forgets: a
+    /// device whose `Remove` was just applied is dropped from this device's
+    /// records (`DeviceStore::forget_removed_keys`). Every write path that
     /// appends objects calls it; a guard keeps a new one from skipping it.
     fn retire_pairings_of_new_enrols(&self, hashes: &[Hash]) -> Result<()> {
+        let removes: Vec<[u8; 32]> = hashes.iter().filter_map(|h| self.store.get(h)).flat_map(|s| removed_in(&s.object)).collect();
+        if !removes.is_empty() {
+            if let Some(config_dir) = self.dir.parent() {
+                crate::recv::store::DeviceStore::open(config_dir).forget_removed_keys(self, &removes, now_utc_secs())?;
+            }
+        }
         let keys: Vec<[u8; 32]> = hashes
             .iter()
             .filter_map(|h| match self.store.get(h).map(|s| &s.object) {
@@ -9113,6 +9179,90 @@ mod tests {
         assert_eq!(held(&dir), (false, true), "apply_gossip");
     }
 
+    /// Removal forgets: when the owner's `Remove` of a device applies here,
+    /// whichever way it arrives (signed here, stored in a batch, applied from
+    /// gossip), this device drops every record of it, a pairing and a fleet
+    /// index entry alike; the `Remove` stays in the store. Another device's
+    /// record stays, and a record left from before is dropped by the sweep.
+    #[test]
+    fn a_remove_forgets_the_device_whichever_way_it_arrives() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let (_c_kp, c_dev) = gen_ed25519();
+        let (_d_kp, d_dev) = gen_ed25519();
+        let (_e_kp, e_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol = |d: DeviceKey| sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None });
+        let remove = |d: DeviceKey| sign_phrase(&phrase, Object::Remove { device: d });
+        // c: a fleet index entry (the owner's certificate, no secret); e: a
+        // pairing (a secret); d: another device's pairing, which stays.
+        let records = |dir: &TempDir| {
+            let cert = filament_id::DeviceCert::certify_with(&a_kp, c_dev, 1, u64::MAX / 2).unwrap();
+            let recs = serde_json::json!([
+                {"label": "win-test", "deviceKey": hex::encode(c_dev), "deviceCert": cert.to_json()},
+                {"label": "e", "secret": "s-e", "deviceKey": hex::encode(e_dev)},
+                {"label": "d", "secret": "s-d", "deviceKey": hex::encode(d_dev)},
+            ]);
+            crate::recv::store::write_devices_json(&dir.0, serde_json::to_vec(&recs).unwrap()).unwrap();
+            let me = filament_id::DeviceCert::certify_with(&a_kp, a_dev, 1, u64::MAX / 2).unwrap();
+            crate::recv::store::DeviceStore::open(&dir.0)
+                .write_local_device_cert_record(&serde_json::json!({"name": "a", "cert": me.to_json()}))
+                .unwrap();
+        };
+        let labels = |dir: &TempDir| {
+            let mut l: Vec<String> = crate::recv::store::DeviceStore::open(&dir.0)
+                .devices_records_in(None, 1)
+                .iter()
+                .filter_map(|r| crate::recv::store::record_label(r).map(str::to_string))
+                .collect();
+            l.sort();
+            l
+        };
+        let open = |tag: &str| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &mesh, &enrol(a_dev), &enrol(b_dev), &enrol(c_dev), &enrol(e_dev), &enrol(d_dev)] {
+                ps.insert_signed(o).unwrap();
+            }
+            records(&dir);
+            (dir, ps)
+        };
+        let all = ["d", "e", "win-test"].map(String::from).to_vec();
+        let kept = ["d".to_string()].to_vec();
+
+        let (dir, mut ps) = open("forget-signed");
+        assert_eq!(labels(&dir), all);
+        ps.insert_signed(&remove(c_dev)).unwrap();
+        ps.insert_signed(&remove(e_dev)).unwrap();
+        assert_eq!(labels(&dir), kept, "insert_signed");
+        assert_eq!(removed_devices_named(ps.store()).len(), 2, "the Remove objects stay in the store");
+
+        let (dir, mut ps) = open("forget-batch");
+        ps.insert_many_raw(&[remove(c_dev).encode(), remove(e_dev).encode()]).unwrap();
+        assert_eq!(labels(&dir), kept, "insert_many_raw");
+
+        let (dir, mut ps) = open("forget-gossip");
+        let push = GossipMsg::Objects { root, objects: vec![remove(c_dev).encode(), remove(e_dev).encode()] };
+        ps.apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, push, 500).unwrap();
+        assert_eq!(labels(&dir), kept, "apply_gossip");
+
+        // Records left from before removal forgot: the start-up sweep.
+        let (dir, mut ps) = open("forget-sweep");
+        ps.insert_signed(&remove(c_dev)).unwrap();
+        records(&dir);
+        assert_eq!(labels(&dir), all);
+        let gone = crate::recv::store::DeviceStore::open(&dir.0).forget_all_removed(&ps, 500).unwrap();
+        assert_eq!((gone, labels(&dir)), (1, ["d", "e"].map(String::from).to_vec()));
+    }
+
     /// A device that is not itself a member (a runner box that took its owner's
     /// mesh, not enrolled) keeps its pairing to the owner's device when the
     /// mesh's Enrol of that device arrives: only a member reaches members as
@@ -11001,6 +11151,62 @@ mod tests {
         assert_eq!(at(&ps, &a), Standing::Frozen);
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: b })).unwrap();
         assert_eq!(at(&ps, &b), Standing::Removed);
+    }
+
+    /// A frozen device is still the owner's for a listing
+    /// (`is_owner_device_listed`), whether it joined by a code (its own
+    /// Enrol) or by a join key (an owned key's admission), read on the
+    /// owner's device or on another member; it is never enrolled for access.
+    /// A removed device, and a frozen key the owner never enrolled, are not.
+    #[test]
+    fn a_frozen_owner_device_is_still_listed_as_the_owners() {
+        let dir = TempDir::new("frozen-listed");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, member) = gen_ed25519();
+        let (_, by_code) = gen_ed25519();
+        let (_, by_key) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x46; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: Some("owner".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: member, until: None, name: Some("member".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: by_code, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: gone, until: None, name: Some("old".into()) }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id, public: ak_pub, name: "win".into(), expires: 10_000 }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &by_key, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: by_key, nonce: 1, at: 50, proof })).unwrap();
+        for viewer in [rec, member] {
+            let listed = |ps: &PersistentAccessStore, d: &DeviceKey| is_owner_device_listed(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            assert!(listed(&ps, &by_code) && listed(&ps, &by_key), "in good standing, both are the owner's");
+        }
+        for d in [by_code, by_key, stranger] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: d })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: gone })).unwrap();
+        for viewer in [rec, member] {
+            let listed = |d: &DeviceKey| is_owner_device_listed(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            let enrolled = |d: &DeviceKey| is_owner_enrolled(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            for (how, d) in [("a code", by_code), ("a join key", by_key)] {
+                assert_eq!(standing_of(ps.store(), Some(&viewer), ps.local_state(), &d, 100), Standing::Frozen);
+                assert!(listed(&d), "a frozen device joined by {how} left the owner's devices");
+                assert!(!enrolled(&d), "a frozen device joined by {how} is enrolled for access");
+            }
+            assert!(!listed(&gone), "a removed device is listed as the owner's");
+            assert!(!listed(&stranger), "a frozen key the owner never enrolled is listed as the owner's");
+        }
     }
 
     /// A sibling is admitted by the access store alone, by the key it proves:
@@ -13792,5 +13998,8 @@ mod tests {
             Some("laptop is frozen by its owner; nothing reaches it until it is unfrozen")
         );
         assert_eq!(Standing::Outside.said_of("x"), None);
+        // Only a removed device is left out of every list; a frozen one is still the owner's.
+        assert!(Standing::Removed.listed_apart());
+        assert!(!Standing::Frozen.listed_apart() && !Standing::InMesh.listed_apart() && !Standing::Outside.listed_apart());
     }
 }

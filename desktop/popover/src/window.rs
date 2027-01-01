@@ -220,7 +220,9 @@ enum ProofFor {
     /// Revoke a join key: its argv (`join-key revoke ID --json`) and id.
     KeyRevoke { argv: Vec<String>, key_id: String },
     /// Freeze or remove a lost device: the CLI's own verb and argv.
-    Cut { action: &'static str, argv: Vec<String>, name: String },
+    /// `name` addresses the device (its key name, where the CLI gives one);
+    /// `shown` is the name every line about it says, never a key fragment.
+    Cut { action: &'static str, argv: Vec<String>, name: String, shown: String },
 }
 
 impl ProofFor {
@@ -479,7 +481,7 @@ fn side_items(s: &State) -> Vec<SideItem> {
             out.extend(sb.temp.iter().map(row));
         }
     }
-    for (t, rows) in [("People", &sb.people), ("Paired", &sb.paired), ("Needs review", &sb.review)] {
+    for (t, rows) in &sb.others {
         if !rows.is_empty() {
             out.push(head(t));
             out.extend(rows.iter().map(row));
@@ -743,6 +745,9 @@ fn render_this(ui: &AppWindow, s: &State) {
 fn render_device(ui: &AppWindow, s: &State) {
     let Some(d) = s.device(&s.sel).cloned() else { return };
     let person = !wm::is_mine(&d);
+    // Forget, where the CLI offers it (`canForget`), and what it does.
+    ui.set_device_can_forget(d.can_forget);
+    ui.set_forget_line(wm::forget_confirm_line(&d.shown()).into());
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
@@ -903,7 +908,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_check(ck);
     ui.set_check_text(text.into());
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
-    sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
+    sync(ui.get_device_facts(), wm::facts(&d, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
     // No command to copy for a name with hidden characters.
     let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(d.command_name(), person) };
     ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
@@ -1427,6 +1432,7 @@ impl Ctx {
         ui.set_menu_open(false);
         ui.set_details_open(false);
         ui.set_lock_confirm(false);
+        ui.set_forget_confirm(false);
         ui.set_grant_step(0);
         ui.set_grant_done("".into());
         ui.set_send(0);
@@ -1966,11 +1972,28 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
     if c.st.borrow().proof.is_some() {
         return;
     }
-    if !c.st.borrow().device(&name).is_some_and(wm::is_mine) {
-        return;
-    }
+    let Some(shown) = c.st.borrow().device(&name).filter(|d| wm::is_mine(d)).map(|d| d.shown()) else { return };
     let argv = bridge::cut::argv(action, &name);
-    start_proof(c, ProofFor::Cut { action, argv, name }, false);
+    start_proof(c, ProofFor::Cut { action, argv, name, shown }, false);
+}
+
+/// Forget a device on this device: the CLI's own `devices forget`, once the
+/// window's one-line confirmation was answered, and only where the CLI
+/// offers it (`canForget`). The read after it drops the row.
+fn forget_device(c: &Ctx, name: String) {
+    let Some(shown) = c.st.borrow().device(&name).filter(|d| d.can_forget).map(|d| d.shown()) else { return };
+    if let Some(ui) = c.ui.upgrade() {
+        ui.set_forget_confirm(false);
+    }
+    c.say(3, "Working…");
+    c.run(wm::forget_argv(&name), move |c, r| match r {
+        Some((0, _)) => {
+            c.select("this");
+            c.say(1, format!("{shown} is forgotten on this device."));
+        }
+        Some((_, said)) => c.say(2, format!("{shown} is still here: {}", wm::said_line(&said))),
+        None => c.say(2, format!("Couldn't confirm that {shown} was forgotten; check tunlion devices.")),
+    });
 }
 
 /// The asking row: the ask the running action itself announced, in the
@@ -2132,7 +2155,9 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
-        ProofFor::Cut { action, name, .. } => {
+        // Said by the device's shown name: after a removal its row can carry
+        // only its key name, and "key 9b25 0fdc is removed." named nothing.
+        ProofFor::Cut { action, shown: name, .. } => {
             use bridge::cut::Outcome;
             match bridge::cut::outcome(action, &name, Some((code.unwrap_or(-1), said))) {
                 Outcome::Frozen(line) | Outcome::Removed(line) => {
@@ -2599,6 +2624,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_remove_device(move |name| cut_device(&c, "remove", name.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_forget_device(move |name| forget_device(&c, name.to_string()));
     }
     {
         let c = c.clone();
@@ -3511,7 +3540,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "stopped" => status["running"] = Value::Bool(false),
         // Every device of mine may send files here ("your devices").
         "thiswhy" => {
-            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten().filter(|d| d["tier"] == "FLEET") {
+            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten().filter(|d| d["tier"] == tunlion_desktop_common::device_section::Section::Fleet.word()) {
                 d["caps"] = serde_json::json!(["transfer"]);
             }
         }
@@ -3606,7 +3635,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait" || (scr == "F" && !key.starts_with("key") && key != "thisask"));
             }
             let ago = |h: u64| serde_json::json!(now - h * 3600);
-            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
+            d.push(serde_json::json!({"name": "mini", "tier": "FLEET", "online": null, "mesh": "mini.lion", "caps": []}));
             d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
             d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "routeShown": "direct", "ephemeral": true, "caps": ["transfer"]}));
             d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
@@ -4000,7 +4029,7 @@ mod tests {
     #[test]
     fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
         let mut s = State::new("laptop".into(), 1000);
-        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "FLEET", "online": true, "mesh": "studio.lion", "caps": []}]}}));
         s.sel = "studio".into();
         s.leave_gone_page();
         assert_eq!(s.sel, "studio");

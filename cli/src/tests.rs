@@ -998,6 +998,31 @@ fn devices_json_membership_is_the_text_tier_for_an_enrolled_device_with_a_pairin
     let r = by_key(pixel);
     assert_ne!(r["tier"], json!("FLEET"), "{r}");
     assert_eq!(r["membership"]["by"], json!("pair"), "a device only paired is not the owner's: {r}");
+
+    // Frozen, one of the owner's devices stays among them, marked frozen, with
+    // or without a certificate in its record; never EXTERNAL or PAIRED.
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        for d in [mac, popos] {
+            ps.insert_signed(&sign(Object::Freeze { device: d })).unwrap();
+        }
+    }
+    let rows = crate::dispatch::devices_json_rows_from(None);
+    for (what, k) in [("re-keyed pairing record", mac), ("certificate record", popos)] {
+        let r = rows.iter().find(|r| r["key"] == json!(hex::encode(k))).unwrap_or_else(|| panic!("no row for {what}: {rows:#?}"));
+        assert_eq!(r["tier"], json!("FLEET"), "a frozen device with {what} left the owner's devices: {r}");
+        assert_eq!(r["state"], json!("frozen"), "a frozen device with {what} is not marked frozen: {r}");
+        assert_eq!(r["caps"], json!([]), "a frozen device may do nothing: {r}");
+    }
+    let text = crate::ui::strip_ansi(&crate::fleet_ui::devices::render_devices_for(
+        &crate::device_view::device_entries(None),
+        0,
+        true,
+        16,
+    ));
+    assert!(!text.contains("EXTERNAL") && !text.contains("other people"), "{text}");
+    let mac_line = text.lines().find(|l| l.trim_start().starts_with("mac ")).unwrap_or_else(|| panic!("{text}"));
+    assert!(mac_line.contains("frozen"), "{text}");
     for r in &rows {
         for f in crate::dispatch::devices_view::ROW_FIELDS {
             assert!(r.get(f).is_some_and(|v| !v.is_null() && v != ""), "row lacks {f}: {r}");

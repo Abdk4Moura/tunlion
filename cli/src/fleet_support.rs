@@ -219,11 +219,18 @@ pub(crate) fn forget_device_as(name: &str, now: u64, removed: bool) -> Result<Fo
     // key is the identity the removal service will block and de-grant. A
     // record whose certificate cannot be parsed has no identity to key the
     // removal by; the service refuses it rather than removing it fail-open.
+    // The record is found by the key the name resolved to, then by its
+    // label: a client addresses a device by its key name (the desktop does,
+    // from `devices --json`), and a record bound to no key yet has only its
+    // label. Found by label alone, a key name found no record, and the
+    // forget blocked the key but left the record listed.
     let store = crate::devices_store::store();
-    let record = store
-        .devices_records()
-        .into_iter()
-        .find(|record| filament_peerloop::recv::store::record_label(&record) == Some(name));
+    let records = store.devices_records();
+    let record = records
+        .iter()
+        .find(|record| filament_peerloop::recv::store::record_key(record) == Some(key))
+        .or_else(|| records.iter().find(|record| filament_peerloop::recv::store::record_label(record) == Some(name)))
+        .cloned();
     let owner = fleet::my_owner_pub();
     let Some(record) = record else {
         // One of the owner's devices that is a member by its signed Enrol
@@ -251,7 +258,8 @@ pub(crate) fn forget_device_as(name: &str, now: u64, removed: bool) -> Result<Fo
     // device's access too: keeping them would let a forgotten peer still be
     // dialled and recognized on the LAN. Presence-key rotation is a separate
     // spec SHOULD; this removes the record now.
-    filament_transport::lan::LanStore::new(&crate::settings::config_dir()).forget(name);
+    let label = filament_peerloop::recv::store::record_label(&record).unwrap_or(name);
+    filament_transport::lan::LanStore::new(&crate::settings::config_dir()).forget(label);
     let verdict = if removed { ForgetVerdict::Removed } else { forget_verdict(cert.as_ref(), was_revoked, owner, now) };
     Ok(ForgetOutcome { name: name.to_string(), verdict })
 }

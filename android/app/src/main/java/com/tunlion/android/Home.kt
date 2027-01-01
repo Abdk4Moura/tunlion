@@ -228,11 +228,17 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
     LaunchedEffect(devices.size) { if (devices.isNotEmpty()) android.util.Log.i("TunlionEnrol", "HOME_DEVICES count=${devices.size}") }
-    val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
+    // Everyone else, each under the heading of the section the core lists it
+    // under (People, Paired, Needs review): the phone files nothing itself.
+    val others = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED }.groupBy { it.sectionHeading } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
-        if (yours.isNotEmpty()) DeviceGroup("Your devices", yours, 0, onOpen)
-        if (shared.isNotEmpty()) DeviceGroup("Paired", shared, yours.size, onOpen)
+        if (yours.isNotEmpty()) DeviceGroup(yours.first().sectionHeading, yours, 0, onOpen)
+        var start = yours.size
+        others.forEach { (heading, group) ->
+            DeviceGroup(heading, group, start, onOpen)
+            start += group.size
+        }
         if (quiet.isNotEmpty()) {
             val temporary = quiet.count { it.relationship == CoreRelationship.TEMPORARY }
             val offline = quiet.count { it.link is LinkState.Offline && it.relationship != CoreRelationship.TEMPORARY }
@@ -315,13 +321,6 @@ internal fun NoDevices(onConnect: () -> Unit = {}) {
 
 internal val SendIcon: ImageVector get() = Icons.Outlined.Send
 
-/** What this device is to this phone, in one word, or null when the core does not say. */
-internal fun relationshipWord(relationship: CoreRelationship): String? = when (relationship) {
-    CoreRelationship.FLEET -> "your device"
-    CoreRelationship.PAIRED -> "paired"
-    CoreRelationship.TEMPORARY -> "temporary"
-    CoreRelationship.UNKNOWN -> null
-}
 
 /** The device page's header: the Home row grown into the page title. */
 @Composable
@@ -339,7 +338,6 @@ internal fun DeviceHeader(device: CoreDevice, onRename: (() -> Unit)? = null) {
             }
             Text(listOfNotNull(
                 linkText(device.link),
-                relationshipWord(device.relationship),
                 deviceNote(device)).joinToString(" · "), style = TlType.body, color = tl.sub)
         }
     }

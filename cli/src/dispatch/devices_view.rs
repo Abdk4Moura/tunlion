@@ -194,6 +194,20 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
                 // and the text never disagree on whose device this is.
                 "membership": { "by": crate::device_view::membership_by(*tier) },
                 "ephemeral": ephemeral,
+                // Whether Forget is offered for it (`device_view::forget_applies`):
+                // the CLI decides, a client only renders it.
+                "canForget": crate::device_view::forget_applies(*tier, record.is_some()),
+                // The rows its Details show: decided here (`device_section`),
+                // rendered by clients.
+                "details": details_json(&crate::device_section::DetailFacts {
+                    section: Some(*tier),
+                    invitation_allows: record
+                        .and_then(filament_peerloop::recv::store::delegated_ceiling)
+                        .unwrap_or_default(),
+                    state: access["state"].as_str().filter(|s| *s != "active").map(str::to_string),
+                    access_ends: access["accessUntil"].as_u64(),
+                    ..Default::default()
+                }),
                 // A fleet sibling has no pair secret, so no pair channel.
                 "channel": s.as_deref().map_or(Value::Null, |s| json!(channel_of(s))),
                 "caps": caps,
@@ -616,6 +630,11 @@ pub(crate) fn key_member_row(
     json!({
         "name": name,
         "tier": "KEY",
+        "details": details_json(&crate::device_section::DetailFacts {
+            through_join_key: true,
+            groups: m.groups.clone(),
+            ..Default::default()
+        }),
         "key": hex::encode(m.device),
         "keyName": DeviceRef::for_key(&m.device, None).key_name,
         "membership": {
@@ -657,16 +676,22 @@ fn cap_ends_json(name: &str, caps: &Value, now: u64) -> Value {
     Value::Object(out)
 }
 
-/// The row's tier in the words the window's rows use.
+/// The row's tier in the words the window's rows use: its section's word
+/// (`device_section::Section::word`).
 pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str {
-    use crate::fleet_ui::devices::DeviceTier as T;
-    match t {
-        T::Fleet => "FLEET",
-        T::External => "EXTERNAL",
-        T::NeedsReview => "NEEDS REVIEW",
-        T::Paired => "PAIRED",
-        T::Ephemeral => "EPHEMERAL",
-    }
+    t.word()
+}
+
+/// A row's detail rows (`details` in `devices --json`), as the shared
+/// `device_section::detail_rows` says them: the window shows these and adds
+/// none. Pure.
+pub(crate) fn details_json(f: &crate::device_section::DetailFacts) -> Value {
+    Value::Array(
+        crate::device_section::detail_rows(f)
+            .into_iter()
+            .map(|r| json!({"label": r.label, "value": r.value, "at": r.at}))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

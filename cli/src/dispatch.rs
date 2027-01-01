@@ -1741,14 +1741,19 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Destructive, so it asks like `down`, `reset` and `devices
                     // revoke` do: a prompt at a terminal, `-y` from a script.
                     // It was the one destructive verb that did neither.
-                    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name).is_none() {
+                    let Some(key) = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name) else {
                         bail!("no device named '{name}', see `tunlion devices`");
-                    }
+                    };
+                    // A device the owner already removed keeps only its record
+                    // here (the REMOVED section): forgetting it drops that
+                    // record on THIS device, with no owner proof and no second
+                    // Remove, on any device that holds one.
+                    let already_removed = crate::device_names::standing_here(&key).listed_apart();
                     // Forgetting one of the owner's devices IS removing it: the
                     // one owner-removal path (a signed Remove with owner proof,
                     // as `remove`), then its record, its key refused for good.
                     // A device without owner authority cannot remove one.
-                    let removed = crate::freeze_cmd::names_an_enrolled_device(&name);
+                    let removed = !already_removed && crate::freeze_cmd::names_an_enrolled_device(&name);
                     if removed {
                         if !filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
                             .holds_authority_here()
@@ -1778,7 +1783,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             removal_queued = Some(e);
                         }
                     }
-                    let outcome = crate::fleet_support::forget_device_as(&name, identity::now_secs(), removed)?;
+                    let outcome = crate::fleet_support::forget_device_as(&name, identity::now_secs(), removed || already_removed)?;
                     // Its pending access requests cannot be approved into
                     // anything any more; drop them with the record.
                     crate::withdraw_requests_for(&name);

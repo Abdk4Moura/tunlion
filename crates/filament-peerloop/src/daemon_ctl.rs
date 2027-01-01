@@ -241,7 +241,7 @@ pub async fn link_route(route: RouteFacts) -> String {
         (Some(p), false) => p.route().await,
         _ => None,
     };
-    route_label(route.direct, &route.direct_route, ice)
+    route_label(route.direct, &route.direct_route, route.remote, ice)
 }
 
 /// What [`link_route`] needs from a link, owned, so it can be read in a task.
@@ -249,18 +249,41 @@ pub struct RouteFacts {
     pub direct: bool,
     pub direct_route: String,
     pub peer: Option<std::sync::Arc<net::Peer>>,
+    /// The direct transport's remote address, when it has one.
+    pub remote: Option<std::net::SocketAddr>,
 }
 
 impl RouteFacts {
     pub fn of(link: &crate::conn::Link) -> Self {
-        RouteFacts { direct: link.direct, direct_route: link.direct_route.clone(), peer: link.peer.clone() }
+        RouteFacts {
+            direct: link.direct,
+            direct_route: link.direct_route.clone(),
+            peer: link.peer.clone(),
+            remote: link.transport.as_ref().and_then(|t| t.remote_addr()),
+        }
+    }
+}
+
+/// The route label of a direct transport, by where its far end is. A link
+/// the LAN transport carries (`lan`: met by local discovery, or dialled at a
+/// remembered LAN address and port) is on the local network only when its
+/// far end is a local-network address (`net::is_private_addr`). Dialled at a
+/// public address, it crossed the internet: it is direct, not "local
+/// network" (a phone-tethered Mac reached from a public VPS through the LAN
+/// port read "lan" in `reach`, "local network" in the window and "online on
+/// the LAN" in `devices`). The transport keeps its own `direct_route` for
+/// the link logic; only the label follows the address. Pure.
+pub fn direct_label(direct_route: &str, remote: Option<std::net::SocketAddr>) -> &str {
+    match remote {
+        Some(r) if direct_route == filament_transport::lan::ROUTE_LAN && !net::is_private_addr(&r.ip().to_string()) => "direct-quic",
+        _ => direct_route,
     }
 }
 
 /// [`link_route`]'s decision. Pure.
-pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> String {
+pub fn route_label(direct: bool, direct_route: &str, remote: Option<std::net::SocketAddr>, ice: Option<String>) -> String {
     if direct {
-        direct_route.to_string()
+        direct_label(direct_route, remote).to_string()
     } else {
         ice.unwrap_or_else(|| net::ROUTE_UNKNOWN.to_string())
     }
@@ -1248,13 +1271,25 @@ mod route_label_tests {
     /// #944: a WebRTC link whose selected pair is direct is not "relay".
     #[test]
     fn a_webrtc_link_is_named_by_its_selected_pair() {
-        assert_eq!(route_label(false, "direct-quic", Some("direct over eth0".into())), "direct over eth0");
-        assert_eq!(route_label(false, "direct-quic", Some("relay".into())), "relay");
+        assert_eq!(route_label(false, "direct-quic", None, Some("direct over eth0".into())), "direct over eth0");
+        assert_eq!(route_label(false, "direct-quic", None, Some("relay".into())), "relay");
         // Unreadable pair: not known, so not claimed either way.
-        assert_eq!(route_label(false, "direct-quic", None), "unknown");
+        assert_eq!(route_label(false, "direct-quic", None, None), "unknown");
         // A direct QUIC link keeps its own label; no ICE pair is consulted.
-        assert_eq!(route_label(true, "direct-quic", Some("relay".into())), "direct-quic");
-        assert_eq!(route_label(true, "lan", None), "lan");
+        assert_eq!(route_label(true, "direct-quic", None, Some("relay".into())), "direct-quic");
+        assert_eq!(route_label(true, "lan", None, None), "lan");
+        // The LAN transport at a local-network address is the local network;
+        // at a public address it crossed the internet, and is direct.
+        let at = |a: &str| Some(a.parse::<std::net::SocketAddr>().unwrap());
+        for local in ["192.168.1.20:47821", "10.0.0.5:47821", "[fe80::1]:47821", "[fd00::2]:47821", "100.101.102.103:47821"] {
+            assert_eq!(route_label(true, "lan", at(local), None), "lan", "{local}");
+        }
+        for public in ["102.89.84.102:41851", "[2a01:4f8::1]:47821"] {
+            let label = route_label(true, "lan", at(public), None);
+            assert_eq!(label, "direct-quic", "{public}");
+            assert_eq!(crate::route_kind::RouteKind::parse(&label), Some(crate::route_kind::RouteKind::Direct));
+            assert_eq!(crate::route_kind::RouteKind::reach_words(&label), "direct");
+        }
     }
 }
 
