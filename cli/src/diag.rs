@@ -17,7 +17,7 @@
 //       browser beacons to), so a live device's stalls surface in the backend
 //       `TEL web:<ev>` log without the user having to ship a file. Sent only
 //       while the owner's `telemetry` setting is on (on unless turned off;
-//       setup asks once, default yes); `beacon_allowed` is the one decision.
+//       interactive setup asks, default yes); `beacon_allowed` decides.
 //
 // PRIVACY: lifecycle only. NEVER a file name, file contents, a secret, or a
 // petname. The peer is a SHORT HASH (channel_of of the pair secret, or a
@@ -56,6 +56,35 @@ impl Phase {
             Phase::Ready => "ready",
             Phase::L2Open => "l2open",
             Phase::Up => "up",
+        }
+    }
+}
+
+/// Why a connect span failed, as sent: a fixed code, never free text. A
+/// refusal's words or an error's message can carry a device name, and the
+/// diagnostics report holds no names (PRIVACY.md), so the span takes one of
+/// these and nothing else. The person still reads the full reason in the
+/// command's own error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FailCode {
+    /// The link key exchange refused the connection.
+    LinkRefused,
+    /// Signaling ended before a data channel came up.
+    SignalingEnded,
+    /// A send ended before a channel to the device opened.
+    SendEnded,
+}
+
+impl FailCode {
+    /// Every code, for the guard that the report carries only these.
+    pub const ALL: [FailCode; 3] = [FailCode::LinkRefused, FailCode::SignalingEnded, FailCode::SendEnded];
+
+    /// The wire word for the report's `reason`.
+    pub fn code(self) -> &'static str {
+        match self {
+            FailCode::LinkRefused => "link-refused",
+            FailCode::SignalingEnded => "signaling-ended",
+            FailCode::SendEnded => "send-ended",
         }
     }
 }
@@ -222,7 +251,9 @@ impl Attempt {
     /// Terminal success: the link is up and usable. Emits "up" with the total
     /// span time and the route/transport labels (e.g. route "direct"/"relayed",
     /// transport "direct-quic"/"datachannel").
-    pub fn up(&mut self, route: &str, transport: &str) {
+    /// The labels are `'static` words, never built at run time, for the same
+    /// reason as [`FailCode`].
+    pub fn up(&mut self, route: &'static str, transport: &'static str) {
         self.finished = true;
         let now = Instant::now();
         // Record the duration of the phase we are leaving (typically L2Open) so
@@ -247,8 +278,9 @@ impl Attempt {
     }
 
     /// Terminal failure: the overall deadline expired or an error ended the
-    /// bring-up. Records the phase we died in and the total span time.
-    pub fn fail(&mut self, reason: &str) {
+    /// bring-up. Records the phase we died in, the total span time and a
+    /// fixed code ([`FailCode`]), never the error's words.
+    pub fn fail(&mut self, reason: FailCode) {
         self.finished = true;
         let total_ms = self.start.elapsed().as_millis() as u64;
         self.emit(
@@ -256,7 +288,7 @@ impl Attempt {
             json!({
                 "last_phase": self.phase.name(),
                 "total_ms": total_ms,
-                "reason": reason,
+                "reason": reason.code(),
             }),
         );
     }
@@ -607,7 +639,7 @@ mod tests {
                 let mut a = Attempt::new(&server, "0123456789", "test");
                 a.enter(Phase::Presence);
                 a.stall(Phase::Presence, 1);
-                a.fail("guard");
+                a.fail(FailCode::SignalingEnded);
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             })
         };
@@ -819,10 +851,43 @@ mod local_span_tests {
         assert!(ok.finished());
         let mut bad = super::Attempt::new_local("abcdef0123", "send");
         assert!(!bad.finished());
-        bad.fail("offline");
+        bad.fail(super::FailCode::SendEnded);
         let h = super::summarize(10);
         assert_eq!((h.considered, h.ups, h.fails), (2, 1, 1));
         unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GUARD (PRIVACY.md: reports hold no device names): a failed span's
+    /// `reason` is one of the fixed `FailCode` words, whatever failed, and
+    /// `fail` and `up` take no text built at run time, so a refusal's words
+    /// (which can name a device) cannot reach the report.
+    #[test]
+    fn a_failed_span_reports_only_a_fixed_code() {
+        let _guard = crate::tests::lock_test_config();
+        let dir = std::env::temp_dir().join(format!("fil-diag-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+        for code in super::FailCode::ALL {
+            super::Attempt::new_local("abcdef0123", "send").fail(code);
+        }
+        let text = std::fs::read_to_string(super::diag_path()).unwrap();
+        let reasons: Vec<String> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["ev"] == "fail")
+            .map(|v| v["reason"].as_str().unwrap().to_string())
+            .collect();
+        let codes: Vec<&str> = super::FailCode::ALL.iter().map(|c| c.code()).collect();
+        assert_eq!(reasons, codes);
+        for c in &codes {
+            assert!(!c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'), "a code is a fixed word: {c}");
+        }
+        unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("diag.rs"));
+        assert!(src.contains("pub fn fail(&mut self, reason: FailCode) {"), "fail takes a FailCode, never text");
+        assert!(src.contains("pub fn up(&mut self, route: &'static str, transport: &'static str) {"), "up takes fixed words");
+        assert!(src.contains("\"reason\": reason.code(),"), "the report carries the code");
     }
 }
