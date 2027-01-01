@@ -681,8 +681,21 @@ def step_pair_phone(run):
     # Both sides end: the phone says it joined, the desktop says the device is in.
     t_end = time.time() + run.args.pair_timeout
     phone_said = desk_said = ""
+    answered = ""
     while time.time() < t_end:
         tx = phone.texts()
+        # The desktop asks its person whether the device is theirs (the
+        # terminal's "Add it?"): the owner compares the key it shows with the
+        # phone's screen, then answers Yes.
+        if not answered and d.has(r"Yes: .* is one of my devices"):
+            tree = d.tree()
+            d.shot("confirm-asked")
+            key = re.search(r"KEY: (key [0-9a-f ]+)", tree)
+            answered = key.group(1).strip() if key else "?"
+            run.log(f"desktop asks: is this one of your devices? {answered}; phone shows "
+                    f"{[t for t in tx if 'key ' in t.lower()][:4]}")
+            d.click(r"Yes: .* is one of my devices.*", "push button")
+            continue
         if any("This phone joined" in t for t in tx):
             phone_said = "This phone joined"
         elif any(re.search(r"(?i)did not|couldn't|could not|failed|expired|nothing was joined", t) for t in tx):
@@ -690,7 +703,8 @@ def step_pair_phone(run):
                                                           r"was joined", t))
         m = re.search(r"\[(?:text|label)[^\]]*\] (.*(?:one of your devices|now|joined|cancel|No code|not).*)$",
                       d.tree(), re.M) if not desk_said else None
-        if m and "sheet" not in m.group(1):
+        if m and "sheet" not in m.group(1) and not re.search(r"asks to be one of your devices|Compare this|Adding |"
+                                                              r"Not adding ", m.group(1)):
             desk_said = m.group(1)
         if phone_said and (desk_said or phone_said != "This phone joined"):
             break
@@ -700,7 +714,7 @@ def step_pair_phone(run):
     tel = [l for l in run.backend_log.read_text(errors="replace").splitlines() if l.startswith("TEL ")]
     run.log("backend TEL lines so far:\n" + "\n".join(tel[-40:]))
     outcome = last_result(run, "add").get("outcome", "none yet")
-    desk_said = f"{desk_said} (add outcome: {outcome})"
+    desk_said = f"{desk_said} (add outcome: {outcome}; asked to confirm: {answered or 'never'})"
     if phone_said != "This phone joined":
         raise StepFailed(f"the phone did not join with the desktop's code within {run.args.pair_timeout} s "
                          f"(phone: '{phone_said or 'still joining'}'; desktop: '{desk_said or 'still waiting'}'; "
@@ -1070,7 +1084,16 @@ def step_exit_node(run):
         raise StepFailed(f"the root helper made no namespace: {up!r}")
     host_ip = m.group(1)
     router = Device(run, "router", run.cli)
-    renv = router.env(TUNLION_SERVER=f"http://{host_ip}:{run.port}", TUNLION_JOIN_KEY=run.join_token)
+    desk = run.desk
+    r = desk.cli("join-key", "create", "--group", "servers", "--expires", "1d", "--phrase-file", "-", "--json",
+                 input=(desk.root / "phrase.txt").read_text(), timeout=90, check=False)
+    try:
+        router_token = json.loads(r.stdout.strip().splitlines()[-1]).get("token")
+    except (json.JSONDecodeError, IndexError):
+        router_token = None
+    if not router_token:
+        raise StepFailed("could not make a join key for the router: " + (r.stderr or r.stdout)[-300:])
+    renv = router.env(TUNLION_SERVER=f"http://{host_ip}:{run.port}", TUNLION_JOIN_KEY=router_token)
     run.sh([run.cli, "set", "route-snat", "true"], env=renv)
     envargs = [f"{k}={v}" for k, v in renv.items() if k.startswith(("TUNLION_", "HOME", "XDG_", "NO_COLOR"))]
     run.spawn([*helper, "run", rid, "router", "--", "env", *envargs, run.cli, "up", "--name-as", ROUTER_NAME],
