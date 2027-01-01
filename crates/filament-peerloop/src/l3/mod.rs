@@ -1329,6 +1329,7 @@ impl L3 {
             device_at: Arc::new(move |a| gate.device_at(a).map(|(k, _)| k)),
             target,
             changed: self.access_changed.subscribe(),
+            held: service_door::Held::default(),
         };
         let mut failed = Vec::new();
         for port in [service_door::HTTP_PORT, service_door::TLS_PORT] {
