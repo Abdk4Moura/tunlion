@@ -3,12 +3,16 @@
   "cast": "CASTS/join.cast",
   "name": "net-join-key",
   "title": "ci-runner: join with an expiring key, then one exec",
-  "what": "A fresh GitHub Actions runner joins the mesh with a single-use join key that expires in an hour (read from a CI secret, never shown), lists the devices and runs one command on vps with --json.",
+  "what": "A fresh GitHub Actions runner joins the mesh with a single-use join key that expires in an hour (read from a CI secret, never shown), lists the devices and runs one command on vps (exec has no --json yet: it refuses rather than mix output).",
   "page": "use-cases/servers-and-ci.html; docs/add-a-device.html (join keys)",
   "device": "ci-runner (GitHub Actions ubuntu-24.04, root, isolated config dir)",
-  "command": "TUNLION_JOIN_KEY=$CI_JOIN_KEY tunlion up --detach --name-as ci-runner; tunlion devices; tunlion exec vps --json -- uname -sm",
+  "command": "TUNLION_JOIN_KEY=$CI_JOIN_KEY tunlion up --detach --name-as ci-runner; tunlion devices; tunlion exec vps -- uname -sm",
   "notes": "Key made on vps with: tunlion join-key create --group ci --expires 1h --uses 1 --ephemeral. Throwaway mesh on an isolated backend.",
-  "max_gap": 2.0
+  "max_gap": 2.0,
+  "redact": [
+   "https://[a-z0-9-]+\\.trycloudflare\\.com=>https://signal.example.net",
+   "[a-z0-9-]+\\.trycloudflare\\.com:443=>signal.example.net:443"
+  ]
  },
  {
   "cast": "CASTS/reach.cast",
@@ -41,7 +45,11 @@
   "device": "ci-runner (GitHub Actions ubuntu-24.04)",
   "command": "tunlion doctor",
   "notes": "",
-  "max_gap": 2.0
+  "max_gap": 2.0,
+  "redact": [
+   "https://[a-z0-9-]+\\.trycloudflare\\.com=>https://signal.example.net",
+   "[a-z0-9-]+\\.trycloudflare\\.com:443=>signal.example.net:443"
+  ]
  },
  {
   "cast": "CASTS/doctor-vps.cast",
@@ -52,17 +60,21 @@
   "device": "ci-runner to vps",
   "command": "tunlion doctor vps",
   "notes": "",
-  "max_gap": 2.0
+  "max_gap": 2.0,
+  "redact": [
+   "https://[a-z0-9-]+\\.trycloudflare\\.com=>https://signal.example.net",
+   "[a-z0-9-]+\\.trycloudflare\\.com:443=>signal.example.net:443"
+  ]
  },
  {
   "cast": "CASTS/exit.cast",
   "name": "net-exit-node",
-  "title": "ci-runner: all traffic through exit-box",
+  "title": "laptop: all traffic through exit-box",
   "what": "A real exit node: the runner's public address before, then through exit-box (another runner, route-snat on, kernel TUN), then off.",
   "page": "use-cases/exit-node.html; docs/routes-and-exit-nodes.html",
-  "device": "ci-runner via exit-box (two GitHub Actions runners)",
+  "device": "laptop (a GitHub Actions runner standing in for a laptop away from home; one of the owner's own devices, joined with an --own-devices key) via exit-box (another runner)",
   "command": "curl -s ifconfig.me; tunlion set exit-node exit-box; curl -s ifconfig.me; tunlion set exit-node none",
-  "notes": "The owner (vps) granted ci-runner route:0.0.0.0/0 on exit-box with the recovery phrase (an exit route needs owner rank 2). Both addresses are rewritten to documentation ranges.",
+  "notes": "The owner (vps) granted laptop route:0.0.0.0/0 on exit-box with the recovery phrase (an exit route needs owner rank 2). exit-box runs route-snat with the kernel TUN. Both public addresses are rewritten to documentation ranges.",
   "max_gap": 2.0
  },
  {
@@ -88,24 +100,24 @@
   "max_gap": 1.0
  },
  {
-  "cast": "CASTS/vps-devices-reach.cast",
+  "cast": "CASTS/reach-wide.cast",
   "name": "net-devices-reach-wide",
-  "title": "vps: tunlion devices, tunlion reach ci-runner",
+  "title": "ci-runner: tunlion devices, tunlion reach vps",
   "what": "devices then reach across two networks, in a terminal wide enough (176 columns) that the long reach line does not wrap.",
   "page": "index.html (hero terminal)",
-  "device": "vps (VPS) to ci-runner (GitHub Actions)",
-  "command": "tunlion devices; tunlion reach ci-runner",
+  "device": "ci-runner (GitHub Actions) to vps (a VPS, other network)",
+  "command": "tunlion devices; tunlion reach vps",
   "notes": "176 columns.",
   "max_gap": 2.0
  },
  {
-  "cast": "CASTS/vps-reach-narrow.cast",
+  "cast": "CASTS/reach-narrow.cast",
   "name": "net-reach-narrow",
-  "title": "vps: tunlion reach",
+  "title": "ci-runner: tunlion reach",
   "what": "tunlion reach at 48 columns, readable on a phone (the terminal wraps as a phone-width terminal would).",
   "page": "index.html (phone layout); use-cases/reach-your-machines.html (phone layout)",
-  "device": "vps (VPS) to ci-runner (GitHub Actions)",
-  "command": "tunlion reach ci-runner",
+  "device": "ci-runner (GitHub Actions) to vps (a VPS, other network)",
+  "command": "tunlion reach vps",
   "notes": "48 columns.",
   "max_gap": 2.0
  }

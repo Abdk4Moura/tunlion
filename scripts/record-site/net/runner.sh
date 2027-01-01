@@ -14,11 +14,13 @@
 #   RS_HOLD       minutes to stay up at most (default 30)
 #
 # ci-runner records, in order:
-#   join      joins with its expiring key, lists devices, runs one exec with --json
-#   reach     tunlion reach vps (the owner's server, another network)
+#   join      joins with its expiring key, lists devices, runs one exec
+#   reach     tunlion reach vps (the owner's server, another network), also
+#             wide (devices + reach, no wrapping) and narrow (48 columns)
 #   doctor    tunlion doctor (environment preflight) and tunlion doctor vps
-#   exit      curl ifconfig.me, tunlion set exit-node exit-box, curl again, off
-# then leaves. exit-box joins, turns route-snat on and serves as the exit
+# then holds for the owner's side. laptop (one of the owner's own devices,
+# joined with an --own-devices key) records the exit node: curl ifconfig.me,
+# tunlion set exit-node exit-box, curl again, off. exit-box joins, turns route-snat on and serves as the exit
 # node until the owner device sends it a file named done (or RS_HOLD ends).
 set -euo pipefail
 ROLE=$1
@@ -64,6 +66,32 @@ if [ "$ROLE" = exit-box ]; then
   exit 0
 fi
 
+if [ "$ROLE" = laptop ]; then
+  # One of the owner's own devices (its key came from join-key create
+  # --own-devices), away from home: it uses exit-box as its exit node.
+  TUNLION_JOIN_KEY=$CI_JOIN_KEY tunlion up --detach --name-as laptop --dir "$RS_DIR/drop" > "$RS_OUT/laptop-up.log" 2>&1
+  unset CI_JOIN_KEY
+  log "l3: $(jq_status "json.dumps(d.get('l3',{}).get('mode'))")"
+  # The owner grants this device the exit route on exit-box (dovm does it once
+  # both are online); the recording starts when the grant has arrived.
+  allowed() { [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {}).get('allowed') or [])")" ]; }
+  wait_until 900 "an exit node allowed" allowed || true
+  log "exits: $(jq_status "json.dumps(((d.get('l3') or {}).get('exits')))")"
+  sleep 2
+  # A guard: whatever happens in the recording, the exit node is off again
+  # within two minutes, so the runner never stays cut off from GitHub.
+  ( sleep 120; tunlion set exit-node none >/dev/null 2>&1 ) &
+  GUARD=$!
+  rec exit
+  kill "$GUARD" 2>/dev/null || true
+  tunlion set exit-node none >/dev/null 2>&1 || true
+  # Tell the owner device the exit recording is over (a file, over tunlion).
+  echo done > "$RS_DIR/work/exit-done.txt"
+  tunlion send "$RS_DIR/work/exit-done.txt" --to vps >/dev/null 2>&1 || log "could not tell vps"
+  tunlion down --yes >/dev/null 2>&1 || true
+  exit 0
+fi
+
 # ---- ci-runner
 # The runner's own sshd, with the owner device's key, for the ssh timing run
 # the owner device records from the other side.
@@ -81,24 +109,10 @@ unset CI_JOIN_KEY
 wait_until 120 "vps online" online vps || true
 log "l3: $(jq_status "json.dumps(d.get('l3',{}).get('mode'))")"
 rec reach
+rec reach-wide
+rec reach-narrow
 rec doctor
 rec doctor-vps
-# The owner grants this runner the exit route on exit-box (dovm does it once
-# exit-box is online); the recording starts when the grant has arrived.
-allowed() { [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {}).get('allowed') or [])")" ]; }
-wait_until 900 "an exit node allowed" allowed || true
-log "exits: $(jq_status "json.dumps(((d.get('l3') or {}).get('exits')))")"
-sleep 2
-# A guard: whatever happens in the recording, the exit node is off again
-# within two minutes, so the runner never stays cut off from GitHub.
-( sleep 120; tunlion set exit-node none >/dev/null 2>&1 ) &
-GUARD=$!
-rec exit
-kill "$GUARD" 2>/dev/null || true
-tunlion set exit-node none >/dev/null 2>&1 || true
-# Tell the owner device the exit recording is over (a file, over tunlion).
-echo done > "$RS_DIR/work/exit-done.txt"
-tunlion send "$RS_DIR/work/exit-done.txt" --to vps >/dev/null 2>&1 || log "could not tell vps"
 # Hold for the owner's side (reach and the ssh timing run from vps), until
 # the owner device sends a file named done.
 end=$(( $(date +%s) + RS_HOLD * 60 ))

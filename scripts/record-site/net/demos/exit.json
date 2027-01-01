@@ -1,6 +1,33 @@
-{"cols":96,"rows":14,"device":"ci-runner","ps1":"ci-runner $ ","title":"ci-runner: all traffic through exit-box","steps":[
- {"type":"cmd","text":"curl -s ifconfig.me; echo","timeout":30,"after":1.2},
- {"type":"cmd","text":"tunlion set exit-node exit-box","timeout":40,"after":2.0},
- {"type":"cmd","text":"curl -s ifconfig.me; echo","timeout":40,"after":1.5},
- {"type":"cmd","text":"tunlion set exit-node none","timeout":40,"after":2.0}
-]}
+{
+ "cols": 96,
+ "rows": 14,
+ "device": "laptop",
+ "ps1": "laptop $ ",
+ "title": "laptop: all traffic through exit-box",
+ "steps": [
+  {
+   "type": "cmd",
+   "text": "curl -s ifconfig.me; echo",
+   "timeout": 30,
+   "after": 1.2
+  },
+  {
+   "type": "cmd",
+   "text": "tunlion set exit-node exit-box",
+   "timeout": 40,
+   "after": 2.0
+  },
+  {
+   "type": "cmd",
+   "text": "curl -s ifconfig.me; echo",
+   "timeout": 40,
+   "after": 1.5
+  },
+  {
+   "type": "cmd",
+   "text": "tunlion set exit-node none",
+   "timeout": 40,
+   "after": 2.0
+  }
+ ]
+}

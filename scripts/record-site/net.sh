@@ -33,6 +33,7 @@ cleanup() {
   set +e
   gh secret delete RS_NET_KEY_CI -R "$RS_REPO" >/dev/null 2>&1
   gh secret delete RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null 2>&1
+  gh secret delete RS_NET_KEY_LAPTOP -R "$RS_REPO" >/dev/null 2>&1
   [ -x "$L/tunlion" ] && as_vps "$L/tunlion" down --yes >/dev/null 2>&1
   b1 "bash $RS_WORK/scripts/backend.sh stop $SHA $B1OUT/raw/net/backend" >/dev/null 2>&1
   [ -n "${RB:-}" ] && git -C "$SELF/../.." push -q origin --delete "$RB" 2>/dev/null
@@ -66,11 +67,17 @@ as_vps ssh-keygen -q -t ed25519 -N "" -C vps -f "$V/home/.ssh/id_ed25519"
 phrase() { cat "$V/home/phrase.txt"; }
 vj() { as_vps "$L/tunlion" "$@" --json 2>/dev/null; }
 
-# ---- 3. keys, grants, secrets, the runners
+# ---- 3. keys (ci-runner: group ci, ephemeral; exit-box: group exit;
+#      laptop: one of the owner's own devices), grants, secrets, the runners
 key() { phrase | as_vps "$L/tunlion" join-key create --group "$1" --expires 1h --uses 1 ${2:-} --phrase-file - --json \
   | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])'; }
 key ci --ephemeral | gh secret set RS_NET_KEY_CI -R "$RS_REPO" >/dev/null
 key exit | gh secret set RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null
+# laptop: one of the owner's own devices (a route grant reaches the owner's
+# devices; a temporary key-joined runner does not get one).
+phrase | as_vps "$L/tunlion" join-key create --own-devices --name laptop --expires 1h --phrase-file - --json \
+  | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])' \
+  | gh secret set RS_NET_KEY_LAPTOP -R "$RS_REPO" >/dev/null
 vj grant group:ci shell >/dev/null                      # ci-runner may exec here (as nobody)
 r=0; vj grant vps shell --on group:ci >/dev/null || r=$?  # vps may ssh into ci-runner: owner proof
 [ $r = 0 ] || [ $r = 17 ] || { say "grant vps shell on group:ci failed ($r)"; exit 1; }
@@ -121,16 +128,15 @@ cp "$SELF"/net/demos/vps-*.json "$V/work/"; chown -R $NOBODY:$NOBODY "$V/work"
 recv() { ( cd "$V/work" && setpriv --reuid=$NOBODY --regid=$NOBODY --clear-groups --inh-caps=-all \
   env -i "${VENV[@]}" python3 "$L/lib/record.py" "$V/work/$1.json" "$V/work/$1.cast" ) || say "recording $1 incomplete"; }
 recv vps-reach
-recv vps-devices-reach
-recv vps-reach-narrow
 recv vps-joinkeys
 recv vps-ssh-timing
 
 wait_online exit-box 600
+wait_online laptop 600
 EXIT=$(online exit-box)
-r=0; vj grant ci-runner route:0.0.0.0/0 --on "$EXIT" >/dev/null || r=$?
+r=0; vj grant laptop route:0.0.0.0/0 --on "$EXIT" >/dev/null || r=$?
 if [ $r != 0 ] && [ $r != 17 ]; then
-  CIK=$(online ci-runner); r=0; vj grant "$CIK" route:0.0.0.0/0 --on "$EXIT" >/dev/null || r=$?
+  LK=$(online laptop); r=0; vj grant "$LK" route:0.0.0.0/0 --on "$EXIT" >/dev/null || r=$?
 fi
 [ $r = 17 ] && phrase | as_vps "$L/tunlion" pending confirm --phrase-file - --yes >/dev/null
 [ $r = 0 ] || [ $r = 17 ] || say "the exit route grant failed ($r)"
@@ -140,12 +146,12 @@ until ls "$V/drop" | grep -q exit-done; do
   sleep 5
 done
 echo done > "$V/work/done"; chown $NOBODY "$V/work/done"
-for d in ci-runner exit-box; do as_vps "$L/tunlion" send "$V/work/done" --to "$d" >/dev/null 2>&1 || say "could not tell $d"; done
+for d in ci-runner exit-box laptop; do as_vps "$L/tunlion" send "$V/work/done" --to "$d" >/dev/null 2>&1 || say "could not tell $d"; done
 
 # ---- 5. the casts
 gh run watch "$RUN" -R "$RS_REPO" --interval 30 >/dev/null 2>&1 || say "record-net run $RUN did not succeed"
 rm -rf "$L/dl"; mkdir -p "$L/dl/casts"
-for role in ci-runner exit-box; do
+for role in ci-runner laptop exit-box; do
   d=$L/dl/$role
   gh run download "$RUN" -R "$RS_REPO" -n "record-net-$role-$SHA" -D "$d" >/dev/null 2>&1 || { say "no casts from $role"; continue; }
   openssl pkeyutl -decrypt -inkey "$L/seal/k.pem" -pkeyopt rsa_padding_mode:oaep -in "$d/k.bin.enc" -out "$d/k.bin"

@@ -1,9 +1,10 @@
 # Site recordings across real networks (scripts/record-site.sh, part "net").
 #
-# Two fresh runners join a throwaway mesh whose owner device (vps) runs on
+# Three fresh runners join a throwaway mesh whose owner device (vps) runs on
 # another network, through an isolated signaling backend published for the
 # run only (inputs.server). ci-runner joins with an expiring single-use join
 # key and records its terminal (join + exec, reach, doctor, exit node);
+# laptop joins as one of the owner's own devices and records the exit node;
 # exit-box joins with its own key and serves as the exit node. The keys come
 # as masked secrets set for this run and deleted after it
 # (scripts/record-site/net.sh). Nothing here touches the owner's own mesh.
@@ -43,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        role: [ci-runner, exit-box]
+        role: [ci-runner, laptop, exit-box]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -82,7 +83,7 @@ jobs:
           RS_SSH_PUB: ${{ steps.in.outputs.ssh_pub }}
           RS_HOLD: ${{ steps.in.outputs.hold }}
           RS_OUT: ${{ runner.temp }}/out
-          CI_JOIN_KEY: ${{ matrix.role == 'ci-runner' && secrets.RS_NET_KEY_CI || secrets.RS_NET_KEY_EXIT }}
+          CI_JOIN_KEY: ${{ matrix.role == 'ci-runner' && secrets.RS_NET_KEY_CI || matrix.role == 'laptop' && secrets.RS_NET_KEY_LAPTOP || secrets.RS_NET_KEY_EXIT }}
         run: |
           [ -n "$CI_JOIN_KEY" ] || { echo "no join key secret for ${{ matrix.role }}"; exit 1; }
           sudo -E bash scripts/record-site/net/runner.sh ${{ matrix.role }}

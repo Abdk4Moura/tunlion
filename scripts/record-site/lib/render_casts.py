@@ -30,6 +30,8 @@ for s in json.load(open(spec_path)):
     argv = [sys.executable, os.path.join(here, "render.py"), s["cast"], base, "--title", s["title"],
             "--public-ips", "--ips-out", ips,
             "--redact", r"tlk_[A-Za-z0-9_\-]{8,}=>tlk_(the key is never shown)"]
+    for r_ in s.get("redact", []):
+        argv += ["--redact", r_]
     if s.get("max_gap"):
         argv += ["--max-gap", str(s["max_gap"])]
     r = subprocess.run(argv, capture_output=True, text=True)
@@ -42,6 +44,8 @@ for s in json.load(open(spec_path)):
         os.remove(ips)
     if "tlk_(the key is never shown)" in open(base + ".svg").read():
         red.append("a join key token blanked")
+    if s.get("redact"):
+        red.append("the run's throwaway signaling address (a trycloudflare.com name) shown as signal.example.net")
     notes = s.get("notes", "")
     for line in r.stdout.splitlines():
         if line.startswith("idle waits shortened"):
