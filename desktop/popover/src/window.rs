@@ -19,7 +19,7 @@ mod access_ui;
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, HereRule, OpenRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, HereRule, OpenRow, Override, PlainRow, ProofWay, ServiceLine, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -88,6 +88,12 @@ pub struct State {
     picked: HashMap<i32, usize>,
     in_flight: Option<i32>,
     settings: Vec<wm::Setting>,
+    /// Ports found listening here that could be shared (`expose --list
+    /// --json`), read only when the person asks (Find things to share): the
+    /// look opens a connection to each listener.
+    found: Vec<wm::Service>,
+    /// Whether that look was made.
+    found_looked: bool,
     fleet: wm::Fleet,
     sel: String,
     filter: String,
@@ -290,6 +296,8 @@ impl State {
             picked: HashMap::new(),
             in_flight: None,
             settings: vec![],
+            found: vec![],
+            found_looked: false,
             fleet: wm::Fleet::default(),
             sel: "this".into(),
             filter: String::new(),
@@ -737,7 +745,15 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
     ui.set_as_of(if s.read_failed.is_some() { wm::local(s.read_at, "%H:%M") } else { String::new() }.into());
 }
 
+fn service_line(sv: &wm::Service) -> ServiceLine {
+    ServiceLine { name: sv.name.clone().into(), said: sv.said.clone().into(), port: i32::from(sv.port), mine: sv.mine, usable: sv.usable }
+}
+
 fn render_this(ui: &AppWindow, s: &State) {
+    let mine: Vec<ServiceLine> = wm::services(&s.status).iter().filter(|x| x.mine).map(service_line).collect();
+    ui.set_here_services(list(mine));
+    ui.set_here_found(list(s.found.iter().map(service_line).collect()));
+    ui.set_found_looked(s.found_looked);
     let own = s.view.as_ref().filter(|(n, _)| *n == s.me).map(|(_, v)| v);
     let lines = wm::here_lines(&s.devices, &s.here, own, s.now);
     // Each line opens to its devices by name and the rules behind it.
@@ -797,6 +813,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     let rtt = s.rtt.get(&d.name).copied();
     sync(ui.get_device_glance(), wm::glance(&d, rtt, s.now).iter().map(fact).collect(), |m| ui.set_device_glance(m));
     sync(ui.get_device_addrs(), wm::addresses(&d).iter().map(fact).collect(), |m| ui.set_device_addrs(m));
+    ui.set_device_services(list(wm::services_on(&wm::services(&s.status), &d.key).iter().map(service_line).collect()));
     ui.set_device_lock(d.lockdown == Some(true));
     ui.set_lock_busy(s.lock_busy.as_ref().is_some_and(|x| x.as_deref() == Some(d.name.as_str())));
     ui.set_cut_busy(s.proof.as_ref().is_some_and(|p| matches!(&p.what, ProofFor::Cut { name, .. } if name == &d.name)));
@@ -1341,6 +1358,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     {
         s.settings = wm::settings(v);
     }
+
     // The Fleet reads. `owner list` refuses where there is no owner store:
     // that refusal is "no Fleet here". One that did not answer changes
     // nothing shown.
@@ -2155,6 +2173,16 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
     start_proof(c, ProofFor::Cut { action, argv, name, shown }, false);
 }
 
+/// What a share, rename or stop came to: the window's line on success, the
+/// CLI's own sentence on a refusal.
+fn service_done(c: &Ctx, r: common::Ran, ok: &str, failed: &str) {
+    match r {
+        common::DaemonReply::Answered(_) => c.say(1, ok.to_string()),
+        common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("{failed}: {}", wm::said_line(&said))),
+        common::DaemonReply::NoAnswer(n) => c.say(2, format!("{failed}: {n}. Check tunlion expose.")),
+    }
+}
+
 /// Forget a device on this device: the CLI's own `devices forget`, once the
 /// window's one-line confirmation was answered, and only where the CLI
 /// offers it (`canForget`). The read after it drops the row.
@@ -2835,6 +2863,89 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_forget_device(move |name| forget_device(&c, name.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_open_service(move |name| {
+            let url = wm::service_url(&name);
+            let opener = if cfg!(target_os = "macos") {
+                ("open".to_string(), vec![url.clone()])
+            } else if cfg!(windows) {
+                ("explorer".to_string(), vec![url.clone()])
+            } else {
+                ("xdg-open".to_string(), vec![url.clone()])
+            };
+            if spawn_first(&[opener]) {
+                c.say(1, format!("Opening {url} in your browser."));
+            } else {
+                c.say(2, format!("Couldn't open a browser here. The address is {url}"));
+            }
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_find_services(move || {
+            c.say(3, "Looking for things to share here…");
+            let c2 = c.clone();
+            crate::off_thread(
+                || common::run_json(&["expose", "--list", "--json"], READ),
+                move |r| {
+                    let Some(ui) = c2.ui.upgrade() else { return };
+                    match r {
+                        Some(common::DaemonReply::Answered(v)) => {
+                            let mut s = c2.st.borrow_mut();
+                            s.found = wm::found(&v);
+                            s.found_looked = true;
+                            let n = s.found.len();
+                            render_this(&ui, &s);
+                            drop(s);
+                            c2.say(1, if n == 0 { "Nothing found listening here to share.".to_string() } else { format!("Found {n} you could share.") });
+                        }
+                        _ => c2.say(2, "Couldn't look for things to share here. Check tunlion expose."),
+                    }
+                },
+            );
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_share_found(move |port, name| {
+            let Ok(port) = u16::try_from(port) else { return };
+            c.say(3, "Working…");
+            let name = name.to_string();
+            c.run(wm::share_argv(port, &name), move |c, r| service_done(c, r, &format!("Shared as http://{name} with all your devices."), "Couldn't share it"));
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_share_port(move |text| {
+            let Some(port) = text.trim().parse::<u16>().ok().filter(|p| *p != 0) else {
+                c.say(2, "Type a port number, 1 to 65535.");
+                return;
+            };
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_share_port_text("".into());
+            }
+            c.say(3, "Working…");
+            c.run(wm::share_port_argv(port), move |c, r| service_done(c, r, &format!("Port {port} is shared with all your devices."), "Couldn't share it"));
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_rename_service(move |port, name| {
+            let Ok(port) = u16::try_from(port) else { return };
+            let name = name.trim().to_string();
+            c.say(3, "Working…");
+            c.run(wm::rename_argv(port, &name), move |c, r| service_done(c, r, &format!("Renamed: open it as http://{name}"), "Couldn't rename it"));
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_stop_service(move |port| {
+            let Ok(port) = u16::try_from(port) else { return };
+            c.say(3, "Working…");
+            c.run(wm::stop_argv(port), move |c, r| service_done(c, r, &format!("Port {port} is no longer shared."), "Couldn't stop sharing it"));
+        });
     }
     {
         let c = c.clone();
@@ -3561,6 +3672,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/sendwait", true),
     ("A/sendauto", true),
     ("A/this", false),
+    // A device's named services (status --json `services`).
+    ("A/services", false),
     ("A/thiswhy", false),
     ("A/pinned", false),
     ("A/stopped", false),
@@ -3852,6 +3965,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     {
         let mut s = st.borrow_mut();
         s.preview = Some(pv);
+        // The look Find things to share makes, as if asked.
+        s.found = wm::found(&v["expose"]);
+        s.found_looked = true;
     }
     apply(
         ui,
@@ -3970,6 +4086,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "offline" | "offlinewhy" | "offlinenever" => sel(&c, "old-laptop", true),
         "jane" | "janeend" => sel(&c, "jane", false),
+        "services" => sel(&c, "nas", false),
         "sam" | "samend" => sel(&c, "sam", false),
         "this" | "join" => sel(&c, "this", false),
         // Send files opened: the devices by name and the rule behind it.

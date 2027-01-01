@@ -679,6 +679,33 @@ pub fn engine_now(clock_now: u64, store: &Store, self_key: Option<&DeviceKey>, l
     (now != 0).then_some(now)
 }
 
+/// One live service: its device, name and port, and whether its device is
+/// one of the owner's own (only those serve a bare name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveService {
+    pub device: DeviceKey,
+    pub name: String,
+    pub port: u16,
+    pub owners: bool,
+}
+
+/// Every live service in a verified store, as the engine decides it
+/// ([`Engine::services`]), with whether its device is owner-enrolled. The
+/// names zone, the front door and every listing read this; none picks
+/// publishes itself. Pure. Empty with no trusted time.
+pub fn services_in(store: &Store, local: &LocalState, self_key: &DeviceKey, clock_now: u64) -> Vec<LiveService> {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return Vec::new() };
+    let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), overlay_prefixes(), now);
+    let engine = b.engine(now);
+    engine
+        .services()
+        .iter()
+        .filter_map(|(d, n, p)| {
+            Some(LiveService { device: access_store::parse_device_id(d)?, name: n.clone(), port: *p, owners: engine.owner_enrolled(d) })
+        })
+        .collect()
+}
+
 /// Decide from a verified store snapshot, knowing no address of this host:
 /// a Route ask is refused. Pure: no I/O, no clock read.
 pub fn decide_in(

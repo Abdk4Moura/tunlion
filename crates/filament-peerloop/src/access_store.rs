@@ -1119,6 +1119,11 @@ fn signer_for(pk: &PublicKey, kind: Kind, creds: &BTreeSet<PublicKey>) -> Option
     }
 }
 
+/// A time that may be unsaid, as the engine's `0` for "not said".
+fn to_time_or_zero(t: Option<Time>) -> i64 {
+    t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(0)
+}
+
 fn to_time(t: Option<Time>) -> i64 {
     t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(FOREVER)
 }
@@ -1277,6 +1282,14 @@ fn resolve_never(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option
     Some(AccessObject::Never { who: convert_grantee(who), verb: convert_verb(*verb), on: convert_target(on), signer })
 }
 
+fn resolve_publish(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<AccessObject> {
+    let (object, signer_pk) = store.named(h)?;
+    let Object::Publish { service, port, at } = object else { return None };
+    let dev = signer_pk.device_key()?;
+    let signer = signer_for(signer_pk, Kind::Publish, creds)?;
+    Some(AccessObject::Publish { device: device_id(&dev), service: service.clone(), port: *port, at: to_time_or_zero(*at), signer })
+}
+
 /// A redeem's proof under one auth key's public key: an Ed25519 check,
 /// made once per process for the same bytes. The answer is a fact about
 /// immutable inputs (the key, the signed message, the proof), and every
@@ -1385,12 +1398,13 @@ fn convert_object(
         Object::Pair { subject, until, introduced_by } => {
             Some(AccessObject::Pair(pair_of(signer_pk, subject, *until, introduced_by, signer)?))
         }
-        Object::Publish { service, port } => {
+        Object::Publish { service, port, at } => {
             let dev = signer_pk.device_key()?;
             Some(AccessObject::Publish {
                 device: device_id(&dev),
                 service: service.clone(),
                 port: *port,
+                at: to_time_or_zero(*at),
                 signer,
             })
         }
@@ -1400,7 +1414,10 @@ fn convert_object(
                 Some(g) => Revoked::Grant(g),
                 None => match resolve_allowance(store, grant, creds) {
                     Some(a) => Revoked::Allowance(a),
-                    None => Revoked::Never(Box::new(resolve_never(store, grant, creds)?)),
+                    None => match resolve_never(store, grant, creds) {
+                        Some(n) => Revoked::Never(Box::new(n)),
+                        None => Revoked::Publish(Box::new(resolve_publish(store, grant, creds)?)),
+                    },
                 },
             },
             signer,
@@ -2295,6 +2312,37 @@ impl GrantRow {
     pub fn counts(&self) -> bool {
         self.signer_live && !self.revoked && !self.ended && !self.subject_cut
     }
+}
+
+/// One publish held: its name (as a revoke names it), its device, the service
+/// and port, and whether a counting revoke retracted it (the engine's rule:
+/// its own device or owner proof).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishRow {
+    pub name: Hash,
+    pub device: DeviceKey,
+    pub service: String,
+    pub port: u16,
+    pub revoked: bool,
+}
+
+/// Every publish held, with the engine's verdict on whether it was retracted.
+/// What a device SERVES is `Engine::services` (newest holds); this lists the
+/// objects, for the one writer that retracts them. Pure.
+pub fn publish_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64) -> Vec<PublishRow> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds = credential_keys(store);
+    store
+        .of_kind(Kind::Publish)
+        .filter_map(|(h, s)| {
+            let Object::Publish { service, port, .. } = &s.object else { return None };
+            let device = s.signer.device_key()?;
+            let converted = resolve_publish(store, h, &creds)?;
+            Some(PublishRow { name: *h, device, service: service.clone(), port: *port, revoked: engine.is_publish_revoked(&converted) })
+        })
+        .collect()
 }
 
 /// Every grant held, signed on its own, as a batch item, or by answering a
@@ -3449,7 +3497,7 @@ fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<tunlion_object
         .collect()
 }
 
-fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey, live: &ServiceGrants) -> bool {
     let signer_is_peer = s.signer.device_key().as_ref() == Some(peer);
     match &s.object {
         Object::Pair { subject, .. } => subject == peer || signer_is_peer,
@@ -3465,11 +3513,37 @@ fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bo
         },
         Object::Revoke { grant } => store.get(grant).is_some_and(|gs| match &gs.object {
             Object::Grant(g) | Object::Answer { scope: Some(g), .. } => grant_involves_peer(g, peer),
+            Object::Publish { .. } => publish_visible_to_outsider(gs, peer, live),
             _ => false,
         }),
+        Object::Publish { .. } => publish_visible_to_outsider(s, peer, live),
         Object::Freeze { device } | Object::Remove { device } => device == peer,
         _ => false,
     }
+}
+
+/// The connect grants on services that count now, as `(service device,
+/// service, grantee device)`: what an outsider may be told. Computed once per
+/// view, as this device (`local_device`) decides, through [`grant_rows`].
+pub(crate) type ServiceGrants = BTreeSet<(DeviceKey, String, DeviceKey)>;
+
+fn service_grants(store: &Store, local_device: Option<&DeviceKey>, now: u64) -> ServiceGrants {
+    grant_rows(store, local_device, &LocalState::default(), now)
+        .into_iter()
+        .filter(|r| !r.revoked && !r.ended && r.grant.verb == GrantVerb::Connect)
+        .filter_map(|r| match (&r.grant.target, &r.grant.from) {
+            (Target::Service(d, n), Grantee::Device(g)) => Some((*d, n.clone(), *g)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An outsider learns a service only while a grant on it that counts names
+/// the outsider: then it can resolve the name it may use, and nothing else
+/// this device serves.
+fn publish_visible_to_outsider(s: &Signed, peer: &DeviceKey, live: &ServiceGrants) -> bool {
+    let (Object::Publish { service, .. }, Some(dev)) = (&s.object, s.signer.device_key()) else { return false };
+    live.contains(&(dev, service.clone(), *peer))
 }
 
 fn history_within_retention(store: &Store, now: u64) -> BTreeSet<Hash> {
@@ -3610,6 +3684,7 @@ fn object_visible_to_scope(
     scope: GossipPeerScope,
     retained_history: Option<&BTreeSet<Hash>>,
     related: &BTreeSet<DeviceKey>,
+    live: &ServiceGrants,
 ) -> bool {
     match scope {
         GossipPeerScope::OwnerEnrolled => match s.object.kind() {
@@ -3620,7 +3695,7 @@ fn object_visible_to_scope(
             _ => true,
         },
         GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer, related),
-        GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
+        GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer, live),
     }
 }
 
@@ -3676,6 +3751,9 @@ fn insert_needs(
 /// applied is never confirmed by its fingerprint equalling ours.
 pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPeerScope, now: u64) -> BTreeSet<Hash> {
     let retained = (scope == GossipPeerScope::OwnerEnrolled).then(|| history_within_retention(store, now));
+    // Once per view: which service grants count (only an outsider's view
+    // asks).
+    let live = if matches!(scope, GossipPeerScope::Outsider(_)) { service_grants(store, sender, now) } else { ServiceGrants::new() };
     let mut creds: BTreeMap<&PublicKey, Vec<Hash>> = BTreeMap::new();
     let mut records: BTreeMap<KeyId, Vec<Hash>> = BTreeMap::new();
     for (h, s) in store.iter() {
@@ -3699,7 +3777,7 @@ pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPe
     };
     let mut shown: BTreeSet<Hash> = store
         .iter()
-        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref(), &related))
+        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref(), &related, &live))
         .map(|(h, _)| *h)
         .collect();
     loop {
@@ -8825,7 +8903,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "jellyfin".into(), port: 8096 },
+                Object::Publish { service: "jellyfin".into(), port: 8096, at: None },
             ))
             .unwrap();
         pstore
@@ -8871,7 +8949,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "metrics".into(), port: 9100 },
+                Object::Publish { service: "metrics".into(), port: 9100, at: None },
             ))
             .unwrap();
         pstore
@@ -9298,7 +9376,7 @@ mod tests {
             let grant = Grant { accounts: None, intro: None, from: Grantee::Device(other), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(dev(i)), until: None };
             vec![
                 sign_ed(&kps[i].0, Object::History { seq: 0, at: 100, subject: other, verb: "shell".into(), outcome: "denied".into(), prev: [0; 32] }),
-                sign_ed(&kps[i].0, Object::Publish { service: format!("p{i}"), port: 9000 + i as u16 }),
+                sign_ed(&kps[i].0, Object::Publish { service: format!("p{i}"), port: 9000 + i as u16, at: None }),
                 sign_ed(&kps[i].0, Object::Grant(grant.clone())),
                 sign_ed(&kps[i].0, Object::Request { grant, at: 100, note: None }),
             ]
@@ -9415,7 +9493,7 @@ mod tests {
         // The member's own device-layer objects, made while it was offline.
         let mut member_only: Vec<Signed> = Vec::new();
         for port in [39555u16, 39557, 39777, 39998, 40001, 40002] {
-            member_only.push(sign_ed(&b_kp, Object::Publish { service: format!("p{port}"), port }));
+            member_only.push(sign_ed(&b_kp, Object::Publish { service: format!("p{port}"), port, at: None }));
             member_only.push(sign_ed(&b_kp, grant(a_dev, Target::Service(b_dev, format!("p{port}")))));
         }
         let open = |tag: &str, objs: &[&Signed]| {
@@ -12535,7 +12613,7 @@ mod tests {
             .map(|p| {
                 sign_ed(
                     &out_kp,
-                    Object::Publish { service: format!("svc-{p}"), port: 8000 + p as u16 },
+                    Object::Publish { service: format!("svc-{p}"), port: 8000 + p as u16, at: None },
                 )
                 .encode()
             })
@@ -12874,7 +12952,7 @@ mod tests {
             .map(|i| {
                 sign_ed(
                     &runner_kp,
-                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16 },
+                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16, at: None },
                 )
                 .encode()
             })
@@ -13393,6 +13471,7 @@ mod tests {
                     Object::Publish {
                         service: format!("svc-{i}"),
                         port: 9100 + i,
+                        at: None,
                     },
                 ))
                 .unwrap();
@@ -13779,12 +13858,12 @@ mod tests {
         for h in [&req_hash, &decline_hash, &withdraw_hash] {
             let s = ps.store().get(h).unwrap();
             assert!(
-                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None, &BTreeSet::new()),
+                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None, &BTreeSet::new(), &service_grants(ps.store(), None, 0)),
                 "the asker sees {}",
                 hex::encode(h)
             );
             assert!(
-                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None, &BTreeSet::new()),
+                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None, &BTreeSet::new(), &service_grants(ps.store(), None, 0)),
                 "no one else sees {}",
                 hex::encode(h)
             );
@@ -14038,7 +14117,7 @@ mod tests {
         let visible: Vec<Hash> = ps_asker
             .store()
             .iter()
-            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None, &BTreeSet::new()))
+            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None, &BTreeSet::new(), &service_grants(ps_asker.store(), None, 0)))
             .map(|(h, _)| *h)
             .collect();
         assert!(visible.contains(&withdraw_hash), "the withdraw is sent to the target");

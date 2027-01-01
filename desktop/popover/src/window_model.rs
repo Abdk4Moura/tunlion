@@ -649,6 +649,85 @@ pub fn forget_argv(name: &str) -> Vec<String> {
     vec!["devices".into(), "forget".into(), "-y".into(), "--".into(), name.into()]
 }
 
+/// One named service, as the CLI lists it (`status --json` `services`, the
+/// core's `services_view` rows): the name to open it by and the core's words
+/// for where it is and who may use it. The window decides none of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Service {
+    pub name: String,
+    pub said: String,
+    pub port: u16,
+    pub mine: bool,
+    pub usable: bool,
+    pub device_key: String,
+}
+
+fn service_of(v: &Value) -> Option<Service> {
+    Some(Service {
+        name: safe_text(v["name"].as_str()?),
+        said: safe_text(v["said"].as_str().unwrap_or("")),
+        port: u16::try_from(v["port"].as_u64()?).ok()?,
+        mine: v["mine"].as_bool() == Some(true),
+        usable: v["usable"].as_bool() == Some(true),
+        device_key: v["device_key"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+/// Every service `status --json` lists. Pure.
+pub fn services(status: &Value) -> Vec<Service> {
+    status["services"].as_array().map(|a| a.iter().filter_map(service_of).collect()).unwrap_or_default()
+}
+
+/// The services on the device with key `key` (hex). Pure.
+pub fn services_on(all: &[Service], key: &str) -> Vec<Service> {
+    all.iter().filter(|s| !key.is_empty() && s.device_key.eq_ignore_ascii_case(key)).cloned().collect()
+}
+
+/// What `expose --list --json` found listening here that could be shared,
+/// each under the name it would be shared as. Pure.
+pub fn found(list: &Value) -> Vec<Service> {
+    list["found"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| {
+                    let port = u16::try_from(v["port"].as_u64()?).ok()?;
+                    Some(Service { name: safe_text(v["name"].as_str()?), said: format!("port {port}"), port, mine: true, ..Service::default() })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The address a service opens at: its name, no port (the front door
+/// implies it). Pure.
+pub fn service_url(name: &str) -> String {
+    format!("http://{name}/")
+}
+
+/// `tunlion expose PORT NAME --peer mine`: share a port under a name with
+/// every one of your devices, the CLI's own share. Pure.
+pub fn share_argv(port: u16, name: &str) -> Vec<String> {
+    vec!["expose".into(), port.to_string(), name.into(), "--peer".into(), "mine".into()]
+}
+
+/// `tunlion expose PORT`: share a port under the name the CLI suggests, with
+/// every one of your devices. Pure.
+pub fn share_port_argv(port: u16) -> Vec<String> {
+    vec!["expose".into(), port.to_string(), "--peer".into(), "mine".into()]
+}
+
+/// `tunlion expose PORT NAME`: rename a share; who may use it stays. Pure.
+pub fn rename_argv(port: u16, name: &str) -> Vec<String> {
+    vec!["expose".into(), port.to_string(), name.into()]
+}
+
+/// `tunlion expose PORT --off --yes`: stop sharing, confirmed in the window.
+/// Pure.
+pub fn stop_argv(port: u16) -> Vec<String> {
+    vec!["expose".into(), port.to_string(), "--off".into(), "--yes".into()]
+}
+
 pub fn side_row(d: &Device, now: u64) -> SideRow {
     let status = status_line(d, now);
     let line = row_line(d);
@@ -2796,6 +2875,26 @@ mod tests {
         assert_eq!(timed[0].0, "Last change");
         assert_eq!(timed[0].1, format!("Delivered {}", when_words(5000, 1000)));
         assert_eq!(timed[1], ("Access ends".to_string(), when_words(9000, 1000)));
+    }
+
+    #[test]
+    fn services_are_the_cli_rows_and_actions_are_the_cli_verbs() {
+        let st = json!({"services": [
+            {"name": "jellyfin", "said": "port 8096, for all your devices", "port": 8096, "mine": true, "usable": true, "device_key": "AB01"},
+            {"name": "notes.mac", "said": "on mac, not shared with this device", "port": 8080, "mine": false, "usable": false, "device_key": "cd02"},
+            {"name": "bad", "port": 70000}
+        ]});
+        let all = services(&st);
+        assert_eq!(all.len(), 2, "a row the CLI could not have made is dropped");
+        assert_eq!(services_on(&all, "ab01")[0].name, "jellyfin");
+        assert!(services_on(&all, "").is_empty());
+        let f = found(&json!({"found": [{"port": 3000, "name": "grafana"}]}));
+        assert_eq!((f[0].name.as_str(), f[0].said.as_str()), ("grafana", "port 3000"));
+        assert_eq!(service_url("jellyfin"), "http://jellyfin/");
+        assert_eq!(share_argv(3000, "grafana"), ["expose", "3000", "grafana", "--peer", "mine"]);
+        assert_eq!(share_port_argv(3000), ["expose", "3000", "--peer", "mine"]);
+        assert_eq!(rename_argv(8096, "media"), ["expose", "8096", "media"]);
+        assert_eq!(stop_argv(8096), ["expose", "8096", "--off", "--yes"]);
     }
 
     #[test]
