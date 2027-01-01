@@ -38,7 +38,7 @@ use std::time::Duration;
 async fn new_build_refuses_state(current: &std::path::Path, new: &std::path::Path, new_ver: &str) -> Option<String> {
     let dir = crate::platform::Paths::config_dir();
     if !filament_peerloop::access_store::PersistentAccessStore::exists(&dir)
-        || filament_peerloop::access_store::state_refusal(&dir).is_some()
+        || filament_peerloop::access_store::state_refusal(&dir, filament_peerloop::access_store::StateCheck::Verified).is_some()
     {
         return None;
     }

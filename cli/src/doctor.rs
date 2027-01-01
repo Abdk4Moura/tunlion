@@ -251,7 +251,7 @@ pub(crate) fn state_problems(dir: &std::path::Path) -> Vec<String> {
                 .err()
                 .map(|e| e.to_string())
         })
-        .chain(crate::state_files::readable_by_this_build(dir).err().map(|e| e.to_string()))
+        .chain(crate::state_files::readable_by_this_build(dir, filament_peerloop::access_store::StateCheck::Verified).err().map(|e| e.to_string()))
         .collect()
 }
 

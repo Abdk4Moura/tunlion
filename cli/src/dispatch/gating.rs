@@ -72,6 +72,21 @@ pub(super) fn state_check_exempt(cmd: &Cmd) -> bool {
     )
 }
 
+/// How far the state check looks for `cmd` (`access_store::StateCheck`).
+/// Every command takes the cheap format check; `up` and `id` take the
+/// verified one too. `up` must not start a daemon on a store that decodes
+/// but does not verify (it would refuse every link forever), and `id` is
+/// what `update` asks of the build it is about to install
+/// (`update_cmd::new_build_refuses_state`), so the new build's answer covers
+/// the same ground as the daemon's start.
+pub(super) fn state_check_depth(cmd: &Cmd) -> filament_peerloop::access_store::StateCheck {
+    use filament_peerloop::access_store::StateCheck;
+    match cmd {
+        Cmd::Up { .. } | Cmd::Id { .. } => StateCheck::Verified,
+        _ => StateCheck::Format,
+    }
+}
+
 #[cfg(test)]
 mod state_check_tests {
     use super::*;
@@ -94,6 +109,21 @@ mod state_check_tests {
         assert!(!state_check_exempt(&doctor(Some("laptop"))), "a device probe must still be refused");
         assert!(state_check_exempt(&Cmd::Reset), "control: an exempt repair verb");
         assert!(state_check_exempt(&Cmd::Uninstall), "uninstall is what a person runs before reset");
+    }
+
+    /// `up` and `id` verify the store before they run; `id` is what `update`
+    /// asks of the build it would install, so it must look as far as the
+    /// daemon's start does. Everything else takes the cheap check.
+    #[test]
+    fn up_and_id_take_the_verified_state_check() {
+        use filament_peerloop::access_store::StateCheck;
+        assert_eq!(state_check_depth(&Cmd::Id { action: None }), StateCheck::Verified);
+        assert_eq!(state_check_depth(&Cmd::Reset), StateCheck::Format);
+        let src = include_str!("gating.rs");
+        let body = src.split("pub(super) fn state_check_depth").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(body.contains("Cmd::Up { .. } | Cmd::Id { .. } => StateCheck::Verified"), "up lost its verified check");
+        let update = include_str!("../update_cmd.rs");
+        assert!(update.contains(".arg(\"id\")"), "update asks the new build something other than `id`");
         let name = "devices.json";
         let d = std::env::temp_dir().join(format!("tunlion-probe-refused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

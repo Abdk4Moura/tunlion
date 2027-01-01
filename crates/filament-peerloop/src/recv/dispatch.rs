@@ -314,7 +314,9 @@ async fn recv_run(
     validate_expect_sha256(expect_sha256.as_deref())?;
     // A daemon never serves state this build cannot read: it would run on a
     // half-read identity and take every device it cannot place for a cut one.
-    if let Some(line) = crate::access_store::state_refusal(&host.config_dir()) {
+    if let Some(line) =
+        crate::access_store::state_refusal(&host.config_dir(), crate::access_store::StateCheck::Verified)
+    {
         bail!("{line}");
     }
     let opened_flow = !daemon

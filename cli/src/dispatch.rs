@@ -560,7 +560,7 @@ pub(crate) async fn async_main() -> Result<()> {
         crate::exit_codes::set_json_mode(true, Some(verb));
     }
     if !exempt {
-        crate::state_files::check_all()?;
+        crate::state_files::check_all(gating::state_check_depth(&cmd))?;
     }
     // Device names: a name given to a device takes the label rule, and a name
     // that selects a device resolves to its stored spelling (device_names.rs).
