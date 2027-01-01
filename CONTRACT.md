@@ -297,7 +297,7 @@ remembered". `--name` sets the local petname (a local alias; the secret is the
 identity).
 
 #### Storing a received secret never re-keys an existing device
-A secret that arrives over the wire (`pair-keep`, `pair-intro`) is stored as
+A secret that arrives over the wire (`pair-keep`) is stored as
 a NEW record. If its proposed name is taken, the name is suffixed (`laptop-2`);
 a secret that some record already holds is refused. The device store refuses
 any write that would replace an existing record's secret (or pin a different
@@ -310,10 +310,8 @@ the secret.
 - `pair-keep` is honoured only from the peer whose code ceremony (SPAKE2)
   confirmed in this receive, on the link that ceremony covers (see
   "One code, one link" below), and only with `--remember`.
-- `pair-intro` is honoured only from a link that resolved to one of our
-  records by pair-proof (`verified_name`), and only if that record was paired
-  directly: a record created by `pair-intro` carries `introducedBy` and may not
-  vouch in turn.
+- `pair-intro` (a secret introduced by a third device) is not accepted: a
+  device's own devices meet through the mesh, and anyone else pairs by code.
 - The interactive `tunlion up` console no longer pairs in-session (it ran a v1
   code and handed a secret over a DataChannel the signaling server could MITM);
   it points at `tunlion add <device>` / `tunlion join <code>`.

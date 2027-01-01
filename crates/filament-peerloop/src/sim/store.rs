@@ -195,21 +195,6 @@ impl RecvStore for SimStore {
         Ok(name.to_string())
     }
 
-    fn devices_store_new(
-        &self,
-        name: &str,
-        _secret: &str,
-        _introduced_by: Option<&str>,
-    ) -> anyhow::Result<String> {
-        self.disk.durable_write("devices_store_new");
-        self.put(name, None);
-        Ok(name.to_string())
-    }
-
-    fn device_was_introduced(&self, _name: &str) -> bool {
-        false
-    }
-
     fn devices_sweep_lapsed(&self, _now: u64) -> usize {
         // The real sweep always rewrites devices.json (with_devices_mut).
         self.disk.durable_write("devices_sweep_lapsed");

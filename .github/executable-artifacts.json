@@ -13,17 +13,6 @@
       ]
     },
     {
-      "path": "cli/tests/loop-stall-lifecycle-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/loop-stall-lifecycle-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
       "path": "cli/tests/loop-stall-hold-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/loop-stall-hold-gates.sh",

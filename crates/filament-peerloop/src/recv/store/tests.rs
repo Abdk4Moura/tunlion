@@ -2009,8 +2009,8 @@ mod pairing_by_key {
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
         let (s1, s2) = ("ab".repeat(32), "cd".repeat(32));
-        store.devices_store_new("page", &s1, None).unwrap();
-        store.devices_store_new("other", &s2, None).unwrap();
+        store.devices_store_new("page", &s1).unwrap();
+        store.devices_store_new("other", &s2).unwrap();
         assert!(store.pairings().is_empty(), "no key proven yet");
         assert_eq!(store.pending_records().len(), 2);
         store.devices_set_remembered_cert("page", &s1, &cert(0x11)).unwrap();
@@ -2035,7 +2035,7 @@ mod pairing_by_key {
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
         let secret = "ab".repeat(32);
-        store.devices_store_new("page", &secret, None).unwrap();
+        store.devices_store_new("page", &secret).unwrap();
         store.devices_set_remembered_cert("page", &secret, &cert(0x11)).unwrap();
         assert!(store.devices_set_remembered_cert("page", &secret, &cert(0x22)).is_err(), "another key knows the secret");
         assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));

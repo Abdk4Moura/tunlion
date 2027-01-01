@@ -71,19 +71,8 @@ pub(crate) fn devices_store_joined_owner(
 }
 
 /// Store a pair secret handed to us over the NETWORK as a NEW record.
-pub(crate) fn devices_store_new(
-    name: &str,
-    secret: &str,
-    introduced_by: Option<&str>,
-) -> Result<String> {
-    store()
-        .devices_store_new(name, secret, introduced_by)
-        .map_err(map_error)
-}
-
-/// Whether the record `name` was created by a `pair-intro`.
-pub(crate) fn device_was_introduced(name: &str) -> bool {
-    store().device_was_introduced(name)
+pub(crate) fn devices_store_new(name: &str, secret: &str) -> Result<String> {
+    store().devices_store_new(name, secret).map_err(map_error)
 }
 
 pub(crate) fn devices_upsert_atomic(

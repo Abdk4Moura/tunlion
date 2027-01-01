@@ -222,12 +222,6 @@ impl RecvStore for SlowStore {
     fn devices_store(&self, _: &str, _: &str) -> anyhow::Result<String> {
         fail()
     }
-    fn devices_store_new(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<String> {
-        fail()
-    }
-    fn device_was_introduced(&self, _: &str) -> bool {
-        false
-    }
     fn devices_sweep_lapsed(&self, _: u64) -> usize {
         0
     }

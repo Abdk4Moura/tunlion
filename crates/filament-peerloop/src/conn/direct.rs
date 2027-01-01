@@ -2702,7 +2702,7 @@ impl Conn {
         // replaces it was born `trusted: true` with a petname, so a
         // `receive <code>` without -y took every offer unasked once QUIC won
         // the race (gate 15 measured it the moment same-host promotion started
-        // working), and `trusted` is also what admits `pair-intro`, l2 and
+        // working), and `trusted` is also what admits l2 and
         // mount opens. It keeps the trust the WebRTC link had: none.
         let ephemeral = pend.ephemeral;
         let (name, secret) = pend.secret;

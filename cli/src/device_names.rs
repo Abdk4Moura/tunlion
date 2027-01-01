@@ -1197,10 +1197,6 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
                     )?,
                     new: normalize_new_name(&new)?,
                 }),
-                Some(DevicesAction::Vouch { a, b }) => Some(DevicesAction::Vouch {
-                    a: resolve_arg_in(&a, &known())?,
-                    b: resolve_arg_in(&b, &known())?,
-                }),
                 None => None,
             };
             Cmd::Devices { action, json }

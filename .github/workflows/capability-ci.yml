@@ -833,9 +833,6 @@ jobs:
   #     while its peer is invalidated: a sid that left (peerleft, shutdown)
   #     gets no link; a device the owner removed or froze (forget, freeze) is
   #     refused as revoked at its hello and never linked again.
-  #   loop-stall-lifecycle-gates.sh  `devices vouch` between two enrolled
-  #     devices is refused by the one reach decision before it announces an
-  #     introduction.
   loop-stall-gates:
     needs: capability-smoke
     if: ${{ !github.event.pull_request.draft && !cancelled() && needs.capability-smoke.result != 'skipped' }}
@@ -873,12 +870,6 @@ jobs:
         env:
           TUNLION_BIN: ${{ runner.temp }}/bin/tunlion
         timeout-minutes: 8
-      - name: Vouch reach gate
-        if: ${{ !cancelled() }}
-        run: bash cli/tests/loop-stall-lifecycle-gates.sh
-        env:
-          TUNLION_BIN: ${{ runner.temp }}/bin/tunlion
-        timeout-minutes: 4
       - name: Upload failing gate work logs
         if: failure()
         uses: ./.github/actions/gate-work-logs
