@@ -1,6 +1,6 @@
 # Direct CLI↔CLI transport — bypass WebRTC/ICE when neither end is a browser
 
-Status: DESIGN. Realizes the long-stubbed `Transport` trait second impl
+Status: built (`crates/filament-transport/src/direct.rs`). Realizes the long-stubbed `Transport` trait second impl
 (`net.rs`: "DataChannelTransport is implementation #1; a QUIC transport for
 CLI↔CLI bulk speed slots in later without touching the transfer logic").
 Motivated by — but NOT causally pinned to — a live failure: two CLIs, one of

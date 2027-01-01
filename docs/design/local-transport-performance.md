@@ -1,6 +1,7 @@
 # Local Transport Performance Analysis
 
-Status: ACTIVE. Analysis of same-machine transfer throughput bottlenecks
+Status: historical analysis (October 2026); re-measure before relying on
+the numbers. Analysis of same-machine transfer throughput bottlenecks
 and the path to 1.6+ GB/s.
 
 ## Measured results

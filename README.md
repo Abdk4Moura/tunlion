@@ -187,6 +187,7 @@ pake/           shared SPAKE2 pairing core (native rlib + wasm)
 deploy/         docker compose: api + redis + coturn + cloudflared
 scripts/        install.sh + install.ps1
 CONTRACT.md     shared REST + event + hook specification
+docs/           user, protocol, design, security, contributing and operations docs
 ```
 
 ## Run it yourself
@@ -198,6 +199,18 @@ cd backend && pip install -r requirements.txt && python app.py
 # Frontend (:5173)
 cd frontend && npm install && npm run dev
 ```
+
+## Documentation
+
+- [CLI guide](cli/README.md): every command, routes and exit nodes, temporary access.
+- [Fleet](docs/user/fleet.md) and [environment variables](docs/user/env-vars.md).
+- [Self-hosting](deploy/README.md) and the [desktop app](desktop/README.md).
+- [Protocol contract](CONTRACT.md) and the [protocol specs](docs/protocol/).
+- [Design documents](docs/design/) and [security reviews](docs/security/); [proofs](proofs/README.md) for the model checks CI runs.
+- [Contributing](CONTRIBUTING.md), [code map](docs/contributing/code-map.md), [dev loop](docs/contributing/dev-loop.md), [testing](docs/contributing/testing/).
+- [Privacy](PRIVACY.md), [security policy](SECURITY.md), [changelog](CHANGELOG.md).
+
+The full index is [docs/README.md](docs/README.md).
 
 ## Contributing
 

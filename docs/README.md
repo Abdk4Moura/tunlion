@@ -1,52 +1,131 @@
-# Tunlion documentation map
+# Tunlion documentation
 
-This directory separates normative references, current planning, designs, and historical working records. Do not treat a dated note or a proposal as a statement about the shipped tree.
+Start with the [README](../README.md) for installation and first use, and the
+[CLI guide](../cli/README.md) for every command. This directory holds the rest,
+sorted by who reads it.
 
-## Authority and precedence
+## Where things live
 
-1. [`../README.md`](../README.md) — product overview, installation, and first-use paths.
-2. [`../CONTRACT.md`](../CONTRACT.md) — **normative** cross-component protocol and UI contract. Update it only for shipped, interoperable behavior.
-3. [`status/CURRENT.md`](status/CURRENT.md) — **canonical current-state index**, verified against a named commit.
-4. [`../ROADMAP.md`](../ROADMAP.md) — **canonical ordered backlog**. It contains commitments, not a historical log.
-5. [`../CHANGELOG.md`](../CHANGELOG.md) — release history.
-
-If sources disagree, verify against the tree and current tests, correct the higher-authority document, and link the older document to its successor.
-
-## Status convention
-
-Every nontrivial design, plan, investigation, and status record must state a status near its title:
-
-- **canonical** — maintained reference for current behavior or policy
-- **active** — approved work in progress; it must also appear in `ROADMAP.md`
-- **proposed** — design/idea, not an implementation claim
-- **implemented** — implementation record; name the verifying commit, test, or release
-- **historical** — preserved context only; re-verify before acting on it
-- **superseded** — retained solely for its trail; link the successor
-
-Use `Last verified` and `Verified against` for documents that make source-level claims. Avoid ambiguous labels such as “done” or “current” without evidence.
-
-## By purpose
-
-| Need | Canonical location |
+| Folder | What it holds |
 |---|---|
-| Product use and installation | `../README.md`, `../cli/README.md` |
-| Fleet enrollment, default access, grants and removal | [`fleet.md`](user/fleet.md) |
-| Protocol and browser/CLI interface | `../CONTRACT.md` |
-| Routing reference / `tunlion man routing` source | `../cli/docs/tunlion-routing.md` |
-| Architecture and platform rules | `architecture/`, `adr-*.md` |
-| Reliability evidence | `resilience.md`, `cli-resilience.md`, `testing/`, `test-topology-coverage.md` |
-| Configuration | `env-vars.md` |
-| Deployment and packages | `../deploy/README.md`, `../packaging/` |
-| Current state and priorities | `status/CURRENT.md`, `../ROADMAP.md` |
-| Designs | `design*.md`, `design/` |
-| Security/review records | `security/`, `reviews/` |
+| `user/` | references for people running tunlion |
+| `protocol/` | normative wire specifications other implementations follow |
+| `design/` | how and why the system is built; each file states its status |
+| `security/` | security boundaries and review records |
+| `contributing/` | building, testing and the house rules for code |
+| `operations/` | running the hosted services and publishing releases |
 
-## Historical material
+Authority, highest first: [`CONTRACT.md`](../CONTRACT.md) is the normative
+cross-component protocol and UI contract; `protocol/` specs are normative for
+their area; design documents are not implementation claims unless their status
+line says built. If a design and the tree disagree, the tree wins: fix the
+document. [`CHANGELOG.md`](../CHANGELOG.md) is the release history.
 
-`archive/` contains immutable handoffs, investigations, completed plans, and working notes. It exists for traceability, not execution:
+## User
 
-- `archive/handoffs/` — dated session and work-state handoffs
-- `archive/plans/` — completed or superseded plans
-- `archive/notes/` — informal working notes
+- [Fleet: connect your own devices](user/fleet.md)
+- [Environment variables](user/env-vars.md)
+- [Temporary access](../cli/docs/temporary-access.md) and
+  [routing](../cli/docs/tunlion-routing.md) (also `tunlion man routing`)
+- [Self-hosting](../deploy/README.md), [desktop app](../desktop/README.md),
+  [Android app](../android/README.md)
 
-New root-level dated plans, agendas, and handoffs are not allowed. Put them in the appropriate `docs/` area and give them a status.
+## Protocol
+
+- [Local discovery, version 1](protocol/local-discovery.md)
+- [PAKE pairing](protocol/pake-pairing.md)
+- [Requests](protocol/requests.md)
+
+## Design
+
+Identity and access:
+[access](design/access.md),
+[access agreements](design/access-agreements.md),
+[fleet auto-mesh](design/fleet-automesh.md),
+[device removal](design/removal-service.md).
+
+Transport and links:
+[direct transport](design/direct-transport.md),
+[adaptive transport](design/adaptive-transport.md),
+[transport lifecycle](design/transport-lifecycle.md),
+[link liveness](design/link-liveness.md),
+[transfer state machine](design/transfer-state-machine.md),
+[durable peer session](design/durable-peer-session.md),
+[convergent session](design/convergent-session.md),
+[hole punching](design/holepunch.md),
+[direct-to-relay fallback](design/direct-to-relay-fallback.md),
+[L2 per-stream QUIC](design/l2-perstream-quic.md),
+[UDP-hostile networks](design/udp-hostile.md),
+[local transport performance](design/local-transport-performance.md).
+
+Overlay and routes:
+[ADR-0001 WireGuard L3](design/adr-0001-wireguard-l3.md),
+[L3 over relay](design/l3-over-relay.md),
+[overlay durability](design/overlay-durability.md),
+[overlay kernel mode by default](design/overlay-kernel-default.md),
+[Windows overlay service](design/windows-overlay-service.md),
+[subnet routes](design/subnet-routes.md).
+
+Discovery and signaling:
+[local discovery](design/local-discovery.md),
+[decentralized rendezvous](design/decentralized-rendezvous.md),
+[edge signaling](design/edge-signaling.md).
+
+Reliability ledgers:
+[browser](design/resilience-browser.md),
+[CLI](design/resilience-cli.md),
+[transport resilience](design/transport-resilience.md),
+[observability](design/observability.md).
+
+Structure:
+[platform boundaries](design/platform-boundaries.md),
+[cross-platform capabilities](design/cross-platform.md),
+[sans-IO core](design/sans-io-core.md),
+[engine driver](design/engine-driver.md),
+[core library](design/core-library.md),
+[libtunlion](design/libtunlion.md),
+[view model](design/view-model.md),
+[product interface](design/product-interface.md),
+[tile interaction](design/tile-interaction-v2.md),
+[startup and footprint](design/footprint.md).
+
+## Security
+
+- [Security policy](../SECURITY.md) and [privacy statement](../PRIVACY.md)
+- [Mount containment](security/mount-containment.md)
+- [`--shell-user` permission boundary](security/shell-user-permissions.md)
+- [Web shell review](security/web-shell-review.md)
+- [Reviewing signed structures](security/signed-struct-review.md)
+- [Proofs](../proofs/README.md): the model checks CI runs
+
+## Contributing
+
+- [CONTRIBUTING](../CONTRIBUTING.md), [code map](contributing/code-map.md),
+  [dev container](contributing/devcontainer.md)
+- [The fast dev loop](contributing/dev-loop.md) and
+  [the CI fast lane](contributing/ci-fast-lane.md)
+- [Output rules](contributing/output-rules.md): what the CLI may print
+- Testing: [user flows](contributing/testing/user-flows.md),
+  [coverage ledger](contributing/testing/coverage-ledger.md),
+  [topology coverage](contributing/testing/topology-coverage.md),
+  [per-OS CI](contributing/testing/per-os-ci.md),
+  [durability soak](contributing/testing/durability-soak.md),
+  [rule-book fuzzing](contributing/testing/dst-rulebook-fuzz.md),
+  [artifact registry](contributing/testing/artifact-registry.md),
+  [test allowances](contributing/testing/test-allowances.md),
+  [tunlion in CI](contributing/testing/ci-dogfood.md)
+- [The lab](../lab/README.md) and [chaos fuzzing](../fuzz/chaos/README.md)
+
+## Operations
+
+- [Cloudflare signaling duplicate](operations/cf-signaling.md)
+- [apt and rpm repositories](operations/packaging-repos.md)
+- [Android release signing](operations/android-release-signing.md)
+- [Desktop owner setup](../desktop/OWNER-SETUP.md) and [signing](../desktop/SIGNING.md)
+- [Status page](../deploy/status/README.md), [showcase](operations/showcase.md)
+
+## Status lines
+
+Every design document states its status near the title: built, partly built,
+proposed, or historical. A proposal is not a claim about the shipped tree.
+Session notes, handoffs and dated plans do not belong in the repository.

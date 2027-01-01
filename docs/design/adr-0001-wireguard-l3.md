@@ -1,6 +1,8 @@
 # ADR-0001: Adopt WireGuard as the default L3 data plane
 
-- Status: Proposed
+- Status: Partly built. A kernel-WireGuard carrier ships behind
+  `serve-tun --wireguard` on Linux (`cli/src/wg.rs`); it is not the default
+  data plane.
 - Date: 2026-07-25
 - Deciders: project owner (Abdk4Moura)
 - Related: `docs/design/adaptive-transport.md`
