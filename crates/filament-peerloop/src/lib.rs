@@ -74,6 +74,7 @@ pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
 pub mod link_end;
+pub mod relay_cause;
 pub mod route_kind;
 pub mod warm_view;
 pub mod device_name;

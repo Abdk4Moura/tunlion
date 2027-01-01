@@ -631,6 +631,14 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let names = crate::names_doctor::facts().await;
     let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
     let log = daemon_log_facts(&crate::platform::Paths::config_path("daemon.log"));
+    // The UDP port the running daemon's direct connections use (its
+    // `cap-status`), and the one the setting asks for.
+    let held_port = crate::ctl::try_cap_status()
+        .await
+        .and_then(|r| filament_transport::direct::port::from_report(&r["direct_port"]));
+    let wanted_port = filament_transport::direct::port::wanted(
+        context.setting(filament_transport::direct::port::SETTING, None).as_deref(),
+    );
 
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history);
@@ -640,6 +648,11 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
         v["ice"]["stun"] = json!(stun_servers);
+        v["ice"]["direct_port"] = json!({
+            "port": held_port.map(|p| p.port),
+            "wanted": wanted_port,
+            "note": held_port.and_then(|p| filament_transport::direct::port::fallback_note(&p)),
+        });
         v["daemon_log"] = log.clone();
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
@@ -810,6 +823,10 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ),
     }
     crate::outln!("  {:<13} {}", "", ui::paint(Tone::Dim, &stun_list_line(&stun_servers)));
+    {
+        let (tone, line) = direct_port_line(held_port, wanted_port);
+        crate::outln!("  {:<13} {}", "", ui::paint(tone, &line));
+    }
 
     // Local discovery.
     {
@@ -1000,6 +1017,25 @@ enum IceResult {
     Ok { srflx: String, class: String, ms: u64 },
     NoServer,
     Failed(String),
+}
+
+/// The line under the ice/stun row about the UDP port direct connections
+/// use: the one the running daemon holds (and why it is not the one asked
+/// for, `direct::port::fallback_note`), or the one it will ask for. Pure.
+fn direct_port_line(held: Option<filament_transport::direct::port::DirectPort>, wanted: u16) -> (Tone, String) {
+    match held {
+        Some(p) => match filament_transport::direct::port::fallback_note(&p) {
+            Some(note) => (Tone::Warn, note),
+            None => (
+                Tone::Dim,
+                format!("direct connections use UDP {}: open it on a firewalled host (setting direct-port)", p.port),
+            ),
+        },
+        None => (
+            Tone::Dim,
+            format!("direct connections will use UDP {wanted} when the daemon runs (setting direct-port)"),
+        ),
+    }
 }
 
 /// One STUN binding to learn the srflx address: fetch the config's iceServers,
@@ -1473,6 +1509,17 @@ mod tests {
         assert_eq!(v.culprit, Some(Phase::Establishing));
         assert!(v.line.contains("FAILED"));
         assert!(v.line.contains("establishing"));
+    }
+
+    #[test]
+    fn the_direct_port_line_names_the_port_and_a_fallback() {
+        use filament_transport::direct::port::DirectPort;
+        let (tone, line) = direct_port_line(Some(DirectPort { port: 47822, wanted: 47822 }), 47822);
+        assert!(matches!(tone, Tone::Dim) && line.contains("UDP 47822") && line.contains("direct-port"), "{line}");
+        let (tone, line) = direct_port_line(Some(DirectPort { port: 39001, wanted: 47822 }), 47822);
+        assert!(matches!(tone, Tone::Warn) && line.contains("UDP 39001") && line.contains("UDP 47822"), "{line}");
+        let (_, line) = direct_port_line(None, 41641);
+        assert!(line.contains("UDP 41641"), "{line}");
     }
 
     #[test]

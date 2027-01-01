@@ -88,6 +88,10 @@ pub struct DirectRaceState {
     /// The relay leg's TURN allocation, one per process, kept ahead of time
     /// (`relay::pool`). Started by the first direct attempt that may relay.
     pub relay_pool: filament_transport::relay::pool::RelayPool,
+    /// Why each peer's link rides the relay when the cause is known
+    /// (`relay_cause::relay_cause`), by pid: written when a race ends,
+    /// read by the fallback's log line and `list-warm`.
+    pub relay_causes: Arc<std::sync::Mutex<HashMap<String, crate::relay_cause::RelayCause>>>,
 }
 
 impl Default for DirectRaceState {
@@ -101,6 +105,29 @@ impl Default for DirectRaceState {
             held_signals: SimHashMap::default(),
             direct_gathering: HashMap::new(),
             direct_gathered: Arc::new(std::sync::Mutex::new(Vec::new())),
+            relay_causes: Default::default(),
+        }
+    }
+}
+
+/// Record why `pid`'s link rides the relay (`None`: no cause known, or the
+/// direct path works). Bounded: a daemon meets many sids over its life.
+fn note_relay_cause(
+    causes: &std::sync::Mutex<HashMap<String, crate::relay_cause::RelayCause>>,
+    pid: &str,
+    cause: Option<crate::relay_cause::RelayCause>,
+) {
+    const MAX_CAUSES: usize = 256;
+    let mut m = causes.lock().unwrap_or_else(|p| p.into_inner());
+    match cause {
+        Some(c) => {
+            if m.len() >= MAX_CAUSES && !m.contains_key(pid) {
+                m.clear();
+            }
+            m.insert(pid.to_string(), c);
+        }
+        None => {
+            m.remove(pid);
         }
     }
 }
@@ -261,8 +288,10 @@ pub struct DirectPending {
     /// set once the peer's transport-offer arrived and we spawned the racer, so
     /// a duplicate offer doesn't spawn a second race.
     pub racing: bool,
-    /// kept alive so the bound UDP port stays ours until the race consumes it.
-    pub endpoint: Option<direct::BoundEndpoint>,
+    /// kept alive so the bound UDP port stays ours until the race consumes it;
+    /// in a daemon, the direct listener's endpoint and this attempt's claim on
+    /// its inbound connection (`direct::bind_endpoint_with_context`).
+    pub endpoint: Option<direct::AttemptEndpoint>,
     /// rung-2 (TUNLION_HOLEPUNCH): a SECOND raw UDP socket, already STUN'd, kept
     /// raw (not connected) so its NAT mapping is the one we punch + run QUIC on.
     /// Consumed by the chained ladder in `on_transport_offer` only if rung-1
@@ -1731,8 +1760,11 @@ impl Conn {
             // For local peers, we don't need a QUIC endpoint.
             (None, 0u16)
         } else {
-            match direct::bind_endpoint_with_context(&self.transport_context) {
-                Ok(v) => (Some(v.0), v.1),
+            match direct::bind_endpoint_with_context(&self.transport_context, secret) {
+                Ok(v) => {
+                    let port = v.port;
+                    (Some(v), port)
+                }
                 Err(e) => {
                     // Keep the existing WebRTC link: direct_pending is not
                     // registered yet, so the fallback reaper has nothing to
@@ -1941,16 +1973,20 @@ impl Conn {
         if p.racing {
             return;
         }
-        let Some(ep) = p.endpoint.take() else { return };
+        let Some(direct::AttemptEndpoint { endpoint: ep, inbound, .. }) = p.endpoint.take() else { return };
         // #237: record what the peer advertised on the server's say-so, BEFORE the
         // race consumes the endpoint. The claim is WIRE DATA and untrusted:
         // it only becomes a fact when the race dials that exact address (the
         // dial site sets server_public_dialed, nothing else can).
         // An unparseable claim can never be dialed (there is no such address);
         // passing None keeps it silent, which is the safe direction.
-        let peer_claimed = peer_server_public
-            .as_deref()
-            .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
+        //
+        // The address named is the peer's public one (`relay_cause::peer_public`):
+        // a public candidate on its own interface, else the server-asserted one.
+        // The race marks `server_public_dialed` when it dials exactly that
+        // address, and a relay fallback names it only then.
+        let peer_public = crate::relay_cause::peer_public(&peer_cands, peer_server_public.as_deref());
+        let peer_claimed = peer_public.map(|c| c.addr);
         let server_public_dialed = p.server_public_dialed.clone();
         let answered = p.answered.clone();
         let refused = p.refused.clone();
@@ -1962,6 +1998,14 @@ impl Conn {
         // never clobbered. A cold pending posts DirectReady as before.
         let is_probe = p.probe;
         let attempt = p.attempt;
+        // The device as the roster names it: a fleet binding's own name is
+        // the fleet label, which names no device.
+        let name_for_cause = self
+            .roster
+            .get(pid)
+            .and_then(|i| i["name"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| p.secret.0.clone());
         // A post-PAKE promotion's winner must not clobber the serving WebRTC
         // link either: it is a standby for the make-before-break handoff, and
         // every loop that promotes routes this event to the same stash.
@@ -2003,6 +2047,8 @@ impl Conn {
         // The race runs off the event loop, so it carries its own handle to the
         // log sink rather than borrowing `self`.
         let log = self.log.clone();
+        let host = self.host.clone();
+        let relay_causes = self.direct.relay_causes.clone();
         let context = self.transport_context.clone();
         let race_task = tokio::spawn(async move {
             // Check for TCP localhost candidate (same-machine peer).
@@ -2054,9 +2100,10 @@ impl Conn {
                     direct::DIRECT_BUDGET,
                 ));
             }
-            if let Some((t, route)) = direct::race_connect_legs(
+            let won = direct::race_connect_legs(
                 &context,
                 ep,
+                inbound,
                 peer_cands,
                 &secret,
                 pid_s.clone(),
@@ -2072,8 +2119,28 @@ impl Conn {
                 refused.clone(),
                 legs,
             )
-            .await
-            {
+            .await;
+            // A relay-only race dials nothing direct and so learns nothing
+            // about the direct path: it leaves the known cause alone.
+            if !relay_only {
+                let direct_won = won.as_ref().is_some_and(|(_, route)| !crate::route_kind::RouteKind::is_relay(route));
+                let refused_now = refused.lock().map(|r| r.is_some()).unwrap_or(false);
+                let cause = crate::relay_cause::relay_cause(
+                    peer_public,
+                    server_public_dialed.load(Ordering::Relaxed),
+                    direct_won,
+                    refused_now,
+                );
+                note_relay_cause(&relay_causes, &pid_s, cause);
+                // Relayed beside a direct path that never connected: say why.
+                if let (Some(c), Some(_)) = (cause, won.as_ref()) {
+                    let line = host.relay_cause_line(&name_for_cause, &c);
+                    if !line.is_empty() {
+                        log.say(&line);
+                    }
+                }
+            }
+            if let Some((t, route)) = won {
                 if !crate::route_kind::RouteKind::is_relay(route) {
                     direct::test_setup_delay().await;
                 }
@@ -2835,14 +2902,20 @@ impl Conn {
                 // silent at default verbosity: the infinite negative run stays
                 // quiet, and a fallback with an unrelated cause - or a lying
                 // label - never names a cause it has not established.
-                let attributed = p
-                    .peer_server_public
-                    .as_ref()
+                // The race that lost recorded the cause (`relay_cause::relay_cause`,
+                // only for an address it dialed); the host words it.
+                let attributed = self
+                    .direct
+                    .relay_causes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&pid)
+                    .copied()
                     .filter(|_| p.server_public_dialed.load(Ordering::Relaxed));
-                match attributed {
-                    Some(sp) => self.log.say(&format!(
-                        "falling back to relay: the public address from the server ({sp}) never answered"
-                    )),
+                let shown = info["name"].as_str().unwrap_or(&p.secret.0);
+                let line = attributed.map(|c| self.host.relay_cause_line(shown, &c)).filter(|l| !l.is_empty());
+                match line {
+                    Some(line) => self.log.say(&line),
                     None => {
                         // DEBUG, resilience internal (direct→WebRTC fallback).
                         self.log.debug(&format!(

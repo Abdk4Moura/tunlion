@@ -292,6 +292,23 @@ mod wording {
         "⚠ on relay, no direct path · still end-to-end encrypted"
     }
 
+    pub(super) fn ping_relay_warn_caused() -> &'static str {
+        "⚠ on relay · still end-to-end encrypted"
+    }
+
+    pub(super) fn relay_cause_line(peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+        let (ip, port) = (cause.addr.ip(), cause.addr.port());
+        if cause.on_interface {
+            format!(
+                "{peer} has a public address ({ip}) but did not answer direct connections on UDP {port}, so the link uses the relay. {peer} may be blocking incoming UDP: open UDP port {port} there (for example: sudo ufw allow {port}/udp)."
+            )
+        } else {
+            format!(
+                "{peer} did not answer direct connections at its public address {ip} on UDP {port}, so the link uses the relay. A NAT or firewall in front of {peer} may be dropping incoming UDP; if you manage it, let UDP port {port} through to {peer}."
+            )
+        }
+    }
+
     pub(super) fn roaming_pin_rejected(retries: Option<u64>) -> String {
         let left = retries
             .map(|n| format!(" {n} tries left before the key locks."))
@@ -844,11 +861,21 @@ pub(crate) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option
     ui::say(&wording::ping_header(peer, suffix));
 }
 
-pub(crate) fn ping_relay_warn() {
-    ui::say(&format!(
-        "  {}",
-        ui::paint(ui::Tone::Warn, wording::ping_relay_warn())
-    ));
+pub(crate) fn ping_relay_warn(peer: &str, cause: Option<&filament_peerloop::relay_cause::RelayCause>) {
+    match cause {
+        None => ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, wording::ping_relay_warn()))),
+        Some(c) => {
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, wording::ping_relay_warn_caused())));
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, &wording::relay_cause_line(peer, c))));
+        }
+    }
+}
+
+/// The one sentence that says why a link rides the relay although the other
+/// device has a public address (`filament_peerloop::relay_cause` decides
+/// when): the daemon's log line and `reach` both say it. Pure.
+pub(crate) fn relay_cause_line(peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+    wording::relay_cause_line(peer, cause)
 }
 
 pub(crate) fn raw_out(s: &str) {
@@ -1075,4 +1102,26 @@ pub(crate) fn folder_downloaded(path_label: &str, bytes: u64, sha_hex: &str) {
 
 pub(crate) fn folder_unmounted_note() {
     ui::say("  OS mount and device-name DNS integration are unavailable; this is not a mounted folder.");
+}
+
+#[cfg(test)]
+mod relay_cause_tests {
+    use filament_peerloop::relay_cause::RelayCause;
+
+    /// The sentence names the device, its public address and the one UDP
+    /// port to open there; behind a NAT it does not tell anyone to open a
+    /// port on the device itself. No em dash in user text.
+    #[test]
+    fn the_relay_cause_names_the_port_to_open() {
+        let fw = RelayCause { addr: "46.62.187.220:47822".parse().unwrap(), on_interface: true };
+        let line = super::relay_cause_line("build-1", &fw);
+        assert!(line.contains("build-1 has a public address (46.62.187.220)"), "{line}");
+        assert!(line.contains("open UDP port 47822 there") && line.contains("ufw allow 47822/udp"), "{line}");
+        let nat = RelayCause { addr: "102.89.84.102:47822".parse().unwrap(), on_interface: false };
+        let line2 = super::relay_cause_line("mac", &nat);
+        assert!(line2.contains("NAT or firewall in front of mac") && !line2.contains("ufw"), "{line2}");
+        for l in [line, line2] {
+            assert!(!l.contains('\u{2014}') && !l.contains('\u{2013}'), "{l}");
+        }
+    }
 }

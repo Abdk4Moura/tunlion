@@ -361,6 +361,10 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod candidates;
 mod datagrams;
 mod handshake;
+/// The daemon's one direct-QUIC socket (`direct-port`).
+pub mod listener;
+/// The UDP port direct connections use, and the one decision that picks it.
+pub mod port;
 /// The WireGuard preshared key exported from a direct link.
 pub mod wg_psk;
 use candidates::{dials_claimed, record_observed_ip};
@@ -385,6 +389,15 @@ pub type BoundEndpoint = Endpoint;
 pub enum BoundEndpoint {
     Real(Endpoint),
     Sim { port: u16 },
+}
+
+/// What a direct attempt races from: its endpoint, the port it advertises,
+/// and, in a daemon, its claim on the listener's inbound connections
+/// (`bind_endpoint_with_context`).
+pub struct AttemptEndpoint {
+    pub endpoint: BoundEndpoint,
+    pub port: u16,
+    pub inbound: Option<listener::Expect>,
 }
 
 #[cfg(feature = "sim")]
@@ -432,7 +445,7 @@ pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<qui
             // A candidate finished auth: keep it, let the rest of the in-flight
             // handshakes fall away (their tasks end and drop their connections).
             Some(conn) = rx.recv() => {
-                keep_endpoint_alive(ep, &conn, "serve-tun", None);
+                keep_endpoint_alive(ep, &conn, "serve-tun", None, true);
                 return Ok(conn);
             }
             incoming = ep.accept() => {
@@ -471,7 +484,7 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
         };
         match attempt.await {
             Ok(conn) => {
-                keep_endpoint_alive(ep, &conn, "serve-tun", None);
+                keep_endpoint_alive(ep, &conn, "serve-tun", None, true);
                 return Ok(conn);
             }
             Err(e) => {
@@ -503,11 +516,16 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
 /// connection again and quinn then reports LocallyClosed to every later
 /// reader: the far end of a dropped path read its own teardown as the end it
 /// chose, and the death struck nothing (direct-flap, the second miss).
+///
+/// `owned` is false for a link on the daemon's direct listener
+/// (`direct::listener`): that endpoint carries every direct link of the
+/// daemon and outlives each one, so only the path's end is recorded.
 fn keep_endpoint_alive(
     ep: Endpoint,
     conn: &quinn::Connection,
     owner: &str,
     lost_at_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
+    owned: bool,
 ) {
     let c = conn.clone();
     let owner = owner.to_string();
@@ -516,6 +534,12 @@ fn keep_endpoint_alive(
         let reason = c.closed().await;
         if let Some(lost_at) = &lost_at_ms {
             record_path_end(lost_at, &reason);
+        }
+        if !owned {
+            crate::hooks::debug(&format!(
+                "tunlion: direct link ended owner={owner} (the direct listener stays open)"
+            ));
+            return;
         }
         let port = ep.local_addr().map(|a| a.port()).unwrap_or(0);
         let at = crate::live::census_us();
@@ -2314,6 +2338,7 @@ pub async fn race_connect_answered(
     race_connect_legs(
         context,
         endpoint,
+        None,
         peer_cands,
         secret,
         peer_id,
@@ -2333,6 +2358,14 @@ pub async fn race_connect_answered(
     .map(|(t, _)| t)
 }
 
+/// The addresses a peer's candidates (and its claimed public address) name:
+/// what singles its attempt out on the daemon's direct listener. Pure.
+fn peer_ips_of(peer_cands: &[String], claimed: Option<SocketAddr>) -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = peer_cands.iter().filter_map(|c| c.parse::<SocketAddr>().ok()).map(|a| a.ip()).collect();
+    ips.extend(claimed.map(|a| a.ip()));
+    ips
+}
+
 /// `race_connect_answered` with more legs raced beside the shared endpoint's
 /// (design 4.4: the relay beside rung 1, not after it). Every connection of
 /// every leg goes through the one `pick_preferred`, ranked by `race_rank`, so
@@ -2347,6 +2380,7 @@ pub type RefusalSlot = Arc<std::sync::Mutex<Option<String>>>;
 pub async fn race_connect_legs(
     context: &crate::TransportContext,
     endpoint: BoundEndpoint,
+    inbound: Option<listener::Expect>,
     peer_cands: Vec<String>,
     secret: &str,
     peer_id: String,
@@ -2405,6 +2439,10 @@ pub async fn race_connect_legs(
             return None;
         }
     };
+    // On the daemon's direct listener the endpoint is the listener's: it
+    // carries every direct link of the daemon, so this race never closes it,
+    // and its inbound connection comes through the listener's match.
+    let owned = inbound.is_none();
     let answerer = match answerer_for(&my_uid, &peer_uid, &my_id, &peer_id) {
         Ok(value) => value,
         Err(error) => {
@@ -2427,7 +2465,9 @@ pub async fn race_connect_legs(
             // Fallback gate: pretend the direct path is unreachable. Drop the
             // endpoint and let the budget expire so WebRTC takes over.
             tokio::time::sleep(DIRECT_BUDGET).await;
-            endpoint.close(0u32.into(), b"test-block");
+            if owned {
+                endpoint.close(0u32.into(), b"test-block");
+            }
             return None;
         }
     }
@@ -2561,6 +2601,21 @@ pub async fn race_connect_legs(
         Ok(Authed { conn, send, recv, dialer, path, label, ep, shared, relay })
     }
 
+    // The inbound connection the daemon's direct listener matched to this
+    // attempt, already past both auth tags (`listener::hand_over`).
+    async fn accept_listened(
+        context: &crate::TransportContext,
+        mut expect: listener::Expect,
+        ep: Endpoint,
+        label: &'static str,
+        handshook: impl Fn(RacePath, bool) + Send,
+    ) -> Result<Authed> {
+        let listener::Accepted { conn, mut send, mut recv } = expect.accepted().await?;
+        handshook(RacePath::Direct, false);
+        exchange_observed_address(context, &conn, false, &mut send, &mut recv).await?;
+        Ok(Authed { conn, send, recv, dialer: false, path: RacePath::Direct, label, ep, shared: true, relay: None })
+    }
+
     // Dial `addr` from `ep`, then auth as dialer.
     #[allow(clippy::too_many_arguments)]
     async fn dial_one(
@@ -2590,9 +2645,17 @@ pub async fn race_connect_legs(
         // The deterministic winner fallback below depends on this bound
         // (one connection per path and direction); an accept loop requires a
         // new selection rule.
-        let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
-            Arc::new(move |_| (RacePath::Direct, route));
-        futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, direct, None, handshook.clone())));
+        match inbound {
+            Some(expect) => {
+                expect.set_peer_ips(peer_ips_of(&peer_cands, peer_claimed));
+                futs.push(Box::pin(accept_listened(context, expect, endpoint.clone(), route, handshook.clone())));
+            }
+            None => {
+                let direct: Arc<dyn Fn(SocketAddr) -> (RacePath, &'static str) + Send + Sync> =
+                    Arc::new(move |_| (RacePath::Direct, route));
+                futs.push(Box::pin(accept_one(context, endpoint.clone(), true, tkey, direct, None, handshook.clone())));
+            }
+        }
         // Dialer side: one future per candidate, auth as dialer.
         for cand in peer_cands {
             let Ok(addr) = cand.parse::<SocketAddr>() else { continue };
@@ -2697,14 +2760,18 @@ pub async fn race_connect_legs(
     let winner = match tokio::time::timeout(DIRECT_ANSWERED_BUDGET + std::time::Duration::from_secs(1), race).await {
         Ok(Some(w)) => w,
         _ => {
-            endpoint.close(0u32.into(), b"direct-timeout");
+            if owned {
+                endpoint.close(0u32.into(), b"direct-timeout");
+            }
             return None;
         }
     };
-    if !winner.shared {
+    if !winner.shared && owned {
         // Another leg won: the shared endpoint lost, as on a timeout.
         endpoint.close(0u32.into(), b"direct-timeout");
     }
+    // The link's endpoint ends with it unless it is the daemon's listener.
+    let owns_endpoint = owned || !winner.shared;
 
     let Authed { conn, send, recv, path, label, ep: endpoint, relay, .. } = winner;
     // DEBUG, direct-connect diagnostic (the user-facing route label is the
@@ -2721,7 +2788,7 @@ pub async fn race_connect_legs(
     // One record of how the path ended, shared by the endpoint's watcher, the
     // reader and `path_life`: whichever sees the end first writes it.
     let lost_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    keep_endpoint_alive(endpoint, &conn, &peer_id, Some(lost_at_ms.clone()));
+    keep_endpoint_alive(endpoint, &conn, &peer_id, Some(lost_at_ms.clone()), owns_endpoint);
     let conn_id = conn.stable_id();
     #[cfg(debug_assertions)]
     crate::hooks::trace(&format!("[PRIMARY-MADE] conn_stable={conn_id} answerer={answerer}"));

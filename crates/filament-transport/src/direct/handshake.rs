@@ -351,22 +351,29 @@ pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
 /// the test module below. An unbounded await in a test does not fail, it HANGS,
 /// and a hang has no verdict at all: no failing test name, no count, just a job
 /// that times out and reads as infrastructure.
-pub fn bind_endpoint_with_context(context: &crate::TransportContext) -> Result<(BoundEndpoint, u16)> {
+///
+/// In a daemon (its context runs a direct listener, `direct::listener`) the
+/// endpoint is the listener's: every attempt dials from the one fixed port
+/// and advertises it, and `secret` claims the inbound connection its peer
+/// makes there. Elsewhere (a one-shot command) the attempt binds its own.
+pub fn bind_endpoint_with_context(context: &crate::TransportContext, secret: &str) -> Result<AttemptEndpoint> {
     #[cfg(feature = "sim")]
     if let Some(backend) = context.direct_backend() {
         let port = backend.bind_port()?;
-        return Ok((BoundEndpoint::Sim { port }, port));
+        return Ok(AttemptEndpoint { endpoint: BoundEndpoint::Sim { port }, port, inbound: None });
     }
+    let (ep, port, inbound) = match context.direct_listener() {
+        Some(l) => (l.endpoint().clone(), l.port().port, Some(l.expect(secret))),
+        None => {
+            let (ep, port) = bind_endpoint()?;
+            (ep, port, None)
+        }
+    };
     #[cfg(not(feature = "sim"))]
-    {
-        let _ = context;
-        bind_endpoint()
-    }
+    let endpoint = ep;
     #[cfg(feature = "sim")]
-    {
-        let (ep, port) = bind_endpoint()?;
-        Ok((BoundEndpoint::Real(ep), port))
-    }
+    let endpoint = BoundEndpoint::Real(ep);
+    Ok(AttemptEndpoint { endpoint, port, inbound })
 }
 
 /// The socket buffers a link's UDP socket asks for, each way.
@@ -422,12 +429,18 @@ pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()
 }
 
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
+    bind_endpoint_on(0)
+}
+
+/// [`bind_endpoint`] on `port` (0 = any): the daemon's direct listener binds
+/// the port `direct::port` decides through here.
+pub(crate) fn bind_endpoint_on(port: u16) -> Result<(Endpoint, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
     size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
-    sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
-        .context("bind socket")?;
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+    sock.bind(&addr.into()).with_context(|| format!("bind UDP {port}"))?;
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
     let ep = counted_endpoint(sock.into(), Some(server_config()?))?;
     Ok((ep, port))

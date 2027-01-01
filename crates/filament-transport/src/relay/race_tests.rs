@@ -234,6 +234,7 @@ async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
             crate::direct::race_connect_legs(
                 &ctx,
                 ep,
+                None,
                 Vec::new(),
                 secret,
                 format!("pid-{peer}"),
@@ -332,6 +333,7 @@ async fn a_link_on_a_lost_allocation_is_dead_at_once() {
             crate::direct::race_connect_legs(
                 &ctx,
                 ep,
+                None,
                 Vec::new(),
                 "pair-secret-for-the-lost-allocation",
                 format!("pid-{peer}"),
