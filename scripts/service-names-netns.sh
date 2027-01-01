@@ -63,8 +63,17 @@ ready O || die "owner kernel L3 never became ready"
 # the owner sees only what is shared with it.
 P set server "$URL" >>"$EV/run.log" 2>&1 || die "peer set server"
 P setup --posture files --primary-device --name peer --phrase-out "$WORK/peer-phrase.txt" --yes >>"$EV/run.log" 2>&1 || die "peer setup"
-O add --for peer --expires 1h --out "$WORK/peer.key" --yes >>"$EV/run.log" 2>&1 || die "invitation"
-P join --invite-file "$WORK/peer.key" --name peer --yes >>"$EV/run.log" 2>&1 || die "peer join"
+# Paired as people pair: the owner offers a code, the peer claims it.
+WORDS="violet-harbor-svcnames"
+( O add --for person --name peer --word "$WORDS" </dev/null >"$WORK/pair-add.log" 2>&1 & )
+code=""
+for _ in $(seq 1 120); do
+  code=$(sudo grep -oE "using your words: [a-z0-9-]+" "$WORK/pair-add.log" 2>/dev/null | head -1 | awk '{print $4}' | sed 's/\x1b\[[0-9;]*m//g')
+  [ -n "$code" ] && sudo grep -qiE "keep this window open|enter this code" "$WORK/pair-add.log" && break
+  sleep 0.5
+done
+[ -n "$code" ] || { sudo tail -5 "$WORK/pair-add.log"; die "no pairing code"; }
+P join "$code" --name owner </dev/null >>"$EV/run.log" 2>&1 || { sudo tail -5 "$WORK/pair-add.log"; die "peer join"; }
 P set l3-mode kernel >>"$EV/run.log" 2>&1 || die "peer l3-mode"
 ( P up --dir "$WORK/peer-drop" >"$EV/peer-daemon.log" 2>&1 </dev/null & )
 for _ in $(seq 1 60); do ready P && break; sleep 2; done
