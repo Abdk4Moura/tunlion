@@ -593,8 +593,15 @@ Connect with Ana's laptop
     shell). Otherwise it answers one sentence (HTTP) or closes (TLS); it
     never holds a connection open without an answer, and a revoke, stop or
     lockdown ends a live one. Non-HTTP services keep their port
-    (`postgres.home-nas:5432`). On the sharing device itself a name resolves
-    but the port is not implied. The browser app does not reach services.
+    (`postgres.home-nas:5432`). The sharing device opens its own services by
+    name too (the door also listens on its overlay addresses when the host has
+    nothing there). The browser app does not reach services.
+  - **Names by trust.** A bare service name is served only for the owner's
+    own devices' services. Any other device's service answers only under
+    this device's own name for that device (`jellyfin.alice`), and a
+    service never makes a device name ambiguous. A device that is not the
+    owner's gets one neutral answer from the door for anything it may not
+    use. A connection ends when the grant it rests on ends.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied. Outsiders see their own petname for you: `jellyfin.alice`.
   - **Device names.** A device answers to its bare name (`ssh dvps`) and to

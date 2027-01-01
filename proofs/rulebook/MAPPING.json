@@ -978,7 +978,7 @@
       "second_sources": []
     },
     "service_name": {
-      "says": "Which device or service a name means: dns::Zone::lookup, for devices and services alike. A bare name two devices or services share means nothing; a service is always reachable as <service>.<device>.",
+      "says": "What a name means: dns::Zone::lookup, for devices and services alike. A device name is the device's (services never make it ambiguous); a bare service name is served only for the owner's own devices' services, and only while it resolves nowhere else on the host (the stub and the proxy alike); any other device's service answers only as <service>.<device> under this device's name for it.",
       "model": null,
       "model_gap": "names are display in the model",
       "code": [
@@ -1017,6 +1017,17 @@
         "cli/src/owner_proof.rs::unshare_in_store"
       ],
       "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_writer_signs_a_publish",
+      "second_sources": []
+    },
+    "revoke_counts": {
+      "says": "Whether a revoke counts: only from a signer with a say over what it names (a grant's signer, its target device or owner proof; a publish's own device or owner proof). Clients and the share writer read liveness from the engine (grant_rows, publish_rows, services_in), never by collecting Revoke objects.",
+      "model": null,
+      "model_gap": "the model's revocation is by the engine; the observable is what the share writer writes",
+      "code": [
+        "crates/filament-peerloop/src/access_store.rs::grant_rows",
+        "crates/filament-peerloop/src/access_store.rs::publish_rows"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/revoke_counts_guard.rs::no_client_decides_which_revokes_count",
       "second_sources": []
     }
   },
