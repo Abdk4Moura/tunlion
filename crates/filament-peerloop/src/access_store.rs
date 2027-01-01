@@ -12112,6 +12112,65 @@ mod tests {
         assert_eq!(peer_overlay_in(&st, &local, &a_dev, &b_dev, 100), Route, "two owner devices route");
     }
 
+    /// The owner's route grant pairs a key-joined router with the device that
+    /// routes through it: both ends admit the other's announce (the owner's
+    /// exit node in the rehearsal, a server joined with a group key), in the
+    /// store's answer and in the published snapshot's alike. Another
+    /// key-joined member still gets none, and the revoke takes it back.
+    #[test]
+    fn an_owner_route_grant_gives_a_key_joined_router_and_its_user_an_overlay_route() {
+        use crate::access_gate::{peer_overlay_in, OverlayAdmission::{MemberNoRoute, Route}};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, router) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x12; 8];
+        let mut st = Store::new(owner_fingerprint(&phrase_pk));
+        for raw in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
+            sign_phrase(&phrase, Object::AuthKey { key_id, public: ak_pub, uses: Some(5), expires: 10_000, ephemeral: false, groups: Vec::new() }),
+        ] {
+            st.insert(&raw.encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        for (dev, nonce) in [(router, 1), (other, 2)] {
+            let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &dev, nonce, 50)).as_ref().try_into().unwrap();
+            st.insert(&sign_ed(&a_kp, Object::Redeem { key_id, device: dev, nonce, at: 50, proof }).encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let local = LocalState::default();
+        let snapshot = |st: &Store, me: &DeviceKey| {
+            let cache = SharedAccessStore::new();
+            cache.set_cut_snapshot(CutSnapshot::Active(Default::default()));
+            cache.publish_mesh(st, Some(me), &local, 100);
+            cache
+        };
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &router, 100), MemberNoRoute, "no grant yet");
+        assert_eq!(snapshot(&st, &a_dev).overlay_admission_now(&router), MemberNoRoute, "no grant yet, published");
+        let exit = Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(a_dev),
+            verb: GrantVerb::Route(Prefix::new("0.0.0.0".parse().unwrap(), 0).unwrap()),
+            target: Target::Device(router),
+            until: None,
+        };
+        let exit = sign_phrase(&phrase, Object::Grant(exit));
+        st.insert(&exit.encode(), &OwnerVerifier::tunlion()).unwrap();
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &router, 100), Route, "the device that routes admits its router");
+        assert_eq!(peer_overlay_in(&st, &local, &router, &a_dev, 100), Route, "the router admits the device it carries");
+        assert_eq!(snapshot(&st, &a_dev).overlay_admission_now(&router), Route, "the published answer is the store's");
+        assert_eq!(snapshot(&st, &router).overlay_admission_now(&a_dev), Route, "on the router too");
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &other, 100), MemberNoRoute, "a member the grant does not name");
+        assert_eq!(snapshot(&st, &a_dev).overlay_admission_now(&other), MemberNoRoute);
+        assert_eq!(peer_overlay_in(&st, &local, &other, &router, 100), MemberNoRoute, "two key members, no grant between them");
+        st.insert(&sign_phrase(&phrase, Object::Revoke { grant: exit.hash() }).encode(), &OwnerVerifier::tunlion()).unwrap();
+        assert_eq!(peer_overlay_in(&st, &local, &a_dev, &router, 100), MemberNoRoute, "the revoke takes the route back");
+        assert_eq!(snapshot(&st, &a_dev).overlay_admission_now(&router), MemberNoRoute);
+    }
+
     /// The overlay route is decided by that one notion: the announce handler
     /// does not wait on, or ask, the fleet certificate (`identity_pending`),
     /// which is a second source that left a device whose hello never verified
