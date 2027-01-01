@@ -68,8 +68,9 @@ struct Undo {
     key: String,
     /// Its name as the window draws it, for the lines that say it.
     shown: String,
-    /// (cap, its end in Unix seconds, or None for no end).
-    caps: Vec<(String, Option<u64>)>,
+    /// Each grant ended: its `grant` argv again with the end it had, and its
+    /// verb and `--on`, to find it again.
+    caps: Vec<(Vec<String>, String, Option<String>)>,
     until: u64,
 }
 
@@ -2692,13 +2693,13 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let Some(d) = s.device(&s.sel) else { return };
                 let Some(all) = s.grants.as_ref() else { return };
                 let mine = common::grants::of_device(all, &d.key);
-                // Undo re-grants each with its own end, as `grants --json`
-                // says it. An end the CLI did not say is never read as no
-                // end: then there is no Undo at all.
-                // A grant whose verb Undo cannot name (a route) withholds
-                // Undo too: it would not come back.
-                let caps: Option<Vec<(String, Option<u64>)>> =
-                    mine.iter().map(|g| Some((Some(g.verb.clone()).filter(|v| matches!(v.as_str(), "files" | "folders" | "shell" | "connect"))?, g.until?))).collect();
+                // Undo re-grants each with its own end, verb and `--on`, as
+                // `grants --json` says them. An end the CLI did not say is
+                // never read as no end: then there is no Undo at all.
+                let caps: Option<Vec<(Vec<String>, String, Option<String>)>> = mine
+                    .iter()
+                    .map(|g| Some((common::grants::regrant_args(g, &d.name, g.until?), g.verb.clone(), g.access.as_ref().and_then(|a| a.on.clone()))))
+                    .collect();
                 ((d.name.clone(), d.key.clone(), d.shown()), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
             };
             let ((name, key, shown), steps, caps) = plan;
@@ -2737,7 +2738,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 (d.shown(), common::grants::extend_args(&common::grants::of_device(all, &d.key), &d.name))
             };
             if steps.is_empty() {
-                c.say(2, format!("Nothing {name} holds here can be extended: it ends with its code, or has no end. `tunlion grants` lists them."));
+                c.say(2, format!("Nothing {name} holds here can be extended: it ends with the code or enrolment it rests on, or has no end. `tunlion grants` lists them."));
                 return;
             }
             c.grant_steps(steps, move |c, r| match r {
@@ -2795,7 +2796,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             };
             let (key, name, steps, new_end) = plan;
             let Some(new_end) = new_end.filter(|_| !steps.is_empty()) else {
-                c.say(2, format!("Nothing {name} holds here can be extended: it ends with its code, or has no end. `tunlion grants` lists them."));
+                c.say(2, format!("Nothing {name} holds here can be extended: it ends with the code or enrolment it rests on, or has no end. `tunlion grants` lists them."));
                 return;
             };
             c.grant_steps(steps, move |c, r| match r {
@@ -2853,15 +2854,19 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_toast("".into());
             }
-            let steps: Vec<Vec<String>> = u.caps.iter().map(|(cap, until)| common::grants::grant_args(&u.device, cap, *until)).collect();
+            let steps: Vec<Vec<String>> = u.caps.iter().map(|(argv, _, _)| argv.clone()).collect();
             c.grant_steps(steps, move |c, r| match r {
                 common::grants::Outcome::Signed => {
                     let s = c.st.borrow();
                     let missing: Vec<String> = u
                         .caps
                         .iter()
-                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.key, cap).is_none()))
-                        .map(|(cap, _)| cap.clone())
+                        .filter(|(_, verb, on)| {
+                            s.grants.as_ref().is_none_or(|all| {
+                                !common::grants::of_device(all, &u.key).iter().any(|g| &g.verb == verb && g.access.as_ref().and_then(|a| a.on.as_ref()) == on.as_ref())
+                            })
+                        })
+                        .map(|(_, verb, _)| verb.clone())
                         .collect();
                     drop(s);
                     if missing.is_empty() {

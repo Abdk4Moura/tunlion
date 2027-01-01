@@ -28,7 +28,9 @@ pub enum Cmd {
     Accept { id: u64, capability: String, window: String },
     /// Move the end of `device`'s `capability` here to `window` from now (a
     /// `--for` value): the heads-up's Extend, through `grant --for`.
-    Extend { device: String, capability: String, window: String },
+    /// `key`: the device's key (hex) from `requests --json`; its grants are
+    /// found by it, never by the name.
+    Extend { device: String, key: String, capability: String, window: String },
     Decline(u64),
     ToggleAutostart,
     AddToPath,
@@ -336,10 +338,16 @@ pub use tunlion_desktop_common::length::{accept_window, window_secs, window_word
 pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon) -> Item {
     let mins = e.ends.saturating_sub(now).div_ceil(60).max(1);
     match &e.cap {
-        Some(cap) => Item::Action {
+        // Extend only where the CLI can move the end (`extends_to`, the one
+        // decision): a code pairing's or an enrolment's end is not offered.
+        Some(cap) if e.extends_to.is_some() => Item::Action {
             label: format!("{}'s {cap} ends in {mins} min · Extend 1 hour", e.name),
             // An hour past the current end, as minutes from now.
-            cmd: Cmd::Extend { device: e.name.clone(), capability: cap.clone(), window: format!("{}m", mins + 60) },
+            cmd: Cmd::Extend { device: e.name.clone(), key: e.key.clone().unwrap_or_default(), capability: cap.clone(), window: format!("{}m", mins + 60) },
+        },
+        Some(cap) => Item::Action {
+            label: format!("{}'s {cap} ends in {mins} min", e.name),
+            cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
         },
         None => Item::Action {
             label: format!("{}'s access ends in {mins} min", e.name),
@@ -545,7 +553,7 @@ mod tests {
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: None, extends_to: None };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: None, extends_to: Some(now + 4200) };
         let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into(), key: None, extends_to: None };
         let snap = Snapshot {
             status: Some(up()),
@@ -571,15 +579,22 @@ mod tests {
             heads_up_item(now, &soon),
             Item::Action {
                 label: "dvps's shell ends in 10 min · Extend 1 hour".into(),
-                cmd: Cmd::Extend { device: "dvps".into(), capability: "shell".into(), window: "70m".into() }
+                cmd: Cmd::Extend { device: "dvps".into(), key: String::new(), capability: "shell".into(), window: "70m".into() }
             }
         );
+        let fixed = EndingSoon { extends_to: None, ..soon.clone() };
+        assert!(matches!(heads_up_item(now, &fixed), Item::Action { cmd: Cmd::Open(_), ref label } if !label.contains("Extend")), "no Extend for an end the CLI cannot move");
         let all = EndingSoon { cap: None, ..soon };
         use tunlion_desktop_common::grants::Outcome;
-        let bad = crate::notice::extend_result("dvps", "shell", &Outcome::Refused("no grant to extend here".into()));
+        let bad = crate::notice::extend_result("dvps", "shell", &Outcome::Refused("no grant to extend here".into()), None);
         assert!(bad.title.contains("Could not extend dvps's shell") && bad.body == "no grant to extend here", "the CLI's own words");
-        assert!(crate::notice::extend_result("dvps", "shell", &Outcome::Signed).title.contains("extended by 1 hour"));
-        let q = crate::notice::extend_result("dvps", "shell", &Outcome::Queued);
+        // The real new end, which the CLI capped (an enrolment ending sooner
+        // than an hour): never "by 1 hour".
+        let done = crate::notice::extend_result("dvps", "shell", &Outcome::Signed, Some(now + 1200));
+        let at = crate::notifier::clock(now + 1200).unwrap();
+        assert_eq!(done.title, format!("dvps's shell extended to {at}"));
+        assert!(!done.title.contains("1 hour") && !done.body.contains("hour"), "{done:?}");
+        let q = crate::notice::extend_result("dvps", "shell", &Outcome::Queued, Some(now + 1200));
         assert!(q.title.contains("waits for you") && q.body.contains("Waiting for your primary device to confirm"), "queued is never reported as done");
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }

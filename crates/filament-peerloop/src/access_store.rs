@@ -2243,6 +2243,29 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
         .collect()
 }
 
+/// When `grant`, signed by `signer`, ends for the one device it is to, as
+/// the engine caps it (the device's membership or enrolment, the pairing it
+/// rests on, the mesh): the end a decision applies, not the end it names.
+/// `None` when it names no one device or does not convert (an introduction
+/// not held); `Some(None)` when nothing ends it. Pure.
+pub fn effective_grant_end(
+    store: &Store,
+    local_device: &DeviceKey,
+    local_state: &LocalState,
+    clock_now: u64,
+    grant: &Grant,
+    signer: &PublicKey,
+) -> Option<Option<u64>> {
+    let (Grantee::Device(subject), Target::Device(target)) = (&grant.from, &grant.target) else { return None };
+    let now = effective_now(clock_now, store, Some(local_device), local_state);
+    let b = bridge_store(store, Some(local_device), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds = credential_keys(store);
+    let g = convert_grant(store, grant, signer_for(signer, Kind::Grant, &creds)?, &creds)?;
+    let end = engine.effective_grant_end(&g, &device_id(target), &device_id(subject));
+    Some((end != FOREVER).then(|| end.max(0) as u64))
+}
+
 /// One held signed request and its state, with every routing and card input
 /// the engine knows: the bridge half of the one request model
 /// (docs/requests-contract.md). The CLI only reads these and adds names.

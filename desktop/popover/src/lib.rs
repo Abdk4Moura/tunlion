@@ -485,7 +485,7 @@ fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
         caps.iter().try_for_each(|cap| {
-            let req = common::answer::ExtendRequest { at, extend: e.name.clone(), capability: cap.clone() };
+            let req = common::answer::ExtendRequest { at, extend: e.name.clone(), capability: cap.clone(), key: e.key.clone() };
             writeln!(out, "{}", serde_json::to_string(&req).unwrap_or_default())
         })
         .and_then(|_| out.flush())
