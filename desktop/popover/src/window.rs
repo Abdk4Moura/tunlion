@@ -2412,8 +2412,7 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
 fn terminal_with(argv: &[String]) -> bool {
     let tl = common::which_cli::command_exe().display().to_string();
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-    // The name is only checked (no device is named here): a plain word.
-    let cmds = wm::terminal_commands_for(os_key(), &tl, &args, "tunlion", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+    let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
     spawn_first(&cmds)
 }
 
@@ -2424,15 +2423,14 @@ fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
             let Some(first) = steps.first() else { return };
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = first.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-            // An empty name made no terminal command at all.
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, "tunlion", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             access_ui::left_to_terminal(c, spawn_first(&cmds));
         }
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
         ProofFor::Cut { action, name, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &[action, "--", name], name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &[action, "--", name], chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
                 let marked = c.st.borrow().device(name).is_none_or(|d| d.mark.is_some());
                 let line = if marked {
@@ -2448,7 +2446,7 @@ fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
         ProofFor::KeyRevoke { argv, key_id } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, key_id, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
                 c.say(3, "Revoke the join key in the terminal that opened.");
             } else {
@@ -2458,7 +2456,7 @@ fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
         ProofFor::Key { argv, group, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, group, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
                 c.say(3, "No join key was made here. Make it in the terminal that opened; it shows the key there once.");
             } else {
