@@ -186,15 +186,18 @@ mod imp {
         )
         .await
         {
-            Ok(Ok(mut line)) => {
-                while tunlion_client::is_held(&line) {
-                    match read_line(&mut sock, 64 * 1024).await {
-                        Ok(next) => line = next,
-                        Err(_) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
-                    }
+            Ok(Ok(line)) => match tunlion_client::read_past_held(&mut sock, line, 64 * 1024).await {
+                Ok(line) => line,
+                Err(tunlion_client::HeldEnd::Closed) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
+                // Never a fallback: the daemon may still serve what it held,
+                // and a command must not run twice.
+                Err(tunlion_client::HeldEnd::NoAnswer) => {
+                    return WarmExec::Done(Err(crate::exit_codes::err(
+                        crate::exit_codes::ExitKind::Unreachable,
+                        format!("tunlion exec: {}", tunlion_client::HELD_NO_ANSWER),
+                    )))
                 }
-                line
-            }
+            },
             Ok(Err(_)) => return WarmExec::Done(Err(warm_link_died(peer, None, None))),
             Err(_) => {
                 return WarmExec::Done(Err(anyhow::anyhow!(

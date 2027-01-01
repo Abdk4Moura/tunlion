@@ -142,3 +142,37 @@ fn ssh_reads_the_bootstrap_answer_in_one_place() {
     let warm = tunlion_source_scan::body_of(ssh, "fn warm_bootstrap_answer(", "}");
     assert!(warm.contains("Some(bootstrap_info(v))"), "the relayed ack goes through `bootstrap_info`");
 }
+
+/// A request the daemon holds is waited on in one place, with the one
+/// ceiling: `tunlion_client::read_past_held`. A loop of its own over `held`
+/// lines had no bound, and a daemon that never answered hung the verb.
+#[test]
+fn a_held_request_is_waited_on_in_one_place() {
+    let files = shipped(&["cli/src", "crates/tunlion-client/src", "crates/tunlion-core/src", "desktop"]);
+    let loops = hits(&files, "is_held(");
+    assert!(
+        loops.iter().all(|h| h.starts_with("crates/tunlion-client/src/lib.rs:")) && loops.len() == 2,
+        "`is_held` is defined and read once, by `read_past_held`: {loops:?}"
+    );
+    let client = file(&files, "crates/tunlion-client/src/lib.rs");
+    let wait = tunlion_source_scan::body_of(client, "pub async fn read_past_held<", "    }");
+    assert!(wait.contains("timeout_at(until") && wait.contains("HELD_ANSWER_CEILING"), "the wait past `held` is bounded by the ceiling");
+}
+
+/// Whether a held request's client is still there is asked in one place,
+/// where held requests are released (`Conn::take_ready_held`), through
+/// `Req::client_gone`: a request whose client left is never sent.
+#[test]
+fn a_held_request_is_released_only_while_its_client_is_there() {
+    let files = shipped(&["crates/filament-peerloop/src", "cli/src"]);
+    let asks = hits(&files, "client_gone(");
+    assert!(
+        asks.len() == 2
+            && asks.iter().any(|h| h.starts_with("crates/filament-peerloop/src/control.rs:"))
+            && asks.iter().any(|h| h.starts_with("crates/filament-peerloop/src/conn.rs:")),
+        "`Req::client_gone` is defined once and asked once, by `take_ready_held`: {asks:?}"
+    );
+    let conn = file(&files, "crates/filament-peerloop/src/conn.rs");
+    let release = tunlion_source_scan::body_of(conn, "pub fn take_ready_held(", "    }");
+    assert!(release.contains("if req.client_gone() {"), "the release point drops a request whose client left");
+}
