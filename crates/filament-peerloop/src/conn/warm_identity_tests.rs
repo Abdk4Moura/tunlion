@@ -965,8 +965,12 @@ async fn an_unkeyed_build_holds_a_request_by_key_for_the_proof_window_only() {
     assert_eq!(InFlight::Unkeyed.deadline(None, now), Some(now + PROOF_IN_FLIGHT), "first held: the proof window from now");
     let first = now + Duration::from_secs(3);
     assert_eq!(InFlight::Unkeyed.deadline(Some(first), now + Duration::from_secs(9)), Some(first), "later looks keep the first deadline");
-    assert_eq!(InFlight::Build.deadline(Some(first), now), None, "a build of the peer itself ends the hold");
-    assert!(tunlion_client::HELD_ANSWER_CEILING > PROOF_IN_FLIGHT, "a client outwaits every hold the daemon makes");
+    assert_eq!(InFlight::Build.deadline(None, now), None, "a build of the peer itself states no deadline: it ends the hold");
+    assert_eq!(InFlight::Build.deadline(Some(first), now), Some(first), "a stated deadline is kept across a build");
+    assert_eq!(InFlight::Until(first + PROOF_IN_FLIGHT).deadline(Some(first), now), Some(first), "never moved later");
+    // The client's slack past a stated deadline is the daemon's own loop-pass
+    // bound: a daemon that made no pass within it is wedged by its own rule.
+    assert_eq!(tunlion_client::HELD_ANSWER_SLACK.as_millis() as u64, filament_transport::heartbeat::LOOP_ANSWER_BOUND_MS);
 
     let dir = std::env::temp_dir().join(format!("hu-{}-{}", std::process::id(), now.elapsed().as_nanos()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2497,7 +2501,7 @@ async fn the_repair_rung_rebuilds_a_dead_webrtc_link() {
     assert!(
         conn.links
             .get(pid)
-            .is_none_or(|l| l.transport.as_ref().is_none_or(|t| !Conn::transport_severed(t.as_ref()))),
+            .is_none_or(|l| l.transport.as_ref().is_none_or(|t| crate::link_manager::liveness::carries(t))),
         "the dead channel is still the link's transport"
     );
     assert!(conn.direct_pending.contains_key(pid), "no fresh dial was armed");
@@ -3315,6 +3319,8 @@ struct Rec {
     source: Option<net::SourceId>,
     attempt: net::AttemptId,
     beat_nonce: std::sync::Mutex<Option<(u64, u64)>>,
+    /// The peer's silence on the session channel (`keepalive_silence_ms`).
+    silence: std::sync::Mutex<Option<u64>>,
 }
 impl Rec {
     fn new(name: &'static str, log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
@@ -3326,6 +3332,7 @@ impl Rec {
             source: Some(net::SourceId::next()),
             attempt: net::AttemptId::next(),
             beat_nonce: std::sync::Mutex::new(None),
+            silence: std::sync::Mutex::new(None),
         })
     }
     fn without_source(
@@ -3341,6 +3348,7 @@ impl Rec {
             source: None,
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            silence: std::sync::Mutex::new(None),
         })
     }
     fn with_attempt(
@@ -3356,6 +3364,7 @@ impl Rec {
             source: Some(net::SourceId::next()),
             attempt,
             beat_nonce: std::sync::Mutex::new(None),
+            silence: std::sync::Mutex::new(None),
         })
     }
 }
@@ -3392,6 +3401,9 @@ impl Transport for Rec {
             nonce,
             received_ms: sent_ms,
         })
+    }
+    fn keepalive_silence_ms(&self) -> Option<u64> {
+        *self.silence.lock().unwrap()
     }
     fn force_close(&self) {
         self.alive.store(false, Ordering::Relaxed);
@@ -11045,9 +11057,48 @@ async fn a_half_open_link_is_told_before_it_is_severed() {
     let pid = "sid-half-open";
     let link = Rec::new("link", &log);
     conn.links.insert(pid.into(), direct_link(pid, "peer", "peer", link.clone()));
-    conn.sever_after_notice(pid).await;
+    conn.sever_after_notice(pid).expect("the link is held").await.unwrap();
     assert_eq!(&*log.lock().unwrap(), &["link:link-revoked", "link:severed"]);
     assert!(link.is_dead());
+}
+
+/// The registry gives up a link whose session channel went silent while
+/// its heartbeats answered; the same pass severs it after telling the peer,
+/// so every reader of the transport agrees with the verdict (review
+/// 2027-01-01, bug 2: l2/mod.rs kept handing sessions to the dead link's mux
+/// because its transport still read alive). A link the registry keeps is
+/// not severed.
+#[tokio::test]
+async fn a_link_the_registry_gives_up_as_silent_is_severed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (silent, kept) = ("sid-silent", "sid-kept");
+    let silent_t = Rec::new("silent", &log);
+    let kept_t = Rec::new("kept", &log);
+    conn.links.insert(silent.into(), direct_link(silent, "peer", "peer", silent_t.clone()));
+    conn.links.insert(kept.into(), direct_link(kept, "other", "other", kept_t.clone()));
+    let bound = filament_transport::net::DC_PEER_SILENT.as_millis() as u64;
+    let t0 = filament_transport::clock::now_ms();
+    *silent_t.silence.lock().unwrap() = Some(0);
+    *kept_t.silence.lock().unwrap() = Some(0);
+    let observe = |conn: &mut Conn, pid: &str, t: &Arc<Rec>, at: u64| {
+        let id = conn.links.get(pid).unwrap().transport_id;
+        conn.heartbeat.observe(pid, id, t.as_ref(), true, at)
+    };
+    assert!(observe(&mut conn, silent, &silent_t, t0).is_none());
+    assert!(observe(&mut conn, kept, &kept_t, t0).is_none());
+    *silent_t.silence.lock().unwrap() = Some(bound);
+    *kept_t.silence.lock().unwrap() = Some(bound - 1);
+    let gave_up = observe(&mut conn, silent, &silent_t, t0 + bound).expect("a silent session channel is given up");
+    assert!(observe(&mut conn, kept, &kept_t, t0 + bound).is_none());
+    let (silent_dyn, kept_dyn): (Arc<dyn Transport>, Arc<dyn Transport>) = (silent_t.clone(), kept_t.clone());
+    assert!(crate::link_manager::liveness::carries(&silent_dyn), "premise: the transport still reads carrying");
+    for sever in conn.sever_silent(&[gave_up]) {
+        sever.await.unwrap();
+    }
+    assert_eq!(rec_log(&log), vec!["silent:link-revoked".to_string(), "silent:severed".to_string()], "told, then severed");
+    assert!(!crate::link_manager::liveness::carries(&silent_dyn), "the transport agrees with the verdict");
+    assert!(crate::link_manager::liveness::carries(&kept_dyn));
 }
 
 #[test]

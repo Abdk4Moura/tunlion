@@ -17,6 +17,7 @@
 //! file keeps them and re-exports the items below, so every daemon call site
 //! still resolves under `crate::daemon_ctl::`.
 
+use crate::link_manager::liveness::{carries, writable};
 use crate::conn::{warm_link_for, Conn};
 use crate::control;
 use filament_transport::net;
@@ -946,7 +947,7 @@ pub async fn handle_warm_pty(
                             record_warm_pty_end(&watch_session, reason);
                             break;
                         }
-                        if watch_mux.transport().is_dead() {
+                        if !carries(&watch_mux.transport()) {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1015,7 +1016,7 @@ pub async fn handle_warm_pty(
                 // which on its own only detaches the session.
                 if !hung_up
                     && end.ended_here
-                    && ended.transport().is_alive()
+                    && writable(&ended.transport())
                     && probe.as_ref().is_some_and(|p| p.peer_hung_up())
                 {
                     hung_up = true;
@@ -1031,7 +1032,7 @@ pub async fn handle_warm_pty(
                 if let Some(reason) = reason.filter(|_| !hung_up) {
                     record_warm_pty_end(&session, reason);
                 }
-                if !hung_up && warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
+                if !hung_up && warm_pty_ended_by_exit(recorded, writable(&ended.transport())) {
                     record_warm_pty_exit(&session);
                 }
                 // The end is recorded: a client that saw its EOF and asked how

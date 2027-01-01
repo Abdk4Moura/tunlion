@@ -1,5 +1,6 @@
 //! Local SOCKS5 / HTTP CONNECT mesh proxy and cold-link retry manager.
 
+use filament_peerloop::link_manager::liveness::writable;
 #[cfg(feature = "forward-server")]
 use super::ForwardActivity;
 use super::bridge_streams;
@@ -750,7 +751,7 @@ async fn wait_live_mux(rx: &mut tokio::sync::watch::Receiver<Option<Arc<Mux>>>) 
     loop {
         let cur = rx.borrow_and_update().clone();
         match cur {
-            Some(m) if m.transport().is_alive() => return Some(m),
+            Some(m) if writable(&m.transport()) => return Some(m),
             _ => {
                 if rx.changed().await.is_err() {
                     return None;
@@ -762,7 +763,7 @@ async fn wait_live_mux(rx: &mut tokio::sync::watch::Receiver<Option<Arc<Mux>>>) 
 
 /// True when the cold-link channel holds a live link right now.
 pub(super) fn cold_link_live(rx: &tokio::sync::watch::Receiver<Option<Arc<Mux>>>) -> bool {
-    rx.borrow().as_ref().is_some_and(|m| m.transport().is_alive())
+    rx.borrow().as_ref().is_some_and(|m| writable(&m.transport()))
 }
 
 /// Route one proxy CONNECT to `<device>:<dport>` and answer the client only
@@ -1089,7 +1090,7 @@ pub(super) async fn manage_cold_link(
                     }
                 }
             }
-            if !mux.transport().is_alive() {
+            if !writable(&mux.transport()) {
                 match &fwd {
                     #[cfg(feature = "forward-server")]
                     Some((a, _)) => a.view.link_down(1, None),

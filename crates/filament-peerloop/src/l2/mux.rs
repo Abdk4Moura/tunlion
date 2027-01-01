@@ -23,6 +23,7 @@
 //! Everything else is pure policy over the `Transport` trait. Nothing in this
 //! file calls back into the CLI.
 
+use crate::link_manager::liveness::writable;
 use anyhow::Result;
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -1402,7 +1403,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                 break;
             }
             _ = ticker.tick() => {
-                if !mux.transport.is_alive() {
+                if !writable(&mux.transport) {
                     // Terminal: transport dead. Abort both directions.
                     if let Some(r) = reader.take() { r.abort(); }
                     writer.abort();

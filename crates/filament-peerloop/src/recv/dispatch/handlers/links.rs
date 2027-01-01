@@ -1,5 +1,6 @@
 //! Link lifecycle events: direct and WebRTC links coming up, failing, leaving.
 
+use crate::link_manager::liveness::{carries, writable};
 use super::*;
 
 impl RecvLoop<'_> {
@@ -54,7 +55,7 @@ impl RecvLoop<'_> {
             .links
             .get(&pid)
             .and_then(|l| l.transport.as_ref())
-            .is_some_and(|t| t.is_dead() || !t.is_alive());
+            .is_some_and(|t| !carries(t));
         if conn.links.contains_key(&pid) && (!heartbeat_live || transport_dead) {
             log.debug(&format!(
                 "tunlion: dropping zombie warm link to '{pid}' (black-holed a stream)"
@@ -576,7 +577,7 @@ impl RecvLoop<'_> {
             // tear down the mux riding the selected, still-live path.
             let selected_transport_dead = l2_muxes
                 .get(&pid)
-                .is_some_and(|mux| !mux.transport().is_alive());
+                .is_some_and(|mux| !writable(&mux.transport()));
             if selected_transport_dead {
                 // No drop here: the transport is already dead, so a
                 // parked write has errored; the join is still bounded.

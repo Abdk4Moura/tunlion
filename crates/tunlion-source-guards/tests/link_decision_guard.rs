@@ -156,7 +156,7 @@ fn a_held_request_is_waited_on_in_one_place() {
     );
     let client = file(&files, "crates/tunlion-client/src/lib.rs");
     let wait = tunlion_source_scan::body_of(client, "pub async fn read_past_held<", "    }");
-    assert!(wait.contains("timeout_at(until") && wait.contains("HELD_ANSWER_CEILING"), "the wait past `held` is bounded by the ceiling");
+    assert!(wait.contains("held_answer_within(&line)") && wait.contains("HELD_ANSWER_SLACK"), "the wait past `held` is bounded by the deadline the daemon stated");
 }
 
 /// Whether a held request's client is still there is asked in one place,

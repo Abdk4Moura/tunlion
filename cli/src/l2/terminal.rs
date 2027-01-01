@@ -1,5 +1,6 @@
 //! Interactive and one-shot PTY terminal client, raw mode, and stdin/stdout bridging.
 
+use filament_peerloop::link_manager::liveness::writable;
 use super::pty_session::SESSION_DETACHED_IDLE;
 use super::{Mux, OpenOutcome, bring_up_to_known, pump_initiator};
 use crate::net::Transport;
@@ -786,7 +787,7 @@ async fn pty_attach_once(
                 // Pipe closed: clean exit (l2-close, link still alive), a mid-session
                 // denial (l2-close{err}, the revoke case), or a drop.
                 _ => {
-                    dropped = !mux.transport().is_alive();
+                    dropped = !writable(&mux.transport());
                     close_reason = mux.take_close_err(sid).await;
                     break;
                 }
@@ -807,7 +808,7 @@ async fn pty_attach_once(
                 None => { stdin_done = true; } // shared reader gone (only at shutdown)
             },
             _ = ticker.tick() => {
-                if !mux.transport().is_alive() { dropped = true; break; }
+                if !writable(&mux.transport()) { dropped = true; break; }
             }
         }
     }

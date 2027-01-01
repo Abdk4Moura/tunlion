@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::carries;
 #[cfg(test)]
 use super::test_inline;
 use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is_candidate_sdp_signal};
@@ -1420,7 +1421,7 @@ impl Conn {
                     && !l.direct
                     && l.attempts > 0
                     && l.peer.as_ref().is_some_and(|p| !p.is_connected())
-                    && l.transport.as_ref().is_none_or(|t| t.is_dead())
+                    && l.transport.as_ref().is_none_or(|t| !carries(t))
                     && self.active.as_deref() != Some(pid.as_str())
             })
             .max_by_key(|(_, l)| l.attempts)
@@ -1746,7 +1747,7 @@ impl Conn {
         if link.direct || link.lan_binding.is_some() || link.expected_secret.is_some() {
             return;
         }
-        let Some(t) = link.transport.as_ref().filter(|t| !t.is_dead()).cloned() else {
+        let Some(t) = link.transport.as_ref().filter(|t| carries(t)).cloned() else {
             return;
         };
         if let Some(link) = self.links.get_mut(peer_id) {

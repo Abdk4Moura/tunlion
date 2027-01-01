@@ -132,7 +132,30 @@ impl Conn {
             }
         }
         self.say_verdict_changes();
+        self.sever_silent(&suspect);
         suspect
+    }
+
+    /// The link registry gave up these links' current generations
+    /// ([`RedialIntent`]); each one whose session channel went silent while
+    /// its transport still reads carrying is severed now, after telling the
+    /// peer ([`Conn::sever_after_notice`]): from here every reader of the
+    /// transport ([`crate::link_manager::liveness::carries`]) agrees with the
+    /// verdict, and no session is handed to a link the registry called Down.
+    /// A transport that ended on its own needs nothing: it already reads so.
+    pub(crate) fn sever_silent(&self, intents: &[RedialIntent]) -> Vec<tokio::task::JoinHandle<()>> {
+        intents
+            .iter()
+            .filter_map(|intent| {
+                let pid = intent.pid();
+                let link = self.links.get(pid)?;
+                let t = link.transport.as_deref()?;
+                (self.heartbeat.session_channel_gave_up(pid, link.transport_id, t)
+                    && crate::link_manager::liveness::carries(t))
+                .then(|| self.sever_after_notice(pid))
+                .flatten()
+            })
+            .collect()
     }
 
     /// A link's verdict changing is said once, at info, with the link's
@@ -148,12 +171,10 @@ impl Conn {
             let verdict = self.heartbeat.verdict(&pid, link.transport_id, t);
             let kind = crate::link_manager::liveness::Registry::kind(&verdict);
             let generation = Some((link.transport_id, t.source_id()));
-            let cause = if t.is_dead() {
-                "transport dead"
-            } else if self.heartbeat.session_channel_gave_up(&pid, link.transport_id, t) {
+            let cause = if self.heartbeat.session_channel_gave_up(&pid, link.transport_id, t) {
                 "session channel silent while heartbeats answered"
-            } else if !t.is_alive() {
-                "transport closed"
+            } else if let Some(how) = crate::link_manager::liveness::ended_how(t) {
+                how
             } else if matches!(kind, "Suspect" | "Down") {
                 "no heartbeat answer"
             } else {
@@ -311,7 +332,7 @@ impl Conn {
         };
         let verdict = self.heartbeat.verdict(pid, link.transport_id, t);
         #[cfg(feature = "sim")]
-        if verdict.answering() && t.is_dead() {
+        if verdict.answering() && !crate::link_manager::liveness::carries(t) {
             crate::sim::link_trace::record(crate::sim::LinkEvent::UpAfterClosed {
                 at_ms: filament_transport::clock::now_ms(),
                 uid: self.my_uid.clone(),
@@ -340,7 +361,7 @@ impl Conn {
     /// silent peer on a live transport is not. One place reads it; callers
     /// ask this.
     pub fn link_ended(&self, pid: &str) -> bool {
-        self.links.get(pid).and_then(|l| l.transport.as_deref()).is_none_or(|t| Self::transport_severed(t))
+        self.links.get(pid).and_then(|l| l.transport.as_deref()).is_none_or(|t| !crate::link_manager::liveness::carries(t))
     }
 }
 

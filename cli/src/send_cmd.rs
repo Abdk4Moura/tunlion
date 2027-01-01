@@ -7,6 +7,7 @@
 //! `file-end` and the same source-failure mapping. `send_source`,
 //! `pake_ceremony` and `send_liveness` are shims over the same library modules.
 use crate::DEFAULT_SERVER;
+use filament_peerloop::link_manager::liveness::carries;
 use crate::MAX_ATTEMPTS;
 use crate::PakeInbound;
 use crate::SendOutcome;
@@ -1267,7 +1268,7 @@ pub(crate) async fn send_cmd(
         if let Some(wp) = warm_pid.clone() {
             let gone = conn
                 .transport_of(&wp)
-                .is_none_or(|t| Conn::transport_severed(t.as_ref()));
+                .is_none_or(|t| !carries(&t));
             let stalled_out = warm_stall_since.is_some_and(|at| at.elapsed() >= WARM_STALL_GRACE);
             if gone || stalled_out {
                 let why = if stalled_out {
@@ -1856,26 +1857,12 @@ pub(crate) async fn send_cmd(
                     .await
                     .iter()
                     .any(|o| !o.done && !o.declined && !o.accepted_once);
-            // The half-open link: an offer is out, and a peer that keepalives
-            // has sent nothing for DC_PEER_SILENT. Its answer cannot reach us
-            // (its channel died, or it dropped the link and the close was
-            // lost), while our own writes still drain, so nothing else here
-            // sees it before the answer bound. Sever it so the watchdog below
-            // repairs it the way it repairs a channel that died mid-transfer.
-            if let Some(t) = conn.transport_of(&active) {
-                if offer_link_half_open(unanswered, receiver_asking, t.keepalive_silence_ms())
-                    && !Conn::transport_severed(t.as_ref())
-                {
-                    ui::debug(&format!(
-                        "  no word from the receiver for {}s while an offer waits: severing the link to re-dial",
-                        t.keepalive_silence_ms().unwrap_or_default() / 1000
-                    ));
-                    conn.sever_after_notice(&active).await;
-                }
-            }
+            // A half-open link (the receiver silent on the channel past
+            // DC_PEER_SILENT) is severed by the link registry's verdict
+            // (`Conn::observe_heartbeats`, above), and reads severed here.
             let severed = conn
                 .transport_of(&active)
-                .is_some_and(|t| Conn::transport_severed(t.as_ref()));
+                .is_some_and(|t| !carries(&t));
             let in_flight = {
                 let out = outgoing.lock().await;
                 let streaming = out.iter().any(|o| o.accepted_once && !o.sent);
@@ -3872,7 +3859,7 @@ pub(crate) async fn send_cmd(
                         .active
                         .as_ref()
                         .and_then(|a| conn.transport_of(a))
-                        .is_none_or(|t| Conn::transport_severed(t.as_ref()));
+                        .is_none_or(|t| !carries(&t));
                     let successor = if active_dead {
                         conn.links
                             .iter()
@@ -3882,7 +3869,7 @@ pub(crate) async fn send_cmd(
                                     .as_ref()
                                     .is_some_and(|(_, s)| channel_of(s) == channel)
                                     && l.transport.as_ref().is_some_and(|t| {
-                                        !Conn::transport_severed(t.as_ref())
+                                        carries(t)
                                     })
                             })
                             .map(|(pid, l)| (pid.clone(), l.transport.clone()))

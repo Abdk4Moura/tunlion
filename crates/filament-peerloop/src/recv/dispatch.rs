@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::writable;
 use crate::adoption::AdoptSource;
 use crate::conn::{
     CodeAuthorityCache, CodeContinuation, Conn, DigestSurface, Presence, Promotion, Rung,
@@ -1924,7 +1925,7 @@ async fn broker_fleet_rendezvous(
                     && l.verified_name.as_deref() == Some(name.as_str()))
                 .then(|| l.transport.clone().map(|t| (pid.clone(), t)))
                 .flatten()
-                .filter(|(_, t)| t.is_alive())
+                .filter(|(_, t)| writable(t))
             })
         });
     match broker_link {

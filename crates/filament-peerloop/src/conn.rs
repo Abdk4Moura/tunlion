@@ -51,6 +51,7 @@ pub(crate) use heartbeat::VerdictBoard;
 mod promote;
 mod source_routing;
 mod stall;
+use crate::link_manager::liveness::{carries, writable};
 #[cfg(test)]
 use self::direct::{
     DIRECT_ANSWERED_BACKSTOP, MAX_RETIRED_ATTEMPTS, RETIRED_TOMBSTONE_TTL,
@@ -247,7 +248,7 @@ fn refusal_nonce() -> String {
 /// it has ended (its connection closed, lost, or latched dead): nothing it
 /// holds can be delivered, and the grace only kept its socket open.
 fn close_still_owed(t: &dyn Transport) -> bool {
-    !t.is_dead()
+    carries(t)
 }
 
 pub(super) fn close_dropped_link(old: Link) {
@@ -1599,6 +1600,14 @@ impl Conn {
 /// How long after a link is established its identity proof counts as in
 /// flight: a proof lands within seconds (median 2 s); a link still unproven
 /// past this is not about to prove anything.
+///
+/// Why a bound, and why here: nothing else says which device a link is for
+/// until it proves its key. The server's roster names no device key (by
+/// design it learns none), so a link dialed from it, a fresh one still
+/// proving, one that just dropped, and a starting daemon that has not heard
+/// who is online are all waited on for this window and no longer. It is the
+/// daemon's one bound on a hold ([`InFlight::deadline`]), and the deadline a
+/// held answer states to its client (`answer_within_ms`).
 pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// What a warm request for a peer with no warm path waits on, and until
@@ -1619,13 +1628,22 @@ pub enum InFlight {
 }
 
 impl InFlight {
-    /// The hold deadline a request takes from it (`None`: the build's end),
-    /// given the deadline it already holds (`held`, None when first held).
+    /// The hold deadline a request takes from it, given the deadline it
+    /// already holds (`held`, None when first held or held only on builds).
+    /// `None` is the build's end, which states no deadline. A deadline once
+    /// set is a promise the held answer told the client
+    /// (`answer_within_ms`), so it is never moved later: what the request
+    /// waits on next may end it sooner, never after.
     pub fn deadline(self, held: Option<Instant>, now: Instant) -> Option<Instant> {
-        match self {
+        let wants = match self {
             InFlight::Build => None,
             InFlight::Until(at) => Some(at),
-            InFlight::Unkeyed => Some(held.unwrap_or(now + PROOF_IN_FLIGHT)),
+            InFlight::Unkeyed => Some(now + PROOF_IN_FLIGHT),
+        };
+        match (held, wants) {
+            (Some(h), Some(w)) => Some(h.min(w)),
+            (Some(h), None) => Some(h),
+            (None, w) => w,
         }
     }
 }
@@ -1893,7 +1911,7 @@ pub fn link_in_flight(conn: &Conn, peer: &str, now: Instant) -> Option<InFlight>
         return Some(InFlight::Unkeyed);
     }
     let window = |at: Instant| (now.saturating_duration_since(at) < PROOF_IN_FLIGHT).then(|| at + PROOF_IN_FLIGHT);
-    let alive = |l: &Link| l.transport.as_ref().is_some_and(|t| t.is_alive());
+    let alive = |l: &Link| l.transport.as_ref().is_some_and(|t| writable(t));
     let mut until: Option<Instant> = proof_in_flight_until(conn, now);
     if let Some(at) = presence {
         until = Some(until.map_or(at, |u| u.max(at)));
@@ -1954,7 +1972,13 @@ pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what
                 InFlight::Until(at) => format!("for {} ms", at.saturating_duration_since(now).as_millis()),
             };
             conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({held_for})"));
-            crate::control::send_reply(&mut req.sock, &serde_json::json!({ "held": "its link is in flight" })).await;
+            // The answer's deadline, when there is one: the client waits on
+            // it, not on a clock of its own (`tunlion_client::read_past_held`).
+            let mut held = serde_json::json!({ "held": "its link is in flight" });
+            if let Some(by) = f.deadline(*hold_until, now) {
+                held["answer_within_ms"] = serde_json::json!(by.saturating_duration_since(now).as_millis() as u64);
+            }
+            crate::control::send_reply(&mut req.sock, &held).await;
             conn.hold_request(req);
             return;
         }
@@ -1978,7 +2002,7 @@ pub fn proof_in_flight(conn: &Conn, now: Instant) -> bool {
 fn proof_in_flight_until(conn: &Conn, now: Instant) -> Option<Instant> {
     conn.links.values().filter_map(|l| {
         let fresh = l.established_at.is_some_and(|at| now.saturating_duration_since(at) < PROOF_IN_FLIGHT);
-        let alive = l.transport.as_ref().is_some_and(|t| t.is_alive());
+        let alive = l.transport.as_ref().is_some_and(|t| writable(t));
         let key_known = crate::access_gate::peer_device_key(l).is_some();
         // Either its key is still being proven, or its key is proven and the
         // `caps` that says it is the device's daemon has not arrived (the
@@ -2024,7 +2048,7 @@ pub fn proving_until(
 pub fn access_sync_proving_until(conn: &crate::conn::Conn, pid: &str, now: Instant) -> Option<Instant> {
     let l = conn.links.get(pid)?;
     proving_until(
-        l.transport.as_ref().is_some_and(|t| t.is_alive()),
+        l.transport.as_ref().is_some_and(|t| writable(t)),
         conn.link_liveness(pid),
         l.peer_daemon,
         crate::access_gate::peer_device_key(l).is_some(),
@@ -2215,7 +2239,7 @@ pub fn warm_link_for_in(
                 {
                     let link = conn.links.get(&pid);
                     let live = links.iter().find(|l| l.pid == pid).is_some_and(|l| l.alive);
-                    let transport_dead = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| t.is_dead());
+                    let transport_dead = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| !carries(t));
                     crate::sim::link_trace::record(crate::sim::LinkEvent::Placement {
                         at_ms: filament_transport::clock::now_ms(),
                         uid: conn.my_uid.clone(),
@@ -2275,7 +2299,7 @@ pub fn l3_route_link(conn: &Conn, key: &[u8; 32], bound: &dyn Fn(&str) -> Option
         if let Some(chosen) = &pid {
             let link = conn.links.get(chosen);
             let live = links.iter().find(|l| l.pid == chosen).is_some_and(|l| l.alive);
-            let transport_dead = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| t.is_dead());
+            let transport_dead = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| !carries(t));
             crate::sim::link_trace::record(crate::sim::LinkEvent::Route {
                 at_ms: filament_transport::clock::now_ms(),
                 uid: conn.my_uid.clone(),
@@ -3083,7 +3107,7 @@ impl Conn {
         if l.expected_secret.as_ref() != Some(&(name.to_string(), secret.to_string())) {
             return false;
         }
-        if !l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead()) {
+        if !l.transport.as_ref().is_some_and(|t| carries(t)) {
             return false;
         }
         // A stale link of the same install would be superseded: real work.
@@ -3306,7 +3330,7 @@ impl Conn {
                 // arming a fresh direct attempt whose 5s fallback timer then
                 // tears that establish down at the moment it is about to win.
                 let peer_live = l.peer.as_ref().map(|p| p.is_live()).unwrap_or(false);
-                let primary_ok = l.transport.as_ref().map(|t| !t.is_dead()).unwrap_or(false);
+                let primary_ok = l.transport.as_ref().map(|t| carries(t)).unwrap_or(false);
                 link_has_live_for(peer_live, primary_ok)
             })
             .unwrap_or(false)
@@ -3599,7 +3623,7 @@ impl Conn {
         let Some(t) = l.transport.as_ref() else {
             return;
         };
-        if t.is_dead() {
+        if !carries(t) {
             return;
         }
         let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t.clone()));
@@ -3733,7 +3757,7 @@ impl Conn {
                 nonce: frame["nonce"].as_str().unwrap_or("none").to_string(),
                 reason,
                 candidate: false,
-                transport_dead: t.is_dead(),
+                transport_dead: !carries(t),
                 age_ms,
             });
         }
@@ -4789,7 +4813,7 @@ impl Conn {
             .links
             .get(from)
             .and_then(|l| l.transport.as_ref())
-            .is_some_and(|t| !t.is_dead());
+            .is_some_and(|t| carries(t));
         let fresh = if peer.polite && is_offer_data(&data) {
             let (answered, offered) = (peer.remote_pc().await, data["pc"].as_u64());
             new_peer_connection(answered, offered) && (!serving || newer_peer_connection(answered, offered))
