@@ -325,7 +325,7 @@ impl Gate {
             state: Mutex::new(State {
                 peers: HashMap::new(),
                 host: HostAccess::default(),
-                own: Own { addrs: overlay, overlays, relayed: Vec::new() },
+                own: Own { addrs: overlay, overlays, relayed: Vec::new(), served: Vec::new() },
                 subnets: Vec::new(),
                 view: None,
                 cache: HashMap::new(),
@@ -383,6 +383,49 @@ impl Gate {
         let before = std::mem::replace(&mut st.v4, held);
         Self::invalidate(&mut st);
         before
+    }
+
+    /// Capture TCP `port` on the overlay addresses for the daemon's own
+    /// stack: THE one registry of captured ports (ssh's 22, the named
+    /// services' 80/443). Its server decides every connection and refuses in
+    /// words; the filter lets a peer's own packets reach it
+    /// ([`Own::daemon_served`]). False when `port` was already captured.
+    pub fn capture(&self, port: u16) -> bool {
+        let mut st = self.lock();
+        if st.own.served.contains(&port) {
+            return false;
+        }
+        st.own.served.push(port);
+        Self::invalidate(&mut st);
+        true
+    }
+
+    /// Does this packet go to the daemon's own stack rather than the host?
+    /// The rule the filter passes it by ([`Own::serves_packet`]).
+    pub fn served_packet(&self, pkt: &[u8]) -> bool {
+        let Ok(p) = packet::parse(pkt) else { return false };
+        self.lock().own.serves_packet(&p)
+    }
+
+    /// The device key, and this device's name for it, of the peer whose
+    /// overlay address is `addr`: who a connection from `addr` that passed
+    /// this gate came from (the filter admits a peer's packets only from the
+    /// addresses it may send from: its v6, derived from its key, and a v4
+    /// overlay address its key holds). `None` for an address no peer with a
+    /// proven key may send from.
+    pub fn device_at(&self, addr: IpAddr) -> Option<([u8; 32], String)> {
+        let st = self.lock();
+        // The addresses a peer may send from (`sources`): a v4 overlay
+        // address only for the key that holds it ([`super::v4_owner`]).
+        let mut peers = st
+            .peers
+            .values()
+            .filter(|p| sources(p, &st.v4).contains(&addr))
+            .filter_map(|p| Some((p.device_key?, p.name.clone())));
+        let first = peers.next()?;
+        // Two links of one device share its addresses; two different keys
+        // claiming one address is no answer.
+        peers.all(|(k, _)| k == first.0).then_some(first)
     }
 
     pub fn rename(&self, pid: &str, name: &str) {
@@ -469,7 +512,11 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
-                Some(_) if locked && refused_in_lockdown(&st.admitted, &flow_owner(&st.peers, pid), &p) => {
+                // The daemon's own server (ssh on the overlay) refuses a locked
+                // device's logins itself, in words, and ends its sessions; its
+                // packets are not dropped here, or the refusal could not reach
+                // the client and ssh would hang.
+                Some(_) if locked && !st.own.serves_packet(&p) && refused_in_lockdown(&st.admitted, &flow_owner(&st.peers, pid), &p) => {
                     // A flow the peer opened before lockdown (our replies keep
                     // it in `ct`, which would pass it below), a later fragment
                     // of one, or a ping the peer starts.
@@ -768,6 +815,50 @@ mod tests {
         assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
         let (_, stranger) = gen_kp();
         assert!(!m.gate(Some(false), stranger).inbound("pid1", &syn(22)), "an unknown key reaches nothing");
+    }
+
+    /// The built-in ssh server owns TCP 22 on the overlay address: a peer's
+    /// own packets reach it on an explicit-only (owner) device too, where the
+    /// port rule drops them, because the server asks the shell decision for
+    /// every login and answers in words. Nothing else changes: other ports,
+    /// other sources and the LAN address are decided as before.
+    #[test]
+    fn a_captured_port_is_reached_on_an_owner_device_and_its_server_decides() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
+        let g = m.gate(Some(true), mem);
+        assert!(!g.inbound("pid1", &syn(22)), "no server here: 22 is any port");
+        assert!(g.capture(22));
+        assert!(g.inbound("pid1", &syn(22)), "the server decides the login");
+        assert!(!g.inbound("pid1", &syn(23)), "only the served port");
+        assert!(!g.inbound("pid1", &build::tcp(a(PEER4), 40000, a("192.168.1.9"), 22)), "the LAN address keeps the host's own 22");
+        assert!(!g.inbound("pid1", &build::tcp(a("198.18.0.99"), 40000, a(ME4), 22)), "only from the peer's own overlay address");
+        // who a connection that passed came from: the key behind the address
+        assert_eq!(g.device_at(a(PEER4)), Some((mem, "laptop".to_string())));
+        assert_eq!(g.device_at(a("198.18.0.99")), None);
+        // a stranger reaches the server too, which refuses it in words
+        let (_, stranger) = gen_kp();
+        let g = m.gate(Some(true), stranger);
+        assert!(g.capture(22));
+        assert!(g.inbound("pid1", &syn(22)));
+    }
+
+    /// Under lockdown the ssh server's packets still pass, both ways of a
+    /// flow, so the refusal reaches the client instead of a hang; every
+    /// other port is refused as before.
+    #[test]
+    fn lockdown_leaves_a_captured_port_to_its_server() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
+        let g = m.gate(Some(false), mem);
+        assert!(g.capture(22));
+        assert!(g.inbound("pid1", &syn(22)));
+        crate::access_gate::set_lockdown(true);
+        assert!(g.inbound("pid1", &syn(22)), "the flow keeps reaching the server");
+        assert!(g.inbound("pid1", &build::tcp(a(PEER4), 40001, a(ME4), 22)), "and a new one");
+        crate::access_gate::set_lockdown(false);
     }
 
     /// Lockdown refuses the overlay at the next packet, a flow opened before

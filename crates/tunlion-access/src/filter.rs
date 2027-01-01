@@ -128,16 +128,36 @@ impl<P: Eq + Hash + Clone> Conntrack<P> {
 }
 
 /// Our side of the filter: every interface address (enumerated live, both
-/// families), the overlay ranges, and the ports our overlay address relays to
-/// a local target (`expose`).
+/// families), the overlay ranges, the ports our overlay address relays to
+/// a local target (`expose`), and the TCP ports the daemon serves itself on
+/// the overlay address (the built-in ssh server's 22).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Own {
     pub addrs: Vec<IpAddr>,
     pub overlays: Vec<Prefix>,
     pub relayed: Vec<u16>,
+    pub served: Vec<u16>,
 }
 
 impl Own {
+    /// Is `dst:dport` over TCP a port the daemon itself serves on its overlay
+    /// address? Such a server makes the decision itself, per login, and says
+    /// it to the client in words; the filter only lets the peer's own traffic
+    /// reach it, so a refusal is never a silent drop. Pure.
+    pub fn daemon_served(&self, dst: IpAddr, proto: u8, dport: u16) -> bool {
+        proto == crate::packet::TCP
+            && self.served.contains(&dport)
+            && self.overlays.iter().any(|p| p.contains(dst))
+    }
+
+    /// [`Own::daemon_served`] for a whole packet to one of our addresses.
+    pub fn serves_packet(&self, pkt: &Packet) -> bool {
+        match pkt.body {
+            Body::Ports { proto, dport, .. } => self.addrs.contains(&pkt.dst) && self.daemon_served(pkt.dst, proto, dport),
+            _ => false,
+        }
+    }
+
     /// Does a connection to `dst:port`, one of our addresses, reach a listener
     /// on localhost? It does for our loopback, and for a port our overlay
     /// address relays there. Rule 6 keeps both out of LAN-like reach.
@@ -183,6 +203,9 @@ pub fn check<P: Eq + Hash + Clone>(
     }
     if own.addrs.contains(&pkt.dst) {
         return match pkt.body {
+            // The daemon's own server on the overlay address (the ssh server):
+            // it asks the engine itself for every login and refuses in words.
+            Body::Ports { proto, dport, .. } if own.daemon_served(pkt.dst, proto, dport) => Ok(()),
             Body::Ports { dport, .. } if port_ok(dport, own.localhost(pkt.dst, dport)) => Ok(()),
             // A ping tells a peer no more than its live link already does.
             Body::Echo { request: true, .. } => Ok(()),
@@ -215,7 +238,32 @@ mod tests {
             addrs: vec![a("198.18.0.2"), a("192.168.1.9"), a("127.0.0.1")],
             overlays: vec!["198.18.0.0/15".parse().unwrap()],
             relayed: vec![8080],
+            served: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_port_the_daemon_serves_on_the_overlay_reaches_its_server_without_the_port_decision() {
+        let mut own = own();
+        own.served = vec![22];
+        let peer = "pop";
+        let from = [a("198.18.0.7")];
+        let deny = |_, _| false;
+        let pkt = |src: &str, dst: &str, port| parse(&build::tcp(a(src), 40000, a(dst), port)).unwrap();
+        // the overlay address, TCP 22: the server decides, not the filter
+        assert_eq!(check(&peer, &from, &pkt("198.18.0.7", "198.18.0.2", 22), &Conntrack::default(), &own, 1, deny, |_| false), Ok(()));
+        // only from the peer's own overlay address
+        assert_eq!(check(&peer, &from, &pkt("198.18.0.9", "198.18.0.2", 22), &Conntrack::default(), &own, 1, deny, |_| false), Err(Drop::Source));
+        // not on the LAN address: there port 22 is the host's own, decided as before
+        assert_eq!(check(&peer, &from, &pkt("198.18.0.7", "192.168.1.9", 22), &Conntrack::default(), &own, 1, deny, |_| false), Err(Drop::Port));
+        // not another port
+        assert_eq!(check(&peer, &from, &pkt("198.18.0.7", "198.18.0.2", 23), &Conntrack::default(), &own, 1, deny, |_| false), Err(Drop::Port));
+        // not UDP
+        let udp = parse(&build::udp(a("198.18.0.7"), 40000, a("198.18.0.2"), 22, b"x")).unwrap();
+        assert_eq!(check(&peer, &from, &udp, &Conntrack::default(), &own, 1, deny, |_| false), Err(Drop::Port));
+        // and nothing when the daemon serves nothing there
+        own.served.clear();
+        assert_eq!(check(&peer, &from, &pkt("198.18.0.7", "198.18.0.2", 22), &Conntrack::default(), &own, 1, deny, |_| false), Err(Drop::Port));
     }
 
     #[test]
