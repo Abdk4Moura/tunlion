@@ -56,12 +56,15 @@ O set l3-mode kernel >>"$EV/run.log" 2>&1 || die "set l3-mode"
 for _ in $(seq 1 60); do ready O && break; sleep 2; done
 ready O || die "owner kernel L3 never became ready"
 
-# One of the owner's own devices: a member of the mesh, holding its store.
-O add --for device --expires 1h --out "$WORK/peer.key" --yes >>"$EV/run.log" 2>&1 || die "invitation"
+# A member of the owner's mesh, holding its store: joined with a join key
+# (the owner's own device joins with a code and a yes on a screen).
+TOKEN=$(O join-key create --group servers --expires 1d --phrase-file - --json <"$WORK/phrase.txt" 2>>"$EV/run.log" \
+  | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1]).get("token",""))')
+[ -n "$TOKEN" ] || die "join key"
 P set server "$URL" >>"$EV/run.log" 2>&1 || die "peer set server"
-P join --invite-file "$WORK/peer.key" --name peer --yes >>"$EV/run.log" 2>&1 || die "peer join"
 P set l3-mode kernel >>"$EV/run.log" 2>&1 || die "peer l3-mode"
-( P up --dir "$WORK/peer-drop" >"$EV/peer-daemon.log" 2>&1 </dev/null & )
+( sudo ip netns exec $NS env TUNLION_CONFIG_DIR="$PEER_CFG" HOME="$WORK" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 \
+    TUNLION_JOIN_KEY="$TOKEN" "$BIN" up --name-as peer --dir "$WORK/peer-drop" >"$EV/peer-daemon.log" 2>&1 </dev/null & )
 for _ in $(seq 1 60); do ready P && break; sleep 2; done
 ready P || die "peer kernel L3 never became ready"
 PEER_V6=$(P addr --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
