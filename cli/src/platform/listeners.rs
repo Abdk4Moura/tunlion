@@ -221,6 +221,11 @@ pub(crate) fn html_title(html: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+/// [`page_title`] of a port on this host.
+pub(crate) async fn page_title_at(port: u16) -> Option<String> {
+    page_title(&format!("127.0.0.1:{port}")).await
+}
+
 /// Everything known about `port`, served locally at `target`.
 pub(crate) async fn facts(port: u16, target: &str) -> Facts {
     let (listen, containers, title) = tokio::join!(listening(), containers(), page_title(target));

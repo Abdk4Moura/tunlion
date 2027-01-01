@@ -184,6 +184,34 @@ pub fn bound_now(state: &BoundState, want: &Binding, l3_ready: bool) -> bool {
     l3_ready && state.bindings.get(&want.port) == Some(want)
 }
 
+/// Every named service this device knows of, as the core lists it
+/// (`services_view::rows`): this device's shares first.
+pub(crate) fn services_here() -> Vec<filament_peerloop::services_view::ServiceRow> {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let config_dir = crate::settings::config_dir();
+    let (Ok(me), Ok(ps)) = (crate::overlay::overlay_pubkey_bytes(), PersistentAccessStore::open_shared(&config_dir)) else {
+        return Vec::new();
+    };
+    let names: std::collections::BTreeMap<[u8; 32], String> =
+        crate::device_names::known_devices().into_iter().filter_map(|k| Some((k.key?, k.name))).collect();
+    filament_peerloop::services_view::rows(ps.store(), ps.local_state(), &me, &names, crate::identity::now_secs())
+}
+
+/// One service as a line, `tunlion doctor` style: the name to open, where it
+/// is, and who may use it (or whether you may). Pure.
+pub(crate) fn service_line(r: &filament_peerloop::services_view::ServiceRow, width: usize) -> String {
+    let pad = width.saturating_sub(r.name.chars().count());
+    let open = format!("http://{}", r.name);
+    let tail = if r.mine {
+        format!("port {}, for {}", r.port, if r.who.is_empty() { "nobody yet".to_string() } else { r.who.join(", ") })
+    } else if r.usable {
+        format!("on {}, port {}", r.device, r.port)
+    } else {
+        format!("on {}, not shared with this device", r.device)
+    };
+    format!("    {open}{}  {tail}", " ".repeat(pad))
+}
+
 /// Where this device serves its shared `port` locally: the target `expose`
 /// saved for it, else the port on this host. The front door forwards a
 /// service asked for by name here.
@@ -484,7 +512,7 @@ pub async fn expose_cmd(
     ui_caps: &crate::UiCapability,
 ) -> Result<()> {
     if list || port.is_none() {
-        return print_list().await;
+        return print_list(ui_caps, list).await;
     }
     let port = port.unwrap();
     let existing = load().into_iter().find(|b| b.port == port);
@@ -700,12 +728,71 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
     Ok(())
 }
 
-async fn print_list() -> Result<()> {
+/// Ports on this host worth sharing that are not shared yet, each with the
+/// name it would be offered under: "found 3 things you could share". Never
+/// shares anything.
+pub(crate) async fn discover() -> Vec<(u16, String)> {
+    use filament_peerloop::share_name::{suggest, worth_offering, Facts};
+    let shared: Vec<u16> = load().iter().map(|b| b.port).collect();
+    let (listening, containers) =
+        tokio::join!(crate::platform::listeners::listening(), crate::platform::listeners::containers());
+    let candidates: Vec<Facts> = listening
+        .into_iter()
+        .filter(|(p, _)| !shared.contains(p))
+        .map(|(port, process)| Facts { port, process, container: containers.get(&port).cloned(), title: None })
+        .filter(worth_offering)
+        .collect();
+    let titles = futures_util::future::join_all(
+        candidates.iter().map(|f| crate::platform::listeners::page_title_at(f.port)),
+    )
+    .await;
+    candidates.into_iter().zip(titles).map(|(f, title)| (f.port, suggest(&Facts { title, ..f }))).collect()
+}
+
+/// `tunlion expose` with no port (or `--list`): the named services, this
+/// device's shared ports with where they are served, and what could be
+/// shared. At a terminal, pick one of those to share it (its name is asked,
+/// the suggestion accepted with Enter).
+async fn print_list(ui_caps: &crate::UiCapability, list_only: bool) -> Result<()> {
+    let services = services_here();
+    if !services.is_empty() {
+        let width = services.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
+        ui::say("  services");
+        for r in &services {
+            ui::say(&service_line(r, width));
+        }
+    }
+    let found = discover().await;
     let cfg = load();
-    if cfg.is_empty() {
-        ui::say(&ui::paint(ui::Tone::Dim, &format!("  no ports exposed. try: tunlion expose 8080 --peer {PEER_MINE}")));
+    if !cfg.is_empty() {
+        print_bound(&cfg).await;
+    }
+    if found.is_empty() {
+        if cfg.is_empty() && services.is_empty() {
+            ui::say(&ui::paint(ui::Tone::Dim, "  nothing shared, and nothing found listening here to share"));
+        }
         return Ok(());
     }
+    let rows: Vec<String> = found.iter().map(|(p, n)| format!("{n}  port {p}")).collect();
+    let noun = if found.len() == 1 { "thing" } else { "things" };
+    if list_only || !can_ask(ui_caps.interactive) {
+        ui::say(&format!("  found {} {noun} you could share", found.len()));
+        for (p, n) in &found {
+            ui::say(&format!("    {n}  port {p}  {}", ui::paint(ui::Tone::Dim, &format!("tunlion expose {p} {n}"))));
+        }
+        return Ok(());
+    }
+    use crate::codeentry::{pick_opts, PickOpts, Picked};
+    match pick_opts(&format!("Found {} {noun} you could share", found.len()), &rows, PickOpts::default())? {
+        Picked::Item(i) => Box::pin(expose_cmd(Some(found[i].0), None, None, Vec::new(), false, ui_caps)).await,
+        Picked::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
+        Picked::Key(_) | Picked::Cancelled => Ok(()),
+    }
+}
+
+/// Each shared port with where the daemon serves it (or why not).
+async fn print_bound(cfg: &[Binding]) {
+    let cfg = cfg.to_vec();
     let daemon = crate::daemon_alive();
     let state = bound_state(daemon);
     let l3 = crate::l3_state::current().await;
@@ -742,7 +829,6 @@ async fn print_list() -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 /// Push the change to the running daemon; fall back to a clear "next up" note.
