@@ -741,10 +741,49 @@ mod win_ifaces {
     }
 }
 
+/// Where this platform's on-link route and neighbor tables come from: the one
+/// decision, by OS name (`std::env::consts::OS`).
+///
+/// Only desktop Linux reads `/proc/net`. On Android those files exist but an
+/// app's SELinux domain is denied them (`avc: denied { read } ... name="route"`
+/// for untrusted_app), so polling them every scan only fills logcat; the phone
+/// sweeps from its interface addresses alone. Elsewhere there is no such file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkTables {
+    ProcNet,
+    Unavailable,
+}
+
+pub fn link_tables_for(os: &str) -> LinkTables {
+    match os {
+        "linux" => LinkTables::ProcNet,
+        _ => LinkTables::Unavailable,
+    }
+}
+
+/// A `/proc/net` table's text, opened only where [`link_tables_for`] says the
+/// platform has a readable one.
+fn link_table(os: &str, path: &str, open: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    match link_tables_for(os) {
+        LinkTables::ProcNet => open(path),
+        LinkTables::Unavailable => None,
+    }
+}
+
+fn read_link_table(path: &str) -> Option<String> {
+    link_table(std::env::consts::OS, path, |p| std::fs::read_to_string(p).ok())
+}
+
+const PROC_NET_ROUTE: &str = "/proc/net/route";
+const PROC_NET_ARP: &str = "/proc/net/arp";
+
 /// On-link IPv4 routes per interface index (Linux `/proc/net/route`): the
 /// `10.8.0.2/32 dev wg0` kind that makes a /32 tunnel sweepable.
 pub fn routes(ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
-    let Ok(s) = std::fs::read_to_string("/proc/net/route") else { return Vec::new() };
+    read_link_table(PROC_NET_ROUTE).map(|s| routes_from(&s, ifs)).unwrap_or_default()
+}
+
+fn routes_from(s: &str, ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
     let mut out = Vec::new();
     for line in s.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -763,7 +802,10 @@ pub fn routes(ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
 
 /// Neighbor-table hints (Linux `/proc/net/arp`), complete entries only.
 pub fn neighbors() -> Vec<IpAddr> {
-    let Ok(s) = std::fs::read_to_string("/proc/net/arp") else { return Vec::new() };
+    read_link_table(PROC_NET_ARP).map(|s| neighbors_from(&s)).unwrap_or_default()
+}
+
+fn neighbors_from(s: &str) -> Vec<IpAddr> {
     s.lines()
         .skip(1)
         .filter_map(|l| {
@@ -1664,6 +1706,41 @@ mod tests {
     /// The interface listing reads the OS on every platform: the loopback is
     /// there, up, flagged loopback, with its address, and never marked as a
     /// Public network (Windows reads that from the Network List Manager).
+    /// Android never opens /proc/net/route or /proc/net/arp: SELinux denies an
+    /// app both, and each denied read was logged every 5 s. Only Linux reads them.
+    #[test]
+    fn android_never_opens_the_proc_net_tables() {
+        assert_eq!(link_tables_for("android"), LinkTables::Unavailable);
+        for path in [PROC_NET_ROUTE, PROC_NET_ARP] {
+            for os in ["android", "macos", "ios", "windows"] {
+                let opened = link_table(os, path, |p| panic!("{os} opened {p}"));
+                assert_eq!(opened, None);
+            }
+            assert_eq!(link_table("linux", path, |p| Some(p.to_string())).as_deref(), Some(path));
+        }
+        // The one reader of each path is link_table's gate.
+        let source = include_str!("lan.rs");
+        let shipped = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        for needle in ["\"/proc/net/route\"", "\"/proc/net/arp\"", "read_to_string(PROC_NET", "File::open(PROC_NET"] {
+            let uses = shipped.lines().filter(|l| l.contains(needle)).count();
+            let want = usize::from(needle.starts_with('"'));
+            assert_eq!(uses, want, "{needle}");
+        }
+    }
+
+    #[test]
+    fn the_proc_net_tables_parse_on_link_routes_and_complete_neighbors() {
+        let ifs = vec![Interface { name: "wg0".into(), index: 7, ..gate_iface(&["10.8.0.2"], false, false) }];
+        let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     wg0\t0200080A\t00000000\t0001\t0\t0\t0\tFFFFFFFF\n\
+                     wg0\t00000000\t0100080A\t0003\t0\t0\t0\t00000000\n";
+        assert_eq!(routes_from(route, &ifs), vec![(7, Ipv4Addr::new(10, 8, 0, 2), 32)]);
+        let arp = "IP address HW type Flags HW address Mask Device\n\
+                   192.168.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n\
+                   192.168.1.9 0x1 0x0 00:00:00:00:00:00 * wlan0\n";
+        assert_eq!(neighbors_from(arp), vec!["192.168.1.1".parse::<IpAddr>().unwrap()]);
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn the_os_listing_has_the_loopback() {
