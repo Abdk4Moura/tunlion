@@ -2273,3 +2273,110 @@ mod account_switch_tests {
         }
     }
 }
+
+/// The uid and gid of account `name` in the password database.
+#[cfg(unix)]
+fn passwd_ids(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwnam_r writes only into `pwd` and `buf`, both owned here
+    // and sized as passed; `result` is either null or `&pwd`.
+    let rc = unsafe { libc::getpwnam_r(c_name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    (rc == 0 && !result.is_null()).then_some((pwd.pw_uid, pwd.pw_gid))
+}
+
+/// Is `name` an account on this machine? Unix: the password database.
+/// Windows: the account database. A name that cannot be an account is none.
+/// Blocking (it may ask a directory service).
+pub fn account_exists(name: &str) -> bool {
+    if !tunlion_objects::account_name_ok(name) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        passwd_ids(name).is_some()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+        use windows_sys::Win32::Security::LookupAccountNameW;
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let (mut sid_len, mut dom_len, mut kind) = (0u32, 0u32, 0i32);
+        // SAFETY: a sizing call: null buffers with zero lengths; the API only
+        // writes the lengths and the use.
+        let ok = unsafe {
+            LookupAccountNameW(std::ptr::null(), wide.as_ptr(), std::ptr::null_mut(), &mut sid_len, std::ptr::null_mut(), &mut dom_len, &mut kind)
+        };
+        ok != 0 || unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// A TCP connection to `addr` made as `account` would make it: on Linux the
+/// socket is created under the account's file-system uid and gid (on a
+/// thread of its own, which takes them only for that call), so a local
+/// service and the firewall see the account, not the daemon. `None`, and the
+/// platforms without a per-thread file-system identity, connect as the
+/// daemon. Blocking.
+pub fn connect_as(addr: std::net::SocketAddr, account: &Option<String>) -> std::io::Result<std::net::TcpStream> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = account {
+        let (uid, gid) = passwd_ids(name)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no account {name}")))?;
+        let made = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: setfsgid/setfsuid change only this thread's
+                    // file-system identity; both are put back before it ends.
+                    let (old_gid, old_uid) = unsafe { (libc::setfsgid(gid), libc::setfsuid(uid)) };
+                    let sock = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None);
+                    unsafe {
+                        libc::setfsuid(old_uid as libc::uid_t);
+                        libc::setfsgid(old_gid as libc::gid_t);
+                    }
+                    sock
+                })
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("the socket thread panicked")))
+        })?;
+        made.connect(&addr.into())?;
+        return Ok(made.into());
+    }
+    let _ = account;
+    std::net::TcpStream::connect(addr)
+}
+
+#[cfg(all(test, unix))]
+mod account_facts_tests {
+    use super::*;
+
+    #[test]
+    fn an_account_exists_by_the_password_database_and_a_bad_name_never_does() {
+        assert!(account_exists("root"));
+        let me = passwd_user_context(None).map(|u| u.name).unwrap_or_default();
+        if !me.is_empty() {
+            assert!(account_exists(&me));
+        }
+        for none in ["tunlion-no-such-account-xyz", "-oProxyCommand=x", "", "a/b"] {
+            assert!(!account_exists(none), "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_loopback_connection_as_this_account_reaches_the_service() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let me = passwd_user_context(None).map(|u| u.name);
+        for account in [None, me] {
+            let c = connect_as(addr, &account).unwrap();
+            let (s, peer) = l.accept().unwrap();
+            assert_eq!(peer, c.local_addr().unwrap());
+            drop(s);
+        }
+    }
+}

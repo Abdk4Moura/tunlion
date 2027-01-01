@@ -61,6 +61,31 @@ use crate::shell::ShellHost;
 /// The port the built-in server owns on the overlay addresses.
 pub const SSH_PORT: u16 = 22;
 
+/// The server's identification line: what `tunlion ssh` reads to know the
+/// peer serves the built-in server before it starts ssh.
+pub const IDENT: &str = "SSH-2.0-tunlion";
+
+/// Is `line` (a server's first line, without its CR LF) the built-in
+/// server's identification? Pure.
+pub fn is_builtin_ident(line: &str) -> bool {
+    line.trim_end_matches('\r') == IDENT
+}
+
+/// How long a connection may go without logging in: an unauthenticated
+/// connection has a bounded life (sshd's LoginGraceTime). Banner, key
+/// exchange and the `none` login take one round trip or two.
+pub const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Connections one peer device may hold at once, counted by its key (both
+/// its overlay addresses together). VS Code holds two or three.
+pub const CONNECTIONS_PER_KEY: usize = 8;
+
+/// Channels one connection may open: a shell, commands, sftp and forwards.
+pub const CHANNELS_PER_CONNECTION: usize = 10;
+
+/// Input a session channel holds before its command starts.
+pub const EARLY_INPUT: usize = 32 * 1024;
+
 /// What the host supplies: machine facts and process effects only. Every
 /// decision (who, which account, what is served) is in this module.
 pub trait SshHost: Send + Sync {
@@ -84,6 +109,13 @@ pub trait SshHost: Send + Sync {
     fn refusal_sentence(&self, refusal: &Refusal, peer: &[u8; 32], who: &str, account: &str, named: bool) -> String;
     /// The PKCS#8 bytes of this device's own key file (the overlay identity).
     fn device_key_pkcs8(&self) -> Result<Vec<u8>, String>;
+    /// Is `name` an account on this machine (the platform's account
+    /// database)? Reads it: called on a blocking thread.
+    fn account_exists_blocking(&self, name: &str) -> bool;
+    /// Open a TCP connection to `addr` (this device's loopback) as the login
+    /// account would: `drop_to` is the account to act as, `None` the
+    /// daemon's own. Blocking.
+    fn connect_loopback_blocking(&self, addr: std::net::SocketAddr, drop_to: &Option<String>) -> std::io::Result<std::net::TcpStream>;
 }
 
 /// A program on a pseudoterminal: its output, its input and its control.
@@ -145,6 +177,7 @@ pub fn admit(
     user: &str,
     shell_user: &Option<String>,
     drop_unavailable: impl Fn(&Option<String>) -> bool,
+    exists: impl Fn(&str) -> bool,
 ) -> Result<Login, Refusal> {
     let name = Some(peer.name.clone());
     if let Some(end) = crate::liveness::session_end(host, Some(&peer.key), None) {
@@ -157,7 +190,7 @@ pub fn admit(
     if !gate.allowed() {
         return Err(gate.refusal());
     }
-    let login = crate::shell::admit::ssh_login_for(&host.daemon_account(), user, &gate, shell_user, &host.machine_label())?;
+    let login = crate::shell::admit::ssh_login_for(&host.daemon_account(), user, exists, &gate, shell_user, &host.machine_label())?;
     if login.switch && drop_unavailable(&login.drop_to()) {
         return Err(Refusal::new(Code::UserDropUnavailable, name));
     }
@@ -208,7 +241,7 @@ fn ed25519_seed(doc: &[u8]) -> Option<[u8; 32]> {
 /// The server's protocol settings.
 fn config(key: PrivateKey) -> russh::server::Config {
     let mut c = russh::server::Config::default();
-    c.server_id = russh::SshId::Standard("SSH-2.0-tunlion".into());
+    c.server_id = russh::SshId::Standard(IDENT.into());
     c.keys = vec![key];
     // `none` is the proof (the overlay already proved the device); a client
     // that never tries it may offer a key or answer no prompts.
@@ -222,7 +255,7 @@ fn config(key: PrivateKey) -> russh::server::Config {
     c.inactivity_timeout = None;
     c.keepalive_interval = Some(std::time::Duration::from_secs(30));
     c.keepalive_max = 4;
-    c.max_channels = 64;
+    c.max_channels = CHANNELS_PER_CONNECTION;
     c
 }
 
@@ -245,19 +278,77 @@ pub async fn serve(tunnel: Arc<dyn MeshTunnel>, served: Arc<Served>) -> Result<(
     let listener = tunnel.capture_listen(SSH_PORT).await?;
     served.log.say(&format!("  ssh on the overlay: port {SSH_PORT}, as this device's grants allow"));
     let config = Arc::new(config(key));
+    let slots: Slots = Default::default();
     loop {
         let (stream, src) = listener
             .accept()
             .await
             .map_err(|e| format!("the overlay's served stack ended ({e})"))?;
         let peer = tunnel.device_at(unmapped(src)).map(|(key, name)| Peer { key, name });
+        // A peer holds at most CONNECTIONS_PER_KEY connections; one more is
+        // closed before any protocol runs.
+        let slot = match &peer {
+            Some(p) => match Slot::take(&slots, p.key) {
+                Some(s) => Some(s),
+                None => {
+                    served.log.say(&format!("ssh: {} holds {CONNECTIONS_PER_KEY} connections already; closed one more", p.name));
+                    continue;
+                }
+            },
+            None => None,
+        };
         let handler = Connection::new(served.clone(), peer);
+        let authed = handler.authed.clone();
         let config = config.clone();
         tokio::spawn(async move {
-            if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
-                let _ = session.await;
+            let _slot = slot;
+            // The banner, the key exchange and the login, within LOGIN_GRACE.
+            let deadline = tokio::time::Instant::now() + LOGIN_GRACE;
+            let Ok(Ok(session)) = tokio::time::timeout_at(deadline, russh::server::run_stream(config, stream, handler)).await else {
+                return;
+            };
+            let handle = session.handle();
+            tokio::select! {
+                _ = authed.notified() => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = handle.disconnect(Disconnect::ByApplication, "tunlion: no login in time".into(), String::new()).await;
+                }
             }
+            let _ = session.await;
         });
+    }
+}
+
+/// Live connections per peer key.
+type Slots = Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], usize>>>;
+
+/// One live connection of a peer, given back when it ends.
+struct Slot {
+    slots: Slots,
+    key: [u8; 32],
+}
+
+impl Slot {
+    fn take(slots: &Slots, key: [u8; 32]) -> Option<Slot> {
+        let mut m = slots.lock().unwrap_or_else(|p| p.into_inner());
+        let n = m.entry(key).or_default();
+        if *n >= CONNECTIONS_PER_KEY {
+            return None;
+        }
+        *n += 1;
+        Some(Slot { slots: slots.clone(), key })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -270,6 +361,13 @@ struct Connection {
     /// first session's stderr (the global request has no words of its own).
     remote_forward: Arc<AtomicBool>,
     watcher: Option<tokio::task::JoinHandle<()>>,
+    /// Told when the login succeeded (the grace deadline stops).
+    authed: Arc<tokio::sync::Notify>,
+    /// The account the first admitted use of this connection runs as; every
+    /// later decision must give the same one.
+    account: Arc<std::sync::OnceLock<String>>,
+    /// The login name mapped to the default account has been said.
+    mapped_said: Arc<AtomicBool>,
 }
 
 impl Drop for Connection {
@@ -294,6 +392,8 @@ struct Who {
     peer: Peer,
     user: String,
     remote_forward: Arc<AtomicBool>,
+    account: Arc<std::sync::OnceLock<String>>,
+    mapped_said: Arc<AtomicBool>,
 }
 
 impl Who {
@@ -301,12 +401,43 @@ impl Who {
     /// could not run is a busy store.
     async fn admit(&self) -> Result<Login, Refusal> {
         let me = self.clone();
-        crate::sim_rt::run_blocking(move || {
+        let login = crate::sim_rt::run_blocking(move || {
             let ssh = me.served.ssh.clone();
-            admit(me.served.host.as_ref(), &me.served.cache, &me.peer, &me.user, &lend(), |d| ssh.user_drop_unavailable(d))
+            admit(
+                me.served.host.as_ref(),
+                &me.served.cache,
+                &me.peer,
+                &me.user,
+                &lend(),
+                |d| ssh.user_drop_unavailable(d),
+                |u| ssh.account_exists_blocking(u),
+            )
         })
         .await
-        .unwrap_or_else(|_| Err(Refusal::new(Code::Busy, Some(self.peer.name.clone()))))
+        .unwrap_or_else(|_| Err(Refusal::new(Code::Busy, Some(self.peer.name.clone()))))?;
+        // One connection, one account: the first admitted use fixes it, and a
+        // later answer naming another account ends the use (the lend set or
+        // the account database changed under a live connection).
+        let first = self.account.get_or_init(|| login.account.clone());
+        if *first != login.account {
+            let mut r = Refusal::new(Code::Account, Some(self.peer.name.clone()));
+            r.reason = format!("this connection logged in as {first}, which {} no longer gives it", self.served.host.machine_label());
+            return Err(r);
+        }
+        Ok(login)
+    }
+
+    /// Said once per connection when the login name is no account here and
+    /// the login runs as the default account instead.
+    fn mapped_notice(&self, login: &Login) -> Option<String> {
+        (login.account != self.user && !self.mapped_said.swap(true, Ordering::Relaxed)).then(|| {
+            format!(
+                "tunlion: logged in as {} ({} has no account {})",
+                login.account,
+                self.served.host.machine_label(),
+                shown_name(&self.user)
+            )
+        })
     }
 
     /// The sentence for `r` (the host reads its stores for the remedy: off
@@ -314,7 +445,8 @@ impl Who {
     async fn sentence(&self, r: &Refusal) -> String {
         let (me, owned) = (self.clone(), r.clone());
         crate::sim_rt::run_blocking(move || {
-            let (account, named) = crate::shell::admit::ssh_account_asked(&me.served.host.daemon_account(), &me.user, &lend());
+            let ssh = me.served.ssh.clone();
+            let (account, named) = crate::shell::admit::ssh_account_asked(&me.served.host.daemon_account(), &me.user, |u| ssh.account_exists_blocking(u), &lend());
             me.served.ssh.refusal_sentence(&owned, &me.peer.key, &me.peer.name, &account, named)
         })
         .await
@@ -322,13 +454,32 @@ impl Who {
     }
 
     fn log_refused(&self, what: &str, r: &Refusal) {
-        self.served.log.say(&format!("ssh: {what} refused: {} as {}: {}", self.peer.name, self.user, r.reason));
+        self.served.log.say(&format!("ssh: {what} refused: {} as {}: {}", self.peer.name, shown_name(&self.user), r.reason));
     }
+}
+
+/// A login name the client chose, as it may be shown in a log or on a
+/// terminal: control characters escaped, at most 64 characters. Pure.
+fn shown_name(user: &str) -> String {
+    let mut out: String = user.chars().take(64).flat_map(char::escape_default).collect();
+    if user.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 
 impl Connection {
     fn new(served: Arc<Served>, peer: Option<Peer>) -> Connection {
-        Connection { served, peer, user: String::new(), remote_forward: Arc::new(AtomicBool::new(false)), watcher: None }
+        Connection {
+            served,
+            peer,
+            user: String::new(),
+            remote_forward: Arc::new(AtomicBool::new(false)),
+            watcher: None,
+            authed: Arc::new(tokio::sync::Notify::new()),
+            account: Arc::new(std::sync::OnceLock::new()),
+            mapped_said: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn who(&self) -> Option<Who> {
@@ -337,6 +488,8 @@ impl Connection {
             peer: self.peer.clone()?,
             user: self.user.clone(),
             remote_forward: self.remote_forward.clone(),
+            account: self.account.clone(),
+            mapped_said: self.mapped_said.clone(),
         })
     }
 
@@ -376,6 +529,7 @@ impl russh::server::Handler for Connection {
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.authed.notify_one();
         if let Some(who) = self.who() {
             self.watcher = Some(tokio::spawn(watch(who, session.handle())));
         }
@@ -387,8 +541,20 @@ impl russh::server::Handler for Connection {
             reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
             return Ok(());
         };
-        reply.accept().await;
-        tokio::spawn(session_channel(channel, who));
+        // Decided before the channel exists: a refused peer gets the
+        // sentence as the open's failure reason, and holds nothing.
+        tokio::spawn(async move {
+            match who.admit().await {
+                Ok(_) => {
+                    reply.accept().await;
+                    session_channel(channel, who).await;
+                }
+                Err(r) => {
+                    who.log_refused("session", &r);
+                    reply.reject(ChannelOpenFailure::Other { code: 1, reason: who.sentence(&r).await }).await;
+                }
+            }
+        });
         Ok(())
     }
 
@@ -555,7 +721,13 @@ async fn session_channel(channel: Channel<Msg>, who: Who) {
             Some(ChannelMsg::Exec { command, .. }) => break Start::Exec(String::from_utf8_lossy(&command).into_owned()),
             Some(ChannelMsg::RequestSubsystem { name, .. }) if name == "sftp" => break Start::Sftp,
             // Input sent before the command started waits for it (bounded).
-            Some(ChannelMsg::Data { data }) if early.len() + data.len() <= 256 * 1024 => early.extend_from_slice(&data),
+            Some(ChannelMsg::Data { data }) if early.len() + data.len() <= EARLY_INPUT => early.extend_from_slice(&data),
+            // More than that before any command: the client is not waiting
+            // for one; end the channel.
+            Some(ChannelMsg::Data { .. }) => {
+                let _ = tx.close().await;
+                return;
+            }
             Some(ChannelMsg::Eof) => early_eof = true,
             Some(ChannelMsg::Close) | None => return,
             Some(_) => {}
@@ -575,6 +747,10 @@ async fn session_channel(channel: Channel<Msg>, who: Who) {
         }
     };
     who.served.log.say(&format!("ssh: {} logged in as {}", who.peer.name, login.account));
+    if let Some(notice) = who.mapped_notice(&login) {
+        let nl = if raw { "\r\n" } else { "\n" };
+        let _ = tx.extended_data_bytes(1, format!("{notice}{nl}").into_bytes()).await;
+    }
     match (start, pty) {
         (Start::Sftp, _) => match crate::sim_rt::run_blocking({
             let ssh = who.served.ssh.clone();
@@ -835,19 +1011,26 @@ async fn forward_local(channel: Channel<Msg>, reply: ChannelOpenHandle, who: Who
             .await;
         return;
     };
-    if let Err(r) = who.admit().await {
-        who.log_refused("forward", &r);
-        reply.reject(refuse_open(who.sentence(&r).await)).await;
-        return;
-    }
-    let mut stream = None;
-    for a in addrs {
-        if let Ok(s) = tokio::net::TcpStream::connect(a).await {
-            stream = Some(s);
-            break;
+    let login = match who.admit().await {
+        Ok(l) => l,
+        Err(r) => {
+            who.log_refused("forward", &r);
+            reply.reject(refuse_open(who.sentence(&r).await)).await;
+            return;
         }
-    }
-    let Some(mut tcp) = stream else {
+    };
+    // As the login account: a local service sees the account connect, not
+    // the daemon.
+    let (ssh, drop) = (who.served.ssh.clone(), login.drop_to());
+    let connected = crate::sim_rt::run_blocking(move || {
+        addrs.into_iter().find_map(|a| ssh.connect_loopback_blocking(a, &drop).ok())
+    })
+    .await
+    .ok()
+    .flatten()
+    .and_then(|s| s.set_nonblocking(true).ok().map(|_| s))
+    .and_then(|s| tokio::net::TcpStream::from_std(s).ok());
+    let Some(mut tcp) = connected else {
         reply.reject(ChannelOpenFailure::ConnectFailed).await;
         return;
     };
@@ -925,7 +1108,12 @@ mod tests {
         }
         let forward = body(&mine, "async fn forward_local(");
         let asked = forward.find("who.admit().await").expect("a forward asks");
-        assert!(forward.find("TcpStream::connect").is_some_and(|at| at > asked), "a connect before the decision");
+        assert!(forward.find("connect_loopback_blocking").is_some_and(|at| at > asked), "a connect before the decision");
+        // A session channel is decided before it is accepted.
+        let open = body(&mine, "    async fn channel_open_session(");
+        let open = &open[..open.find("\n    }\n").unwrap_or(open.len())];
+        let asked = open.find("who.admit().await").expect("an open asks");
+        assert!(open.find("reply.accept()").is_some_and(|at| at > asked), "accepted before the decision");
         assert!(body(&mine, "async fn watch(").contains("who.admit().await"), "a live connection is asked again");
     }
 
@@ -964,6 +1152,22 @@ mod tests {
         let mut long = doc.as_ref().to_vec();
         long.push(0);
         assert!(host_key(&long, &public).is_err());
+    }
+
+    #[test]
+    fn the_server_is_known_by_its_identification_line_only() {
+        assert!(is_builtin_ident("SSH-2.0-tunlion\r"));
+        assert!(is_builtin_ident(IDENT));
+        for other in ["SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13", "SSH-2.0-tunlion-fake", "", "SSH-2.0-tunlio"] {
+            assert!(!is_builtin_ident(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_login_name_is_shown_escaped_and_short() {
+        assert_eq!(shown_name("alice"), "alice");
+        assert_eq!(shown_name("a\nb\x1b[2Jc"), "a\\nb\\u{1b}[2Jc");
+        assert!(shown_name(&"x".repeat(200)).ends_with("..."));
     }
 
     #[test]
@@ -1250,6 +1454,13 @@ mod e2e {
         fn device_key_pkcs8(&self) -> Result<Vec<u8>, String> {
             Ok(self.pkcs8.clone())
         }
+        fn account_exists_blocking(&self, name: &str) -> bool {
+            // This machine's accounts: the test's own and root.
+            name == me_account() || name == "root"
+        }
+        fn connect_loopback_blocking(&self, addr: std::net::SocketAddr, _drop_to: &Option<String>) -> std::io::Result<std::net::TcpStream> {
+            std::net::TcpStream::connect(addr)
+        }
     }
 
     /// The log lines, to learn when the server listens.
@@ -1431,6 +1642,23 @@ mod e2e {
         let (code, out, err) = r.run(c, b"").await;
         assert_eq!((code, out.as_str()), (3, "hi\n"), "stderr: {err}");
         assert!(err.contains("err"), "{err}");
+        // A name that is no account here logs in as the default and says so,
+        // once.
+        assert_eq!(
+            err.matches(&format!("tunlion: logged in as {} (bee has no account someone)", me_account())).count(),
+            1,
+            "{err}"
+        );
+        // A real account this machine does not lend is refused, naming what
+        // it lends (owner decision 2027-01-01), never replaced.
+        if me_account() != "root" {
+            let mut c = r.ssh();
+            c.args(["root@127.0.0.1", "echo should-not-run"]);
+            let (code, out, err) = r.run(c, b"").await;
+            assert_ne!(code, 0);
+            assert_eq!(out, "");
+            assert!(err.contains(&format!("does not lend root: it lends only {}", me_account())), "{err}");
+        }
         // stdin reaches the command, and its end is the command's EOF
         let mut c = r.ssh();
         c.args(["127.0.0.1", "cat; echo done"]);
@@ -1555,6 +1783,52 @@ mod e2e {
         let (code, _, err) = r.run(c, b"").await;
         assert_eq!(code, 0, "rsync: {err}");
         assert_eq!(std::fs::read(&via_rsync).unwrap(), b"file body\n");
+    }
+
+    /// One peer holds at most CONNECTIONS_PER_KEY connections; one more is
+    /// closed at once, and a slot comes back when a connection ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_holds_a_bounded_number_of_connections() {
+        let r = rig(true).await;
+        let mut held = Vec::new();
+        for _ in 0..CONNECTIONS_PER_KEY {
+            let mut c = r.ssh();
+            c.args(["127.0.0.1", "echo up; read x"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = c.spawn().unwrap();
+            let mut up = [0u8; 3];
+            tokio::time::timeout(BOUND, child.stdout.as_mut().unwrap().read_exact(&mut up)).await.unwrap().unwrap();
+            held.push(child);
+        }
+        let mut c = r.ssh();
+        c.args(["127.0.0.1", "true"]);
+        let (code, _, _) = r.run(c, b"").await;
+        assert_eq!(code, 255, "one more connection is closed");
+        drop(held.pop());
+        // The slot frees when that connection ends on the server.
+        let mut ok = false;
+        for _ in 0..50 {
+            let mut c = r.ssh();
+            c.args(["127.0.0.1", "true"]);
+            if r.run(c, b"").await.0 == 0 {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "a slot comes back");
+    }
+
+    /// A connection that never logs in is closed by LOGIN_GRACE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_that_never_logs_in_has_a_bounded_life() {
+        let r = rig(true).await;
+        let started = tokio::time::Instant::now();
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        let mut sink = Vec::new();
+        // Read the banner and then nothing more: the server closes it.
+        let closed = tokio::time::timeout(LOGIN_GRACE + Duration::from_secs(10), tcp.read_to_end(&mut sink)).await;
+        assert!(closed.is_ok(), "still open after the grace");
+        assert!(started.elapsed() >= LOGIN_GRACE - Duration::from_secs(1), "closed by the grace, not before");
+        assert!(String::from_utf8_lossy(&sink).starts_with("SSH-2.0-tunlion"));
     }
 
     /// A terminal: the client's size, a resize followed live, the program's exit

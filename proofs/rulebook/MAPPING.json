@@ -747,7 +747,7 @@
       ]
     },
     "ssh_login": {
-      "says": "Who may log in over the built-in ssh server (tunlion's own server on the overlay address, port 22) and as which account: the device its overlay source address proves (Gate::device_at), asked the engine's shell question for that key (shell_gate_for_key) and the account for the login name (ssh_login_for over login_account::resolve; a name this machine does not lend asks for the default). Every session, command, subsystem and forward asks it, and a live connection is asked again on the revocation ticker and at lockdown; the auth callbacks decide nothing.",
+      "says": "Who may log in over the built-in ssh server (tunlion's own server on the overlay address, port 22) and as which account: the device its overlay source address proves (Gate::device_at), asked the engine's shell question for that key (shell_gate_for_key) and the account for the login name (ssh_login_for over login_account::resolve; a name this machine lends or that is an account on it is a request judged by both locks, a name that is no account here asks for the default, owner decision 2027-01-01). Every session and forward is decided before it is accepted, a live connection is asked again on the revocation ticker and at lockdown and must keep the account it started with; the auth callbacks decide nothing.",
       "model": null,
       "model_gap": "the model's shell probe is the same engine question; the ssh wire (auth none, channels) is not modelled",
       "code": [

@@ -92,4 +92,8 @@ fn the_crate_spawn_scan_reads_production_code() {
     assert_eq!(spawn_lines(&tunlion_source_scan::production(prod)).len(), 1);
     let test_only = "fn run() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n        let c = std::process::Command::new(\"x\");\n    }\n}\n";
     assert!(spawn_lines(&tunlion_source_scan::production(test_only)).is_empty());
+    // A module that compiles outside tests is production, whatever its gate
+    // says about tests.
+    let not_test = "fn run() {}\n\n#[cfg(not(test))]\nmod live {\n    fn t() {\n        let c = std::process::Command::new(\"x\");\n    }\n}\n";
+    assert_eq!(spawn_lines(&tunlion_source_scan::production(not_test)).len(), 1);
 }
