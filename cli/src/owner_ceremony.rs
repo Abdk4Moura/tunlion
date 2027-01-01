@@ -197,6 +197,13 @@ impl Ceremony {
                 let (added, count, review) = owner_sign::queue(objects, me)?;
                 Ok(Outcome::Queued { added, count, review })
             }
+            // For the program's person: with this device's owner key, as
+            // `--primary-device` names it (the unattended unlock had nothing
+            // to reach; `owner_way`).
+            Mode::Sign if self.by_program => {
+                let auth = OwnerAuthArgs { owner_device: true, ..auth.clone() };
+                Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, &auth, allow_rank1, self.consent_given).await?))
+            }
             Mode::Sign => Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, auth, allow_rank1, self.consent_given).await?)),
             Mode::Unlock => Ok(Outcome::Signed(owner_sign::sign_now_unattended(ps, objects, me, auth, crate::owner_proof::objects_allow_touchid(objects)).await?)),
         }
