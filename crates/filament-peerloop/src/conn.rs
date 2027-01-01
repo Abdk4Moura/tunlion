@@ -3777,7 +3777,7 @@ impl Conn {
                 nonce: frame["nonce"].as_str().unwrap_or("none").to_string(),
                 reason,
                 candidate: false,
-                transport_dead: !carries(t),
+                transport_dead: !carries(&t),
                 age_ms,
             });
         }
@@ -4349,16 +4349,27 @@ impl Conn {
         // A direct attempt in flight toward it ends here, with no WebRTC
         // fallback: the fallback could only build toward a sid that left.
         let _ = self.take_direct_pending(pid);
-        // An attempt toward it is still standing: its retry ladder ends at the
-        // next rung instead of rebuilding toward a sid that left.
+        self.direct.cooldown_hinted.remove(pid);
+        self.sid_left(pid, "known-peer-left")
+    }
+
+    /// A sid left signaling (the server said so, or two digests did not list
+    /// it) and no link to it carries traffic: THE one place its attempts end.
+    /// Its roster entry goes; an attempt toward it that is still standing
+    /// ends its retry ladder at the next rung; and a WebRTC build toward it,
+    /// including one already built and not yet applied, has its intent
+    /// retired, so apply discards the candidate instead of installing a link
+    /// to a sid that left (cli/tests/loop-stall-hold-gates.sh). Returns
+    /// whether the roster held it.
+    pub(crate) fn sid_left(&mut self, pid: &str, why: &str) -> bool {
+        self.cancel_build(pid);
         if self.links.contains_key(pid) {
             self.builds.departed.insert(pid.to_string());
         }
         self.direct.webrtc_only.remove(pid);
-        self.direct.cooldown_hinted.remove(pid);
         let removed = self.roster.remove(pid).is_some();
         if removed {
-            self.log.debug(&format!("roster: forgot {pid} (known-peer-left)"));
+            self.log.debug(&format!("roster: forgot {pid} ({why})"));
         }
         removed
     }

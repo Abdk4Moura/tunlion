@@ -92,10 +92,6 @@ pub(crate) fn utc_offset_minutes() -> i32 {
 
 // ------------------------------------------------------------ the offer --
 
-/// This process runs in a shell or exec a tunlion daemon served.
-pub(crate) fn served_marked() -> bool {
-    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
-}
 
 /// Whether this owner-proof prompt asks the phone, and for what. The served
 /// session is refused FIRST: nothing else is consulted and nothing is asked.
@@ -826,7 +822,7 @@ fn withdraw_open_where(core_for: &dyn Fn(&Path) -> Box<dyn AskCore>, mine: &dyn 
 /// device's own ask, as Esc does. The asking run sees it withdrawn and, in
 /// `--json`, goes on to its next proof.
 pub(crate) fn withdraw_by_id(dir: &Path, hex_id: &str) -> anyhow::Result<()> {
-    withdraw_by_id_as(&*core(dir), dir, hex_id, served_marked())
+    withdraw_by_id_as(&*core(dir), dir, hex_id, crate::consent::remote_session())
 }
 
 /// A served session never withdraws this device's ask: that would move the
@@ -1055,7 +1051,7 @@ pub(crate) fn proofs_with_phone(mut proofs: Vec<String>, phone: bool) -> Vec<Str
 /// Whether a phone can receive an ask from this device now (never from a
 /// served session).
 pub(crate) fn phone_can_receive(dir: &Path) -> bool {
-    !served_marked() && !core(dir).receivers(now()).is_empty()
+    !crate::consent::remote_session() && !core(dir).receivers(now()).is_empty()
 }
 
 // ------------------------------------------------- the scripted phone --

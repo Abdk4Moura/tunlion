@@ -287,13 +287,6 @@ pub trait RecvStore: Send + Sync {
     fn devices_set_remembered_cert(&self, name: &str, _secret: &str, _cert: &DeviceCert) -> anyhow::Result<()> {
         anyhow::bail!("this store cannot record a key for '{name}'")
     }
-    fn devices_store_new(
-        &self,
-        name: &str,
-        secret: &str,
-        introduced_by: Option<&str>,
-    ) -> anyhow::Result<String>;
-    fn device_was_introduced(&self, name: &str) -> bool;
     fn devices_sweep_lapsed(&self, now: u64) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn devices_upsert_atomic(
@@ -716,12 +709,6 @@ pub mod test_support {
         }
         fn devices_store(&self, _: &str, _: &str) -> anyhow::Result<String> {
             fail()
-        }
-        fn devices_store_new(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<String> {
-            fail()
-        }
-        fn device_was_introduced(&self, _: &str) -> bool {
-            false
         }
         fn devices_sweep_lapsed(&self, _: u64) -> usize {
             0

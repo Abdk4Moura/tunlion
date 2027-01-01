@@ -1919,7 +1919,12 @@ fn terminal_command(os: &str, term: &str, line: &str, tl: &str, args: &[String])
 /// (program, args) to try in order: the one picked in Settings (`chosen`),
 /// then the OS's usual ones. `tl` is the CLI the tray chose. Pure.
 pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
-    terminal_commands_for(os, tl, &["shell", device], device, chosen, env_terminal)
+    // The name alone could read as an option (`--request`): a value is
+    // never option-shaped.
+    if !arg_value_ok(device) {
+        return vec![];
+    }
+    terminal_commands_for(os, tl, &["shell", device], chosen, env_terminal)
 }
 
 /// "Turn lockdown off…": the system terminal running `tl set lockdown off`
@@ -1928,8 +1933,9 @@ pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>,
 /// phrase); it refuses without a terminal. Pure.
 pub fn lockdown_off_commands(os: &str, tl: &str, device: Option<&str>, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
     match device {
-        Some(d) => terminal_commands_for(os, tl, &["set", "lockdown", "off", "--device", d], d, chosen, env_terminal),
-        None => terminal_commands_for(os, tl, &["set", "lockdown", "off"], "lockdown", chosen, env_terminal),
+        Some(d) if !arg_value_ok(d) => vec![],
+        Some(d) => terminal_commands_for(os, tl, &["set", "lockdown", "off", "--device", d], chosen, env_terminal),
+        None => terminal_commands_for(os, tl, &["set", "lockdown", "off"], chosen, env_terminal),
     }
 }
 
@@ -1941,22 +1947,47 @@ pub fn lockdown_off_line(device: Option<&str>) -> String {
     }
 }
 
-/// The terminal commands for `tl ARGS`, where `name` is the one argument
-/// that came from outside (a device name). Pure.
-pub(crate) fn terminal_commands_for(os: &str, tl: &str, args: &[&str], name: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
-    // A device name can come from a peer, and any name opens a shell: sh
-    // gets it single-quoted (then AppleScript-escaped on macOS); Windows
-    // never runs it through cmd. A control character is no device's name,
-    // and a leading `-` would reach tl as an option, not a name.
-    if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
+/// A value (a device, group or key name) in a terminal's argv: not empty,
+/// no control character, and no leading `-`, which would reach tl as an
+/// option. Pure.
+fn arg_value_ok(a: &str) -> bool {
+    !a.is_empty() && !a.starts_with('-') && !a.chars().any(char::is_control)
+}
+
+/// An option the window itself puts in an argv: `--` or `--word[-word]`,
+/// lowercase ASCII. Pure.
+fn arg_option(a: &str) -> bool {
+    a == "--"
+        || a.strip_prefix("--").is_some_and(|o| o.starts_with(|c: char| c.is_ascii_lowercase()) && o.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+}
+
+/// The terminal commands for `tl ARGS`. Every argument may have come from
+/// outside (a peer's device name, a CLI answer's argv), so each is checked
+/// here: a value by [`arg_value_ok`], an option only in [`arg_option`]'s
+/// form and never after `--`. Pure.
+pub(crate) fn terminal_commands_for(os: &str, tl: &str, args: &[&str], chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+    // Any argument can come from a peer, and any name opens a shell: sh gets
+    // each single-quoted (then AppleScript-escaped on macOS); Windows never
+    // runs one through cmd.
+    if args.is_empty() {
         return vec![];
+    }
+    let mut after_sep = false;
+    for a in args {
+        let ok = if a.starts_with('-') { !after_sep && arg_option(a) } else { arg_value_ok(a) };
+        if !ok {
+            return vec![];
+        }
+        after_sep |= *a == "--";
     }
     // Windows runs tl by its full path to the .exe: never a .cmd/.bat shim
     // or a PATHEXT lookup, which cmd would parse again.
     if os == "windows" && !windows_exe_path(tl) {
         return vec![];
     }
-    let plain = shell_name_ok(name);
+    // Windows Terminal splits its command line on `;`: it is offered only
+    // when every argument is an option or a plain name.
+    let plain = args.iter().all(|a| arg_option(a) || shell_name_ok(a));
     let line = std::iter::once(sh_quote(tl)).chain(args.iter().map(|a| sh_quote(a))).collect::<Vec<_>>().join(" ");
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let mut out = vec![];
@@ -2778,6 +2809,27 @@ mod tests {
         let ok = json!({"ok": true, "data": {"rtt_ms": 42}});
         assert_eq!(reach_rtt(Some(&ok)), Some(42));
         assert_eq!(reach_rtt(Some(&json!({"ok": false}))), None);
+    }
+
+    /// Every argument is checked, not one named by the caller: an argv from
+    /// a CLI answer or a peer with a `;` never reaches Windows Terminal, and
+    /// one with a leading `-` value, a control character or a `-` after `--`
+    /// opens no terminal at all.
+    #[test]
+    fn every_terminal_argument_is_checked() {
+        let exe = r"C:\tl\tunlion.exe";
+        let semi = terminal_commands_for("windows", exe, &["grant", "studio", "a;calc"], Some("wt"), None);
+        assert_eq!(semi, [(exe.to_string(), ["grant", "studio", "a;calc"].map(String::from).to_vec())], "a ; never reaches wt");
+        assert_eq!(terminal_commands_for("windows", exe, &["grant", "studio"], Some("wt"), None)[0].0, "wt");
+        assert_eq!(terminal_commands_for("windows", exe, &["set", "lockdown", "off", "--device", "dvps"], Some("wt"), None)[0].0, "wt", "an option is plain");
+        for os in ["windows", "linux", "macos"] {
+            assert!(terminal_commands_for(os, exe, &["grant", "-x"], None, None).is_empty(), "{os}: a leading - value");
+            assert!(terminal_commands_for(os, exe, &["remove", "--", "--yes"], None, None).is_empty(), "{os}: - after --");
+            assert!(terminal_commands_for(os, exe, &["grant", "a\nb"], None, None).is_empty(), "{os}: a control character");
+            assert!(terminal_commands_for(os, exe, &["grant", ""], None, None).is_empty(), "{os}: an empty argument");
+            assert!(terminal_commands_for(os, exe, &["grant", "--Yes;"], None, None).is_empty(), "{os}: not an option's form");
+        }
+        assert!(!terminal_commands_for("linux", "tl", &["remove", "--", "a;b"], None, None).is_empty(), "sh quotes it");
     }
 
     #[test]

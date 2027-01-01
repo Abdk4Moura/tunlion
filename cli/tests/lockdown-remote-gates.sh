@@ -113,8 +113,19 @@ if [ "$rcR2j" = 4 ] && grep -q "needs your approval from a person at this device
    && ! grep -qi "recovery phrase to" "$WORK/R2j.out"; then
   ok "gateR2j: with --json and no Touch ID the remote off is refused (exit 4), no phrase prompt"
 else bad "gateR2j: rc=$rcR2j: $(tail -2 "$WORK/R2j.out" | tr '\n' ' ')"; fi
+# Record this script as a served session's root for config dir $1, as a
+# serving daemon records a shell it serves (served_procs::ROOTS_DIR): every
+# command the script runs from here is inside that session. Linux (/proc).
+served_here() {
+  local rest; rest=$(cat /proc/$$/stat); rest=${rest##*) }
+  # shellcheck disable=SC2086
+  set -- $rest
+  mkdir -p "$SERVED_CFG/served" && printf 'daemon 1 -1 -1\nroot %s %s %s %s\n' "$$" "$3" "$4" "${20}" >"$SERVED_CFG/served/1"
+}
 # A served session is refused before anything is asked.
+SERVED_CFG="$WORK/charlie" served_here
 TUNLION_REMOTE_SESSION=1 as_node charlie set lockdown off --device bravo --json >"$WORK/R2s.out" 2>&1 </dev/null; rcR2s=$?
+rm -f "$WORK/charlie/served/1"
 if [ "$rcR2s" = 4 ] && grep -q "never from a remote session" "$WORK/R2s.out"; then
   ok "gateR2s: from a served session the remote off is refused before any prompt"
 else bad "gateR2s: rc=$rcR2s: $(tail -2 "$WORK/R2s.out" | tr '\n' ' ')"; fi

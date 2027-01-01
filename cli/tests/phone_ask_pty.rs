@@ -412,6 +412,21 @@ fn t8_a_served_session_never_asks_the_phone() {
     let s = o.script(serde_json::json!([[{"at_poll": 1, "kind": "accepted"}]]));
     let mut args = KC.to_vec();
     args.push("--json");
+    // A served session: the server's record (served_procs::ROOTS_DIR) lists
+    // this test as a session root, so every tunlion it starts is inside it.
+    // (Windows reads no table: the marker naming the server is the answer.)
+    #[cfg(unix)]
+    let root = {
+        let me = std::process::id() as i32;
+        // SAFETY: getpgid(2)/getsid(2) only read the process table.
+        let (pgid, sid) = unsafe { (libc::getpgid(0), libc::getsid(0)) };
+        let start = filament_peerloop::served_procs::start_time(me).expect("start time");
+        format!("root {me} {pgid} {sid} {start}\n")
+    };
+    #[cfg(not(unix))]
+    let root = String::new();
+    std::fs::create_dir_all(o.cfg().join("served")).unwrap();
+    std::fs::write(o.cfg().join("served").join("1"), format!("daemon 1 -1 -1\n{root}")).unwrap();
     let out = o.command(&args, &s).env("TUNLION_REMOTE_SESSION", "1").stdin(Stdio::null()).output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());
@@ -457,7 +472,11 @@ fn t10_sigterm_at_the_terminal_withdraws_the_ask() {
 fn t11_pending_confirm_json_takes_the_owner_unlock() {
     let o = owner("t11");
     let quiet = o.script(serde_json::json!([]));
-    let out = o.command(&["grant", "@all", "folders", "--on", "all", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
+    // Queued with `--yes`: an owner action run as `--json` alone takes the
+    // owner unlock where one is reachable (the phone here), as freeze,
+    // remove and rename do (the window's owner actions, a967744d4); `--yes`
+    // with no proof named is the queue, which is what this case needs first.
+    let out = o.command(&["grant", "@all", "folders", "--on", "all", "--yes", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(17), "queued: {}", String::from_utf8_lossy(&out.stdout));
     assert!(o.calls().is_empty(), "queueing asked the phone: {:?}", o.calls());
     let list = |o: &Owner| -> serde_json::Value {

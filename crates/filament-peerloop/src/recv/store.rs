@@ -1763,11 +1763,11 @@ impl DeviceStore {
         })
     }
 
-    /// Store a pair secret handed to us over the NETWORK (`pair-keep`,
-    /// `pair-intro`) as a NEW record and return the name it landed under. Never
+    /// Store a pair secret handed to us over the NETWORK (`pair-keep`) as a
+    /// NEW record and return the name it landed under. Never
     /// re-keys an existing record, whatever name the peer asked for.
     pub fn devices_store(&self, name: &str, secret: &str) -> Result<String> {
-        self.devices_store_new(name, secret, None)
+        self.devices_store_new(name, secret)
     }
 
     /// Store a `pair-keep` secret idempotently. The same secret can arrive more
@@ -1818,14 +1818,9 @@ impl DeviceStore {
         })
     }
 
-    pub fn devices_store_new(
-        &self,
-        name: &str,
-        secret: &str,
-        introduced_by: Option<&str>,
-    ) -> Result<String> {
+    pub fn devices_store_new(&self, name: &str, secret: &str) -> Result<String> {
         let clean = sanitize_device_name(name);
-        self.with_devices_mut(|arr| insert_new_peer_record(arr, &clean, secret, introduced_by))
+        self.with_devices_mut(|arr| insert_new_peer_record(arr, &clean, secret))
     }
 
     pub fn devices_store_joined_owner(
@@ -1840,13 +1835,6 @@ impl DeviceStore {
         self.with_devices_mut(|arr| {
             place_joined_owner(arr, &clean, secret, owner_cert, caps, scope)
         })
-    }
-
-    pub fn device_was_introduced(&self, name: &str) -> bool {
-        self.devices_records()
-            .iter()
-            .find(|d| record_label(&d) == Some(name))
-            .is_some_and(|d| d.get("introducedBy").is_some_and(|v| !v.is_null()))
     }
 
     /// Record what the owner invited this device as (`person` or `device`).
@@ -2333,19 +2321,6 @@ mod port_impl {
         }
         fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
             DeviceStore::devices_set_remembered_cert(self, name, secret, cert)
-        }
-
-        fn devices_store_new(
-            &self,
-            name: &str,
-            secret: &str,
-            introduced_by: Option<&str>,
-        ) -> Result<String> {
-            DeviceStore::devices_store_new(self, name, secret, introduced_by)
-        }
-
-        fn device_was_introduced(&self, name: &str) -> bool {
-            DeviceStore::device_was_introduced(self, name)
         }
 
         fn devices_sweep_lapsed(&self, now: u64) -> usize {

@@ -842,25 +842,14 @@ fn restored(
     (tunlion_objects::Signed::item_name(&Object::Grant(next.clone()), &tunlion_objects::PublicKey::ed25519(*me)) != row.name).then_some(next)
 }
 
-/// Was grant `name` revoked only by this device (as `grants end` revokes),
+/// Was grant `name` ended only by this device (as `grants end` revokes),
 /// never by owner proof? A grant the owner ended is not this device's to
-/// bring back. Pure.
-fn ended_here_only(store: &tunlion_objects::Store, name: &Hash, me: &DeviceKey) -> bool {
+/// bring back. Only revokes that count are asked
+/// (`access_store::counting_revokers`, the engine's rule). Pure.
+fn ended_here_only(store: &tunlion_objects::Store, local: &filament_peerloop::access_store::LocalState, me: &DeviceKey, now: u64, name: &Hash) -> bool {
     let here = tunlion_objects::PublicKey::ed25519(*me);
-    let mut any = false;
-    for (_, s) in store.iter() {
-        match &s.object {
-            Object::Revoke { grant } if grant == name => {
-                if s.signer != here {
-                    return false;
-                }
-                any = true;
-            }
-            Object::Batch { items } if items.iter().any(|i| matches!(&i.object, Object::Revoke { grant } if grant == name)) => return false,
-            _ => {}
-        }
-    }
-    any
+    let counting = filament_peerloop::access_store::counting_revokers(store, Some(me), local, now, name);
+    !counting.is_empty() && counting.iter().all(|k| *k == here)
 }
 
 /// The words for what a set of grants lets a device do here, each once:
@@ -977,7 +966,7 @@ pub(crate) fn restore_change(
     let mut grants = vec![];
     for n in names {
         let row = find_grant(rows, n).map_err(|e| e.to_string())?;
-        if !row.revoked || own_grant_here(&row.grant, me) != Some(*device) || !ended_here_only(store, &row.name, me) {
+        if !row.revoked || own_grant_here(&row.grant, me) != Some(*device) || !ended_here_only(store, local, me, now, &row.name) {
             return Err(format!("{} is not a grant of {name}'s that `grants end` ended here", owner_sign::short(&row.name)));
         }
         match restored(row, store, local, me, *device, queued, now) {
@@ -1235,11 +1224,12 @@ pub(crate) async fn through_the_ceremony(
     // defaults to no: Enter alone does not route a device's traffic away.
     let rank2 = filament_peerloop::owner_plan::needs_rank2_signer(&objects);
     let c = Ceremony::begin_owner_unlock(json_out, yes, auth)?.reaching(&crate::settings::config_dir(), ps, &me, &objects);
+    let here = c.confirms_here();
     c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: !rank2 })?;
     match c.finish(ps, &objects, me, auth, json_out, !rank2).await? {
         Outcome::Challenged => Ok(None),
         Outcome::Queued { added, count, review } => {
-            report_queued(action, text, added, count, review, json_out)?;
+            report_queued(action, text, added, count, review, here, json_out)?;
             unreachable!("a queued report always returns the queued exit")
         }
         Outcome::Signed(signed) => Ok(Some(signed)),
@@ -1255,17 +1245,31 @@ fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool)
     Ok(())
 }
 
-fn report_queued(action: &str, text: &str, added: usize, count: usize, review: bool, json_out: bool) -> Result<()> {
+fn report_queued(action: &str, text: &str, added: usize, count: usize, review: bool, here: bool, json_out: bool) -> Result<()> {
     if json_out {
-        ui::json_out(&json!({
-            "ok": false, "error": owner_sign::queued_error(), "action": action, "summary": text, "queued": true,
-            "added": added, "pending": count, "needs_review": review,
-        }));
+        ui::json_out(&queued_json(action, text, added, count, review, here));
     } else {
         ui::say(&format!("{} {action}: {text}", ui::paint(ui::Tone::Ok, "ok")));
         ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
+        if here {
+            ui::say(&format!("  Confirm it here, where the owner key is:  tunlion {}", crate::owner_ceremony::CONFIRM_HERE_ARGV.join(" ")));
+        }
     }
     Err(owner_sign::queued_exit())
+}
+
+/// A queued change's `--json` answer. `here` ([`crate::owner_ceremony::confirm_here`]):
+/// this device confirms it, at its terminal, with `confirm_here`'s argv;
+/// absent, the owner's primary device does. Pure.
+fn queued_json(action: &str, text: &str, added: usize, count: usize, review: bool, here: bool) -> Value {
+    let mut v = json!({
+        "ok": false, "error": owner_sign::queued_error(), "action": action, "summary": text, "queued": true,
+        "added": added, "pending": count, "needs_review": review,
+    });
+    if here {
+        v["confirm_here"] = json!(crate::owner_ceremony::CONFIRM_HERE_ARGV);
+    }
+    v
 }
 
 use filament_peerloop::owner_plan::grant_state as row_state;
@@ -2346,6 +2350,16 @@ mod tests {
         let open_row = GrantRow { grant: open, ..row.clone() };
         assert!(extended_rule(&open_row, ps.store(), ps.local_state(), me, true, &[], 3600, now).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The queued answer says where it is confirmed: here (with the argv the
+    /// window runs in a terminal) only when the ceremony said so.
+    #[test]
+    fn a_queued_answer_names_where_it_is_confirmed() {
+        let here = queued_json("revoke", "s", 1, 1, false, true);
+        assert_eq!(here["queued"], true);
+        assert_eq!(here["confirm_here"], json!(["pending", "confirm"]));
+        assert!(queued_json("revoke", "s", 1, 1, false, false).get("confirm_here").is_none());
     }
 
     #[test]

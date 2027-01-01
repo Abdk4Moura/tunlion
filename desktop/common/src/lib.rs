@@ -1104,23 +1104,62 @@ mod tests {
     /// starts nothing; the running one takes it (WINDOW_ROUTE_REQUEST). A
     /// start with no window running holds the window and drops a link left
     /// for one that has gone.
+    ///
+    /// The running window is another process, as it is in use
+    /// ([`window_holder_process`]). Held in this process, its lock could
+    /// outlive its drop: the lock belongs to the open file, and a child
+    /// another test spawns between its fork and its exec holds a copy of it,
+    /// so the start after "the window closed" once found it still taken.
     #[test]
     fn a_second_window_hands_its_link_to_the_running_one() {
+        use std::io::BufRead as _;
         let d = std::env::temp_dir().join(format!("tl-one-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let req = d.join(WINDOW_ROUTE_REQUEST);
         write_atomic(&req, b"requests").unwrap();
-        let first = claim_window_in(&d, "").expect("none running: this one is the window");
+        let mut holder = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::window_holder_process", "--nocapture", "--test-threads=1"])
+            .env(WINDOW_HOLDER_ENV, &d)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the running window");
+        let mut said = std::io::BufReader::new(holder.stdout.take().unwrap()).lines();
+        assert!(
+            said.any(|l| l.is_ok_and(|l| l.trim_end().ends_with("window-held"))),
+            "the running window did not hold the window"
+        );
         assert!(!req.exists(), "a link left for a window that has gone is not this one's");
         assert!(claim_window_in(&d, "device=studio").is_none(), "one running: no second window");
         assert_eq!(std::fs::read_to_string(&req).unwrap(), "device=studio", "the running window is asked to show the link");
         assert!(claim_window_in(&d, "").is_none());
         assert_eq!(std::fs::read_to_string(&req).unwrap(), "", "a plain start brings it to the front as it is");
-        drop(first);
+        // The window closes: its process ends, and the lock with it.
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success(), "the running window failed");
         let again = claim_window_in(&d, "device=nas").expect("the window closed: the next start is the window");
         assert!(!req.exists());
         drop(again);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Names the directory [`window_holder_process`] holds the window in.
+    const WINDOW_HOLDER_ENV: &str = "TL_TEST_WINDOW_HOLDER_DIR";
+
+    /// The running window for [`a_second_window_hands_its_link_to_the_running_one`],
+    /// as its own process: holds the window in the directory the env names,
+    /// says "window-held", and lets go when its stdin closes. Without the env (a
+    /// plain test run) it does nothing.
+    #[test]
+    fn window_holder_process() {
+        use std::io::Read as _;
+        let Some(dir) = std::env::var_os(WINDOW_HOLDER_ENV) else { return };
+        let held = claim_window_in(Path::new(&dir), "").expect("no other window runs here");
+        // libtest may print the test's name on this line first.
+        println!("window-held");
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        drop(held);
     }
 
     /// Locking that fails (a filesystem without locks, a lock file that

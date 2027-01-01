@@ -11,7 +11,7 @@
 # polls the inbox for a job spec + its inputs, runs the job, and `tunlion send
 # --relay`s the manifest + outputs back to the host on the dout channel. This
 # survives the unstable Colab->dvps WAN link that killed the v1 PTY control
-# session (see docs/runner/jobrunner-challenges.md). The `ctl` PTY is DEPRECATED;
+# session. The `ctl` PTY is DEPRECATED;
 # this script no longer starts it (the secret is still planted so no re-pairing is
 # needed — din/dout are reused unchanged).
 #

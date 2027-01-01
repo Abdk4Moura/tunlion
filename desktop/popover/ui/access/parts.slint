@@ -8,17 +8,32 @@ export component Hairline inherits Rectangle {
     accessible-role: none;
 }
 
-// The outcome of the last change, in its tone.
-export component SaidLine inherits Text {
+// The outcome of the last change, in its tone; when the CLI said this
+// device confirms it at its terminal, the way to do that.
+export component SaidLine inherits VerticalLayout {
     visible: Access.said != "";
     height: Access.said != "" ? self.preferred-height : 0px;
-    text: Access.said;
-    font-size: TypeSize.small;
-    font-weight: Access.said-kind == 1 ? 600 : 400;
-    color: Access.said-kind == 1 ? Theme.ok : Access.said-kind == 2 ? Theme.bad : Theme.sub;
-    wrap: word-wrap;
-    accessible-role: AccessibleRole.text;
-    accessible-label: Access.said;
+    spacing: Space.s8;
+    Text {
+        text: Access.said;
+        font-size: TypeSize.small;
+        font-weight: Access.said-kind == 1 ? 600 : 400;
+        color: Access.said-kind == 1 ? Theme.ok : Access.said-kind == 2 ? Theme.bad : Theme.sub;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-label: Access.said;
+    }
+    if Access.confirm-here: HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Approve in a terminal";
+            spoken: "Approve in a terminal";
+            enabled: !Access.busy;
+            clicked => {
+                Access.confirm-in-terminal();
+            }
+        }
+    }
 }
 
 // "Preview before saving": the effect a change would have, then Save with

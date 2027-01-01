@@ -70,6 +70,10 @@ pub(super) struct AccessState {
     pub change_effect: (i32, String),
     pub change_for: Option<Vec<String>>,
     pub busy: bool,
+    /// The CLI queued the last change and said it is confirmed on this
+    /// device, at its terminal, with this argv (`confirm_here`): the page
+    /// offers "Approve in a terminal". None otherwise.
+    pub confirm_here: Option<Vec<String>>,
     pub said: (i32, String),
     /// The open slot's filter, as typed.
     pub query: String,
@@ -378,6 +382,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     g.set_busy(a.busy);
     g.set_said_kind(a.said.0);
     g.set_said(a.said.1.clone().into());
+    g.set_confirm_here(a.confirm_here.is_some());
 
     // Revoke or End now, asked before it runs.
     let asked = a.asking.as_ref().and_then(|(t, k)| Some((*t, a.rules.as_ref()?.iter().find(|r| &r.name == k)?)));
@@ -751,6 +756,7 @@ fn run_owner_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common:
         s.access.busy = true;
         s.access.said = (3, "Working…".into());
     }
+    c.st.borrow_mut().access.confirm_here = None;
     redraw(c);
     RUNNING.with(|r| *r.borrow_mut() = Some(Box::new(done)));
     super::start_proof(c, super::ProofFor::Access { steps }, false);
@@ -771,6 +777,12 @@ pub(super) fn step_done(c: &Ctx, steps: Vec<Vec<String>>, code: Option<i32>, out
         None => common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut),
     };
     let outcome = common::grants::outcome(&ran);
+    // Where a queued change is confirmed is the CLI's to say, never the
+    // window's: on the primary itself it is this device, at its terminal.
+    let here = match (&outcome, &ran) {
+        (common::grants::Outcome::Queued, common::DaemonReply::Refused(e)) => common::grants::confirm_here(&e.out),
+        _ => None,
+    };
     if outcome == common::grants::Outcome::Signed && steps.len() > 1 {
         super::start_proof(c, super::ProofFor::Access { steps: steps[1..].to_vec() }, false);
         if c.st.borrow().proof.is_some() {
@@ -789,6 +801,11 @@ pub(super) fn step_done(c: &Ctx, steps: Vec<Vec<String>>, code: Option<i32>, out
         }
         if let Some(done) = RUNNING.with(|r| r.borrow_mut().take()) {
             done(&c2, outcome.clone(), message.clone());
+        }
+        if let Some(argv) = here.clone() {
+            let mut s = c2.st.borrow_mut();
+            s.access.said = (2, common::grants::NO_PROMPT_HERE.into());
+            s.access.confirm_here = Some(argv);
         }
         redraw(&c2);
     });
@@ -845,6 +862,16 @@ fn ask_first(c: &Ctx, taking: ax::Taking, key: &str) {
 
 pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     let g = ui.global::<Access>();
+    {
+        let c = c.clone();
+        // Approve in a terminal: the argv the CLI named for confirming the
+        // queued change here, in a terminal on this device.
+        g.on_confirm_in_terminal(move || {
+            let Some(argv) = c.st.borrow_mut().access.confirm_here.take() else { return };
+            let opened = super::terminal_with(&argv);
+            left_to_terminal(&c, opened);
+        });
+    }
     {
         let c = c.clone();
         g.on_compose(move |open| {

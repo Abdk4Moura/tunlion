@@ -477,7 +477,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         set(&dir, 0o755);
         let exe = dir.join("tunlion");
-        std::fs::write(&exe, b"#!/bin/sh\necho 'tunlion 0.9.9 (abc1234 2026-12-02 profile=release)'\n").unwrap();
+        // Written by a child process, never through a write handle of this
+        // one: a child another test spawns between its fork and its exec
+        // holds a copy of every open handle, and running a file that a handle
+        // still has open for writing fails ("text file busy").
+        let wrote = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s\\n' '#!/bin/sh' \"$2\" > \"$1\"", "sh"])
+            .arg(&exe)
+            .arg("echo 'tunlion 0.9.9 (abc1234 2026-12-02 profile=release)'")
+            .status()
+            .unwrap();
+        assert!(wrote.success(), "the fixture was not written");
         set(&exe, 0o755);
         assert_eq!(validate_exe(&exe).unwrap(), exe.canonicalize().unwrap());
         // Through a symlink: the target is what is checked and returned.

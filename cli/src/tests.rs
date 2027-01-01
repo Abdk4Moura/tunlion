@@ -4570,7 +4570,7 @@ fn the_default_device_name_comes_from_the_os_not_a_constant() {
 
 // --- C1: the writer refuses to re-key an existing record ----------------------
 //
-// pair-intro / pair-keep used to call devices_store(name, secret), which updated
+// pair-keep used to call devices_store(name, secret), which updated
 // an existing record's secret IN PLACE and kept its caps, deviceCert and userKey:
 // any peer that could send a secret under an existing name inherited that
 // device's grants. The refusal lives in the writer, in the same lock cycle.
@@ -4667,16 +4667,14 @@ fn c1_network_secret_lands_in_a_new_record() {
         &mut arr,
         "laptop",
         &"b".repeat(64),
-        Some("hub"),
     )
     .unwrap();
     assert_eq!(stored, "laptop-2", "case-insensitive clash is suffixed");
     assert_eq!(arr[0]["secret"].as_str(), Some("a".repeat(64).as_str()));
-    assert_eq!(arr[1]["introducedBy"].as_str(), Some("hub"));
     assert!(arr[1].get("caps").is_none(), "no grants carried over");
     // A secret any record already holds is refused.
     assert!(
-        crate::devices_store::insert_new_peer_record(&mut arr, "x", &"a".repeat(64), None).is_err()
+        crate::devices_store::insert_new_peer_record(&mut arr, "x", &"a".repeat(64)).is_err()
     );
 }
 

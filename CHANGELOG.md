@@ -43,6 +43,7 @@ release build failed and nothing was published under it.
 - `TUNLION_DIRECT_STREAMS` is gone: a file streams over its link's one
   transport. Striping over parallel connections gained about 1% and could
   end a file short.
+- `devices vouch` is removed: your devices already meet through the mesh.
 
 ### Routes and exit nodes by grant, from any device
 - A home network or an exit node is now one owner grant, made from any of
@@ -204,6 +205,23 @@ release build failed and nothing was published under it.
   its rank, the recovery phrase only at the start. `pending confirm --json`
   without `--yes` asks for the phone, then Touch ID, and signs at rank 2
   only.
+- An owner action is signed only after a person confirms it in that run:
+  at the terminal, with `--primary-device`, in the desktop window's join
+  question, with the recovery phrase, at an OS or security key prompt, or
+  on the phone.
+- Inside a remote exec, shell or web shell served by tunlion, owner actions
+  are refused, also with a terminal, `--yes`, `--primary-device` or the
+  phrase. Each command says so in one sentence; most say "Owner actions are
+  not taken from a remote session; approve on one of your devices.", and
+  join keys and lockdown off keep their own. This guards against approving
+  from the wrong place; code running as your account can get around it, as
+  it can read the owner key file. A program started in such a session and
+  used later at the device itself (tmux, screen) is not refused.
+- On a primary device whose owner key no prompt can reach (a Linux
+  primary), a queued owner action is confirmed there: the CLI says to run
+  `tunlion pending confirm`, the queued `--json` answer carries it as
+  `confirm_here`, and the desktop window offers "Approve in a terminal"
+  instead of waiting for the primary.
 
 ### Fixes
 - macOS: `tunlion up --install --system` no longer installs a root
@@ -229,6 +247,8 @@ release build failed and nothing was published under it.
   both ends could stay silent.
 - `remove` no longer lists a linked device among those that get the change
   later.
+- Removal plans and Undo count a revoke only from someone with a say over
+  the grant.
 - A refused stranger is backed off instead of redialled on every refusal.
 - Local discovery offers and dials only addresses on shared networks, never
   a docker, veth, VM or overlay address that repeats across hosts.
@@ -393,6 +413,12 @@ release build failed and nothing was published under it.
   device's state before installing, instead of running the new build.
   A new CI job runs two daemons of different builds (the PR head against the
   last release and the previous commit) through pairing, exec and a send.
+
+### Known issues
+- A phone you just paired from the desktop window is listed under "Show N
+  offline" until you turn tunlion on in the phone app.
+- A device that joined with a group join key may not be offered as an exit
+  node; devices added as your own devices work.
 
 ## [0.9.9] - 2026-12-27
 

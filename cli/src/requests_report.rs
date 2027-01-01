@@ -184,7 +184,7 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();
-    r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
+    r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::consent::remote_session());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
     // The signed requests (the one request model): route asks among them. A
     // request this device approves with owner proof lists the phone first

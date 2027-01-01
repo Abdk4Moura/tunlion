@@ -20,6 +20,7 @@
 mod build_profile;
 mod doc_commands;
 mod codeentry;
+mod consent;
 mod owner_ceremony;
 mod keys;
 mod version_order;
@@ -1840,13 +1841,6 @@ fn reset_remove(path: &std::path::Path) -> std::io::Result<bool> {
 }
 
 
-// ------------------------------------------------------------ introduce ----
-// Vouched pairing: the hub (which already trusts A and B) mints a fresh
-// secret and delivers it to both over channels it has PROVEN itself on
-// (fingerprint-bound, C20). Receivers only honor pair-intro from a verified
-// link, so a stranger, or the server, can't inject trust.
-
-
 // ----------------------------------------------------------------- pair ----
 // L1-a (PAKE v2): remembering a device is a first-class ceremony, no file
 // transfer to pretend through. The first-pairing now runs a real SPAKE2 PAKE
@@ -2017,6 +2011,10 @@ fn main_inner() -> std::process::ExitCode {
     // The owner's authority here counts this Mac's Touch ID key only while
     // this program can sign with it (the helper it pins, ready).
     filament_peerloop::owner_authority::register_passkey_signer(crate::owner_proof::touchid_signs);
+    // Every session this process serves (the daemon's shells and execs, a
+    // foreground `pair`'s temporary access) is recorded where the CLI reads
+    // it: an owner action is never taken inside one (`consent::remote_session`).
+    filament_peerloop::served_procs::record_roots_in(crate::consent::served_dir);
     // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();

@@ -45,12 +45,6 @@ impl RecvStore for Knows {
     fn devices_store(&self, n: &str, s: &str) -> Result<String> {
         test_support::NoStore.devices_store(n, s)
     }
-    fn devices_store_new(&self, n: &str, s: &str, by: Option<&str>) -> Result<String> {
-        test_support::NoStore.devices_store_new(n, s, by)
-    }
-    fn device_was_introduced(&self, n: &str) -> bool {
-        test_support::NoStore.device_was_introduced(n)
-    }
     fn devices_sweep_lapsed(&self, now: u64) -> usize {
         test_support::NoStore.devices_sweep_lapsed(now)
     }

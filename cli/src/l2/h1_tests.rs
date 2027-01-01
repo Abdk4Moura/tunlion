@@ -1210,14 +1210,9 @@ async fn the_session_ticker_ends_a_shell_on_an_unread_store_without_calling_it_r
         .await
         .expect("spawn");
         assert!(s.wait_ended(bound).await, "{id}: the live shell was kept");
-        let mut close = None;
-        for _ in 0..100 {
-            close = t.controls.lock().unwrap().iter().rev().find(|v| v["type"] == "l2-close").cloned();
-            if close.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // The session task sends its close before it publishes `done`, so the
+        // close is already recorded once wait_ended returns.
+        let close = t.controls.lock().unwrap().iter().rev().find(|v| v["type"] == "l2-close").cloned();
         let close = close.unwrap_or_else(|| panic!("{id}: no close was sent"));
         assert_eq!(close["code"], code, "{id}: {close}");
         let said = String::from_utf8_lossy(&t.bytes_for(sid)).to_string();

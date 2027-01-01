@@ -221,6 +221,23 @@ pub fn outcome(ran: &crate::Ran) -> Outcome {
     }
 }
 
+/// Where a queued change is confirmed, as the CLI said it
+/// (`confirm_here`): the argv to run in a terminal on this device, when this
+/// device holds the owner key but no prompt could reach it here; None when
+/// the owner's primary device confirms it. Never decided here. Pure.
+pub fn confirm_here(out: &str) -> Option<Vec<String>> {
+    let v = out.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(Value::is_object))?;
+    if v["queued"].as_bool() != Some(true) {
+        return None;
+    }
+    let argv: Vec<String> = v["confirm_here"].as_array()?.iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// What the window says when the CLI queued a change that this device
+/// confirms itself: no prompt could reach the owner here, so a terminal.
+pub const NO_PROMPT_HERE: &str = "No Touch ID, Windows Hello or password prompt can approve this change here. Approve it in a terminal, where you confirm it with this device's owner key.";
+
 /// The line a queued change shows: it has not happened.
 pub const QUEUED_LINE: &str = "Waiting for your primary device to confirm. Nothing has changed yet.";
 
@@ -326,6 +343,16 @@ mod tests {
         ]}))
         .unwrap();
         assert_eq!(g.iter().map(|x| x.until).collect::<Vec<_>>(), [Some(Some(1800000000)), Some(None), None]);
+    }
+
+    /// The CLI says where a queued change is confirmed; the window only
+    /// reads it.
+    #[test]
+    fn a_queued_change_says_where_it_is_confirmed() {
+        let here = r#"{"ok":false,"queued":true,"error":{"code":"queued","exit":17,"message":"queued"},"confirm_here":["pending","confirm"]}"#;
+        assert_eq!(confirm_here(&format!("warn\n{here}")), Some(vec!["pending".to_string(), "confirm".to_string()]));
+        assert_eq!(confirm_here(r#"{"ok":false,"queued":true}"#), None, "the primary confirms it");
+        assert_eq!(confirm_here(r#"{"ok":true,"confirm_here":["x"]}"#), None, "not queued");
     }
 
     #[test]

@@ -698,6 +698,12 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Does a revoke of `g` signed by `sg` count? The one rule every reader
+    /// of revokes asks.
+    pub fn revoke_counts(&self, g: &Grant, sg: &Signer) -> bool {
+        self.revoke_ok(g, sg)
+    }
+
     fn revoke_ok(&self, g: &Grant, sg: &Signer) -> bool {
         if let Signer::Device(d) = sg {
             if !self.device_ok(d) {
