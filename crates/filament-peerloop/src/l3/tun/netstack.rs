@@ -243,7 +243,6 @@ struct SockRec {
 /// (paired != fully trusted) opening a flood of connections to an exposed port must
 /// not deny it to every other peer, nor exhaust process memory.
 const MAX_SOCKETS: usize = 512;
-const MAX_PER_SOURCE: usize = 64;
 /// Listen sockets kept armed per exposed port, so simultaneous connections aren't
 /// refused for want of a pending accept slot.
 const LISTEN_BACKLOG: usize = 16;
@@ -314,7 +313,7 @@ pub struct NetstackTun {
     name: String,
     addr: Ipv6Addr,
     addr_v4: Option<Ipv4Addr>,
-    inject_tx: mpsc::UnboundedSender<Vec<u8>>,
+    inject_tx: mpsc::UnboundedSender<Injected>,
     out_rx: AsyncMutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     wake: Arc<Notify>,
@@ -346,7 +345,7 @@ impl NetstackTun {
             .add_default_ipv6_route(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
             .map_err(|_| anyhow!("netstack route table full"))?;
 
-        let (inject_tx, inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (inject_tx, inject_rx) = mpsc::unbounded_channel::<Injected>();
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
         let wake = Arc::new(Notify::new());
@@ -428,7 +427,7 @@ impl NetstackTun {
             None => None,
         };
 
-        let (inject_tx, inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (inject_tx, inject_rx) = mpsc::unbounded_channel::<Injected>();
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
         let wake = Arc::new(Notify::new());
@@ -469,6 +468,16 @@ impl NetstackTun {
             .map_err(|_| anyhow!("netstack poll loop ended"))?;
         self.wake.notify_one();
         rx.await.map_err(|_| anyhow!("netstack poll loop ended"))?
+    }
+
+    /// Put a peer's packet into the stack, naming the peer device it came
+    /// from: connections to our listeners are budgeted per device.
+    pub async fn send_as(&self, packet: &[u8], device: [u8; 32]) -> Result<usize> {
+        self.inject_tx
+            .send((packet.to_vec(), Some(device)))
+            .map_err(|_| anyhow!("netstack poll loop ended"))?;
+        self.wake.notify_one();
+        Ok(packet.len())
     }
 
     /// Listen on `port` on our overlay address. `accept()` yields connections.
@@ -549,10 +558,14 @@ async fn poll_loop(
     my_addr: Ipv6Addr,
     _my_addr_v4: Option<Ipv4Addr>,
     wake: Arc<Notify>,
-    inject_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    inject_rx: &mut mpsc::UnboundedReceiver<Injected>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
     out_tx: &mpsc::UnboundedSender<Vec<u8>>,
 ) {
+    // Which peer device each remote address belongs to, as the packets that
+    // named one said (`NetstackTun::send_as`): connections are budgeted by
+    // device, both its addresses together.
+    let mut owners: std::collections::HashMap<OverlayAddr, [u8; 32]> = std::collections::HashMap::new();
     loop {
         // 1. commands: create dial / listen sockets.
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -632,7 +645,22 @@ async fn poll_loop(
         }
 
         // 2. inbound: injected peer packets into the phy rx queue.
-        while let Ok(pkt) = inject_rx.try_recv() {
+        while let Ok((pkt, owner)) = inject_rx.try_recv() {
+            let src = remote_of(&pkt);
+            if let (Some(key), Some(src)) = (owner, src) {
+                owners.insert(src, key);
+            }
+            // A new connection over its device's budget is refused before the
+            // stack answers it: a reset, never a SYN-ACK.
+            if let Some(src) = src.filter(|s| opens_connection(&pkt) && !resent(sockets, socks, *s, &pkt)) {
+                let who = budget_of(&owners, src);
+                if !admits_new(&tally(socks, &owners), &who) {
+                    if let Some(rst) = tunlion_access::packet::reset_for_syn(&pkt) {
+                        let _ = out_tx.send(rst);
+                    }
+                    continue;
+                }
+            }
             dev.rx.push_back(pkt);
         }
 
@@ -693,13 +721,7 @@ async fn poll_loop(
         // 5. net -> app: pull rx bytes into each socket's in pipe (respect capacity);
         //    fire dial replies / listener accepts on establishment; reap dead sockets.
         // Per-source budget snapshot for this pass (accepted connections per peer).
-        let mut per_src: std::collections::HashMap<OverlayAddr, usize> = std::collections::HashMap::new();
-        for r in socks.iter() {
-            if let Some(a) = r.src {
-                *per_src.entry(a).or_default() += 1;
-            }
-        }
-        let total_socks = socks.len();
+        let mut counts = tally(socks, &owners);
         let mut new_listens: Vec<(IpListenEndpoint, mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>)> = Vec::new();
         let mut remove: Vec<usize> = Vec::new();
         for (idx, rec) in socks.iter_mut().enumerate() {
@@ -722,8 +744,14 @@ async fn poll_loop(
                     }
                 }
                 match src {
-                    Some(src) if budget_left(&per_src, total_socks, src) => {
-                        *per_src.entry(src).or_default() += 1;
+                    Some(src) if counts.total < MAX_SOCKETS => {
+                        // Counted from here; the budget was decided when the
+                        // SYN came in (`admits_new`).
+                        let who = budget_of(&owners, src);
+                        let c = counts.by.entry(who).or_default();
+                        c.0 += 1;
+                        c.1 += 1;
+                        counts.total += 1;
                         rec.src = Some(src);
                     }
                     _ => {
@@ -841,10 +869,85 @@ async fn poll_loop(
     }
 }
 
-/// May one more connection from `src` exist: the stack's total and the
-/// source's own share (half-open connections count). Pure.
-fn budget_left(per_src: &std::collections::HashMap<OverlayAddr, usize>, total: usize, src: OverlayAddr) -> bool {
-    total < MAX_SOCKETS && per_src.get(&src).copied().unwrap_or(0) < MAX_PER_SOURCE
+/// A packet put into the stack, with the peer device it came from when the
+/// caller knows it.
+type Injected = (Vec<u8>, Option<[u8; 32]>);
+
+/// Who a connection is budgeted against: its peer device, or its address
+/// when no caller named the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Budget {
+    Device([u8; 32]),
+    Addr(OverlayAddr),
+}
+
+fn budget_of(owners: &std::collections::HashMap<OverlayAddr, [u8; 32]>, src: OverlayAddr) -> Budget {
+    owners.get(&src).map_or(Budget::Addr(src), |k| Budget::Device(*k))
+}
+
+/// Connections to our listeners now: per budget (all, half-open), and in
+/// total.
+#[derive(Default)]
+struct Tally {
+    by: std::collections::HashMap<Budget, (usize, usize)>,
+    total: usize,
+}
+
+fn tally(socks: &[SockRec], owners: &std::collections::HashMap<OverlayAddr, [u8; 32]>) -> Tally {
+    let mut t = Tally { total: socks.len(), ..Default::default() };
+    for r in socks {
+        if let Some(src) = r.src {
+            let c = t.by.entry(budget_of(owners, src)).or_default();
+            c.0 += 1;
+            if !r.established {
+                c.1 += 1;
+            }
+        }
+    }
+    t
+}
+
+/// Connections one peer device may hold to our listeners, and how many of
+/// them may be half-open; the last `RESERVE` sockets are kept for devices
+/// that hold none, so a few peers cannot fill the stack for the rest.
+const MAX_PER_PEER: usize = 32;
+const HALF_OPEN_PER_PEER: usize = 8;
+const RESERVE: usize = 64;
+
+/// May `who` open one more connection to our listeners? Decided when its SYN
+/// arrives, before the stack answers. Pure.
+fn admits_new(t: &Tally, who: &Budget) -> bool {
+    let (all, half) = t.by.get(who).copied().unwrap_or((0, 0));
+    let room = if all == 0 { MAX_SOCKETS } else { MAX_SOCKETS - RESERVE };
+    t.total < room && all < MAX_PER_PEER && half < HALF_OPEN_PER_PEER
+}
+
+/// Is this a plain SYN (a connection being opened)? Pure.
+fn opens_connection(pkt: &[u8]) -> bool {
+    tunlion_access::packet::reset_for_syn(pkt).is_some()
+}
+
+/// Is this SYN a resend for a connection a socket already holds?
+fn resent(sockets: &SocketSet<'static>, socks: &[SockRec], src: OverlayAddr, pkt: &[u8]) -> bool {
+    let Ok(p) = tunlion_access::packet::parse(pkt) else { return false };
+    let tunlion_access::packet::Body::Ports { sport, .. } = p.body else { return false };
+    let addr = match src {
+        OverlayAddr::V6(a) => IpAddress::Ipv6(a),
+        OverlayAddr::V4(a) => IpAddress::Ipv4(a),
+    };
+    socks.iter().any(|r| {
+        r.src == Some(src)
+            && sockets.get::<tcp::Socket>(r.handle).remote_endpoint() == Some(IpEndpoint { addr, port: sport })
+    })
+}
+
+/// The source address of an IP packet. Pure.
+fn remote_of(pkt: &[u8]) -> Option<OverlayAddr> {
+    match pkt.first().map(|b| b >> 4) {
+        Some(6) if pkt.len() >= 40 => Some(OverlayAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).ok()?))),
+        Some(4) if pkt.len() >= 20 => Some(OverlayAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]))),
+        _ => None,
+    }
 }
 
 /// Add a fresh listening socket for `port` with its accept sink.
@@ -945,7 +1048,7 @@ impl crate::l3::tun::TunDevice for NetstackTun {
 
     async fn send(&self, packet: &[u8]) -> Result<usize> {
         self.inject_tx
-            .send(packet.to_vec())
+            .send((packet.to_vec(), None))
             .map_err(|_| anyhow!("netstack poll loop ended"))?;
         self.wake.notify_one();
         Ok(packet.len())
@@ -1090,7 +1193,7 @@ mod tests {
             }
         });
         let listener = b.listen(9100).await.unwrap();
-        for i in 0..(LISTEN_BACKLOG + MAX_PER_SOURCE + 8) as u16 {
+        for i in 0..(LISTEN_BACKLOG + MAX_PER_PEER + 8) as u16 {
             b.send(&syn_v6(flood, 40000 + i, b_addr, 9100)).await.unwrap();
         }
         let mut client = tokio::time::timeout(Duration::from_secs(5), a.dial(b_addr, 9100))
@@ -1103,6 +1206,85 @@ mod tests {
         let mut got = [0u8; 2];
         s.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"ok");
+    }
+
+    /// A handful of peer devices cannot fill the stack for another: each
+    /// device (both its addresses) holds a few half-open connections at
+    /// most, refused before the stack answers, and the last sockets are kept
+    /// for a device that holds none.
+    #[tokio::test]
+    async fn a_few_peers_flooding_syns_never_fill_the_stack_for_another() {
+        let a_addr: Ipv6Addr = "fdf1:1af7:c30d:aaa::1".parse().unwrap();
+        let b_addr: Ipv6Addr = "fdf1:1af7:c30d:bbb::1".parse().unwrap();
+        let a = Arc::new(NetstackTun::open("tunlion0", &format!("{a_addr}/128"), 1280).unwrap());
+        let b = Arc::new(NetstackTun::open("tunlion0", &format!("{b_addr}/128"), 1280).unwrap());
+        let (a1, b1) = (a.clone(), b.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok(n) = a1.recv(&mut buf).await {
+                if n == 0 || b1.send(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (a2, b2) = (a.clone(), b.clone());
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r2 = resets.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok(n) = b2.recv(&mut buf).await {
+                // A refused SYN is answered with RST|ACK, never SYN-ACK.
+                if n > 53 && buf[0] >> 4 == 6 && buf[6] == 6 && buf[40 + 13] == 0x14 {
+                    r2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if n == 0 || a2.send(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let listener = b.listen(9200).await.unwrap();
+        // Eight devices, two addresses each, 64 SYNs per address.
+        for dev in 0..8u8 {
+            for addr in 0..2u8 {
+                let src: Ipv6Addr = format!("fdf1:1af7:c30d:ee{dev}::{}", addr + 1).parse().unwrap();
+                for i in 0..64u16 {
+                    b.send_as(&syn_v6(src, 30000 + i, b_addr, 9200), [dev; 32]).await.unwrap();
+                }
+            }
+        }
+        let mut client = tokio::time::timeout(Duration::from_secs(5), a.dial(b_addr, 9200))
+            .await
+            .expect("dial answered")
+            .expect("another peer still connects");
+        let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept_v6()).await.unwrap().unwrap();
+        client.write_all(b"ok").await.unwrap();
+        let mut got = [0u8; 2];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
+        assert!(
+            resets.load(std::sync::atomic::Ordering::Relaxed) >= 8 * (128 - HALF_OPEN_PER_PEER),
+            "the SYNs over each device's share were refused with a reset"
+        );
+    }
+
+    #[test]
+    fn a_device_is_admitted_within_its_share_and_the_reserve() {
+        let who = Budget::Device([1; 32]);
+        let mut t = Tally::default();
+        assert!(admits_new(&t, &who));
+        t.by.insert(who, (MAX_PER_PEER - 1, HALF_OPEN_PER_PEER - 1));
+        t.total = MAX_PER_PEER - 1;
+        assert!(admits_new(&t, &who));
+        t.by.insert(who, (MAX_PER_PEER - 1, HALF_OPEN_PER_PEER));
+        assert!(!admits_new(&t, &who), "its half-open share");
+        t.by.insert(who, (MAX_PER_PEER, 0));
+        assert!(!admits_new(&t, &who), "its whole share");
+        t.by.insert(who, (1, 0));
+        t.total = MAX_SOCKETS - RESERVE;
+        assert!(!admits_new(&t, &who), "the reserve is for devices that hold none");
+        assert!(admits_new(&t, &Budget::Device([2; 32])), "a device holding none gets the reserve");
+        t.total = MAX_SOCKETS;
+        assert!(!admits_new(&t, &Budget::Device([2; 32])));
     }
 
     #[tokio::test]

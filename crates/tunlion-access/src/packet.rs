@@ -103,11 +103,33 @@ pub fn parse(pkt: &[u8]) -> Result<Packet, Malformed> {
 /// `outer`: an ICMP error's embedded packet is truncated by design, so only
 /// its addresses and the first 8 transport bytes are required there.
 fn parse_at(pkt: &[u8], outer: bool) -> Result<Packet, Malformed> {
+    located(pkt, outer).map(|(p, _)| p)
+}
+
+/// [`parse_at`], with where the transport header starts and ends
+/// (`l4..end`; for a non-first fragment, the fragment's data).
+fn located(pkt: &[u8], outer: bool) -> Result<(Packet, std::ops::Range<usize>), Malformed> {
     match pkt.first().map(|b| b >> 4) {
         Some(4) => parse_v4(pkt, outer),
         Some(6) => parse_v6(pkt, outer),
         _ => Err(Malformed("not IPv4 or IPv6")),
     }
+}
+
+/// The TCP header flags and the whole TCP segment of a well-formed outer
+/// packet that carries a TCP header (extension headers and an atomic or
+/// first fragment included), as the strict parser found it. Pure.
+fn tcp_segment(pkt: &[u8]) -> Option<(Packet, &[u8])> {
+    let (p, at) = located(pkt, true).ok()?;
+    let Body::Ports { proto: TCP, .. } = p.body else { return None };
+    let seg = pkt.get(at)?;
+    (seg.len() >= 20).then_some((p, seg))
+}
+
+/// Does this packet carry a TCP SYN (a connection being opened, or its
+/// answer)? Pure.
+pub fn carries_syn(pkt: &[u8]) -> bool {
+    tcp_segment(pkt).is_some_and(|(_, t)| t[13] & 0x02 != 0)
 }
 
 fn checksum_ok(h: &[u8]) -> bool {
@@ -121,7 +143,7 @@ fn checksum_ok(h: &[u8]) -> bool {
     sum == 0xffff
 }
 
-fn parse_v4(pkt: &[u8], outer: bool) -> Result<Packet, Malformed> {
+fn parse_v4(pkt: &[u8], outer: bool) -> Result<(Packet, std::ops::Range<usize>), Malformed> {
     if pkt.len() < 20 {
         return Err(Malformed("short IPv4 header"));
     }
@@ -156,16 +178,16 @@ fn parse_v4(pkt: &[u8], outer: bool) -> Result<Packet, Malformed> {
         if offset < 2 {
             return Err(Malformed("tiny IPv4 fragment offset"));
         }
-        return Ok(Packet { src, dst, body: Body::Fragment });
+        return Ok((Packet { src, dst, body: Body::Fragment }, ihl..end));
     }
     let l4 = &pkt[ihl..end];
     if more && outer && l4.len() < min_l4(proto) {
         return Err(Malformed("first fragment without a whole transport header"));
     }
-    Ok(Packet { src, dst, body: transport(proto, l4, outer, false, !more)? })
+    Ok((Packet { src, dst, body: transport(proto, l4, outer, false, !more)? }, ihl..end))
 }
 
-fn parse_v6(pkt: &[u8], outer: bool) -> Result<Packet, Malformed> {
+fn parse_v6(pkt: &[u8], outer: bool) -> Result<(Packet, std::ops::Range<usize>), Malformed> {
     if pkt.len() < 40 {
         return Err(Malformed("short IPv6 header"));
     }
@@ -213,7 +235,7 @@ fn parse_v6(pkt: &[u8], outer: bool) -> Result<Packet, Malformed> {
                 if offset < 2 {
                     return Err(Malformed("tiny IPv6 fragment offset"));
                 }
-                return Ok(Packet { src, dst, body: Body::Fragment });
+                return Ok((Packet { src, dst, body: Body::Fragment }, at..end));
             }
             first_fragment = more;
             next = nh;
@@ -236,7 +258,7 @@ fn parse_v6(pkt: &[u8], outer: bool) -> Result<Packet, Malformed> {
     if first_fragment && outer && l4.len() < min_l4(next) {
         return Err(Malformed("first fragment without a whole transport header"));
     }
-    Ok(Packet { src, dst, body: transport(next, l4, outer, true, !first_fragment)? })
+    Ok((Packet { src, dst, body: transport(next, l4, outer, true, !first_fragment)? }, at..end))
 }
 
 /// `whole`: not the first fragment of a larger packet, so lengths must agree.
@@ -309,22 +331,13 @@ fn icmp(l4: &[u8], outer: bool, v6: bool) -> Result<Body, Malformed> {
 /// well-formed plain SYN (no ACK, no RST) whose TCP header follows the IP
 /// header. Pure.
 pub fn reset_for_syn(pkt: &[u8]) -> Option<Vec<u8>> {
-    let p = parse(pkt).ok()?;
-    let Body::Ports { proto: TCP, sport, dport } = p.body else { return None };
-    let (l4, ip_payload) = match pkt[0] >> 4 {
-        4 => {
-            let ihl = usize::from(pkt[0] & 0x0f) * 4;
-            (ihl, usize::from(be16(pkt, 2)).checked_sub(ihl)?)
-        }
-        6 if pkt[6] == TCP => (40, usize::from(be16(pkt, 4))),
-        _ => return None,
-    };
-    let t = pkt.get(l4..l4 + 20)?;
+    let (p, t) = tcp_segment(pkt)?;
+    let Body::Ports { sport, dport, .. } = p.body else { return None };
     let flags = t[13];
     if flags & 0x02 == 0 || flags & 0x14 != 0 {
         return None;
     }
-    let data = ip_payload.checked_sub(usize::from(t[12] >> 4) * 4)?;
+    let data = t.len().checked_sub(usize::from(t[12] >> 4) * 4)?;
     let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
     let mut r = vec![0u8; 20];
     r[0..2].copy_from_slice(&dport.to_be_bytes());
@@ -483,6 +496,49 @@ mod tests {
             }
             assert!(reset_for_syn(&build::udp(a(peer), 1, a(me), 22, b"x")).is_none());
         }
+    }
+
+    /// `syn` (an IPv6 SYN with no extension headers) with one extension
+    /// header of kind `next` put between the IPv6 header and the TCP one.
+    fn behind_extension(syn: &[u8], next: u8) -> Vec<u8> {
+        let mut ext = vec![0u8; 8];
+        ext[0] = TCP;
+        if next == 44 {
+            // An atomic fragment: offset 0, no more fragments.
+            ext[4..8].copy_from_slice(&7u32.to_be_bytes());
+        } else {
+            // PadN filling the 6 option bytes.
+            ext[2] = 1;
+            ext[3] = 4;
+        }
+        let mut p = syn[..40].to_vec();
+        p[6] = next;
+        let plen = (syn.len() - 40 + 8) as u16;
+        p[4..6].copy_from_slice(&plen.to_be_bytes());
+        p.extend_from_slice(&ext);
+        p.extend_from_slice(&syn[40..]);
+        p
+    }
+
+    /// A SYN is a SYN behind any extension header the parser accepts
+    /// (Hop-by-Hop, Destination Options, an atomic fragment): it is seen as
+    /// one and answered with a reset, like a plain one.
+    #[test]
+    fn a_syn_behind_an_extension_header_is_still_a_syn() {
+        let a = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let syn = build::tcp(a("fdf1:1af7:c30d::7"), 40000, a("fdf1:1af7:c30d::2"), 22);
+        assert!(carries_syn(&syn));
+        for next in [0u8, 60, 44] {
+            let hidden = behind_extension(&syn, next);
+            assert_eq!(parse(&hidden).unwrap().body, Body::Ports { proto: TCP, sport: 40000, dport: 22 }, "next {next}");
+            assert!(carries_syn(&hidden), "next {next}");
+            let rst = reset_for_syn(&hidden).unwrap_or_else(|| panic!("a SYN behind header {next} is answered"));
+            let back = parse(&rst).unwrap();
+            assert_eq!(back.body, Body::Ports { proto: TCP, sport: 22, dport: 40000 });
+        }
+        let mut ack = syn.clone();
+        ack[40 + 13] = 0x10;
+        assert!(!carries_syn(&behind_extension(&ack, 0)));
     }
 
     use super::build::*;

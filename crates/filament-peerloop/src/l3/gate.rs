@@ -527,19 +527,28 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
-                // Lockdown closes the daemon's own servers too: a new
-                // connection to a captured port from the peer's own address
-                // is answered at once with a reset (the client says
-                // "connection refused", never a hang). Flows it opened
-                // before lockdown still reach the server, which ends them
-                // with its own words.
+                // Lockdown closes the daemon's own servers too. A segment
+                // carrying a SYN (whatever headers it hides behind) never
+                // reaches them: a plain SYN is answered with a reset (the
+                // client says "connection refused", never a hang), any other
+                // is dropped. Only a flow this peer opened before lockdown
+                // still reaches its server, which ends it in words.
                 Some(peer) if locked && st.own.serves_packet(&p) && peer.addrs.contains(&p.src) => {
-                    match packet::reset_for_syn(pkt) {
-                        Some(rst) => {
-                            st.drops.entry(pid.to_string()).or_insert([0; Drop::ALL.len()])[Drop::Port.index()] += 1;
-                            return Inbound::Reset(rst);
+                    let opened_before = p
+                        .inbound_flow()
+                        .is_some_and(|f| st.admitted.contains_key(&(flow_owner(&st.peers, pid), f)));
+                    if packet::carries_syn(pkt) {
+                        match packet::reset_for_syn(pkt) {
+                            Some(rst) => {
+                                st.drops.entry(pid.to_string()).or_insert([0; Drop::ALL.len()])[Drop::Port.index()] += 1;
+                                return Inbound::Reset(rst);
+                            }
+                            None => Err(Drop::Port),
                         }
-                        None => Ok(()),
+                    } else if opened_before {
+                        Ok(())
+                    } else {
+                        Err(Drop::Port)
                     }
                 }
                 // The daemon's own server (ssh on the overlay) refuses a locked
@@ -898,6 +907,32 @@ mod tests {
         let mut ack = syn(22);
         ack[20 + 13] = 0x10;
         assert_eq!(g.inbound_answer("pid1", &ack), Inbound::Deliver);
+        // A segment of no flow opened before lockdown is dropped, and a SYN
+        // hidden behind an extension header never reaches the server.
+        let mut stray = build::tcp(a(PEER4), 40009, a(ME4), 22);
+        stray[20 + 13] = 0x10;
+        assert_eq!(g.inbound_answer("pid1", &stray), Inbound::Drop);
+        // This device's v6 overlay address too.
+        let host = HostAccess {
+            self_key: Some(m.me),
+            store: Some(Arc::new(m.store.clone())),
+            local: LocalState { last_heard: 2000, explicit_only: Some(false), ..Default::default() },
+            now_utc: 2500,
+        };
+        g.refresh(host, (vec![a(ME4), a("fdf1:1af7:c30d::2")], vec![]), &[a(ME4), a("fdf1:1af7:c30d::2")]);
+        let v6 = build::tcp(a("fdf1:1af7:c30d::7"), 40010, a("fdf1:1af7:c30d::2"), 22);
+        for next in [0u8, 60, 44] {
+            let mut hidden = v6[..40].to_vec();
+            hidden[6] = next;
+            hidden[4..6].copy_from_slice(&((v6.len() - 40 + 8) as u16).to_be_bytes());
+            let mut ext = vec![6u8, 0, 1, 4, 0, 0, 0, 0];
+            if next == 44 {
+                ext = vec![6u8, 0, 0, 0, 0, 0, 0, 7];
+            }
+            hidden.extend_from_slice(&ext);
+            hidden.extend_from_slice(&v6[40..]);
+            assert!(matches!(g.inbound_answer("pid1", &hidden), Inbound::Reset(_)), "a SYN behind header {next}");
+        }
         // Another port keeps lockdown's plain drop.
         assert_eq!(g.inbound_answer("pid1", &syn(8080)), Inbound::Drop);
         crate::access_gate::set_lockdown(false);

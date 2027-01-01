@@ -1635,7 +1635,12 @@ impl L3 {
                                     // the overlay): its stack, never the host's.
                                     gate::Inbound::Deliver => {
                                         if let Some(stack) = capture.get().filter(|_| gate.served_packet(&pkt)) {
-                                            if stack.send(&pkt).await.is_ok() {
+                                            // Budgeted per device (both its addresses).
+                                            let put = match device_key {
+                                                Some(k) => stack.send_as(&pkt, k).await,
+                                                None => stack.send(&pkt).await,
+                                            };
+                                            if put.is_ok() {
                                                 gate.delivered(&pump_pid);
                                             }
                                         } else if endpoint.send_tun(&pkt, &health).await {
