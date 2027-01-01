@@ -205,19 +205,30 @@ impl<'a> Reader<'a> {
 /// Where a connection to the door goes.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
-    /// To this device's service `service` on `port`.
-    Forward { service: String, port: u16 },
+    /// To this device's service `service` on `port`, re-decided at `until`
+    /// (when the grant it rests on ends), if it ends.
+    Forward { service: String, port: u16, until: Option<u64> },
     /// Answered with `status` and one sentence; nothing is forwarded.
     Refuse { status: u16, sentence: String },
 }
 
+/// The one answer a device that is not one of the owner's own gets for any
+/// name it may not use here: the same words and status whether the name is
+/// served here, elsewhere or nowhere, so the door tells it nothing it was not
+/// given.
+pub const NOT_SHARED: &str = "That is not a service this device shares with you.";
+
 /// THE implied-port decision: the service on this device (`me`, its overlay
 /// v6 address) that `host` names, and whether the peer may use it (`may`,
-/// the engine's verdict for a connect to a named service). A name that means
-/// nothing here is answered with the services the peer may use on this
-/// device. Pure.
-pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -> Verdict) -> Route {
+/// the engine's verdict for a connect to its shared port). One of the owner's
+/// own devices (`owners`) is told why and what it can use instead; any other
+/// device gets [`NOT_SHARED`] for everything it may not use. Pure.
+pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, owners: bool, may: &dyn Fn(&Svc) -> Verdict) -> Route {
+    let neutral = || Route::Refuse { status: 404, sentence: NOT_SHARED.to_string() };
     let Some(host) = host else {
+        if !owners {
+            return neutral();
+        }
         return Route::Refuse {
             status: 400,
             sentence: format!("Ask for a service by its name, for example http://{}", first_usable(zone, me, may).unwrap_or_else(|| "jellyfin".into())),
@@ -227,11 +238,14 @@ pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -
         Lookup::Service(e, s) if e.v6 == me => {
             let v = may(s);
             if v.allowed {
-                Route::Forward { service: s.name.clone(), port: crate::services_view::implied_port(HTTP_PORT, s) }
-            } else {
+                Route::Forward { service: s.name.clone(), port: crate::services_view::implied_port(HTTP_PORT, s), until: v.until }
+            } else if owners {
                 Route::Refuse { status: 403, sentence: sentence(&v.text(&s.name)) }
+            } else {
+                neutral()
             }
         }
+        _ if !owners => neutral(),
         Lookup::Service(e, _) => Route::Refuse {
             status: 421,
             sentence: format!("{host} is served by {}, not by this device.", e.name),
@@ -293,7 +307,7 @@ pub fn http_refusal(status: u16, sentence: &str) -> Vec<u8> {
     };
     let body = format!("{sentence}\n");
     format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()
@@ -301,29 +315,70 @@ pub fn http_refusal(status: u16, sentence: &str) -> Vec<u8> {
 
 // ------------------------------------------------------------------ serving --
 
+/// Who a connection to the door came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// This device itself (a client here opening one of its own services).
+    Here,
+    /// A peer device, by its key.
+    Peer([u8; 32]),
+}
+
+/// Who `src` is: this device when it is one of its own overlay addresses,
+/// else the peer `device_at` names. `None`: unknown, refused. Pure.
+pub fn caller(src: IpAddr, own: &[IpAddr], device_at: &dyn Fn(IpAddr) -> Option<[u8; 32]>) -> Option<Caller> {
+    let src = match src {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    if own.contains(&src) {
+        return Some(Caller::Here);
+    }
+    device_at(src).map(Caller::Peer)
+}
+
+/// When to re-decide a live connection: at the end the verdict it rests on
+/// names (a grant's or pairing's `until`), else only when something changes.
+/// Pure.
+pub fn recheck_in(until: Option<u64>, now: u64) -> Option<Duration> {
+    until.map(|u| Duration::from_secs(u.saturating_sub(now)))
+}
+
 /// What the door needs from the daemon: the access inputs, the names served,
-/// this device's address, who a source address is, where a service's port
-/// is served locally, and a signal that the access store changed.
+/// this device's addresses, who a source address is, where a shared port is
+/// served locally, and a signal that the access store changed.
 #[derive(Clone)]
 pub struct Door {
     pub access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     pub zone: Arc<dyn Fn() -> Zone + Send + Sync>,
     pub me: Ipv6Addr,
+    /// Every overlay address of this device (a connection from one is this
+    /// device's own).
+    pub own: Vec<IpAddr>,
     pub device_at: Arc<dyn Fn(IpAddr) -> Option<[u8; 32]> + Send + Sync>,
-    /// The local target a published port is served at (`host:port`).
-    pub target: Arc<dyn Fn(u16) -> String + Send + Sync>,
+    /// The local target a shared port is served at (`host:port`): the
+    /// `expose` binding, the local half of a share. `None`: not shared here,
+    /// and the door forwards nowhere.
+    pub target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>,
     pub changed: tokio::sync::watch::Receiver<u64>,
     /// Connections held per peer key.
     pub held: Held,
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 impl Door {
-    /// The engine's verdict for `peer` connecting to this device's service
+    /// The engine's verdict for `caller` connecting to this device's service
     /// `svc`, now: the question a connection to the shared port itself is
     /// asked (the door relays to the service's local target, as `expose`
     /// does, so it is a localhost port: its share's grant, or a shell; never
-    /// the LAN rule).
-    fn verdict(&self, peer: &[u8; 32], svc: &Svc) -> Verdict {
+    /// the LAN rule). This device itself reaches its own services.
+    fn verdict(&self, caller: Caller, svc: &Svc) -> Verdict {
+        let Caller::Peer(peer) = caller else {
+            return Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None, ended_on: None, rule: None };
+        };
         let a = (self.access)();
         let (Some(store), Some(me)) = (a.store.as_deref(), a.self_key.as_ref()) else {
             return Verdict::refused(tunlion_access::Reason::FailClosed);
@@ -332,29 +387,58 @@ impl Door {
             store,
             &a.local,
             me,
-            peer,
+            &peer,
             &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(svc.port)),
             a.now_utc,
         )
     }
 
-    /// Serve one port's listener until it fails.
+    /// Is `caller` one of the owner's own devices (told why a name is
+    /// refused), or this device?
+    fn owners(&self, caller: Caller) -> bool {
+        let Caller::Peer(peer) = caller else { return true };
+        let a = (self.access)();
+        match (a.store.as_deref(), a.self_key.as_ref()) {
+            (Some(store), Some(me)) => crate::access_store::is_owner_enrolled(store, Some(me), &a.local, &peer, a.now_utc),
+            _ => false,
+        }
+    }
+
+    /// Serve one port's listener. An accept that fails (a descriptor limit
+    /// for a moment) is retried after a pause that grows to a second; the
+    /// door stays up.
     pub async fn serve(self, port: u16, listener: Box<dyn crate::mesh::MeshListener>) {
+        let mut pause = Duration::from_millis(50);
         loop {
-            let Ok((stream, src)) = listener.accept().await else { return };
-            let door = self.clone();
-            tokio::spawn(async move { door.one(port, stream, src).await });
+            match listener.accept().await {
+                Ok((stream, src)) => {
+                    pause = Duration::from_millis(50);
+                    let door = self.clone();
+                    tokio::spawn(async move { door.one(port, stream, src).await });
+                }
+                Err(_) => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+            }
         }
     }
 
     async fn one(self, port: u16, mut stream: Box<dyn crate::mesh::MeshStream>, src: IpAddr) {
         let tls = port == TLS_PORT;
-        let src = match src {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-            v4 => v4,
+        let Some(who) = caller(src, &self.own, &*self.device_at) else {
+            if !tls {
+                let _ = stream.write_all(&http_refusal(404, NOT_SHARED)).await;
+            }
+            return;
         };
-        let Some(peer) = (self.device_at)(src) else { return };
-        let Some(_slot) = self.held.take(peer) else { return };
+        let _slot = match who {
+            Caller::Peer(peer) => match self.held.take(peer) {
+                Some(slot) => Some(slot),
+                None => return,
+            },
+            Caller::Here => None,
+        };
         let mut buf = Vec::with_capacity(2048);
         let head = tokio::time::timeout(HEAD_WITHIN, async {
             let mut chunk = [0u8; 2048];
@@ -384,9 +468,9 @@ impl Door {
             _ => None,
         };
         let zone = (self.zone)();
-        let may = |svc: &Svc| self.verdict(&peer, svc);
-        let (service, svc_port) = match route(host, &zone, self.me, &may) {
-            Route::Forward { service, port } => (service, port),
+        let may = |svc: &Svc| self.verdict(who, svc);
+        let (service, svc_port, mut until) = match route(host, &zone, self.me, self.owners(who), &may) {
+            Route::Forward { service, port, until } => (service, port, until),
             Route::Refuse { status, sentence } => {
                 if !tls {
                     let _ = stream.write_all(&http_refusal(status, &sentence)).await;
@@ -395,7 +479,13 @@ impl Door {
                 return;
             }
         };
-        let target = (self.target)(svc_port);
+        // Only a port with its local half (the `expose` binding) is served.
+        let Some(target) = (self.target)(svc_port) else {
+            if !tls {
+                let _ = stream.write_all(&http_refusal(502, &format!("{service} is not shared here."))).await;
+            }
+            return;
+        };
         let up = tokio::time::timeout(CONNECT_WITHIN, tokio::net::TcpStream::connect(&target)).await;
         let Ok(Ok(mut up)) = up else {
             if !tls {
@@ -408,17 +498,20 @@ impl Door {
         if up.write_all(&buf).await.is_err() {
             return;
         }
-        // Spliced until either side ends, or the peer may no longer use the
-        // service: a revoked grant, a stop or a rename, lockdown.
+        // Spliced until either side ends, or the caller may no longer use the
+        // service: a revoked grant, a stop or a rename, lockdown, or the end
+        // the verdict named (a grant or a pairing that runs out).
         let mut changed = self.changed.clone();
         let mut lockdown = crate::access_gate::lockdown_generation();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let splice = tokio::io::copy_bidirectional(&mut stream, &mut up);
         tokio::pin!(splice);
         loop {
+            let ends = recheck_in(until, now_secs());
             tokio::select! {
                 _ = &mut splice => return,
                 r = changed.changed() => if r.is_err() { return },
+                _ = tokio::time::sleep(ends.unwrap_or(Duration::MAX)), if ends.is_some() => {}
                 _ = tick.tick() => {
                     // Lockdown is a local switch, not a store change.
                     let now = crate::access_gate::lockdown_generation();
@@ -426,17 +519,20 @@ impl Door {
                     lockdown = now;
                 }
             }
-            if !self.still_serves(&peer, &service, svc_port) {
-                return;
+            match self.still_serves(who, &service, svc_port) {
+                Some(v) => until = v.until,
+                None => return,
             }
         }
     }
 
-    /// Does this device still serve `service` on `port`, and may `peer` still
-    /// use it? The same two decisions [`route`] rests on.
-    fn still_serves(&self, peer: &[u8; 32], service: &str, port: u16) -> bool {
+    /// Does this device still serve `service` on `port`, and may `caller`
+    /// still use it? The same two decisions [`route`] rests on; the allowing
+    /// verdict, or `None`.
+    fn still_serves(&self, caller: Caller, service: &str, port: u16) -> Option<Verdict> {
         let zone = (self.zone)();
-        zone.services().iter().find(|s| s.device == self.me && s.name == service && s.port == port).is_some_and(|s| self.verdict(peer, s).allowed)
+        let s = zone.services().iter().find(|s| s.device == self.me && s.name == service && s.port == port)?.clone();
+        Some(self.verdict(caller, &s)).filter(|v| v.allowed)
     }
 }
 
@@ -453,9 +549,9 @@ mod tests {
         Zone::new(Some("m"), [Entry { name: "mac".into(), v6: v6(2), v4: None }], &Default::default())
             .with_own(Some(Entry { name: "home-nas".into(), v6: v6(1), v4: None }))
             .with_services([
-                Svc { name: "jellyfin".into(), device: v6(1), port: 8096 },
-                Svc { name: "grafana".into(), device: v6(1), port: 3000 },
-                Svc { name: "notes".into(), device: v6(2), port: 8080 },
+                Svc { name: "jellyfin".into(), device: v6(1), port: 8096, bare: true },
+                Svc { name: "grafana".into(), device: v6(1), port: 3000, bare: true },
+                Svc { name: "notes".into(), device: v6(2), port: 8080, bare: true },
             ])
     }
 
@@ -478,12 +574,12 @@ mod tests {
         assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost: [fdf1::1]:80\r\n\r\n"), Head::Nameless);
         let z = zone();
         assert_eq!(
-            route(Some("jellyfin"), &z, v6(1), &only(&["jellyfin"])),
-            Route::Forward { service: "jellyfin".into(), port: 8096 }
+            route(Some("jellyfin"), &z, v6(1), true, &only(&["jellyfin"])),
+            Route::Forward { service: "jellyfin".into(), port: 8096, until: None }
         );
         assert_eq!(
-            route(Some("jellyfin.home-nas.m"), &z, v6(1), &only(&["jellyfin"])),
-            Route::Forward { service: "jellyfin".into(), port: 8096 }
+            route(Some("jellyfin.home-nas.m"), &z, v6(1), true, &only(&["jellyfin"])),
+            Route::Forward { service: "jellyfin".into(), port: 8096, until: None }
         );
     }
 
@@ -491,15 +587,15 @@ mod tests {
     fn a_refusal_is_one_sentence() {
         let z = zone();
         assert_eq!(
-            route(Some("jellyfin"), &z, v6(1), &only(&[])),
+            route(Some("jellyfin"), &z, v6(1), true, &only(&[])),
             Route::Refuse { status: 403, sentence: "Jellyfin refused: no grant allows it.".into() }
         );
         assert_eq!(
-            route(Some("plex"), &z, v6(1), &only(&["grafana"])),
+            route(Some("plex"), &z, v6(1), true, &only(&["grafana"])),
             Route::Refuse { status: 404, sentence: "plex is not a service this device shares with you. You can use: grafana.".into() }
         );
         assert_eq!(
-            route(Some("notes"), &z, v6(1), &only(&["notes"])),
+            route(Some("notes"), &z, v6(1), true, &only(&["notes"])),
             Route::Refuse { status: 421, sentence: "notes is served by mac, not by this device.".into() }
         );
         let r = http_refusal(403, "Jellyfin refused: no grant allows it.");
@@ -559,5 +655,46 @@ mod tests {
         assert!(held.take([2; 32]).is_some(), "the bound is per peer");
         drop(slots);
         assert!(held.take([1; 32]).is_some(), "a connection that ends frees its slot");
+    }
+
+    /// A device that is not one of the owner's own learns nothing from the
+    /// door: one status and one sentence for a service here it may not use,
+    /// one served elsewhere, an ambiguous name and a name that is nothing.
+    #[test]
+    fn a_non_owner_device_gets_one_neutral_answer() {
+        let z = zone();
+        let neutral = Route::Refuse { status: 404, sentence: NOT_SHARED.into() };
+        for host in [Some("jellyfin"), Some("notes"), Some("plex"), Some("jellyfin.mac"), None] {
+            assert_eq!(route(host, &z, v6(1), false, &only(&[])), neutral, "{host:?}");
+        }
+        assert!(matches!(route(Some("jellyfin"), &z, v6(1), false, &only(&["jellyfin"])), Route::Forward { .. }), "what it may use is served");
+        let r = String::from_utf8(http_refusal(404, NOT_SHARED)).unwrap();
+        assert!(r.contains("X-Content-Type-Options: nosniff\r\n"));
+    }
+
+    /// A connection from this device's own address is this device's; any
+    /// other is the peer its address proves, or nobody.
+    #[test]
+    fn the_caller_is_this_device_or_the_peer_its_address_proves() {
+        let own = [IpAddr::V6(v6(1)), IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))];
+        let at = |a: IpAddr| (a == IpAddr::V6(v6(2))).then_some([2u8; 32]);
+        assert_eq!(caller(IpAddr::V6(v6(1)), &own, &at), Some(Caller::Here));
+        let mapped = std::net::Ipv4Addr::new(198, 18, 0, 1).to_ipv6_mapped();
+        assert_eq!(caller(IpAddr::V6(mapped), &own, &at), Some(Caller::Here), "a v4 address arrives mapped");
+        assert_eq!(caller(IpAddr::V6(v6(2)), &own, &at), Some(Caller::Peer([2; 32])));
+        assert_eq!(caller(IpAddr::V6(v6(3)), &own, &at), None);
+    }
+
+    /// A connection resting on a grant that ends is re-decided at that end.
+    #[test]
+    fn a_live_connection_is_rechecked_when_its_grant_ends() {
+        assert_eq!(recheck_in(Some(1_000), 998), Some(Duration::from_secs(2)));
+        assert_eq!(recheck_in(Some(1_000), 1_005), Some(Duration::ZERO), "past its end: at once");
+        assert_eq!(recheck_in(None, 1_000), None, "no end: only a change re-decides");
+        let z_may = |_: &Svc| Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: Some(1_000), ended: None, ended_on: None, rule: None };
+        assert_eq!(
+            route(Some("jellyfin"), &zone(), v6(1), true, &z_may),
+            Route::Forward { service: "jellyfin".into(), port: 8096, until: Some(1_000) }
+        );
     }
 }

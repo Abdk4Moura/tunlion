@@ -240,6 +240,11 @@ pub struct Svc {
     pub name: String,
     pub device: Ipv6Addr,
     pub port: u16,
+    /// Served by its bare name: its device is one of the owner's own. Any
+    /// other device's service answers only under this device's name for
+    /// that device (`<service>.<device>`), so a device that is not the
+    /// owner's never takes a bare name here.
+    pub bare: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -418,13 +423,21 @@ impl Zone {
                 if bare && self.shadowed.contains(label) {
                     return Lookup::Shadowed;
                 }
-                let devices = self.entries.iter().filter(|e| e.name == label).map(Lookup::Found);
-                let services = self
+                // A device name is the device's: services never make it
+                // ambiguous (the device rule decides among devices alone).
+                let mut devices = self.entries.iter().filter(|e| e.name == label);
+                match (devices.next(), devices.next()) {
+                    (Some(e), None) => return Lookup::Found(e),
+                    (Some(_), Some(_)) => return Lookup::Ambiguous,
+                    (None, _) => {}
+                }
+                // Then a service of the owner's own devices (or this one).
+                let own = self.own.as_ref().map(|e| e.v6);
+                let mut hits = self
                     .services
                     .iter()
-                    .filter(|s| s.name == label)
+                    .filter(|s| s.name == label && (s.bare || Some(s.device) == own))
                     .filter_map(|s| self.hosts().find(|e| e.v6 == s.device).map(|e| Lookup::Service(e, s)));
-                let mut hits = devices.chain(services);
                 match (hits.next(), hits.next()) {
                     (None, _) => Lookup::Unknown,
                     (Some(l), None) => l,
@@ -649,6 +662,13 @@ pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answe
         } else {
             Answer::negative(NOERROR, apex)
         };
+    }
+    // A name with a dot and none of our domains is not ours on the wire:
+    // on a VPN with no split DNS every lookup reaches this stub, and
+    // `<x>.<y>` must never be taken for a service of a device named `y`
+    // (the form stays for names typed to tunlion: a dial, the proxy).
+    if apex.is_none() && qname.contains('.') {
+        return Answer::refused();
     }
     match zone.lookup(&qname) {
         // Deeper under our own apex (`x.y.<mesh>`): we are the authority, and
@@ -1413,7 +1433,7 @@ mod tests {
     }
 
     fn svc(name: &str, dev: u16, port: u16) -> Svc {
-        Svc { name: name.into(), device: v6(dev), port }
+        Svc { name: name.into(), device: v6(dev), port, bare: true }
     }
 
     /// A service answers bare when it alone has the name, and always as
@@ -1456,8 +1476,9 @@ mod tests {
         let names: Vec<String> = z.service_names().into_iter().map(|(n, _, _)| n).collect();
         assert_eq!(names, vec!["jellyfin.home-nas", "jellyfin.pop"]);
 
+        // A device's name is the device's: a service never makes it ambiguous.
         let z = zone(Some("m"), &[("grafana", 1), ("pop", 2)], &[]).with_services([svc("grafana", 2, 3000)]);
-        assert_eq!(z.lookup("grafana"), Lookup::Ambiguous);
+        assert!(matches!(z.lookup("grafana"), Lookup::Found(e) if e.v6 == v6(1)));
         assert!(matches!(z.lookup("grafana.pop"), Lookup::Service(..)));
     }
 
@@ -1498,5 +1519,30 @@ mod tests {
         assert!(matches!(z.lookup("jellyfin"), Lookup::Service(e, _) if e.v6 == v6(7)));
         assert!(matches!(z.lookup("jellyfin.home-nas.m"), Lookup::Service(..)));
         assert_eq!(z.lookup("home-nas"), Lookup::Unknown);
+    }
+
+    /// A device that is not one of the owner's own takes no bare name here:
+    /// its services answer only under this device's name for it, and it
+    /// changes no bare name of the owner's devices or services.
+    #[test]
+    fn an_outsiders_service_changes_no_bare_name() {
+        let outside = |name: &str, dev: u16| Svc { name: name.into(), device: v6(dev), port: 80, bare: false };
+        let z = zone(Some("m"), &[("nas", 1), ("eve", 9)], &[])
+            .with_services([svc("jellyfin", 1, 8096), outside("jellyfin", 9), outside("grafana", 9), outside("nas", 9)]);
+        assert!(matches!(z.lookup("jellyfin"), Lookup::Service(e, _) if e.v6 == v6(1)), "the owner's jellyfin stays bare");
+        assert_eq!(z.lookup("grafana"), Lookup::Unknown, "an outsider's service is not a bare name");
+        assert!(matches!(z.lookup("nas"), Lookup::Found(e) if e.v6 == v6(1)), "nor does it make a device name ambiguous");
+        assert!(matches!(z.lookup("grafana.eve.m"), Lookup::Service(e, _) if e.v6 == v6(9)), "qualified, it answers");
+        assert!(z.service_names().iter().any(|(n, _, _)| n == "grafana.eve"));
+    }
+
+    /// On the wire a dotted name under none of our domains is never answered
+    /// (a VPN with no split DNS sends every lookup here).
+    #[test]
+    fn the_wire_never_answers_a_dotted_name_outside_our_domains() {
+        let z = zone(Some("m"), &[("com", 1)], &[]).with_services([svc("example", 1, 80)]);
+        assert!(matches!(z.lookup("example.com"), Lookup::Service(..)), "typed to tunlion it means the service");
+        assert_eq!(ask(&z, "example.com", TYPE_AAAA).rcode, REFUSED, "asked on the wire it is not ours");
+        assert!(matches!(ask(&z, "example.com.m", TYPE_AAAA).rcode, NOERROR));
     }
 }

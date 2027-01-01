@@ -696,9 +696,25 @@ async fn mesh_target(host: &str, dport: u16) -> Option<(String, u16)> {
     // The store and the device records are files: read off the runtime.
     let h = host.to_string();
     if let Ok(Some(at)) = tokio::task::spawn_blocking(move || crate::expose::service_target(&h, dport)).await {
-        return Some(at);
+        // A bare name is ours only while it resolves nowhere else on this
+        // host: the rule the stub and `mesh_peer_for` apply, so a host that
+        // really has the name keeps it.
+        match device_label(host, &crate::l3::mesh_names()) {
+            Some((label, true)) if !resolves_only_to_us(&label).await => {}
+            _ => return Some(at),
+        }
     }
     mesh_peer_for(host).await.map(|peer| (peer, dport))
+}
+
+/// Does a bare name resolve, as the system sees it, only to the overlay (or
+/// not at all)? The shadow rule for a bare name the proxy is handed.
+async fn resolves_only_to_us(label: &str) -> bool {
+    let resolved: Vec<std::net::IpAddr> = match tokio::net::lookup_host((label, 0)).await {
+        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+        Err(_) => Vec::new(),
+    };
+    bare_name_is_ours(&resolved)
 }
 
 /// Which device a proxied host means, or `None` to dial it directly. A
@@ -712,11 +728,7 @@ async fn mesh_peer_for(host: &str) -> Option<String> {
     if !mesh_peer_known(&label) && access_member_for(&label).is_none() {
         return None;
     }
-    let resolved: Vec<std::net::IpAddr> = match tokio::net::lookup_host((label.as_str(), 0)).await {
-        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-        Err(_) => Vec::new(),
-    };
-    bare_name_is_ours(&resolved).then_some(label)
+    resolves_only_to_us(&label).await.then_some(label)
 }
 
 /// True when `peer` names a paired device, by name or by the DNS spelling

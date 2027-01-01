@@ -521,7 +521,7 @@ impl NameService {
         };
         let svcs = crate::access_gate::services_in(store, &access.local, me, now)
             .into_iter()
-            .map(|(dev, name, port)| dns::Svc { name, device: filament_overlay::addr_from_pubkey(&dev), port })
+            .map(|s| dns::Svc { name: s.name, device: filament_overlay::addr_from_pubkey(&s.device), port: s.port, bare: s.owners })
             .collect();
         let name = self.given_names().get(me).cloned().unwrap_or_default();
         let own = Entry {

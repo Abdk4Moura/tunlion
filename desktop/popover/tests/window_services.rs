@@ -129,8 +129,13 @@ fn services_are_listed_opened_shared_renamed_and_stopped_by_the_clis_verbs() {
     assert!(buttons(&ui, "Open grafana.nas in the browser").is_empty(), "Open offered for a service not shared with this device");
     assert!(buttons(&ui, "Rename photos").is_empty(), "another device's service renamed from here");
 
-    // This device's page: its own share, and what could be shared.
+    // This device's page: its own share; what could be shared is looked for
+    // only when asked.
     ui.invoke_select("this".into());
+    until("this device's services", || ui.get_here_services().row_count() == 1);
+    assert_eq!(ui.get_here_found().row_count(), 0, "no look before it is asked for");
+    assert!(ran(&dir, "expose --list").is_empty(), "a read looked for listeners unasked");
+    buttons(&ui, "Find services listening on this computer that you could share")[0].invoke_accessible_default_action();
     until("the found ports", || ui.get_here_found().row_count() == 1);
     assert_eq!(ui.get_here_services().iter().map(|s| s.name.to_string()).collect::<Vec<_>>(), ["jellyfin"]);
     assert_eq!(buttons(&ui, "Rename jellyfin").len(), 1);

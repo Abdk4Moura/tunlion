@@ -1389,6 +1389,12 @@ impl<'a> Engine<'a> {
     }
 
     /// Whether a counting revoke names `g`.
+    /// Whether a counting revoke retracted this publish (its own device's,
+    /// or owner proof).
+    pub fn is_publish_revoked(&self, p: &Object) -> bool {
+        self.revoked_publishes.contains(p)
+    }
+
     pub fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }

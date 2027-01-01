@@ -436,7 +436,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
     /// Serve the named-services front door on overlay ports 80 and 443,
     /// forwarding each service to `target(port)`. Returns, per port, why it
     /// could not be served.
-    async fn start_service_door(&self, _target: Arc<dyn Fn(u16) -> String + Send + Sync>) -> Vec<(u16, String)> {
+    async fn start_service_door(&self, _target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>) -> Vec<(u16, String)> {
         vec![(80, "this overlay cannot serve a port of its own".to_string())]
     }
     /// Listen on `port` on ONE of [`MeshTunnel::listen_addrs`], and nowhere

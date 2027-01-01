@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use tunlion_access::{Ask, Service};
-use tunlion_objects::{DeviceKey, GrantVerb, Grantee, Kind, Object, Store, Target};
+use tunlion_objects::{DeviceKey, GrantVerb, Grantee, Store, Target};
 
 use crate::access_store::{self, LocalState};
 use crate::dns::{Entry, Svc, Zone};
@@ -76,7 +76,7 @@ pub fn rows(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<
             let dev = *by_v6.get(&s.device)?;
             let mine = dev == *me;
             let device = if mine { names.get(me).cloned().unwrap_or_else(|| "this device".into()) } else { e.name.clone() };
-            let who = if mine { audience(store, me, &s.name, names) } else { Vec::new() };
+            let who = if mine { audience(store, local, me, &s.name, names, clock_now) } else { Vec::new() };
             let usable = may(&dev, s.port);
             Some(ServiceRow {
                 said: said(mine, &device, s.port, &who, usable),
@@ -128,7 +128,7 @@ pub fn zone(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<
     Zone::new(label.as_deref(), entries, &Default::default())
         .with_local_name(access_store::current_mesh_name(store, clock_now).as_deref())
         .with_own(Some(Entry { name: own_name, v6: zone_id(me), v4: None }))
-        .with_services(services.iter().map(|(d, n, p)| Svc { name: n.clone(), device: zone_id(d), port: *p }))
+        .with_services(services.iter().map(|s| Svc { name: s.name.clone(), device: zone_id(&s.device), port: s.port, bare: s.owners }))
 }
 
 /// A device's identity in a zone built here: its key's first 16 bytes. The
@@ -141,25 +141,18 @@ fn zone_id(key: &DeviceKey) -> std::net::Ipv6Addr {
     std::net::Ipv6Addr::from(o)
 }
 
-/// Who holds a live connect grant on this device's service `name`, in words.
-fn audience(store: &Store, me: &DeviceKey, name: &str, names: &BTreeMap<DeviceKey, String>) -> Vec<String> {
-    let revoked: std::collections::BTreeSet<_> = store
-        .of_kind(Kind::Revoke)
-        .filter_map(|(_, s)| match &s.object {
-            Object::Revoke { grant } => Some(*grant),
-            _ => None,
-        })
-        .collect();
-    let mut who: Vec<String> = store
-        .of_kind(Kind::Grant)
-        .filter(|(h, _)| !revoked.contains(*h))
-        .filter_map(|(_, s)| match &s.object {
-            Object::Grant(g) if g.verb == GrantVerb::Connect && g.target == Target::Service(*me, name.to_string()) => Some(match &g.from {
-                Grantee::All => EVERY_MEMBER.to_string(),
-                Grantee::Device(d) => names.get(d).cloned().unwrap_or_else(|| hex::encode(&d[..4])),
-                _ => "a group".to_string(),
-            }),
-            _ => None,
+/// Who holds a connect grant on this device's service `name` that counts
+/// now (the engine's rule for revokes, through `access_store::grant_rows`),
+/// in words.
+fn audience(store: &Store, local: &LocalState, me: &DeviceKey, name: &str, names: &BTreeMap<DeviceKey, String>, clock_now: u64) -> Vec<String> {
+    let target = Target::Service(*me, name.to_string());
+    let mut who: Vec<String> = access_store::grant_rows(store, Some(me), local, clock_now)
+        .into_iter()
+        .filter(|r| !r.revoked && !r.ended && r.grant.verb == GrantVerb::Connect && r.grant.target == target)
+        .map(|r| match &r.grant.from {
+            Grantee::All => EVERY_MEMBER.to_string(),
+            Grantee::Device(d) => names.get(d).cloned().unwrap_or_else(|| hex::encode(&d[..4])),
+            _ => "a group".to_string(),
         })
         .collect();
     who.sort();

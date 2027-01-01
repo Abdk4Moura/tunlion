@@ -2207,37 +2207,36 @@ fn live_share_grants(ps: &PersistentAccessStore, self_dev: &[u8; 32], target: &T
     (live, revoked)
 }
 
-/// This device's live (unrevoked) publishes, with their hashes: the objects a
-/// rename or a stop retracts. What is SERVED is the engine's
-/// (`access_gate::services_in`); this lists what this device signed.
-fn own_live_publishes(store: &Store, self_dev: &[u8; 32]) -> Vec<(Hash, String, u16)> {
-    let revoked: BTreeSet<Hash> = store
-        .of_kind(Kind::Revoke)
-        .filter_map(|(_, s)| match &s.object {
-            Object::Revoke { grant } => Some(*grant),
-            _ => None,
-        })
-        .collect();
-    store
-        .of_kind(Kind::Publish)
-        .filter(|(h, s)| !revoked.contains(*h) && s.signer.device_key().as_ref() == Some(self_dev))
-        .filter_map(|(h, s)| match &s.object {
-            Object::Publish { service, port, .. } => Some((*h, service.clone(), *port)),
-            _ => None,
-        })
-        .collect()
+/// This device's publishes that count now, with their names (the objects a
+/// rename or a stop retracts), and the names of those a counting revoke
+/// retracted. Whether a revoke counts is the engine's rule
+/// (`access_store::publish_rows`); what is SERVED is `access_gate::services_in`.
+fn own_live_publishes(ps: &PersistentAccessStore, self_dev: &[u8; 32]) -> (Vec<(Hash, String, u16)>, BTreeSet<Hash>) {
+    let mut live = Vec::new();
+    let mut revoked = BTreeSet::new();
+    for r in filament_peerloop::access_store::publish_rows(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs()) {
+        if r.device != *self_dev {
+            continue;
+        }
+        if r.revoked {
+            revoked.insert(r.name);
+        } else {
+            live.push((r.name, r.service, r.port));
+        }
+    }
+    (live, revoked)
 }
 
 /// The name this device shares `port` under now, if it shares it.
-pub(crate) fn shared_name_of(store: &Store, self_dev: &[u8; 32], port: u16) -> Option<String> {
-    own_live_publishes(store, self_dev).into_iter().filter(|(_, _, p)| *p == port).map(|(_, n, _)| n).min()
+pub(crate) fn shared_name_of(ps: &PersistentAccessStore, self_dev: &[u8; 32], port: u16) -> Option<String> {
+    own_live_publishes(ps, self_dev).0.into_iter().filter(|(_, _, p)| *p == port).map(|(_, n, _)| n).min()
 }
 
 /// Who holds a live connect grant on this device's share of `port` now:
 /// the audience a rename keeps.
 pub(crate) fn share_audience(ps: &PersistentAccessStore, self_dev: &[u8; 32], port: u16) -> Vec<Grantee> {
     let mut out: Vec<Grantee> = Vec::new();
-    for (_, name, p) in own_live_publishes(ps.store(), self_dev) {
+    for (_, name, p) in own_live_publishes(ps, self_dev).0 {
         if p != port {
             continue;
         }
@@ -2271,7 +2270,7 @@ pub(crate) fn share_in_store(
     }
     let name = filament_peerloop::dns::canonical(name);
     let self_pk = PublicKey::ed25519(self_dev);
-    let live_pubs = own_live_publishes(ps.store(), &self_dev);
+    let (live_pubs, revoked_pubs) = own_live_publishes(ps, &self_dev);
     if let Some((_, _, other)) = live_pubs.iter().find(|(_, n, p)| *n == name && *p != port) {
         bail_usage!("This device already shares port {other} as {name}: pick another name for port {port}.");
     }
@@ -2292,7 +2291,7 @@ pub(crate) fn share_in_store(
     if !live_pubs.iter().any(|(_, nm, p)| *p == port && *nm == name) {
         // Stamped, so a share made again after a stop is a new object, never
         // the revoked one.
-        let revoked = live_share_grants(ps, &self_dev, &target).1;
+        let revoked = &revoked_pubs;
         let mut at = now_utc_secs();
         let publish = |at| Object::Publish { service: name.clone(), port, at: Some(at) };
         while revoked.contains(&Signed::sign(publish(at), self_pk.clone(), |_| Vec::new()).hash()) {
@@ -2371,7 +2370,7 @@ pub(crate) fn unshare_in_store(
 ) -> Result<usize> {
     let self_pk = PublicKey::ed25519(self_dev);
     let mut n = 0usize;
-    for (h, name, p) in own_live_publishes(ps.store(), &self_dev) {
+    for (h, name, p) in own_live_publishes(ps, &self_dev).0 {
         if p != port {
             continue;
         }
@@ -6178,8 +6177,8 @@ mod tests {
     fn served_of(ps: &PersistentAccessStore, dev: &[u8; 32]) -> Vec<(String, u16)> {
         filament_peerloop::access_gate::services_in(ps.store(), ps.local_state(), dev, now_utc_secs())
             .into_iter()
-            .filter(|(d, _, _)| d == dev)
-            .map(|(_, n, p)| (n, p))
+            .filter(|s| s.device == *dev)
+            .map(|s| (s.name, s.port))
             .collect()
     }
 
@@ -6271,6 +6270,50 @@ mod tests {
         assert!(reach(&ps, alice), "exposing again after unexpose shares again");
         assert!(!reach(&ps, bob));
         assert_eq!(served(&ps), vec![("metrics".to_string(), 9090)]);
+    }
+
+    /// A revoke from a device with no say over a share (here its grantee,
+    /// who sees the publish and the grant) changes nothing the share writer
+    /// reads: a stop still retracts the publish and the grant, and the name
+    /// stops being served.
+    #[test]
+    fn a_grantees_revokes_do_not_stop_a_stop() {
+        let dir = TempDir::new("share-foreign-revoke");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let owner_pk = phrase.signing_key().public_key();
+        let (self_kp, self_dev) = gen_ed();
+        let (alice_kp, alice) = gen_ed();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&owner_pk)).unwrap();
+        let genesis = Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: owner_pk.clone(), label: "phrase".into(), held_on: None },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [self_dev, alice] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
+        }
+        ps.record_heard(now_utc_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        ps.update_local_settings(|ls| ls.explicit_only = Some(true)).unwrap();
+        let sign = |m: &[u8]| self_kp.sign(m).as_ref().to_vec();
+        share_in_store(&mut ps, self_dev, sign, 8096, "jellyfin", &[Grantee::Device(alice)]).unwrap();
+        let named: Vec<Hash> = ps
+            .store()
+            .iter()
+            .filter(|(_, s)| matches!(&s.object, Object::Publish { .. } | Object::Grant(_)))
+            .map(|(h, _)| *h)
+            .collect();
+        assert_eq!(named.len(), 2);
+        for h in named {
+            let by_alice = Signed::sign(Object::Revoke { grant: h }, PublicKey::ed25519(alice), |m| alice_kp.sign(m).as_ref().to_vec());
+            ps.insert_signed(&by_alice).unwrap();
+        }
+        assert_eq!(served_of(&ps, &self_dev), vec![("jellyfin".to_string(), 8096)], "her revokes count for nothing");
+        assert!(reach_named(&ps, &self_dev, alice, "jellyfin"));
+        assert_eq!(unshare_in_store(&mut ps, self_dev, sign, 8096).unwrap(), 2, "the stop retracts the publish and the grant");
+        assert!(served_of(&ps, &self_dev).is_empty(), "the name is no longer served");
+        assert!(!reach_named(&ps, &self_dev, alice, "jellyfin"));
     }
 
     /// A rename moves the share: the new name is served on the port, the old

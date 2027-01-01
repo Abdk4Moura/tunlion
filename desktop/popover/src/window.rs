@@ -89,8 +89,11 @@ pub struct State {
     in_flight: Option<i32>,
     settings: Vec<wm::Setting>,
     /// Ports found listening here that could be shared (`expose --list
-    /// --json`), read with the settings.
+    /// --json`), read only when the person asks (Find things to share): the
+    /// look opens a connection to each listener.
     found: Vec<wm::Service>,
+    /// Whether that look was made.
+    found_looked: bool,
     fleet: wm::Fleet,
     sel: String,
     filter: String,
@@ -294,6 +297,7 @@ impl State {
             in_flight: None,
             settings: vec![],
             found: vec![],
+            found_looked: false,
             fleet: wm::Fleet::default(),
             sel: "this".into(),
             filter: String::new(),
@@ -749,6 +753,7 @@ fn render_this(ui: &AppWindow, s: &State) {
     let mine: Vec<ServiceLine> = wm::services(&s.status).iter().filter(|x| x.mine).map(service_line).collect();
     ui.set_here_services(list(mine));
     ui.set_here_found(list(s.found.iter().map(service_line).collect()));
+    ui.set_found_looked(s.found_looked);
     let own = s.view.as_ref().filter(|(n, _)| *n == s.me).map(|(_, v)| v);
     let lines = wm::here_lines(&s.devices, &s.here, own, s.now);
     // Each line opens to its devices by name and the rules behind it.
@@ -1213,8 +1218,6 @@ struct Read {
     requests: Got,
     status: Got,
     settings: Option<Got>,
-    /// `expose --list --json`, read with the settings.
-    found: Option<Got>,
     owner: Option<Got>,
     pending: Option<Got>,
     keys: Option<Got>,
@@ -1247,7 +1250,6 @@ fn read(w: Want) -> Read {
         // its fields: the document is the answer.
         let status = sc.spawn(|| common::run_json_document(&["status", "--json"], READ));
         let settings = w.settings.then(|| run(&["set", "--json"]));
-        let found = w.settings.then(|| run(&["expose", "--list", "--json"]));
         // `owner list` fails where there is no owner store: no Fleet here.
         let owner = w.fleet.then(|| run(&["owner", "list", "--json"]));
         let pending = w.fleet.then(|| run(&["pending", "list", "--json"]));
@@ -1267,7 +1269,6 @@ fn read(w: Want) -> Read {
             requests: got(requests),
             status: got(status),
             settings: settings.map(got),
-            found: found.map(got),
             owner: owner.map(got),
             pending: pending.map(got),
             keys: keys.map(got),
@@ -1357,11 +1358,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     {
         s.settings = wm::settings(v);
     }
-    if let Some(common::DaemonReply::Answered(v)) = r.found.as_ref().map(Got::as_ref)
-        && s.fresh(Part::Settings, generation)
-    {
-        s.found = wm::found(v);
-    }
+
     // The Fleet reads. `owner list` refuses where there is no owner store:
     // that refusal is "no Fleet here". One that did not answer changes
     // nothing shown.
@@ -2887,6 +2884,31 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        ui.on_find_services(move || {
+            c.say(3, "Looking for things to share here…");
+            let c2 = c.clone();
+            crate::off_thread(
+                || common::run_json(&["expose", "--list", "--json"], READ),
+                move |r| {
+                    let Some(ui) = c2.ui.upgrade() else { return };
+                    match r {
+                        Some(common::DaemonReply::Answered(v)) => {
+                            let mut s = c2.st.borrow_mut();
+                            s.found = wm::found(&v);
+                            s.found_looked = true;
+                            let n = s.found.len();
+                            render_this(&ui, &s);
+                            drop(s);
+                            c2.say(1, if n == 0 { "Nothing found listening here to share.".to_string() } else { format!("Found {n} you could share.") });
+                        }
+                        _ => c2.say(2, "Couldn't look for things to share here. Check tunlion expose."),
+                    }
+                },
+            );
+        });
+    }
+    {
+        let c = c.clone();
         ui.on_share_found(move |port, name| {
             let Ok(port) = u16::try_from(port) else { return };
             c.say(3, "Working…");
@@ -3943,6 +3965,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     {
         let mut s = st.borrow_mut();
         s.preview = Some(pv);
+        // The look Find things to share makes, as if asked.
+        s.found = wm::found(&v["expose"]);
+        s.found_looked = true;
     }
     apply(
         ui,
@@ -3958,7 +3983,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests: if key == "error" { common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut) } else { common::DaemonReply::Answered(requests.clone()) },
             status: common::DaemonReply::Answered(status),
             settings: Some(common::DaemonReply::Answered(settings)),
-            found: Some(common::DaemonReply::Answered(v["expose"].clone())),
             owner: Some(common::DaemonReply::Answered(v["owner"].clone())),
             pending: Some(common::DaemonReply::Answered(v["pending"].clone())),
             keys: Some(common::DaemonReply::Answered(v["keys"].clone())),

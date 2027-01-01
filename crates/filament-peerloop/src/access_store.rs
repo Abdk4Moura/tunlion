@@ -2314,6 +2314,37 @@ impl GrantRow {
     }
 }
 
+/// One publish held: its name (as a revoke names it), its device, the service
+/// and port, and whether a counting revoke retracted it (the engine's rule:
+/// its own device or owner proof).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishRow {
+    pub name: Hash,
+    pub device: DeviceKey,
+    pub service: String,
+    pub port: u16,
+    pub revoked: bool,
+}
+
+/// Every publish held, with the engine's verdict on whether it was retracted.
+/// What a device SERVES is `Engine::services` (newest holds); this lists the
+/// objects, for the one writer that retracts them. Pure.
+pub fn publish_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64) -> Vec<PublishRow> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds = credential_keys(store);
+    store
+        .of_kind(Kind::Publish)
+        .filter_map(|(h, s)| {
+            let Object::Publish { service, port, .. } = &s.object else { return None };
+            let device = s.signer.device_key()?;
+            let converted = resolve_publish(store, h, &creds)?;
+            Some(PublishRow { name: *h, device, service: service.clone(), port: *port, revoked: engine.is_publish_revoked(&converted) })
+        })
+        .collect()
+}
+
 /// Every grant held, signed on its own, as a batch item, or by answering a
 /// request, named as a revoke names it, in name order. A one-device-verb
 /// answer's grant counts only while its request's state is `Accepted` by it;
@@ -3491,16 +3522,18 @@ fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bo
     }
 }
 
-/// An outsider learns a service only when a grant on it names the outsider:
-/// then it can resolve the name it may use (`jellyfin.<its name for us>`),
-/// and nothing else this device serves.
+/// An outsider learns a service only while a grant on it that counts (the
+/// engine's rule for revokes and ends, through [`grant_rows`]) names the
+/// outsider: then it can resolve the name it may use, and nothing else this
+/// device serves.
 fn publish_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     let (Object::Publish { service, .. }, Some(dev)) = (&s.object, s.signer.device_key()) else { return false };
-    store.of_kind(Kind::Grant).any(|(_, gs)| match &gs.object {
-        Object::Grant(g) => {
-            matches!(&g.target, Target::Service(d, n) if *d == dev && n == service) && grant_involves_peer(g, peer)
-        }
-        _ => false,
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    grant_rows(store, Some(&dev), &LocalState::default(), now).into_iter().any(|r| {
+        !r.revoked
+            && !r.ended
+            && matches!(&r.grant.target, Target::Service(d, n) if *d == dev && n == service)
+            && grant_involves_peer(&r.grant, peer)
     })
 }
 
