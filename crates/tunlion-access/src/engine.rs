@@ -142,6 +142,10 @@ pub struct Engine<'a> {
     revoked_allowances: Vec<Allowance>,
     /// The nevers a counting revoke names.
     revoked_nevers: Vec<Object>,
+    /// Publishes their own device (or owner proof) revoked: stopped or renamed.
+    revoked_publishes: Vec<Object>,
+    /// [`Engine::services`], computed once.
+    services: std::sync::OnceLock<Vec<(Id, Id, u16)>>,
     mesh_until: Time,
     /// [`Engine::key_admissions`] of every auth-key record, by its index in
     /// `objs`, computed on first use. Each is a pass over every redemption
@@ -258,6 +262,8 @@ impl<'a> Engine<'a> {
             revoked: Vec::new(),
             revoked_allowances: Vec::new(),
             revoked_nevers: Vec::new(),
+            revoked_publishes: Vec::new(),
+            services: std::sync::OnceLock::new(),
             mesh_until: 0,
             admissions: std::sync::OnceLock::new(),
             owned: std::sync::OnceLock::new(),
@@ -279,6 +285,7 @@ impl<'a> Engine<'a> {
         let mut revoked = Vec::new();
         let mut revoked_allowances = Vec::new();
         let mut revoked_nevers = Vec::new();
+        let mut revoked_publishes = Vec::new();
         for o in &e.objs {
             match o {
                 Object::Revoke { of: Revoked::Grant(g), signer } if e.revoke_ok(g, signer) => revoked.push(g.clone()),
@@ -287,15 +294,26 @@ impl<'a> Engine<'a> {
                 }
                 // A never is owner proof's: only a live owner credential revokes it.
                 Object::Revoke { of: Revoked::Never(n), signer } if e.cred_ok(signer) => revoked_nevers.push((**n).clone()),
+                // A publish is its device's own: that device, or owner proof,
+                // stops it.
+                Object::Revoke { of: Revoked::Publish(p), signer } => {
+                    if let Object::Publish { device, .. } = &**p {
+                        if matches!(signer, Signer::Device(d) if d == device) || e.cred_ok(signer) {
+                            revoked_publishes.push((**p).clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         e.revoked = revoked;
         e.revoked_allowances = revoked_allowances;
         e.revoked_nevers = revoked_nevers;
+        e.revoked_publishes = revoked_publishes;
         // Nothing asked during construction is kept: the admissions are
         // computed from the finished engine.
         e.admissions = std::sync::OnceLock::new();
+        e.services = std::sync::OnceLock::new();
         e.owned = std::sync::OnceLock::new();
         e.membership = std::sync::OnceLock::new();
         e.selected = std::sync::Mutex::new(BTreeMap::new());
@@ -1451,31 +1469,56 @@ impl<'a> Engine<'a> {
         self.local(t).explicit_only.unwrap_or_else(|| self.owner_devs.contains(t))
     }
 
-    /// The port of `t`'s published service `name`, if `t` published it.
-    fn published(&self, t: &str, name: &str) -> Option<u16> {
-        self.objs.iter().find_map(|o| match o {
-            Object::Publish { device, service, port, signer: Signer::Device(sd) }
-                if device == t && service == name && sd == t =>
-            {
-                Some(*port)
+    /// Every live service: `(device, name, port)`, one name per port and one
+    /// port per name on each device. THE rule for what a device serves (the
+    /// names zone, the front door, the filter and every listing read it):
+    /// a publish signed by its own device, not revoked, on a device not cut.
+    /// Two live publishes on one port, or of one name: the newest holds, and
+    /// among equals the least (name, port), an order any device computes
+    /// the same. Pure.
+    pub fn services(&self) -> &[(Id, Id, u16)] {
+        self.services.get_or_init(|| self.live_services())
+    }
+
+    fn live_services(&self) -> Vec<(Id, Id, u16)> {
+        let mut live: Vec<(Time, &Id, &Id, u16)> = self
+            .objs
+            .iter()
+            .filter(|o| !self.revoked_publishes.contains(o))
+            .filter_map(|o| match o {
+                Object::Publish { device, service, port, at, signer: Signer::Device(sd) }
+                    if sd == device && self.device_ok(device) =>
+                {
+                    Some((*at, device, service, *port))
+                }
+                _ => None,
+            })
+            .collect();
+        // Newest first; among equals the least (name, port).
+        live.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3))));
+        let mut out: Vec<(Id, Id, u16)> = Vec::new();
+        for (_, d, n, p) in live {
+            if out.iter().any(|(od, on, op)| od == d && (on == n || *op == p)) {
+                continue;
             }
-            _ => None,
-        })
+            out.push((d.clone(), n.clone(), p));
+        }
+        out.sort();
+        out
+    }
+
+    /// The port of `t`'s published service `name`, if `t` serves it now.
+    fn published(&self, t: &str, name: &str) -> Option<u16> {
+        self.services().iter().find(|(d, n, _)| d == t && n == name).map(|(_, _, p)| *p)
     }
 
     /// The service `t` published on `port`, as the filter asks about it: a
     /// published name, else the bare port.
     pub fn service_on(&self, t: &str, port: u16) -> Service {
-        self.objs
+        self.services()
             .iter()
-            .find_map(|o| match o {
-                Object::Publish { device, service, port: p, signer: Signer::Device(sd) }
-                    if device == t && *p == port && sd == t =>
-                {
-                    Some(Service::Named(service.clone()))
-                }
-                _ => None,
-            })
+            .find(|(d, _, p)| d == t && *p == port)
+            .map(|(_, n, _)| Service::Named(n.clone()))
             .unwrap_or(Service::Port(port))
     }
 

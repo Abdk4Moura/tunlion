@@ -2296,7 +2296,7 @@ pub(crate) fn share_port_in_store(
     let target = Target::Service(self_dev, svc.clone());
     let (live, revoked) = live_share_grants(ps.store(), &target);
     let mut n = 0usize;
-    record_signed_object(ps, &self_pk, &sign_device, Object::Publish { service: svc, port }, &mut n)?;
+    record_signed_object(ps, &self_pk, &sign_device, Object::Publish { service: svc, port, at: Some(now_utc_secs()) }, &mut n)?;
     for (h, g) in &live {
         if !grantees.contains(&g.from) {
             record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;

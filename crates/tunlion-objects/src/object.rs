@@ -305,8 +305,10 @@ pub enum Object {
     Link { mesh: Hash, petname: String, until: Option<Time> },
     /// An introduction, device layer: the signer paired `subject`.
     Pair { subject: DeviceKey, until: Option<Time>, introduced_by: Option<DeviceKey> },
-    /// The signer publishes a service.
-    Publish { service: String, port: u16 },
+    /// The signer publishes a service. `at`: when (the signer's clock), so
+    /// a service shared again after it was stopped is a new object, never
+    /// the revoked one (a revoke names an object by hash).
+    Publish { service: String, port: u16, at: Option<Time> },
     Grant(Grant),
     /// Names the grant, or the allowance (an `Exception`), it revokes by hash.
     Revoke { grant: Hash },
@@ -506,7 +508,9 @@ impl Object {
                 .put("subject", bytes(subject))
                 .opt("until", until.map(uint))
                 .opt("introduced_by", introduced_by.as_ref().map(|d| bytes(d))),
-            Object::Publish { service, port } => m.put("service", text(service)).put("port", uint(*port as u64)),
+            Object::Publish { service, port, at } => {
+                m.put("service", text(service)).put("port", uint(*port as u64)).opt("at", at.map(uint))
+            }
             Object::Grant(g) => return grant_value(g),
             Object::Revoke { grant } => m.put("grant", bytes(grant)),
             Object::Never { who, verb, on } => {
@@ -651,6 +655,7 @@ impl Object {
                     .ok()
                     .filter(|p| *p != 0)
                     .ok_or(Refusal::Malformed)?,
+                at: f.opt("at", get_uint)?,
             },
             Kind::Grant => unreachable!("parsed above"),
             Kind::Revoke => Object::Revoke { grant: arr(f.req("grant")?)? },

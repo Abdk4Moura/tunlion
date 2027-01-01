@@ -178,7 +178,7 @@ fn a_key_joined_device_is_in_its_groups_and_the_default_files_grant() {
         until: FOREVER,
         signer: cred("pk1"),
     }));
-    objs.push(Object::Publish { device: "pop".into(), service: "web".into(), port: 9000, signer: Signer::device("pop") });
+    objs.push(Object::Publish { device: "pop".into(), service: "web".into(), port: 9000, at: 0, signer: Signer::device("pop") });
     let e = Engine::new(&objs, &local, &w, 5);
     assert!(e.in_mesh("ci1"));
     assert!(!e.owner_enrolled("ci1"));

@@ -512,6 +512,41 @@ impl NameService {
             .unwrap_or_default()
     }
 
+    /// This device's own entry (for its own services) and every live service
+    /// the store holds, as the engine decides them
+    /// (`access_gate::services_in`): the signed publishes are the one state.
+    fn services(&self, access: &HostAccess, now: u64) -> (Option<Entry>, Vec<dns::Svc>) {
+        let (Some(store), Some(me)) = (access.store.as_deref(), access.self_key.as_ref()) else {
+            return (None, Vec::new());
+        };
+        let svcs = crate::access_gate::services_in(store, &access.local, me, now)
+            .into_iter()
+            .map(|(dev, name, port)| dns::Svc { name, device: filament_overlay::addr_from_pubkey(&dev), port })
+            .collect();
+        let name = self.given_names().get(me).cloned().unwrap_or_default();
+        let own = Entry {
+            name,
+            v6: filament_overlay::addr_from_pubkey(me),
+            v4: Some(filament_overlay::addr_v4_from_pubkey(me)),
+        };
+        (Some(own), svcs)
+    }
+
+    /// The live services as the zone would serve them now, for a caller that
+    /// rebuilds only when they changed.
+    pub(crate) fn services_changed(self: &Arc<Self>) -> bool {
+        let access = (self.access)();
+        let (_, now) = self.services(&access, now_secs());
+        let mut now = now;
+        now.sort();
+        let mut had: Vec<dns::Svc> = self.zone().services().to_vec();
+        had.sort();
+        // The zone leaves out a service of a device it does not hold; compare
+        // only what it could hold.
+        now.retain(|s| self.zone().holds_device(&s.device));
+        now != had
+    }
+
     /// The live entries with the remembered members merged in, as of the last
     /// rebuild (for `dial`, which must agree with what the OS resolves): the
     /// same signed labels the zone serves.
@@ -524,7 +559,7 @@ impl NameService {
         a_records(out, &st.v4)
     }
 
-    fn rebuild_soon(self: &Arc<Self>) -> bool {
+    pub(crate) fn rebuild_soon(self: &Arc<Self>) -> bool {
         // Record the request before claiming the slot: a task that has just
         // released `running` still checks `again` after dropping its latch,
         // so storing it after seeing `running == true` can be lost.
@@ -702,7 +737,11 @@ impl NameService {
             st.merged = merged.clone();
             merged
         };
-        let labels: BTreeSet<String> = entries.iter().map(|e| dns::canonical(&e.name)).collect();
+        let (own_entry, services) = self.services(&access, now);
+        // Every bare name the zone would serve is checked against the host:
+        // device names and service names alike.
+        let labels: BTreeSet<String> =
+            Zone::new(None, entries.clone(), &BTreeSet::new()).with_own(own_entry.clone()).with_services(services.clone()).bare_candidates();
         let stale: Vec<String> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             labels
@@ -750,7 +789,10 @@ impl NameService {
                 .cloned()
                 .collect()
         };
-        let zone = Zone::new(label.as_deref(), entries, &shadowed).with_local_name(alias.as_deref());
+        let zone = Zone::new(label.as_deref(), entries, &shadowed)
+            .with_local_name(alias.as_deref())
+            .with_own(own_entry)
+            .with_services(services);
         for (name, why) in zone.unserved() {
             self.log.debug(&format!("  names: '{name}' not served: {why}"));
         }
