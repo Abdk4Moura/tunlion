@@ -50,3 +50,4 @@ done
 T set exit-node none >/dev/null 2>&1
 curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1
 T down --yes >/dev/null 2>&1
+# rerun 1798822250
