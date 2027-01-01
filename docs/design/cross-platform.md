@@ -2,9 +2,8 @@
 
 **Status:** design. This is the framing document for making every tunlion
 capability (send/recv, pty/shell, forward, expose, nc, ssh, mount) work the
-same on Linux, macOS, and Windows. The phased task list lives in
-[design-windows-first-class.md](design-windows-first-class.md); this document is
-the architecture those tasks build toward.
+same on Linux, macOS, and Windows. This document is the
+architecture the per-platform work builds toward.
 
 ## The problem: platform assumptions baked into each feature
 

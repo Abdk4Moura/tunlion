@@ -10,14 +10,12 @@ It deliberately replaces the ad-hoc "open a shell and run commands, copy files
 off" pattern with **"submit / await / fetch a named job"**: the host pushes a job
 *spec* plus a *fixed* box-side executor, then a box-side **watcher** runs that
 single executor: it never pipes arbitrary commands across a shell. This is the
-structural reframing argued in
-[`../docs/research/remote-accelerator-offload.md`](../docs/research/remote-accelerator-offload.md)
-(see §3 for the *why* and §4 for the contract).
+structural reframing of the earlier remote-accelerator offload research.
 
 > **Control plane: FILE-DRIVEN (default).** The v1 runner drove the box over a
 > long-lived interactive **PTY** (`ctl` channel); on the unstable Colab→dvps WAN
 > link that stream dropped every few seconds and the host hung forever in
-> `open_session()` (see [`../docs/runner/jobrunner-challenges.md`](../docs/runner/jobrunner-challenges.md)).
+> `open_session()`.
 > The runner now uses **only discrete file transfers**: which the diagnosis
 > proved survive the drops (they retry/resume and the bytes land): the host
 > **pushes** the job spec + inputs, a box-side **`watcher.py`** runs the job and
@@ -248,7 +246,7 @@ outages and asserts:
   **re-ships until the host ACKs** (a tiny `ack-<job_id>` pushed back over din).
 
 The job still returns complete + byte-correct (sha256 == manifest). See
-`docs/runner/jobrunner-challenges.md` (Transport robustness pass) for the design.
+the transport resilience design (`docs/design/transport-resilience.md`).
 
 For a **deterministic** check of the same three guarantees in seconds (no transport,
 no WebRTC timing): used as the regression gate:

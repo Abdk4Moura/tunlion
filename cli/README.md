@@ -232,7 +232,7 @@ Protocol reference: `../CONTRACT.md` and `../docs/resilience.md`.
 ## Failure modes & tests
 
 Every known failure mode is tracked with a status in
-[`../docs/cli-resilience.md`](../docs/design/resilience-cli.md); the standing test
+[`../docs/design/resilience-cli.md`](../docs/design/resilience-cli.md); the standing test
 suite is `tests/gates.sh` (13 checks: code pairing + burn, kill-mid-transfer
 resume chaos, corruption guard, both browser directions via Playwright,
 `--to` selection, consent, throughput floor, TURN relay via coturn).

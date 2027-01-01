@@ -66,10 +66,10 @@ firing first, rung 2 only if rung 1's host-candidate race misses, and rung
 3 catching every case where the rungs above fail. The same label, the same
 auth MAC (pair-secret-keyed), and the same `Transport` trait ride every
 rung; switching rungs is invisible to the transfer logic. The transport
-itself is documented in [`direct-transport.md`](../design/direct-transport.md)
-and [`holepunch.md`](../design/holepunch.md), and the
+itself is documented in [`../design/direct-transport.md`](../design/direct-transport.md)
+and [`../design/holepunch.md`](../design/holepunch.md), and the
 never-flaky model that hangs the whole ladder together is
-[`design/transport-resilience.md`](../design/transport-resilience.md).
+[`../design/transport-resilience.md`](../design/transport-resilience.md).
 
 ## L2 / ssh tunneling
 
@@ -216,7 +216,7 @@ them. They are still listed in the test-only section.
 | --- | --- | --- |
 | `TUNLION_DIRECT` | `1` (unset → disabled) | Opt-in to rung 1 of the transport ladder: the direct authenticated-QUIC dial to a known device, no WebRTC, no ICE, no relay tax. The whole rung-1 path is dead unless this is set, and the shipped WebRTC path is byte-for-byte unchanged when it is not. Set this when both peers are CLIs and you want a known-device transfer over the reachable host candidate. |
 | `TUNLION_HOLEPUNCH` | `1` (unset → disabled) | Opt-in to rung 2 of the ladder: the STUN-discovered UDP hole-punch that runs after rung 1's host-candidate race fails. Rung 2 binds its own second raw socket, STUNs it to learn the server-reflexive mapping, and runs rung 1's *unchanged* QUIC handshake over the punched socket. Fails gracefully on symmetric NAT (the punch times out and rung 3 takes over). |
-| `TUNLION_L2` | `1` (unset → disabled) | Turn on the L2/ssh acceptor (`up`/`recv` now serves `l2-open`, `pty-open`, and the seamless `tunlion ssh` bootstrap). Also implies `TUNLION_DIRECT` for the L2 path only, per [`direct-transport.md`](../design/direct-transport.md#history-l2-and-ssh-ride-the-direct-quic-ladder): the L2 use case needs reliable CLI-to-CLI and the file-transfer `TUNLION_DIRECT` default is deliberately not flipped. |
+| `TUNLION_L2` | `1` (unset → disabled) | Turn on the L2/ssh acceptor (`up`/`recv` now serves `l2-open`, `pty-open`, and the seamless `tunlion ssh` bootstrap). Also implies `TUNLION_DIRECT` for the L2 path only, per [`../design/direct-transport.md`](../design/direct-transport.md#history-l2-and-ssh-ride-the-direct-quic-ladder): the L2 use case needs reliable CLI-to-CLI and the file-transfer `TUNLION_DIRECT` default is deliberately not flipped. |
 | `TUNLION_STUN` | `host:port` (first `stun:` URL in the ICE config) | Override the STUN server the rung-2 punch and the `doctor` probe use to learn a server-reflexive candidate. `host:port` is parsed and resolved; no scheme prefix. STUN failure is graceful (no srflx is advertised, rung 2 simply does not fire for that peer). |
 | `TUNLION_PUBLIC_IP` | IP literal (auto: `{server}/api/whoami`, cached 5 min) | Public IP advertised as a rung-1 direct candidate. Cached for five minutes per server so a stable box does not re-fetch on every connect; the env override always wins and never touches the network. |
 | `TUNLION_DNS_RACE_MS` | Milliseconds (700) | Bounded wait for a fresh OS DNS resolution before the cached IPs are allowed to win the race outright. Comfortably above a healthy resolver's answer and well below the cold-stall ceiling; a healthy box always uses fresh DNS, only a stalling resolver falls back to the cache. |

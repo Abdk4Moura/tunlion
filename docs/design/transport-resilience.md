@@ -4,9 +4,9 @@
 
 *Design doc. Decision-grade, no code in this change. Targets the Rust CLI in
 `cli/src/` and the browser client in `frontend/src/`. Companion to the failure
-ledgers [`../cli-resilience.md`](resilience-cli.md) (C-series) and
-[`../resilience.md`](resilience-browser.md) (browser's 11 fixes), and to the runner
-post-mortem [`../runner/jobrunner-challenges.md`](../runner/jobrunner-challenges.md).*
+ledgers [`resilience-cli.md`](resilience-cli.md) (C-series) and
+[`resilience-browser.md`](resilience-browser.md) (browser's 11 fixes), and to the runner
+post-mortem (jobrunner-challenges, no longer in the tree).*
 
 ---
 
@@ -654,8 +654,8 @@ standby, GAP-5 core integrity) follows, each independently shippable.
 ---
 
 *Cross-references: protocol contract in [`../../CONTRACT.md`](../../CONTRACT.md);
-CLI failure ledger in [`../cli-resilience.md`](resilience-cli.md); browser
-fixes in [`../resilience.md`](resilience-browser.md); runner post-mortem in
-[`../runner/jobrunner-challenges.md`](../runner/jobrunner-challenges.md). The
+CLI failure ledger in [`resilience-cli.md`](resilience-cli.md); browser
+fixes in [`resilience-browser.md`](resilience-browser.md); runner post-mortem
+(jobrunner-challenges) is no longer in the tree. The
 runner code under `runner/` is owned separately and is not modified by this
 design: its patterns are referenced as proven prior art to lift into the core.*

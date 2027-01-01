@@ -75,7 +75,7 @@ Each is a small module with a documented interface (`primitives/`,
    - `wg`: a **real WireGuard** tunnel between the namespaces (kernel datapath
      if the module is present, else `wireguard-go`/`boringtun` userspace).
    - `tunlion`: **tunlion's data channel as the carrier** (the integration
-     target: see [below](#the-filament-link-today-vs-the-serve_tun-target)).
+     target: see [below](#the-tunlion-link-today-vs-the-serve_tun-target)).
 3. **frame** (`primitives/frame.py`): IP packet ⇄ length-prefixed link frame;
    shared by the udp and tunlion stream carriers.
 4. **route** (`primitives/route.py`): the allowed-IPs table: dest IP → peer

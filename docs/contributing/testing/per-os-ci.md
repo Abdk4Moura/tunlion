@@ -1,7 +1,7 @@
 # Per-OS capability CI and `tunlion doctor`
 
 **Status:** spec. Companion to
-[cross-platform.md](../../design/cross-platform.md).
+[../../design/cross-platform.md](../../design/cross-platform.md).
 Goal: stop finding platform regressions by hand.
 
 ## Why

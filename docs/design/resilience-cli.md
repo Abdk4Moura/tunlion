@@ -623,6 +623,6 @@ the relay can't bind host network, revisit with a compose file then.
 
 ---
 
-*Cross-references: protocol contract in [`../CONTRACT.md`](../../CONTRACT.md);
+*Cross-references: protocol contract in [`../../CONTRACT.md`](../../CONTRACT.md);
 browser failure modes in [`resilience-browser.md`](resilience-browser.md); CLI usage in
-[`../cli/README.md`](../../cli/README.md).*
+[`../../cli/README.md`](../../cli/README.md).*
