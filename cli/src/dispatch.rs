@@ -2156,6 +2156,7 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Expose {
             port,
+            name,
             to,
             peer,
             list,
@@ -2169,7 +2170,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     crate::bail_usage!("expose --off requires a port number");
                 }
             } else {
-                expose::expose_cmd(port, to, peer, list, &ui_caps).await
+                expose::expose_cmd(port, name, to, peer, list, &ui_caps).await
             }
         }
         Cmd::Doctor {

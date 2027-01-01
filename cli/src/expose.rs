@@ -455,9 +455,29 @@ pub(crate) fn can_ask(interactive: bool) -> bool {
     interactive && std::io::stderr().is_terminal()
 }
 
-/// `tunlion expose [<port>] [--to <host:port>] [--peer a,b|mine] [--list]`.
+/// Ask for the service's name, offering `suggested`: Enter accepts it, or
+/// type another. A name that cannot be one is refused in one sentence and
+/// asked again. `None`: the person left.
+fn ask_name(suggested: &str) -> Result<Option<String>> {
+    use crate::codeentry::{read_line, LineAnswer, LineOpts};
+    loop {
+        let prompt = format!("  Name  {suggested}  (Enter keeps it, or type another): ");
+        match read_line(&prompt, LineOpts::default())? {
+            LineAnswer::Line(l) if l.trim().is_empty() => return Ok(Some(suggested.to_string())),
+            LineAnswer::Line(l) => match filament_peerloop::share_name::problem(l.trim()) {
+                None => return Ok(Some(filament_peerloop::dns::canonical(l.trim()))),
+                Some(why) => ui::say(&ui::paint(ui::Tone::Warn, &format!("  {why}"))),
+            },
+            LineAnswer::Cancelled => return Ok(None),
+            LineAnswer::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
+        }
+    }
+}
+
+/// `tunlion expose [<port>] [<name>] [--to <host:port>] [--peer a,b|mine] [--list]`.
 pub async fn expose_cmd(
     port: Option<u16>,
+    name: Option<String>,
     to: Option<String>,
     peers: Vec<String>,
     list: bool,
@@ -467,14 +487,56 @@ pub async fn expose_cmd(
         return print_list().await;
     }
     let port = port.unwrap();
-    let target = resolve_target(port, &to);
+    let existing = load().into_iter().find(|b| b.port == port);
+    let target = match (&to, &existing) {
+        (None, Some(b)) => b.target.clone(),
+        _ => resolve_target(port, &to),
+    };
+    if let Some(why) = name.as_deref().and_then(filament_peerloop::share_name::problem) {
+        crate::bail_usage!("{why}");
+    }
+    // A share lives in the access store: with none, refuse before saying or
+    // saving anything.
+    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
+    let me = id.public_key_bytes();
+    let current = crate::owner_proof::shared_name_of(ps.store(), &me, port);
+    let audience = crate::owner_proof::share_audience(ps.store(), &me, port);
+    let interactive = can_ask(ui_caps.interactive);
+    // The name: as typed; else the one it is shared under; else the one the
+    // port suggests (Enter accepts it at a terminal).
+    let name = match (name, current.filter(|c| !c.starts_with("port-"))) {
+        (Some(n), _) => filament_peerloop::dns::canonical(&n),
+        (None, Some(c)) => c,
+        (None, None) => {
+            let suggested = filament_peerloop::share_name::suggest(&crate::platform::listeners::facts(port, &target).await);
+            if interactive {
+                match ask_name(&suggested)? {
+                    Some(n) => n,
+                    None => {
+                        ui::say(&ui::paint(ui::Tone::Dim, "  Nothing was published."));
+                        return Err(crate::policy::cancelled());
+                    }
+                }
+            } else {
+                suggested
+            }
+        }
+    };
     let reachers = reachers();
     let peers: Vec<String> = peers.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-    let peers = if !peers.is_empty() {
-        peers
-    } else if can_ask(ui_caps.interactive) {
+    // Who may reach it: as named; else, for a port already shared, the same
+    // devices as now (a rename keeps them); else asked, or refused.
+    let (peers, grantees) = if !peers.is_empty() {
+        let g = crate::owner_proof::expose_grantees(Some(&peers))?;
+        (peers, g)
+    } else if let (Some(b), false) = (&existing, audience.is_empty()) {
+        (b.peers.clone().unwrap_or_else(|| vec![PEER_MINE.to_string()]), audience)
+    } else if interactive {
         match pick_audience(port, &target, &reachers)? {
-            Some(p) => p,
+            Some(p) => {
+                let g = crate::owner_proof::expose_grantees(Some(&p))?;
+                (p, g)
+            }
             None => {
                 ui::say(&ui::paint(ui::Tone::Dim, "  Nothing was published."));
                 return Err(crate::policy::cancelled());
@@ -483,23 +545,19 @@ pub async fn expose_cmd(
     } else {
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
-    // A share lives in the access store: with none, refuse before saying or
-    // saving anything.
-    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
-    ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()))));
+    ui::say(&format!("  Publishing {target} as {name} (port {port}), reachable by {}.", reach_text(&Some(peers.clone()))));
     let peers = Some(peers);
 
     let binding = Binding { port, target: target.clone(), peers: peers.clone() };
     // The command that repeats this one exactly, for the hints below: plain
     // `expose <port>` asks or refuses now, so it must carry `--peer`.
     let rerun = rerun_command(&binding);
-    // The port is a share: this device publishes it and grants connect to
-    // exactly the peers named (`mine` is each of the owner's own devices,
-    // live), before any listener exists. With no access store this refuses
-    // and writes nothing (above). A name with no known key refuses the whole
-    // command rather than widening or silently narrowing the share.
-    let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
-    crate::owner_proof::share_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port, &grantees)?;
+    // The port is a share: this device publishes it under its name and grants
+    // connect to exactly the peers named (`mine` is each of the owner's own
+    // devices, live), before any listener exists. A name with no known key
+    // refused the whole command above rather than widening or silently
+    // narrowing the share.
+    crate::owner_proof::share_in_store(&mut ps, me, |m| id.sign(m).to_vec(), port, &name, &grantees)?;
     drop(ps);
     let _ = crate::ctl::try_access_sync().await;
     let mut cfg = load();
@@ -539,6 +597,7 @@ pub async fn expose_cmd(
             if !at.is_empty() {
                 ui::say(&ui::paint(ui::Tone::Dim, &format!("    listening on {at}")));
             }
+            ui::say(&format!("    open it by name: http://{name}"));
             // Without a TUN, peers reach this port as <this-device> through
             // their SOCKS proxy, and this side reaches theirs the same way; say how.
             if let Some(p) = crate::proxy_state::current() {
@@ -632,7 +691,7 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
     // The share leaves the store first; with no store this refuses and
     // expose.json is left as it is.
     let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
-    crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
+    crate::owner_proof::unshare_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
     drop(ps);
     save(&cfg)?;
     let _ = crate::ctl::try_access_sync().await;
