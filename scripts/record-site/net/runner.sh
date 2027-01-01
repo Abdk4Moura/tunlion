@@ -89,7 +89,12 @@ allowed() { [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {})
 wait_until 900 "an exit node allowed" allowed || true
 log "exits: $(jq_status "json.dumps(((d.get('l3') or {}).get('exits')))")"
 sleep 2
+# A guard: whatever happens in the recording, the exit node is off again
+# within two minutes, so the runner never stays cut off from GitHub.
+( sleep 120; tunlion set exit-node none >/dev/null 2>&1 ) &
+GUARD=$!
 rec exit
+kill "$GUARD" 2>/dev/null || true
 tunlion set exit-node none >/dev/null 2>&1 || true
 # Tell the owner device the exit recording is over (a file, over tunlion).
 echo done > "$RS_DIR/work/exit-done.txt"
@@ -98,9 +103,9 @@ tunlion send "$RS_DIR/work/exit-done.txt" --to vps >/dev/null 2>&1 || log "could
 # the owner device sends a file named done.
 end=$(( $(date +%s) + RS_HOLD * 60 ))
 while [ "$(date +%s)" -lt "$end" ]; do
-  ls "$RS_DIR/drop" 2>/dev/null | grep -q done && { log "the owner said done"; break; }
+  # (the recorded `up --detach` keeps the default inbox, somewhere under HOME)
+  find "$RS_DIR" -name 'done*' 2>/dev/null | grep -q . && { log "the owner said done"; break; }
   sleep 5
 done
 tunlion status --json > "$RS_OUT/ci-runner-status.json" 2>&1 || true
-cp "$TUNLION_CONFIG_DIR/daemon.log" "$RS_OUT/ci-runner-daemon.log" 2>/dev/null || true
 tunlion down --yes >/dev/null 2>&1 || true
