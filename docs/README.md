@@ -64,7 +64,8 @@ Overlay and routes:
 [overlay durability](design/overlay-durability.md),
 [overlay kernel mode by default](design/overlay-kernel-default.md),
 [Windows overlay service](design/windows-overlay-service.md),
-[subnet routes](design/subnet-routes.md).
+[subnet routes](design/subnet-routes.md),
+[overlay port capture](design/overlay-capture.md).
 
 Discovery and signaling:
 [local discovery](design/local-discovery.md),
