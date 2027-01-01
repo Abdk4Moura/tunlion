@@ -109,6 +109,11 @@
     "_how": "Raised 2027-01-01, same ruling (old budget plus measured growth). The Windows installer now ships wintun.dll beside tunlion.exe (without it the kernel overlay is refused) and the tl.cmd shim: wintun 0.14.1 amd64 is 427,552 bytes, 158,528 bytes LZMA (xz -9e, measured locally on the pinned DLL); tl.cmd is 111 bytes. Installed still fits (59.56 MiB measured on a Windows runner before, +0.41 MiB). Nothing to trim: the file is a signed third-party driver DLL.",
     "windows.installer_mb": "-setup.exe 17.25 -> 17.45: +0.15 for wintun.dll plus headroom"
   },
+  "_raised_2027_01_01_overlay_service": {
+    "_how": "Raised 2027-01-01, same ruling (old budget plus measured growth). Baseline: desktop-weight run 53125974327 on merge/0910-respin 422f4b7c1 (Windows installed 60.4, -setup.exe 18,201,914 bytes, 17.36 MiB); measured: run 53150746245 on test/roots-batch1 88191ebc8 (installed 61.1, -setup.exe 18,399,110 bytes, 17.55 MiB, +197,196). Both installers unpacked and compared file by file: the same 16 files in both, no file added or removed (wintun.dll, tl.cmd and user-path.ps1 identical); what grew is tunlion.exe 45,677,056 -> 46,254,592 (+577,536), tunlion-popover.exe 11,856,896 -> 11,967,488 (+110,592), tunlion-tray.exe +16,384, tunlion-desktop.exe +4,096. The CLI grew far more on Windows than elsewhere in the same two runs (Windows 43.56 -> 44.11 MB, +0.55; Linux 32.80 -> 32.92, +0.12; macOS 26.73 -> 26.91, +0.18): the Windows-only part, about 0.4 MB, is the Windows overlay service that runs from the same tunlion.exe (feat/windows-overlay-service and its review fixes: l3/tun/overlay_svc.rs and overlay_svc/shell.rs, platform/overlay_service.rs, the shared helper protocol in l3/tun/helper.rs, the Wintun session changes in l3/tun/windows.rs), the only Windows-only source added in the range. The rest, about 0.15 MB of CLI and 0.1 MB of popover, grew on every platform (the root fixes merged in the same range: liveness and pacing, standing, access end, device sections, owner key here); Linux and macOS still fit their budgets. No dependency changed (Cargo.lock identical); nothing test-only is linked.",
+    "windows.installed_mb": "60.6 -> 61.3: +0.7 measured (60.4 -> 61.1), the overlay service above plus the shared growth",
+    "windows.installer_mb": "-setup.exe 17.45 -> 17.64: +0.19 measured (17.36 -> 17.55), same cause"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -131,9 +136,9 @@
       "open_window": 141.2
     },
     "open_popover_private_mb": 9,
-    "installed_mb": 60.6,
+    "installed_mb": 61.3,
     "installer_mb": {
-      "-setup.exe": 17.45
+      "-setup.exe": 17.64
     }
   },
   "darwin": {
