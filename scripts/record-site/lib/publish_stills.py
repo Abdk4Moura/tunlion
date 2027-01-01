@@ -23,6 +23,8 @@ pages = json.load(open(pages_path))
 pub = os.path.join(outdir, "publish")
 os.makedirs(pub, exist_ok=True)
 entries = []
+# States that also get a lighter 2x WebP (quality 70) for the pages' weight budget.
+LITE = set(filter(None, os.environ.get("RS_LITE", "letin-code,rules,device-studio").split(",")))
 
 
 def meta(name):
@@ -49,6 +51,9 @@ for png in sorted(glob.glob(os.path.join(snaps, "*.png"))):
     name = f"{prefix}-{state}-{theme}"
     im.save(os.path.join(pub, name + ".webp"), "WEBP", quality=88, method=6)
     entry(name + ".webp", state, theme, f"{im.size[0]}x{im.size[1]} px (2x).")
+    if state in LITE:
+        im.save(os.path.join(pub, name + "-lite.webp"), "WEBP", quality=70, method=6)
+        entry(name + "-lite.webp", state, theme, f"{im.size[0]}x{im.size[1]} px (2x), lighter (quality 70).")
     try:
         im.save(os.path.join(pub, name + ".avif"), "AVIF", quality=70, speed=4)
         entry(name + ".avif", state, theme, f"{im.size[0]}x{im.size[1]} px (2x).")

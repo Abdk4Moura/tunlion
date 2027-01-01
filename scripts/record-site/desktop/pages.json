@@ -1,13 +1,90 @@
 {
- "*": {"what": "The Linux desktop app window", "page": "index.html (desktop app spotlight)", "device": "laptop (Linux desktop app, AppImage, Xvfb at scale 2; throwaway mesh laptop/studio/nas)", "command": "scripts/record-site/desktop.sh"},
- "home": {"what": "This computer: the home page of the desktop app, with the devices in the sidebar", "page": "index.html (desktop app spotlight); docs/install.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: window as opened"},
- "device-studio": {"what": "A device page (studio): how it is reached and what it may do", "page": "use-cases/reach-your-machines.html; index.html (desktop app spotlight)", "device": "laptop (Linux desktop app)", "command": "desktop.sh: sidebar > studio"},
- "rules": {"what": "Rules: who can do what, with timed rules and Extend / End now", "page": "docs/access-rules.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: Rules (rules made with tunlion grant)"},
- "letin-person": {"what": "Let someone in: the form for another person (a shell, for 8 hours)", "page": "use-cases/temporary-access.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: Let someone in > Another person"},
- "letin-code": {"what": "Let someone in: the pairing sheet with the spoken code", "page": "use-cases/temporary-access.html; docs/add-a-device.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: Let someone in > Show code", "redactions": ["the code shown belongs to a throwaway mesh on a local backend; it was cancelled and the backend stopped right after the capture"]},
- "letin-qr": {"what": "Let someone in: the same code as a QR", "page": "docs/add-a-device.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: Show a QR code", "redactions": ["the QR encodes a cancelled code of a throwaway mesh"]},
- "settings": {"what": "Settings", "page": "docs/install.html; index.html (desktop app spotlight)", "device": "laptop (Linux desktop app)", "command": "desktop.sh: Settings"},
- "settings-advanced": {"what": "Settings, Advanced", "page": "docs/cli.html; docs/self-hosting.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: Settings > Advanced settings"},
- "tray-popover": {"what": "The tray popover", "page": "index.html (desktop app spotlight)", "device": "laptop (Linux desktop app, tray)", "command": "desktop.sh: tray icon clicked"},
- "flow-letin": {"what": "Let someone in, step by step (real frames of the window)", "page": "use-cases/temporary-access.html", "device": "laptop (Linux desktop app)", "command": "desktop.sh: seq.sh frames", "frame_ms": 1400, "redactions": ["the code shown belongs to a throwaway mesh; cancelled after the capture"]}
+ "*": {
+  "what": "The Linux desktop app window",
+  "page": "index.html (desktop app spotlight)",
+  "device": "laptop (Linux desktop app, AppImage, Xvfb at scale 2; throwaway mesh laptop/studio/nas)",
+  "command": "scripts/record-site/desktop.sh"
+ },
+ "home": {
+  "what": "This computer: the home page of the desktop app, with the devices in the sidebar",
+  "page": "index.html (desktop app spotlight); docs/install.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: window as opened"
+ },
+ "device-studio": {
+  "what": "A device page (studio): how it is reached and what it may do",
+  "page": "use-cases/reach-your-machines.html; index.html (desktop app spotlight)",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: sidebar > studio"
+ },
+ "rules": {
+  "what": "Rules: who can do what, with timed rules and Extend / End now",
+  "page": "docs/access-rules.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: Rules (rules made with tunlion grant)"
+ },
+ "letin-person": {
+  "what": "Let someone in: the form for another person (a shell, for 8 hours)",
+  "page": "use-cases/temporary-access.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: Let someone in > Another person"
+ },
+ "letin-code": {
+  "what": "Let someone in: the pairing sheet with the spoken code",
+  "page": "use-cases/temporary-access.html; docs/add-a-device.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: Let someone in > Show code",
+  "redactions": [
+   "the code shown belongs to a throwaway mesh on a local backend; it was cancelled and the backend stopped right after the capture"
+  ]
+ },
+ "letin-qr": {
+  "what": "Let someone in: the same code as a QR",
+  "page": "docs/add-a-device.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: Show a QR code",
+  "redactions": [
+   "the QR encodes a cancelled code of a throwaway mesh"
+  ]
+ },
+ "settings": {
+  "what": "Settings",
+  "page": "docs/install.html; index.html (desktop app spotlight)",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: Settings"
+ },
+ "settings-advanced": {
+  "what": "Settings, Advanced",
+  "page": "docs/cli.html; docs/self-hosting.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: Settings > Advanced settings"
+ },
+ "tray-popover": {
+  "what": "The tray popover",
+  "page": "index.html (desktop app spotlight)",
+  "device": "laptop (Linux desktop app, tray)",
+  "command": "desktop.sh: tray icon clicked"
+ },
+ "flow-letin": {
+  "what": "Let someone in, step by step (real frames of the window)",
+  "page": "use-cases/temporary-access.html",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: seq.sh frames",
+  "frame_ms": 1400,
+  "redactions": [
+   "the code shown belongs to a throwaway mesh; cancelled after the capture"
+  ]
+ },
+ "home-wide": {
+  "what": "This computer, at 16:10 for the hero (1280x800 logical)",
+  "page": "index.html (hero)",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: window resized to 2560x1600 px"
+ },
+ "device-studio-wide": {
+  "what": "A device page (studio), at 16:10 for the hero",
+  "page": "index.html (hero)",
+  "device": "laptop (Linux desktop app)",
+  "command": "desktop.sh: window resized to 2560x1600 px, sidebar > studio"
+ }
 }

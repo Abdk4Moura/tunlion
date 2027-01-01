@@ -1,0 +1,3 @@
+{"cols":48,"rows":14,"device":"vps","ps1":"vps $ ","title":"vps: tunlion reach","steps":[
+ {"type":"cmd","text":"tunlion reach ci-runner","timeout":60,"after":2.5}
+]}

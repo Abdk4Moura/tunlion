@@ -121,6 +121,8 @@ cp "$SELF"/net/demos/vps-*.json "$V/work/"; chown -R $NOBODY:$NOBODY "$V/work"
 recv() { ( cd "$V/work" && setpriv --reuid=$NOBODY --regid=$NOBODY --clear-groups --inh-caps=-all \
   env -i "${VENV[@]}" python3 "$L/lib/record.py" "$V/work/$1.json" "$V/work/$1.cast" ) || say "recording $1 incomplete"; }
 recv vps-reach
+recv vps-devices-reach
+recv vps-reach-narrow
 recv vps-joinkeys
 recv vps-ssh-timing
 

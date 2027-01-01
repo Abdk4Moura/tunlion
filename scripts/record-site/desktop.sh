@@ -134,4 +134,4 @@ done
 ) > "$DW/seq.log" 2>&1 || log "the capture sequence ended early (see $DW/seq.log)"
 
 # ---- publish
-"$PY" "$HERE/lib/publish_stills.py" desktop "$SHA" "$OUTDIR" "$DW/snaps" "$HERE/desktop/pages.json"
+RS_PREFIX=desktop-linux "$PY" "$HERE/lib/publish_stills.py" desktop "$SHA" "$OUTDIR" "$DW/snaps" "$HERE/desktop/pages.json"
