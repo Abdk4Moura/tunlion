@@ -27,6 +27,9 @@ struct Watched {
     generation: HashMap<PathBuf, u64>,
     /// Directories the watcher reports on.
     dirs: HashSet<PathBuf>,
+    /// Every file a read is held for: what the polling watcher (not Linux)
+    /// compares, whether or not this process ever changed it.
+    files: HashSet<PathBuf>,
     /// The watcher is running: an unwatched file is never trusted.
     running: bool,
     /// Bumped when the watcher lost events: no read held before is trusted.
@@ -37,7 +40,7 @@ static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Watched) -> R) -> R {
     let mut g = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    let w = g.get_or_insert_with(|| Watched { generation: HashMap::new(), dirs: HashSet::new(), running: false, epoch: 0 });
+    let w = g.get_or_insert_with(|| Watched { generation: HashMap::new(), dirs: HashSet::new(), files: HashSet::new(), running: false, epoch: 0 });
     f(w)
 }
 
@@ -91,6 +94,7 @@ pub fn watch(path: &Path) {
         return;
     }
     let Some(dir) = path.parent().map(Path::to_path_buf) else { return };
+    with(|w| w.files.insert(path.to_path_buf()));
     let new = with(|w| w.running && w.dirs.insert(dir.clone()));
     if new && !add_dir(&dir) {
         with(|w| w.dirs.remove(&dir));
@@ -177,15 +181,16 @@ mod imp {
         std::thread::Builder::new()
             .name("state-watch".into())
             .spawn(|| {
-                let mut seen: HashMap<PathBuf, Option<(u64, Option<std::time::SystemTime>)>> = HashMap::new();
+                let mut seen: HashMap<PathBuf, super::Print> = HashMap::new();
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(1));
-                    let files: Vec<PathBuf> = with(|w| w.generation.keys().cloned().collect());
-                    for f in files {
+                    let files: Vec<PathBuf> = with(|w| w.files.iter().cloned().collect());
+                    let now = files.into_iter().map(|f| {
                         let print = std::fs::metadata(&f).ok().map(|m| (m.len(), m.modified().ok()));
-                        if seen.insert(f.clone(), print).is_some_and(|old| old != print) {
-                            changed(&f);
-                        }
+                        (f, print)
+                    });
+                    for f in super::poll_changes(&mut seen, now) {
+                        changed(&f);
                     }
                 }
             })
@@ -196,6 +201,26 @@ mod imp {
         DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(dir.to_path_buf());
         true
     }
+}
+
+/// A file's identity as the polling watcher compares it: length and
+/// modification time, or none when it is gone.
+type Print = Option<(u64, Option<std::time::SystemTime>)>;
+
+/// One poll: the files whose identity differs from the last poll's. A file
+/// seen for the first time counts as changed, once: a read held for it was
+/// made before the watcher had looked, and another process may have changed
+/// it in between. (The poller used to compare only files this process had
+/// itself changed, so a setting another process wrote, `tunlion set
+/// exit-node`, was never seen by the daemon on macOS.) Pure.
+fn poll_changes(seen: &mut HashMap<PathBuf, Print>, now: impl IntoIterator<Item = (PathBuf, Print)>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (f, print) in now {
+        if seen.insert(f.clone(), print) != Some(print) {
+            out.push(f);
+        }
+    }
+    out
 }
 
 fn start_watcher() -> bool {
@@ -236,5 +261,35 @@ mod tests {
         changed(&file);
         assert!(!trusted(&file, at), "this process's own write ends the trust at once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    /// The polling watcher (macOS, Windows) sees a change to any file a read
+    /// is held for, the first look included, never only the files this
+    /// process wrote.
+    #[test]
+    fn a_polled_file_changed_by_another_process_is_seen() {
+        let mut seen = HashMap::new();
+        let f = PathBuf::from("/cfg/config");
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let v1: Print = Some((10, Some(t)));
+        assert_eq!(poll_changes(&mut seen, [(f.clone(), v1)]), vec![f.clone()], "first look counts once");
+        assert!(poll_changes(&mut seen, [(f.clone(), v1)]).is_empty(), "nothing changed");
+        let v2: Print = Some((11, Some(t + std::time::Duration::from_secs(1))));
+        assert_eq!(poll_changes(&mut seen, [(f.clone(), v2)]), vec![f.clone()], "another process wrote it");
+        assert_eq!(poll_changes(&mut seen, [(f.clone(), None)]), vec![f.clone()], "removed");
+    }
+
+    /// A file read is a file the watcher compares, whether or not this
+    /// process ever changed it.
+    #[test]
+    fn a_read_file_is_polled() {
+        let f = std::env::temp_dir().join(format!("sw-poll-{}/config", std::process::id()));
+        watch(&f);
+        assert!(with(|w| w.files.contains(&f)));
     }
 }
