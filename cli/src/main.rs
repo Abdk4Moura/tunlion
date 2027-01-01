@@ -12,7 +12,7 @@
 //   tar c logs | tunlion send - --name logs.tar --code
 //   tunlion receive -y --dir ~/Drops       auto-accept into a directory
 //
-// Failure-mode ledger: ../docs/cli-resilience.md, every resilience behavior
+// Failure-mode ledger: ../docs/design/resilience-cli.md, every resilience behavior
 // in this file carries its ledger number (C1..C17 / F1..F4).
 
 #[cfg(test)]

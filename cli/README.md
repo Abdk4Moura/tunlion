@@ -227,7 +227,7 @@ speed slots in behind the same trait without touching transfer logic.
 Chunks are capped at 60 KiB payload + 4-byte stream-id header to stay under
 SCTP's 65535-byte default max message size (webrtc-rs enforces it strictly).
 
-Protocol reference: `../CONTRACT.md` and `../docs/resilience.md`.
+Protocol reference: `../CONTRACT.md` and `../docs/design/resilience-browser.md`.
 
 ## Failure modes & tests
 
