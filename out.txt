@@ -1,81 +1,47 @@
-tunlion: open-file limit 10240 kept (hard unlimited)
-  joining with a join key
-tunlion: ICE-CONFIG peer=5nZhycw0MfWqRZtsAIJe servers=3 urls=["stun:stun.l.google.com:19302", "turn:162.35.114.254:3478", "turns:turn.tunlion.autumated.com:443?transport=tcp", "turns:turn.tunlion.autumated.com:443", "turn:turn.cloudflare.com:3478?transport=udp", "turn:turn.cloudflare.com:3478?transport=tcp", "turns:turn.cloudflare.com:5349?transport=tcp", "turn:turn.cloudflare.com:443?transport=udp", "turn:turn.cloudflare.com:80?transport=tcp", "turns:turn.cloudflare.com:443?transport=tcp"]
-tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:63175
-tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:52933
-tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:54890
-tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:62682
-tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:57795
-tunlion: peer connection built peer=5nZhycw0MfWqRZtsAIJe
-  drop_link(5nZhycw0MfWqRZtsAIJe) ordered by crates/filament-peerloop/src/conn/builds.rs:1502:35
-tunlion: ice socket bound port=51261
-tunlion: ice socket bound port=55081
-tunlion: ice socket bound port=54949
-link opened (built): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=none route=webrtc gen=1 age=0s
-tunlion: ESTABLISH peer=5nZhycw0MfWqRZtsAIJe caller=crates/filament-peerloop/src/recv/join_authkey.rs:250:75 early=0 signals=0
-tunlion: ice socket bound port=51174
-tunlion: ice socket bound port=50146
-tunlion: ice socket bound port=56628
-tunlion: ice socket bound port=56068
-tunlion: ice socket bound port=54005
-tunlion: ice socket bound port=56235
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=55081
-tunlion: ice socket bound port=60353
-tunlion: ice socket bound port=59017
-tunlion: ice socket bound port=61379
-tunlion: ice socket bound port=63214
-tunlion: ice socket bound port=57595
-tunlion: ice socket bound port=56557
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=60353
-tunlion: ice socket bound port=59630
-tunlion: ice socket bound port=55836
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=59630
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=55836
-tunlion: relay candidate 104.30.145.129:46681 over udp
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=50146
-tunlion: ice socket freed port=57595
-tunlion: relay candidate 162.35.114.254:51330 over udp
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=54949
-tunlion: ice socket freed port=59017
-tunlion: ice socket freed port=56628
-tunlion: ice socket freed port=56235
-tunlion: ice socket freed port=51261
-tunlion: ice socket freed port=51174
-tunlion: relay candidate 104.30.144.24:21729 over udp
-tunlion: ice socket freed port=63214
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=54005
-tunlion: ice socket freed port=56068
-tunlion: ice socket freed port=61379
-tunlion: ice socket freed port=56557
-tunlion: ice socket bound port=56073
-tunlion: peer connection socket peer=5nZhycw0MfWqRZtsAIJe port=56073
-tunlion: link settled off the TURN bridges; closing their streams
-tunlion: peer connection freed peer=5nZhycw0MfWqRZtsAIJe
-tunlion: ice socket freed port=55081
-tunlion: ice socket freed port=60353
-tunlion: ice socket freed port=59630
-tunlion: ice socket freed port=55836
-tunlion: ice socket freed port=56073
-  ok joined as one of your own devices: mac-utun
-  ✓ daemon detached and serving (pid 7738, pidfile at /Users/runner/work/_temp/mac/config/up.pid) - output: /Users/runner/work/_temp/mac/config/daemon.log
-tunlion: ice socket freed port=54005
-tunlion: ice socket freed port=50146
-tunlion: ice socket freed port=54949
-tunlion: open-file limit 10240 kept (hard unlimited)
-  ✓ stopped (pid 7738)
-tunlion: open-file limit 10240 kept (hard unlimited)
-  The network helper gives this Mac a kernel overlay (every app reaches devices by name) while the daemon runs as you. Installing it runs, as root:
-    1. copy /Users/runner/work/tunlion/tunlion/target/debug/tunlion to /Library/PrivilegedHelperTools/autumated.tunlion.utun-helper (root:wheel, 0755) and sign it ad-hoc (codesign --sign -)
-    2. write /Library/LaunchDaemons/autumated.tunlion.utun-helper.plist and load it (launchctl bootstrap system)
-  It listens on /var/run/autumated.tunlion.utun-helper.sock for uid 501 only (any program you run can use it), serves one session at a time, creates the utun, sets its overlay addresses and the device-name settings, and routes only the overlay and private space (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) that no other interface already uses. Public prefixes need --allow-route <prefix> at install. It is installed with exit nodes allowed (--allow-exit): while this Mac uses an exit node its owner granted, the helper sends all internet traffic into the utun (0.0.0.0/1 and 128.0.0.0/1, and the IPv6 halves when the exit serves IPv6) and keeps the addresses the daemon itself needs on your gateway, until the session ends. It holds no keys. When the daemon stops, it removes the utun, its routes and the names. `tunlion uninstall` removes it.
-  The kernel overlay is machine-wide, as on every system: other local accounts' programs reach the mesh as this device while it is up, and a private range routed over the mesh stops going to the local gateway.
-  If this account is deleted, uninstall the helper first, or a new account given the same uid inherits it.
-  Command: sudo /Users/runner/work/tunlion/tunlion/target/debug/tunlion utun-helper install --owner-uid 501 --allow-exit
-network helper installed: /Library/PrivilegedHelperTools/autumated.tunlion.utun-helper, serving uid 501 on /var/run/autumated.tunlion.utun-helper.sock
-  ✓ network helper installed: the daemon gets a kernel overlay
-  ✓ installed as a user service (starts at login)
-✓ exit-node: granted → none (global)
-tunlion: open-file limit 10240 kept (hard unlimited)
-  ✓ daemon detached and serving (pid 8023, pidfile at /Users/runner/work/_temp/mac/config/up.pid) - output: /Users/runner/work/_temp/mac/config/daemon.log
-ok
-setup done; exit ip 20.80.254.222; mac ip 13.105.117.210
+✓ exit-node: none → ci-linux-owner (global)
+  applied to the running daemon
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.64.1       UGScg                 en0       
+127                127.0.0.1          UCS                   lo0       
+127.0.0.1          127.0.0.1          UH                    lo0       
+169.254            link#7             UCS                   en0      !
+192.168.64         link#7             UCS                   en0      !
+192.168.64.1/32    link#7             UCS                   en0      !
+192.168.64.1       a6:77:f3:10:ab:64  UHLWIir               en0   1189
+192.168.64.5/32    link#7             UCS                   en0      !
+192.168.64.5       22:2a:a5:f1:cf:73  UHLWI                 lo0       
+192.168.64.255     ff:ff:ff:ff:ff:ff  UHLWbI                en0      !
+198.18.0/15        utun4              USc                 utun4       
+198.18.209.48      198.18.209.48      UH                  utun4       
+224.0.0/4          link#7             UmCS                  en0      !
+224.0.0.251        1:0:5e:0:0:fb      UHmLWI                en0       
+239.255.84.76      1:0:5e:7f:54:4c    UHmLWI                en0       
+255.255.255.255/32 link#7             UCS                   en0      !
+{'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+13.105.117.210 (exit 20.80.254.222)
+2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:50608
+2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:62770
+2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:52432
+2027-01-01T16:55:46Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:60617
+2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:54702
+2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:57329
+2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:65215
+2027-01-01T16:55:46Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:55673
+2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:54204
+2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:60578
+2027-01-01T16:55:50Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:60710
+2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:53804
+2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:62104
+2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:52737
+2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:56388
+2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:60068
+2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:53582
+2027-01-01T16:55:50Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:62832
+2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:63595
+2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:53636
+2027-01-01T16:55:53Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:62962
+✓ exit-node: ci-linux-owner → none (global)
+  applied to the running daemon
