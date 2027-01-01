@@ -842,51 +842,49 @@ fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
 /// for a system tier this host no longer has ([`SystemTier::NotNeeded`]), so
 /// no second daemon keeps running under root's identity. On macOS that is the
 /// LaunchDaemon at [`LAUNCH_DAEMON_PLIST`], booted out and removed through the
-/// one privileged runner (sudo). Declined or failed: an error that says
-/// exactly what to run. Nothing to do elsewhere.
-pub(crate) fn retire_stale_system_service(caps: &crate::UiCapability) -> Result<()> {
+/// one privileged runner (sudo). Declined or failed (a non-interactive run
+/// without `--yes` included): said, with exactly what to run, and the caller
+/// goes on, so neither the install nor the rest of `uninstall` is lost over
+/// it. Nothing to do elsewhere.
+pub(crate) fn retire_stale_system_service(caps: &crate::UiCapability) {
     if ServiceHost::detect().system_tier() != SystemTier::NotNeeded {
-        return Ok(());
+        return;
     }
     #[cfg(target_os = "macos")]
-    return retire_launch_daemon(caps);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = caps;
-        Ok(())
+    if Path::new(LAUNCH_DAEMON_PLIST).exists() {
+        let target = format!("system/{LAUNCHD_LABEL}");
+        if retire_launch_daemon(caps, &target) {
+            crate::render::stale_system_service_removed();
+        } else {
+            crate::render::stale_system_service_left(&target, LAUNCH_DAEMON_PLIST);
+        }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = caps;
 }
 
+/// Boot out and delete the LaunchDaemon; true when it is gone.
 #[cfg(target_os = "macos")]
-fn retire_launch_daemon(caps: &crate::UiCapability) -> Result<()> {
-    if !Path::new(LAUNCH_DAEMON_PLIST).exists() {
-        return Ok(());
-    }
-    let target = format!("system/{LAUNCHD_LABEL}");
-    let by_hand = || anyhow::anyhow!(crate::render::stale_system_service_left(&target, LAUNCH_DAEMON_PLIST));
+fn retire_launch_daemon(caps: &crate::UiCapability, target: &str) -> bool {
     if unsafe { libc::geteuid() } == 0 {
-        crate::platform::launchd::unload(&target).map_err(|_| by_hand())?;
-        return std::fs::remove_file(LAUNCH_DAEMON_PLIST).map_err(|_| by_hand());
+        return crate::platform::launchd::unload(target).is_ok() && std::fs::remove_file(LAUNCH_DAEMON_PLIST).is_ok();
     }
-    crate::render::stale_system_service_removing(&target, LAUNCH_DAEMON_PLIST);
+    crate::render::stale_system_service_removing(target, LAUNCH_DAEMON_PLIST);
     if !super::utun_helper::agreed(caps, "remove the root system service") {
-        return Err(by_hand());
+        return false;
     }
     use std::ffi::OsStr;
+    let sudo = |argv: &[&str]| {
+        let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+        super::utun_helper::sudo_status(caps, &argv).ok()
+    };
     // bootout: 0 unloaded, 3 (no such process) or 113 (not found) was not
     // loaded, 36 teardown under way. Anything else (or sudo declined) stops.
-    let booted = super::utun_helper::sudo_status(caps, &[OsStr::new("/bin/launchctl"), OsStr::new("bootout"), OsStr::new(&target)])
-        .map_err(|_| by_hand())?;
-    if !matches!(booted.code(), Some(0 | 3 | 36 | 113)) {
-        return Err(by_hand());
+    let booted = sudo(&["/bin/launchctl", "bootout", target]);
+    if !matches!(booted.and_then(|s| s.code()), Some(0 | 3 | 36 | 113)) {
+        return false;
     }
-    let removed = super::utun_helper::sudo_status(caps, &[OsStr::new("/bin/rm"), OsStr::new("-f"), OsStr::new(LAUNCH_DAEMON_PLIST)])
-        .map_err(|_| by_hand())?;
-    if !removed.success() {
-        return Err(by_hand());
-    }
-    crate::render::stale_system_service_removed();
-    Ok(())
+    sudo(&["/bin/rm", "-f", LAUNCH_DAEMON_PLIST]).is_some_and(|s| s.success())
 }
 
 #[cfg(test)]

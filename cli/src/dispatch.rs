@@ -1221,7 +1221,7 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Uninstall => {
             crate::platform::ServiceHost::detect().uninstall();
-            crate::platform::retire_stale_system_service(&ui_caps)?;
+            crate::platform::retire_stale_system_service(&ui_caps);
             crate::platform::network_helper_remove(&ui_caps)?;
             // Device names: what outlives the daemon goes with the autostart.
             if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
