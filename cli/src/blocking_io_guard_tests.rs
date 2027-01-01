@@ -135,7 +135,7 @@ const UNMARKED_SYNC_IO: &[(&str, usize)] = &[
     ("crates/filament-peerloop/src/state_watch.rs", 1),
     ("crates/filament-peerloop/src/sync.rs", 4),
     ("crates/filament-transport/src/direct.rs", 1),
-    ("crates/filament-transport/src/lan.rs", 5),
+    ("crates/filament-transport/src/lan.rs", 4),
     ("crates/filament-transport/src/live.rs", 1),
     ("crates/filament-transport/src/net/resolve.rs", 2),
     ("crates/tunlion-core/src/access_rules.rs", 1),
