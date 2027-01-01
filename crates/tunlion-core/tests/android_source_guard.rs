@@ -36,7 +36,8 @@ const RULES: &[Rule] = &[
         allowed: &["Connect.kt", "DevicePage.kt", "AskMyPhone.kt", "Feedback.kt"],
     },
     Rule { needle: "chunked(4)", also: None, use_instead: "the key words the core gives (DeviceFacts), never formatted from a key here", allowed: &[] },
-    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint the adapter hands Core.suggest_device_name", allowed: &["NativeTunlionCore.kt"] },
+    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint PhoneName.hint hands Core.suggest_device_name", allowed: &["PhoneName.kt"] },
+    Rule { needle: "DEVICE_NAME", also: None, use_instead: "PhoneName.hint, the one choice of this phone's own word for itself", allowed: &["PhoneName.kt"] },
     Rule { needle: "devices.count {", also: None, use_instead: "Core.device_counts(), the one count behind \"N of M online\"", allowed: &[] },
     Rule { needle: "canAttemptSend", also: None, use_instead: "DeviceAccess.may_send from the core", allowed: &[] },
     Rule { needle: "isEffective(", also: None, use_instead: "DeviceAccess.may_send / may_shell from the core", allowed: &[] },
@@ -177,6 +178,23 @@ fn the_phone_makes_no_code_for_an_unattended_device() {
             for needle in ["CoreInviteKind.JOIN_KEY", "JoinCodeKind.JOIN_KEY", "CODE_LENGTHS", "untilMidnight"].into_iter().chain(lengths) {
                 assert!(!l.contains(needle), "{rel}: {}", l.trim());
             }
+        }
+    }
+}
+
+/// Every way this phone introduces itself (a code, a join key, an invitation)
+/// proposes a name through the adapter's one `proposedName`: the typed name,
+/// else the suggestion. A blank name left to the core becomes a key suffix
+/// (`device-557a`), which is what the owner saw on 2027-01-01.
+#[test]
+fn every_join_proposes_the_phones_name() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/app/src/main/java/com/tunlion/android/NativeTunlionCore.kt");
+    let source = tunlion_source_scan::read(&root);
+    for call in ["session.redeemJoinCode(", "session.joinWithKey(", "session.joinInvitation("] {
+        let lines: Vec<&str> = source.lines().filter(|l| !is_comment(l) && l.contains(call)).collect();
+        assert!(!lines.is_empty(), "{call} not found in NativeTunlionCore.kt");
+        for l in lines {
+            assert!(l.contains("proposedName("), "{call} must propose proposedName(name): {}", l.trim());
         }
     }
 }
