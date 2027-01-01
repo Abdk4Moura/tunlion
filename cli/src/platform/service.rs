@@ -851,40 +851,39 @@ pub(crate) fn retire_stale_system_service(caps: &crate::UiCapability) {
         return;
     }
     #[cfg(target_os = "macos")]
-    if Path::new(LAUNCH_DAEMON_PLIST).exists() {
+    {
         let target = format!("system/{LAUNCHD_LABEL}");
-        if retire_launch_daemon(caps, &target) {
-            crate::render::stale_system_service_removed();
-        } else {
-            crate::render::stale_system_service_left(&target, LAUNCH_DAEMON_PLIST);
+        match retire_launch_daemon_blocking(caps, &target) {
+            None => {}
+            Some(true) => crate::render::stale_system_service_removed(),
+            Some(false) => crate::render::stale_system_service_left(&target, LAUNCH_DAEMON_PLIST),
         }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = caps;
 }
 
-/// Boot out and delete the LaunchDaemon; true when it is gone.
+/// None when no LaunchDaemon is installed; otherwise whether it is gone.
+/// Blocking: file IO, and launchctl through `launchd::unload*` (under sudo
+/// when not root).
 #[cfg(target_os = "macos")]
-fn retire_launch_daemon(caps: &crate::UiCapability, target: &str) -> bool {
+fn retire_launch_daemon_blocking(caps: &crate::UiCapability, target: &str) -> Option<bool> {
+    if !Path::new(LAUNCH_DAEMON_PLIST).exists() {
+        return None;
+    }
     if unsafe { libc::geteuid() } == 0 {
-        return crate::platform::launchd::unload(target).is_ok() && std::fs::remove_file(LAUNCH_DAEMON_PLIST).is_ok();
+        return Some(crate::platform::launchd::unload(target).is_ok() && std::fs::remove_file(LAUNCH_DAEMON_PLIST).is_ok());
     }
     crate::render::stale_system_service_removing(target, LAUNCH_DAEMON_PLIST);
     if !super::utun_helper::agreed(caps, "remove the root system service") {
-        return false;
+        return Some(false);
+    }
+    if crate::platform::launchd::unload_elevated(target, super::utun_helper::sudo_prefix(caps)).is_err() {
+        return Some(false);
     }
     use std::ffi::OsStr;
-    let sudo = |argv: &[&str]| {
-        let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
-        super::utun_helper::sudo_status(caps, &argv).ok()
-    };
-    // bootout: 0 unloaded, 3 (no such process) or 113 (not found) was not
-    // loaded, 36 teardown under way. Anything else (or sudo declined) stops.
-    let booted = sudo(&["/bin/launchctl", "bootout", target]);
-    if !matches!(booted.and_then(|s| s.code()), Some(0 | 3 | 36 | 113)) {
-        return false;
-    }
-    sudo(&["/bin/rm", "-f", LAUNCH_DAEMON_PLIST]).is_some_and(|s| s.success())
+    let rm = [OsStr::new("/bin/rm"), OsStr::new("-f"), OsStr::new(LAUNCH_DAEMON_PLIST)];
+    Some(super::utun_helper::sudo_status(caps, &rm).is_ok_and(|s| s.success()))
 }
 
 #[cfg(test)]

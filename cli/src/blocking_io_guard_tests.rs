@@ -78,7 +78,7 @@ const UNMARKED_SYNC_IO: &[(&str, usize)] = &[
     ("cli/src/platform/locks.rs", 5),
     ("cli/src/platform/mod.rs", 17),
     ("cli/src/platform/process.rs", 6),
-    ("cli/src/platform/service.rs", 6),
+    ("cli/src/platform/service.rs", 5),
     ("cli/src/platform/touchid.rs", 1),
     ("cli/src/platform/utun_helper.rs", 6),
     ("cli/src/platform/win_pty.rs", 2),

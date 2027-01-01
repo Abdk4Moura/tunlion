@@ -323,11 +323,14 @@ fn sudo(caps: &UiCapability, args: &[&str]) -> Result<()> {
 /// terminal and with `-n` (never prompting) otherwise. Returns the exit
 /// status so a caller can tell which answers it accepts.
 pub(super) fn sudo_status(caps: &UiCapability, argv: &[&std::ffi::OsStr]) -> Result<std::process::ExitStatus> {
-    let mut c = crate::platform::command("/usr/bin/sudo");
-    if !caps.interactive {
-        c.arg("-n");
-    }
-    c.args(argv).status().context("exec sudo")
+    let (sudo, flags) = sudo_prefix(caps).split_first().expect("sudo");
+    crate::platform::command(sudo).args(flags).args(argv).status().context("exec sudo")
+}
+
+/// The command prefix [`sudo_status`] runs under, for a caller that runs its
+/// own command through it (`launchd::unload_elevated`).
+pub(super) fn sudo_prefix(caps: &UiCapability) -> &'static [&'static str] {
+    if caps.interactive { &["/usr/bin/sudo"] } else { &["/usr/bin/sudo", "-n"] }
 }
 
 /// Should this run go ahead? Asked at a terminal; `--yes` answers it; a
