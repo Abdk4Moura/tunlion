@@ -190,8 +190,10 @@ impl HostServices for CliHost {
     fn relay_banner(&self) -> String {
         crate::relay_banner()
     }
-    fn relay_cause_line(&self, peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
-        crate::render::relay_cause_line(peer, cause)
+    fn relay_cause_line(&self, address: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+        // The daemon hands the device's address; the sentence names it as a
+        // person knows it (`DeviceAddr::shown`).
+        crate::render::relay_cause_line(&crate::device_names::DeviceAddr::new(address), cause)
     }
     fn relay_forbidden(&self) -> bool {
         crate::relay_forbidden()

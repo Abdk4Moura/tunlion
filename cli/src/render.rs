@@ -296,7 +296,8 @@ mod wording {
         "⚠ on relay · still end-to-end encrypted"
     }
 
-    pub(super) fn relay_cause_line(peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+    pub(super) fn relay_cause_line(shown: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+        let peer = shown;
         let (ip, port) = (cause.addr.ip(), cause.addr.port());
         let heard = if cause.on_interface {
             format!("{peer} has a public address ({ip}) but did not answer direct connections on UDP {port}, so the link uses the relay.")
@@ -875,12 +876,12 @@ pub(crate) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option
     ui::say(&wording::ping_header(peer, suffix));
 }
 
-pub(crate) fn ping_relay_warn(peer: &str, cause: Option<&filament_peerloop::relay_cause::RelayCause>) {
+pub(crate) fn ping_relay_warn(peer: &crate::device_names::DeviceAddr, cause: Option<&filament_peerloop::relay_cause::RelayCause>) {
     match cause {
         None => ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, wording::ping_relay_warn()))),
         Some(c) => {
             ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, wording::ping_relay_warn_caused())));
-            ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, &wording::relay_cause_line(peer, c))));
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, &wording::relay_cause_line(&peer.shown(), c))));
         }
     }
 }
@@ -888,8 +889,8 @@ pub(crate) fn ping_relay_warn(peer: &str, cause: Option<&filament_peerloop::rela
 /// The one sentence that says why a link rides the relay although the other
 /// device has a public address (`filament_peerloop::relay_cause` decides
 /// when): the daemon's log line and `reach` both say it. Pure.
-pub(crate) fn relay_cause_line(peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
-    wording::relay_cause_line(peer, cause)
+pub(crate) fn relay_cause_line(peer: &crate::device_names::DeviceAddr, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+    wording::relay_cause_line(&peer.shown(), cause)
 }
 
 pub(crate) fn raw_out(s: &str) {
@@ -1152,14 +1153,14 @@ mod relay_cause_tests {
     #[test]
     fn the_relay_cause_names_the_port_to_open() {
         let fw = RelayCause { addr: "46.62.187.220:47822".parse().unwrap(), on_interface: true, port_fixed: true };
-        let line = super::relay_cause_line("build-1", &fw);
+        let line = super::relay_cause_line(&crate::device_names::DeviceAddr::new("build-1"), &fw);
         assert!(line.contains("build-1 has a public address (46.62.187.220)"), "{line}");
         assert!(line.contains("open UDP port 47822 in its firewall") && !line.contains("ufw"), "{line}");
         let nat = RelayCause { addr: "102.89.84.102:47822".parse().unwrap(), on_interface: false, port_fixed: true };
-        let line2 = super::relay_cause_line("mac", &nat);
+        let line2 = super::relay_cause_line(&crate::device_names::DeviceAddr::new("mac"), &nat);
         assert!(line2.contains("NAT or firewall in front of mac") && !line2.contains("ufw"), "{line2}");
         let random = RelayCause { addr: "46.62.187.220:39001".parse().unwrap(), on_interface: true, port_fixed: false };
-        let line3 = super::relay_cause_line("build-1", &random);
+        let line3 = super::relay_cause_line(&crate::device_names::DeviceAddr::new("build-1"), &random);
         assert!(!line3.contains("open UDP port") && line3.contains("not build-1's fixed direct port"), "{line3}");
         for l in [line, line2, line3] {
             assert!(!l.contains('\u{2014}') && !l.contains('\u{2013}'), "{l}");
