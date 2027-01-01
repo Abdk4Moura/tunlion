@@ -529,6 +529,11 @@ pub async fn expose_cmd(
         return print_list(ui_caps, list).await;
     }
     let port = port.unwrap();
+    if port == filament_peerloop::services_view::HTTP_PORT || port == filament_peerloop::services_view::TLS_PORT {
+        crate::bail_usage!(
+            "Port {port} on the mesh address is where names without a port arrive. Share the service on another port and open it by name:  tunlion expose 8080 --to 127.0.0.1:{port}"
+        );
+    }
     let existing = load().into_iter().find(|b| b.port == port);
     let target = match (&to, &existing) {
         (None, Some(b)) => b.target.clone(),
