@@ -59,14 +59,32 @@ pub(crate) struct Ceremony {
     /// signer does not ask again. False only where the screen has no question
     /// of its own and the signer's single prompt is the consent.
     consent_given: bool,
+    /// Queued because no unlock reached the owner, on a device that holds an
+    /// owner key: it is confirmed here, at this device's terminal
+    /// ([`confirm_here`]).
+    confirm_here: bool,
 }
+
+/// THE rule for where an owner action queued by an unattended run is
+/// confirmed: on this device, at its terminal (`tunlion pending confirm`),
+/// when this device holds an owner key that no unattended unlock can use (a
+/// file owner key: a Linux primary); on the owner's primary device
+/// otherwise. The window reads it from the CLI's answer and never decides it:
+/// on the primary itself it once said "Waiting for your primary device".
+/// Pure.
+pub(crate) fn confirm_here(unlock_reachable: bool, owner_key_here: bool) -> bool {
+    !unlock_reachable && owner_key_here
+}
+
+/// What `pending confirm` runs as, where [`confirm_here`] says it is done here.
+pub(crate) const CONFIRM_HERE_ARGV: [&str; 2] = ["pending", "confirm"];
 
 impl Ceremony {
     /// [`Ceremony::begin`] for `freeze`, `remove` and `rename`: an unattended --json
     /// run with no --yes and no named proof unlocks the owner key (phone,
     /// then Touch ID / Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
-        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
+        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true, confirm_here: false })
     }
 
     /// [`Ceremony::begin_owner_unlock`] with the unlock settled for `objects`:
@@ -81,7 +99,13 @@ impl Ceremony {
             return self;
         }
         let reachable = !objects.is_empty() && objects.iter().all(|o| crate::owner_proof::unattended_unlock_reachable(config_dir, ps, me, o));
-        self.queue_without_unlock(reachable)
+        let here = !reachable && confirm_here(reachable, crate::owner_proof::owner_key_here(config_dir, ps));
+        Ceremony { confirm_here: here, ..self.queue_without_unlock(reachable) }
+    }
+
+    /// Where this run's queued change is confirmed ([`confirm_here`]).
+    pub(crate) fn confirms_here(&self) -> bool {
+        self.confirm_here && self.mode == Mode::Queue
     }
 
     /// [`Ceremony::begin_owner_unlock`]'s run, queued instead where the
@@ -98,7 +122,7 @@ impl Ceremony {
     /// A run whose person already said yes to this exact change (a code join's
     /// "Add it?"): the consent step is over, the signer will not ask again.
     pub(crate) fn consented() -> Ceremony {
-        Ceremony { mode: Mode::Sign, consent_given: true }
+        Ceremony { mode: Mode::Sign, consent_given: true, confirm_here: false }
     }
 
     /// A person is at the prompt: names may be asked for, the screen is shown.
@@ -233,7 +257,7 @@ pub(crate) async fn confirm_queue(
     let mut ps = op::open_initialized_store(config_dir, verifier.clone())?;
     let way = confirm_way(interactive, yes, auth)?;
     let attended = way == ConfirmWay::Attended;
-    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended };
+    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended, confirm_here: false };
     if attended {
         ui::say(&format!("Pending changes ({}):", plan.items.len()));
         for line in op::pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
@@ -345,6 +369,17 @@ pub(crate) fn sign_after_program_yes(
 mod tests {
     use super::*;
 
+    /// A Linux primary (a file owner key, no OS prompt) confirms a queued
+    /// owner action itself, at its terminal; a device with no owner key
+    /// leaves it to the primary; a reachable unlock never queues at all.
+    #[test]
+    fn a_queued_owner_action_is_confirmed_where_the_owner_key_is() {
+        assert!(confirm_here(false, true), "the primary with a file owner key");
+        assert!(!confirm_here(false, false), "no owner key here: the primary confirms it");
+        assert!(!confirm_here(true, true), "an unlock reached the owner: nothing was queued");
+        assert_eq!(CONFIRM_HERE_ARGV, ["pending", "confirm"]);
+    }
+
     #[test]
     fn the_consent_prompt_shows_its_default() {
         assert_eq!(prompt_with_choice("  Remove b now?", false), "  Remove b now? [y/N]: ");
@@ -355,7 +390,7 @@ mod tests {
     /// in order.
     #[test]
     fn an_unattended_run_answers_the_defaults_and_asks_nothing() {
-        let c = Ceremony { mode: Mode::Queue, consent_given: true };
+        let c = Ceremony { mode: Mode::Queue, consent_given: true, confirm_here: false };
         let screen = Screen {
             entries: vec![
                 Entry::Say("Remove b".into()),

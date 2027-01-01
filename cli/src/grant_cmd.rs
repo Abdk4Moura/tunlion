@@ -1235,11 +1235,12 @@ pub(crate) async fn through_the_ceremony(
     // defaults to no: Enter alone does not route a device's traffic away.
     let rank2 = filament_peerloop::owner_plan::needs_rank2_signer(&objects);
     let c = Ceremony::begin_owner_unlock(json_out, yes, auth)?.reaching(&crate::settings::config_dir(), ps, &me, &objects);
+    let here = c.confirms_here();
     c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: !rank2 })?;
     match c.finish(ps, &objects, me, auth, json_out, !rank2).await? {
         Outcome::Challenged => Ok(None),
         Outcome::Queued { added, count, review } => {
-            report_queued(action, text, added, count, review, json_out)?;
+            report_queued(action, text, added, count, review, here, json_out)?;
             unreachable!("a queued report always returns the queued exit")
         }
         Outcome::Signed(signed) => Ok(Some(signed)),
@@ -1255,17 +1256,31 @@ fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool)
     Ok(())
 }
 
-fn report_queued(action: &str, text: &str, added: usize, count: usize, review: bool, json_out: bool) -> Result<()> {
+fn report_queued(action: &str, text: &str, added: usize, count: usize, review: bool, here: bool, json_out: bool) -> Result<()> {
     if json_out {
-        ui::json_out(&json!({
-            "ok": false, "error": owner_sign::queued_error(), "action": action, "summary": text, "queued": true,
-            "added": added, "pending": count, "needs_review": review,
-        }));
+        ui::json_out(&queued_json(action, text, added, count, review, here));
     } else {
         ui::say(&format!("{} {action}: {text}", ui::paint(ui::Tone::Ok, "ok")));
         ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
+        if here {
+            ui::say(&format!("  Confirm it here, where the owner key is:  tunlion {}", crate::owner_ceremony::CONFIRM_HERE_ARGV.join(" ")));
+        }
     }
     Err(owner_sign::queued_exit())
+}
+
+/// A queued change's `--json` answer. `here` ([`crate::owner_ceremony::confirm_here`]):
+/// this device confirms it, at its terminal, with `confirm_here`'s argv;
+/// absent, the owner's primary device does. Pure.
+fn queued_json(action: &str, text: &str, added: usize, count: usize, review: bool, here: bool) -> Value {
+    let mut v = json!({
+        "ok": false, "error": owner_sign::queued_error(), "action": action, "summary": text, "queued": true,
+        "added": added, "pending": count, "needs_review": review,
+    });
+    if here {
+        v["confirm_here"] = json!(crate::owner_ceremony::CONFIRM_HERE_ARGV);
+    }
+    v
 }
 
 use filament_peerloop::owner_plan::grant_state as row_state;
@@ -2346,6 +2361,16 @@ mod tests {
         let open_row = GrantRow { grant: open, ..row.clone() };
         assert!(extended_rule(&open_row, ps.store(), ps.local_state(), me, true, &[], 3600, now).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The queued answer says where it is confirmed: here (with the argv the
+    /// window runs in a terminal) only when the ceremony said so.
+    #[test]
+    fn a_queued_answer_names_where_it_is_confirmed() {
+        let here = queued_json("revoke", "s", 1, 1, false, true);
+        assert_eq!(here["queued"], true);
+        assert_eq!(here["confirm_here"], json!(["pending", "confirm"]));
+        assert!(queued_json("revoke", "s", 1, 1, false, false).get("confirm_here").is_none());
     }
 
     #[test]

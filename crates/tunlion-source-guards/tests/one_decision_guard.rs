@@ -404,3 +404,22 @@ fn every_owner_action_reaches_the_person() {
     let runners = calls(&pages, &["super::start_proof("]);
     assert!(!runners.is_empty(), "the pages' changes run through the window's owner proof run");
 }
+
+/// Where a queued owner action is confirmed is the CLI's one rule
+/// (`owner_ceremony::confirm_here`: on this device, at its terminal, when it
+/// holds an owner key no OS prompt can use), carried on the queued answer as
+/// `confirm_here`. The window never decides it: it reads that field, shows
+/// Approve in a terminal and runs the argv the CLI named. On the primary
+/// itself it once said "Waiting for your primary device".
+#[test]
+fn the_window_never_decides_where_an_owner_action_is_confirmed() {
+    let cli = shipped(&["cli/src"]);
+    let rule = calls(&cli, &["fn confirm_here("]);
+    assert_eq!(rule.len(), 1, "one rule for where a queued owner action is confirmed: {rule:?}");
+    assert!(rule[0].starts_with("cli/src/owner_ceremony.rs:"), "{rule:?}");
+    let clients = shipped(&["desktop/popover/src", "desktop/tray/src", "desktop/common/src"]);
+    let read = calls(&clients, &["grants::confirm_here("]);
+    assert!(read.iter().all(|h| h.starts_with("desktop/popover/src/access_ui.rs:")) && !read.is_empty(), "the pages read the CLI's confirm_here: {read:?}");
+    let decided = calls(&clients, &["\"pending\", \"confirm\"", "[\"pending\", \"confirm\"]", "\"pending\".into(), \"confirm\""]);
+    assert!(decided.is_empty(), "a client builds the confirm command itself instead of the CLI's confirm_here: {decided:?}");
+}
