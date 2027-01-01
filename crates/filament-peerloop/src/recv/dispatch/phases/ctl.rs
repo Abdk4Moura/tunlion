@@ -134,6 +134,10 @@ impl RecvLoop<'_> {
                     // The CLI wrote the config in its own process: the loop's
                     // facts are rebuilt (off the loop) before the key is
                     // applied and the request answered (`ReconfigureSynced`).
+                    // Its write is a change now, not when a watcher next
+                    // notices it (macOS polls once a second): the key is
+                    // applied from the file as written, never the one before.
+                    crate::state_watch::changed_all();
                     let facts = loop_facts.clone();
                     priority_lane.write("reconfigure sync", move || {
                         facts.refresh();
