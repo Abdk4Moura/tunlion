@@ -400,7 +400,7 @@ fn taken_names() -> Vec<String> {
         .collect();
     // Naming this device makes no key: a look at the names (the error edge
     // of a cancelled command runs this) never creates the device key.
-    taken.push(crate::display_name_of(crate::overlay::existing_pubkey_bytes().as_ref()));
+    taken.push(crate::display_name());
     taken
 }
 

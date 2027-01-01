@@ -6079,15 +6079,14 @@ fn a_request_is_judged_on_the_record_of_its_key_when_two_share_a_label() {
     assert!(crate::request_bar_in(&arr, "box", Some(&old), now).is_some(), "the old device is still revoked");
 }
 
-/// This device's name is the owner-signed one, and a store that does not
-/// answer never turns it into another name (review of fix/device-rename):
-/// the `name` setting is kept in step with the last signed name read, so
-/// the cheap read (`display_name`, no store opened) and `set name` both say
-/// the signed name, and with the store silent `set name NEW` changes nothing
-/// instead of writing a setting nobody else would see.
+/// This device's name is the owner-signed one, asked each time of its one
+/// owner (`device_name::this_device`), whatever the `name` setting or
+/// TUNLION_NAME propose; nothing copies it into the setting. With the store
+/// silent, `set name NEW` changes nothing rather than guess which write it is.
 #[test]
-fn this_devices_name_is_the_signed_one_and_a_silent_store_keeps_it() {
+fn this_devices_name_is_the_signed_one_asked_not_cached() {
     use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::device_name::SignedName;
     use ring::signature::KeyPair;
     use tunlion_objects::{CredKind, Credential, Object, Signed};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
@@ -6115,51 +6114,35 @@ fn this_devices_name_is_the_signed_one_and_a_silent_store_keeps_it() {
     // The 2027-01-01 state: the setting says one name, the owner signed another.
     crate::config_set("name", "mac").unwrap();
     let name = crate::settings::find("name").unwrap();
-    assert_eq!(crate::signed_name_read(&me), crate::SignedName::Named("macs-macbook-pro".into()));
-    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "a signed read keeps the setting in step");
+    assert_eq!(crate::own_signed_name(), SignedName::Named("macs-macbook-pro".into()));
     assert_eq!(crate::display_name(), "macs-macbook-pro");
     let (shown, origin) = crate::settings::resolve(name, None);
     assert_eq!((shown.as_str(), origin.label().as_str()), ("macs-macbook-pro", "owner-signed"));
+    assert_eq!(crate::config_get("name").as_deref(), Some("mac"), "the signed name is asked, never copied into the setting");
+    let shown_with_env = with_tunlion_name("from-env", crate::display_name);
+    assert_eq!(shown_with_env, "macs-macbook-pro", "TUNLION_NAME proposes; it never renames a device the owner named");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let unset = format!("{:#}", rt.block_on(crate::settings::run_unset("name", &[])).unwrap_err());
     assert!(unset.contains("nothing to reset"), "{unset}");
-    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"));
 
     // The store stops answering (here: its log cannot be read).
     let log = dir.join("access").join("objects.log");
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir(&log).unwrap();
-    assert_eq!(crate::signed_name_read(&me), crate::SignedName::NoAnswer);
-    assert_eq!(crate::display_name(), "macs-macbook-pro", "a silent store keeps the last signed name");
-    assert_eq!(crate::settings::resolve(name, None).0, "macs-macbook-pro");
+    assert_eq!(crate::own_signed_name(), SignedName::NoAnswer);
     let said = rt.block_on(crate::settings::set_own_name("other", true, false));
     let said = format!("{:#}", said.expect("a silent store is not an unnamed device").unwrap_err());
     assert!(said.contains(crate::settings::NAME_UNKNOWN_NOW), "{said}");
-    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "nothing was written");
-    // Nor does an unset or a reset drop the kept name unseen.
-    let unset = format!("{:#}", rt.block_on(crate::settings::run_unset("name", &[])).unwrap_err());
-    assert!(unset.contains(crate::settings::NAME_UNKNOWN_NOW), "{unset}");
-    rt.block_on(crate::settings::run_set(None, None, &[], false, true, false, false, false, true, false)).unwrap();
-    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "a reset kept the signed name");
-    // TUNLION_NAME stands in only before the owner names the device.
-    let previous = std::env::var_os("TUNLION_NAME");
-    unsafe { std::env::set_var("TUNLION_NAME", "from-env") };
-    let shown = crate::display_name();
-    match previous {
-        Some(v) => unsafe { std::env::set_var("TUNLION_NAME", v) },
-        None => unsafe { std::env::remove_var("TUNLION_NAME") },
-    }
-    assert_eq!(shown, "macs-macbook-pro", "the kept signed name wins over TUNLION_NAME");
-    assert_eq!(crate::config_get(crate::SIGNED_NAME_MARK).as_deref(), Some("macs-macbook-pro"), "the signed read marked the stored name");
+    assert_eq!(crate::config_get("name").as_deref(), Some("mac"), "nothing was written");
 }
 
-/// A device in a mesh that the owner has not named (Enrol with no name, as a
-/// key-joined device has none): its stored name is the person's own setting,
-/// so TUNLION_NAME stands in for it, as the `name` help says. A mark left by
-/// an earlier signed name is cleared by the next read that finds none.
+/// A device in a mesh that the owner has not named (its Enrol carries no
+/// name, as a key-joined device's has none): its name is its proposal, and
+/// TUNLION_NAME stands in for the setting, as the `name` help says.
 #[test]
 fn an_unnamed_mesh_device_takes_tunlion_name_over_its_setting() {
     use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::device_name::SignedName;
     use ring::signature::KeyPair;
     use tunlion_objects::{CredKind, Credential, Object, Signed};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
@@ -6186,16 +6169,19 @@ fn an_unnamed_mesh_device_takes_tunlion_name_over_its_setting() {
     }
     assert!(PersistentAccessStore::exists(&dir), "an active store, as a joined device has");
     crate::config_set("name", "box").unwrap();
-    crate::config_set(crate::SIGNED_NAME_MARK, "box").unwrap();
-    assert_eq!(crate::signed_name_read(&me), crate::SignedName::Unnamed);
-    assert_eq!(crate::config_get(crate::SIGNED_NAME_MARK), None, "the read that finds no signed name clears the mark");
+    assert_eq!(crate::own_signed_name(), SignedName::Unnamed);
+    assert_eq!(with_tunlion_name("from-env", crate::display_name), "from-env", "TUNLION_NAME stands in for an unnamed device's setting");
+    assert_eq!(crate::display_name(), "box");
+}
+
+/// Run `f` with TUNLION_NAME set to `value`, then put it back.
+fn with_tunlion_name<R>(value: &str, f: impl FnOnce() -> R) -> R {
     let previous = std::env::var_os("TUNLION_NAME");
-    unsafe { std::env::set_var("TUNLION_NAME", "from-env") };
-    let with_env = crate::display_name();
+    unsafe { std::env::set_var("TUNLION_NAME", value) };
+    let out = f();
     match previous {
         Some(v) => unsafe { std::env::set_var("TUNLION_NAME", v) },
         None => unsafe { std::env::remove_var("TUNLION_NAME") },
     }
-    assert_eq!(with_env, "from-env", "TUNLION_NAME stands in for an unnamed device's setting");
-    assert_eq!(crate::display_name(), "box");
+    out
 }

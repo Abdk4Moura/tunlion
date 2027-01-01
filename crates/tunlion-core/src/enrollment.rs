@@ -301,7 +301,7 @@ impl Core {
     /// A name the owner signed for this device wins over the local one, so
     /// the device goes by the one name every other device calls it.
     pub fn device_name(&self) -> Option<String> {
-        crate::devices::signed_name_of_self(&self.dir).or_else(|| DeviceStore::open(&self.dir).device_name())
+        Core::this_device(&self.dir).chosen()
     }
 
     /// A name this device can be served under, from `hint` (the platform's

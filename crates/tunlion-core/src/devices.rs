@@ -284,18 +284,6 @@ impl Core {
     }
 }
 
-/// The name the owner signed for this device, when there is one.
-pub(crate) fn signed_name_of_self(dir: &std::path::Path) -> Option<String> {
-    use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
-    if !PersistentAccessStore::has_files(dir) {
-        return None;
-    }
-    let ps = PersistentAccessStore::open_shared(dir).ok()?;
-    let me = crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
-        .and_then(|k| k.public_key_bytes().ok())?;
-    owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).get(&me).cloned()
-}
-
 /// Devices of one kind: how many, and how many are live now. `online` is None
 /// when presence is unknown (no engine answered): unknown, never zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]

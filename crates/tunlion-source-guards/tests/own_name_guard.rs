@@ -74,7 +74,7 @@ fn one_function_decides_this_devices_name() {
     let enrollment = production(&workspace_read("crates/tunlion-core/src/enrollment.rs"));
     assert!(body_of(&enrollment, "    pub fn device_name(", "    }").contains("this_device("), "Core::device_name asks this_device");
     let dispatch = production(&workspace_read("crates/filament-peerloop/src/recv/dispatch.rs"));
-    assert!(dispatch.contains("device_name::this_device("), "the daemon's own name asks this_device");
+    assert!(dispatch.contains("device_name::this_device_at("), "the daemon's own name asks this_device");
 }
 
 #[test]
