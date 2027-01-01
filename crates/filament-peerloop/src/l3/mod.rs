@@ -144,6 +144,7 @@ impl PumpLinks {
 pub mod exit_route;
 mod health;
 mod names_svc;
+pub mod service_door;
 pub mod resolve1;
 pub mod v4_owner;
 pub use crate::access_store::mesh_label_of;
@@ -611,6 +612,9 @@ pub struct L3 {
     capture: Arc<std::sync::OnceLock<Arc<NetstackTun>>>,
     /// The ports [`L3::capture_listen`] serves, one listener each.
     capture_ports: Mutex<Vec<u16>>,
+    /// Bumped whenever the access inputs are re-read: the services front
+    /// door re-decides its live connections on it.
+    access_changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// What `status` says is in use: the exit whose routes the system reports
@@ -969,6 +973,7 @@ impl L3 {
             v4_ledger,
             capture: Arc::new(std::sync::OnceLock::new()),
             capture_ports: Mutex::new(Vec::new()),
+            access_changed: tokio::sync::watch::channel(0).0,
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -1127,6 +1132,24 @@ impl L3 {
         {
             self.gate.refresh(host, ifaces, &overlay);
             apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
+        }
+        self.access_inputs_changed().await;
+    }
+
+    /// The access inputs were read again (a store change, here or by
+    /// gossip): live door connections re-decide, and a publish, rename or
+    /// stop rebuilds the names served now rather than at their next tick.
+    /// Every store-change path reaches it through [`L3::refresh_access`].
+    async fn access_inputs_changed(&self) {
+        self.access_changed.send_modify(|n| *n = n.wrapping_add(1));
+        let names = self.names_svc.clone();
+        if let Ok(true) = tokio::task::spawn_blocking({
+            let names = names.clone();
+            move || names.services_changed()
+        })
+        .await
+        {
+            names.rebuild_soon();
         }
     }
 
@@ -1296,6 +1319,40 @@ impl L3 {
         self.gate.device_at(addr)
     }
 
+    /// Open the named-services front door: serve overlay ports 80 and 443
+    /// ([`service_door`]), forwarding each named service to `target(port)`,
+    /// the port's `expose` binding (none: not shared here). Peers arrive
+    /// through the overlay capture. No socket is held on the host's own
+    /// overlay addresses: a web server of the host's binding the wildcard
+    /// 80/443 must always be able to start.
+    /// Returns why a port could not be served, per port.
+    pub async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>) -> Vec<(u16, String)> {
+        let Some(id) = self.identity.as_ref() else {
+            return vec![(service_door::HTTP_PORT, "this overlay has no identity".into())];
+        };
+        let names = self.names_svc.clone();
+        let gate = self.gate.clone();
+        let door = service_door::Door {
+            access: self.access.clone(),
+            zone: Arc::new(move || names.zone_for_peers(None)),
+            me: id.addr(),
+            device_at: Arc::new(move |a| gate.device_at(a).map(|(k, _)| k)),
+            target,
+            changed: self.access_changed.subscribe(),
+            held: service_door::Held::default(),
+        };
+        let mut failed = Vec::new();
+        for port in [service_door::HTTP_PORT, service_door::TLS_PORT] {
+            match self.capture_listen(port).await {
+                Ok(l) => {
+                    tokio::spawn(door.clone().serve(port, Box::new(l)));
+                }
+                Err(e) => failed.push((port, format!("{e:#}"))),
+            }
+        }
+        failed
+    }
+
     /// Listen on `port` on ONE overlay address of this device, in both modes:
     /// a kernel `TcpListener` bound to exactly that address, or a userspace
     /// listener that takes only SYNs to it. `expose` binds each address of
@@ -1349,7 +1406,6 @@ impl L3 {
     }
 
     async fn device_entry(&self, name: &str) -> Option<dns::Entry> {
-        let zone = self.names_svc.zone();
         let entries: Vec<dns::Entry> = self
             .names
             .lock()
@@ -1358,7 +1414,13 @@ impl L3 {
             .map(|(n, v6, v4)| dns::Entry { name: n.clone(), v6: *v6, v4: *v4 })
             .collect();
         let entries = self.names_svc.with_known(entries);
-        dns::Zone::new(zone.mesh(), entries, &Default::default()).with_local_name(zone.local_name()).resolve(name).cloned()
+        // A service name means the device that serves it.
+        let names = self.names_svc.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || names.zone_for_peers(Some(entries)).resolve(&name).cloned())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The names served right now (for status and the proxy).
@@ -2275,6 +2337,9 @@ impl MeshTunnel for L3 {
     }
     fn device_at(&self, addr: IpAddr) -> Option<([u8; 32], String)> {
         L3::device_at(self, addr)
+    }
+    async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>) -> Vec<(u16, String)> {
+        L3::start_service_door(self, target).await
     }
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String> {
         L3::bind_on(self, addr, port)
@@ -3309,6 +3374,7 @@ mod tests {
             upstream_dns: Vec::new(),
             capture: Arc::new(std::sync::OnceLock::new()),
             capture_ports: tokio::sync::Mutex::new(Vec::new()),
+            access_changed: tokio::sync::watch::channel(0).0,
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
                 None,
                 std::sync::Arc::new(super::HostAccess::default),
@@ -4281,7 +4347,7 @@ mod peerlink_tests {
             owner(Object::Mesh { window: 3600, until: None }),
             owner(Object::Enrol { device: me, until: None, name: None }),
             pair,
-            here(Object::Publish { service: "web".into(), port }),
+            here(Object::Publish { service: "web".into(), port, at: None }),
             here(Object::Grant(Grant { accounts: None,
                 intro: Some(pair_hash),
                 from: Grantee::Device(a),
@@ -4356,6 +4422,227 @@ mod peerlink_tests {
         assert!(!host_took.is_finished(), "the host's listener never saw it");
         host_took.abort();
     }
+
+    /// Named services end to end: B shares `web` with A and `admin` with
+    /// nobody. A resolves `web` to B by the one name rule, connects to port
+    /// 80 with no port given, and reaches B's service; `admin` is refused in
+    /// one sentence, and a name B does not share is answered, never hung.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_is_reached_by_name_with_the_port_implied() {
+        use ring::signature::KeyPair;
+        use tunlion_objects::{Object, PublicKey, Signed};
+        let a_id = identity();
+        let (b_id, b_kp) = identity_and_key();
+        let (a_addr, b_addr) = (a_id.addr(), b_id.addr());
+        let (a_key, b_key) = (a_id.pubkey(), b_id.pubkey());
+        assert_eq!(b_kp.public_key().as_ref(), &b_key[..]);
+        // One mesh: A and B both enrolled; B shares `web` with A.
+        let sign_b = |obj: tunlion_objects::Object| {
+            tunlion_objects::Signed::sign(obj, tunlion_objects::PublicKey::ed25519(b_key), |m| b_kp.sign(m).as_ref().to_vec()).encode()
+        };
+        let held_grant = sign_b(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+            accounts: None,
+            intro: None,
+            from: tunlion_objects::Grantee::Device(a_key),
+            verb: tunlion_objects::GrantVerb::Connect,
+            target: tunlion_objects::Target::Service(b_key, "held".into()),
+            until: None,
+        }));
+        let held_name = tunlion_objects::Signed::decode(&held_grant).unwrap().hash();
+        let brief_until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 40;
+        let store = {
+            use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Store, Target};
+            use tunlion_owner_proof::phrase::RecoveryPhrase;
+            let v = tunlion_owner_proof::OwnerVerifier::tunlion();
+            let phrase = RecoveryPhrase::generate().unwrap();
+            let sk = phrase.signing_key();
+            let mut store = Store::new(owner_fingerprint(&sk.public_key()));
+            let owner = |obj: Object| Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode();
+            let here = |obj: Object| Signed::sign(obj, PublicKey::ed25519(b_key), |m| b_kp.sign(m).as_ref().to_vec()).encode();
+            let cred = Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None };
+            for o in [
+                owner(Object::Genesis { cred }),
+                owner(Object::Mesh { window: 3600, until: None }),
+                owner(Object::Enrol { device: b_key, until: None, name: Some("bob".into()) }),
+                owner(Object::Enrol { device: a_key, until: None, name: Some("alice".into()) }),
+                here(Object::Publish { service: "web".into(), port: 19120, at: Some(1) }),
+                here(Object::Publish { service: "admin".into(), port: 19121, at: Some(1) }),
+                // Granted for a few seconds only: a live connection ends then.
+                here(Object::Publish { service: "brief".into(), port: 19122, at: Some(1) }),
+                // Granted, but with no local half (no `expose` binding).
+                here(Object::Publish { service: "orphan".into(), port: 19123, at: Some(1) }),
+                // Granted until the grant's signer revokes it mid-stream.
+                here(Object::Publish { service: "held".into(), port: 19124, at: Some(1) }),
+                held_grant.clone(),
+                here(Object::Grant(Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(a_key),
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(b_key, "web".into()),
+                    until: None,
+                })),
+                here(Object::Grant(Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(a_key),
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(b_key, "brief".into()),
+                    until: Some(brief_until),
+                })),
+                here(Object::Grant(Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(a_key),
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(b_key, "orphan".into()),
+                    until: None,
+                })),
+            ] {
+                store.insert(&o, &v).unwrap();
+            }
+            store
+        };
+        // The store each side reads, swapped whole when a change lands (as
+        // the daemon's reader is).
+        let live = Arc::new(std::sync::Mutex::new(Arc::new(store)));
+        let store = live.lock().unwrap().clone();
+        let access = |me: [u8; 32], live: Arc<std::sync::Mutex<Arc<tunlion_objects::Store>>>| -> Arc<dyn Fn() -> HostAccess + Send + Sync> {
+            // The access inputs read the clock each time, as the daemon's do.
+            Arc::new(move || {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                HostAccess {
+                    self_key: Some(me),
+                    store: Some(live.lock().unwrap().clone()),
+                    local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
+                    now_utc: now,
+                }
+            })
+        };
+        let opts = |a| L3Options { access: a, ..L3Options::default() };
+        let a = L3::start_with(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace, opts(access(a_key, live.clone())))
+            .await
+            .unwrap();
+        let b = L3::start_with(&format!("{b_addr}/128"), 1280, Some(b_id), L3Mode::Userspace, opts(access(b_key, live.clone())))
+            .await
+            .unwrap();
+        let (ab, ba) = TestLink::pair();
+        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, Some(b_key), ab).await;
+        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, Some(a_key), ba).await;
+        a.note_link_verdicts(vec![("pid-b".into(), Liveness::Up { rtt_ms: 1 })]);
+        b.note_link_verdicts(vec![("pid-a".into(), Liveness::Up { rtt_ms: 1 })]);
+
+        // B's services, served on this host where `expose` would put them.
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_at = web.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = web.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+                });
+            }
+        });
+        // `brief`: a stream that stays open until the door ends it.
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_at = slow.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = slow.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\npart1").await;
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                });
+            }
+        });
+        let failed = b
+            .start_service_door(Arc::new(move |port| match port {
+                19120 => Some(web_at.to_string()),
+                19122 | 19124 => Some(slow_at.to_string()),
+                _ => None,
+            }))
+            .await;
+        assert!(failed.is_empty(), "the door serves 80 and 443: {failed:?}");
+        a.refresh_access().await;
+        b.refresh_access().await;
+        a.refresh_names().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while a.addr_of("web.bob").await.is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(a.addr_of("web.bob").await, Some(b_addr), "the service name means its device: {:?}", a.zone());
+
+        let ask = |host: String| {
+            let a = a.clone();
+            async move {
+                let mut c = tokio::time::timeout(std::time::Duration::from_secs(10), a.dial(b_addr, 80))
+                    .await
+                    .expect("dial completes")
+                    .expect("port 80 is reached");
+                c.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                tokio::time::timeout(std::time::Duration::from_secs(10), c.read_to_end(&mut reply))
+                    .await
+                    .expect("answered, never hung")
+                    .unwrap();
+                String::from_utf8_lossy(&reply).to_string()
+            }
+        };
+        let label = crate::access_store::mesh_label_of(&store).unwrap();
+        let got = ask(format!("web.{label}")).await;
+        assert!(got.starts_with("HTTP/1.1 200 OK") && got.ends_with("hello"), "{got}");
+        let got = ask("web".into()).await;
+        assert!(got.ends_with("hello"), "bare name: {got}");
+        let got = ask("admin".into()).await;
+        assert!(got.starts_with("HTTP/1.1 403") && got.ends_with("Admin refused: no grant allows it.\n"), "{got}");
+        let got = ask("plex".into()).await;
+        assert!(got.starts_with("HTTP/1.1 404") && got.ends_with("plex is not a service this device shares with you. You can use: brief, held, orphan, web.\n"), "{got}");
+        // A port with no local half is never forwarded (not 127.0.0.1:<port>).
+        let got = ask("orphan".into()).await;
+        assert!(got.starts_with("HTTP/1.1 502") && got.ends_with("orphan is not shared here.\n"), "{got}");
+        // A live connection under a grant that ends is ended at that end.
+        let mut c = a.dial(b_addr, 80).await.expect("port 80 is reached");
+        c.write_all(b"GET / HTTP/1.1\r\nHost: brief\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !String::from_utf8_lossy(&got).contains("part1") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(10), c.read(&mut chunk)).await.expect("the stream started").unwrap();
+            assert!(n > 0, "the stream ended before its grant did");
+            got.extend_from_slice(&chunk[..n]);
+        }
+        let left = brief_until.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(left + 10), c.read_to_end(&mut rest))
+            .await
+            .expect("the door ended the stream when its grant ended")
+            .ok();
+        let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(after >= brief_until, "ended only at the grant's end ({after} < {brief_until})");
+            // A revoke by the grant's signer, applied as every store change is
+        // (`refresh_access`), ends a live connection: within 8 s.
+        let mut c = a.dial(b_addr, 80).await.expect("port 80 is reached");
+        c.write_all(b"GET / HTTP/1.1\r\nHost: held\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("part1") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(10), c.read(&mut chunk)).await.expect("the stream started").unwrap();
+            assert!(n > 0, "the stream ended before the revoke");
+            got.extend_from_slice(&chunk[..n]);
+        }
+        {
+            let v = tunlion_owner_proof::OwnerVerifier::tunlion();
+            let mut next = (**live.lock().unwrap()).clone();
+            next.insert(&sign_b(tunlion_objects::Object::Revoke { grant: held_name }), &v).unwrap();
+            *live.lock().unwrap() = Arc::new(next);
+        }
+        b.refresh_access().await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(8), c.read_to_end(&mut rest))
+            .await
+            .expect("a revoke applied with refresh_access ends the live door connection within 8 s")
+            .ok();
+}
 
     /// The acceptance path for a zero-privilege node: two userspace L3 endpoints
     /// (no TUN), a real smoltcp listener bound on B's overlay address, and a

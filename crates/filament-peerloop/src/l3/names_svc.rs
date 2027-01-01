@@ -512,6 +512,63 @@ impl NameService {
             .unwrap_or_default()
     }
 
+    /// This device's own entry (for its own services) and every live service
+    /// the store holds, as the engine decides them
+    /// (`access_gate::services_in`): the signed publishes are the one state.
+    fn services(&self, access: &HostAccess, now: u64) -> (Option<Entry>, Vec<dns::Svc>) {
+        let (Some(store), Some(me)) = (access.store.as_deref(), access.self_key.as_ref()) else {
+            return (None, Vec::new());
+        };
+        let svcs = crate::access_gate::services_in(store, &access.local, me, now)
+            .into_iter()
+            .map(|s| dns::Svc { name: s.name, device: filament_overlay::addr_from_pubkey(&s.device), port: s.port, bare: s.owners })
+            .collect();
+        let name = self.given_names().get(me).cloned().unwrap_or_default();
+        let own = Entry {
+            name,
+            v6: filament_overlay::addr_from_pubkey(me),
+            // Its own services answer with its v6 address: a v4 alias is
+            // the v4 holder's to name (l3::v4_owner), not this zone's.
+            v4: None,
+        };
+        (Some(own), svcs)
+    }
+
+    /// The names as a peer's request means them: the zone with no bare name
+    /// withheld (see [`Zone::without_shadows`]), and this device and the
+    /// services read from the store now, not at the last rebuild.
+    pub(crate) fn zone_for_peers(&self, entries: Option<Vec<Entry>>) -> Zone {
+        let access = (self.access)();
+        let now = now_secs();
+        let (own, services) = self.services(&access, now);
+        let label = access.store.as_deref().and_then(crate::access_store::mesh_label_of);
+        let alias = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
+        let entries = entries.unwrap_or_else(|| self.state.lock().map(|st| st.merged.clone()).unwrap_or_default());
+        Zone::new(label.as_deref(), entries, &BTreeSet::new())
+            .with_local_name(alias.as_deref())
+            .with_own(own)
+            .with_services(services)
+    }
+
+    /// The live services as the zone would serve them now, for a caller that
+    /// rebuilds only when they changed.
+    pub(crate) fn services_changed(self: &Arc<Self>) -> bool {
+        let access = (self.access)();
+        let (_, mut now) = self.services(&access, now_secs());
+        let zone = self.zone();
+        // The zone leaves out a service of a device it does not hold; compare
+        // only what it could hold.
+        for s in now.iter_mut() {
+            s.name = dns::canonical(&s.name);
+        }
+        now.retain(|s| dns::servable(&s.name) && zone.holds_device(&s.device));
+        now.sort();
+        now.dedup();
+        let mut had: Vec<dns::Svc> = zone.services().to_vec();
+        had.sort();
+        now != had
+    }
+
     /// The live entries with the remembered members merged in, as of the last
     /// rebuild (for `dial`, which must agree with what the OS resolves): the
     /// same signed labels the zone serves.
@@ -524,7 +581,7 @@ impl NameService {
         a_records(out, &st.v4)
     }
 
-    fn rebuild_soon(self: &Arc<Self>) -> bool {
+    pub(crate) fn rebuild_soon(self: &Arc<Self>) -> bool {
         // Record the request before claiming the slot: a task that has just
         // released `running` still checks `again` after dropping its latch,
         // so storing it after seeing `running == true` can be lost.
@@ -702,7 +759,11 @@ impl NameService {
             st.merged = merged.clone();
             merged
         };
-        let labels: BTreeSet<String> = entries.iter().map(|e| dns::canonical(&e.name)).collect();
+        let (own_entry, services) = self.services(&access, now);
+        // Every bare name the zone would serve is checked against the host:
+        // device names and service names alike.
+        let labels: BTreeSet<String> =
+            Zone::new(None, entries.clone(), &BTreeSet::new()).with_own(own_entry.clone()).with_services(services.clone()).bare_candidates();
         let stale: Vec<String> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             labels
@@ -750,7 +811,10 @@ impl NameService {
                 .cloned()
                 .collect()
         };
-        let zone = Zone::new(label.as_deref(), entries, &shadowed).with_local_name(alias.as_deref());
+        let zone = Zone::new(label.as_deref(), entries, &shadowed)
+            .with_local_name(alias.as_deref())
+            .with_own(own_entry)
+            .with_services(services);
         for (name, why) in zone.unserved() {
             self.log.debug(&format!("  names: '{name}' not served: {why}"));
         }

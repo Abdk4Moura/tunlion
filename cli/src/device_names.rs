@@ -1177,10 +1177,10 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
             Cmd::Sync { local, dest: resolve_prefixed(&dest, &known(), false)?, delete, dry_run, json_lines }
         }
         Cmd::Addr { device, v4 } => Cmd::Addr { device: opt(device, &mut known)?, v4 },
-        Cmd::Expose { port, to, peer, list, off } => {
+        Cmd::Expose { port, name, to, peer, list, off } => {
             let (known, given) = (known(), given_names_here());
             let peer = peer.into_iter().map(|p| peer_as_key(&p, &known, &given)).collect::<Result<Vec<_>>>()?;
-            Cmd::Expose { port, to, peer, list, off }
+            Cmd::Expose { port, name, to, peer, list, off }
         }
         Cmd::Devices { action, json } => {
             let action = match action {

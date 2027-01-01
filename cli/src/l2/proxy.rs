@@ -348,8 +348,8 @@ async fn handle_socks(
         return Ok(());
     }
 
-    match mesh_peer_for(&host).await {
-        Some(peer) => {
+    match mesh_target(&host, dport).await {
+        Some((peer, dport)) => {
             serve_mesh_connect(sock, ProxyProto::Socks, &peer, dport, server, relay, cold).await
         }
         None => {
@@ -438,8 +438,8 @@ async fn handle_http(
             (host_port.to_string(), 80)
         };
 
-        match mesh_peer_for(&host).await {
-            Some(peer) => {
+        match mesh_target(&host, dport).await {
+            Some((peer, dport)) => {
                 serve_mesh_connect(sock, ProxyProto::Http, &peer, dport, server, relay, cold).await
             }
             None => {
@@ -689,6 +689,36 @@ pub(crate) fn bare_name_is_ours(resolved: &[std::net::IpAddr]) -> bool {
     })
 }
 
+/// Where a proxied `host:port` goes on the mesh: a named service's device
+/// and port (`http://jellyfin` reaches its shared port), else a device and
+/// the port asked. `None`: not ours, dial it directly.
+async fn mesh_target(host: &str, dport: u16) -> Option<(String, u16)> {
+    // The store and the device records are files: read off the runtime.
+    let h = host.to_string();
+    if let Ok(Some(at)) = tokio::task::spawn_blocking(move || crate::expose::service_target(&h, dport)).await {
+        // A name under none of our domains (`jellyfin`, `wiki.corp`) is ours
+        // only while it resolves nowhere else on this host: the rule the
+        // stub and `mesh_peer_for` apply, so a host that really has the name
+        // keeps it. Under a mesh domain it is ours.
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let under_ours = crate::l3::mesh_names().iter().any(|m| h.ends_with(&format!(".{m}")));
+        if under_ours || resolves_only_to_us(&h).await {
+            return Some(at);
+        }
+    }
+    mesh_peer_for(host).await.map(|peer| (peer, dport))
+}
+
+/// Does a bare name resolve, as the system sees it, only to the overlay (or
+/// not at all)? The shadow rule for a bare name the proxy is handed.
+async fn resolves_only_to_us(label: &str) -> bool {
+    let resolved: Vec<std::net::IpAddr> = match tokio::net::lookup_host((label, 0)).await {
+        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+        Err(_) => Vec::new(),
+    };
+    bare_name_is_ours(&resolved)
+}
+
 /// Which device a proxied host means, or `None` to dial it directly. A
 /// `<label>.<mesh name>` host is always a device name; a bare label is one only
 /// when it names a known device and resolves nowhere outside the overlay.
@@ -700,11 +730,7 @@ async fn mesh_peer_for(host: &str) -> Option<String> {
     if !mesh_peer_known(&label) && access_member_for(&label).is_none() {
         return None;
     }
-    let resolved: Vec<std::net::IpAddr> = match tokio::net::lookup_host((label.as_str(), 0)).await {
-        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-        Err(_) => Vec::new(),
-    };
-    bare_name_is_ours(&resolved).then_some(label)
+    resolves_only_to_us(&label).await.then_some(label)
 }
 
 /// True when `peer` names a paired device, by name or by the DNS spelling

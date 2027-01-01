@@ -627,7 +627,7 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             }
             let svc = a[2].as_str().unwrap();
             let port = model_service_port(signer_name, svc);
-            Object::Publish { service: svc.to_string(), port }
+            Object::Publish { service: svc.to_string(), port, at: None }
         }
         "grant" => Object::Grant(parse_grant(a)),
         "revoke" => {

@@ -13,6 +13,26 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+### Named services
+- `tunlion expose 8096` shares a port under a name it suggests (the
+  container's name, the page's title, the process, or the well-known port);
+  Enter accepts it. `tunlion expose 8096 jellyfin` names it, and gives a
+  shared port a new name; who may use it follows the rename.
+- Your devices open it as `http://jellyfin`, no port: the name resolves to
+  the device that shares it, and that device serves overlay ports 80 and
+  443 itself and passes the connection to the service the name asks for. A
+  device that may not use it gets one sentence saying why. Two devices
+  sharing one name: each stays reachable as `jellyfin.<device>`.
+- `tunlion expose` lists your services and what it found listening that you
+  could share; it never shares anything on its own. `status` lists the
+  services. The desktop app lists a device's services with Open, and on this
+  device's page shares, renames and stops them; the Android app lists a
+  device's services with Open.
+- `--off` stops a share everywhere: its name no longer resolves.
+- Only your own devices' services answer to a bare name; a paired
+  device's service answers only as `<service>.<its name>`.
+- The browser app does not reach named services.
+
 ## [0.9.10] - 2027-01-01
 
 ### Set every device up again

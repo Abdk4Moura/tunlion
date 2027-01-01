@@ -207,7 +207,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it:
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, requests, setup, owner, pending, join-key, join-keys, grant, grants, revoke,
+    /// devices, expose, skill, requests, setup, owner, pending, join-key, join-keys, grant, grants, revoke,
     /// never, freeze, unfreeze, remove, history and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
@@ -865,6 +865,9 @@ pub(crate) enum Cmd {
     Expose {
         /// Port to publish on the overlay. Omit together with --list or --off.
         port: Option<u16>,
+        /// The service's name: peers open it as http://<name>, no port. Omit
+        /// it to take the suggested one; give a new one to rename a share.
+        name: Option<String>,
         /// Local target: host:port, a bare port (127.0.0.1:PORT), or a bare host
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,

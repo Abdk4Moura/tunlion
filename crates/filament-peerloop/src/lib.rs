@@ -103,6 +103,8 @@ pub mod l2;
 /// Device names: the pure responder and its rules (used by the access store
 /// without the `l3` feature).
 pub mod dns;
+pub mod share_name;
+pub mod services_view;
 #[cfg(feature = "l3")]
 pub mod l3;
 pub mod lan_glue;

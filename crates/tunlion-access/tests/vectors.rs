@@ -244,7 +244,7 @@ fn object(v: &Value) -> Option<Object> {
         "publish" => {
             let (d, svc) = (st(&a[1]), st(&a[2]));
             let port = service_port(&d, &svc);
-            Object::Publish { device: d, service: svc, port, signer: signer(last) }
+            Object::Publish { device: d, service: svc, port, at: 0, signer: signer(last) }
         }
         "grant" => Object::Grant(grant(a)),
         "revoke" => {

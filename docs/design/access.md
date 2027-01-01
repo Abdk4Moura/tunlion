@@ -578,6 +578,31 @@ Connect with Ana's laptop
   title, Docker name); Enter accepts. Discovery lists "found 3 things you could
   share" but never shares on its own. Clashes become `jellyfin.home-nas`;
   grants follow renames.
+  - **Built (0.9.10+).** The share is a `Publish` signed by the device; a
+    rename or a stop is a `Revoke` of that publish by the same device (or
+    owner proof), so what a device serves is its live publishes
+    (`Engine::services`): the newest on a port or of a name holds. A rename
+    re-signs each grant on the new name. Share and rename are `tunlion
+    expose <port> [<name>]`; stop is `--off`.
+  - **Port implied: the front door.** A service name resolves to its
+    device's overlay address. That device serves overlay ports 80 and 443
+    itself, through the overlay capture in front of anything the host has on
+    them; the door reads the HTTP `Host` or the TLS server name, and forwards
+    to the service's local target when the peer may use its shared port (the
+    same question a connection to that port is asked: its grant, or a
+    shell). Otherwise it answers one sentence (HTTP) or closes (TLS); it
+    never holds a connection open without an answer, and a revoke, stop or
+    lockdown ends a live one. Non-HTTP services keep their port
+    (`postgres.home-nas:5432`). On the sharing device itself a name resolves
+    but the port is not implied: the door holds no socket on the host's own
+    addresses, so a web server of the host's can always bind 80/443. The
+    browser app does not reach services.
+  - **Names by trust.** A bare service name is served only for the owner's
+    own devices' services. Any other device's service answers only under
+    this device's own name for that device (`jellyfin.alice`), and a
+    service never makes a device name ambiguous. A device that is not the
+    owner's gets one neutral answer from the door for anything it may not
+    use. A connection ends when the grant it rests on ends.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied. Outsiders see their own petname for you: `jellyfin.alice`.
   - **Device names.** A device answers to its bare name (`ssh dvps`) and to
@@ -1009,9 +1034,9 @@ verify path.
 | `KeyRevoke` | owner proof | key ID |
 | `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view; ends only the device it names) | departed device's key, time (refused when ahead of the receiver's clock) |
 | `Pair` | the device | outside device key, until, introduced_by |
-| `Publish` | the device | service name, port |
+| `Publish` | the device | service name, port, time (a share made again after a stop is a new object) |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
-| `Revoke` | grant signer, target, or owner proof; for an allowance, the device it opens or owner proof | grant or allowance hash |
+| `Revoke` | grant signer, target, or owner proof; for an allowance, the device it opens or owner proof; for a publish, its device or owner proof | grant, allowance or publish hash |
 | `Never` | owner proof (remote, on only) | device, service |
 | `Exception` (an allowance) | owner proof of rank 2 or more | device, subject, verb, optional until |
 | `Batch` | owner proof | items (never credentials), digest |

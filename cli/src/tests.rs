@@ -5970,7 +5970,7 @@ fn expose_peer_is_a_key_from_input_on() {
     assert_eq!(peer_as_key("nobody", &known, &given).unwrap(), "nobody");
     // The dispatcher uses it, not the name-returning resolver.
     let src = tunlion_source_scan::source!("device_names.rs");
-    let arm = src.split("Cmd::Expose { port, to, peer, list, off } => {").nth(1).unwrap().split("Cmd::Devices").next().unwrap();
+    let arm = src.split("Cmd::Expose { port, name, to, peer, list, off } => {").nth(1).unwrap().split("Cmd::Devices").next().unwrap();
     assert!(arm.contains("peer_as_key") && !arm.contains("resolve_arg_in"), "expose --peer must resolve to a key once");
 }
 
