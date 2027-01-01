@@ -67,3 +67,15 @@ impl SshHost for CliSsh {
         crate::platform::connect_as(addr, drop_to)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The daemon's receive loop hands the ssh server this host: without it
+    /// the server never starts (a lost wiring is a silent "no ssh").
+    #[test]
+    fn the_daemon_serves_ssh_through_this_host() {
+        use filament_peerloop::recv::ports::RecvServers;
+        let _config = crate::tests::scratch_config_dir("ssh-host-wiring");
+        assert!(crate::recv_ports::CliRecv::default().ssh_host().is_some());
+    }
+}

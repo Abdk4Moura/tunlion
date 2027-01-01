@@ -611,6 +611,11 @@ impl RecvServers for CliRecv {
         self.start_expose(tunnel.clone()).await
     }
 
+    #[cfg(feature = "ssh-server")]
+    fn ssh_host(&self) -> Option<Arc<dyn filament_peerloop::ssh_server::SshHost>> {
+        Some(Arc::new(crate::ssh_host::CliSsh { exec: self.exec_process.clone() }))
+    }
+
     async fn reload_expose(&mut self) -> usize {
         #[cfg(feature = "mesh")]
         {
