@@ -1,6 +1,7 @@
 ✓ exit-node: none → ci-linux-owner (global)
   applied to the running daemon
-halves=0
+halves=0 at 100x2s
+Fri Jan  1 17:19:34 UTC 2027
    route to: 1.1.1.1
     gateway: 192.168.64.1
   interface: en0
@@ -13,3 +14,11 @@ bound=True connect_first=True -> answer 61 bytes src 192.168.64.5
 ✓ exit-node: ci-linux-owner → none (global)
   applied to the running daemon
 0
+2027-01-01T17:15:30Z link verdict Up -> Down (transport dead): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=52 age=14s
+2027-01-01T17:15:31Z link verdict Up -> Down (transport dead): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=46 age=164s
+2027-01-01T17:15:36Z   exit route withdrawn; traffic uses the ordinary path again
+2027-01-01T17:19:35Z   ✓ exit route active: internet traffic via ci-linux-owner
+2027-01-01T17:19:35Z   exit: 26 of 26 underlay socket(s) bound to interface 7
+2027-01-01T17:19:35Z link verdict Up -> Down (transport dead): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=58 age=90s
+2027-01-01T17:19:35Z link verdict Up -> Down (transport dead): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=55 age=229s
+2027-01-01T17:19:38Z   exit route withdrawn; traffic uses the ordinary path again
