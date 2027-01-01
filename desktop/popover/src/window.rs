@@ -139,10 +139,14 @@ pub struct State {
     now: u64,
     /// A poll's read is running: the next tick skips rather than pile up.
     loading: bool,
-    /// Reads are numbered when they start; one that ends after a newer one
-    /// was applied is dropped, so a slow poll never undoes a change.
+    /// Reads are numbered when they start. Each part of a read (the name,
+    /// the devices, the Fleet...) is applied unless a read that started
+    /// after it already answered that part: a slow poll never undoes a
+    /// change, and a read that ends after a newer one still gives what the
+    /// newer one did not ask for (the first read's name and Fleet, when a
+    /// focus read overtook it, left the window nameless for good).
     issued: u64,
-    applied: u64,
+    applied: Applied,
     /// The last devices read failed: (why, when the shown data was read).
     read_failed: Option<String>,
     read_at: u64,
@@ -188,10 +192,21 @@ pub struct State {
 struct CodeJob {
     child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _stdin: Option<std::process::ChildStdin>,
+    /// Held for the command's life; the person's answer to its question
+    /// goes down it (`wm::answer_line`).
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl CodeJob {
+    /// Tell the command the person's answer to "is this one of your
+    /// devices?". A command already gone hears nothing and signs nothing.
+    fn answer(&mut self, yes: bool) {
+        use std::io::Write;
+        if let Some(i) = self.stdin.as_mut() {
+            let _ = writeln!(i, "{}", wm::answer_line(yes)).and_then(|()| i.flush());
+        }
+    }
+
     fn stop(&self) {
         self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(c) = self.child.lock().unwrap().as_mut() {
@@ -210,6 +225,10 @@ impl Drop for CodeJob {
 /// What Make a code's reader thread hands the window.
 enum CodeMsg {
     Code(String),
+    /// The device that used the code asks to be one of yours.
+    Confirm(wm::OwnConfirm),
+    /// After the yes, the owner key is asked for on the phone: its number.
+    PhoneNumber(u8),
     End { exit: Option<i32>, result: Option<Value>, cancelled: bool },
 }
 
@@ -299,7 +318,7 @@ impl State {
             now,
             loading: false,
             issued: 0,
-            applied: 0,
+            applied: Applied::default(),
             read_failed: None,
             read_at: now,
             undo: None,
@@ -325,14 +344,22 @@ impl State {
         self.issued
     }
 
-    /// Whether the read numbered `generation` may be applied: not when a
-    /// read that started after it already was.
-    fn fresh(&mut self, generation: u64) -> bool {
-        if generation < self.applied {
+    /// Whether `part` of the read numbered `generation` may be applied:
+    /// not when a read that started after it already answered that part.
+    /// Yes marks the part answered by this read.
+    fn fresh(&mut self, part: Part, generation: u64) -> bool {
+        let newest = self.applied.of(part);
+        if generation < *newest {
             return false;
         }
-        self.applied = generation;
+        *newest = generation;
         true
+    }
+
+    /// No read that started after `generation` answered `part` (a failed
+    /// part says so only then). Marks nothing.
+    fn newest(&mut self, part: Part, generation: u64) -> bool {
+        generation >= *self.applied.of(part)
     }
 
     fn device(&self, name: &str) -> Option<&wm::Device> {
@@ -1121,6 +1148,50 @@ const GRANTS_MISSING_DEVICE: &str = "Ending and extending access from the window
 /// How a read of one verb ended: its answer, its refusal, or no answer.
 type Got = common::DaemonReply<Value>;
 
+/// The parts of a read, each applied on its own ([`State::fresh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Me,
+    Devices,
+    Requests,
+    Status,
+    Settings,
+    Fleet,
+    View,
+    Grants,
+    Access,
+}
+
+/// Per part, the number of the newest read that answered it.
+#[derive(Debug, Default)]
+struct Applied {
+    me: u64,
+    devices: u64,
+    requests: u64,
+    status: u64,
+    settings: u64,
+    fleet: u64,
+    view: u64,
+    grants: u64,
+    access: u64,
+}
+
+impl Applied {
+    fn of(&mut self, part: Part) -> &mut u64 {
+        match part {
+            Part::Me => &mut self.me,
+            Part::Devices => &mut self.devices,
+            Part::Requests => &mut self.requests,
+            Part::Status => &mut self.status,
+            Part::Settings => &mut self.settings,
+            Part::Fleet => &mut self.fleet,
+            Part::View => &mut self.view,
+            Part::Grants => &mut self.grants,
+            Part::Access => &mut self.access,
+        }
+    }
+}
+
 /// One read of what the window shows. The outer `Option`: the verb was
 /// not asked this time.
 struct Read {
@@ -1192,16 +1263,17 @@ fn read(w: Want) -> Read {
 
 fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     let mut s = st.borrow_mut();
-    if !s.fresh(generation) {
-        return;
-    }
     let first = s.report.is_none();
     let mut changed = false;
     s.now = common::now_secs();
-    if let Some(me) = r.me {
+    if let Some(me) = r.me.filter(|_| s.fresh(Part::Me, generation)) {
         s.me = me;
     }
     match r.devices {
+        // A failed read says so only when no newer read answered; an
+        // answer only when no newer read already gave one.
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) if !s.newest(Part::Devices, generation) => {}
+        common::DaemonReply::Answered(_) if !s.fresh(Part::Devices, generation) => {}
         common::DaemonReply::Answered(v) => {
             s.devices = wm::devices(&v);
             s.invitations = v.pointer("/data/invitations").cloned().unwrap_or(Value::Null);
@@ -1220,13 +1292,15 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     // A status that did not answer keeps the last one read; `read_failed`
     // (from the devices read) says tunlion is not answering.
     match r.status {
-        common::DaemonReply::Answered(v) => {
+        common::DaemonReply::Answered(v) if s.fresh(Part::Status, generation) => {
             s.running = wm::running(&v);
             s.status = v;
         }
-        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => {}
+        common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => {}
     }
     match r.requests {
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) if !s.newest(Part::Requests, generation) => {}
+        common::DaemonReply::Answered(_) if !s.fresh(Part::Requests, generation) => {}
         common::DaemonReply::Answered(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
@@ -1266,6 +1340,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     // Settings that did not answer keep the ones shown.
     if let Some(common::DaemonReply::Answered(v)) = r.settings.as_ref().map(Got::as_ref)
         && v.is_array()
+        && s.fresh(Part::Settings, generation)
     {
         s.settings = wm::settings(v);
     }
@@ -1281,10 +1356,8 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
         Some(common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_)) => Some(None),
         Some(common::DaemonReply::NoAnswer(_)) | None => None,
     };
-    if owner.is_some() {
+    if let Some(owner) = owner.filter(|_| s.fresh(Part::Fleet, generation)) {
         s.keys = answered(&r.keys);
-    }
-    if let Some(owner) = owner {
         let here = s.here.clone();
         s.fleet = wm::fleet(owner.as_ref(), answered(&r.pending).as_ref(), answered(&r.keys).as_ref(), &here);
         s.leave_fleet_page();
@@ -1292,13 +1365,23 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     // #964's view of one device: where the CLI has none (it refused, or
     // its answer has no lines), none is shown; no answer keeps the last.
     match r.view {
+        Some((_, common::DaemonReply::NoAnswer(_))) | None => {}
+        Some(_) if !s.fresh(Part::View, generation) => {}
         Some((n, common::DaemonReply::Answered(v))) if v.get("lines").is_some() => s.view = Some((n, v)),
         Some((_, common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_))) => s.view = None,
-        Some((_, common::DaemonReply::NoAnswer(_))) | None => {}
     }
     // The grants: a CLI with no `grants` refuses (or answers no list);
-    // one that did not answer says so where the buttons would be.
+    // one that did not answer says so where the buttons would be, unless a
+    // newer read answered.
     match r.grants {
+        None => {}
+        Some(common::DaemonReply::NoAnswer(n)) => {
+            if s.newest(Part::Grants, generation) {
+                s.grants = None;
+                s.grants_unread = Some(format!("This device's grants couldn't be read: {n}."));
+            }
+        }
+        Some(_) if !s.fresh(Part::Grants, generation) => {}
         Some(common::DaemonReply::Answered(v)) => {
             s.grants = common::grants::parse(&v);
             s.grants_unread = None;
@@ -1307,13 +1390,8 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             s.grants = None;
             s.grants_unread = None;
         }
-        Some(common::DaemonReply::NoAnswer(n)) => {
-            s.grants = None;
-            s.grants_unread = Some(format!("This device's grants couldn't be read: {n}."));
-        }
-        None => {}
     }
-    if let Some(reads) = r.access {
+    if let Some(reads) = r.access.filter(|_| s.fresh(Part::Access, generation)) {
         access_ui::apply(&mut s, reads);
     }
     // A read that moved a card holds presses briefly, so a click aimed at
@@ -1551,7 +1629,7 @@ const PATH_FORMS: [&str; 4] = ["make", "key", "sheet", "asks"];
 /// Is `sheet` one of Let someone in's page states (not a sheet over the
 /// window)?
 fn letin_state(sheet: &str) -> bool {
-    matches!(sheet, "make" | "making" | "mcode" | "mdone" | "key" | "keymaking" | "keyshow" | "sheet" | "asks")
+    matches!(sheet, "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "key" | "keymaking" | "keyshow" | "sheet" | "asks")
 }
 
 /// Open Let someone in on `path` (0 my own new device, 1 a join key, 2
@@ -1647,8 +1725,13 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
         let _ = child.wait();
         return done(2, "No code was made: no output from tunlion.".into());
     };
-    let stdin = child.stdin.take();
-    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), _stdin: stdin };
+    let mut stdin = child.stdin.take();
+    // A person is here: the command may ask them (its `confirm` event).
+    if let Some(i) = stdin.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(i, "{}", wm::PERSON_HERE).and_then(|()| i.flush());
+    }
+    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), stdin };
     let (slot, cancelled) = (job.child.clone(), job.cancelled.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1659,8 +1742,15 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
                 wm::CodeLine::Code(code) => {
                     let _ = tx.send(CodeMsg::Code(code));
                 }
+                wm::CodeLine::Confirm(q) => {
+                    let _ = tx.send(CodeMsg::Confirm(q));
+                }
                 wm::CodeLine::Result(v) => result = Some(v),
-                wm::CodeLine::Other => {}
+                wm::CodeLine::Other => {
+                    if let Some(asked) = bridge::owner_ask::asked_event(&line) {
+                        let _ = tx.send(CodeMsg::PhoneNumber(asked.number));
+                    }
+                }
             }
         }
         // Its output ended; wait for it to exit without taking it from the
@@ -1714,6 +1804,8 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
                 }
+                Ok(CodeMsg::Confirm(q)) => show_confirm(&ui, &q),
+                Ok(CodeMsg::PhoneNumber(n)) => ui.set_confirm_number(i32::from(n)),
                 Ok(CodeMsg::End { exit, result, cancelled }) => {
                     k.stop();
                     drop(c2.st.borrow_mut().code.take());
@@ -1743,6 +1835,32 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
         }
     });
     crate::keep(t);
+}
+
+/// "Is this one of your devices?": the CLI's question on the code's page,
+/// answered with Yes or No ([`answer_own`]).
+fn show_confirm(ui: &AppWindow, q: &wm::OwnConfirm) {
+    ui.set_confirm_ask(q.ask.as_str().into());
+    ui.set_confirm_name(q.name.as_str().into());
+    ui.set_confirm_key(q.key.as_str().into());
+    ui.set_confirm_compare(q.compare.as_str().into());
+    ui.set_confirm_number(0);
+    ui.set_confirm_yes(false);
+    ui.set_sheet("mconfirm".into());
+}
+
+/// The person's answer: to the command, once; then the owner key's proof
+/// (yes) or the pairing's end (no) shows while it finishes.
+fn answer_own(c: &Ctx, yes: bool) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    if ui.get_sheet() != "mconfirm" {
+        return;
+    }
+    if c.st.borrow_mut().code.as_mut().map(|j| j.answer(yes)).is_none() {
+        return;
+    }
+    ui.set_confirm_yes(yes);
+    ui.set_sheet("msign".into());
 }
 
 /// I have a code: `tunlion join CODE`, then a fresh read.
@@ -2981,6 +3099,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         let c = c.clone();
         // A code being made ends (the sheet then says "Code cancelled");
         // any other sheet just closes.
+        ui.on_confirm_own(move |yes| answer_own(&c, yes));
+    }
+    {
+        let c = c.clone();
         ui.on_cancel_code(move || {
             let running = c.st.borrow().code.as_ref().map(CodeJob::stop).is_some();
             if !running && let Some(ui) = c.ui.upgrade() {
@@ -3460,6 +3582,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/make", false),
     ("C/making", false),
     ("C/mcode", false),
+    ("C/mconfirm", false),
+    ("C/msign", false),
     ("C/mdone", false),
     ("C/cancelled", false),
     ("A/join", false),
@@ -3489,6 +3613,24 @@ pub const STATES: &[(&str, bool)] = &[
 /// A headless render of the window from this device's own tunlion, read
 /// now, on `route` (`this`, `device=NAME`, ...); `open` lists folds to show
 /// open (`off`, `temp`, `addrs`, `group`). Review only (`--live`).
+/// The integration tests' window as [`run`] starts it, wired and read
+/// nothing yet (the name not known), on This Mac.
+#[cfg(feature = "renders")]
+pub fn unread(ui: &AppWindow) -> Rc<RefCell<State>> {
+    let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
+    st.borrow_mut().sel = "this".into();
+    wire(ui, &st);
+    render(ui, &st.borrow());
+    st
+}
+
+/// Start one of the window's reads as the live window does: with the name
+/// (`me`) and the Fleet (`fleet`) or without, as a focus or a poll reads.
+#[cfg(feature = "renders")]
+pub fn start_read(ui: &AppWindow, st: &Rc<RefCell<State>>, me: bool, fleet: bool) {
+    Ctx { ui: ui.as_weak(), st: st.clone() }.load(me, false, fleet);
+}
+
 pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<State>>, String> {
     let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
     let (sel, _) = route(route_to);
@@ -3965,7 +4107,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         ui.set_code_qr(qr_image(&wm::code_link(&ui.get_sheet_code())));
     }
     let path = match key {
-        "letin" | "make" | "making" | "mcode" | "mdone" | "cancelled" => Some(0),
+        "letin" | "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "cancelled" => Some(0),
         "key" | "keynone" | "keymaking" | "keyshow" | "keyshown" | "keyopen" => Some(1),
         "sheet" | "shell" | "code" | "codedone" | "nothing" => Some(2),
         "asks" => Some(3),
@@ -4020,12 +4162,28 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         // My own new device (`add --for device --via code --json`), live:
         // the form, the CLI working, the code it printed, and how it ended.
-        "make" | "making" | "mcode" | "mdone" | "cancelled" => {
+        "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "cancelled" => {
             ui.set_make_name("phone".into());
             match key {
                 "make" => {}
                 "making" => ui.set_sheet("making".into()),
                 "mcode" => ui.set_sheet("mcode".into()),
+                // The device that used the code asks to be one of yours, in
+                // the CLI's words; then the owner key is asked for (here on
+                // the phone, with its number).
+                "mconfirm" | "msign" => {
+                    let q = serde_json::json!({"event": "confirm", "ask": "phone asks to be one of your devices.", "name": "phone",
+                        "key": "key 81eb 37bf 5045 2ec5",
+                        "compare": "Compare this name and key with the joining device's screen. Yes signs it in with your owner key; a code only proves someone typed it, not whose device it is."});
+                    if let wm::CodeLine::Confirm(q) = wm::code_line(&q.to_string()) {
+                        show_confirm(ui, &q);
+                    }
+                    if key == "msign" {
+                        ui.set_confirm_yes(true);
+                        ui.set_confirm_number(42);
+                        ui.set_sheet("msign".into());
+                    }
+                }
                 _ => {
                     let member = serde_json::json!({"ok": true, "verb": "add", "outcome": "member"});
                     let (tone, line) = if key == "mdone" { wm::code_end(Some(0), Some(&member), false, true, "phone") } else { wm::code_end(None, None, true, true, "phone") };
@@ -4071,14 +4229,17 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
+    fn a_read_that_ends_after_a_newer_one_gives_only_what_the_newer_did_not() {
         let mut s = State::new("me".into(), 0);
         let poll = s.begin();
         let after_change = s.begin();
-        assert!(s.fresh(after_change));
-        assert!(!s.fresh(poll), "the older poll would undo the change");
+        assert!(s.fresh(Part::Devices, after_change));
+        assert!(!s.fresh(Part::Devices, poll), "the older poll would undo the change");
+        // The newer read did not ask for the name: the older one still gives it.
+        assert!(s.fresh(Part::Me, poll));
+        assert!(!s.newest(Part::Devices, poll) && s.newest(Part::Fleet, poll));
         let (a, b) = (s.begin(), s.begin());
-        assert!(s.fresh(a) && s.fresh(b));
+        assert!(s.fresh(Part::Devices, a) && s.fresh(Part::Devices, b));
     }
 
     #[test]

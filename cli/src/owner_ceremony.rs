@@ -313,6 +313,25 @@ pub(crate) fn sign_blocking(
     }
 }
 
+/// Sign `object` after a person said yes to it in a program's window, not at
+/// a terminal (the desktop's "Add it?" for a code join): the owner-device key
+/// held here, as the terminal's confirmed yes signs; else the unattended
+/// owner unlock (the phone, then Touch ID, Windows Hello or the OS password).
+/// Never the phrase. The same signers, through the ceremony's one door.
+pub(crate) fn sign_after_program_yes(
+    config_dir: &std::path::Path,
+    ps: &PersistentAccessStore,
+    object: Object,
+    auth: &OwnerAuthArgs,
+    verifier: &tunlion_owner_proof::OwnerVerifier,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    if auth.owner_device {
+        return crate::owner_proof::sign_with_owner_auth_confirmed(config_dir, ps, object, auth, true, true, verifier);
+    }
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    crate::owner_proof::sign_with_owner_auth_unattended(config_dir, ps, me.as_ref(), object, true, verifier)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

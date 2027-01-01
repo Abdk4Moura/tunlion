@@ -632,9 +632,6 @@ pub(crate) fn unattended(
 /// The line kept for a run that has no next proof after the person chose one.
 const CHOSE_OTHER_LINE: &str = "You chose another way instead of your phone. Nothing was signed.";
 
-/// The one line a parent writes on stdin to say "not the phone, the next
-/// proof" (the desktop's "Use Touch ID instead").
-pub(crate) const CHOICE_LINE: &str = "next-proof";
 
 /// An unattended wait ended by its parent: the exit code to end with (130
 /// for SIGINT or a closed stdin, 143 for SIGTERM). The ask is withdrawn.
@@ -653,8 +650,6 @@ impl std::error::Error for Stopped {}
 /// watcher: the exit code to stop with.
 static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// Set by the stdin watcher when the parent writes [`CHOICE_LINE`].
-static CHOSE_OTHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An interrupt the `--json` handler caught: recorded here too, so a run
 /// between an accept and its claim sees it and publishes nothing.
@@ -701,26 +696,20 @@ impl SignalGuard {
 /// guard), and stdin closing when it is a pipe (the desktop holds it open
 /// while it waits; `</dev/null` is not a pipe and never stops the wait), on
 /// every OS. A line `next-proof` on that stdin is the person's own choice of the
-/// next proof over the phone ([`CHOICE_LINE`]).
+/// next proof over the phone (`program_stdin::NEXT_PROOF`).
 pub(crate) struct ParentWatch {
     _signals: SignalGuard,
 }
 
 impl ParentWatch {
+    /// The process's one stdin reader ([`crate::program_stdin`]) hears the
+    /// parent: started here when nothing started it yet (an `add` already
+    /// did), never a second one. Its end stops the wait (`note_interrupt`).
     pub(crate) fn start() -> ParentWatch {
         let signals = SignalGuard::install();
-        if crate::platform::stdin_is_held_pipe() {
-            std::thread::spawn(|| {
-                use std::io::BufRead;
-                for line in std::io::stdin().lock().lines() {
-                    match line {
-                        Ok(l) if l.trim() == CHOICE_LINE => CHOSE_OTHER.store(true, std::sync::atomic::Ordering::SeqCst),
-                        Ok(_) => {}
-                        Err(_) => break,
-                    }
-                }
-                let _ = STOP.compare_exchange(0, crate::exit_codes::INTERRUPTED, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
-            });
+        let stdin = crate::program_stdin::start();
+        if stdin.closed() {
+            note_interrupt(crate::exit_codes::INTERRUPTED);
         }
         ParentWatch { _signals: signals }
     }
@@ -731,7 +720,7 @@ impl ParentWatch {
 
     /// The parent chose the next proof over the phone (stdin line).
     pub(crate) fn chose_other(&self) -> bool {
-        CHOSE_OTHER.load(std::sync::atomic::Ordering::SeqCst)
+        crate::program_stdin::heard().next_proof()
     }
 }
 
@@ -1873,6 +1862,30 @@ mod tests {
         let stop = interactive(&core, &d.0, &payload(), &[Way::Chip, Way::Phrase], &mut ui, OK_VET, None).unwrap_err();
         assert_eq!(stop, Stop::Declined("Withdrawn. Nothing was signed.".to_string()));
         assert!(ui.pickers.is_empty(), "no other way after an outside withdraw");
+    }
+
+    /// The desktop's "Use Touch ID instead" reaches a phone proof through the
+    /// process's one stdin reader, the one `add` started for its question:
+    /// a `next-proof` line sent while the phone is asked withdraws the ask
+    /// and goes on to the next proof.
+    #[test]
+    fn a_next_proof_line_during_a_phone_proof_reaches_it_through_the_one_reader() {
+        let d = dir();
+        let core = phone(vec![vec![ev(1, "waiting")]]);
+        let (heard, feed) = crate::program_stdin::tests::fed();
+        feed.send(b"{\"person\":\"here\"}\n".to_vec()).unwrap();
+        crate::program_stdin::tests::until("the person", || heard.person_here());
+        let sleep = |_| {
+            if !heard.next_proof() {
+                feed.send(b"next-proof\n".to_vec()).unwrap();
+                crate::program_stdin::tests::until("next-proof", || heard.next_proof());
+            }
+        };
+        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), sleep, &|| None, &|| heard.next_proof(), OK_VET, &mut |_| {}, None).unwrap() else {
+            panic!("not next")
+        };
+        assert_eq!(e.to_string(), CHOSE_OTHER_LINE);
+        assert!(core.calls().contains(&"withdraw".to_string()), "the ask is withdrawn by this run");
     }
 
     /// The person's own choice of the next proof (the desktop's "Use Touch ID

@@ -52,6 +52,7 @@ mod lan_pair;
 mod lockdown_off;
 mod owner_ask_api;
 mod phone_ask;
+mod program_stdin;
 mod pair_code;
 mod subnet_forward;
 mod diag;
