@@ -57,8 +57,9 @@ def quote(a):
     return "'" + a.replace("'", "'\\''") + "'"
 
 
-def run(argv):
-    """Run, streaming stdout indented; return (exit, stderr lines)."""
+def run(argv, live_err=False):
+    """Run, streaming stdout indented (and stderr dimmed as it arrives with
+    live_err); return (exit, stderr lines)."""
     out(f"{DIM}  $ {' '.join(quote(a) for a in argv)}{RESET}")
     pause(0.4)
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -67,6 +68,8 @@ def run(argv):
     def pump_err():
         for line in p.stderr:
             err.append(line.rstrip("\n"))
+            if live_err:
+                out(f"{DIM}    {line.strip()}{RESET}")
     t = threading.Thread(target=pump_err, daemon=True)
     t.start()
     for line in p.stdout:
@@ -105,9 +108,7 @@ def step(s):
         say(f"No access to {s['on']}. Asking its owner for {s['ask']}; my command runs once approved.")
         argv = [TL, "exec", s["on"], "--request", "--for", s["ask"]] + base[3:] + ["--"] + s["argv"]
         event(f"ask {s['id']}")
-        code, err = run(argv)
-        for line in err:
-            out(f"{DIM}    {line.strip()}{RESET}")
+        code, err = run(argv, live_err=True)
         out(f"  {GREEN if code == 0 else RED}exit {code}{RESET}")
         event(f"end {s['id']} {code}")
         pause(0.8)
