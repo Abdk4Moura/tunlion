@@ -1142,6 +1142,12 @@ fn add_json_asks_the_program_and_signs_only_on_its_yes() {
             assert!(!row.as_ref().is_some_and(|r| r["tier"] == "FLEET"), "{answer:?} signed the joiner in: {row:?}\n{said}");
             assert!(cert.is_none(), "{answer:?}: the joiner stored a certificate: {cert:?}\n{said}");
         }
+        if answer == Some("no") {
+            // The person's no, said as theirs: never another owner's device.
+            let result = offered.stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v.get("event").is_none());
+            assert_eq!(result.as_ref().map(|r| r["outcome"].clone()), Some(Value::from("declined")), "{said}");
+            assert!(matches!(offered.outcome, ChildOutcome::ExitedSuccess(_)), "a no is not a failure: {said}");
+        }
         if answer.is_none() {
             assert!(matches!(offered.outcome, ChildOutcome::ExitedFailure(_)), "a program that went away ends the code: {said}");
         }

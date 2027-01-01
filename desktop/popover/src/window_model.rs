@@ -2218,7 +2218,7 @@ pub fn failure(said: &str) -> String {
 
 /// How Make a code ended, as (tone, line): 1 done, 2 not done, 3
 /// cancelled. `shown`: the code was on screen. The result line's `outcome`
-/// (`member`, `external`, `paired`, `browser`, `unconfirmed`) says what the pairing
+/// (`member`, `declined`, `external`, `paired`, `browser`, `unconfirmed`, worded by `let_in::code_outcome`) says what the pairing
 /// became; nothing is claimed that it does not say. The device or person is
 /// called by the result's `label`, the name the CLI saved it under (with no
 /// name typed, the name it gave itself), else by `name`. Pure.
@@ -2229,15 +2229,7 @@ pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, show
     if exit == Some(0) {
         let saved = result.and_then(|r| r["label"].as_str()).map(str::trim).filter(|l| !l.is_empty());
         let name = saved.or(Some(name.trim()).filter(|n| !n.is_empty())).unwrap_or("The other device");
-        let outcome = result.and_then(|r| r["outcome"].as_str());
-        return match outcome {
-            Some("member") => (1, format!("They used the code. {name} is one of your devices now.")),
-            Some("paired") => (1, format!("They used the code. {name} is paired with this device.")),
-            Some("browser") => (1, format!("A browser used the code. {name} is paired with this device, but a browser can't be one of your devices.")),
-            Some("external") => (2, format!("{name} is paired with this device, but it belongs to another owner, so it is not one of your devices.")),
-            Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If tunlion devices on {name} doesn't list your devices, make a code again.")),
-            _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
-        };
+        return tunlion_desktop_common::let_in::code_outcome(result.and_then(|r| r["outcome"].as_str()), name);
     }
     let why = result.and_then(tunlion_desktop_common::cli_error).unwrap_or_else(|| "tunlion stopped without saying why.".into());
     (2, if shown { format!("The code ended: {why}") } else { format!("No code was made: {why}") })

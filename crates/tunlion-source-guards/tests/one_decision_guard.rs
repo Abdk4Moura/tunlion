@@ -340,3 +340,17 @@ fn the_ask_guard_sees_a_can_ask_decided_in_place() {
     let ok = "    can_ask: ask_channel_here().can_ask(),\n";
     assert!(unchannelled_can_ask(&[("cli/src/x.rs".into(), ok.into())]).is_empty());
 }
+
+/// One reader of the stdin a program holds, per process:
+/// `cli/src/program_stdin.rs`. The pairing's question, its code withdrawal
+/// and the phone proof's `next-proof` all hear the parent through it; a
+/// second reader on that path would split the parent's lines between them.
+#[test]
+fn one_reader_hears_the_program_holding_stdin() {
+    let files = shipped(&["cli/src"]);
+    let readers = calls(&files, &["read_from(std::io::BufReader::new(std::io::stdin()))"]);
+    assert!(readers.len() == 1 && readers[0].starts_with("cli/src/program_stdin.rs:"), "{readers:?}");
+    let path = shipped(&["cli/src/pair_cmd.rs", "cli/src/phone_ask.rs", "cli/src/lockdown_off.rs", "cli/src/owner_ceremony.rs"]);
+    let own = calls(&path, &["std::io::stdin()", "io::stdin().lock()"]);
+    assert!(own.is_empty(), "a second stdin reader on the add and phone-proof path: {own:?}");
+}

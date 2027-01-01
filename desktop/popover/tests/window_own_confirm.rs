@@ -30,7 +30,7 @@ case "$1" in
     IFS= read -r answer; echo "$answer" >> "$d/stdin.log"
     case "$answer" in
       *'"yes"'*) echo '{"ok":true,"verb":"add","label":"pixel","outcome":"member"}' ;;
-      *) echo '{"ok":true,"verb":"add","label":"pixel","outcome":"paired"}' ;;
+      *) echo '{"ok":true,"verb":"add","label":"pixel","outcome":"declined"}' ;;
     esac
     exit 0 ;;
   devices) cat "$d/devices.json" ;;
@@ -126,12 +126,13 @@ fn the_person_here_answers_whether_the_device_is_theirs() {
     assert_eq!(ui.get_make_tone(), 1);
     assert_eq!(ui.get_make_line().as_str(), "They used the code. pixel is one of your devices now.");
 
-    // No: one no; the device stays paired, not one of yours.
+    // No: one no; said as the person's choice, the device paired, not yours.
     let ui = asked();
     find(&ui, "No: pixel is not one of my devices", AccessibleRole::Button).expect("the No button").mock_single_click(PointerEventButton::Left);
     until("the result", || ui.get_sheet() == "mdone");
     assert_eq!(said(&dir), [pop::window_model::PERSON_HERE, pop::window_model::answer_line(false)]);
-    assert_eq!(ui.get_make_line().as_str(), "They used the code. pixel is paired with this device.");
+    assert_eq!(ui.get_make_line().as_str(), tunlion_desktop_common::let_in::code_outcome(Some("declined"), "pixel").1);
+    assert!(!ui.get_make_line().contains("another owner"));
 
     // Escape on the question is its No.
     let ui = asked();

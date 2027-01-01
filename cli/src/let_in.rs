@@ -158,9 +158,36 @@ pub fn invite_plan(mask: i32, len: i32, here: &str) -> Plan {
     }
 }
 
+/// How a code pairing ended, from the `outcome` word of `add --json`'s
+/// result line, as (tone, sentence): tone 1 done, 2 not done, 3 the person
+/// here chose it. `name` is what the device is called. The one mapping from
+/// an outcome to its words: the desktop shows it, and the terminal says
+/// the person's own no in it. Pure.
+pub fn code_outcome(outcome: Option<&str>, name: &str) -> (i32, String) {
+    match outcome {
+        Some("member") => (1, format!("They used the code. {name} is one of your devices now.")),
+        Some("paired") => (1, format!("They used the code. {name} is paired with this device.")),
+        Some("declined") => (3, format!("You said {name} is not one of your devices, so nothing was signed. It is paired with this device: you can send each other files.")),
+        Some("browser") => (1, format!("A browser used the code. {name} is paired with this device, but a browser can't be one of your devices.")),
+        Some("external") => (2, format!("{name} is paired with this device, but it belongs to another owner, so it is not one of your devices.")),
+        Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If tunlion devices on {name} doesn't list your devices, make a code again.")),
+        _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The person's no is said as their choice, never as another owner's
+    /// device.
+    #[test]
+    fn a_no_is_said_as_the_persons_choice() {
+        let (tone, line) = code_outcome(Some("declined"), "pixel");
+        assert_eq!(tone, 3);
+        assert!(line.starts_with("You said pixel is not one of your devices") && !line.contains("another owner"), "{line}");
+        assert!(code_outcome(Some("external"), "pixel").1.contains("another owner"));
+    }
 
     #[test]
     fn the_length_picked_first_is_the_clis_default() {
