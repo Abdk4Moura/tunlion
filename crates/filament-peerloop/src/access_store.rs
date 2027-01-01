@@ -3327,31 +3327,31 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 /// answering for that key. A redemption is shown only with its key's record
 /// ([`insert_needs`], applied to every scope by [`visible_set_at`]), so the
 /// members of another group, and the owner's own keys, stay hidden.
-fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey, related: &BTreeSet<DeviceKey>) -> bool {
     match &s.object {
         // A key signed with the group it makes is shown as the key is.
-        Object::Batch { items } => items.iter().all(|i| key_record_visible(store, &i.object, peer)),
-        o => key_record_visible(store, o, peer),
+        Object::Batch { items } => items.iter().all(|i| key_record_visible(store, &i.object, peer, related)),
+        o => key_record_visible(store, o, peer, related),
     }
 }
 
 /// [`object_visible_to_key_joined`] for one object, alone or a batch item.
 /// A key member sees its own key, the keys of its groups, and each member
-/// the owner's grant relates it to ([`owner_grant_relates`]): the owner's
+/// a live owner-authorised grant relates it to (`related`, the engine's one
+/// answer [`Engine::grant_relates`], read by [`grant_related`]): the owner's
 /// grant between two devices is the owner's word that they deal with each
 /// other, whatever group admitted each (pairwise unconstrained; grants
 /// decide). Of a key's redemptions it sees those same members only, so a
 /// grant with one member of another group never shows the rest of it.
-fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey) -> bool {
+fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey, related: &BTreeSet<DeviceKey>) -> bool {
     match o {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, groups, .. } => {
-            key_of_peer(store, key_id, groups, peer)
-                || redeemers(store, key_id).iter().any(|d| owner_grant_relates(store, peer, d))
+            key_of_peer(store, key_id, groups, peer) || redeemers(store, key_id).iter().any(|d| related.contains(d))
         }
         Object::OwnedKey { key_id, .. } => redeemed_by(store, key_id, peer),
         Object::Redeem { key_id, device, .. } => {
-            key_of_peer(store, key_id, &auth_key_groups(store, key_id), peer) || owner_grant_relates(store, peer, device)
+            key_of_peer(store, key_id, &auth_key_groups(store, key_id), peer) || related.contains(device)
         }
         _ => true,
     }
@@ -3386,40 +3386,23 @@ fn redeemers(store: &Store, key_id: &KeyId) -> Vec<DeviceKey> {
         .collect()
 }
 
-/// Does a grant signed with one of the owner's credentials name `a` on one
-/// side and `b` on the other (a device, or a group it joined into; a service
-/// of a device on the target side)? The owner's word that the two deal with
-/// each other: each is shown the other's membership, so each can admit the
-/// other's link and its own grants decide what the other may do. `everyone`
-/// and patterns relate nobody by name. Pure.
-fn owner_grant_relates(store: &Store, a: &DeviceKey, b: &DeviceKey) -> bool {
-    if a == b {
-        return false;
-    }
-    let creds: BTreeSet<&PublicKey> = store
+/// The devices holding a redemption that a live owner-authorised grant
+/// relates `peer` to, by the engine's one answer ([`Engine::grant_relates`]:
+/// grants and accepted answers, revokes, ends, `CredRm` and ranks counted),
+/// judged as gossip judges the store ([`gossip_bridge`]) at `now`. Asked
+/// once per shown set. Pure.
+fn grant_related(store: &Store, peer: &DeviceKey, now: u64) -> BTreeSet<DeviceKey> {
+    let (b, eval_now) = gossip_bridge(store, now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, eval_now.min(i64::MAX as u64) as i64);
+    let me = device_id(peer);
+    store
         .iter()
         .filter_map(|(_, s)| match &s.object {
-            Object::Genesis { cred } | Object::CredAdd { cred } => Some(&cred.key),
+            Object::Redeem { device, .. } => Some(*device),
             _ => None,
         })
-        .collect();
-    let (ga, gb) = (key_joined_groups(store, a), key_joined_groups(store, b));
-    let who = |g: &Grantee, d: &DeviceKey, groups: &BTreeSet<tunlion_objects::GroupId>| match g {
-        Grantee::Device(x) => x == d,
-        Grantee::Group(n) => groups.contains(n),
-        _ => false,
-    };
-    let on = |t: &Target, d: &DeviceKey, groups: &BTreeSet<tunlion_objects::GroupId>| match t {
-        Target::Device(x) | Target::Service(x, _) => x == d,
-        Target::Group(n) => groups.contains(n),
-        _ => false,
-    };
-    let relates = |g: &Grant| (who(&g.from, a, &ga) && on(&g.target, b, &gb)) || (who(&g.from, b, &gb) && on(&g.target, a, &ga));
-    store.iter().filter(|(_, s)| creds.contains(&s.signer)).any(|(_, s)| match &s.object {
-        Object::Grant(g) => relates(g),
-        Object::Batch { items } => items.iter().any(|i| matches!(&i.object, Object::Grant(g) if relates(g))),
-        _ => false,
-    })
+        .filter(|d| engine.grant_relates(&me, &device_id(d)))
+        .collect()
 }
 
 /// Whether `peer` redeemed the key `key_id`. Pure.
@@ -3599,6 +3582,7 @@ fn object_visible_to_scope(
     s: &Signed,
     scope: GossipPeerScope,
     retained_history: Option<&BTreeSet<Hash>>,
+    related: &BTreeSet<DeviceKey>,
 ) -> bool {
     match scope {
         GossipPeerScope::OwnerEnrolled => match s.object.kind() {
@@ -3608,7 +3592,7 @@ fn object_visible_to_scope(
             Kind::OwnerAsk => false,
             _ => true,
         },
-        GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
+        GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer, related),
         GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
     }
 }
@@ -3682,9 +3666,13 @@ pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPe
             _ => {}
         }
     }
+    let related = match scope {
+        GossipPeerScope::KeyJoined(ref peer) => grant_related(store, peer, now),
+        _ => BTreeSet::new(),
+    };
     let mut shown: BTreeSet<Hash> = store
         .iter()
-        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
+        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref(), &related))
         .map(|(h, _)| *h)
         .collect();
     loop {
@@ -13827,12 +13815,12 @@ mod tests {
         for h in [&req_hash, &decline_hash, &withdraw_hash] {
             let s = ps.store().get(h).unwrap();
             assert!(
-                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None),
+                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None, &BTreeSet::new()),
                 "the asker sees {}",
                 hex::encode(h)
             );
             assert!(
-                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None),
+                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None, &BTreeSet::new()),
                 "no one else sees {}",
                 hex::encode(h)
             );
@@ -14086,7 +14074,7 @@ mod tests {
         let visible: Vec<Hash> = ps_asker
             .store()
             .iter()
-            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None))
+            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None, &BTreeSet::new()))
             .map(|(h, _)| *h)
             .collect();
         assert!(visible.contains(&withdraw_hash), "the withdraw is sent to the target");
