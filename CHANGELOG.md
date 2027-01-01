@@ -16,14 +16,19 @@ release build failed and nothing was published under it.
 - State this build cannot read (written by an older release, or damaged)
   is refused in one sentence that names the fix: `up` does not start and
   every command that reads this device's state (all but `down`, `reset`,
-  `update` and the ones that only print help or logs) says "the state on
+  `update`, `uninstall`, `backup` and the ones that only print help or
+  logs) says "the state on
   this device was written by an older release or is damaged, and this
   build cannot read it: run `tunlion down`, then `tunlion reset`, then
   `tunlion setup` (or `tunlion join <code>`)" and exits 9. `doctor` lists
   it with the state file problems. Before, a daemon ran on such state,
   closed links to devices nobody revoked as "device revoked", and told
-  those devices they were revoked.
-- A daemon whose access store stops reading while it runs still refuses
+  those devices they were revoked. A store another program holds locked is
+  busy, never unreadable.
+- `tunlion update` refuses a release that cannot read the state this build
+  reads, before it replaces anything, so the daemon it restarts does not
+  refuse to start.
+- A daemon that cannot read its access store while it runs still refuses
   every link, but no longer tells a peer it was revoked.
 - A link whose heartbeat answers while the channel sessions ride has
   carried nothing from its peer for 20 s is no longer Up: it is given up and

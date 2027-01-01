@@ -2381,17 +2381,21 @@ impl Conn {
     /// and name a fleet hello proved and claimed, when the cut is its verdict.
     pub fn cut_link(&mut self, pid: &str, hello: Option<(&[u8; 32], &str)>) {
         let access = self.access_cache.clone();
-        // A store this device cannot read cuts nobody: it refuses every link
-        // until it reads again (fail closed), but the peer is not told it was
-        // revoked and nothing here says so. Told, a device that was never
-        // revoked recorded the refusal and read "device revoked" (the owner's
-        // Mac on 0.9.9 state under 0.9.10, closing build-1 every few seconds).
+        // A store this device did not read just now (it was busy, or it
+        // failed) cuts nobody: every link is refused until it reads again
+        // (fail closed), but the peer is not told it was revoked, nothing is
+        // recorded against its key, and no local sender is told "revoked"
+        // (`cut_senders`): the link's end ends what rides it. Told, a device
+        // that was never revoked recorded the refusal and read "device
+        // revoked" (the owner's Mac on 0.9.9 state under 0.9.10, closing
+        // build-1 every few seconds). The line names no remedy: a busy store
+        // needs none, and state that is truly unreadable is refused with its
+        // remedy before the daemon starts (`access_store::state_refusal`).
         if access.cut_snapshot() == crate::access_store::CutSnapshot::FailClosed {
             let shown = self.links.get(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
             self.retire_link(pid, DropReason::Refused);
             self.log.say(&format!(
-                "closed the link to '{shown}': {}",
-                crate::access_store::UNREADABLE_STATE
+                "closed the link to '{shown}': this device could not read its access store just now, so it admits no device until it can"
             ));
             return;
         }

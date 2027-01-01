@@ -60,6 +60,10 @@ pub(super) fn state_check_exempt(cmd: &Cmd) -> bool {
             | Cmd::Skill { .. }
             | Cmd::Demo { .. }
             | Cmd::WinPtyRelay { .. }
+            // Taking the service away, and copying files off the device, are
+            // what a person does before `reset`: never blocked by the state.
+            | Cmd::Uninstall
+            | Cmd::Backup { .. }
             // The environment preflight is how a person finds a damaged state
             // file: it reports them (doctor.rs `state_problems`) instead of
             // refusing on the file it exists to diagnose. A device probe still
@@ -89,6 +93,7 @@ mod state_check_tests {
         assert!(state_check_exempt(&doctor(None)));
         assert!(!state_check_exempt(&doctor(Some("laptop"))), "a device probe must still be refused");
         assert!(state_check_exempt(&Cmd::Reset), "control: an exempt repair verb");
+        assert!(state_check_exempt(&Cmd::Uninstall), "uninstall is what a person runs before reset");
         let name = "devices.json";
         let d = std::env::temp_dir().join(format!("tunlion-probe-refused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
