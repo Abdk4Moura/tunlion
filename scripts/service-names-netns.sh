@@ -2,13 +2,15 @@
 # Named services between two real daemons, through the REAL systemd-resolved:
 # the owner's daemon on this host (as root, so it registers its names with
 # resolved) and a second device in a network namespace, paired over a local
-# signaling server. The second device shares a web server as `jellyfin` with
-# the owner's devices and another as `secret` with nobody else. Passes only
+# signaling server. The second device (someone else's, paired with the owner)
+# shares a web server as `jellyfin` with the owner and another as `secret`
+# with nobody else. Passes only
 # when, on the owner's host:
 #   - the bare service name resolves through the system resolver to the peer;
 #   - http://jellyfin/ with no port reaches the shared port (the peer's front
 #     door on overlay port 80), byte-exact;
-#   - http://secret/ is refused in one sentence (HTTP 403), never a hang;
+#   - `secret` does not resolve for the owner, and asked for by name at the
+#     peer's front door it is refused in one sentence (HTTP 403), never a hang;
 #   - a rename moves the name, and `--off` stops it resolving;
 #   - `tunlion status` lists the service by name.
 #
@@ -56,15 +58,15 @@ O set l3-mode kernel >>"$EV/run.log" 2>&1 || die "set l3-mode"
 for _ in $(seq 1 60); do ready O && break; sleep 2; done
 ready O || die "owner kernel L3 never became ready"
 
-# A member of the owner's mesh, holding its store: joined with a join key
-# (the owner's own device joins with a code and a yes on a screen).
-TOKEN=$(sudo cat "$WORK/phrase.txt" | O join-key create --group servers --expires 1d --phrase-file - --json 2>>"$EV/run.log" \
-  | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1]).get("token",""))')
-[ -n "$TOKEN" ] || die "join key"
+# The second device is someone else's, with a mesh of its own, paired with
+# the owner by a one-claim invitation: it shares with the owner by name, and
+# the owner sees only what is shared with it.
 P set server "$URL" >>"$EV/run.log" 2>&1 || die "peer set server"
+P setup --posture files --primary-device --name peer --phrase-out "$WORK/peer-phrase.txt" --yes >>"$EV/run.log" 2>&1 || die "peer setup"
+O add --for peer --expires 1h --out "$WORK/peer.key" --yes >>"$EV/run.log" 2>&1 || die "invitation"
+P join --invite-file "$WORK/peer.key" --name peer --yes >>"$EV/run.log" 2>&1 || die "peer join"
 P set l3-mode kernel >>"$EV/run.log" 2>&1 || die "peer l3-mode"
-( sudo ip netns exec $NS env TUNLION_CONFIG_DIR="$PEER_CFG" HOME="$WORK" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 \
-    TUNLION_JOIN_KEY="$TOKEN" "$BIN" up --name-as peer --dir "$WORK/peer-drop" >"$EV/peer-daemon.log" 2>&1 </dev/null & )
+( P up --dir "$WORK/peer-drop" >"$EV/peer-daemon.log" 2>&1 </dev/null & )
 for _ in $(seq 1 60); do ready P && break; sleep 2; done
 ready P || die "peer kernel L3 never became ready"
 PEER_V6=$(P addr --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
@@ -78,9 +80,11 @@ resolvectl status tunlion0 2>&1 | tee -a "$EV/run.log"
 mkdir -p "$WORK/www" && echo "hello from jellyfin" >"$WORK/www/index.html"
 sudo ip netns exec $NS bash -c "cd '$WORK/www' && nohup python3 -m http.server 18096 --bind 127.0.0.1 >'$WORK/web.log' 2>&1 &"
 sudo ip netns exec $NS bash -c "cd '$WORK/www' && nohup python3 -m http.server 18097 --bind 127.0.0.1 >'$WORK/web2.log' 2>&1 &"
-P expose 18096 jellyfin --peer mine 2>&1 | tee -a "$EV/run.log"
+key_of() { sudo python3 -c "import sys;print(open(sys.argv[1],'rb').read()[-32:].hex())" "$1/overlay.ed25519"; }
+OWNER_KEY=$(key_of "$OWN_CFG"); PEER_KEY=$(key_of "$PEER_CFG")
+P expose 18096 jellyfin --peer "$OWNER_KEY" 2>&1 | tee -a "$EV/run.log"
 # Shared with the peer itself only: the owner holds no grant on it.
-P expose 18097 secret --peer peer 2>&1 | tee -a "$EV/run.log"
+P expose 18097 secret --peer "$PEER_KEY" 2>&1 | tee -a "$EV/run.log"
 P expose --list 2>&1 | tee -a "$EV/run.log"
 
 resolve() { getent ahostsv6 "$1" | awk '{print $1}' | sort -u | tr '\n' ' '; }
@@ -93,9 +97,11 @@ t0=$(date +%s)
 body=$(curl -fsS --max-time 20 http://jellyfin/ 2>&1) || die "http://jellyfin/ with no port failed: $body"
 [ "$body" = "hello from jellyfin" ] || die "http://jellyfin/ answered '$body'"
 log "PASS: http://jellyfin/ reaches the peer's shared port with no port given ($(( $(date +%s) - t0 )) s)"
-for _ in $(seq 1 30); do [ -n "$(resolve secret)" ] && break; sleep 2; done
+# The owner is not told of `secret` (nothing shared with it names it), so it
+# asks the peer's front door for it by name directly.
+[ -z "$(resolve secret)" ] || die "the owner resolves secret, which was not shared with it"
 t0=$(date +%s)
-refused=$(curl -sS --max-time 20 -w ' [%{http_code}]' http://secret/ 2>&1)
+refused=$(curl -sS --max-time 20 -g -w ' [%{http_code}]' -H 'Host: secret' "http://[$PEER_V6]/" 2>&1)
 log "http://secret/ -> $refused ($(( $(date +%s) - t0 )) s)"
 case "$refused" in *"Secret refused: no grant allows it."*"[403]"*) ;; *) die "http://secret/ was not refused in one sentence: $refused";; esac
 log "PASS: a service not shared with this device is refused in one sentence"
