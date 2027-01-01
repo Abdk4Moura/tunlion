@@ -58,7 +58,7 @@ use self::direct::{
 };
 pub use self::direct::{
     BufferedOffer, DirectAdoption, DirectAuth, DirectAuthDomain, DirectGathered,
-    DirectGathering, DirectPending, DirectRaceState, HeldSignals, RetiredAttempt, StagedOffer,
+    DirectGathering, DirectPending, DirectRaceState, HeldSignals, RaceClaim, RetiredAttempt, StagedOffer,
 };
 use self::direct::{is_offer_data, supersedes_held};
 pub use self::stall::{

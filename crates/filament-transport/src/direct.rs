@@ -2696,7 +2696,7 @@ pub async fn race_connect_legs(
         // new selection rule.
         match inbound {
             Some(expect) => {
-                expect.expect_peer(&my_uid, &peer_uid, nonces.as_ref().map(|(m, p)| (m.as_str(), p.as_str())));
+                expect.expect_peer_if_unnamed(&my_uid, &peer_uid, nonces.as_ref().map(|(m, p)| (m.as_str(), p.as_str())));
                 futs.push(Box::pin(accept_listened(context, expect, endpoint.clone(), route, handshook.clone())));
             }
             None => {

@@ -923,17 +923,7 @@ async fn drive_over(
                     )));
                 }
                 if data["type"].as_str() == Some("transport-offer") {
-                    let cands: Vec<String> = data["addrs"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let srflx = data["srflx"].as_str().map(String::from);
-                    let public = data["server_public"].as_str().map(String::from);
-                    conn.note_offer(&from, &data);
+                    let (cands, srflx, public, ch) = conn.wire_offer(&from, &data);
                     if !conn.direct_pending.contains_key(&from) {
                         if let Some((name, secret)) = known_target.as_ref() {
                             conn.start_direct(&from, secret).await;
@@ -942,7 +932,6 @@ async fn drive_over(
                     if conn.direct_pending.contains_key(&from) {
                         conn.on_transport_offer(&from, cands, srflx, public);
                     } else {
-                        let ch = data["ch"].as_str().map(String::from);
                         conn.buffer_offer(&from, (cands, srflx, public, ch));
                     }
                     continue;

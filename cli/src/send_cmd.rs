@@ -2294,19 +2294,13 @@ pub(crate) async fn send_cmd(
                 // rung-1: a relayed transport-offer carries the peer's direct
                 // candidates, kick off the simultaneous-open + auth race.
                 if data["type"].as_str() == Some("transport-offer") {
-                    let cands: Vec<String> = data["addrs"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    // rung-2: optional server-reflexive candidate for hole-punch.
-                    let srflx = data["srflx"].as_str().map(String::from);
-                    // #237: the candidate the peer adopted on the server's say-so
-                    // alone (the one OUR race will dial and may have to name).
-                    let peer_server_public = data["server_public"].as_str().map(String::from);
+                    // The one reading of a wire offer (`Conn::wire_offer`): it
+                    // records the offer's nonce, which this end's race binds.
+                    // `srflx` is the optional server-reflexive candidate for
+                    // hole-punch (rung 2); `peer_server_public` (#237) the
+                    // candidate the peer adopted on the server's say-so alone
+                    // (the one OUR race will dial and may have to name).
+                    let (cands, srflx, peer_server_public, ch) = conn.wire_offer(&from, &data);
                     // P5 (GAP-6): a `probe:true` offer is a relay->direct UPGRADE
                     // probe from the other end. If we're serving this peer on relay
                     // and have no probe of our own yet, ARM one so the symmetric
@@ -2344,15 +2338,7 @@ pub(crate) async fn send_cmd(
                                 peer_server_public,
                             );
                         } else {
-                            conn.buffer_offer(
-                                &from,
-                                (
-                                    cands,
-                                    srflx,
-                                    peer_server_public,
-                                    data["ch"].as_str().map(String::from),
-                                ),
-                            );
+                            conn.buffer_offer(&from, (cands, srflx, peer_server_public, ch));
                         }
                     }
                     continue;
