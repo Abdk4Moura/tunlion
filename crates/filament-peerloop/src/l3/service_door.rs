@@ -504,26 +504,36 @@ impl Door {
         let mut changed = self.changed.clone();
         let mut lockdown = crate::access_gate::lockdown_generation();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let splice = tokio::io::copy_bidirectional(&mut stream, &mut up);
-        tokio::pin!(splice);
-        loop {
-            let ends = recheck_in(until, now_secs());
-            tokio::select! {
-                _ = &mut splice => return,
-                r = changed.changed() => if r.is_err() { return },
-                _ = tokio::time::sleep(ends.unwrap_or(Duration::MAX)), if ends.is_some() => {}
-                _ = tick.tick() => {
-                    // Lockdown is a local switch, not a store change.
-                    let now = crate::access_gate::lockdown_generation();
-                    if now == lockdown { continue }
-                    lockdown = now;
+        {
+            let splice = tokio::io::copy_bidirectional(&mut stream, &mut up);
+            tokio::pin!(splice);
+            loop {
+                let ends = recheck_in(until, now_secs());
+                tokio::select! {
+                    _ = &mut splice => return,
+                    r = changed.changed() => if r.is_err() { break },
+                    _ = tokio::time::sleep(ends.unwrap_or(Duration::MAX)), if ends.is_some() => {}
+                    _ = tick.tick() => {
+                        // Lockdown is a local switch, not a store change.
+                        let now = crate::access_gate::lockdown_generation();
+                        if now == lockdown { continue }
+                        lockdown = now;
+                    }
+                }
+                match self.still_serves(who, &service, svc_port) {
+                    // An end already past that still allows (the access
+                    // inputs' clock behind this one) is not waited on again
+                    // at once: the next change or tick re-decides.
+                    Some(v) => until = v.until.filter(|u| *u > now_secs()),
+                    None => break,
                 }
             }
-            match self.still_serves(who, &service, svc_port) {
-                Some(v) => until = v.until,
-                None => return,
-            }
         }
+        // Ended here: close both sides now, not whenever they are dropped
+        // (an overlay stream dropped without a close can stay open at the
+        // far end).
+        let _ = stream.shutdown().await;
+        let _ = up.shutdown().await;
     }
 
     /// Does this device still serve `service` on `port`, and may `caller`

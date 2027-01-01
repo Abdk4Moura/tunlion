@@ -4482,13 +4482,16 @@ mod peerlink_tests {
             store
         };
         let store = Arc::new(store);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let access = |me: [u8; 32], store: Arc<tunlion_objects::Store>| -> Arc<dyn Fn() -> HostAccess + Send + Sync> {
-            Arc::new(move || HostAccess {
-                self_key: Some(me),
-                store: Some(store.clone()),
-                local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
-                now_utc: now,
+            // The access inputs read the clock each time, as the daemon's do.
+            Arc::new(move || {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                HostAccess {
+                    self_key: Some(me),
+                    store: Some(store.clone()),
+                    local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
+                    now_utc: now,
+                }
             })
         };
         let opts = |a| L3Options { access: a, ..L3Options::default() };
