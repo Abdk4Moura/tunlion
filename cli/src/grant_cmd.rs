@@ -842,6 +842,27 @@ fn restored(
     (tunlion_objects::Signed::item_name(&Object::Grant(next.clone()), &tunlion_objects::PublicKey::ed25519(*me)) != row.name).then_some(next)
 }
 
+/// Was grant `name` revoked only by this device (as `grants end` revokes),
+/// never by owner proof? A grant the owner ended is not this device's to
+/// bring back. Pure.
+fn ended_here_only(store: &tunlion_objects::Store, name: &Hash, me: &DeviceKey) -> bool {
+    let here = tunlion_objects::PublicKey::ed25519(*me);
+    let mut any = false;
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Revoke { grant } if grant == name => {
+                if s.signer != here {
+                    return false;
+                }
+                any = true;
+            }
+            Object::Batch { items } if items.iter().any(|i| matches!(&i.object, Object::Revoke { grant } if grant == name)) => return false,
+            _ => {}
+        }
+    }
+    any
+}
+
 /// The words for what a set of grants lets a device do here, each once:
 /// "files, folders, shell, services".
 fn access_words<'a>(verbs: impl IntoIterator<Item = &'a GrantVerb>) -> String {
@@ -956,8 +977,8 @@ pub(crate) fn restore_change(
     let mut grants = vec![];
     for n in names {
         let row = find_grant(rows, n).map_err(|e| e.to_string())?;
-        if !row.revoked || own_grant_here(&row.grant, me) != Some(*device) {
-            return Err(format!("{} is not a grant of {name}'s that `grants end` ended", owner_sign::short(&row.name)));
+        if !row.revoked || own_grant_here(&row.grant, me) != Some(*device) || !ended_here_only(store, &row.name, me) {
+            return Err(format!("{} is not a grant of {name}'s that `grants end` ended here", owner_sign::short(&row.name)));
         }
         match restored(row, store, local, me, *device, queued, now) {
             Some(g) => grants.push(g),
@@ -1261,6 +1282,12 @@ fn row_json(r: &GrantRow, me: &DeviceKey, access: Option<AccessHere>) -> Value {
         "signed_by_this_device": r.signer.device_key().as_ref() == Some(me),
         "signer": filament_peerloop::access_store::cred_id(&r.signer),
         "verb": grant_verb_word(&r.grant.verb),
+        // When it ends as the engine applies it (its own end, capped by what
+        // it rests on), Unix seconds; null when nothing ends it.
+        "ends_at": r.ends_at,
+        // The device (key, hex) whose own grant here this is, whatever its
+        // state: a window says "ended" from it, not from a memory of its own.
+        "of_device": own_grant_here(&r.grant, me).map(hex::encode),
         // [`access_here`]: the device (its key, hex) whose own access here
         // this grant is, what it rests on, how it is ended and the end
         // Extend gives it; null when it is no one device's own access here.
@@ -1731,6 +1758,7 @@ mod tests {
             signer,
             signer_live: true,
             revoked: false,
+            ends_at: None,
             ended: false,
             subject_cut: false,
         }
@@ -2230,6 +2258,14 @@ mod tests {
         let back = restore_change(&rows(&ps), ps.store(), ps.local_state(), &me, &member, "laptop", &[hash_id(&owners.hash())], &[], now).unwrap();
         apply(&mut ps, back);
         assert!(decide(ps.store(), &me, ps.local_state(), &member, &folders, now).0, "Restore brought the owner's grant back");
+
+        // A grant the owner ended with proof is not this device's to bring
+        // back, even when it is that device's own grant here.
+        let by_owner = by_phrase(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(member), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(me), until: None }));
+        ps.insert_signed(&by_owner).unwrap();
+        ps.insert_signed(&by_phrase(Object::Revoke { grant: by_owner.hash() })).unwrap();
+        let e = restore_change(&rows(&ps), ps.store(), ps.local_state(), &me, &member, "laptop", &[hash_id(&by_owner.hash())], &[], now).unwrap_err();
+        assert!(e.contains("that `grants end` ended here"), "{e}");
 
         // One change: a refused object writes nothing, not the others.
         let before = ps.store().iter().count();

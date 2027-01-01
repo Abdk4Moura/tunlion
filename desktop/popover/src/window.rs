@@ -65,8 +65,6 @@ const UNREAD_ANSWER: &str = "tunlion made the change but its answer could not be
 /// with the grants it named.
 #[derive(Debug, Clone)]
 struct Undo {
-    /// The name the window addresses the device by.
-    device: String,
     /// Its key (hex): what `grants restore` takes.
     key: String,
     /// The grants `grants end` ended, as it named them.
@@ -151,9 +149,6 @@ pub struct State {
     read_failed: Option<String>,
     read_at: u64,
     undo: Option<Undo>,
-    /// When End now ended a device's access here, by device: its line says
-    /// "nothing · ended 14:35" until it holds something here again.
-    ended: HashMap<String, u64>,
     /// `grants --json` (#1002): None where the CLI has no such command,
     /// and End now, Extend and Undo are then not available.
     grants: Option<Vec<common::grants::Grant>>,
@@ -322,7 +317,6 @@ impl State {
             read_failed: None,
             read_at: now,
             undo: None,
-            ended: HashMap::new(),
             grants: None,
             grants_unread: None,
             grant_busy: false,
@@ -899,11 +893,13 @@ fn render_device(ui: &AppWindow, s: &State) {
             grant_line = 0;
         }
         lines.extend(p.iter().map(plain_row));
+        // "ended" is the CLI's: its rows of this device's own grants here
+        // (by key), never a memory of the window's own.
         if d.caps.is_empty()
-            && let Some(t) = s.ended.get(&d.name)
+            && let Some(when) = s.grants.as_deref().and_then(|all| common::grants::ended(all, &d.key))
             && let Some(l) = lines.first_mut()
         {
-            l.extra = format!("ended {}", wm::local(*t, "%H:%M")).into();
+            l.extra = when.map_or_else(|| "ended".to_string(), |t| format!("ended {}", wm::local(t, "%H:%M"))).into();
         }
         if person
             && let Some(dev) = their_device
@@ -1277,10 +1273,6 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
         common::DaemonReply::Answered(v) => {
             s.devices = wm::devices(&v);
             s.invitations = v.pointer("/data/invitations").cloned().unwrap_or(Value::Null);
-            // "ended HH:MM" lasts while the device holds nothing here: once
-            // it holds something again, a later end is not that one.
-            let holding: Vec<String> = s.devices.iter().filter(|d| !d.caps.is_empty()).map(|d| d.name.clone()).collect();
-            s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
             s.leave_gone_page();
@@ -2903,18 +2895,17 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         // by its key), one change; the window shows what it said, and offers
         // Undo only when the CLI said it can bring the grants back.
         ui.on_end_now(move || {
-            let (name, key, shown) = {
+            let (key, shown) = {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
-                (d.name.clone(), d.key.clone(), d.shown())
+                (d.key.clone(), d.shown())
             };
             c.access_action(common::grants::end_args(&key), move |c, r, answer| match (r, answer) {
                 (common::grants::Outcome::Signed, Some(a)) => {
                     let now = common::now_secs();
-                    c.st.borrow_mut().ended.insert(name.clone(), now);
                     match a.undo {
                         Some(grants) => {
-                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), key: key.clone(), grants, until: now + UNDO_SECS });
+                            c.st.borrow_mut().undo = Some(Undo { key: key.clone(), grants, until: now + UNDO_SECS });
                             c.toast(a.message, "Undo", false);
                             tick_undo(c);
                         }
@@ -3051,7 +3042,6 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             }
             c.access_action(common::grants::restore_args(&u.key, &u.grants), move |c, r, answer| match (r, answer) {
                 (common::grants::Outcome::Signed, Some(a)) => {
-                    c.st.borrow_mut().ended.remove(&u.device);
                     c.say(1, a.message);
                 }
                 (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
@@ -3816,7 +3806,18 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
     }
     // `grants --json` (#1002, on main): live and preview renders alike.
-    let grants = pv.get("grants").cloned();
+    let mut grants = pv.get("grants").cloned();
+    // After End now: the CLI's rows say that device's own grant here ended
+    // (the window keeps no "ended" of its own).
+    if matches!(key, "samend" | "ended") {
+        let who = if key == "ended" { "kim" } else { "sam" };
+        let dev = if who == "kim" { pv["kim"]["key"].clone() } else { devices.pointer("/data/devices").and_then(Value::as_array).and_then(|d| d.iter().find(|x| x["name"] == who)).map(|x| x["key"].clone()).unwrap_or(Value::Null) };
+        if let Some(rows) = grants.as_mut().and_then(|g| g["grants"].as_array_mut()) {
+            rows.retain(|r| r["access"]["device"] != dev);
+            rows.push(serde_json::json!({"name": "e0d0000000000000000000000000000000000000000000000000000000000000", "summary": format!("from {who} may send files on this device until now"),
+                "state": "ended", "counts": false, "verb": "files", "until": now, "ends_at": now, "of_device": dev, "access": null}));
+        }
+    }
     let generation = st.borrow_mut().begin();
     {
         let mut s = st.borrow_mut();
@@ -3851,9 +3852,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     {
         let mut s = st.borrow_mut();
         s.now = now;
-        if matches!(key, "samend" | "ended") {
-            s.ended.insert(if key == "ended" { "kim" } else { "sam" }.into(), now);
-        }
         if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
             s.devices = wm::devices(&devices);
             s.read_at = now - 33 * 60;

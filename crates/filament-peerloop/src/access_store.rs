@@ -2240,7 +2240,11 @@ pub struct GrantRow {
     pub signer_live: bool,
     /// A counting revoke names it.
     pub revoked: bool,
-    /// Its `until` has passed.
+    /// When it ends as the engine applies it (its own end, capped by the
+    /// pairing or enrolment a one-device grant rests on, and by the mesh);
+    /// None: nothing ends it.
+    pub ends_at: Option<u64>,
+    /// That end has passed.
     pub ended: bool,
     /// It names one device, and that device is cut (frozen or removed).
     pub subject_cut: bool,
@@ -2297,12 +2301,23 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                     AccessSigner::Device(d) => engine.device_ok(d),
                     AccessSigner::Credential(_) => engine.cred_ok(&sg),
                 };
-                convert_grant(store, &grant, sg, &creds).map(|g| (live, engine.is_revoked(&g)))
+                convert_grant(store, &grant, sg, &creds).map(|g| {
+                    // The end a decision applies, for a grant to one device
+                    // on one device; any other ends as it names.
+                    let applied = match (&grant.from, &grant.target) {
+                        (Grantee::Device(s), Target::Device(t) | Target::Service(t, _)) => {
+                            let end = engine.effective_grant_end(&g, &device_id(t), &device_id(s));
+                            (end != FOREVER).then(|| end.max(0) as u64)
+                        }
+                        _ => grant.until,
+                    };
+                    (live, engine.is_revoked(&g), applied)
+                })
             });
-            let (signer_live, revoked) = converted.unwrap_or((false, false));
-            let ended = grant.until.is_some_and(|u| u <= now);
+            let (signer_live, revoked, ends_at) = converted.unwrap_or((false, false, grant.until));
+            let ended = ends_at.is_some_and(|u| u <= now);
             let subject_cut = matches!(&grant.from, Grantee::Device(d) if !engine.device_ok(&device_id(d)));
-            GrantRow { name, grant, signer, signer_live, revoked, ended, subject_cut }
+            GrantRow { name, grant, signer, signer_live, revoked, ends_at, ended, subject_cut }
         })
         .collect()
 }
@@ -4972,19 +4987,9 @@ fn store_format_readable_blocking(dir: &Path) -> bool {
         _ => {}
     }
     let Ok(buf) = fs::read(dir.join(OBJECTS_LOG)) else { return true };
-    let mut pos = 0usize;
-    while buf.len() - pos >= 4 {
-        let len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        if len == 0 || len > MAX_OBJECT {
-            return false;
-        }
-        let Some(raw) = buf.get(pos + 4..pos + 4 + len) else { break };
-        if Signed::decode(raw).is_err() {
-            return false;
-        }
-        pos += 4 + len;
-    }
-    true
+    // A torn tail is cut off on open, so it is readable; corrupt bytes are not.
+    let (frames, _, tail) = scan_log(&buf);
+    !matches!(tail, LogTail::Corrupt(_)) && frames.into_iter().all(|r| Signed::decode(&buf[r]).is_ok())
 }
 
 /// Non-blocking snapshot of cut device keys published for event-loop reads.
@@ -6137,23 +6142,44 @@ impl PersistentAccessStore {
         self.insert_many_locked(raws)
     }
 
-    /// Insert every one of `signed`, or none: under one lock, each is first
-    /// inserted into a copy of the store, and a refused one writes nothing.
-    /// Ending or extending a device's access here (a new grant and its old
-    /// grant's revoke) is one change, never half of one.
+    /// Insert every one of `signed`, or none: ending or extending a device's
+    /// access here (a new grant and its old grant's revoke) is one change,
+    /// never half of one.
+    /// - In memory: under one lock, each is inserted into a copy of the store
+    ///   first; a refused one writes nothing.
+    /// - On disk: the new objects are appended as ONE group, in the given
+    ///   order, durable before this returns; a write torn by power loss is
+    ///   cut off whole on the next open ([`scan_log`]), never leaving the
+    ///   revoke without the grant that replaced it.
+    /// - The copy becomes the store only once the append succeeded: a failed
+    ///   write (a full disk) leaves memory as the disk is.
     pub fn insert_all_or_none(&mut self, signed: &[Signed]) -> Result<Vec<Hash>> {
-        let raws: Vec<Vec<u8>> = signed.iter().map(Signed::encode).collect();
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
         let mut probe = self.store.clone();
-        for raw in &raws {
-            probe.insert(raw, self.verifier.as_ref()).map_err(|r| anyhow!("object refused: {}", r.as_str()))?;
+        let mut new: Vec<(Hash, Vec<u8>)> = Vec::new();
+        for s in signed {
+            let raw = s.encode();
+            if let Inserted::New(h) = probe.insert(&raw, self.verifier.as_ref()).map_err(|r| anyhow!("object refused: {}", r.as_str()))? {
+                new.push((h, raw));
+            }
         }
-        let (inserted, refused) = self.insert_many_locked(&raws)?;
-        match refused.first() {
-            Some((_, r)) => Err(anyhow!("object refused: {}", r.as_str())),
-            None => Ok(inserted),
+        if new.is_empty() {
+            return Ok(Vec::new());
         }
+        let frames: Vec<&[u8]> = new.iter().map(|(_, raw)| raw.as_slice()).collect();
+        let written = append_object_group(&self.objects_path, &frames)?;
+        self.store = probe;
+        self.loaded_log_offset += written;
+        if self.loaded_log_ino.is_none() {
+            self.loaded_log_ino = file_ino(&self.objects_path);
+        }
+        self.cached_store = Arc::new(self.store.clone());
+        self.revision = self.revision.saturating_add(1);
+        let inserted: Vec<Hash> = new.into_iter().map(|(h, _)| h).collect();
+        self.note_redeem_sights(&inserted)?;
+        self.retire_pairings_of_new_enrols(&inserted)?;
+        Ok(inserted)
     }
 
     fn insert_many_locked(&mut self, raws: &[Vec<u8>]) -> Result<(Vec<Hash>, Vec<(usize, Refusal)>)> {
@@ -6898,6 +6924,80 @@ fn load_own_log<B: AsRef<[u8]>>(
     }
 }
 
+/// The length tag that opens a group of frames in the object log: objects
+/// written as one change (`insert_all_or_none`), all of them or none.
+/// `[GROUP_TAG][count][count frames][sha256 of those frames' bytes]`.
+const GROUP_TAG: u32 = u32::MAX;
+
+/// What a scan of the object log's bytes found after its last whole entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogTail {
+    /// Every byte belongs to a whole entry.
+    Clean,
+    /// A frame or group the write did not finish (power loss): from `end`
+    /// on, nothing counts, and a reopen cuts it off.
+    Torn,
+    /// Bytes that are no torn write: `why`.
+    Corrupt(String),
+}
+
+/// The object log's entries in `buf`: every frame of every whole entry, in
+/// order (a group's frames only when the whole group and its checksum are
+/// there), where the whole entries end, and what follows them. One reader of
+/// the format for the store, the format check and repair. Pure.
+fn scan_log(buf: &[u8]) -> (Vec<std::ops::Range<usize>>, usize, LogTail) {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    // One frame at `at`: its range and where the next entry starts.
+    let frame_at = |at: usize| -> Result<(std::ops::Range<usize>, usize), LogTail> {
+        let Some(head) = buf.get(at..at + 4) else { return Err(LogTail::Torn) };
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if len == 0 || len > MAX_OBJECT {
+            return Err(LogTail::Corrupt(format!("invalid frame length {len}")));
+        }
+        if buf.len() - (at + 4) < len {
+            return Err(LogTail::Torn);
+        }
+        Ok((at + 4..at + 4 + len, at + 4 + len))
+    };
+    while pos < buf.len() {
+        let Some(head) = buf.get(pos..pos + 4) else { return (frames, pos, LogTail::Torn) };
+        if u32::from_be_bytes([head[0], head[1], head[2], head[3]]) != GROUP_TAG {
+            match frame_at(pos) {
+                Ok((r, next)) => {
+                    frames.push(r);
+                    pos = next;
+                }
+                Err(t) => return (frames, pos, t),
+            }
+            continue;
+        }
+        let Some(c) = buf.get(pos + 4..pos + 8) else { return (frames, pos, LogTail::Torn) };
+        let count = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as usize;
+        if count == 0 {
+            return (frames, pos, LogTail::Corrupt("empty group".into()));
+        }
+        let mut at = pos + 8;
+        let mut group = Vec::with_capacity(count);
+        for _ in 0..count {
+            match frame_at(at) {
+                Ok((r, next)) => {
+                    group.push(r);
+                    at = next;
+                }
+                Err(t) => return (frames, pos, t),
+            }
+        }
+        let Some(sum) = buf.get(at..at + 32) else { return (frames, pos, LogTail::Torn) };
+        if digest::digest(&digest::SHA256, &buf[pos + 8..at]).as_ref() != sum {
+            return (frames, pos, LogTail::Corrupt("group checksum mismatch".into()));
+        }
+        frames.extend(group);
+        pos = at + 32;
+    }
+    (frames, pos, LogTail::Clean)
+}
+
 fn read_object_log_from(
     path: &Path,
     start_offset: u64,
@@ -6924,40 +7024,22 @@ fn read_object_log_from(
     f.read_to_end(&mut buf)
         .with_context(|| format!("read {}", path.display()))?;
 
-    let mut pos = 0usize;
-    let mut out = Vec::new();
+    let (frames, end, tail) = scan_log(&buf);
     let mut truncated = 0u64;
-    while pos < buf.len() {
-        let remaining = buf.len() - pos;
-        if remaining < 4 {
-            if truncate_tail {
-                truncated = remaining as u64;
-                let valid_end = start_offset + pos as u64;
-                f.set_len(valid_end)?;
-                sync_all_sim(&f)?;
-                break;
-            }
-            bail!("corrupt access object log {}: truncated frame length", path.display());
+    match tail {
+        LogTail::Clean => {}
+        // A write the process did not finish: cut it off, whole entries
+        // stay (a group is one entry: all of it, or none).
+        LogTail::Torn if truncate_tail => {
+            truncated = (buf.len() - end) as u64;
+            f.set_len(start_offset + end as u64)?;
+            sync_all_sim(&f)?;
         }
-        let len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        if len == 0 || len > MAX_OBJECT {
-            bail!("corrupt access object log {}: invalid frame length {len}", path.display());
-        }
-        if remaining - 4 < len {
-            if truncate_tail {
-                truncated = remaining as u64;
-                let valid_end = start_offset + pos as u64;
-                f.set_len(valid_end)?;
-                sync_all_sim(&f)?;
-                break;
-            }
-            bail!("corrupt access object log {}: invalid frame length {len}", path.display());
-        }
-        pos += 4;
-        out.push(buf[pos..pos + len].to_vec());
-        pos += len;
+        LogTail::Torn => bail!("corrupt access object log {}: truncated frame", path.display()),
+        LogTail::Corrupt(why) => bail!("corrupt access object log {}: {why}", path.display()),
     }
-    Ok((out, start_offset + pos as u64, truncated))
+    let out = frames.into_iter().map(|r| buf[r].to_vec()).collect();
+    Ok((out, start_offset + end as u64, truncated))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7109,28 +7191,15 @@ pub fn repair_store(
     let mut valid_frames: Vec<Vec<u8>> = Vec::new();
     let mut dropped_frames = 0usize;
     let mut quarantined_bytes: Vec<u8> = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw_bytes.len() {
-        let remaining = raw_bytes.len() - pos;
-        if remaining < 4 {
-            dropped_frames += 1;
-            append_length_prefixed(&mut quarantined_bytes, &raw_bytes[pos..]);
-            break;
-        }
-        let len = u32::from_be_bytes([
-            raw_bytes[pos],
-            raw_bytes[pos + 1],
-            raw_bytes[pos + 2],
-            raw_bytes[pos + 3],
-        ]) as usize;
-        if len == 0 || len > MAX_OBJECT || remaining - 4 < len {
-            dropped_frames += 1;
-            append_length_prefixed(&mut quarantined_bytes, &raw_bytes[pos..]);
-            break;
-        }
-        pos += 4;
-        let frame = &raw_bytes[pos..pos + len];
-        pos += len;
+    let (frames, end, tail) = scan_log(&raw_bytes);
+    if tail != LogTail::Clean {
+        // What follows the last whole entry (a torn or corrupt tail, a group
+        // that is not whole) is quarantined as one piece.
+        dropped_frames += 1;
+        append_length_prefixed(&mut quarantined_bytes, &raw_bytes[end..]);
+    }
+    for r in frames {
+        let frame = &raw_bytes[r];
         match Signed::decode(frame) {
             Ok(signed) if signed.verify_signature(verifier).is_ok() => {
                 if root.is_none() {
@@ -7399,10 +7468,12 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
     if frames.is_empty() {
         return Ok(0);
     }
-    if let Some(parent) = path.parent() {
-        crate::recv::store::create_private_dir_all(parent)?;
-    }
-    let was_new = !path.exists();
+    let batch = frame_bytes(frames)?;
+    write_log_bytes(path, &batch, durability)
+}
+
+/// `frames` as the log writes them: each length-prefixed, in order.
+fn frame_bytes(frames: &[&[u8]]) -> Result<Vec<u8>> {
     let total: usize = frames.iter().map(|r| 4 + r.len()).sum();
     let mut batch = Vec::with_capacity(total);
     for raw in frames {
@@ -7413,6 +7484,42 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
         batch.extend_from_slice(&len.to_be_bytes());
         batch.extend_from_slice(raw);
     }
+    Ok(batch)
+}
+
+/// Append `frames` as ONE group ([`GROUP_TAG`]), in the given order, durable
+/// before it returns: a reopen reads all of them or, when the write was torn,
+/// none ([`scan_log`]).
+fn append_object_group(path: &Path, frames: &[&[u8]]) -> Result<u64> {
+    if frames.is_empty() {
+        return Ok(0);
+    }
+    let body = frame_bytes(frames)?;
+    let count: u32 = frames.len().try_into().map_err(|_| anyhow!("too many objects in one change"))?;
+    let mut group = Vec::with_capacity(8 + body.len() + 32);
+    group.extend_from_slice(&GROUP_TAG.to_be_bytes());
+    group.extend_from_slice(&count.to_be_bytes());
+    group.extend_from_slice(&body);
+    group.extend_from_slice(digest::digest(&digest::SHA256, &body).as_ref());
+    write_log_bytes(path, &group, Durability::Now)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the next log write fails, as a full disk makes it.
+    static FAIL_NEXT_LOG_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Append `batch` (already framed) to the log at `path`.
+fn write_log_bytes(path: &Path, batch: &[u8], durability: Durability) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        crate::recv::store::create_private_dir_all(parent)?;
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_LOG_WRITE.with(|f| f.replace(false)) {
+        bail!("write {}: no space left on device", path.display());
+    }
+    let was_new = !path.exists();
     #[allow(unused_mut)]
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -7422,7 +7529,7 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
         opts.mode(0o600);
     }
     let mut f = opts.open(path).with_context(|| format!("open {}", path.display()))?;
-    f.write_all(&batch)?;
+    f.write_all(batch)?;
     f.flush()?;
     // A new log is made durable at once (with its directory entry); after
     // that, a batched append waits for the batch.
@@ -9817,6 +9924,65 @@ mod tests {
         let writes: Vec<&str> = text.lines().filter(|l| l.contains("\"type\": GOSSIP_OBJS_TYPE") || l.contains("\"type\": GOSSIP_DECIDING_TYPE")).collect();
         assert!(writes.is_empty(), "an objects message names its type outside objects_msg_type: {writes:?}");
         assert!(text.contains("\"type\": objects_msg_type(objects),"));
+    }
+
+    /// One change on disk (`insert_all_or_none`: Extend's new grant and the
+    /// old grant's revoke) is all or nothing. A write torn by power loss is cut
+    /// off whole on the next open (never the revoke kept without its grant);
+    /// a write that fails (a full disk) leaves memory as the disk is; and the
+    /// objects are written in the order given.
+    #[test]
+    fn one_change_is_all_or_nothing_on_disk() {
+        let dir = TempDir::new("all-or-none");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (kp, me) = gen_ed25519();
+        let (_, peer) = gen_ed25519();
+        let by_me = |o: Object| Signed::sign(o, PublicKey::ed25519(me), |m| kp.sign(m).as_ref().to_vec());
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: peer, until: None, name: None }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let grant = |until| Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(peer), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(me), until: Some(until) });
+        let old = by_me(grant(1_000));
+        ps.insert_signed(&old).unwrap();
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let before = fs::metadata(&log).unwrap().len();
+        let (new, revoke) = (by_me(grant(2_000)), by_me(Object::Revoke { grant: old.hash() }));
+
+        // A failed write: nothing in memory, nothing on disk.
+        FAIL_NEXT_LOG_WRITE.with(|f| f.set(true));
+        assert!(ps.insert_all_or_none(&[new.clone(), revoke.clone()]).is_err());
+        assert!(ps.store().get(&new.hash()).is_none() && ps.store().get(&revoke.hash()).is_none(), "memory went ahead of the disk");
+        assert_eq!(fs::metadata(&log).unwrap().len(), before);
+
+        // Written: in the order given, as one group.
+        assert_eq!(ps.insert_all_or_none(&[new.clone(), revoke.clone()]).unwrap(), [new.hash(), revoke.hash()]);
+        let bytes = fs::read(&log).unwrap();
+        let (frames, _, tail) = scan_log(&bytes);
+        assert_eq!(tail, LogTail::Clean);
+        let hashes: Vec<Hash> = frames.iter().map(|r| Signed::decode(&bytes[r.clone()]).unwrap().hash()).collect();
+        assert_eq!(hashes[hashes.len() - 2..], [new.hash(), revoke.hash()], "the grant before the revoke");
+        drop(ps);
+
+        // Torn anywhere inside the group (even with the grant whole and the
+        // revoke cut): a reopen keeps neither, and everything before it.
+        for cut in [1u64, 20, (bytes.len() as u64 - before) / 2, bytes.len() as u64 - before - 1] {
+            fs::write(&log, &bytes[..(bytes.len() as u64 - cut) as usize]).unwrap();
+            let ps = PersistentAccessStore::open(&dir.0).unwrap();
+            assert!(ps.store().get(&old.hash()).is_some(), "an earlier object was lost (cut {cut})");
+            assert!(ps.store().get(&new.hash()).is_none() && ps.store().get(&revoke.hash()).is_none(), "half a change survived (cut {cut})");
+            assert_eq!(fs::metadata(&log).unwrap().len(), before, "the torn group was not cut off whole (cut {cut})");
+        }
+        fs::write(&log, &bytes).unwrap();
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        assert!(ps.store().get(&new.hash()).is_some() && ps.store().get(&revoke.hash()).is_some(), "a whole group reads back");
     }
 
     /// A peer's history entries applied from gossip wait for no fsync of the

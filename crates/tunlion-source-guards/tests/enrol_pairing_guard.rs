@@ -26,7 +26,7 @@ fn appenders(src: &str) -> Vec<(String, String)> {
             let body = lines[i..=j.min(lines.len() - 1)].join("\n");
             // Either form of the append: `append_object_log_as` names its
             // durability, and appends all the same.
-            if body.contains("append_object_log(") || body.contains("append_object_log_as(") {
+            if body.contains("append_object_log(") || body.contains("append_object_log_as(") || body.contains("append_object_group(") {
                 out.push((name, body));
             }
             i = j;

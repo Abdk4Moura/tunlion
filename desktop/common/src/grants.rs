@@ -29,6 +29,11 @@ pub struct Grant {
     pub until: Option<Option<u64>>,
     /// The verb `grant` takes for it (`files`, `folders`, `shell`).
     pub verb: String,
+    /// When it ends as the engine applies it (`ends_at`); None: nothing
+    /// ends it, or the CLI did not say.
+    pub ends_at: Option<u64>,
+    /// The device (key, hex) whose own grant here it is, whatever its state.
+    pub of_device: Option<String>,
     /// The CLI's decision (`grant_cmd::access_here`): whose own access on
     /// this device the grant is and how it is ended and extended. None: it
     /// is no one device's own access here.
@@ -70,6 +75,8 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
                         None => None,
                     },
                     verb: g["verb"].as_str().unwrap_or_default().to_string(),
+                    ends_at: g["ends_at"].as_u64(),
+                    of_device: g["of_device"].as_str().map(str::to_ascii_lowercase),
                     access: g["access"]["device"].as_str().map(|d| Access {
                         device: d.to_ascii_lowercase(),
                         by_pairing: g["access"]["by"].as_str() == Some("pairing"),
@@ -87,6 +94,23 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
 /// to a group or to everyone is no one device's own and is left alone.
 pub fn of_device<'a>(all: &'a [Grant], key: &str) -> Vec<&'a Grant> {
     all.iter().filter(|g| g.counts && !key.is_empty() && g.access.as_ref().is_some_and(|a| a.device.eq_ignore_ascii_case(key))).collect()
+}
+
+/// Whether the device with key `key` had its own access here and it ended
+/// (revoked or past the end the CLI says applies), with nothing of its own
+/// counting now: Some(Some(t)) ended at t, Some(None) ended (a revoke says
+/// no time), None: not ended. From the CLI's rows, never a memory of the
+/// window's own (a rename kept no "ended" keyed by a name).
+pub fn ended(all: &[Grant], key: &str) -> Option<Option<u64>> {
+    let own: Vec<&Grant> = all.iter().filter(|g| !key.is_empty() && g.of_device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(key))).collect();
+    if own.is_empty() || own.iter().any(|g| g.counts) {
+        return None;
+    }
+    let over: Vec<&&Grant> = own.iter().filter(|g| g.state == "ended" || g.state == "revoked").collect();
+    if over.is_empty() {
+        return None;
+    }
+    Some(over.iter().filter(|g| g.state == "ended").filter_map(|g| g.ends_at).max())
 }
 
 /// `grants end KEY --json`: the CLI ends every grant that is that device's
@@ -254,6 +278,22 @@ mod tests {
     /// End, Extend and Undo are one CLI action each, by the device's key:
     /// the client names the device and the capability, never a grant to sign
     /// or revoke.
+    /// "ended" comes from the CLI's rows by the device's key: an end past
+    /// with its time, a revoke without one, nothing while a grant counts.
+    #[test]
+    fn ended_is_the_clis_by_key() {
+        let rows = |state: &str, counts: bool| {
+            parse(&json!({"ok": true, "grants": [
+                {"name": "aa", "summary": "s", "state": state, "counts": counts, "verb": "files", "ends_at": 1800000000u64, "of_device": SAM}
+            ]}))
+            .unwrap()
+        };
+        assert_eq!(ended(&rows("ended", false), SAM), Some(Some(1800000000)));
+        assert_eq!(ended(&rows("revoked", false), SAM), Some(None));
+        assert_eq!(ended(&rows("counts", true), SAM), None);
+        assert_eq!(ended(&rows("ended", false), "other"), None);
+    }
+
     #[test]
     fn end_extend_and_undo_are_the_clis_actions_by_key() {
         assert_eq!(end_args(SAM), ["grants", "end", SAM, "--json"]);

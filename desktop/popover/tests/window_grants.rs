@@ -27,7 +27,7 @@ case "$1 $2" in
     case "$(cat "$d/mode")" in
       done)
         case "$2" in
-          end) cat "$d/end.json"; echo '{"ok":true,"grants":[]}' > "$d/grants.json"; cp "$d/devices-after-revoke.json" "$d/devices.json" ;;
+          end) cat "$d/end.json"; cp "$d/grants-after-end.json" "$d/grants.json"; cp "$d/devices-after-revoke.json" "$d/devices.json" ;;
           extend) echo '{"ok":true,"action":"extend","device":"sam","until":1796401800,"message":"Extended sam\u0027s access to Fri 4 Dec 16:30 UTC."}' ;;
           restore) echo '{"ok":true,"action":"restore","device":"sam","message":"sam\u0027s access here is back as it was (files)."}'; cp "$d/grants-before.json" "$d/grants.json"; cp "$d/devices-before.json" "$d/devices.json" ;;
         esac ;;
@@ -92,6 +92,17 @@ impl Fake {
         std::fs::write(dir.join("devices-after-revoke.json"), after.to_string()).unwrap();
         std::fs::write(dir.join("devices-before.json"), v["devices"].to_string()).unwrap();
         std::fs::write(dir.join("grants-before.json"), &grants).unwrap();
+        // The CLI's rows after End: sam's own grant here, revoked.
+        let mut after_end: serde_json::Value = serde_json::from_str(&grants).unwrap();
+        for g in after_end["grants"].as_array_mut().unwrap() {
+            if g["access"]["device"] == SAM {
+                g["state"] = "revoked".into();
+                g["counts"] = false.into();
+                g["of_device"] = SAM.into();
+                g["access"] = serde_json::Value::Null;
+            }
+        }
+        std::fs::write(dir.join("grants-after-end.json"), after_end.to_string()).unwrap();
         let exe = dir.join("tunlion");
         std::fs::write(&exe, FAKE).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -152,7 +163,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     assert_eq!((sam_row.line.as_str(), sam_row.chip.as_str()), ("nothing here", ""), "the sidebar still shows the grant");
     let line = ui.get_device_lines().row_data(0).unwrap();
     assert_eq!(line.caps.as_str(), "nothing", "the page still shows the grant");
-    assert!(line.extra.starts_with("ended "), "{:?}", line.extra);
+    assert_eq!(line.extra.as_str(), "ended", "the line says ended from the CLI's rows (a revoke names no time)");
     assert_eq!(ui.get_grant_line(), -1, "End now and Extend stayed for an ended grant");
     ui.invoke_toast_press();
     ui.invoke_toast_press();
