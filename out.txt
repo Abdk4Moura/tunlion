@@ -1,43 +1,42 @@
-
-[1m[33mwarning[0m: `tunlion` (bin "tunlion") generated 376 warnings (run `cargo fix --bin "tunlion" -p tunlion` to apply 167 suggestions)
-[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 2m 29s
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 2m 37s
 tunlion: open-file limit 10240 kept (hard unlimited)
-  ✓ stopped (pid 8023)
+  ✓ stopped (pid 21271)
 tunlion: open-file limit 10240 kept (hard unlimited)
-  ✓ daemon detached and serving (pid 21271, pidfile at /Users/runner/work/_temp/mac/config/up.pid) - output: /Users/runner/work/_temp/mac/config/daemon.log
+  ✓ daemon detached and serving (pid 30172, pidfile at /Users/runner/work/_temp/mac/config/up.pid) - output: /Users/runner/work/_temp/mac/config/daemon.log
 ✓ exit-node: none → ci-linux-owner (global)
   applied to the running daemon
-{'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
-2027-01-01T16:55:51Z link verdict Proving -> Up (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=a1f9eb605cd81301f325 route=webrtc gen=1 age=0s
-2027-01-01T17:03:10Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:10Z   exit pass: started
-2027-01-01T17:03:10Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:11Z link verdict new -> Proving (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=none route=webrtc gen=1 age=1s
-2027-01-01T17:03:11Z link verdict Proving -> Up (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=a1f9eb605cd81301f325 route=webrtc gen=1 age=1s
-2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:11Z   exit pass: started
-2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:11Z   exit pass: started
-2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:11Z   exit pass: started
-2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:11Z   exit pass: started
-2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:11Z   exit pass: started
-2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:25Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:25Z   exit pass: started
-2027-01-01T17:03:25Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:40Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:40Z   exit pass: started
-2027-01-01T17:03:40Z   exit pass: bypass ready true, physical None, plan Idle
-2027-01-01T17:03:55Z   exit pass: chosen None, 0 live default route(s)
-2027-01-01T17:03:55Z   exit pass: started
-2027-01-01T17:03:55Z   exit pass: bypass ready true, physical None, plan Idle
-13.105.117.210 (exit 20.80.254.222)
+round 1 on: halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []} ip=13.105.117.211 (exit 20.80.254.222)
 ✓ exit-node: ci-linux-owner → none (global)
   applied to the running daemon
+round 1 off: halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []} ip=13.105.117.210
+✓ exit-node: none → ci-linux-owner (global)
+  applied to the running daemon
+round 2 on: halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []} ip=13.105.117.210 (exit 20.80.254.222)
+✓ exit-node: ci-linux-owner → none (global)
+  applied to the running daemon
+round 2 off: halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []} ip=13.105.117.210
+2027-01-01T17:10:28Z   exit pass: chosen Some("ci-linux-owner"), 0 live default route(s)
+2027-01-01T17:10:28Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:29Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:40Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:40Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:40Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:40Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:43Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:10:58Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:11:13Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:11:28Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:11:30Z   exit pass: chosen Some("ci-linux-owner"), 1 live default route(s)
+2027-01-01T17:11:30Z   exit pass: bypass ready true, physical Some(7), plan Install(ExitRoutes { capture: ["0.0.0.0/1", "128.0.0.0/1"], bypass: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] })
+2027-01-01T17:11:30Z   ✓ exit route active: internet traffic via ci-linux-owner
+2027-01-01T17:11:30Z   exit: 35 of 35 underlay socket(s) bound to interface 7
+2027-01-01T17:11:30Z   exit pass: chosen Some("ci-linux-owner"), 1 live default route(s)
+2027-01-01T17:11:30Z   exit pass: bypass ready true, physical Some(7), plan Install(ExitRoutes { capture: ["0.0.0.0/1", "128.0.0.0/1"], bypass: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] })
+2027-01-01T17:11:31Z link verdict Up -> Down (transport dead): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=20 age=51s
+2027-01-01T17:11:32Z link verdict Up -> Down (transport dead): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=19 age=62s
+2027-01-01T17:11:44Z   exit pass: chosen Some("ci-linux-owner"), 0 live default route(s)
+2027-01-01T17:11:44Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:11:45Z   exit route withdrawn; traffic uses the ordinary path again
+2027-01-01T17:11:45Z   ⚠ not using the exit node ci-linux-owner: its link is not up; traffic keeps the ordinary path
+2027-01-01T17:11:45Z   exit pass: chosen Some("ci-linux-owner"), 0 live default route(s)
+2027-01-01T17:11:45Z   exit pass: bypass ready true, physical None, plan Idle
