@@ -65,7 +65,8 @@ Overlay and routes:
 [overlay kernel mode by default](design/overlay-kernel-default.md),
 [Windows overlay service](design/windows-overlay-service.md),
 [subnet routes](design/subnet-routes.md),
-[overlay port capture](design/overlay-capture.md).
+[overlay port capture](design/overlay-capture.md),
+[built-in ssh server](design/ssh-server.md).
 
 Discovery and signaling:
 [local discovery](design/local-discovery.md),

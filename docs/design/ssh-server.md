@@ -17,7 +17,7 @@ would allow it) and exits; it never hangs. No banner, no MOTD.
 1. Ships when reviewed (0.9.10 or the next release).
 2. tunlion owns TCP 22 on the device's overlay addresses, in front of any
    sshd, which stays reachable on every other address
-   (`docs/design-overlay-capture.md`).
+   (`docs/design/overlay-capture.md`).
 3. The server is on wherever the device serves shells by grants. No new
    switch, verb or flag. Who may log in as which account is exactly the
    grant engine plus `login_account::resolve`.
@@ -71,7 +71,7 @@ most `CONNECTIONS_PER_KEY` (8) connections per peer key;
 starts; each session and forward decided before it is accepted (the sentence
 is the open's failure reason). The served stack budgets connections per peer
 device from the first SYN and refuses one over budget with a reset before
-answering (docs/design-overlay-capture.md). Under lockdown no SYN reaches the
+answering (docs/design/overlay-capture.md). Under lockdown no SYN reaches the
 server: a new connection gets a TCP reset from the gate.
 
 A use that is withdrawn (revoked, locked down, its account changed) ends at
