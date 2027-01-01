@@ -29,14 +29,14 @@ fn listening_blocking() -> Vec<(u16, Option<String>)> {
     for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
         socks.extend(proc_net_listeners(&std::fs::read_to_string(f).unwrap_or_default()));
     }
-    let owners = socket_owners();
+    let owners = socket_owners_blocking();
     socks.into_iter().map(|(port, inode)| (port, owners.get(&inode).cloned())).collect()
 }
 
 /// Which process owns each socket inode, from `/proc/<pid>/fd` (only the
 /// processes this user may read).
 #[cfg(target_os = "linux")]
-fn socket_owners() -> BTreeMap<u64, String> {
+fn socket_owners_blocking() -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     let Ok(procs) = std::fs::read_dir("/proc") else { return out };
     for p in procs.flatten() {
