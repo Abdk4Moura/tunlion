@@ -16,6 +16,12 @@
 # and turns it into the site's WebP files.
 name: record-desktop
 on:
+  # A workflow that exists only on a branch cannot be dispatched until
+  # GitHub has seen it run once: a push of this file registers it (its job
+  # is skipped on a push).
+  push:
+    branches: ['ci/record-site*']
+    paths: ['.github/workflows/record-desktop.yml']
   workflow_dispatch:
     inputs:
       sha:
@@ -31,11 +37,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: record-desktop-${{ inputs.sha }}
+  group: record-desktop-${{ inputs.sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   record:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
