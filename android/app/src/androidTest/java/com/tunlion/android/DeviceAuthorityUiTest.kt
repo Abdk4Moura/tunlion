@@ -274,7 +274,9 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
-        compose.onNodeWithText("Not reached yet").assertExists()
+        // The link state is said in the page's header, in the core's words
+        // (`linkText`); the Details fold no longer repeats it.
+        compose.onAllNodesWithText("not reached yet", substring = true).onFirst().assertExists()
         // The app makes no send decision of its own: with the core's answer "unknown" there is no
         // button at all, not even a "try" one, and the core's reason is what the page says.
         compose.onNodeWithText("Try sending a file").assertDoesNotExist()
