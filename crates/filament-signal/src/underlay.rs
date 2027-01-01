@@ -171,7 +171,7 @@ pub fn set_physical_interface(index: Option<u32>) {
 pub fn registered() -> (usize, usize) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        (apple::sockets().0.fds.len(), apple::APPLIED.load(std::sync::atomic::Ordering::Relaxed) as usize)
+        (apple::sockets().len(), apple::APPLIED.load(std::sync::atomic::Ordering::Relaxed) as usize)
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
@@ -218,6 +218,15 @@ mod apple {
     impl Fds {
         pub(super) fn remove(&mut self, id: &u64) {
             self.0.fds.remove(id);
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.0.fds.len()
+        }
+
+        #[cfg(test)]
+        pub(super) fn has(&self, fd: RawFd) -> bool {
+            self.0.fds.values().any(|f| *f == fd)
         }
     }
 
@@ -297,6 +306,6 @@ mod tests {
         assert_eq!(physical_interface(), None);
         drop(t);
         #[cfg(target_os = "macos")]
-        assert!(!apple::sockets().0.fds.values().any(|fd| *fd == std::os::fd::AsRawFd::as_raw_fd(&s)), "a dropped token is forgotten");
+        assert!(!apple::sockets().has(std::os::fd::AsRawFd::as_raw_fd(&s)), "a dropped token is forgotten");
     }
 }
