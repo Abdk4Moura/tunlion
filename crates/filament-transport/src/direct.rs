@@ -303,16 +303,13 @@ pub const DIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5)
 /// `DIRECT_BUDGET`: the extension needs a completed handshake.
 pub const DIRECT_ANSWERED_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// ALPN, distinguishes our QUIC app; both ends must agree. The one direct
-/// link protocol: a link carries its data lanes beside its control stream
-/// (`crate::lane::lane_of`). Both ends offer and accept this
-/// ALPN alone, so a build of an older protocol (`filament-direct/1`, one
-/// stream; `filament-direct/2`, one data lane that reads only the first
-/// stream the peer opens; `filament-direct/3`, auth tags not bound to the
-/// link's devices) fails the handshake (`version_refusal`) instead of
-/// linking and losing every frame sent on a lane it never reads, or failing
-/// its authentication unexplained.
-pub(crate) const ALPN: &[u8] = b"filament-direct/4";
+// The ALPN, distinguishing our QUIC app, is derived from the one link
+// protocol number (`protocol::LINK_PROTOCOL`). Both ends offer and accept it
+// alone, so a build of an older protocol (`filament-direct/1`, one stream;
+// `/2`, one data lane that reads only the first stream the peer opens; `/3`,
+// auth tags not bound to the link's devices; `/4`, tags without the attempt
+// nonces) fails the handshake (`version_refusal`) instead of linking and
+// losing frames, or failing its authentication unexplained.
 /// Local pairing carrier, served on the same LAN listener. A distinct ALPN
 /// keeps the frozen direct handshake byte-for-byte unchanged: a peer that
 /// offers only the direct ALPN can never be mistaken for a pairing link.
@@ -363,6 +360,10 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod candidates;
 mod datagrams;
 mod handshake;
+/// The one direct link protocol number and everything derived from it.
+pub mod protocol;
+pub(crate) use protocol::ALPN;
+pub use protocol::{version_refusal_line, LINK_PROTOCOL, VERSION_REFUSAL_LINE};
 /// The daemon's one direct-QUIC socket (`direct-port`).
 pub mod listener;
 /// The UDP port direct connections use, and the one decision that picks it.
@@ -379,7 +380,7 @@ pub(crate) use handshake::{
     auth_tag, auth_tag_bound, authenticate, authenticate_bound, handshake_error, LinkIds, keying_material, pair_client_config, pairing_keying_material,
     server_config_lan,
 };
-pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, STREAM_WINDOW, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, VERSION_REFUSAL_LINE, DATAGRAM_OVERHEAD, L3_MTU};
+pub use handshake::{DROP_CLOSE_GRACE, IDLE_TIMEOUT, INITIAL_RTT, STREAM_WINDOW, bind_endpoint, bind_endpoint_with_context, counted_endpoint, release_bound, client_config, initial_mtu, kx_refusal, negotiated_group, server_config, version_refusal, HandshakeRefused, DATAGRAM_OVERHEAD, L3_MTU};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -3100,14 +3101,14 @@ mod frozen_protocol_literals {
     fn direct_transport_domains_are_frozen() {
         use sha2::{Digest, Sha256};
         for (name, bytes, digest) in [
-            // `filament-direct/4`: a signaled race's auth tags are bound to
-            // the two devices' uids (`handshake::LinkIds`), so one listener
-            // port serves every attempt and a sibling's dial under the shared
-            // fleet secret never verifies as another's (2027-01-01).
-            // `filament-direct/3` (unbound tags) is refused at the
-            // handshake, no compatibility, as for `/2` (2026-12-26) and `/1`.
+            // The ALPN follows `protocol::LINK_PROTOCOL` (now 5: the auth
+            // tags bind both devices' uids and, when both offers carry one,
+            // both attempts' nonces). Each bump changes this digest too;
+            // `protocol::tests::the_link_format_is_frozen_per_protocol` is
+            // the guard that forces the bump. Older protocols are refused at
+            // the handshake, no compatibility.
             ("ALPN", super::ALPN,
-             "a57b7e4b052113b5e7502b05abcb104d12381dcfd77fa15e08dadd80e454c7d4"),
+             "683111249c067d22dd1ed636cad0cce4cfd9f7e2898be628006f7ff279627ef7"),
             ("TRANSPORT_KEY_INFO", super::TRANSPORT_KEY_INFO,
              "8c62d12559ddea5e15363a835dcdea0213f91a0f7c6f3101004c9da5b3e31f31"),
             ("KEYING_MATERIAL_LABEL", super::KEYING_MATERIAL_LABEL,

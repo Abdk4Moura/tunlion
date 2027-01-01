@@ -106,9 +106,6 @@ pub fn version_refusal(e: &quinn::ConnectionError) -> bool {
     }
 }
 
-/// What a peer of another direct link protocol is told it was refused for.
-pub const VERSION_REFUSAL_LINE: &str = "the other device runs another version of the direct link protocol \
-     (this one runs filament-direct/4); update both devices";
 
 /// Why a failed QUIC handshake was a refusal, as (gate marker, the sentence
 /// said to the person), or None when it was not one. The one decision
@@ -141,10 +138,13 @@ impl std::fmt::Display for HandshakeRefused {
 impl std::error::Error for HandshakeRefused {}
 
 /// The error for a failed QUIC handshake. A refusal (`handshake_refusal`: no
-/// key exchange group or no direct protocol in common) is said to the person
-/// (at most once every 30 s: a race dials every candidate, and each one fails
-/// the same way) and is a `HandshakeRefused` carrying its marker for the
-/// gates; anything else keeps its context.
+/// key exchange group or no direct protocol in common) is a
+/// `HandshakeRefused` carrying its marker for the gates; anything else keeps
+/// its context. A key exchange refusal is said to the person here (at most
+/// once every 30 s: a race dials every candidate, and each one fails the same
+/// way). A version refusal is not: nothing here knows which device or which
+/// version, so the daemon says it by name and both versions
+/// (`protocol::version_refusal_line`) when it holds the refusal.
 pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
     let Some((marker, line)) = handshake_refusal(&e) else {
         return anyhow::Error::new(e).context(what.to_string());
@@ -152,7 +152,9 @@ pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::
     static LAST_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms().max(1);
     let last = LAST_SAID.load(std::sync::atomic::Ordering::Relaxed);
-    if (last == 0 || now.saturating_sub(last) >= 30_000) && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+    if marker != "DIRECT-VERSION-REFUSED"
+        && (last == 0 || now.saturating_sub(last) >= 30_000)
+        && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
         crate::hooks::say(&format!("tunlion: a direct link was refused: {line}"));
     }
     crate::hooks::trace(&format!("tunlion: {marker} ({what}: {e})"));

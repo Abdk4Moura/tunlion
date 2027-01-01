@@ -48,3 +48,22 @@ fn every_wire_offer_is_read_through_wire_offer() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Every transport-offer is built by `direct::protocol::offer`, which states
+/// this build's protocol version (`"v"`): a sender that wrote its own head
+/// stated a stale one (`"v": 1` under four protocol changes).
+#[test]
+fn every_transport_offer_is_built_by_the_protocol() {
+    let mut bad = Vec::new();
+    for (f, text) in shipped(&["cli/src", "crates/filament-peerloop/src", "crates/filament-transport/src"]) {
+        if f == "crates/filament-transport/src/direct/protocol.rs" {
+            continue;
+        }
+        for (i, l) in code_of(&text).lines().enumerate() {
+            if l.contains("\"type\": \"transport-offer\"") {
+                bad.push(format!("{f}:{}: builds a transport-offer itself; use direct::protocol::offer", i + 1));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

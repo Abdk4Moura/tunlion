@@ -1037,7 +1037,7 @@ async fn bring_up_to_known_in_span(
                         if let Some((c, server_public)) = &direct_cands {
                             // #237: advertise the address adopted on the server's
                             // say-so (the peer dials it and may have to name it).
-                            let mut offer = json!({ "type": "transport-offer", "v": 1, "addrs": c });
+                            let mut offer = filament_transport::direct::protocol::offer(c.clone());
                             if let Some(s) = server_public {
                                 offer["server_public"] = json!(s);
                             }

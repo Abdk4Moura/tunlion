@@ -145,7 +145,7 @@ pub async fn dial(net: Arc<SimNetwork>, d: OneShot) {
                 {
                     let (addrs, _) =
                         filament_transport::direct::gather_candidates(&ctx, "http://sim.local", port).await;
-                    let offer = json!({ "type": "transport-offer", "v": 1, "addrs": addrs });
+                    let offer = filament_transport::direct::protocol::offer(addrs);
                     let _ = sig.emit("signal", json!({ "to": pid, "data": offer })).await;
                 }
             }

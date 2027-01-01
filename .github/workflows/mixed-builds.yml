@@ -1,0 +1,122 @@
+# Mixed builds: two daemons of DIFFERENT builds against each other
+# (cli/tests/mixed-build-gates.sh): pairing, exec and a file send must work
+# or be refused by version in the sentence that says so, never hang.
+#
+# 0.9.10 pre-releases changed the direct link's auth input twice under one
+# protocol number and failed to pair and link with each other, and no job ran
+# two builds together. This one does, for every PR that touches the CLI or
+# the crates: the PR head against the last release tag, and against the
+# previous commit of the PR base, each both ways (which device runs which).
+
+name: Mixed builds
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "cli/**"
+      - "crates/**"
+      - "backend/**"
+      - "Cargo.lock"
+      - ".github/workflows/mixed-builds.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The three builds, each at its own commit.
+  build:
+    if: ${{ !github.event.pull_request.draft }}
+    name: build ${{ matrix.which }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [head, tag, prev]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the commit
+        id: ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet origin
+          case "${{ matrix.which }}" in
+            head) ref="$(git rev-parse HEAD)" ;;
+            # The last stable CLI release (no prerelease suffix).
+            tag)  ref="$(git tag -l 'cli-v*' --sort=-v:refname | grep -vE -- '-[a-z]' | head -1)" ;;
+            # The commit before the PR base (dispatch: before this commit).
+            prev) base="${{ github.event.pull_request.base.sha || github.sha }}"; ref="$(git rev-parse "$base^")" ;;
+          esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "${{ matrix.which }} is $ref"
+      - name: Check out the commit
+        run: git checkout --quiet "${{ steps.ref.outputs.ref }}"
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Build
+        run: cargo build -p tunlion --bin tunlion
+      - name: Stage
+        run: |
+          mkdir -p out
+          cp target/debug/tunlion out/tunlion
+          out/tunlion --version | tee out/version.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-${{ matrix.which }}
+          path: out/
+          retention-days: 3
+
+  mixed:
+    needs: build
+    name: ${{ matrix.a }} on A, ${{ matrix.b }} on B
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { a: tag, b: head }
+          - { a: head, b: tag }
+          - { a: prev, b: head }
+          - { a: head, b: prev }
+    steps:
+      # The gate and its fixtures come from the PR head.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-${{ matrix.a }}
+          path: builds/a
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-${{ matrix.b }}
+          path: builds/b
+      - name: Run two builds against each other
+        env:
+          TUNLION_BIN_A: ${{ github.workspace }}/builds/a/tunlion
+          TUNLION_BIN_B: ${{ github.workspace }}/builds/b/tunlion
+          TUNLION_TEST_VENV: python3
+        run: |
+          chmod +x builds/a/tunlion builds/b/tunlion
+          # The gate bounds every step; this bounds the gate.
+          timeout 1200 bash cli/tests/mixed-build-gates.sh

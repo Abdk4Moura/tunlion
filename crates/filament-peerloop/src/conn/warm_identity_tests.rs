@@ -3982,7 +3982,9 @@ async fn a_refused_direct_handshake_is_held_as_the_peers_refusal() {
     *conn.direct_pending[pid].refused.lock().unwrap() = Some(line.to_string());
     let _ = conn.expired_direct();
     let held = conn.refused.get(pid).expect("the refusal is held under the name the binding dialed");
-    assert_eq!(held.why, line);
+    // Said by the name it is held under and both versions (no offer here).
+    assert_eq!(held.why, filament_transport::direct::version_refusal_line(pid, None));
+    assert!(held.why.contains(&format!("'{pid}'")), "{}", held.why);
     assert!(conn.direct_pending[pid].refused.lock().unwrap().is_none(), "held once, not on every tick");
 }
 
@@ -14361,7 +14363,7 @@ async fn a_newer_peer_offer_rekeys_the_running_races_claim() {
     armed_and_gathered(&mut conn, &mut rx, pid, "pair-secret").await;
     let mine = conn.direct_pending[pid].offer_nonce.clone();
     assert_eq!(mine.len(), 32, "this attempt's offer carries a nonce");
-    let offer = |n: &str| json!({ "type": "transport-offer", "v": 1, "addrs": ["127.0.0.1:9"], "nonce": n });
+    let offer = |n: &str| json!({ "type": "transport-offer", "v": filament_transport::direct::LINK_PROTOCOL, "addrs": ["127.0.0.1:9"], "nonce": n });
     let (c, s, p, _) = conn.wire_offer(pid, &offer("peer-1"));
     conn.on_transport_offer(pid, c, s, p);
     let attempt = conn.direct_pending[pid].attempt;
@@ -14374,4 +14376,43 @@ async fn a_newer_peer_offer_rekeys_the_running_races_claim() {
         Some((mine, "peer-2".to_string())),
         "the running race still expects the peer's older attempt"
     );
+}
+
+/// Versioned protocol: an offer that states another direct link protocol
+/// is not raced; the attempt holds the version sentence as the peer's
+/// refusal (said by name, not a silent failed handshake).
+#[tokio::test]
+async fn an_offer_of_another_protocol_is_refused_by_version() {
+    let (mut conn, _far, mut rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    let pid = "sid-old-build";
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-old-build" }));
+    armed_and_gathered(&mut conn, &mut rx, pid, "pair-secret").await;
+    let old = json!({ "type": "transport-offer", "v": 1, "addrs": ["127.0.0.1:9"] });
+    let (c, s, p, _) = conn.wire_offer(pid, &old);
+    conn.on_transport_offer(pid, c, s, p);
+    let pending = &conn.direct_pending[pid];
+    assert!(!pending.racing, "raced a peer of another protocol");
+    assert_eq!(
+        pending.refused.lock().unwrap().as_deref(),
+        Some(filament_transport::direct::VERSION_REFUSAL_LINE),
+        "the refusal is not a version refusal"
+    );
+    // Held and said by the device's name and both versions.
+    let dialed = pending.secret.0.clone();
+    let _ = conn.expired_direct();
+    let held = conn.refused.get(&dialed).expect("the version refusal is held as the peer's refusal");
+    assert_eq!(held.why, filament_transport::direct::version_refusal_line(&dialed, Some(1)));
+    assert!(held.why.contains("protocol 1 (filament-direct/1)") && held.why.contains(&format!("'{dialed}'")), "{}", held.why);
+    // This build's own offer is raced.
+    let pid2 = "sid-same-build";
+    conn.roster.insert(pid2.into(), json!({ "id": pid2, "uid": "uid-same-build" }));
+    armed_and_gathered(&mut conn, &mut rx, pid2, "pair-secret").await;
+    let (c, s, p, _) = conn.wire_offer(pid2, &filament_transport::direct::protocol::offer(vec!["127.0.0.1:9".into()]));
+    conn.on_transport_offer(pid2, c, s, p);
+    assert!(conn.direct_pending[pid2].racing, "this build's offer was not raced");
 }
