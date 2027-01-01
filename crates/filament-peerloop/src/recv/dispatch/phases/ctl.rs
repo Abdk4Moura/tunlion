@@ -510,6 +510,9 @@ impl RecvLoop<'_> {
                         // healthy one. The host reports it; null means it has
                         // no signaling link to describe.
                         "signaling": host.signaling_snapshot(),
+                        // The UDP port direct connections use, asked for and
+                        // held (`direct::port`); `doctor` names it.
+                        "direct_port": filament_transport::direct::port::report(&conn.transport_context),
                         // The read lane (held_reads.rs): a read that
                         // has not come back, or keeps failing, stalls
                         // held events, warm-link requests and the

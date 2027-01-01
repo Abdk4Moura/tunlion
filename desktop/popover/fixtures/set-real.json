@@ -360,6 +360,19 @@
  },
  {
   "choices": [],
+  "daemon": true,
+  "default": "auto",
+  "group": "Connections",
+  "help": "The UDP port direct connections use on this device: auto (47822) or a port from 1 to 65535. On a firewalled host, open it for UDP (e.g. ufw allow 47822/udp). Takes effect when the daemon restarts; if another program holds it, the daemon uses a random port and doctor says so.",
+  "key": "direct-port",
+  "kind": "text",
+  "origin": "default",
+  "per_device": false,
+  "scope": "global",
+  "value": "auto"
+ },
+ {
+  "choices": [],
   "daemon": false,
   "default": "2000",
   "group": "Shell",

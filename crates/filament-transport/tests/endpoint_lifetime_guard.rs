@@ -69,3 +69,36 @@ fn every_direct_udp_socket_carries_the_census_token() {
         bad.join("\n")
     );
 }
+
+/// A daemon's direct attempts get their endpoint from
+/// `direct::bind_endpoint_with_context`, which hands them the direct
+/// listener's fixed port (`direct-port`). A direct endpoint bound anywhere
+/// else in the daemon's crates takes an ephemeral port that no firewall rule
+/// can name; and the listener's port is bound only through the one port
+/// decision (`direct::port::choose`, in `listener.rs`).
+#[test]
+fn a_daemon_direct_endpoint_comes_only_from_the_port_decision() {
+    let mut bad = Vec::new();
+    let sources = tunlion_source_scan::workspace_sources(&["crates/filament-transport/src", "crates/filament-peerloop/src"]);
+    for (rel, text) in sources {
+        if rel.ends_with("/tests.rs") || rel.contains("/tests/") || rel.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = tunlion_source_scan::production(&text);
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let own = code.contains("bind_endpoint()") && !rel.ends_with("direct/handshake.rs");
+            let on = code.contains("bind_endpoint_on(")
+                && !rel.ends_with("direct/handshake.rs")
+                && !rel.ends_with("direct/listener.rs");
+            if own || on {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "a direct endpoint bound outside the port decision (use direct::bind_endpoint_with_context):\n{}",
+        bad.join("\n")
+    );
+}

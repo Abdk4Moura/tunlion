@@ -677,6 +677,7 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
         race_connect_legs(
             &ctx,
             ep,
+            None,
             vec![addr.to_string()],
             "secret",
             "pid-old".to_string(),
@@ -1587,7 +1588,7 @@ async fn a_kept_endpoint_closes_with_its_connection() {
             async { dial(&theirs).await.expect("second dial handshake") },
             async { ours.accept().await.expect("second accept").await.expect("second handshake") },
         );
-        keep_endpoint_alive(ours, &link_ours, "test", None);
+        keep_endpoint_alive(ours, &link_ours, "test", None, true);
         drop(link_ours);
         link_theirs.close(0u32.into(), b"dropped");
         let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
@@ -1730,7 +1731,7 @@ async fn a_dropped_path_reads_lost_in_either_order() {
             let ((_dial_ep, conn_d, send_d, recv_d), (acc_ep, conn_a, send_a, recv_a)) = connected_pair_eps().await;
             let lost_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             if watcher_first {
-                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()));
+                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()), true);
             }
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let ours = make_transport_unread_with(
@@ -1752,7 +1753,7 @@ async fn a_dropped_path_reads_lost_in_either_order() {
             let life = t.path_life().expect("a direct link tracks its path");
             assert!(life.lost, "watcher_first={watcher_first}: a dropped path read as a chosen end");
             if !watcher_first {
-                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()));
+                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()), true);
             }
             drop(ours);
         }

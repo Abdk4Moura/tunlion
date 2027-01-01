@@ -398,6 +398,20 @@ pub fn registry() -> &'static [Setting] {
             daemon: false,
             help: "STUN servers that find direct paths; each sees this device's public IP. Add one: tunlion set stun +stun:host:port. Remove one: tunlion set stun -- -stun:host:port. None: tunlion set stun none (devices still connect through the relay).",
         },
+        // One UDP port for every direct connection of this device
+        // (filament_transport::direct::port decides it, the daemon's direct
+        // listener binds it), so a firewalled host opens exactly one port.
+        Setting {
+            key: filament_transport::direct::port::SETTING,
+            aliases: &[],
+            store: filament_transport::direct::port::SETTING,
+            kind: Kind::Str,
+            default: "auto",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: true,
+            help: "The UDP port direct connections use on this device: auto (47822) or a port from 1 to 65535. On a firewalled host, open it for UDP (e.g. ufw allow 47822/udp). Takes effect when the daemon restarts; if another program holds it, the daemon uses a random port and doctor says so.",
+        },
         Setting {
             key: "gate.settle_ms",
             aliases: &[],
@@ -820,6 +834,7 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             }
         }
         Kind::Str if s.key == "shell-user" => validate_lend(raw),
+        Kind::Str if s.key == filament_transport::direct::port::SETTING => validate_direct_port(raw),
         Kind::Str => {
             check_text(s.key, raw)?;
             Ok(raw.to_string())
@@ -978,6 +993,16 @@ pub(crate) fn validate_lend(raw: &str) -> Result<String> {
         }
     }
     Ok(out.join(","))
+}
+
+/// The direct port, canonical: `auto`, or the port as a plain number. The
+/// refusal is the one `direct::port::parse_setting` gives. Pure.
+pub(crate) fn validate_direct_port(raw: &str) -> Result<String> {
+    match filament_transport::direct::port::parse_setting(raw) {
+        Ok(Some(p)) => Ok(p.to_string()),
+        Ok(None) => Ok("auto".to_string()),
+        Err(e) => bail!("{e}"),
+    }
 }
 
 /// `auto`, or a list of known transports that keeps `direct` and `relay`
@@ -2021,6 +2046,40 @@ mod tests {
         assert!(parse(&["set", "stun", "+stun:stun.example.net:3478"]).is_ok());
         assert!(parse(&["set", "stun", "--", "-stun:stun.example.net:3478"]).is_ok());
         assert!(parse(&["set", "stun", "none"]).is_ok());
+    }
+
+    #[test]
+    fn direct_port_takes_a_port_or_auto_and_needs_a_restart() {
+        assert_eq!(validate_direct_port("auto").unwrap(), "auto");
+        assert_eq!(validate_direct_port("AUTO").unwrap(), "auto");
+        assert_eq!(validate_direct_port("").unwrap(), "auto");
+        assert_eq!(validate_direct_port("41641").unwrap(), "41641");
+        assert_eq!(validate_direct_port(" 041641 ").unwrap(), "41641");
+        assert_eq!(validate_direct_port("1").unwrap(), "1");
+        assert_eq!(validate_direct_port("65535").unwrap(), "65535");
+        for bad in ["0", "65536", "-5", "udp", "47820", "47821", "4164 1"] {
+            assert!(validate_direct_port(bad).is_err(), "{bad} accepted");
+        }
+        let s = find("direct-port").expect("direct-port is in the registry");
+        assert!(s.daemon, "the daemon binds the port at start: a change needs a restart");
+        assert!(s.scope == ScopeKind::GlobalOnly);
+        assert_eq!(canonicalize(s, "Auto").unwrap(), "auto");
+        assert!(canonicalize(s, "70000").is_err());
+        assert_eq!(crate::set_menu::group_of("direct-port"), "Connections");
+    }
+
+    #[test]
+    fn set_direct_port_round_trips_through_the_store() {
+        with_tmp_cfg(|| {
+            assert_eq!(get_str("direct-port", None).as_deref(), Some("auto"));
+            set("direct-port", "41641", None).unwrap();
+            assert_eq!(get_str("direct-port", None).as_deref(), Some("41641"));
+            assert_eq!(filament_transport::direct::port::wanted(get_str("direct-port", None).as_deref()), 41641);
+            assert!(set("direct-port", "0", None).is_err());
+            assert_eq!(get_str("direct-port", None).as_deref(), Some("41641"), "a refused value leaves the stored one");
+            unset("direct-port", None).unwrap();
+            assert_eq!(filament_transport::direct::port::wanted(get_str("direct-port", None).as_deref()), 47822);
+        });
     }
 
     #[test]

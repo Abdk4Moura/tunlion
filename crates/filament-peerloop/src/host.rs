@@ -435,6 +435,11 @@ pub trait HostServices: Send + Sync + 'static {
     fn rejoin_unwarned(&self) -> Duration;
     /// The one-line honest relay banner.
     fn relay_banner(&self) -> String;
+    /// The sentence that says why the link to `peer` rides the relay
+    /// (`relay_cause::relay_cause` decided it). Empty: the host says nothing.
+    fn relay_cause_line(&self, _peer: &str, _cause: &crate::relay_cause::RelayCause) -> String {
+        String::new()
+    }
     /// The `--no-relay` hard direct-only promise.
     fn relay_forbidden(&self) -> bool;
     /// The rendezvous channel for a pair secret (frozen protocol derivation).

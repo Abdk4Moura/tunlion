@@ -852,6 +852,22 @@ async fn recv_run(
             Err(e) => log.say(&log.paint(Tone::Warn, &format!("  local discovery off: {e:#}"))),
         }
     }
+    // The daemon's one direct-QUIC socket, on the fixed port (`direct-port`),
+    // before any direct attempt so every attempt dials from it and advertises
+    // it. A one-shot command binds none and leaves the daemon's port alone.
+    if daemon && ports.env.direct_ok {
+        match filament_transport::direct::listener::start(&transport_context) {
+            Ok(None) => {}
+            Ok(Some(p)) => match filament_transport::direct::port::fallback_note(&p) {
+                Some(note) => log.say(&log.paint(Tone::Warn, &format!("  {note}"))),
+                None => log.note(&format!("tunlion: direct connections use UDP {}", p.port)),
+            },
+            Err(e) => log.say(&log.paint(
+                Tone::Warn,
+                &format!("  no fixed direct port ({e:#}); each direct connection uses its own UDP port"),
+            )),
+        }
+    }
     let lan_started = Instant::now();
     let last_lan_dial: Option<Instant> = None;
     // WARM-HOLD: load configured warm-peers at daemon startup

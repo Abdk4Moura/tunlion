@@ -190,6 +190,9 @@ impl HostServices for CliHost {
     fn relay_banner(&self) -> String {
         crate::relay_banner()
     }
+    fn relay_cause_line(&self, peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+        crate::render::relay_cause_line(peer, cause)
+    }
     fn relay_forbidden(&self) -> bool {
         crate::relay_forbidden()
     }

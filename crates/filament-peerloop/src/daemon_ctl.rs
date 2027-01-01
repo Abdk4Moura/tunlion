@@ -124,6 +124,9 @@ pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
         "rtt_ms": t.rtt_ms(),
         "verified": link.and_then(|l| l.verified_name.clone()),
         "path": Value::Null,
+        // Why the link rides the relay when the cause is known
+        // (`relay_cause::relay_cause`); `reach` says it for a relayed route.
+        "relay_cause": conn.direct.relay_causes.lock().unwrap_or_else(|p| p.into_inner()).get(&pid).copied(),
     });
     // The far end's answer is the registry's: `warm_link_for` placed this
     // request only on a link at the Up verdict (the peer daemon answered a
@@ -297,6 +300,9 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListW
                 "fleet": link.fleet_admitted(),
                 "path": Value::Null,
                 "pid": pid,
+                // Why the link rides the relay when the cause is known
+                // (`relay_cause::relay_cause`); read only for a relayed route.
+                "relay_cause": conn.direct.relay_causes.lock().unwrap_or_else(|p| p.into_inner()).get(pid).copied(),
                 // Overwritten by the read below; kept if that read fails.
                 "route": net::ROUTE_UNKNOWN,
             }))

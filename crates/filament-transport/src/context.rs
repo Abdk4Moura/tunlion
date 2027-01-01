@@ -36,6 +36,8 @@ struct Inner {
     membership: Arc<Membership>,
     public_ip: Mutex<Option<crate::direct::PubIpEntry>>,
     observed_ip: Mutex<Option<IpAddr>>,
+    /// The daemon's direct listener, once `direct::listener::start` ran.
+    direct_listener: std::sync::Mutex<Option<Arc<crate::direct::listener::DirectListener>>>,
     #[cfg(feature = "sim")]
     signaling_connector: Option<Arc<dyn SignalingConnector>>,
     #[cfg(feature = "sim")]
@@ -74,6 +76,7 @@ impl TransportContext {
             membership,
             public_ip: Mutex::new(None),
             observed_ip: Mutex::new(None),
+            direct_listener: Default::default(),
             #[cfg(feature = "sim")]
             signaling_connector: None,
             #[cfg(feature = "sim")]
@@ -90,6 +93,13 @@ impl TransportContext {
     pub fn membership(&self, peer: Option<&str>) -> String { (self.0.membership)(peer) }
     pub(crate) fn public_ip_cache(&self) -> &Mutex<Option<crate::direct::PubIpEntry>> { &self.0.public_ip }
     pub(crate) fn observed_ip(&self) -> &Mutex<Option<IpAddr>> { &self.0.observed_ip }
+    /// The daemon's direct listener, when this engine runs one.
+    pub fn direct_listener(&self) -> Option<Arc<crate::direct::listener::DirectListener>> {
+        self.0.direct_listener.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    pub(crate) fn set_direct_listener(&self, l: Arc<crate::direct::listener::DirectListener>) {
+        *self.0.direct_listener.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+    }
 
     #[cfg(feature = "sim")]
     pub fn with_signaling_connector(&self, connector: Arc<dyn SignalingConnector>) -> Self {
@@ -99,6 +109,7 @@ impl TransportContext {
             membership: Arc::clone(&self.0.membership),
             public_ip: Mutex::new(None),
             observed_ip: Mutex::new(None),
+            direct_listener: Default::default(),
             signaling_connector: Some(connector),
             http_backend: self.0.http_backend.clone(),
             peer_factory: self.0.peer_factory.clone(),
@@ -119,6 +130,7 @@ impl TransportContext {
             membership: Arc::clone(&self.0.membership),
             public_ip: Mutex::new(None),
             observed_ip: Mutex::new(None),
+            direct_listener: Default::default(),
             signaling_connector: self.0.signaling_connector.clone(),
             http_backend: Some(backend),
             peer_factory: self.0.peer_factory.clone(),
@@ -139,6 +151,7 @@ impl TransportContext {
             membership: Arc::clone(&self.0.membership),
             public_ip: Mutex::new(None),
             observed_ip: Mutex::new(None),
+            direct_listener: Default::default(),
             signaling_connector: self.0.signaling_connector.clone(),
             http_backend: self.0.http_backend.clone(),
             peer_factory: Some(factory),
@@ -159,6 +172,7 @@ impl TransportContext {
             membership: Arc::clone(&self.0.membership),
             public_ip: Mutex::new(None),
             observed_ip: Mutex::new(None),
+            direct_listener: Default::default(),
             signaling_connector: self.0.signaling_connector.clone(),
             http_backend: self.0.http_backend.clone(),
             peer_factory: self.0.peer_factory.clone(),
