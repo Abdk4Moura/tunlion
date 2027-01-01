@@ -55,6 +55,9 @@ pub(crate) use process::listen_for_stop_request;
 pub(crate) use process::stop_event_names;
 pub use install_source::{Channel, DetectedBy, Detection, InstallSource, UpdateAction};
 pub use service::{ANDROID_NO_INSTALL, ServiceHost};
+pub(crate) use service::retire_stale_system_service;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use service::SystemTier;
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
 pub(crate) use service::{

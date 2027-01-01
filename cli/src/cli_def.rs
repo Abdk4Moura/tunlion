@@ -579,8 +579,9 @@ pub(crate) enum Cmd {
         /// one. On Linux, a system unit (one-time sudo) that runs as you and gets
         /// CAP_NET_ADMIN from systemd via AmbientCapabilities, so the overlay's
         /// kernel TUN needs NO setcap on the binary and `tunlion update` never
-        /// prompts for a password again. On macOS, a LaunchDaemon (administrator
-        /// prompt). Not available on Windows yet.
+        /// prompts for a password again. Not needed on macOS (the user service
+        /// already has the kernel overlay through the network helper) and not
+        /// available on Windows yet.
         #[arg(long, requires = "install")]
         system: bool,
         /// Force the ZERO-PRIVILEGE userspace overlay (an in-process smoltcp netstack

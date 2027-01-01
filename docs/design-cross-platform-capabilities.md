@@ -217,7 +217,9 @@ tunlion reaches peers two ways. The choice is about privilege, not features.
 ### Elevated: the always-on service owns the kernel TUN
 
 `tunlion up --install` registers tunlion as a system service that runs
-privileged: systemd with CAP_NET_ADMIN on Linux, a LaunchDaemon as root on macOS,
+privileged: systemd with CAP_NET_ADMIN on Linux (the unit runs as the installing
+user), no system service on macOS (the user service gets the kernel overlay through
+the root network helper; a root LaunchDaemon would be a second identity),
 a Windows Service as LocalSystem. Because the service is privileged it creates the
 kernel TUN itself (wintun / utun / `/dev/net/tun`), at boot, once. The result is
 Tailscale parity: every native app (ssh, curl, the browser, anything) reaches

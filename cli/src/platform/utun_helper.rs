@@ -293,24 +293,32 @@ fn uninstall() -> Result<()> {
     Ok(())
 }
 
-/// Run `exe utun-helper <args>` through sudo: prompting at a terminal, and
-/// with `-n` (never prompting) otherwise.
+/// Run `exe utun-helper <args>` through sudo (see [`sudo_status`]).
 fn sudo(caps: &UiCapability, args: &[&str]) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut c = crate::platform::command("/usr/bin/sudo");
-    if !caps.interactive {
-        c.arg("-n");
-    }
-    let status = c.arg(&exe).arg("utun-helper").args(args).status().context("exec sudo")?;
+    let mut all: Vec<&std::ffi::OsStr> = vec![exe.as_os_str(), "utun-helper".as_ref()];
+    all.extend(args.iter().map(std::ffi::OsStr::new));
+    let status = sudo_status(caps, &all)?;
     if !status.success() {
         bail!("sudo {} utun-helper {} failed", exe.display(), args.join(" "));
     }
     Ok(())
 }
 
+/// The one privileged runner on macOS: `argv` through sudo, prompting at a
+/// terminal and with `-n` (never prompting) otherwise. Returns the exit
+/// status so a caller can tell which answers it accepts.
+pub(super) fn sudo_status(caps: &UiCapability, argv: &[&std::ffi::OsStr]) -> Result<std::process::ExitStatus> {
+    let mut c = crate::platform::command("/usr/bin/sudo");
+    if !caps.interactive {
+        c.arg("-n");
+    }
+    c.args(argv).status().context("exec sudo")
+}
+
 /// Should this run go ahead? Asked at a terminal; `--yes` answers it; a
 /// non-interactive run without `--yes` only reports.
-fn agreed(caps: &UiCapability, action: &str) -> bool {
+pub(super) fn agreed(caps: &UiCapability, action: &str) -> bool {
     caps.yes || (caps.interactive && caps.confirm(action).is_ok())
 }
 

@@ -277,6 +277,10 @@ pub(crate) async fn up_cmd(
                  To keep receiving in the background now: tunlion up --detach",
             ));
         }
+        // A system service an earlier release installed where this host has
+        // no system tier (macOS's root LaunchDaemon) is a second daemon under
+        // another identity: retired before the user service is (re)installed.
+        platform::retire_stale_system_service(caps)?;
         let exe = std::env::current_exe()?;
         // Install the platform's kernel-overlay right first, so the service's
         // first start already finds it (macOS helper, Linux cap + polkit).
