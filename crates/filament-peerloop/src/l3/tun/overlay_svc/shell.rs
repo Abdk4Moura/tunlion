@@ -1,0 +1,702 @@
+//! The Windows half of the overlay service: the pipe, the account checks,
+//! the SCM query, and the Wintun session the service owns. Both ends: the
+//! service (`serve`, run by the SCM as SYSTEM) and the user daemon's client
+//! (`attach`, `request`).
+
+use super::*;
+use crate::l3::tun::utun_helper::{one_line, parse, validate, Host, Refused, Request};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::net::IpAddr;
+use std::os::windows::io::AsRawHandle;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+
+/// How long a connection may sit before `open`; after it the session is the
+/// daemon's for as long as the overlay is up.
+const OPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a second connection waits for the first session to end (a
+/// daemon reopening its overlay closes the old session just before).
+const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Packets queued per direction before the sender waits.
+const PACKET_QUEUE: usize = 1024;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn from_wide(p: *const u16) -> String {
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+/// The user SID of a token, as `S-1-...`.
+unsafe fn token_sid(tok: HANDLE) -> Option<String> {
+    let mut len = 0u32;
+    GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut len);
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    if GetTokenInformation(tok, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+        return None;
+    }
+    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let mut s: *mut u16 = std::ptr::null_mut();
+    if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+        return None;
+    }
+    let out = from_wide(s);
+    LocalFree(s.cast());
+    Some(out)
+}
+
+/// The account SID of process `pid`, from its token.
+fn process_sid(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut tok: HANDLE = std::ptr::null_mut();
+        let ok = OpenProcessToken(h, TOKEN_QUERY, &mut tok);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        let sid = token_sid(tok);
+        CloseHandle(tok);
+        sid
+    }
+}
+
+/// This process's account SID.
+pub fn current_user_sid() -> Option<String> {
+    unsafe {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return None;
+        }
+        let sid = token_sid(tok);
+        CloseHandle(tok);
+        sid
+    }
+}
+
+/// The installed service's command line, when it is installed: its
+/// `ImagePath` in the SCM's registry key, which every account may read (the
+/// SCM's own query is refused to a batch or service logon).
+pub fn installed_image_path() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_NOEXPAND};
+    let key = wide(&format!(r"SYSTEM\CurrentControlSet\Services\{SERVICE}"));
+    let value = wide("ImagePath");
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    unsafe {
+        let mut len = 0u32;
+        let rc = RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut len);
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+        let rc = RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len);
+        if rc != 0 {
+            return None;
+        }
+        Some(from_wide(buf.as_ptr()))
+    }
+}
+
+/// Is the overlay service installed for this account?
+pub fn serves_this_user() -> bool {
+    current_user_sid().is_some_and(|me| serves(installed_image_path().as_deref(), &me))
+}
+
+// ---- framing ---------------------------------------------------------------
+
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut h = [0u8; FRAME_HEADER];
+    r.read_exact(&mut h).await?;
+    let (kind, len) = parse_header(h).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await?;
+    Ok((kind, body))
+}
+
+async fn put_frame<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, body: &[u8]) -> std::io::Result<()> {
+    let h = frame_header(kind, body.len()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    w.write_all(&h).await?;
+    w.write_all(body).await
+}
+
+/// One pipe's writer: control lines first, then packets, batched into
+/// large writes and flushed when nothing more is queued.
+async fn write_frames<W: AsyncWrite + Unpin>(
+    w: W,
+    mut ctrl: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut pkts: mpsc::Receiver<Vec<u8>>,
+) {
+    let mut w = tokio::io::BufWriter::with_capacity(256 * 1024, w);
+    loop {
+        let first = tokio::select! {
+            biased;
+            c = ctrl.recv() => c.map(|c| (FRAME_CONTROL, c)),
+            p = pkts.recv() => p.map(|p| (FRAME_PACKET, p)),
+        };
+        let Some((kind, body)) = first else { return };
+        if put_frame(&mut w, kind, &body).await.is_err() {
+            return;
+        }
+        loop {
+            let next = match ctrl.try_recv() {
+                Ok(c) => (FRAME_CONTROL, c),
+                Err(_) => match pkts.try_recv() {
+                    Ok(p) => (FRAME_PACKET, p),
+                    Err(_) => break,
+                },
+            };
+            if put_frame(&mut w, next.0, &next.1).await.is_err() {
+                return;
+            }
+        }
+        if w.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+// ---- the service (SYSTEM) --------------------------------------------------
+
+/// The pipe's security attributes for `owner` ([`pipe_sddl`]). Leaked: the
+/// service keeps them for its whole life.
+fn security_attributes(owner: &str) -> Result<usize> {
+    let sddl = wide(&pipe_sddl(owner).map_err(|e| anyhow!(e))?);
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+        bail!("build the pipe's security descriptor: {}", std::io::Error::last_os_error());
+    }
+    let sa = Box::new(SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    });
+    Ok(Box::into_raw(sa) as usize)
+}
+
+fn pipe_instance(sa: usize, first: bool) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+    let mut o = ServerOptions::new();
+    o.first_pipe_instance(first).reject_remote_clients(true).pipe_mode(PipeMode::Byte);
+    // SAFETY: `sa` is a leaked, valid SECURITY_ATTRIBUTES.
+    unsafe { o.create_with_security_attributes_raw(PIPE, sa as *mut c_void) }
+}
+
+/// Serve `opts.owner` on [`PIPE`] until `stop` resolves; then end every
+/// session (removing its adapter and names) and return. `ready` runs once
+/// the pipe exists (the SCM's RUNNING).
+pub async fn serve(opts: ServiceOptions, ready: impl FnOnce(), stop: impl std::future::Future<Output = ()>) -> Result<()> {
+    if !crate::l3::tun::windows::process_is_elevated() {
+        bail!("the overlay service must run as SYSTEM");
+    }
+    // Rules a service that did not get to clean up left (a crash, power loss).
+    if let Err(e) = names(&opts.adapter, &[]) {
+        eprintln!("could not remove leftover device-name rules: {e}");
+    }
+    let sa = security_attributes(&opts.owner)?;
+    // First instance: nobody else may already own this pipe name.
+    let mut server = pipe_instance(sa, true).with_context(|| format!("create {PIPE} (is another copy running?)"))?;
+    ready();
+    eprintln!(
+        "overlay service: serving {} on {PIPE}, adapter {}, allowlist {:?}, exit nodes {}",
+        opts.owner,
+        opts.adapter,
+        opts.allow,
+        if opts.exits { "allowed" } else { "not allowed" }
+    );
+    let opts = Arc::new(opts);
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let (end_tx, end_rx) = tokio::sync::watch::channel(false);
+    let mut sessions = tokio::task::JoinSet::new();
+    tokio::pin!(stop);
+    loop {
+        let connected = tokio::select! {
+            () = &mut stop => None,
+            c = server.connect() => Some(c),
+        };
+        let Some(c) = connected else { break };
+        let next = pipe_instance(sa, false)?;
+        let conn = std::mem::replace(&mut server, next);
+        match c {
+            Ok(()) => {
+                sessions.spawn(session(conn, opts.clone(), slot.clone(), end_rx.clone()));
+            }
+            Err(e) => eprintln!("accept: {e}"),
+        }
+    }
+    let _ = end_tx.send(true);
+    while sessions.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// One connection's live adapter.
+struct Live {
+    name: String,
+    index: u32,
+    adapter: Arc<wintun::Adapter>,
+    session: Arc<wintun::Session>,
+    addrs: Vec<IpAddr>,
+    routes: Vec<Prefix>,
+    dns: bool,
+}
+
+impl Live {
+    /// The end of a session: its names, then the adapter (Wintun deletes it
+    /// with its addresses and routes). Fail open: nothing of ours is left to
+    /// capture the machine's traffic.
+    fn teardown(self) {
+        if self.dns {
+            if let Err(e) = names(&self.name, &[]) {
+                eprintln!("could not remove the device-name rules of {}: {e}", self.name);
+            }
+        }
+        let _ = self.session.shutdown();
+        drop(self.session);
+        drop(self.adapter);
+        eprintln!("session ended: {} removed", self.name);
+    }
+}
+
+async fn session(
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    opts: Arc<ServiceOptions>,
+    slot: Arc<tokio::sync::Semaphore>,
+    mut end: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut pid = 0u32;
+    let peer = (unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } != 0)
+        .then(|| process_sid(pid))
+        .flatten();
+    let (mut rd, mut wr) = tokio::io::split(pipe);
+    if !sid_allowed(peer.as_deref(), &opts.owner) {
+        eprintln!("refused a connection from pid {pid} ({peer:?})");
+        let _ = put_frame(&mut wr, FRAME_CONTROL, b"err not permitted").await;
+        let _ = wr.flush().await;
+        return;
+    }
+    let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, slot.acquire_owned()).await else {
+        eprintln!("refused a second session (pid {pid})");
+        let _ = put_frame(&mut wr, FRAME_CONTROL, b"err busy: another session holds the overlay service").await;
+        return;
+    };
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
+    let writer = tokio::spawn(write_frames(wr, ctrl_rx, pkt_rx));
+    let mut live: Option<Live> = None;
+    loop {
+        let frame = tokio::select! {
+            _ = end.changed() => break,
+            f = async {
+                if live.is_none() {
+                    tokio::time::timeout(OPEN_WITHIN, read_frame(&mut rd)).await.unwrap_or_else(|_| {
+                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no open"))
+                    })
+                } else {
+                    read_frame(&mut rd).await
+                }
+            } => f,
+        };
+        match frame {
+            Ok((FRAME_CONTROL, body)) => {
+                let line = String::from_utf8_lossy(&body).into_owned();
+                let opts = opts.clone();
+                let pkts = pkt_tx.clone();
+                // Adapter and netsh work blocks; the session's state moves
+                // to the blocking pool and back.
+                let (back, reply) = tokio::task::spawn_blocking(move || {
+                    let mut live = live;
+                    let r = handle(&opts, &mut live, &line, &pkts);
+                    if let Err(e) = &r {
+                        eprintln!("refused {line:?}: {e}");
+                    }
+                    (live, r)
+                })
+                .await
+                .unwrap_or_else(|e| (None, Err(format!("request task: {e}"))));
+                live = back;
+                let text = match reply {
+                    Ok(Some(name)) => format!("ok {name}"),
+                    Ok(None) => "ok".into(),
+                    Err(e) => format!("err {}", one_line(&e)),
+                };
+                if ctrl_tx.send(text.into_bytes()).is_err() {
+                    break;
+                }
+            }
+            Ok((_, pkt)) => match &live {
+                Some(l) => {
+                    // A full ring drops the packet, as a NIC would.
+                    let _ = crate::l3::tun::windows::inject(&l.session, &pkt);
+                }
+                None => break,
+            },
+            Err(_) => break,
+        }
+    }
+    if let Some(l) = live {
+        let _ = tokio::task::spawn_blocking(move || l.teardown()).await;
+    }
+    writer.abort();
+}
+
+/// Validate and carry out one request for this connection. `Ok(Some(name))`:
+/// the adapter `open` created.
+fn handle(opts: &ServiceOptions, live: &mut Option<Live>, line: &str, pkts: &mpsc::Sender<Vec<u8>>) -> Result<Option<String>, String> {
+    let req = parse(line)?;
+    let e = |e: anyhow::Error| format!("{e:#}");
+    let (addrs, subnets) = host_addresses().map_err(e)?;
+    let routes = match req {
+        Request::Route { .. } => routing_table().map_err(e)?,
+        _ => Vec::new(),
+    };
+    let unknown = crate::l3::dns::Upstream::Unknown;
+    let (resolver_domains, upstream) = match req {
+        Request::Dns(Some(d)) => {
+            let mut up = [unknown; 2];
+            for (slot, l) in up.iter_mut().zip(d.labels()) {
+                *slot = crate::l3::public_domain_check(l.as_str());
+            }
+            (crate::l3::names_svc::host_search_domains_beside(&opts.adapter), up)
+        }
+        _ => (Vec::new(), [unknown; 2]),
+    };
+    let own = live.as_ref().map(|l| l.addrs.clone()).unwrap_or_default();
+    let own_if = live.as_ref().map(|l| l.index.to_string());
+    let host = Host {
+        addrs: &addrs,
+        subnets: &subnets,
+        routes: &routes,
+        own: &own,
+        own_pins: &[],
+        own_if: own_if.as_deref(),
+        allow: &opts.allow,
+        allow_exit: opts.exits,
+        resolver_domains: &resolver_domains,
+        upstream,
+    };
+    validate(&req, live.is_some(), &host)?;
+    match req {
+        Request::Open { addr, mtu } => {
+            let (adapter, session) =
+                crate::l3::tun::windows::wintun_adapter(&opts.adapter, &format!("{addr}/128"), mtu, false).map_err(e)?;
+            let index = adapter.get_adapter_index().map_err(|x| format!("adapter index: {x}"))?;
+            // Wintun ring -> the pipe. Ends when the session shuts down or
+            // the connection's writer is gone.
+            let (rs, tx) = (session.clone(), pkts.clone());
+            std::thread::spawn(move || {
+                while let Ok(p) = rs.receive_blocking() {
+                    if tx.blocking_send(p.bytes().to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            *live = Some(Live {
+                name: opts.adapter.clone(),
+                index,
+                adapter,
+                session,
+                addrs: vec![IpAddr::V6(addr)],
+                routes: Vec::new(),
+                dns: false,
+            });
+            Ok(Some(opts.adapter.clone()))
+        }
+        Request::Addr(a) => {
+            let l = live.as_mut().expect("validated");
+            crate::l3::tun::windows::add_addr_here(&format!("{a}/32"), &l.name).map_err(e)?;
+            l.addrs.push(IpAddr::V4(a));
+            Ok(None)
+        }
+        Request::Route { add, net } => {
+            let l = live.as_mut().expect("validated");
+            if !add && !l.routes.contains(&net) {
+                return Err(format!("{net} was not added by this connection"));
+            }
+            if add {
+                crate::l3::tun::windows::netsh_route_add(&net.to_string(), &l.name).map_err(e)?;
+                // netsh reports an existing route as "already exists": own it
+                // only if the table now sends it to this adapter.
+                let here = routing_table().map_err(e)?.iter().any(|(r, i)| *r == net && *i == l.index.to_string());
+                if !here {
+                    return Err(format!("{net} is not routed to {} after adding it", l.name));
+                }
+                l.routes.push(net);
+            } else {
+                crate::l3::tun::windows::netsh_route_del(&net.to_string(), &l.name).map_err(e)?;
+                l.routes.retain(|r| *r != net);
+            }
+            Ok(None)
+        }
+        Request::Dns(domains) => {
+            let l = live.as_mut().expect("validated");
+            let labels: Vec<String> = domains.map(|d| d.labels().iter().map(|l| l.as_str().to_string()).collect()).unwrap_or_default();
+            names(&l.name, &labels).map_err(e)?;
+            l.dns = !labels.is_empty();
+            Ok(None)
+        }
+        Request::Exit(_) => Err(EXIT_NOT_BUILT.into()),
+    }
+}
+
+/// Apply (or, empty, withdraw) the NRPT rules for `domains` on `dev`.
+fn names(dev: &str, domains: &[String]) -> Result<()> {
+    let out = crate::l3::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &crate::l3::nrpt_script(dev, domains)])
+        .output()
+        .context("exec powershell")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("{}", err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("the DNS client settings failed"));
+    }
+    Ok(())
+}
+
+fn sockaddr_ip(a: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<IpAddr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    unsafe {
+        match a.si_family {
+            AF_INET => Some(IpAddr::V4(u32::from_be(a.Ipv4.sin_addr.S_un.S_addr).into())),
+            AF_INET6 => Some(IpAddr::V6(a.Ipv6.sin6_addr.u.Byte.into())),
+            _ => None,
+        }
+    }
+}
+
+/// Every unicast address on every interface, both families, and the IPv4
+/// subnets they sit on. An unreadable table refuses the request.
+fn host_addresses() -> Result<(Vec<IpAddr>, Vec<Prefix>)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_TABLE};
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+    let (mut addrs, mut subnets) = (Vec::new(), Vec::new());
+    unsafe {
+        let mut t: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        let rc = GetUnicastIpAddressTable(AF_UNSPEC, &mut t);
+        if rc != 0 {
+            bail!("the address table is unreadable ({}), so the request is refused", std::io::Error::from_raw_os_error(rc as i32));
+        }
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+        for r in rows {
+            if let Some(ip) = sockaddr_ip(&r.Address) {
+                addrs.push(ip);
+                if ip.is_ipv4() {
+                    if let Some(n) = Prefix::new(ip, r.OnLinkPrefixLength) {
+                        subnets.push(n);
+                    }
+                }
+            }
+        }
+        FreeMibTable(t.cast());
+    }
+    Ok((addrs, subnets))
+}
+
+/// The routing table, both families: each route and its interface index.
+fn routing_table() -> Result<Vec<(Prefix, String)>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+    let mut out = Vec::new();
+    unsafe {
+        let mut t: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let rc = GetIpForwardTable2(AF_UNSPEC, &mut t);
+        if rc != 0 {
+            bail!("the routing table is unreadable ({}), so the request is refused", std::io::Error::from_raw_os_error(rc as i32));
+        }
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+        for r in rows {
+            let Some(ip) = sockaddr_ip(&r.DestinationPrefix.Prefix) else { continue };
+            if let Some(p) = Prefix::new(ip, r.DestinationPrefix.PrefixLength) {
+                out.push((p, r.InterfaceIndex.to_string()));
+            }
+        }
+        FreeMibTable(t.cast());
+    }
+    Ok(out)
+}
+
+// ---- the daemon (user) -----------------------------------------------------
+
+/// One connection to the service, shared by the device and the requests.
+struct Conn {
+    ctrl: mpsc::UnboundedSender<Vec<u8>>,
+    /// Replies owed, oldest first: the service answers in order.
+    replies: Mutex<VecDeque<oneshot::Sender<String>>>,
+}
+
+static CURRENT: Mutex<Option<Arc<Conn>>> = Mutex::new(None);
+
+fn current() -> Option<Arc<Conn>> {
+    CURRENT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Is this process's overlay the service's (a session is open)?
+pub fn attached() -> bool {
+    current().is_some()
+}
+
+impl Conn {
+    /// Queue `line`; the reply arrives on the returned receiver.
+    fn ask(&self, line: &str) -> Result<oneshot::Receiver<String>> {
+        let (tx, rx) = oneshot::channel();
+        let mut q = self.replies.lock().unwrap_or_else(|p| p.into_inner());
+        q.push_back(tx);
+        self.ctrl.send(line.as_bytes().to_vec()).map_err(|_| anyhow!("the overlay service session ended"))?;
+        Ok(rx)
+    }
+}
+
+fn answer(line: &str, reply: std::result::Result<String, oneshot::error::RecvError>) -> Result<String> {
+    let reply = reply.map_err(|_| anyhow!("the overlay service session ended"))?;
+    if let Some(rest) = reply.strip_prefix("err ") {
+        return Err(Refused { request: line.to_string(), reason: rest.to_string() }.into());
+    }
+    match reply.strip_prefix("ok") {
+        Some(rest) => Ok(rest.trim().to_string()),
+        None => bail!("the overlay service answered `{reply}` to `{line}`"),
+    }
+}
+
+/// One request over the open session, from a thread that may block (the
+/// blocking pool: every Windows route/addr/names call runs there).
+pub fn request(line: &str) -> Result<()> {
+    let conn = current().ok_or_else(|| anyhow!("no overlay service session"))?;
+    let rx = conn.ask(line)?;
+    answer(line, rx.blocking_recv()).map(|_| ())
+}
+
+/// The packet side of a session: what `KernelTun` reads and writes.
+pub struct Attached {
+    packets: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    out: mpsc::Sender<Vec<u8>>,
+    conn: Arc<Conn>,
+}
+
+impl Attached {
+    pub async fn recv(&self) -> Result<Vec<u8>> {
+        self.packets.lock().await.recv().await.ok_or_else(|| anyhow!("the overlay service session ended"))
+    }
+
+    pub async fn send(&self, packet: &[u8]) -> Result<usize> {
+        self.out.send(packet.to_vec()).await.map_err(|_| anyhow!("the overlay service session ended"))?;
+        Ok(packet.len())
+    }
+}
+
+impl Drop for Attached {
+    /// The device is gone: so is the session (closing the pipe ends it at
+    /// the service, which removes the adapter and the names).
+    fn drop(&mut self) {
+        let mut cur = CURRENT.lock().unwrap_or_else(|p| p.into_inner());
+        if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.conn)) {
+            *cur = None;
+        }
+    }
+}
+
+/// Open the pipe as the daemon: read and write without
+/// FILE_CREATE_PIPE_INSTANCE (the pipe grants no more), overlapped for
+/// tokio, identification-only for the server. Then check the server is the
+/// service (SYSTEM), not something that took the name first.
+fn connect_blocking() -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(0x0012_019b)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(PIPE)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "the tunlion overlay service is installed but not running ({PIPE} is absent); start it with `sc start {SERVICE}` as Administrator"
+        ),
+        Err(e) => bail!("the tunlion overlay service did not accept this account at {PIPE}: {e}"),
+    };
+    let mut server_pid = 0u32;
+    if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut server_pid) } == 0 {
+        bail!("{PIPE}: who serves it: {}", std::io::Error::last_os_error());
+    }
+    let server = process_sid(server_pid);
+    if server.as_deref() != Some(SYSTEM_SID) {
+        bail!("{PIPE} is served by pid {server_pid} ({}), not the overlay service; refusing it", server.unwrap_or_else(|| "unknown account".into()));
+    }
+    // SAFETY: an owned, overlapped pipe handle; tokio takes it over.
+    Ok(unsafe { tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?)
+}
+
+/// Open a session for `cidr` (`<overlay v6>/128`) with `mtu`: the adapter
+/// the service created, and the packet side. From a blocking-pool thread.
+pub fn attach(cidr: &str, mtu: u32) -> Result<(Attached, String)> {
+    // The service serves one session: end ours before asking for another.
+    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let pipe = connect_blocking()?;
+    let (mut rd, wr) = tokio::io::split(pipe);
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
+    let conn = Arc::new(Conn { ctrl: ctrl_tx, replies: Mutex::new(VecDeque::new()) });
+    // Owed before anything can arrive: a refusal comes at once.
+    let line = format!("open {cidr} {mtu}");
+    let rx = conn.ask(&line)?;
+    tokio::spawn(write_frames(wr, ctrl_rx, out_rx));
+    let reader = conn.clone();
+    tokio::spawn(async move {
+        loop {
+            // The device dropped its receiver: end the session (the pipe
+            // closes once both halves are gone).
+            let frame = tokio::select! {
+                () = in_tx.closed() => break,
+                f = read_frame(&mut rd) => f,
+            };
+            match frame {
+                Ok((FRAME_CONTROL, body)) => {
+                    let owed = reader.replies.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                    match owed {
+                        Some(tx) => {
+                            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+                        }
+                        None => break, // an answer nobody asked for
+                    }
+                }
+                Ok((_, pkt)) => {
+                    if in_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // Every owed reply fails; the device's recv ends.
+        reader.replies.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    });
+    let name = answer(&line, rx.blocking_recv())?;
+    if !crate::l3::tun::overlay_svc::adapter_name_ok(&name) {
+        bail!("the overlay service named its adapter `{name}`");
+    }
+    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = Some(conn.clone());
+    Ok((Attached { packets: tokio::sync::Mutex::new(in_rx), out: out_tx, conn }, name))
+}

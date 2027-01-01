@@ -72,14 +72,9 @@ fn options(args: &[&str]) -> Result<Options> {
         let v = it.next().ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))?;
         match *flag {
             "--owner-uid" => owner = Some(v.parse::<u32>().ok().filter(|u| *u != 0).ok_or_else(|| anyhow::anyhow!("--owner-uid must be a non-root uid"))?),
-            "--allow-route" => {
-                let p: Prefix = v.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-                let min = if p.addr.is_ipv4() { 8 } else { 16 };
-                if p.len < min {
-                    bail!("--allow-route {p}: wider than /{min}");
-                }
-                allow.push(p);
-            }
+            "--allow-route" => allow.push(
+                filament_peerloop::l3::tun::utun_helper::install_allow_route(v).map_err(|e| anyhow::anyhow!(e))?,
+            ),
             "--protocol" => {
                 v.parse::<u32>().map_err(|_| anyhow::anyhow!("--protocol must be a number"))?;
             }
@@ -346,11 +341,7 @@ pub(super) fn sudo_prefix(caps: &UiCapability) -> &'static [&'static str] {
     if caps.interactive { &["/usr/bin/sudo"] } else { &["/usr/bin/sudo", "-n"] }
 }
 
-/// Should this run go ahead? Asked at a terminal; `--yes` answers it; a
-/// non-interactive run without `--yes` only reports.
-pub(super) fn agreed(caps: &UiCapability, action: &str) -> bool {
-    caps.yes || (caps.interactive && caps.confirm(action).is_ok())
-}
+use super::agreed;
 
 /// `up --install`: offer the helper when the daemon will not be root.
 pub(crate) fn offer(caps: &UiCapability) {

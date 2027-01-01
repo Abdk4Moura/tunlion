@@ -961,13 +961,9 @@ fn hosts_path() -> std::path::PathBuf {
 fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
     #[cfg(windows)]
     {
-        let out = super::command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &windows_resolver_script(crate::mesh::IFNAME)])
-            .output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let (servers, search) = dns::resolv_conf(&text);
+        let (servers, search) = windows_resolv(crate::mesh::IFNAME);
         if !servers.is_empty() || !search.is_empty() {
-            return (servers.into_iter().filter(not_overlay).collect(), search);
+            return (servers, search);
         }
     }
     #[cfg(target_os = "linux")]
@@ -983,6 +979,25 @@ fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
         }
     }
     (Vec::new(), Vec::new())
+}
+
+/// Windows: every adapter's DNS servers and search suffixes but `dev`'s, and
+/// the NRPT namespaces that are not ours.
+#[cfg(windows)]
+fn windows_resolv(dev: &str) -> (Vec<IpAddr>, Vec<String>) {
+    let out = super::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &windows_resolver_script(dev)])
+        .output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let (servers, search) = dns::resolv_conf(&text);
+    (servers.into_iter().filter(not_overlay).collect(), search)
+}
+
+/// The domains this Windows host resolves by itself, not counting adapter
+/// `dev` (the overlay service's own): what a `dns set` must not claim.
+#[cfg(windows)]
+pub(crate) fn host_search_domains_beside(dev: &str) -> Vec<String> {
+    windows_resolv(dev).1
 }
 
 /// Never our own responder, nor anything in the overlay.
@@ -1339,6 +1354,12 @@ async fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
 
 #[cfg(windows)]
 fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
+    // The overlay service's adapter: the service sets (and, when the
+    // session ends, removes) the rules.
+    if super::tun::overlay_svc::attached() {
+        let line = if domains.is_empty() { "dns clear".to_string() } else { format!("dns set {}", domains.join(" ")) };
+        return super::tun::overlay_svc::request(&line).map(|()| Applied::all(domains)).map_err(|e| format!("{e:#}"));
+    }
     let out = super::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
@@ -1360,6 +1381,11 @@ fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
 /// `tunlion uninstall`. A Linux link's settings go with the link, and the
 /// macOS helper removes its own keys when its session or it ends.
 pub fn withdraw_os_names() -> Result<(), String> {
+    // The overlay service removes its rules when the session ends.
+    #[cfg(windows)]
+    if super::tun::overlay_svc::attached() {
+        return Ok(());
+    }
     #[cfg(windows)]
     return register_blocking(crate::mesh::IFNAME, &[]).map(|_| ());
     #[cfg(target_os = "macos")]

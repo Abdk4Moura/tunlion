@@ -202,7 +202,7 @@ mod tests {
     }
 
     /// Case (b): the DLL is there, adapter creation was denied. Bundling the
-    /// DLL again would not help; the operator needs elevation or the service.
+    /// DLL again would not help; the operator needs the overlay service.
     #[test]
     fn a_denied_adapter_points_at_the_service_or_an_admin_shell() {
         let raw = format!(
@@ -214,7 +214,7 @@ mod tests {
         assert!(w.cause().contains("not elevated"), "{}", w.cause());
         assert_eq!(w.command(), None);
         assert!(w.advice().contains(kernel_overlay_how(OverlayPlatform::Windows)), "{}", w.advice());
-        assert!(!w.advice().contains("--install"), "no service exists on Windows: {}", w.advice());
+        assert!(w.advice().contains("overlay service") && w.advice().contains("tunlion up --install"), "{}", w.advice());
         // The one thing it must NOT say is "the DLL is missing".
         assert!(!w.advice().contains("wintun.dll is missing"), "{}", w.advice());
     }
@@ -249,7 +249,7 @@ mod tests {
     }
 
     /// The refusal classifies as its own case, names the folder, and its
-    /// advice is the one Windows hint (which names Program Files).
+    /// advice is the one Windows hint (the overlay service).
     #[test]
     fn a_user_writable_refusal_says_why_and_what_is_safe() {
         let raw = user_writable_refusal(r"C:\Users\Ann\AppData\Local\tunlion");
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(w, WintunFailure::UserWritable);
         assert!(raw.contains(r"C:\Users\Ann\AppData\Local\tunlion") && raw.contains("replace it or wintun.dll"), "{raw}");
         assert!(w.advice().contains(kernel_overlay_how(OverlayPlatform::Windows)), "{}", w.advice());
-        assert!(kernel_overlay_how(OverlayPlatform::Windows).contains("Program Files"));
+        assert!(kernel_overlay_how(OverlayPlatform::Windows).contains("overlay service"));
     }
 
     /// The classifier is also called from the non-Windows diagnosis path, so a
@@ -343,7 +343,11 @@ mod android;
 pub use android::{add_addr, add_route, clear_vpn_fd, del_route, ensure_net_admin_for_l3, install_vpn_fd, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
 
 #[cfg(target_os = "windows")]
-mod windows;
+pub(crate) mod windows;
+// The Windows overlay service's protocol, framing and access rules. Pure
+// parts compile (and are tested) everywhere; the pipe and Wintun shell is
+// Windows-only.
+pub mod overlay_svc;
 #[cfg(target_os = "windows")]
 pub use windows::{add_addr, add_route, del_route, ensure_net_admin_for_l3, kernel_rights, l3_blocker, l3_grant_pending, KernelTun};
 

@@ -147,8 +147,8 @@ impl ServiceHost {
         match self {
             ServiceHost::Systemd => String::new(),
             ServiceHost::Launchd => "On macOS, create a LaunchAgent plist in ~/Library/LaunchAgents/ and load it with launchctl.".into(),
-            // No Windows service exists (#177): say what gives the overlay and
-            // names instead, from the one hint.
+            // The daemon stays per user (#177); the overlay service gives the
+            // overlay and names. Say so, from the one hint.
             ServiceHost::WindowsService => format!(
                 "On Windows the kernel overlay and device names come from {}.",
                 filament_peerloop::mesh::kernel_overlay_how(filament_peerloop::mesh::OverlayPlatform::Windows)
@@ -880,7 +880,7 @@ fn retire_launch_daemon_blocking(caps: &crate::UiCapability, target: &str) -> Op
         return Some(crate::platform::launchd::unload(target).is_ok() && std::fs::remove_file(LAUNCH_DAEMON_PLIST).is_ok());
     }
     crate::render::stale_system_service_removing(target, LAUNCH_DAEMON_PLIST);
-    if !super::utun_helper::agreed(caps, "remove the root system service") {
+    if !super::agreed(caps, "remove the root system service") {
         return Some(false);
     }
     if crate::platform::launchd::unload_elevated(target, super::utun_helper::sudo_prefix(caps)).is_err() {

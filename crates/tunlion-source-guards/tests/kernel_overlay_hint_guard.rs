@@ -2,8 +2,9 @@
 //! answer: `filament_peerloop::mesh::kernel_overlay_how`. Every hint (the
 //! doctor's names row, the userspace note, the Wintun banner, the NRPT error,
 //! the `--install --system` refusal) prints it; nobody spells a platform's
-//! hint again. Windows has no service (#177), so no production text may send
-//! a Windows user to `tunlion up --install --system` as administrator.
+//! hint again. The Windows daemon has no system service (#177; the overlay
+//! service is what `up --install` offers), so no production text may send a
+//! Windows user to `tunlion up --install --system` as administrator.
 
 const HOME: &str = "crates/filament-peerloop/src/mesh.rs";
 
@@ -25,7 +26,7 @@ fn production_lines() -> Vec<(String, String)> {
 /// The per-platform hint words live in `kernel_overlay_how` only.
 #[test]
 fn only_kernel_overlay_how_spells_a_platform_hint() {
-    let words = ["in an Administrator terminal", "asks for sudo once", "Windows has no tunlion service"];
+    let words = ["in an Administrator terminal", "asks for sudo once", "Windows has no tunlion service", "one administrator approval"];
     let stray: Vec<_> = production_lines()
         .into_iter()
         .filter(|(rel, l)| rel != HOME && words.iter().any(|w| l.contains(w)))

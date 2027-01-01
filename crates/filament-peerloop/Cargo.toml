@@ -165,6 +165,15 @@ windows-sys = { version = "0.59", features = [
     # (shell::user_env::os_account_environment).
     "Win32_System_Environment",
     "Win32_System_Threading",
+    # The overlay service (l3::tun::overlay_svc): its pipe and its client's
+    # account checks, the installed service's registry key, and the address and route tables it
+    # validates requests against.
+    "Win32_System_Pipes",
+    "Win32_Security_Authorization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
 ] }
 
 [dev-dependencies]

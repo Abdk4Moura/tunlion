@@ -136,6 +136,19 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// A public prefix an installer may allow the helper to route
+/// (`--allow-route`): a canonical prefix no wider than /8 (IPv4) or /16
+/// (IPv6). The macOS network helper and the Windows overlay service both
+/// take their allowlist through this. Pure.
+pub fn install_allow_route(v: &str) -> Result<Prefix, String> {
+    let p: Prefix = v.parse()?;
+    let min = if p.addr.is_ipv4() { 8 } else { 16 };
+    if p.len < min {
+        return Err(format!("--allow-route {p}: wider than /{min}"));
+    }
+    Ok(p)
+}
+
 /// Longest request line accepted: longer than the longest valid request
 /// (`dns set` with two 63-byte labels,
 /// 135 bytes); a longer line gets an error reply, never the end of the session.
