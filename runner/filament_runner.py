@@ -8,8 +8,9 @@ WITHOUT the ad-hoc remote-shell pattern. The host pushes a job *spec* plus a
 FIXED box-side executor, then invokes that single executor; it never pipes
 arbitrary commands across a shell.
 
-This is "submit / await / fetch a named job", not "shell into a host".
-See docs/research/remote-accelerator-offload.md §3-§4.
+This is "submit / await / fetch a named job", not "shell into a host". It is
+its own runner because no orchestrator (SkyPilot, Ray) can attach to a box that
+runs no sshd.
 
 ------------------------------------------------------------------------------
 Transport model
@@ -23,7 +24,7 @@ Everything is discrete FILE TRANSFERS — no long-lived interactive stream to dr
 A box-side `watcher.py` picks the job up off the inbox, runs it, and sends the
 manifest + outputs back (manifest LAST = completion signal). `--relay` is forced
 on for stability. This replaces the v1 PTY control plane that hung on the flaky
-Colab->dvps link (docs/runner/jobrunner-challenges.md).
+Colab->dvps link.
 
 LEGACY (PTY control, DEPRECATED for WAN) — `RunnerBox`, kept for reference/local
 parity. A tunlion "device" is a pair secret; a petname is a local alias. It used
@@ -579,7 +580,7 @@ class RunnerBox:
 #
 # The PTY-based RunnerBox above keeps ONE long-lived interactive stream up for the
 # whole job; on the flaky Colab->dvps link that stream drops every few seconds and
-# the host hangs forever in open_session() (docs/runner/jobrunner-challenges.md).
+# the host hangs forever in open_session().
 #
 # FileRunnerBox uses ONLY discrete file transfers, which the diagnosis proved
 # survive the drops (they retry/resume and the bytes land):
