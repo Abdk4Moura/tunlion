@@ -722,7 +722,7 @@ impl Drop for Session {
 
 /// A code is claimable for 10 minutes, never past the access it introduces.
 pub(crate) fn claim_window_end(now: u64, lifetime: Lifetime) -> u64 {
-    let window = now.saturating_add(crate::access_ui::claim_window_secs());
+    let window = now.saturating_add(crate::access_ui::CLAIM_WINDOW_SECS);
     match lifetime {
         Lifetime::ExpiresAt(at) => window.min(at),
         Lifetime::UntilEnded => window,

@@ -701,8 +701,7 @@ jobs:
       # The launch line, end to end: `tunlion add --allow shell --expires ...`
       # on a host in a pty, the real web app in Chromium redeems the code and
       # runs a command in the shell; the time limit ends it; a port-only code
-      # gives no shell. It reuses this job's test-hooks binary (the hook only
-      # shortens the claim window so the limit is reached in the step).
+      # gives no shell. It reuses this job's test-hooks binary.
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with:

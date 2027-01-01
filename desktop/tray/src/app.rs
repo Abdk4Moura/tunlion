@@ -1198,7 +1198,7 @@ pub fn open_or_focus(slot: &mut Option<Child>, exe: &Path, args: &[String], rout
     if let Some(w) = slot.as_mut()
         && matches!(w.try_wait(), Ok(None))
     {
-        common::write_atomic(&common::state_file(common::WINDOW_ROUTE_REQUEST), route.as_bytes())?;
+        common::hand_route(route)?;
         return Ok(true);
     }
     if let Some(mut old) = slot.take() {

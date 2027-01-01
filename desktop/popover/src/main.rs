@@ -66,6 +66,10 @@ fn main() {
     // A panic ends this process (release: abort); the tray says why.
     tunlion_desktop_common::note_panics();
     if args.window {
+        // One window: a start while one runs hands its deep link to that
+        // window (to the front, on the link) and ends here.
+        let route = args.get("--route").unwrap_or_default();
+        let Some(_window) = tunlion_desktop_common::claim_window(&route) else { return };
         if let Err(e) = pop::init_backend(false) {
             eprintln!("tunlion-popover: no window backend: {e}");
             std::process::exit(1);
