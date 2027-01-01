@@ -70,6 +70,10 @@ pub(crate) struct Refused {
     pub request: Option<AskState>,
     /// The full explanation as before (head plus remedy).
     pub text: String,
+    /// The access it wanted ended (at its own end or by its owner): `text`
+    /// says so in the one ended sentence, and no "no shell access" block is
+    /// added, which is for access there never was.
+    pub ended: bool,
 }
 
 impl std::fmt::Display for Refused {
@@ -96,10 +100,9 @@ fn build(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code:
     match code {
         Some(c) if filament_peerloop::refusal::askable(c) => {
             let head = text.lines().next().unwrap_or_default().to_string();
-            let me = as_name
-                .or_else(|| crate::refusal::name_from_reason(&reason))
-                .unwrap_or_else(crate::display_name);
-            Refused { peer: peer.address_form().to_string(), me, head, request, text }.into()
+            let me = crate::refusal::me_as_listed(as_name.as_deref(), &reason);
+            let ended = filament_peerloop::refusal::grant_ended_from_reason(&reason).is_some();
+            Refused { peer: peer.address_form().to_string(), me, head, request, text, ended }.into()
         }
         _ => anyhow::anyhow!(text),
     }
@@ -156,9 +159,12 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     if let Some(a) = r.request.as_ref().filter(|a| a.status == "pending") {
         return format!("{}\n  {}", r.head, queued_text(&crate::device_names::DeviceAddr::new(r.peer.as_str()), a.id));
     }
+    if r.ended {
+        return r.text.clone();
+    }
     let f = crate::refusal::peer_facts(&r.peer);
     let grant = if f.in_mesh {
-        format!("\n  Or its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(r.peer.as_str()), &f))
+        format!("\n  Or its owner can grant it {}", crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(r.peer.as_str()), &r.me, &f))
     } else {
         format!("\n  Or its owner runs on '{}': {}", r.peer, crate::refusal::grant_there_cmd(&r.me))
     };
@@ -343,7 +349,7 @@ where
         let peer = &refused.peer;
         let f = crate::refusal::peer_facts(peer);
         let then = if f.in_mesh {
-            format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(peer.as_str()), &f))
+            format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(peer.as_str()), &refused.me, &f))
         } else {
             format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me), peer = crate::device_names::shown(&peer))
         };
@@ -458,5 +464,27 @@ mod tests {
         assert!(e.downcast_ref::<Refused>().is_none());
         assert_eq!(ask_cmd(&crate::device_names::DeviceAddr::new("mac")), "tunlion shell mac --request");
         assert_eq!(ask_cmd(&crate::device_names::DeviceAddr::new("my mac")), "tunlion shell 'my mac' --request");
+    }
+
+    /// Access its owner ended reads as ended, in the one sentence, and the
+    /// askable refusal adds no "no shell access" block for access there never
+    /// was (agent demo 2027-01-01, after End now). A refusal for access there
+    /// never was names this device by the refusal's `as` (the owner's name
+    /// for it), never this host's name.
+    #[test]
+    fn an_ended_grant_reads_as_ended_and_the_grant_names_the_owners_name() {
+        let _cfg = crate::tests::scratch_config_dir("an_ended_grant_reads_as_ended_and_the_gr");
+        let peer = crate::device_names::DeviceAddr::new("build-box");
+        let mut w = filament_peerloop::refusal::Refused::coded(filament_peerloop::refusal::owner_grant_revoked_reason("shell"), Code::NotGranted);
+        w.as_name = Some("agent".into());
+        let r = refused_from("exec", &peer, &w).downcast::<Refused>().expect("an ended grant is askable again");
+        let t = not_asked_text(&r, "exec");
+        assert_eq!(t.lines().next().unwrap(), "'build-box' refused exec: your shell access on 'build-box' was ended by its owner");
+        assert_eq!(t.lines().count(), 2, "{t}");
+        assert!(!t.contains("No shell access") && !t.contains("not granted"), "{t}");
+        assert_eq!(r.me, "agent");
+        let f = crate::refusal::PeerFacts { in_mesh: true, key_groups: None };
+        let grant = crate::refusal::owner_grant_shell_text(&peer, &r.me, &f);
+        assert!(grant.ends_with("tunlion grant agent shell --on build-box"), "{grant}");
     }
 }

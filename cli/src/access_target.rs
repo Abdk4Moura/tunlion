@@ -179,8 +179,18 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
     )
 }
 
-/// The name this device gave `dk`, else its short key.
+/// The name a rule, an ask or a grant sentence gives `dk`: the name the
+/// device list gives it ([`crate::device_names::shown`]: the owner's signed
+/// name, a record's name, a join-key member's link name, as `devices` lists
+/// it), else the name this device gave it, else its short key. 2027-01-01
+/// agent demo: `rules` said "0af3c3868855 may open a shell" of the device
+/// `devices` listed as "agent".
 pub(crate) fn label(dk: &DeviceKey) -> String {
+    let key_name = filament_peerloop::device_ref::DeviceRef::for_key(dk, None).key_name;
+    let listed = crate::device_names::shown(&key_name);
+    if listed != key_name {
+        return shown(&listed);
+    }
     petname_of(dk).unwrap_or_else(|| device_id(dk)[..12].to_string())
 }
 

@@ -353,6 +353,14 @@ impl RecvLoop<'_> {
             if sibling_link && !store_owned && !mesh_vouched {
                 let hello_cert = identity::DeviceCert::from_json(&v["cert"]);
                 match (&hello_cert, owner.as_ref()) {
+                    // A self-certified certificate names no owner: a device
+                    // that joined with a group join key carries one. It is
+                    // this mesh's member once its redemption arrives, never
+                    // "another owner's device" (agent demo 2027-01-01).
+                    (Some(c), _) if !crate::recv::fleet::names_an_owner(c) => hello_cbs
+                        .iter()
+                        .find_map(|cb| fleet::proved_key(&v, cb).ok())
+                        .map(|k| (k, crate::recv::fleet::HelloProof::SelfCertified)),
                     (Some(c), Some(mine)) if cross_owner => {
                         let now_s = identity::now_secs();
                         hello_cbs.iter().find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok()).map(|k| {

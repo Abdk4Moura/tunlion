@@ -2636,7 +2636,8 @@ fn printed_hints_parse_as_typed() {
         ),
         crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new("mac")),
         crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), 1_800_000_600, 1_800_000_000),
-        crate::refusal::ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", 1_800_000_000, 1_800_000_060),
+        crate::refusal::ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", filament_peerloop::access_gate::GrantEnded::At(1_800_000_000), 1_800_000_060),
+        crate::refusal::ended_text("shell", &crate::device_names::DeviceAddr::new("mac"), "shell", filament_peerloop::access_gate::GrantEnded::ByOwner, 1_800_000_060),
         crate::fleet_ui::devices::review_hint(true).to_string(),
         crate::fleet_ui::devices::review_hint(false).to_string(),
         crate::fleet_ui::requests::render_approve_guard(3, "shell"),
@@ -2663,7 +2664,7 @@ fn printed_hints_parse_as_typed() {
         }
     }
     for f in &shapes {
-        rendered.push(crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new("ci-runner"), f));
+        rendered.push(crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new("ci-runner"), "laptop", f));
     }
     // `grant`'s own refusals for a device outside the mesh, both of them.
     {

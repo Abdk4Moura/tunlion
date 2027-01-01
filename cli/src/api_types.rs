@@ -40,12 +40,21 @@ pub struct Ask {
     /// The window it asked for (`1h`, `3d`, `never`); absent when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants: Option<String>,
+    /// The asker as `devices` lists it (`device_names::shown`: a join-key
+    /// member by its link name, never its key); absent when not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker_name: Option<String>,
+    /// The asker's relation to the owner (`your_device`, `person`, `guest`),
+    /// the core's one decision (`access_store::asker_kind_here`), as a signed
+    /// request's `asker_kind`; absent when this device holds no access store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker_kind: Option<String>,
 }
 
 impl Ask {
     /// An ask row, with the length its Accept grants filled in by the rule.
     pub fn new(ago: String, capability: String, id: u64, peer: String, wants: Option<String>) -> Ask {
-        Ask { accept: accept_window(wants.as_deref()), ago, capability, id, peer, wants }
+        Ask { accept: accept_window(wants.as_deref()), ago, capability, id, peer, wants, asker_name: None, asker_kind: None }
     }
 }
 

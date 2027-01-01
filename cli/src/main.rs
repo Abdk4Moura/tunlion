@@ -1471,7 +1471,9 @@ fn request_entry(value: &Value) -> Option<fleet_ui::requests::RequestEntry> {
     let capability = value["capability"].as_str()?;
     Some(fleet_ui::requests::RequestEntry {
         id: value["id"].as_u64()?,
-        peer: value["peer"].as_str()?.to_string(),
+        // Requests go by key name; the row names the device as `devices`
+        // lists it (a join-key member by its link name).
+        peer: crate::device_names::shown(value["peer"].as_str()?),
         capability: capability.to_string(),
         ago: request_ago(value["timestamp"].as_u64().unwrap_or(0)),
         // The request protocol does not carry provenance or a fingerprint.

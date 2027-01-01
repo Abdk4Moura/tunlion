@@ -1501,7 +1501,14 @@ pub mod serving {
                 mesh.owner(tunlion_objects::Object::Revoke { grant });
             })
             .await;
-            assert_ended(result, landed, controls);
+            // End now on a live grant: the close says its owner ended it.
+            let why = result.clone().expect_err("the sync must end");
+            assert_eq!(
+                crate::refusal::grant_ended_from_reason(&why),
+                Some(("files".to_string(), crate::access_gate::GrantEnded::ByOwner)),
+                "{why}"
+            );
+            assert_closed(why, landed, controls);
         }
 
         #[tokio::test]
@@ -1515,7 +1522,7 @@ pub mod serving {
             let why = result.clone().expect_err("the sync must end");
             assert_eq!(
                 crate::refusal::grant_ended_from_reason(&why),
-                Some(("files".to_string(), end)),
+                Some(("files".to_string(), crate::access_gate::GrantEnded::At(end))),
                 "{why}"
             );
             assert_closed(why, landed, controls);

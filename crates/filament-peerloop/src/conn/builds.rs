@@ -1888,6 +1888,26 @@ impl Conn {
     /// key the link authenticated (a key-joined device, placed by that name:
     /// `link_manager::eligible`). Display/roster names are NEVER used; a
     /// revoked, unbound or keyless link answers `None`.
+    /// The name a sentence about the peer on `pid` gives it, as the owner's
+    /// `devices` lists it: its proven name ([`Self::link_peer_name`]), else,
+    /// for a device known only by its key (a member through a join key), the
+    /// name its own presence said ([`crate::daemon_ctl::said_name`], the
+    /// listing's `said`), else its key name. A claim about itself, for
+    /// display only (a refusal's `as`): never a name to decide or key by.
+    pub fn link_shown_name(&self, pid: &str) -> Option<String> {
+        let proven = self.link_peer_name(pid)?;
+        if !crate::device_ref::DeviceRef::is_key_name(&proven) {
+            return Some(proven);
+        }
+        let l = self.links.get(pid)?;
+        Some(
+            crate::daemon_ctl::said_name(l.verified_name.as_deref(), &l.info, &l.name)
+                .as_str()
+                .filter(|n| !crate::device_ref::DeviceRef::is_key_name(n))
+                .map_or(proven, str::to_string),
+        )
+    }
+
     pub fn link_peer_name(&self, pid: &str) -> Option<String> {
         self.links
             .get(pid)

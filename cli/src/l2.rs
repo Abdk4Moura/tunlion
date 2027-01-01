@@ -532,10 +532,11 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
-/// May a verb dial this device cold (a fresh establish with a pair secret)?
-/// A pairing may; a member the owner made has none and never does. Pure.
-pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
-    paired || !member_only
+/// May a verb dial this device cold (a fresh establish with a pair secret or
+/// the fleet secret)? Any reach but the daemon's link; an unknown name is
+/// dialled so the dial says it is unknown in its own words. Pure.
+pub(crate) fn dials_cold(reach: crate::device_names::Reach) -> bool {
+    reach != crate::device_names::Reach::DaemonLink
 }
 
 /// [`dials_cold`] for the device at `peer`: THE one reading of
@@ -546,8 +547,7 @@ pub(crate) fn dials_cold(paired: bool, member_only: bool) -> bool {
 /// the link the daemon carries them on is `conn::warm_link_for` on its side
 /// (`crates/tunlion-source-guards/tests/link_decision_guard.rs`).
 pub(crate) fn dials_cold_to(peer: &crate::device_names::DeviceAddr) -> bool {
-    let peer = peer.address_form();
-    dials_cold(crate::device_names::pairing_of(peer).is_some(), crate::device_names::is_key_member_only(peer))
+    dials_cold(crate::device_names::reach_of(peer.address_form()))
 }
 
 /// Why a device with no pairing here could not be reached: it is reached only
@@ -755,16 +755,11 @@ async fn bring_up_to_known_in_span(
                     ));
                     (sec, false)
                 }
+                // A member reached only over the daemon's link returned
+                // above (`dials_cold_to`); what is left is a fleet path or no
+                // device by that name.
                 None => match (crate::fleet_indexed_name(peer_name.address_form()), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
-                    // A member reached only over the daemon's link: a key
-                    // member, or one of the owner's devices this device met
-                    // (it holds no fleet secret to dial it cold).
-                    _ if crate::device_names::is_key_member_only(peer_name.address_form())
-                        || crate::device_names::is_unpaired_owner_device(peer_name.address_form()) =>
-                    {
-                        return Err(key_member_err_now(peer_name).await)
-                    }
                     _ => bail!(
                         "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)",
                         peer_name = peer_name.shown()
@@ -1939,7 +1934,7 @@ fn forward_refusal_fix(peer: &crate::device_names::DeviceAddr, refused: &filamen
         crate::refusal::Code::NotGranted | crate::refusal::Code::ShellOff => crate::refusal::Code::TunnelOff,
         c => c,
     };
-    let me = refused.as_name.clone().or_else(|| crate::refusal::name_from_reason(reason)).unwrap_or_else(crate::display_name);
+    let me = crate::refusal::me_as_listed(refused.as_name.as_deref(), reason);
     Some(crate::refusal::remedy_from_reason(code, &peer, &me, reason))
 }
 
@@ -3196,9 +3191,11 @@ mod cold_dial_tests {
     /// fleet/unknown paths, a member-only device never reaches a dial.
     #[test]
     fn a_member_with_no_pairing_is_never_dialled_cold() {
-        assert!(dials_cold(true, false));
-        assert!(dials_cold(false, false));
-        assert!(!dials_cold(false, true));
+        use crate::device_names::Reach;
+        assert!(dials_cold(Reach::Paired));
+        assert!(dials_cold(Reach::Fleet));
+        assert!(dials_cold(Reach::Unknown), "an unknown name dials so the dial says it is unknown");
+        assert!(!dials_cold(Reach::DaemonLink));
     }
 }
 

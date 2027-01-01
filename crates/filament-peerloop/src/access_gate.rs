@@ -26,10 +26,10 @@ pub struct Verdict {
     /// When an allow by grant or by exception ends (UTC seconds); `None` for
     /// a refusal, an allow with no end, and an allow that rests on neither.
     pub until: Option<u64>,
-    /// For a refusal for want of a grant: when the grant that allowed it
-    /// ended (UTC seconds), so the refusal says it ended rather than that
-    /// there never was any. `None` otherwise.
-    pub ended: Option<u64>,
+    /// For a refusal for want of a grant: how the grant that allowed it
+    /// ended (at its own end, or by its owner's revoke), so the refusal says
+    /// it ended rather than that there never was any. `None` otherwise.
+    pub ended: Option<GrantEnded>,
     /// With `ended`: the verb of the grant that ended, when the ask rested on
     /// a verb's grant other than its own (a forward to a loopback port nothing
     /// published rides the shell grant). The refusal names that grant, so its
@@ -38,6 +38,35 @@ pub struct Verdict {
     /// For a refusal by a never: that never's name, so the refusal can link
     /// to the rule (`error.rule`). `None` otherwise.
     pub rule: Option<tunlion_objects::Hash>,
+}
+
+/// How the grant a refusal wanted ended: the engine's answer
+/// (`Engine::ended_at`, `Engine::ended_by_revoke`), said by
+/// [`crate::refusal::access_ended_sentence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantEnded {
+    /// It reached its own end at this time (UTC seconds).
+    At(u64),
+    /// Its owner ended it ("End now", `grants end-rule`) before its end.
+    ByOwner,
+    /// Both: a grant reached its end and another was ended by its owner.
+    /// A revoke carries no time, so which came last is not known here, and
+    /// the refusal says only that the access ended.
+    Ended,
+}
+
+impl GrantEnded {
+    /// THE reading of the engine's two answers: the latest own end among the
+    /// lapsed grants (`Engine::ended_at`) and whether its owner ended a grant
+    /// that would still allow (`Engine::ended_by_revoke`). Pure.
+    pub fn of(lapsed: Option<u64>, revoked: bool) -> Option<GrantEnded> {
+        match (lapsed, revoked) {
+            (Some(at), false) => Some(GrantEnded::At(at)),
+            (None, true) => Some(GrantEnded::ByOwner),
+            (Some(_), true) => Some(GrantEnded::Ended),
+            (None, false) => None,
+        }
+    }
 }
 
 impl Verdict {
@@ -735,9 +764,10 @@ pub fn with_decider<R>(
         // An owner device with no shell grant is refused as `OwnerShell`: a
         // grant it held that ended is an end for it too.
         let ended = (!allowed && matches!(reason, Reason::NoGrant | Reason::OwnerShell))
-            .then(|| engine.ended_at(&me, &them, ask))
-            .flatten()
-            .map(|t| t.max(0) as u64);
+            .then(|| {
+                GrantEnded::of(engine.ended_at(&me, &them, ask).map(|t| t.max(0) as u64), engine.ended_by_revoke(&me, &them, ask))
+            })
+            .flatten();
         let ended_on = ended.and_then(|_| match engine.basis(&me, &them, ask) {
             Ask::Use(verb) if Ask::Use(verb) != *ask => Some(verb),
             _ => None,

@@ -1598,6 +1598,23 @@ impl<'a> Engine<'a> {
         self.lapsed_end(t, s, &self.basis(t, s, ask))
     }
 
+    /// When the access [`decide`] refuses for want of a grant that its owner
+    /// ended: an unrevoked-but-for-a-counting-revoke grant matching the ask
+    /// whose own end is still ahead. It would allow now but for the revoke,
+    /// so the refusal says the access was ended, not that there never was
+    /// any ("End now" on a live grant). `false` when `decide` allows, refuses
+    /// for any other reason, or no such grant exists. Changes no decision.
+    ///
+    /// [`decide`]: Engine::decide
+    pub fn ended_by_revoke(&self, t: &str, s: &str, ask: &Ask) -> bool {
+        if !matches!(self.decide(t, s, ask), (false, Reason::NoGrant | Reason::OwnerShell)) {
+            return false;
+        }
+        let basis = self.basis(t, s, ask);
+        let ended = self.matching(t, s, &basis).any(|g| self.is_revoked(g) && self.grant_end(g, t, s) > self.now);
+        ended
+    }
+
     /// How long `t` and `s` stay as they are to each other: both members of
     /// the mesh, a linked mesh (no end), or `t`'s own introduction of `s`.
     fn inside_until(&self, t: &str, s: &str) -> Time {
