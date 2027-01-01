@@ -135,7 +135,7 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
                 else Hint(JoinStrings.INVITATION_OFF, HintTone.BAD)
         }
     }
-    var name by rememberSaveable { mutableStateOf(deviceName.orEmpty()) }
+    var name by rememberPhoneName(core, deviceName)
     val submitCode = (input as? JoinEntry.Input.PairingCode)?.code?.takeIf { codeSupported && fileBytes == null }
     fun joinCode() { val code = submitCode; if (code != null) onJoinCode(code, name) }
     fun joinKey(token: String) {
@@ -482,6 +482,27 @@ private fun Details(text: String) {
 }
 
 /**
+ * The name field's start: the name this phone is known by, else the core's default for it
+ * (TunlionCore.suggestDeviceName). Filled at most once per field, saved across recreation, and only
+ * while the field is still blank, so a typed or cleared name stays as the person left it.
+ */
+@Composable
+internal fun rememberPhoneName(core: TunlionCore, known: String?): MutableState<String> {
+    val name = rememberSaveable { mutableStateOf(known.orEmpty()) }
+    var filled by rememberSaveable { mutableStateOf(!known.isNullOrBlank()) }
+    LaunchedEffect(Unit) {
+        if (!filled) {
+            // No default leaves the field blank; the core still proposes its default on join.
+            val suggested = try { core.suggestDeviceName() } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { "" }
+            if (name.value.isBlank()) name.value = suggested
+            filled = true
+        }
+    }
+    return name
+}
+
+/**
  * Preview, then confirm (spec 6.1). Renders only the fields the core returned.
  * Join is offered only after a successful core preview whose `expired` flag is
  * false, and it hands back the very array that was previewed.
@@ -491,7 +512,7 @@ internal fun InvitationReview(core: TunlionCore, invitation: ByteArray, defaultN
     onJoin: (ByteArray, String) -> Unit) {
     val tl = LocalTl.current
     var result by remember(invitation) { mutableStateOf<InvitationPreviewResult?>(null) }
-    var name by rememberSaveable { mutableStateOf(defaultName.orEmpty()) }
+    var name by rememberPhoneName(core, defaultName)
     LaunchedEffect(invitation) {
         result = null
         result = try { core.previewInvitation(invitation) }

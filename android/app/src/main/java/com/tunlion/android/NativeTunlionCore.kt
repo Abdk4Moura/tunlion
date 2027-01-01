@@ -1,7 +1,6 @@
 package com.tunlion.android
 
 import android.content.Context
-import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -134,8 +133,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
     }
 
-    /** The platform's word for this phone is only the hint; the core makes it a servable name. */
-    override suspend fun suggestDeviceName(): String = withContext(Dispatchers.IO) { session.suggestDeviceName(Build.MODEL) }
+    /** The name field's start, the core's (Core.default_device_name); the platform's word is only its hint. */
+    override suspend fun suggestDeviceName(): String = withContext(Dispatchers.IO) {
+        session.defaultDeviceName(PhoneName.hint(context))
+    }
 
     override fun discardIdentity() { pending?.close(); pending = null }
 
@@ -229,7 +230,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
      */
     override suspend fun joinCode(code: String, name: String): CoreJoinOutcome = withContext(Dispatchers.IO) {
         val id = try {
-            session.redeemJoinCode(code, null, name.trim().takeIf { it.isNotEmpty() })
+            session.redeemJoinCode(code, null, name, PhoneName.hint(context))
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) {
             return@withContext CoreJoinOutcome.Failed(coreFailure(error))
@@ -300,7 +301,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         var devicePub = ""
         val result = runTransfer {
             try {
-                val joined = session.joinInvitation(bytes, name, null)
+                val joined = session.joinInvitation(bytes, name, PhoneName.hint(context), null)
                 joiningLine = joined.joiningLine
                 devicePub = joined.devicePub
                 CoreResult.Success
@@ -436,7 +437,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val result = try {
             runTransfer {
                 try {
-                    val joined = session.joinWithKey(key, name, null)
+                    val joined = session.joinWithKey(key, name, PhoneName.hint(context), null)
                     devicePub = joined.devicePub
                     joiningLine = joined.joiningLine
                     CoreResult.Success
