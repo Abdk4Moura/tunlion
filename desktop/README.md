@@ -419,7 +419,7 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 | Linux | `.AppImage` | Updates itself. "Add tunlion to the command line" writes a small shim in `~/.local/bin` |
 | Linux | `.deb`, `.rpm` (package `tunlion-desktop`) | Puts `/usr/bin/tunlion` in place: provides `tunlion-cli` and conflicts with (deb: replaces) the `tunlion` CLI package, so the two swap cleanly. Your package manager updates it; the app never rewrites its files |
 | Linux | AUR `tunlion-desktop-bin` | Tier 2, generated from each release's .deb |
-| Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer offers "Add tunlion to the command line" (`/PATH` when silent). Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
+| Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer adds tunlion and its `tl` shortcut to the command line (the user PATH) by default; `/NOPATH` opts out, interactive or silent. Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
 | macOS | `.dmg` | Ad-hoc signed, not notarized. The first time, open it, then go to System Settings > Privacy & Security and click **Open Anyway**. On older macOS, right-click the app and choose Open. "Add tunlion to the command line" symlinks `~/.local/bin/tunlion` |
 
 **First launch on the unsigned builds:** on macOS, open the app, then go to
