@@ -433,7 +433,15 @@ def start_mesh(c):
     py = os.environ.get("TUNLION_TEST_VENV", "python3")
     env = dict(os.environ, PORT=str(c.server_port), FIL_ASYNC_MODE="eventlet", FIL_SELF_MONKEYPATCH="1",
                FIL_CLAIM_LIMIT="1000000", FIL_PING_TIMEOUT="120", FIL_PING_INTERVAL="25")
-    c.spawn([py, "app.py"], "backend.log", env=env, cwd=c.cache / "src" / "backend")
+    # A copy of the backend pinned to loopback (app.py binds 0.0.0.0); the emulator reaches the
+    # host's loopback at 10.0.2.2, so nothing of build-1 is published (as backend.sh does).
+    be = c.scratch / "backend-src"
+    shutil.copytree(c.cache / "src" / "backend", be, ignore=shutil.ignore_patterns("__pycache__"))
+    app = (be / "app.py").read_text()
+    if 'host="0.0.0.0"' not in app and 'host="127.0.0.1"' not in app:
+        raise Fail("cannot pin the backend to 127.0.0.1 (app.py no longer names its host)")
+    (be / "app.py").write_text(app.replace('host="0.0.0.0"', 'host="127.0.0.1"'))
+    c.spawn([py, "app.py"], "backend.log", env=env, cwd=be)
     wait_for(f"the backend did not answer on {c.server}", lambda: subprocess.run(
         ["curl", "-fsS", "--max-time", "2", c.server + "/api/health"], capture_output=True).returncode == 0, 60, 0.5)
     owner = Dev(c, OWNER)
