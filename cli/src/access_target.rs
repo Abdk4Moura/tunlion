@@ -232,9 +232,17 @@ impl Words {
             &filament_peerloop::access_store::LocalState::default(),
             filament_peerloop::access_store::now_utc_secs(),
         );
+        // A deleted group (nothing holds it) answers to no name: its name is
+        // free, and `group:<name>` makes a new group, never the old one again.
+        let held = filament_peerloop::rules_view::held_groups(
+            store,
+            None,
+            &filament_peerloop::access_store::LocalState::default(),
+            filament_peerloop::access_store::now_utc_secs(),
+        );
         let (mut device_groups, mut service_groups): (BTreeMap<String, Vec<GroupId>>, BTreeMap<String, Vec<GroupId>>) =
             Default::default();
-        for (g, (label, _)) in &book {
+        for (g, (label, _)) in book.iter().filter(|(g, _)| held.contains(*g)) {
             let names = match label {
                 GroupLabel::Named(n) => vec![n.clone()],
                 GroupLabel::Disputed(ns) => ns.clone(),

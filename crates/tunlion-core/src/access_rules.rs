@@ -182,7 +182,9 @@ fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &
                     (g, l.group(&g), None)
                 }
                 (None, Some(n)) if add => {
-                    let taken = l.groups.iter().find(|(_, v)| v.as_str() == n).map(|(g, _)| *g);
+                    // A deleted group's name makes a new group, never the old one.
+                    let held = rules_view::held_groups(ps.store(), Some(me), ps.local_state(), now);
+                    let taken = l.groups.iter().find(|(g, v)| v.as_str() == n && held.contains(*g)).map(|(g, _)| *g);
                     match taken {
                         Some(g) => (g, n.to_string(), None),
                         None => {

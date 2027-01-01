@@ -264,7 +264,7 @@ pub fn group_rows(
             kind: "devices",
             services: BTreeSet::new(),
         })
-        .filter(|row| !holds(&row.id, row.members.clone(), &rules, &open_keys).is_empty())
+        .filter(|row| !holds(&row.id, standing(&engine, &row.id), &rules, &open_keys).is_empty())
         .collect();
     for g in service_ids {
         rows.push(GroupRow {
@@ -508,17 +508,30 @@ pub fn names_group(who: &Grantee, on: &Target, g: &GroupId) -> bool {
 }
 
 /// What holds a group of devices in being now. A group is made by its first
-/// member and is there while something holds it: a member, a join key still
-/// open that admits devices into it, or a rule (not revoked) that names it
-/// by its id. A group nothing holds is gone: [`group_rows`] leaves it out,
-/// and deleting a group ends everything here.
+/// member and is there while something holds it: a device a record still
+/// puts in it (a member now, or one whose membership ended but whose tag
+/// stands, so enrolling it again puts it back), a join key still open that
+/// admits devices into it, or a rule (not revoked) that names it by its id.
+/// A group nothing holds is gone: [`group_rows`] leaves it out, and
+/// deleting a group ends everything here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupHolds {
-    pub members: BTreeSet<DeviceKey>,
+    /// Each device a record puts in it, with those records.
+    pub members: BTreeMap<DeviceKey, Standing>,
     /// The open join keys that admit into it, by key id.
     pub keys: Vec<String>,
     /// The rules that name it, grants then nevers.
     pub rules: Vec<RuleRow>,
+}
+
+/// Why a device is in a group by the records: the nonces of the tags that
+/// stand, whether its join key put it there, and whether it is a member of
+/// the mesh now (false: its membership ended; the records still stand).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Standing {
+    pub tags: Vec<[u8; 16]>,
+    pub key: bool,
+    pub member: bool,
 }
 
 impl GroupHolds {
@@ -527,9 +540,22 @@ impl GroupHolds {
     }
 }
 
-/// THE function that says what holds group `g`, from its members now, the
-/// rules (`rule_rows`) and the open join keys' groups (`open_key_groups`).
-pub fn holds(g: &GroupId, members: BTreeSet<DeviceKey>, rules: &[RuleRow], keys: &BTreeMap<GroupId, Vec<String>>) -> GroupHolds {
+/// Every device a record still puts in group `g`, member now or not.
+fn standing(engine: &Engine, g: &GroupId) -> BTreeMap<DeviceKey, Standing> {
+    let m = engine.membership();
+    m.standing(&crate::access_store::group_id(g))
+        .into_iter()
+        .filter_map(|(d, why)| {
+            let tags = why.tags.iter().filter_map(|n| hex::decode(n).ok()?.try_into().ok()).collect();
+            Some((parse_device_id(&d)?, Standing { tags, key: why.key, member: m.live().contains(&d) }))
+        })
+        .collect()
+}
+
+/// THE function that says what holds group `g`, from the devices its
+/// records put in it (`standing`), the rules (`rule_rows`) and the open
+/// join keys' groups (`open_key_groups`).
+pub fn holds(g: &GroupId, members: BTreeMap<DeviceKey, Standing>, rules: &[RuleRow], keys: &BTreeMap<GroupId, Vec<String>>) -> GroupHolds {
     GroupHolds {
         members,
         keys: keys.get(g).cloned().unwrap_or_default(),
@@ -539,11 +565,16 @@ pub fn holds(g: &GroupId, members: BTreeSet<DeviceKey>, rules: &[RuleRow], keys:
 
 /// [`holds`] for one group, as this device's store has it now.
 pub fn group_holds(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64, g: &GroupId) -> GroupHolds {
-    let members = bridge_with(store, me, local, clock_now, &[])
-        .map(|(b, now)| keys(&b.engine(now).members(Selector::Group(&crate::access_store::group_id(g)))))
-        .unwrap_or_default();
+    let members = bridge_with(store, me, local, clock_now, &[]).map(|(b, now)| standing(&b.engine(now), g)).unwrap_or_default();
     let rules = rule_rows(store, me, local, clock_now);
     holds(g, members, &rules, &open_key_groups(store, me, local, clock_now))
+}
+
+/// The groups of devices something holds now ([`holds`]), and every group
+/// of services: the groups there are. A name only an unheld group has is
+/// free to take.
+pub fn held_groups(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64) -> BTreeSet<GroupId> {
+    group_rows(store, me, local, clock_now).0.into_iter().map(|g| g.id).collect()
 }
 
 /// The groups the join keys still open for joins admit into, each with the
