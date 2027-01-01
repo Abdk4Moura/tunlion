@@ -143,13 +143,18 @@ impl ServiceHost {
         !matches!(self, ServiceHost::None)
     }
 
-    pub fn install_instructions(&self) -> &'static str {
+    pub fn install_instructions(&self) -> String {
         match self {
-            ServiceHost::Systemd => "",
-            ServiceHost::Launchd => "On macOS, create a LaunchAgent plist in ~/Library/LaunchAgents/ and load it with launchctl.",
-            ServiceHost::WindowsService => "On Windows, create a Scheduled Task (trigger: at logon) or register a Service with sc.exe.",
-            ServiceHost::None if cfg!(target_os = "android") => ANDROID_NO_INSTALL,
-            ServiceHost::None => "No service manager detected. Start tunlion with `tunlion up` in a terminal, or configure your init system manually.",
+            ServiceHost::Systemd => String::new(),
+            ServiceHost::Launchd => "On macOS, create a LaunchAgent plist in ~/Library/LaunchAgents/ and load it with launchctl.".into(),
+            // No Windows service exists (#177): say what gives the overlay and
+            // names instead, from the one hint.
+            ServiceHost::WindowsService => format!(
+                "On Windows the kernel overlay and device names come from {}.",
+                filament_peerloop::mesh::kernel_overlay_how(filament_peerloop::mesh::OverlayPlatform::Windows)
+            ),
+            ServiceHost::None if cfg!(target_os = "android") => ANDROID_NO_INSTALL.into(),
+            ServiceHost::None => "No service manager detected. Start tunlion with `tunlion up` in a terminal, or configure your init system manually.".into(),
         }
     }
 

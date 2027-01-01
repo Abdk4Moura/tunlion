@@ -9,14 +9,17 @@ use crate::ui::Tone;
 /// Said by `status` (and `set mesh-name`) before the device has a mesh root.
 pub(crate) const BEFORE_SETUP: &str = "device names start after `tunlion setup` (or `tunlion join <code>` on another device of yours)";
 
-/// What registers names with the system resolver on `os`. Pure.
-pub(crate) fn registers_how(os: &str) -> &'static str {
-    match os {
-        "linux" => "the installed service registers them (`tunlion up --install`)",
-        "windows" => "the system service registers them (`tunlion up --install --system`, as administrator)",
-        "macos" => "the network helper registers them (`tunlion up --install`)",
-        _ => "this system has no registration yet",
-    }
+/// What registers names with the system resolver on `os`: the same privilege
+/// as the kernel overlay, said by [`kernel_overlay_how`]. Pure.
+pub(crate) fn registers_how(os: &str) -> String {
+    use filament_peerloop::mesh::{kernel_overlay_how, OverlayPlatform};
+    let platform = match os {
+        "linux" => OverlayPlatform::Linux,
+        "windows" => OverlayPlatform::Windows,
+        "macos" => OverlayPlatform::Macos,
+        _ => return "this system has no registration yet".to_string(),
+    };
+    format!("{} registers them", kernel_overlay_how(platform))
 }
 
 /// `status`'s names line, read from the doctor's row so the two can never
@@ -173,7 +176,7 @@ mod tests {
         // The sentence names what registers names on THIS system, and why
         // they are not registered when the overlay is refused.
         let unregistered = |os| status_names_line(os, &with(|r| r.registered = false));
-        for (os, how, not) in [("linux", "--install", "running as root"), ("windows", "--install --system", "root"), ("macos", "network helper", "root")] {
+        for (os, how, not) in [("linux", "--install", "running as root"), ("windows", "Administrator terminal", "--install"), ("macos", "network helper", "root")] {
             let tools = unregistered(os);
             assert!(tools.contains(how) && !tools.contains(not), "{os}: {tools}");
         }
@@ -197,10 +200,12 @@ mod tests {
     #[test]
     fn system_wide_only_when_registered() {
         assert_eq!(row("linux", &with(|r| r.in_path = false)).unwrap().1, "PARTIAL");
-        for (os, how) in [("linux", "--install"), ("windows", "--install --system"), ("macos", "network helper")] {
+        for (os, how) in [("linux", "--install"), ("windows", "Administrator terminal"), ("macos", "network helper")] {
             let (_, word, detail, _) = row(os, &with(|r| r.registered = false)).unwrap();
             assert_eq!(word, "NOT REGISTERED", "{os}");
             assert!(detail.contains(how) && !detail.contains("polkit"), "{os}: {detail}");
+            // Windows has no service: never point a user at one (#177).
+            assert!(os != "windows" || !detail.contains("--install"), "{os}: {detail}");
             assert_eq!(row(os, &ok()).unwrap().1, "system-wide", "{os}");
         }
         assert_eq!(row("linux", &Facts { names: vec![], ..ok() }), None);

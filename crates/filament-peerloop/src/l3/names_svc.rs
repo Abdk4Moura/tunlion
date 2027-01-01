@@ -1349,7 +1349,8 @@ fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
     let err = String::from_utf8_lossy(&out.stderr);
     let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
     Err(format!(
-        "the DNS client settings need administrator rights (the system service, `tunlion up --install --system`): {first}; names work through `tunlion shell` and the proxy meanwhile"
+        "the DNS client settings need administrator rights ({}): {first}; names work through `tunlion shell` and the proxy meanwhile",
+        crate::mesh::kernel_overlay_how(crate::mesh::OverlayPlatform::Windows)
     ))
 }
 

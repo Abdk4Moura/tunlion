@@ -104,15 +104,7 @@ jobs:
           $bin = Join-Path $env:RUNNER_TEMP 'bin'
           New-Item -ItemType Directory -Force -Path $bin | Out-Null
           Copy-Item target/debug/tunlion.exe $bin
-          $zip = Join-Path $env:RUNNER_TEMP 'wintun.zip'
-          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
-          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          if ($h -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw "wintun sha256 $h" }
-          Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'wintun') -Force
-          $dll = Join-Path $env:RUNNER_TEMP 'wintun\wintun\bin\amd64\wintun.dll'
-          $sig = Get-AuthenticodeSignature $dll
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'WireGuard LLC') { throw "wintun signature $($sig.Status)" }
-          Copy-Item $dll $bin
+          ./scripts/fetch-wintun.ps1 -Dest $bin
           & (Join-Path $bin 'tunlion.exe') --version
           "$bin" | Out-File -Append $env:GITHUB_PATH
 

@@ -172,6 +172,31 @@ def main() -> int:
         if "systemctl" in code and not code.startswith(("echo ", "#")):
             errors.append(f"{rel}:{n}: the package script must only print restart advice, never run systemctl")
 
+    # ------------------------------------------------- desktop `tl` surfaces
+    # The desktop puts the same two names on the command line (the tray's
+    # desktop/tray/src/cmdline.rs NAMES): Windows ships the CLI release's
+    # tl.cmd beside tunlion.exe; .deb/.rpm link /usr/bin/tl -> tunlion from
+    # a package script only when no tl is there (no package-owned file, so
+    # dpkg/rpm never clash with another owner's tl).
+    rel = "desktop/src-tauri/tauri.windows.conf.json"
+    require(rel, read(rel), '"../../packaging/windows/tl.cmd": "tl.cmd"')
+    rel = "desktop/src-tauri/tauri.conf.json"
+    conf = json.loads(read(rel))
+    for fmt in ("deb", "rpm"):
+        c = conf["bundle"]["linux"][fmt]
+        if c.get("postInstallScript") != "../packaging/linux-tl-postinst.sh" or c.get("preRemoveScript") != "../packaging/linux-tl-prerm.sh":
+            errors.append(f"{rel}: the {fmt} package must run the tl postinst/prerm scripts")
+        if any(dst.endswith("/bin/tl") for dst in c.get("files", {})):
+            errors.append(f"{rel}: the {fmt} package must not own /usr/bin/tl")
+    rel = "desktop/packaging/linux-tl-postinst.sh"
+    require(rel, read(rel), 'ln -s tunlion "$link"')
+    require(rel, read(rel), "command -v tl")
+    rel = "desktop/packaging/nsis-hooks.nsh"
+    nsh = read(rel)
+    for needle in ('"/NOPATH"', "IfSilent tl_add_path", "/SD IDYES"):
+        require(rel, nsh, needle)
+    require("desktop/tray/src/cmdline.rs", read("desktop/tray/src/cmdline.rs"), 'pub const NAMES: [&str; 2] = ["tunlion", "tl"];')
+
     # ------------------------------------------------------- installer text
     # What these print reaches every new user first (`curl ... | sh`, `irm |
     # iex`, the npm shim). No em dash in any of it: the house style for
@@ -184,6 +209,9 @@ def main() -> int:
         "packaging/linux/postinstall.sh",
         "packaging/linux/nfpm.yaml",
         "docs/packaging-repos.md",
+        "desktop/packaging/linux-tl-postinst.sh",
+        "desktop/packaging/linux-tl-prerm.sh",
+        "desktop/packaging/nsis-hooks.nsh",
     ):
         for n, line in enumerate(read(rel).splitlines(), 1):
             if "\u2014" in line:

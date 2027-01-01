@@ -105,6 +105,10 @@
     "darwin.installed_mb": "42.7 -> 43.4: +0.6 measured (42.8 -> 43.4; CLI 25.65 -> 26.11, popover 11.07 -> 11.13), the growth above, plus the 0.1 the access UI block left unraised (its base measured 42.7 against 42.6: the macOS CLI 25.45 at eca7cfd5e -> 25.65 at 51d150e5b, macOS-only growth: the Linux release CLI, stripped, measured 34,178,384 bytes in the eca7cfd5e block's build and 34,211,192 at 3d4b5c423 here; not attributed by crate, as there is no macOS build here)",
     "darwin.installer_mb": ".dmg 20.77 -> 21.0: +0.19 measured (20.81 -> 21.0), the growth above, plus the 0.04 the access UI block left unraised (20.68 against 20.64), same cause as the installed line"
   },
+  "_raised_2027_01_01_wintun": {
+    "_how": "Raised 2027-01-01, same ruling (old budget plus measured growth). The Windows installer now ships wintun.dll beside tunlion.exe (without it the kernel overlay is refused) and the tl.cmd shim: wintun 0.14.1 amd64 is 427,552 bytes, 158,528 bytes LZMA (xz -9e, measured locally on the pinned DLL); tl.cmd is 111 bytes. Installed still fits (59.56 MiB measured on a Windows runner before, +0.41 MiB). Nothing to trim: the file is a signed third-party driver DLL.",
+    "windows.installer_mb": "-setup.exe 17.25 -> 17.45: +0.15 for wintun.dll plus headroom"
+  },
   "ratchet_tolerance": 0.1,
   "linux": {
     "default_private_mb": 15,
@@ -129,7 +133,7 @@
     "open_popover_private_mb": 9,
     "installed_mb": 60.6,
     "installer_mb": {
-      "-setup.exe": 17.25
+      "-setup.exe": 17.45
     }
   },
   "darwin": {

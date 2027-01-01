@@ -22,12 +22,14 @@ on:
       - "cli/src/let_in.rs"
       - ".github/workflows/desktop-weight.yml"
       - ".github/workflows/desktop-release.yml"
+      - "scripts/fetch-wintun.ps1"
   push:
     branches: [main]
     paths:
       - "desktop/**"
       - "cli/src/api_types.rs"
       - "cli/src/let_in.rs"
+      - "scripts/fetch-wintun.ps1"
   workflow_dispatch:
 
     inputs:
@@ -262,6 +264,7 @@ jobs:
               # A per-user NSIS install may ignore /D; fall back to its default.
               if [ ! -f "$inst/tunlion-desktop.exe" ]; then inst="$LOCALAPPDATA/tunlion"; fi
               ls -la "$inst/tunlion-popover.exe"
+              bash desktop/scripts/check-wintun.sh "$inst"
               echo "bin=$inst" >> "$GITHUB_OUTPUT"
               echo "popover=$inst/tunlion-popover.exe" >> "$GITHUB_OUTPUT"
               echo "tray=$inst/tunlion-tray.exe" >> "$GITHUB_OUTPUT"

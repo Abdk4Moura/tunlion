@@ -2962,11 +2962,11 @@ mod tests {
              {WINTUN_NOT_ELEVATED}."
         );
         assert_eq!(classify_wintun_failure(&denied), Some(WintunFailure::NotElevated));
-        assert_eq!(WintunFailure::NotElevated.command(), Some("tunlion up --install"));
+        assert_eq!(WintunFailure::NotElevated.command(), None);
         let banner = diagnose_tun_failure(&denied, false);
         assert!(banner.contains("not elevated"), "{banner}");
-        assert!(banner.contains("tunlion up --install"), "{banner}");
-        assert!(banner.contains("Administrator"), "{banner}");
+        assert!(banner.contains(super::tun::kernel_overlay_how(super::tun::OverlayPlatform::Windows)), "{banner}");
+        assert!(!banner.contains("--install"), "{banner}");
         assert!(banner.contains(&denied), "keep the original error: {banner}");
         assert!(!banner.contains("wintun.dll is missing"), "{banner}");
 

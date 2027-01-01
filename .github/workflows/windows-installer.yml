@@ -71,19 +71,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $expected = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
-          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile wintun.zip
-          if ((Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower() -ne $expected) {
-            throw 'wintun checksum mismatch'
-          }
-          Expand-Archive -Path wintun.zip -DestinationPath wintun-extract
-          $dll = 'wintun-extract/wintun/bin/amd64/wintun.dll'
-          $sig = Get-AuthenticodeSignature $dll
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'WireGuard LLC') {
-            throw 'wintun signature invalid'
-          }
-          New-Item -ItemType Directory -Force packaging/windows-installer/stage | Out-Null
-          Copy-Item $dll 'packaging/windows-installer/stage/wintun.dll' -Force
+          ./scripts/fetch-wintun.ps1 -Dest packaging/windows-installer/stage
 
       - name: Install Inno Setup
         shell: pwsh

@@ -13,6 +13,9 @@ on:
       - ".github/workflows/cli-release.yml"
       - ".github/workflows/packaging.yml"
       - "README.md"
+      - "desktop/packaging/**"
+      - "desktop/src-tauri/tauri*.json"
+      - "desktop/tray/src/cmdline.rs"
   push:
     branches: ["main"]
     paths:
@@ -23,6 +26,9 @@ on:
       - ".github/workflows/cli-release.yml"
       - ".github/workflows/packaging.yml"
       - "README.md"
+      - "desktop/packaging/**"
+      - "desktop/src-tauri/tauri*.json"
+      - "desktop/tray/src/cmdline.rs"
 
 permissions:
   contents: read
