@@ -90,7 +90,7 @@ pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
 pub(crate) fn shell_remedy_command(peer: &crate::device_names::DeviceAddr) -> String {
     let f = peer_facts(peer.address_form());
     if f.in_mesh {
-        owner_grant_shell_text(peer, &f)
+        owner_grant_shell_text(peer, &crate::device_names::this_device_name(), &f)
     } else {
         format!("tunlion shell {} --request", word(&peer.shown()))
     }
@@ -110,22 +110,23 @@ pub(crate) fn grant_target_for(peer: &crate::device_names::DeviceAddr, key_group
 }
 
 /// The owner-proof grant that lets THIS device open a shell on `peer`, as
-/// the sentence every refusal prints: where to run it (here: the subject is
-/// this device's own name, which only resolves here), that it asks for owner
-/// proof (a passkey, the phrase, or the queue), the command, and, for a
-/// group, how far it reaches. `Engine::groups` puts in a group every device
-/// a tag puts there and every device any key joins into it, now and later.
-/// No trailing punctuation after the command, so it pastes as printed. Pure
-/// but for this device's name.
-pub(crate) fn owner_grant_shell_text(peer: &crate::device_names::DeviceAddr, f: &PeerFacts) -> String {
+/// the sentence every refusal prints: that it asks for owner proof (a
+/// passkey, the phrase, or the queue), the command, and, for a group, how far
+/// it reaches. `me` is this device by the name the owner knows it by (the
+/// refusal's `as`: the name `peer` lists it under, as the owner's `devices`
+/// does), never this host's name, which no device of the owner's may know.
+/// `Engine::groups` puts in a group every device a tag puts there and every
+/// device any key joins into it, now and later. No trailing punctuation
+/// after the command, so it pastes as printed. Pure.
+pub(crate) fn owner_grant_shell_text(peer: &crate::device_names::DeviceAddr, me: &str, f: &PeerFacts) -> String {
     let target = grant_target_for(peer, f.key_groups.as_deref());
-    let cmd = grant_shell_cmd(&word(&crate::display_name()), &target);
+    let cmd = grant_shell_cmd(&word(me), &target);
     match target.strip_prefix("group:") {
         Some(g) => format!(
-            "run here (it asks for owner proof): {cmd}  (this covers every device in group {g}, now and later, not only '{peer}')",
+            "with owner proof, on any of its devices: {cmd}  (this covers every device in group {g}, now and later, not only '{peer}')",
             peer = peer.shown()
         ),
-        None => format!("run here (it asks for owner proof): {cmd}"),
+        None => format!("with owner proof, on any of its devices: {cmd}"),
     }
 }
 
@@ -323,8 +324,8 @@ pub(crate) fn remedy_for(
         // shell` there), or with owner proof for a member of the mesh.
         Code::ShellOff | Code::NotGranted if facts.in_mesh => (
             format!(
-                "this device holds no shell grant on '{peer}'. Its owner can grant one: {}",
-                owner_grant_shell_text(peer, facts),
+                "this device holds no shell grant on '{peer}'. Its owner can grant one {}",
+                owner_grant_shell_text(peer, me, facts),
                 peer = peer.shown()
             ),
             None,
@@ -543,29 +544,38 @@ pub(crate) fn reinvite_steps(peer: &crate::device_names::DeviceAddr, me: &str, r
     ]
 }
 
-/// The refusal for access that reached its end on schedule: "'mac' refused
-/// exec: your shell access on 'mac' ended at 16:05 UTC", then how to ask
-/// again. Never the revoked-certificate text, which is for a revoke. Pure.
-pub(crate) fn ended_text(verb: &str, peer: &crate::device_names::DeviceAddr, action: &str, at: u64, now: u64) -> String {
-    let when = filament_peerloop::consent::clock_text(at, now);
-    let head = head(peer, verb, &format!("your {action} access on '{peer}' ended at {when}", peer = peer.shown()));
+/// The refusal for access that ended, at its own end or by its owner:
+/// "'mac' refused exec: your shell access on 'mac' ended at 16:05 UTC" (or
+/// "... was ended by its owner", the one sentence of
+/// [`filament_peerloop::refusal::access_ended_sentence`]), then one line on
+/// how to ask again. Never the revoked-certificate text, which is for a
+/// device cut from the mesh, and never the "no shell access" block, which is
+/// for access there never was. Pure.
+pub(crate) fn ended_text(
+    verb: &str,
+    peer: &crate::device_names::DeviceAddr,
+    action: &str,
+    end: filament_peerloop::access_gate::GrantEnded,
+    now: u64,
+) -> String {
+    let said = filament_peerloop::refusal::access_ended_sentence(action, &peer.shown(), end, now);
+    let head = head(peer, verb, &said);
     let (text, ask) = ended_remedy(verb, peer, action);
-    format!("{head}\n  {text}\n    {ask}")
+    format!("{head}\n  {text} {ask}")
 }
 
-/// The remedy for access that reached its end: one sentence, then how to ask
-/// again for the grant that ended (`action`), whichever verb met the end. A
-/// forward to a port that rode the shell grant asks for the shell, as exec
-/// does. Pure.
+/// The remedy for access that ended: how to ask again for the grant that
+/// ended (`action`), whichever verb met the end. A forward to a port that
+/// rode the shell grant asks for the shell, as exec does. Pure.
 pub(crate) fn ended_remedy(verb: &str, peer: &crate::device_names::DeviceAddr, action: &str) -> (String, String) {
     let ask = if action == "shell" && verb == "exec" {
-        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(&peer))
+        format!("run the same exec again with --request after the device name, or: {}", crate::access_ask::ask_cmd(&peer))
     } else if action == "shell" {
         crate::access_ask::ask_cmd(&peer)
     } else {
         format!("ask its owner to grant {action} again, on '{peer}'", peer = peer.shown())
     };
-    ("It reached the end it was given; nothing was revoked. To ask for it again:".to_string(), ask)
+    ("To ask for it again,".to_string(), ask)
 }
 
 /// [`explain`] from a whole refusal frame: the code, the acceptor's name for
@@ -613,11 +623,11 @@ pub(crate) fn explain_with(
     };
     // Access that reached its end on schedule says so, with when: it is not
     // a revoke, and the remedy is asking again (#881).
-    if let Some((action, at)) = filament_peerloop::refusal::grant_ended_from_reason(&reason) {
-        return ended_text(verb, &crate::device_names::DeviceAddr::new(peer), &action, at, crate::capability::now_secs());
+    if let Some((action, end)) = filament_peerloop::refusal::grant_ended_from_reason(&reason) {
+        return ended_text(verb, &crate::device_names::DeviceAddr::new(peer), &action, end, crate::capability::now_secs());
     }
     let head = head(&crate::device_names::DeviceAddr::new(peer), verb, &reason);
-    let fallback = crate::display_name();
+    let fallback = crate::device_names::this_device_name();
     let me = as_name
         .map(str::to_string)
         .or_else(|| name_from_reason(&reason))
@@ -789,12 +799,21 @@ mod tests {
         let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
         let lapse = explain("exec", &crate::device_names::DeviceAddr::new("work-macbook-pro"), &reason, Some(Code::NotGranted), Some("dvps"));
         assert!(lapse.starts_with("'work-macbook-pro' refused exec: your shell access on 'work-macbook-pro' ended at "), "{lapse}");
-        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell work-macbook-pro --request"), "{lapse}");
+        assert!(lapse.contains("To ask for it again") && lapse.contains("tunlion shell work-macbook-pro --request"), "{lapse}");
         assert!(!lapse.contains("froze"), "{lapse}");
+        assert_eq!(lapse.lines().count(), 2, "one sentence and one line of how to ask again: {lapse}");
         assert_eq!(
-            ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", now - 300, now).lines().next().unwrap(),
+            ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", filament_peerloop::access_gate::GrantEnded::At(now - 300), now).lines().next().unwrap(),
             "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
         );
+        // End now on a live grant reads as an end, in the same one sentence
+        // (agent demo 2027-01-01: it read "shell not granted to '0af3c...'
+        // here" and four lines of remedies naming this host).
+        let by_owner = filament_peerloop::refusal::owner_grant_revoked_reason("shell");
+        let ended = explain("exec", &crate::device_names::DeviceAddr::new("build-box"), &by_owner, Some(Code::NotGranted), Some("agent"));
+        assert_eq!(ended.lines().next().unwrap(), "'build-box' refused exec: your shell access on 'build-box' was ended by its owner");
+        assert_eq!(ended.lines().count(), 2, "{ended}");
+        assert!(!ended.contains("not granted") && !ended.contains("No shell access"), "{ended}");
         // The live close for a withdrawn grant: a revoke of the grant.
         let withdrawn = explain("exec", &crate::device_names::DeviceAddr::new("mac"), crate::capability::REVOKED_REASON, Some(Code::Revoked), Some("dvps"));
         assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");

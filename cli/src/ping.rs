@@ -824,17 +824,17 @@ mod tests {
         use super::{reached_from, Reached};
         let link = serde_json::json!({ "ok": true, "warm": true, "route": "direct-quic" });
         // A member the daemon holds a link to: that link, never a cold probe.
-        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), false, crate::l2::dials_cold(false, true)), Reached::Daemon(link.clone()));
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), false, crate::l2::dials_cold(crate::device_names::Reach::DaemonLink)), Reached::Daemon(link.clone()));
         // A paired device with a daemon link: the same link.
-        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), false, crate::l2::dials_cold(true, false)), Reached::Daemon(link.clone()));
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), false, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Daemon(link.clone()));
         // No daemon link: a pairing dials cold, a member has nothing to dial.
-        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(true, false)), Reached::Cold);
-        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(true, true)), Reached::Cold, "a member that is also paired dials its pairing");
-        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(false, true)), Reached::MemberNoLink);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Cold);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Cold, "a member that is also paired dials its pairing");
+        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(crate::device_names::Reach::DaemonLink)), Reached::MemberNoLink);
         // --relay forces a fresh relayed dial: never the daemon's link, and a
         // member still has no cold path.
-        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), true, crate::l2::dials_cold(true, false)), Reached::Cold);
-        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link), true, crate::l2::dials_cold(false, true)), Reached::MemberNoLink);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), true, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Cold);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link), true, crate::l2::dials_cold(crate::device_names::Reach::DaemonLink)), Reached::MemberNoLink);
     }
 
     /// The warm verdict names the device as shown, never its key.

@@ -2734,6 +2734,19 @@ fn in_this_mesh(engine: &Engine, d: &str, now: i64) -> bool {
     engine.member_until(d) > now
 }
 
+/// [`asker_kind`] for `asker` asking THIS device (a consent ask, which names
+/// no target but the device it reached): the one relationship decision every
+/// ask card reads, a signed request's and a consent ask's alike. A device
+/// that joined with a join key is not "your device": only an owner-enrolled
+/// one is (agent demo 2027-01-01: the desktop card said "your device" of a
+/// key-joined agent). Pure over the store.
+pub fn asker_kind_here(store: &Store, local_device: &DeviceKey, local_state: &LocalState, asker: &DeviceKey, clock_now: u64) -> AskerKind {
+    let now = effective_now(clock_now, store, Some(local_device), local_state);
+    let b = bridge_store(store, Some(local_device), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, clamp_time(now));
+    asker_kind(store, &engine, &device_id(asker), &device_id(local_device))
+}
+
 /// The asker's relation to this mesh's owner (docs/requests-contract.md):
 /// one of the owner's own devices, another person's device, or a device with
 /// temporary access.
@@ -3264,15 +3277,90 @@ fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> 
 }
 
 /// [`object_visible_to_key_joined`] for one object, alone or a batch item.
+/// A key member sees its own key, the keys of its groups, and each member
+/// the owner's grant relates it to ([`owner_grant_relates`]): the owner's
+/// grant between two devices is the owner's word that they deal with each
+/// other, whatever group admitted each (pairwise unconstrained; grants
+/// decide). Of a key's redemptions it sees those same members only, so a
+/// grant with one member of another group never shows the rest of it.
 fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey) -> bool {
     match o {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, groups, .. } => {
-            redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
+            key_of_peer(store, key_id, groups, peer)
+                || redeemers(store, key_id).iter().any(|d| owner_grant_relates(store, peer, d))
         }
         Object::OwnedKey { key_id, .. } => redeemed_by(store, key_id, peer),
+        Object::Redeem { key_id, device, .. } => {
+            key_of_peer(store, key_id, &auth_key_groups(store, key_id), peer) || owner_grant_relates(store, peer, device)
+        }
         _ => true,
     }
+}
+
+/// Is the key `key_id` (with its `groups`) one `peer` sees whole: one it
+/// redeemed, or one of a group it is in. Pure.
+fn key_of_peer(store: &Store, key_id: &KeyId, groups: &[tunlion_objects::GroupId], peer: &DeviceKey) -> bool {
+    redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
+}
+
+/// The groups the auth key `key_id` makes, as its record names them. Pure.
+fn auth_key_groups(store: &Store, key_id: &KeyId) -> Vec<tunlion_objects::GroupId> {
+    store
+        .items_of_kind(Kind::AuthKey)
+        .filter_map(|(_, o)| match o {
+            Object::AuthKey { key_id: k, groups, .. } if k == key_id => Some(groups.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The devices that redeemed the key `key_id`. Pure.
+fn redeemers(store: &Store, key_id: &KeyId) -> Vec<DeviceKey> {
+    store
+        .about(&Ref::AuthKey(*key_id))
+        .filter_map(|(_, r)| match &r.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Does a grant signed with one of the owner's credentials name `a` on one
+/// side and `b` on the other (a device, or a group it joined into; a service
+/// of a device on the target side)? The owner's word that the two deal with
+/// each other: each is shown the other's membership, so each can admit the
+/// other's link and its own grants decide what the other may do. `everyone`
+/// and patterns relate nobody by name. Pure.
+fn owner_grant_relates(store: &Store, a: &DeviceKey, b: &DeviceKey) -> bool {
+    if a == b {
+        return false;
+    }
+    let creds: BTreeSet<&PublicKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => Some(&cred.key),
+            _ => None,
+        })
+        .collect();
+    let (ga, gb) = (key_joined_groups(store, a), key_joined_groups(store, b));
+    let who = |g: &Grantee, d: &DeviceKey, groups: &BTreeSet<tunlion_objects::GroupId>| match g {
+        Grantee::Device(x) => x == d,
+        Grantee::Group(n) => groups.contains(n),
+        _ => false,
+    };
+    let on = |t: &Target, d: &DeviceKey, groups: &BTreeSet<tunlion_objects::GroupId>| match t {
+        Target::Device(x) | Target::Service(x, _) => x == d,
+        Target::Group(n) => groups.contains(n),
+        _ => false,
+    };
+    let relates = |g: &Grant| (who(&g.from, a, &ga) && on(&g.target, b, &gb)) || (who(&g.from, b, &gb) && on(&g.target, a, &ga));
+    store.iter().filter(|(_, s)| creds.contains(&s.signer)).any(|(_, s)| match &s.object {
+        Object::Grant(g) => relates(g),
+        Object::Batch { items } => items.iter().any(|i| matches!(&i.object, Object::Grant(g) if relates(g))),
+        _ => false,
+    })
 }
 
 /// Whether `peer` redeemed the key `key_id`. Pure.

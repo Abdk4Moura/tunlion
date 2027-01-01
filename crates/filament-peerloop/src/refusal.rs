@@ -93,17 +93,77 @@ pub fn owner_grant_ended_reason(action: &str, at: u64) -> String {
 
 
 
-/// The daemon's log line for a refusal or close that names an ended grant
-/// ("bravo shell ended at 16:05 UTC"), when `reason` is one. Pure.
-pub fn ended_log_for(name: &str, reason: &str, now: u64) -> Option<String> {
-    let (action, at) = grant_ended_from_reason(reason)?;
-    Some(crate::consent::ended_log_line(name, &action, at, now))
+/// What every [`owner_grant_revoked_reason`] starts with.
+pub const OWNER_GRANT_REVOKED_PREFIX: &str = "access ended by its owner";
+
+/// Why a device was refused, or a session held on it closed, when the
+/// owner's grant for it was ended by the owner before its own end ("End
+/// now"). An end like [`owner_grant_ended_reason`], said as one: the remedy
+/// is the same, asking again. Pure.
+pub fn owner_grant_revoked_reason(action: &str) -> String {
+    format!("{OWNER_GRANT_REVOKED_PREFIX}: the owner's grant for {action} on this device was ended")
 }
 
-/// The capability and end an [`owner_grant_ended_reason`] names, when it
-/// parses. Pure.
-pub fn grant_ended_from_reason(reason: &str) -> Option<(String, u64)> {
-    let rest = reason.trim().strip_prefix(OWNER_GRANT_ENDED_PREFIX)?.trim_start();
+/// What every [`owner_grant_ended_unordered_reason`] starts with.
+pub const OWNER_GRANT_ENDED_UNORDERED_PREFIX: &str = "access ended:";
+
+/// The reason when one grant reached its end and another was ended by its
+/// owner, and which came last is not known ([`GrantEnded::Ended`]). Pure.
+///
+/// [`GrantEnded::Ended`]: crate::access_gate::GrantEnded::Ended
+pub fn owner_grant_ended_unordered_reason(action: &str) -> String {
+    format!("{OWNER_GRANT_ENDED_UNORDERED_PREFIX} the owner's grant for {action} on this device has ended")
+}
+
+/// The wire reason for a grant that ended, either way. Pure.
+pub fn grant_end_reason(action: &str, end: crate::access_gate::GrantEnded) -> String {
+    match end {
+        crate::access_gate::GrantEnded::At(at) => owner_grant_ended_reason(action, at),
+        crate::access_gate::GrantEnded::ByOwner => owner_grant_revoked_reason(action),
+        crate::access_gate::GrantEnded::Ended => owner_grant_ended_unordered_reason(action),
+    }
+}
+
+/// THE words for access that ended, on every surface that tells the device
+/// that lost it (exec, shell, a live PTY, a forward): one sentence naming the
+/// device it was on, "your shell access on 'build-box' ended at 14:42 UTC"
+/// or "... was ended by its owner". Pure.
+pub fn access_ended_sentence(action: &str, device: &str, end: crate::access_gate::GrantEnded, now: u64) -> String {
+    match end {
+        crate::access_gate::GrantEnded::At(at) => {
+            format!("your {action} access on '{device}' ended at {}", crate::consent::clock_text(at, now))
+        }
+        crate::access_gate::GrantEnded::ByOwner => format!("your {action} access on '{device}' was ended by its owner"),
+        crate::access_gate::GrantEnded::Ended => format!("your {action} access on '{device}' ended"),
+    }
+}
+
+/// The daemon's log line for a refusal or close that names an ended grant
+/// ("bravo shell ended at 16:05 UTC", "bravo shell ended by its owner"),
+/// when `reason` is one. Pure.
+pub fn ended_log_for(name: &str, reason: &str, now: u64) -> Option<String> {
+    Some(match grant_ended_from_reason(reason)? {
+        (action, crate::access_gate::GrantEnded::At(at)) => crate::consent::ended_log_line(name, &action, at, now),
+        (action, crate::access_gate::GrantEnded::ByOwner) => format!("{name} {action} ended by its owner"),
+        (action, crate::access_gate::GrantEnded::Ended) => format!("{name} {action} ended"),
+    })
+}
+
+/// The capability and end an [`owner_grant_ended_reason`] or an
+/// [`owner_grant_revoked_reason`] names, when it parses. Pure.
+pub fn grant_ended_from_reason(reason: &str) -> Option<(String, crate::access_gate::GrantEnded)> {
+    let reason = reason.trim();
+    let word = |rest: &str, end| {
+        let action = rest.strip_prefix(" the owner's grant for ")?.split(" on this device").next()?;
+        (!action.is_empty() && action.len() <= 32 && !action.contains(char::is_whitespace)).then(|| (action.to_string(), end))
+    };
+    if let Some(rest) = reason.strip_prefix(OWNER_GRANT_REVOKED_PREFIX).and_then(|r| r.strip_prefix(':')) {
+        return word(rest, crate::access_gate::GrantEnded::ByOwner);
+    }
+    if let Some(rest) = reason.strip_prefix(OWNER_GRANT_ENDED_UNORDERED_PREFIX) {
+        return word(rest, crate::access_gate::GrantEnded::Ended);
+    }
+    let rest = reason.strip_prefix(OWNER_GRANT_ENDED_PREFIX)?.trim_start();
     let stamp = rest.get(..23)?; // "YYYY-MM-DD HH:MM:SS UTC"
     let at = chrono::NaiveDateTime::parse_from_str(stamp.trim_end_matches(" UTC"), "%Y-%m-%d %H:%M:%S")
         .ok()?
@@ -111,7 +171,8 @@ pub fn grant_ended_from_reason(reason: &str) -> Option<(String, u64)> {
         .timestamp()
         .max(0) as u64;
     let action = rest.get(23..)?.strip_prefix(": the owner's grant for ")?.split(" on this device").next()?;
-    (!action.is_empty() && action.len() <= 32 && !action.contains(char::is_whitespace)).then(|| (action.to_string(), at))
+    (!action.is_empty() && action.len() <= 32 && !action.contains(char::is_whitespace))
+        .then(|| (action.to_string(), crate::access_gate::GrantEnded::At(at)))
 }
 
 /// The expiry time named in an [`expired_reason`], when it parses. Pure.
@@ -504,7 +565,7 @@ impl Refusal {
         // A refusal for want of a grant whose grant reached its own end says
         // so, with when: it is not a revoke, and the remedy is asking again
         // (#881). The engine names the end (`Engine::ended_at`).
-        if let (false, tunlion_access::Reason::NoGrant | tunlion_access::Reason::OwnerShell, Some(at)) = (v.allowed, v.reason, v.ended) {
+        if let (false, tunlion_access::Reason::NoGrant | tunlion_access::Reason::OwnerShell, Some(end)) = (v.allowed, v.reason, v.ended) {
             let mut r = Refusal::new(Code::NotGranted, as_name);
             // The grant that ended: the ask's own, or the one it rested on (a
             // loopback forward rests on shell), so the remedy asks for it.
@@ -514,8 +575,11 @@ impl Refusal {
                 Some(tunlion_access::Verb::Folders) => "folders",
                 None => what,
             };
-            r.reason = owner_grant_ended_reason(action, at);
-            r.ended_at = Some(at);
+            r.reason = grant_end_reason(action, end);
+            r.ended_at = match end {
+                crate::access_gate::GrantEnded::At(at) => Some(at),
+                crate::access_gate::GrantEnded::ByOwner | crate::access_gate::GrantEnded::Ended => None,
+            };
             return r;
         }
         let code = code_for_engine_reason(v.reason);
@@ -827,10 +891,37 @@ mod owner_grant_ended_tests {
         assert_eq!(r, "access ended at 1970-01-01 00:00:00 UTC: the owner's grant for shell on this device has ended");
         assert!(!r.starts_with(EXPIRED_PREFIX), "not the invitation's expiry, whose remedy is a re-invite");
         assert_ne!(r, REVOKED_REASON);
-        assert_eq!(grant_ended_from_reason(&r), Some(("shell".to_string(), 0)));
-        assert_eq!(grant_ended_from_reason(&owner_grant_ended_reason("mount", 1_796_032_800)), Some(("mount".to_string(), 1_796_032_800)));
+        assert_eq!(grant_ended_from_reason(&r), Some(("shell".to_string(), crate::access_gate::GrantEnded::At(0))));
+        assert_eq!(grant_ended_from_reason(&owner_grant_ended_reason("mount", 1_796_032_800)), Some(("mount".to_string(), crate::access_gate::GrantEnded::At(1_796_032_800))));
         assert_eq!(grant_ended_from_reason(REVOKED_REASON), None);
         assert_eq!(grant_ended_from_reason("access ended at garbage"), None);
+        // "End now" on a live grant reads as an end too, said by the one
+        // sentence every surface prints (agent demo 2027-01-01: exec said
+        // "shell not granted to '0af3c...' here" after End now).
+        let by_owner = Refusal::from_verdict(
+            crate::access_gate::Verdict { ended: Some(crate::access_gate::GrantEnded::ByOwner), ..crate::access_gate::Verdict::refused(tunlion_access::Reason::NoGrant) },
+            "shell",
+            Some("agent".into()),
+        );
+        assert_eq!(by_owner.code, Code::NotGranted);
+        assert_eq!(grant_ended_from_reason(&by_owner.reason), Some(("shell".to_string(), crate::access_gate::GrantEnded::ByOwner)));
+        assert!(!by_owner.reason.contains("not granted"), "{}", by_owner.reason);
+        assert_eq!(
+            access_ended_sentence("shell", "build-box", crate::access_gate::GrantEnded::ByOwner, 0),
+            "your shell access on 'build-box' was ended by its owner"
+        );
+        assert_eq!(ended_log_for("agent", &by_owner.reason, 0).as_deref(), Some("agent shell ended by its owner"));
+        // A grant that reached its end and another its owner ended: a
+        // revoke has no time, so the words claim neither cause (the demo's
+        // 2 minute grant after an End now read "was ended by its owner").
+        use crate::access_gate::GrantEnded;
+        assert_eq!(GrantEnded::of(Some(5), false), Some(GrantEnded::At(5)));
+        assert_eq!(GrantEnded::of(None, true), Some(GrantEnded::ByOwner));
+        assert_eq!(GrantEnded::of(Some(5), true), Some(GrantEnded::Ended));
+        assert_eq!(GrantEnded::of(None, false), None);
+        let both = grant_end_reason("shell", GrantEnded::Ended);
+        assert_eq!(grant_ended_from_reason(&both), Some(("shell".to_string(), GrantEnded::Ended)));
+        assert_eq!(access_ended_sentence("shell", "build-box", GrantEnded::Ended, 0), "your shell access on 'build-box' ended");
     }
 
     #[test]
@@ -902,9 +993,9 @@ mod ended_verdict_tests {
     fn an_ended_grant_reads_as_an_end_and_nothing_else_does() {
         let at = 1_796_032_800;
         for what in ["shell", "files", "folders", "forward"] {
-            let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::NoGrant) };
+            let v = crate::access_gate::Verdict { ended: Some(crate::access_gate::GrantEnded::At(at)), ..crate::access_gate::Verdict::refused(Reason::NoGrant) };
             let r = Refusal::from_verdict(v, what, Some("bravo".into()));
-            assert_eq!(grant_ended_from_reason(&r.reason), Some((what.to_string(), at)), "{}", r.reason);
+            assert_eq!(grant_ended_from_reason(&r.reason), Some((what.to_string(), crate::access_gate::GrantEnded::At(at))), "{}", r.reason);
             assert_eq!(ended_log_for("bravo", &r.reason, at + 5).as_deref().map(|l| l.starts_with(&format!("bravo {what} ended at "))), Some(true));
         }
         for why in [Reason::NoGrant, Reason::Freeze, Reason::Never, Reason::Cascade] {
@@ -915,21 +1006,21 @@ mod ended_verdict_tests {
         // the grant it held ended, that is an end too, with its time, and not
         // "a primary device opens a shell only by grant" (which says it never
         // had one). The shell refusal of a time-limited grant read that way.
-        let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::OwnerShell) };
+        let v = crate::access_gate::Verdict { ended: Some(crate::access_gate::GrantEnded::At(at)), ..crate::access_gate::Verdict::refused(Reason::OwnerShell) };
         let r = Refusal::from_verdict(v, "shell", Some("bravo".into()));
-        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
+        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), crate::access_gate::GrantEnded::At(at))), "{}", r.reason);
         assert_eq!(r.code, Code::NotGranted);
         // A forward that rode the shell grant names the shell grant that
         // ended, not a "forward" grant nobody can give.
         let v = crate::access_gate::Verdict {
-            ended: Some(at),
+            ended: Some(crate::access_gate::GrantEnded::At(at)),
             ended_on: Some(tunlion_access::Verb::Shell),
             ..crate::access_gate::Verdict::refused(Reason::OwnerShell)
         };
         let r = Refusal::from_verdict(v, "forward", Some("bravo".into()));
-        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), at)), "{}", r.reason);
+        assert_eq!(grant_ended_from_reason(&r.reason), Some(("shell".to_string(), crate::access_gate::GrantEnded::At(at))), "{}", r.reason);
         // A non-NoGrant refusal ignores a stray end.
-        let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::Freeze) };
+        let v = crate::access_gate::Verdict { ended: Some(crate::access_gate::GrantEnded::At(at)), ..crate::access_gate::Verdict::refused(Reason::Freeze) };
         assert_eq!(grant_ended_from_reason(&Refusal::from_verdict(v, "shell", None).reason), None);
     }
 }

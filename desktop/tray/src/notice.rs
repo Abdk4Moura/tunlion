@@ -331,7 +331,7 @@ mod tests {
     use tunlion_desktop_common::api_types::DeviceCounts;
 
     fn ask(id: u64, peer: &str, cap: &str, wants: Option<&str>) -> Ask {
-        Ask { accept: None, ago: "1m ago".into(), capability: cap.into(), id, peer: peer.into(), wants: wants.map(str::to_string) }
+        Ask { accept: None, ago: "1m ago".into(), capability: cap.into(), id, peer: peer.into(), wants: wants.map(str::to_string), asker_name: None, asker_kind: None }
     }
 
     fn report(asks: Vec<Ask>) -> RequestsReport {

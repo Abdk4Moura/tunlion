@@ -1515,7 +1515,7 @@ pub mod serving {
             let why = result.clone().expect_err("the sync must end");
             assert_eq!(
                 crate::refusal::grant_ended_from_reason(&why),
-                Some(("files".to_string(), end)),
+                Some(("files".to_string(), crate::access_gate::GrantEnded::At(end))),
                 "{why}"
             );
             assert_closed(why, landed, controls);

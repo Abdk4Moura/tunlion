@@ -2736,4 +2736,59 @@ mod tests {
         assert!(shown.contains(&mate_rec.hash()), "another key of its group");
         assert!(!shown.contains(&other_rec.hash()), "a key of another group");
     }
+
+    /// Two members of different groups are hidden from each other until the
+    /// owner's grant names both: then each is shown the other's key record
+    /// and redemption (so its access mesh counts the other and admits its
+    /// link), and no other member of that group. 2027-01-01 agent demo: two
+    /// key-joined devices refused each other with an owner grant between
+    /// them ("fleet-hello ... refused: another owner's device").
+    #[test]
+    fn an_owner_grant_shows_two_members_of_different_groups_to_each_other() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j_kp, j) = gen_ed25519();
+        let (k_kp, k) = gen_ed25519();
+        let (x_kp, x) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("vis-grant");
+        let mut ps = mesh.store(&d.0);
+        let (agents, agents_rec) = mesh.key_in("agents", None, 20_000, false);
+        let (servers, servers_rec) = mesh.key_in("servers", None, 20_000, false);
+        ps.insert_signed(&agents_rec).unwrap();
+        ps.insert_signed(&servers_rec).unwrap();
+        let mut state = AdmitterState::default();
+        for (tok, (kp, dk), pid) in [(&agents, (&j_kp, &j), "j"), (&servers, (&k_kp, &k), "k"), (&servers, (&x_kp, &x), "x")] {
+            let (ack, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), tok, (kp, dk), pid, 1000);
+            assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+        }
+        let redeem_of = |ps: &PersistentAccessStore, dev: &DeviceKey| -> Hash {
+            ps.store()
+                .iter()
+                .find(|(_, s)| matches!(&s.object, Object::Redeem { device, .. } if device == dev))
+                .map(|(h, _)| *h)
+                .expect("a redemption")
+        };
+        let (rk, rx) = (redeem_of(&ps, &k), redeem_of(&ps, &x));
+        let to_j = crate::access_store::GossipPeerScope::KeyJoined(j);
+        let shown = crate::access_store::visible_hashes(ps.store(), to_j);
+        assert!(!shown.contains(&servers_rec.hash()) && !shown.contains(&rk), "another group stays hidden");
+        // The owner grants j a shell on k.
+        let grant = tunlion_objects::Grant {
+            from: tunlion_objects::Grantee::Device(j),
+            verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
+            target: tunlion_objects::Target::Device(k),
+            until: None,
+            intro: None,
+            accounts: None,
+        };
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Grant(grant))).unwrap();
+        let shown = crate::access_store::visible_hashes(ps.store(), to_j);
+        assert!(shown.contains(&servers_rec.hash()) && shown.contains(&rk), "j is shown k's membership");
+        assert!(!shown.contains(&rx), "and no other member of k's group");
+        let to_k = crate::access_store::GossipPeerScope::KeyJoined(k);
+        let shown = crate::access_store::visible_hashes(ps.store(), to_k);
+        assert!(shown.contains(&agents_rec.hash()) && shown.contains(&redeem_of(&ps, &j)), "k, the target, is shown j's");
+        let to_x = crate::access_store::GossipPeerScope::KeyJoined(x);
+        assert!(!crate::access_store::visible_hashes(ps.store(), to_x).contains(&agents_rec.hash()), "x is not named by the grant");
+    }
 }

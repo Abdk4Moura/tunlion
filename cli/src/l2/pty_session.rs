@@ -609,7 +609,19 @@ pub async fn spawn_pty_session(
                         }
                         revoked_reason = Some(end);
                         if let Some(b) = &bind {
-                            let msg = format!("\r\n[tunlion: {}]\r\n", reason);
+                            // An ended grant in the one sentence every
+                            // surface says it in, naming this device as
+                            // the person knows it; any other end as said.
+                            let said = match filament_peerloop::refusal::grant_ended_from_reason(&reason) {
+                                Some((action, end)) => filament_peerloop::refusal::access_ended_sentence(
+                                    &action,
+                                    &crate::device_names::this_device_name(),
+                                    end,
+                                    crate::capability::now_secs(),
+                                ),
+                                None => reason.clone(),
+                            };
+                            let msg = format!("\r\n[tunlion: {said}]\r\n");
                             let _ = b.transport.send_frame(b.sid, 0, msg.as_bytes()).await;
                         }
                         break;

@@ -436,8 +436,8 @@ mod tests {
                 access_requests: vec![],
                 api_version: 1,
                 asks: vec![
-                    Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
-                    Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
+                    Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None, asker_name: None, asker_kind: None },
+                    Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()), asker_name: None, asker_kind: None },
                 ],
                 devices: DeviceCounts::own(Some(1), 2),
                 ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into(), key: None, extends_to: None }],
@@ -692,7 +692,7 @@ mod tests {
             requests: Some(RequestsReport {
                 access_requests: vec![],
                 api_version: 1,
-                asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
+                asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()), asker_name: None, asker_kind: None }],
                 devices: DeviceCounts::own(Some(1), 1),
                 ending_soon: vec![],
                 ok: true,

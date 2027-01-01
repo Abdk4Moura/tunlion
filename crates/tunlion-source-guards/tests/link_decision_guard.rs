@@ -5,7 +5,8 @@
 //!   picks, and a request that finds none yet is held or answered by
 //!   `conn::hold_or_answer_miss`, for every verb alike (`ReqKind::holdable`).
 //! - The CLI, when the daemon did not carry the request, reaches the device by
-//!   one rule, `l2::dials_cold_to`: a pairing is dialled, a member is not.
+//!   one rule, `l2::dials_cold_to`: a pairing is dialled, a member is not,
+//!   over the one reach decision `device_names::reach_of`.
 //! - ssh reads the acceptor's bootstrap answer in one place, so the copy the
 //!   daemon relays and the one a cold dial hears cannot mean different things.
 //!
@@ -96,22 +97,34 @@ fn a_verb_the_daemon_did_not_carry_reaches_the_device_by_one_rule() {
     );
     let l2 = file(&files, "cli/src/l2.rs");
     let to = tunlion_source_scan::body_of(l2, "pub(crate) fn dials_cold_to(", "}");
-    assert!(to.contains("dials_cold(crate::device_names::pairing_of(peer).is_some(), crate::device_names::is_key_member_only(peer))"), "{to}");
+    assert!(to.contains("dials_cold(crate::device_names::reach_of(peer.address_form()))"), "{to}");
     assert!(to.contains("peer: &crate::device_names::DeviceAddr"), "the rule takes a device, not a string");
-    // Whether a device is a member reached only over the daemon's link is
-    // asked by the rule, never by a verb: the places that may ask, and why.
-    const MEMBER_ASKERS: &[(&str, usize, &str)] = &[
-        ("cli/src/device_names.rs", 2, "the definition, and `is_reachable_name`"),
-        ("cli/src/l2.rs", 2, "`dials_cold_to`, and `bring_up_to_known`'s answer for a device it has no secret for"),
-        ("cli/src/send_cmd.rs", 1, "send's own reach (`daemon_link_only`), which also dials fleet siblings"),
-    ];
-    let askers = hits(&files, "is_key_member_only(");
-    for h in &askers {
-        assert!(MEMBER_ASKERS.iter().any(|(f, _, _)| h.starts_with(&format!("{f}:"))), "{h}: a verb asks whether a device is a member itself; ask `l2::dials_cold_to`");
+    // How a name is reached (a pairing, the fleet, the daemon's link, or no
+    // device) is decided once, by `device_names::reach_of`, over the facts
+    // `reach_in` orders. 2027-01-01 agent demo: `exec studio` ran while
+    // `forward studio:11434` said "no known device named 'studio'": forward
+    // and the proxy asked their own "pairing or key member", which missed an
+    // owner device a key member met. No verb asks a fact of reach itself.
+    let names = file(&files, "cli/src/device_names.rs");
+    let reach = tunlion_source_scan::body_of(names, "pub(crate) fn reach_of(", "}");
+    for fact in ["pairing_of(name)", "is_key_member_only(name)", "is_unpaired_owner_device(name)", "fleet_indexed_name(name)"] {
+        assert!(reach.contains(fact), "reach_of reads {fact}: {reach}");
     }
-    for (f, n, why) in MEMBER_ASKERS {
-        let got = askers.iter().filter(|h| h.starts_with(&format!("{f}:"))).count();
-        assert_eq!(got, *n, "{f} asks is_key_member_only {got} times, expected {n} ({why}): {askers:?}");
+    let reachable = tunlion_source_scan::body_of(names, "pub(crate) fn is_reachable_name(", "}");
+    assert!(reachable.contains("reach_of(name) != Reach::Unknown"), "is_reachable_name is reach_of's: {reachable}");
+    for fact in ["is_key_member_only(", "is_unpaired_owner_device("] {
+        let askers: Vec<String> = hits(&files, fact)
+            .into_iter()
+            .filter(|h| !h.starts_with("cli/src/device_names.rs:"))
+            .collect();
+        assert!(askers.is_empty(), "`{fact}` is a fact of `device_names::reach_of`, never a verb's own question: {askers:?}");
+    }
+    for (verb, needle) in [
+        ("cli/src/send_cmd.rs", "crate::device_names::reach_of(name) == crate::device_names::Reach::DaemonLink"),
+        ("cli/src/l2/proxy.rs", "crate::device_names::is_reachable_name(peer)"),
+        ("cli/src/l2.rs", "if !crate::device_names::is_reachable_name(peer.address_form())"),
+    ] {
+        assert!(file(&files, verb).contains(needle), "{verb} asks the one reach decision");
     }
     // A verb never picks the secret a cold dial uses: that is `bring_up_to_known`'s.
     for verb in [

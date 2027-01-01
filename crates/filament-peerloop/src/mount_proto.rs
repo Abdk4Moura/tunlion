@@ -4379,7 +4379,7 @@ pub(crate) mod tests {
         assert!(served, "the grant held when the mount opened");
         let why = closed.expect("a passed end ends the mount");
         // The grant reached its own end: the close says it ended, and when.
-        assert_eq!(crate::refusal::grant_ended_from_reason(&why), Some(("mount".to_string(), end)), "{why}");
+        assert_eq!(crate::refusal::grant_ended_from_reason(&why), Some(("mount".to_string(), crate::access_gate::GrantEnded::At(end))), "{why}");
     }
 
     #[tokio::test]

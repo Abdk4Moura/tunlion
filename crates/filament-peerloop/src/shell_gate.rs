@@ -46,7 +46,7 @@ impl ShellGate {
 /// Ask the engine whether the peer on `pid` may open a shell here.
 pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     let link = conn.link(pid);
-    let device = conn.link_peer_name(pid);
+    let device = conn.link_shown_name(pid);
     let device_pub = conn.authenticated_device_key(pid);
     let stale_cert = link
         .and_then(|l| {
@@ -85,7 +85,7 @@ impl TerminalSessionScope {
     pub fn capture(conn: &Conn, pid: &str) -> Self {
         let link = conn.link(pid);
         Self {
-            name: conn.link_peer_name(pid),
+            name: conn.link_shown_name(pid),
             device: conn.authenticated_device_key(pid),
             cache: conn.access_cache().clone(),
         }

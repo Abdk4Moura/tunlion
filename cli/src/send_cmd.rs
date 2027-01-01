@@ -4460,21 +4460,12 @@ fn daemon_link_name(to: &str, pairing: Option<(String, String)>, fleet_indexed: 
         .or_else(|| fleet_indexed(to).then(|| to.to_string()))
 }
 
-/// May this target be reached only over the daemon's link? A join-key member
-/// always; an owner device this device met only when there is no fleet secret
-/// and indexed record to dial it cold. Pure.
-fn daemon_link_only(key_member_only: bool, unpaired_owner_device: bool, fleet_dialable: bool) -> bool {
-    key_member_only || (unpaired_owner_device && !fleet_dialable)
-}
-
-/// [`daemon_link_only`] over the local stores for a target address. Pure over
-/// what the stores answer now.
+/// May this target be reached only over the daemon's link? The one reach
+/// decision ([`crate::device_names::reach_of`]): a join-key member always, an
+/// owner device this device met only when there is no fleet secret and
+/// indexed record to dial it cold.
 fn daemon_link_only_target(name: &str) -> bool {
-    daemon_link_only(
-        crate::device_names::is_key_member_only(name),
-        crate::device_names::is_unpaired_owner_device(name),
-        fleet_indexed_name(name) && fleet::rv().is_some(),
-    )
+    crate::device_names::reach_of(name) == crate::device_names::Reach::DaemonLink
 }
 
 /// Does a fleet-indexed target get refused here for want of a daemon? Only a
@@ -4706,7 +4697,7 @@ mod exit_drain_tests {
 
 #[cfg(test)]
 mod daemon_link_name_tests {
-    use super::{brokers_rendezvous, cold_fleet_refusal, daemon_link_name, daemon_link_only};
+    use super::{brokers_rendezvous, cold_fleet_refusal, daemon_link_name};
 
     /// A fleet sibling, which holds no pair secret, is a device the daemon
     /// may hold a link to, exactly like a paired one (#930). Before, a fleet
@@ -4718,18 +4709,6 @@ mod daemon_link_name_tests {
         assert_eq!(daemon_link_name("laptop", laptop.clone(), fleet).as_deref(), Some("Laptop"), "the stored name");
         assert_eq!(daemon_link_name("charlie", None, fleet).as_deref(), Some("charlie"));
         assert_eq!(daemon_link_name("stranger", None, fleet), None);
-    }
-
-    /// A member reached only over the daemon's link is the send's whole path:
-    /// a join-key member always, and an owner device this device met when it
-    /// has no fleet secret and indexed record to dial cold. A fleet-dialable
-    /// owner device keeps the fleet path.
-    #[test]
-    fn a_member_without_a_cold_route_is_reached_over_the_daemon_link() {
-        assert!(daemon_link_only(true, false, true), "a join-key member");
-        assert!(daemon_link_only(false, true, false), "an owner device with no fleet secret");
-        assert!(!daemon_link_only(false, true, true), "a fleet-dialable owner device");
-        assert!(!daemon_link_only(false, false, false));
     }
 
     /// A member that rides the daemon's held link is never refused as a fleet

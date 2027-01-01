@@ -1874,7 +1874,7 @@ mod tests {
             .expect("the runner is a key member");
         let runner_name = filament_peerloop::device_ref::DeviceRef::for_key(&runner, None).key_name;
         let facts = crate::refusal::PeerFacts { in_mesh: true, key_groups: Some(m.groups.clone()) };
-        let text = crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(runner_name.as_str()), &facts);
+        let text = crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new(runner_name.as_str()), &crate::display_name(), &facts);
         let printed = &text[text.find("tunlion grant ").expect("a grant command")..];
         let printed = printed.split("  (").next().unwrap();
         // The printed subject is this device's own name. Resolved as printed,
@@ -1933,7 +1933,7 @@ mod tests {
         let first = named.split('`').nth(1).unwrap();
         let argv: Vec<&str> = first.split_whitespace().collect();
         assert!(<crate::Cli as clap::Parser>::try_parse_from(&argv).is_ok(), "{first}");
-        assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
+        assert!(text.contains("with owner proof, on any of its devices") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

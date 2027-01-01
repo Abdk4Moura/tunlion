@@ -613,6 +613,9 @@ pub(crate) fn takes_device(cmd: &Cmd) -> bool {
             // The owner commands resolve a device through `access_target`,
             // by the same labelled list (a join-key member by its link name).
             | Cmd::Grant { .. } | Cmd::Grants { action: Some(_) } | Cmd::Never { .. } | Cmd::Freeze { .. } | Cmd::Unfreeze { .. } | Cmd::Remove { .. }
+            // The owner's views name each device as `devices` lists it (a
+            // join-key member by its link name, never its key).
+            | Cmd::Rules | Cmd::Grants { action: None } | Cmd::Requests { .. } | Cmd::History { .. }
     )
 }
 
@@ -954,11 +957,60 @@ pub(crate) fn pairing_in(
     pending.iter().find(|(n, _)| filament_peerloop::device_name::name_matches(n, name)).cloned()
 }
 
-/// Does `name` reach a device here: a pairing of that name, or a member the
-/// owner made (reached over the daemon's link)? The one answer for every verb
-/// that checks its target before it dials. Pure over the stores.
+/// How this device reaches the device a name names: THE one answer to "may I
+/// dial this device by name, and how" that every verb reads (exec, shell,
+/// ssh, forward, the SOCKS proxy, send, mount, sync, ping), through
+/// [`reach_of`]. Two deciders used to answer it: forward and the proxy asked
+/// "a pairing or a key member", which missed an owner device a key member met
+/// (`exec studio` ran while `forward studio:11434` said "no known device",
+/// agent demo 2027-01-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// A pairing of that name: dialled with its pair secret.
+    Paired,
+    /// One of the owner's devices this device holds the fleet secret and an
+    /// indexed record for: dialled on the fleet rendezvous.
+    Fleet,
+    /// A member reached only over the link this device's daemon holds with
+    /// it: a join-key member (or any member this device knows by its signed
+    /// `Enrol` only), or an owner device this device met but holds no fleet
+    /// secret to dial cold.
+    DaemonLink,
+    /// No device by that name here.
+    Unknown,
+}
+
+/// [`Reach`] over its facts, in the order that decides: a pairing first, then
+/// a member known only by its key, then a cold fleet path, then an owner
+/// device met with no cold path. Pure.
+pub(crate) fn reach_in(paired: bool, key_member_only: bool, fleet_dialable: bool, unpaired_owner_device: bool) -> Reach {
+    if paired {
+        Reach::Paired
+    } else if key_member_only {
+        Reach::DaemonLink
+    } else if fleet_dialable {
+        Reach::Fleet
+    } else if unpaired_owner_device {
+        Reach::DaemonLink
+    } else {
+        Reach::Unknown
+    }
+}
+
+/// [`Reach`] for `name` (an address a verb resolved), over the stores now.
+pub(crate) fn reach_of(name: &str) -> Reach {
+    reach_in(
+        pairing_of(name).is_some(),
+        is_key_member_only(name),
+        crate::fleet_indexed_name(name) && crate::fleet::rv().is_some(),
+        is_unpaired_owner_device(name),
+    )
+}
+
+/// Does `name` reach a device here at all ([`reach_of`])? For a verb that
+/// checks its target before it binds or dials (forward, the proxy).
 pub(crate) fn is_reachable_name(name: &str) -> bool {
-    pairing_of(name).is_some() || is_key_member_only(name)
+    reach_of(name) != Reach::Unknown
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
@@ -1231,6 +1283,20 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
 
 #[cfg(test)]
 mod tests {
+    /// One reach decision for every verb: a pairing, then a member known
+    /// only by its key, then a cold fleet path, then an owner device met with
+    /// no cold path (the agent demo's `studio`, seen from a key member: `exec`
+    /// reached it, `forward` called it unknown), else no device.
+    #[test]
+    fn one_reach_decides_every_verb() {
+        use super::{reach_in, Reach};
+        assert_eq!(reach_in(true, true, true, true), Reach::Paired);
+        assert_eq!(reach_in(false, true, true, false), Reach::DaemonLink, "a join-key member");
+        assert_eq!(reach_in(false, false, false, true), Reach::DaemonLink, "an owner device a key member met");
+        assert_eq!(reach_in(false, false, true, true), Reach::Fleet, "a fleet-dialable owner device");
+        assert_eq!(reach_in(false, false, false, false), Reach::Unknown);
+    }
+
     /// A device that joined with a join key met the owner device dev-a (its
     /// record names it) and the store counts dev-a in the mesh: with dev-a
     /// offline, an exec is told dev-a is reached over the daemon's link,

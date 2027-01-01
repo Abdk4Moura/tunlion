@@ -249,19 +249,23 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
     let lens = ask_lengths(a.wants.as_deref());
     let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len().saturating_sub(1));
     let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
-    let kind = match at.person {
-        Some(false) => ux::Kind::YourDevice,
-        Some(true) => ux::Kind::Person,
-        // The popover does not know who the asker is: the warning fails
-        // safe, and the kind word is left out rather than guessed.
-        None => ux::Kind::Person,
-    };
+    // The asker's relation is the core's decision when the CLI sent it
+    // (`asker_kind`, `access_store::asker_kind_here`): a device that joined
+    // with a join key is never "your device". An older CLI sent none: then
+    // what this surface knows of it, else no kind word at all.
+    let core_kind = a.asker_kind.as_deref().map(ux::Kind::of);
+    let known = core_kind.or(at.person.map(|p| if p { ux::Kind::Person } else { ux::Kind::YourDevice }));
+    // The popover does not know who the asker is: the warning fails safe,
+    // and the kind word is left out rather than guessed.
+    let kind = known.unwrap_or(ux::Kind::Person);
+    // The asker by the name `devices` lists it under, never its key.
+    let asker = a.asker_name.clone().unwrap_or_else(|| a.peer.clone());
     let on = ux::on(at.here, true, at.here);
     let end = ux::pick_end(&pick, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
     let lens_choice: Vec<Choice> = lens.iter().map(|(v, l)| Choice { value: v.clone().into(), label: l.clone().into() }).collect();
     let mut sub = Vec::new();
-    match at.person {
-        Some(p) => sub.push(ux::sub(&on, if p { ux::Kind::Person } else { ux::Kind::YourDevice }, &a.ago, a.wants.as_deref())),
+    match known {
+        Some(k) => sub.push(ux::sub(&on, k, &a.ago, a.wants.as_deref())),
         None => {
             // No kind word when this surface cannot name the asker: the
             // lines that do not apply are omitted, never guessed.
@@ -276,20 +280,20 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
     }
     AskRow {
         id: a.id as i32,
-        peer: ux::shown(&a.peer).into(),
+        peer: ux::shown(&asker).into(),
         what: verb.what().into(),
-        title: ux::title(&a.peer, verb).into(),
+        title: ux::title(&asker, verb).into(),
         sub: sub.join("").into(),
         until: ux::until_line(&label, &end).into(),
         asker_note: SharedString::default(),
-        warn: ux::warn(verb, &a.peer, &on, kind).into(),
+        warn: ux::warn(verb, &asker, &on, kind).into(),
         note: SharedString::default(),
         lockdown: SharedString::default(),
         accept_label: ux::accept_label(0, false, &label, window_model::proof_word()).into(),
-        accept_spoken: ux::accept_spoken(0, window_model::proof_word(), &a.peer, verb, &on, &label, &end).into(),
+        accept_spoken: ux::accept_spoken(0, window_model::proof_word(), &asker, verb, &on, &label, &end).into(),
         decline_label: ux::decline_label(ux::Route::TargetPerson).into(),
-        decline_spoken: ux::decline_spoken(&a.peer, verb).into(),
-        change_spoken: ux::change_spoken(&a.peer, verb, &label).into(),
+        decline_spoken: ux::decline_spoken(&asker, verb).into(),
+        change_spoken: ux::change_spoken(&asker, verb, &label).into(),
         kind: 0,
         owner_ready: false,
         owner_why: SharedString::default(),
@@ -302,7 +306,7 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
         done: r.done.clone().unwrap_or_default().into(),
         done_dot: false,
         choosing_open: false,
-        spoken: ux::card_spoken(&a.peer, verb, &on, if at.person.is_some() { Some(kind) } else { None }, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
+        spoken: ux::card_spoken(&asker, verb, &on, known, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
     }
 }
 
@@ -1626,7 +1630,7 @@ mod tests {
 
     #[test]
     fn a_shell_ask_warns_unless_the_asker_is_one_of_yours() {
-        let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None }, done: None };
+        let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None, asker_name: None, asker_kind: None }, done: None };
         let warn = |person| ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person }, 1_800_000_000).warn.to_string();
         assert_eq!(warn(Some(true)), "A shell lets jane do anything you can on this Mac.");
         assert_eq!(warn(None), warn(Some(true)), "unknown asker (the popover, a failed read): the warning shows");
@@ -1640,6 +1644,23 @@ mod tests {
         assert_eq!(row.until.as_str(), format!("For 1 hour, until {}", ux::end_word(now + 3600, now)));
         assert_eq!(row.decline_label.as_str(), "Decline");
         assert_eq!(row.accept_label.as_str(), "Accept for 1 hour");
+        // A key-joined agent, as `requests --json` sends it now: named as
+        // `devices` lists it and related as the core decided. It listed
+        // among this surface's devices (is_mine counts a key member) used to
+        // make it "your device", shown by its key (agent demo 2027-01-01).
+        let agent = model::RowState {
+            ask: tunlion_desktop_common::api_types::Ask {
+                peer: "c2e5e8bf3e3b19ee662f".into(),
+                asker_name: Some("agent".into()),
+                asker_kind: Some("person".into()),
+                ..r.ask.clone()
+            },
+            done: None,
+        };
+        let row = ask_row(&agent, None, None, false, &AskPlace { here: "This Mac", person: Some(false) }, now);
+        assert_eq!(row.title.as_str(), "agent asks to open a shell");
+        assert!(!row.sub.contains("your device") && row.sub.contains("person"), "{}", row.sub);
+        assert!(!row.spoken.contains("c2e5e8bf"), "{}", row.spoken);
     }
 
     /// The card offers no end nowhere: the lengths are exactly length.rs's,
@@ -1647,7 +1668,7 @@ mod tests {
     #[test]
     fn the_popover_offers_no_end_and_answers_with_a_length_from_the_list() {
         let mut s = State::new(Some("mac".into()), None);
-        let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None };
+        let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None, asker_name: None, asker_kind: None };
         model::merge(&mut s.rows, &[ask]);
         assert_eq!(ask_lengths(None), vec![("1h".to_string(), "1 hour".to_string()), ("today".into(), "Today".into()), ("7d".into(), "7 days".into()), ("30d".into(), "30 days".into())]);
         s.picked.insert(8, ask_lengths(None).len() - 1);
