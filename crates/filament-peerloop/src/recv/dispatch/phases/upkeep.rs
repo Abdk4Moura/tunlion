@@ -1085,9 +1085,10 @@ impl RecvLoop<'_> {
                 let _ = tx.send(ov.into_event(&p));
             }
         }
-        // Drop warm-bootstrap waiters whose peer never acked; the client's read
-        // hits EOF and falls back to the cold establish.
-        ports.daemon.reap_warm_bootstraps();
+        // Warm-bootstrap waiters whose peer never acked get the typed miss
+        // (the client falls back to the cold establish) and their silent
+        // link is dropped.
+        ports.daemon.reap_warm_bootstraps(tx);
     }
 
     /// Direct attempts that expired fall back to WebRTC (budget phase

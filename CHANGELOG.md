@@ -303,9 +303,11 @@ release build failed and nothing was published under it.
   made. Before, the 10-minute claim window was added, so a 30m code read
   "for 40 min more" in the browser. The browser's card states the time
   from the signed end.
-- `tunlion ssh` dials on its own only when the daemon holds no link to the
-  device (or no daemon runs); a refusal or the daemon's own answer is
-  reported instead of being tried around.
+- `tunlion ssh` dials on its own only when the daemon holds no usable link
+  to the device (none, or one that did not answer the ssh bootstrap within
+  12 s, which the daemon then drops), or when no daemon runs. A refusal, the
+  daemon's own no, or a daemon that runs and does not answer is reported
+  instead of being tried around.
 - Shell requests for another account are checked the same way on every
   platform.
 - Each IPv4 overlay address is used for one device. `status` and `doctor`

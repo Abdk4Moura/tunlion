@@ -976,6 +976,14 @@ mod warm_bootstrap_answer_tests {
             BootstrapNext::Cold(Some("no warm link to that peer".into()))
         );
         assert_eq!(warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::NotRunning)), BootstrapNext::Cold(None));
+        // The daemon's reaper answers a link that never carried the peer's
+        // answer with the same typed miss (the client reads `miss` into NoLink).
+        let reaped = filament_peerloop::control::miss_reply(filament_peerloop::daemon_ctl::BOOTSTRAP_LINK_SILENT);
+        assert_eq!(reaped["miss"], true);
+        assert_eq!(
+            warm_bootstrap_next(&reply(reaped)),
+            BootstrapNext::Cold(Some(filament_peerloop::daemon_ctl::BOOTSTRAP_LINK_SILENT.into()))
+        );
         assert_eq!(
             warm_bootstrap_next(&DaemonReply::Refused(DaemonNo::Daemon("unknown peer".into()))),
             BootstrapNext::Stop(Some("unknown peer".into()), ExitKind::Unreachable)

@@ -976,7 +976,7 @@ impl RecvDaemon for CoreDaemon {
         Self::reject(req, "warm bootstrap");
     }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
-    fn reap_warm_bootstraps(&mut self) {}
+    fn reap_warm_bootstraps(&mut self, _tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {}
     fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
         Arc::new(CoreRevocationReads(self.store.clone()))
     }

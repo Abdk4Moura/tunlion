@@ -511,17 +511,39 @@ pub async fn complete_warm_bootstrap(pending: &mut PendingBootstraps, pid: &str,
     }
 }
 
-/// Drop expired bootstrap waiters (peer never answered): closing the socket gives
-/// the client an EOF, which it reads as a miss and falls back to the cold path.
-pub fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
+/// The words a bootstrap waiter gets when its link never carried the peer's
+/// answer within the deadline.
+pub const BOOTSTRAP_LINK_SILENT: &str = "warm link unresponsive: the device did not answer the ssh bootstrap; establishing fresh";
+
+/// Answer expired bootstrap waiters (the peer never answered over the link):
+/// each gets the typed miss ([`control::miss_reply`]), so the client falls
+/// back to the cold path, and the silent link is dropped (`Ev::DropLink`,
+/// as a zombie warm open is), so the loop re-forms a healthy one. A bare
+/// close was read by the client as an unreadable answer, never a miss.
+pub fn reap_warm_bootstraps(pending: &mut PendingBootstraps, tx: &tokio::sync::mpsc::UnboundedSender<net::Ev>) {
     if pending.is_empty() {
         return;
     }
     let now = filament_transport::clock::Instant::now();
-    for waiters in pending.values_mut() {
-        waiters.retain(|(_, deadline)| *deadline > now);
+    let mut expired = Vec::new();
+    for (pid, waiters) in pending.iter_mut() {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(|(_, deadline)| *deadline <= now);
+        *waiters = kept;
+        if !gone.is_empty() {
+            let _ = tx.send(net::Ev::DropLink(pid.clone()));
+            expired.extend(gone.into_iter().map(|(sock, _)| sock));
+        }
     }
     pending.retain(|_, waiters| !waiters.is_empty());
+    if !expired.is_empty() {
+        // Off the loop: a slow client socket never holds it.
+        tokio::spawn(async move {
+            let reply = control::miss_reply(BOOTSTRAP_LINK_SILENT);
+            for mut sock in expired {
+                control::send_reply(&mut sock, &reply).await;
+            }
+        });
+    }
 }
 
 /// Warm PTY session -> (link pid, stream sid), so a later `pty-resize` can find
@@ -1448,5 +1470,39 @@ mod listed_name_tests {
         assert_eq!(said_name(None, &json!({}), "runner"), json!("runner"));
         assert_eq!(said_name(None, &json!({"name": " "}), ""), serde_json::Value::Null);
         assert_eq!(said_name(Some("studio"), &json!({"name": "runner"}), "runner"), serde_json::Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod reap_bootstrap_tests {
+    use super::*;
+
+    /// A warm bootstrap whose peer never answered gets the typed miss, so
+    /// ssh falls back to a cold bootstrap, and its silent link is dropped.
+    /// Before, the reaper closed the socket with no reply, and the client
+    /// read that as an unreadable answer from "a different version".
+    #[tokio::test]
+    async fn an_unanswered_bootstrap_is_answered_with_the_miss_and_its_link_dropped() {
+        let (daemon_end, mut client_end) = control::ControlStream::pair().await.unwrap();
+        let (live_end, _live_client) = control::ControlStream::pair().await.unwrap();
+        let now = filament_transport::clock::Instant::now();
+        let mut pending: PendingBootstraps = HashMap::new();
+        pending.entry("silent".into()).or_default().push((daemon_end, now - Duration::from_secs(1)));
+        pending.entry("waiting".into()).or_default().push((live_end, now + Duration::from_secs(60)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        reap_warm_bootstraps(&mut pending, &tx);
+        let line = tokio::time::timeout(Duration::from_secs(5), tunlion_client::read_line(&mut client_end, 4096))
+            .await
+            .expect("the reaper answers, not only closes")
+            .expect("a reply line");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v, control::miss_reply(BOOTSTRAP_LINK_SILENT));
+        assert_eq!(v["miss"], true);
+        match rx.try_recv() {
+            Ok(net::Ev::DropLink(pid)) => assert_eq!(pid, "silent"),
+            _ => panic!("the silent link is dropped"),
+        }
+        assert!(rx.try_recv().is_err(), "a link still within its deadline is kept");
+        assert!(pending.contains_key("waiting") && !pending.contains_key("silent"));
     }
 }
