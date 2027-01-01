@@ -883,6 +883,28 @@ mod tests {
         assert!(g.inbound("pid1", &syn(22)));
     }
 
+    /// Who a connection from a v4 overlay address came from is the key that
+    /// holds that address ([`super::v4_owner`]), never another key that
+    /// derives the same one; an address two keys claim and neither holds
+    /// names nobody.
+    #[test]
+    fn a_v4_overlay_address_names_only_the_key_that_holds_it() {
+        let m = Mesh::new();
+        let (_, ka) = gen_kp();
+        let (_, kb) = gen_kp();
+        let g = m.gate(None, ka);
+        g.peer_up("pid2", "imposter", vec![a(PEER4)], Some(kb));
+        assert_eq!(g.device_at(a(PEER4)), None, "two keys, nobody holding: no answer");
+        let v4: Ipv4Addr = PEER4.parse().unwrap();
+        let claim = |key, first| super::super::v4_owner::Claim { key, rank: super::super::v4_owner::Rank::Enrolled, first: Some(first) };
+        g.set_v4(super::super::v4_owner::decide(&[(v4, claim(ka, 1)), (v4, claim(kb, 2))]));
+        assert_eq!(g.device_at(a(PEER4)), Some((ka, "laptop".to_string())));
+        g.set_v4(super::super::v4_owner::decide(&[(v4, claim(kb, 1)), (v4, claim(ka, 2))]));
+        assert_eq!(g.device_at(a(PEER4)), Some((kb, "imposter".to_string())));
+        // v6 is the key's own, whatever v4 does.
+        assert_eq!(g.device_at(a("fdf1:1af7:c30d::7")).map(|d| d.0), Some(ka));
+    }
+
     /// Under lockdown a new connection to a captured port is answered with
     /// a reset at once (no hang, and no server parses it); a flow opened
     /// before it still reaches its server, which ends it in words; every
