@@ -827,11 +827,30 @@ pub(crate) fn display_name() -> String {
 }
 
 /// The name for the device whose key is `key` (none yet: no key is made to
-/// find out). A configured name, else the host's, with the key's suffix when
-/// the mesh could not serve the bare one.
+/// find out), from the one maker (`device_name::my_name`): the name the owner
+/// signed for it when it is one of the owner's devices (the name every other
+/// device lists it by), else the configured name, else the host's, with the
+/// key's suffix when the mesh could not serve the bare one.
 pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
     let configured = std::env::var("TUNLION_NAME").ok().or_else(|| config_get("name"));
-    own_name(configured.as_deref(), key)
+    let signed = key.and_then(signed_name_of);
+    filament_peerloop::device_name::my_name(
+        signed.as_deref(),
+        configured.as_deref(),
+        &crate::platform::os_hostname().unwrap_or_default(),
+        key,
+    )
+}
+
+/// The name the owner signed for the device `key` (its `Enrol`, or the newest
+/// `Rename`), when the owner has named it: the name other devices list it by.
+pub(crate) fn signed_name_of(key: &[u8; 32]) -> Option<String> {
+    crate::device_names::given_names_here().remove(key)
+}
+
+/// [`signed_name_of`] this device, with no key made to find out.
+pub(crate) fn own_signed_name() -> Option<String> {
+    crate::overlay::existing_pubkey_bytes().as_ref().and_then(signed_name_of)
 }
 
 /// The computed display name when nothing is configured: the short hostname

@@ -76,9 +76,10 @@ impl Poller {
                 self.devices = parse_devices(&v);
             }
         }
-        if self.me.is_none() || self.n % 60 == 0 {
-            // This device's display name: the `name` setting, read (not
-            // changed) by `set name --json` when stdin is not a terminal.
+        if self.me.is_none() || self.n % DEVICES_EVERY == 0 {
+            // This device's name: `set name --json` answers the name other
+            // devices list it by (read, not changed, when stdin is not a
+            // terminal), read as often as the devices so a rename shows.
             if let Some(v) = common::run_json(&["set", "name", "--json"], t) {
                 self.me = v.get("value").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).or(self.me.take());
             }

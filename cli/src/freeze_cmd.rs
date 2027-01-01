@@ -187,14 +187,32 @@ pub(crate) fn not_the_owner_says(config_dir: &std::path::Path) -> Option<String>
 /// devices a new name, as a signed object every device reads. A device that is
 /// not the owner's says so: only the owner names devices.
 pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
+    rename_as(Some(device), new_name, auth, json_out, yes).await
+}
+
+/// `tunlion set name <name>` on one of the owner's devices
+/// (`settings::set_own_name`): the signed rename of this device, the same
+/// run as `devices rename` of it.
+pub(crate) async fn rename_self(new_name: String, json_out: bool, yes: bool) -> Result<()> {
+    rename_as(None, new_name, OwnerAuthArgs::default(), json_out, yes).await
+}
+
+/// The one rename run: `device` named, or this device (`None`). Without a
+/// person at the prompt (the desktop app) it asks for the owner unlock, the
+/// phone then Touch ID, as `freeze` and `remove` do. A signed rename of this
+/// device is also this device's `name` setting, so the two never part.
+async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     if let Some(why) = not_the_owner_says(&config_dir) {
         return Err(err(ExitKind::Denied, why));
     }
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let c = Ceremony::begin(json_out, yes, &auth)?;
-    let dev = crate::access_target::resolve_device_as(&device, ps.store(), c.attended())?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, &auth)?;
+    let dev = match &device {
+        Some(d) => crate::access_target::resolve_device_as(d, ps.store(), c.attended())?,
+        None => me,
+    };
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Rename)?;
     let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::taken_names_here().into_iter().collect();
     let Some(object) = rename_object(ps.store(), &taken, dev, &new_name, now_utc_secs()) else {
@@ -222,6 +240,9 @@ pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuth
             Err(owner_sign::queued_exit())
         }
         Outcome::Signed(signed) => {
+            if dev == me {
+                crate::config_set("name", &to)?;
+            }
             if json_out {
                 ui::json_out(&json!({ "ok": true, "action": "rename", "device": device_id(&dev), "name": to, "hash": hash_id(&signed.hash()) }));
             } else {

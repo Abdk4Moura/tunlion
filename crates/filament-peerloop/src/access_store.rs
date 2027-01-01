@@ -7382,6 +7382,51 @@ mod tests {
         assert_eq!(names.get(&c).map(String::as_str), Some("dev-c-r2"));
     }
 
+    /// One name per device: the name a device answers as
+    /// ([`crate::device_name::my_name`], its `name` setting beside it) is the
+    /// name a second device lists it by, before a rename and after one. The
+    /// 2027-01-01 fault: the Mac's setting said `mac` while every other device
+    /// listed the signed `macs-macbook-pro`; a setting alone never forks the
+    /// name, a rename is the signed object both devices read.
+    #[test]
+    fn the_name_a_device_answers_as_is_the_one_another_lists() {
+        let (mac_dir, dovm_dir) = (TempDir::new("own-name-mac"), TempDir::new("own-name-dovm"));
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, mac) = gen_ed25519();
+        let (_, dovm) = gen_ed25519();
+        let mut on_mac = PersistentAccessStore::open(&mac_dir.0).unwrap();
+        let mut on_dovm = PersistentAccessStore::open(&dovm_dir.0).unwrap();
+        let both = |a: &mut PersistentAccessStore, b: &mut PersistentAccessStore, signed: &Signed| {
+            a.insert_signed(signed).unwrap();
+            b.insert_signed(signed).unwrap();
+        };
+        on_mac.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        on_dovm.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: mac, until: None, name: Some("macs-macbook-pro".into()) },
+            Object::Enrol { device: dovm, until: None, name: Some("dovm".into()) },
+        ] {
+            both(&mut on_mac, &mut on_dovm, &sign_phrase(&phrase, o));
+        }
+        let answers_as = |ps: &PersistentAccessStore, setting: Option<&str>| {
+            let signed = owner_given_names(ps.store(), Some(&mac), ps.local_state(), 100).remove(&mac);
+            crate::device_name::my_name(signed.as_deref(), setting, "Macs-MacBook-Pro", Some(&mac))
+        };
+        let listed = |ps: &PersistentAccessStore| owner_given_names(ps.store(), Some(&dovm), ps.local_state(), 100).remove(&mac);
+        // The setting changed on its own: the Mac still answers as the signed name.
+        assert_eq!(answers_as(&on_mac, Some("mac")), "macs-macbook-pro");
+        assert_eq!(listed(&on_dovm).as_deref(), Some("macs-macbook-pro"));
+        // The rename, the one way the name changes, reaches the other device.
+        let rename = crate::owner_plan::rename_object(on_mac.store(), &BTreeMap::new(), mac, "mac", 100).unwrap();
+        both(&mut on_mac, &mut on_dovm, &sign_phrase(&phrase, rename));
+        assert_eq!(answers_as(&on_mac, Some("mac")), "mac");
+        assert_eq!(listed(&on_dovm).as_deref(), Some("mac"));
+        assert_eq!(answers_as(&on_mac, None), listed(&on_dovm).unwrap(), "one name, whatever the setting holds");
+    }
+
     /// A passkey signature with a touch alone (no user verification) is
     /// refused when the store loads its own log, like any invalid
     /// signature: the store does not open. The same object signed with
