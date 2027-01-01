@@ -865,6 +865,9 @@ pub(crate) enum Cmd {
     Expose {
         /// Port to publish on the overlay. Omit together with --list or --off.
         port: Option<u16>,
+        /// The service's name: peers open it as http://<name>, no port. Omit
+        /// it to take the suggested one; give a new one to rename a share.
+        name: Option<String>,
         /// Local target: host:port, a bare port (127.0.0.1:PORT), or a bare host
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
