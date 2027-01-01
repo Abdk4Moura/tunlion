@@ -437,17 +437,20 @@ internal fun TlSheet(onDismiss: () -> Unit, tall: Boolean = false, content: @Com
     LaunchedEffect(Unit) {
         if (!reduced) { rise.snapTo(0f); rise.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 320f)) }
     }
-    val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
+    // Edge to edge, like the activity (MainActivity): the window covers the
+    // system bars, so the scrim does too and the panel reaches the foot of
+    // the screen; the panel pads its own content by the navigation bar.
     Dialog(onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxWidth().height(screenH).background(tl.ink.copy(alpha = 0.45f * rise.value))
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(tl.ink.copy(alpha = 0.45f * rise.value))
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClickLabel = "Close", role = Role.Button, onClick = onDismiss),
             contentAlignment = Alignment.BottomCenter) {
-            Column((if (tall) Modifier.fillMaxWidth().fillMaxHeight(0.92f) else Modifier.fillMaxWidth().heightIn(max = screenH * 0.92f))
+            Column((if (tall) Modifier.fillMaxWidth().fillMaxHeight(0.92f) else Modifier.fillMaxWidth().heightIn(max = maxHeight * 0.92f))
                 .graphicsLayer { translationY = (1f - rise.value) * 240f }
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(tl.surf, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Button) { }
-                .navigationBarsPadding(),
+                // The navigation bar, or the keyboard when it is up (a sheet's field stays in view).
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                 verticalArrangement = Arrangement.spacedBy(0.dp)) {
                 Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp, bottom = 4.dp)
                     .size(width = 36.dp, height = 4.dp).background(tl.rule, RoundedCornerShape(2.dp)))
