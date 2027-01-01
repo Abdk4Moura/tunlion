@@ -115,6 +115,6 @@ You can avoid our servers entirely. Run the open-source signaling server and rel
 
 ## Contact
 
-Privacy questions: `agboolabdulkabir@gmail.com`
+Privacy questions: `privacy@tunlion.com`
 
 Changes to this statement are tracked in the repository's history.
