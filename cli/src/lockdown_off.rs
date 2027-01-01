@@ -271,8 +271,12 @@ pub(crate) fn prompt_name(device: &str) -> Option<&str> {
 
 /// A served shell or exec never turns lockdown off, nor raises the prompt
 /// that would: refused before anything is asked. Served is the one rule,
-/// `consent::remote_session` (the served tree or the serving daemon's
-/// marker), so dropping the marker does not leave it.
+/// `consent::remote_session`.
+///
+/// An accident guard, not a boundary: code in the session can leave it
+/// (remove the record, a `setsid` orphan, `systemd-run`, `at`, `tmux
+/// send-keys`). The boundary is the person's finger at every signature, and
+/// the prompt naming the action.
 fn refuse_served() -> Result<()> {
     served_refusal(crate::consent::remote_session(), crate::settings::LOCKDOWN_REMOTE_OFF)
 }

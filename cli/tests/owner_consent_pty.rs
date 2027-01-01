@@ -11,15 +11,19 @@
 //!   C3  the recovery phrase piped to `--phrase-file -` signs without a
 //!       terminal
 //!   C4  without a terminal and without a proof, nothing is signed
-//!   R1  a served exec (pipes, the serving daemon's marker): every owner
-//!       action is refused in one sentence, also with `--yes`,
-//!       `--primary-device` and the phrase
-//!   R2  a served shell or web shell (a terminal, the marker): refused the
-//!       same, before any question
+//!   R1  a served exec (pipes, a recorded session root, the server's
+//!       marker): every owner action is refused in one sentence, also with
+//!       `--yes`, `--primary-device` and the phrase
+//!   R2  a served shell or web shell (a terminal, a recorded root, the
+//!       marker): refused the same, before any question
 //!   R3  a process in a served tree that dropped the marker (`env -u`) is
-//!       refused (Linux: the process table)
-//!   R4  a marker naming another daemon (a CI lease's exec around a test with
-//!       a config directory of its own) is not this config's remote session
+//!       refused
+//!   R4  the marker alone counts for nothing where the process table is
+//!       read: a tmux or nohup app started in a session and used later at
+//!       the device's own keyboard, after that session ended, is not
+//!       refused; nor is a marker naming another server (a CI lease's exec
+//!       around a test with a config directory of its own)
+//!   R5  a plain run writes no served record of its own
 #![cfg(unix)]
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -97,8 +101,10 @@ struct Term {
 
 impl Term {
     fn start(o: &Owner, args: &[&str], env: &[(&str, &str)]) -> Term {
+        Term::spawn(o, CommandBuilder::new(BIN), args, env)
+    }
+    fn spawn(o: &Owner, mut cmd: CommandBuilder, args: &[&str], env: &[(&str, &str)]) -> Term {
         let pair = native_pty_system().openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
-        let mut cmd = CommandBuilder::new(BIN);
         cmd.args(args);
         cmd.env("HOME", o.dir.join("home"));
         cmd.env("TUNLION_CONFIG_DIR", o.cfg());
@@ -124,6 +130,10 @@ impl Term {
         });
         let writer = pair.master.take_writer().unwrap();
         Term { writer, out, child, _master: pair.master }
+    }
+    /// `/bin/sh -c script` in a pty, with this owner's config.
+    fn start_sh(o: &Owner, script: &str, env: &[(&str, &str)]) -> Term {
+        Term::spawn(o, CommandBuilder::new("/bin/sh"), &["-c", script], env)
     }
     fn text(&self) -> String {
         strip(&String::from_utf8_lossy(&self.out.lock().unwrap()))
@@ -256,64 +266,39 @@ fn assert_refused(case: &str, rc: Option<i32>, out: &str) {
     assert!(out.contains(REFUSAL), "{case}: {out}");
 }
 
-#[test]
-fn r1_a_served_exec_is_refused_whatever_the_flags_or_the_phrase() {
-    let o = owner("r1");
-    let marker = o.record_server(std::process::id() as i32, "");
-    let env = [("TUNLION_REMOTE_SESSION", marker.as_str())];
-    for (case, args, stdin) in [
-        ("freeze --yes", vec!["freeze", "nosuch", "--yes"], None),
-        ("freeze --json", vec!["freeze", "nosuch", "--json"], None),
-        ("remove --primary-device --yes", vec!["remove", "nosuch", "--primary-device", "--yes"], None),
-        ("freeze with the phrase", vec!["freeze", "nosuch", "--phrase-file", "-", "--yes"], Some(o.phrase.as_str())),
-        ("devices rename of this device", vec!["devices", "rename", "ct-laptop", "other"], None),
-        ("pending confirm --yes with the phrase", vec!["pending", "confirm", "--yes", "--phrase-file", "-"], Some(o.phrase.as_str())),
-        ("setup", vec!["setup", "--name", "x", "--yes", "--json"], None),
-    ] {
-        let (rc, out) = piped(&o, &args, &env, stdin);
-        assert_refused(case, rc, &out);
-    }
-    // The ceremony's own door refuses too: a join key signed with the phrase.
-    let args = with(&KC, &["--phrase-file", "-", "--json"]);
-    let (rc, out) = piped(&o, &strs(&args), &env, Some(&o.phrase));
-    println!("----- join-key with the phrase: exit {rc:?} -----\n{out}\n-----");
-    assert_eq!(rc, Some(4), "{out}");
-    assert_eq!(o.keys(), 0, "a served exec made a join key");
+/// A stand-in for the serving daemon: a live pid that is not this test (so
+/// the test's own group and session are not the server's).
+fn server_pid() -> i32 {
+    std::os::unix::process::parent_id() as i32
 }
 
-#[test]
-fn r2_a_served_shell_or_web_shell_is_refused_before_any_question() {
-    let o = owner("r2");
-    let marker = o.record_server(std::process::id() as i32, "");
-    for args in [vec!["freeze", "nosuch"], vec!["freeze", "nosuch", "--primary-device"], vec!["devices", "rename", "ct-laptop", "other"]] {
-        let mut t = Term::start(&o, &args, &[("TUNLION_REMOTE_SESSION", marker.as_str())]);
-        let rc = t.exit(20);
-        let text = t.text();
-        println!("----- R2 {args:?}: exit {rc:?} -----\n{text}\n-----");
-        assert_eq!(rc, Some(4), "{text}");
-        assert!(text.contains(REFUSAL), "{text}");
-        assert!(!text.contains("[y/N]") && !text.contains("[Y/n]") && !text.contains("recovery phrase:"), "asked before refusing: {text}");
-    }
-    let mut t = Term::start(&o, &KC, &[("TUNLION_REMOTE_SESSION", marker.as_str())]);
-    let _ = t.exit(20);
-    assert!(!t.text().contains("Sign with this device's owner key?"), "{}", t.text());
-    assert_eq!(o.keys(), 0);
+/// `root pid pgid sid start` for a live process, as `record_root` writes it.
+fn root_line(pid: i32) -> String {
+    // SAFETY: getpgid(2)/getsid(2) only read the process table.
+    let (pgid, sid) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+    let start = filament_peerloop::served_procs::start_time(pid).expect("start time");
+    format!("root {pid} {pgid} {sid} {start}\n")
 }
 
-/// Linux reads the process table: a CLI in a served tree that dropped the
-/// marker is still in the session.
-#[cfg(target_os = "linux")]
-#[test]
-fn r3_dropping_the_marker_does_not_leave_the_served_session() {
+/// The shell line a served session's root runs: wait for the record to be
+/// written, then run tunlion with `args`, optionally dropping the marker.
+fn root_script(args: &[&str], drop_marker: bool) -> String {
+    let quoted: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
+    let env = if drop_marker { "env -u TUNLION_REMOTE_SESSION " } else { "" };
+    format!("read go; exec {env}{BIN} {}", quoted.join(" "))
+}
+
+/// Run `args` as a served exec runs it: on pipes, in a session of its own
+/// whose root the server recorded, carrying the server's marker unless
+/// `drop_marker`. `stdin` follows the line that starts it.
+fn served_exec(o: &Owner, args: &[&str], stdin: Option<&str>, drop_marker: bool) -> (Option<i32>, String) {
     use std::os::unix::process::CommandExt;
-    let o = owner("r3");
-    // The served session's root: a shell in a session of its own that waits
-    // for a line, then runs the owner action with the marker removed.
+    let server = server_pid();
     let mut root = Command::new("/bin/sh");
-    root.args(["-c", &format!("read go; exec env -u TUNLION_REMOTE_SESSION {BIN} freeze nosuch --yes")])
+    root.args(["-c", &root_script(args, drop_marker)])
         .env("HOME", o.dir.join("home"))
         .env("TUNLION_CONFIG_DIR", o.cfg())
-        .env_remove("TUNLION_REMOTE_SESSION")
+        .env("TUNLION_REMOTE_SESSION", server.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -325,28 +310,135 @@ fn r3_dropping_the_marker_does_not_leave_the_served_session() {
         });
     }
     let mut root = root.spawn().unwrap();
-    let pid = root.id() as i32;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let (_, pgrp, session, start) = filament_peerloop::served_procs::parse_stat(&stat).unwrap();
-    // A server that is not this test (its pid is the test's parent), so the
-    // test's own group and session are not the one recorded.
-    o.record_server(std::os::unix::process::parent_id() as i32, &format!("root {pid} {pgrp} {session} {start}\n"));
-    root.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    o.record_server(server, &root_line(root.id() as i32));
+    let mut w = root.stdin.take().unwrap();
+    w.write_all(b"go\n").unwrap();
+    if let Some(s) = stdin {
+        w.write_all(s.as_bytes()).unwrap();
+    }
+    drop(w);
     let out = root.wait_with_output().unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert_refused("R3 env -u in a served tree", out.status.code(), &text);
+    o.record_server(server, "");
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Start `args` as a served shell or the web shell runs it: in a pty (its
+/// own session), the root recorded, the server's marker set.
+fn served_term(o: &Owner, args: &[&str]) -> Term {
+    let server = server_pid();
+    let mut t = Term::start_sh(o, &root_script(args, false), &[("TUNLION_REMOTE_SESSION", &server.to_string())]);
+    let pid = t.child.process_id().expect("pid") as i32;
+    o.record_server(server, &root_line(pid));
+    t.send("go\r");
+    t
 }
 
 #[test]
-fn r4_another_daemons_marker_is_not_this_configs_remote_session() {
+fn r1_a_served_exec_is_refused_whatever_the_flags_or_the_phrase() {
+    let o = owner("r1");
+    for (case, args, stdin) in [
+        ("freeze --yes", vec!["freeze", "nosuch", "--yes"], None),
+        ("freeze --json", vec!["freeze", "nosuch", "--json"], None),
+        ("remove --primary-device --yes", vec!["remove", "nosuch", "--primary-device", "--yes"], None),
+        ("freeze with the phrase", vec!["freeze", "nosuch", "--phrase-file", "-", "--yes"], Some(o.phrase.as_str())),
+        ("devices rename of this device", vec!["devices", "rename", "ct-laptop", "other"], None),
+        ("pending confirm --yes with the phrase", vec!["pending", "confirm", "--yes", "--phrase-file", "-"], Some(o.phrase.as_str())),
+        ("setup", vec!["setup", "--name", "x", "--yes", "--json"], None),
+    ] {
+        let (rc, out) = served_exec(&o, &args, stdin, false);
+        assert_refused(case, rc, &out);
+    }
+    // The ceremony's own door refuses too: a join key signed with the phrase.
+    let args = with(&KC, &["--phrase-file", "-", "--json"]);
+    let (rc, out) = served_exec(&o, &strs(&args), Some(&o.phrase), false);
+    println!("----- join-key with the phrase: exit {rc:?} -----\n{out}\n-----");
+    assert_eq!(rc, Some(4), "{out}");
+    assert_eq!(o.keys(), 0, "a served exec made a join key");
+}
+
+#[test]
+fn r2_a_served_shell_or_web_shell_is_refused_before_any_question() {
+    let o = owner("r2");
+    for args in [vec!["freeze", "nosuch"], vec!["freeze", "nosuch", "--primary-device"], vec!["devices", "rename", "ct-laptop", "other"]] {
+        let mut t = served_term(&o, &args);
+        let rc = t.exit(20);
+        let text = t.text();
+        println!("----- R2 {args:?}: exit {rc:?} -----\n{text}\n-----");
+        assert_eq!(rc, Some(4), "{text}");
+        assert!(text.contains(REFUSAL), "{text}");
+        assert!(!text.contains("[y/N]") && !text.contains("[Y/n]") && !text.contains("recovery phrase:"), "asked before refusing: {text}");
+    }
+    let mut t = served_term(&o, &KC);
+    let _ = t.exit(20);
+    assert!(!t.text().contains("Sign with this device's owner key?"), "{}", t.text());
+    assert_eq!(o.keys(), 0);
+}
+
+#[test]
+fn r3_dropping_the_marker_does_not_leave_the_served_session() {
+    let o = owner("r3");
+    let (rc, out) = served_exec(&o, &["freeze", "nosuch", "--yes"], None, true);
+    assert_refused("R3 env -u in a served tree", rc, &out);
+}
+
+/// A live process in a session of its own: another served session's root.
+fn other_session() -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new("sleep");
+    c.arg("30");
+    // SAFETY: setsid(2) between fork and exec is async-signal-safe.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    c.spawn().unwrap()
+}
+
+/// The lockout this must never be: the owner started tmux (or `nohup` an
+/// app) inside a served shell; that session ended; he now uses it at the
+/// device's own keyboard. It carries the live server's marker, and is in no
+/// live recorded tree.
+#[test]
+fn r4_a_marker_outside_every_live_session_is_not_refused() {
     let o = owner("r4");
-    let _ = o.record_server(std::process::id() as i32, "");
-    let (rc, out) = piped(&o, &["freeze", "nosuch", "--yes"], &[("TUNLION_REMOTE_SESSION", "1")], None);
-    println!("----- R4: exit {rc:?} -----\n{out}\n-----");
+    let server = server_pid();
+    let marker = server.to_string();
+    // The session ended: the server's record lists no root.
+    o.record_server(server, "");
+    let mut t = Term::start(&o, &KC, &[("TUNLION_REMOTE_SESSION", marker.as_str())]);
+    assert!(t.wait_for("Sign with this device's owner key?", 20), "refused at the keyboard after the session ended: {}", t.text());
+    t.send("y\r");
+    assert_eq!(t.exit(20), Some(0), "{}", t.text());
+    assert_eq!(o.keys(), 1);
+    // Another session still served (a live recorded root that is not this
+    // process's) changes nothing for it.
+    let mut other = other_session();
+    o.record_server(server, &root_line(other.id() as i32));
+    let (rc, out) = piped(&o, &["freeze", "nosuch", "--yes"], &[("TUNLION_REMOTE_SESSION", marker.as_str())], None);
+    let _ = other.kill();
+    let _ = other.wait();
+    println!("----- R4 outside a live tree: exit {rc:?} -----\n{out}\n-----");
     assert!(!out.contains(REFUSAL), "{out}");
+    // A marker naming another server is not this config's either.
     let args = with(&KC, &["--phrase-file", "-", "--json"]);
     let (rc, out) = piped(&o, &strs(&args), &[("TUNLION_REMOTE_SESSION", "1")], Some(&o.phrase));
     assert_eq!(rc, Some(0), "{out}");
-    assert_eq!(o.keys(), 1);
+    assert_eq!(o.keys(), 2);
+}
+
+/// Reading the rule writes nothing: only a server handing out its marker
+/// records itself.
+#[test]
+fn r5_a_plain_run_writes_no_served_record() {
+    let o = owner("r5");
+    let mut other = other_session();
+    o.record_server(server_pid(), &root_line(other.id() as i32));
+    let (_, out) = piped(&o, &["freeze", "nosuch", "--yes"], &[], None);
+    let _ = other.kill();
+    let _ = other.wait();
+    let names: Vec<String> = std::fs::read_dir(o.cfg().join("served")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert_eq!(names, vec![server_pid().to_string()], "{out}");
     let _ = std::fs::remove_dir_all(Path::new(&o.dir));
 }

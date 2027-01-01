@@ -2774,6 +2774,12 @@ async fn pair_with_purpose(
                             // No person here: sign nothing. The Enrol, with the
                             // name the device gave itself, waits for `pending
                             // confirm`; the device joins when it is confirmed.
+                            // From a remote session nothing is queued either, as
+                            // the ceremony refuses there: the device is told no.
+                            if let Err(e) = crate::consent::refuse_remote() {
+                                sio.emit("signal", json!({ "to": from, "data": frame })).await.ok();
+                                return Err(e);
+                            }
                             let me = crate::overlay::overlay_pubkey_bytes()?;
                             // The end the operator gave (`--expires`) is part of
                             // what is queued: confirmed later, the device is still

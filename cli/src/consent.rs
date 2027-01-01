@@ -5,10 +5,15 @@
 //! - [`at_terminal`] and [`terminal_pick`]: a yes or a pick typed at an
 //!   interactive terminal (stdin a TTY, not opted out);
 //! - [`primary_device_flag`]: `--primary-device` given on the command line,
-//!   exactly where it signs today (only at a terminal: `owner_sign::mode`
-//!   queues every run without one);
+//!   exactly where it signs today. The ceremony's commands take it only at a
+//!   terminal (`owner_sign::mode` queues every run without one); the
+//!   `sign_blocking` paths (`join-key revoke`, a local `owner add`) take the
+//!   flag alone, with or without a terminal, at rank 1 only;
 //! - [`ask_program`]: the person at the program that ran this command (the
-//!   desktop window) answering its `confirm` event for a code join;
+//!   desktop window) answering its `confirm` event for a code join. A
+//!   program's word is one stdin line nothing authenticates, so it is taken
+//!   for that one thing only: the owner key signs the join's `Enrol` with
+//!   it and nothing else ([`software_key_allows`]);
 //! - [`typed_phrase`], [`piped_phrase`], [`phrase_in_hand`]: the recovery
 //!   phrase;
 //! - [`os_unlock`]: Touch ID, the macOS password dialog, Windows Hello, a
@@ -28,9 +33,16 @@
 //! material.
 //!
 //! Every constructor first refuses inside a remote session
-//! ([`refuse_remote`]): an owner action is never taken from a shell, exec,
-//! web shell or ssh session a tunlion daemon serves, whatever the terminal,
-//! the flags or the phrase.
+//! ([`refuse_remote`]): an owner action is not taken from a shell, exec or
+//! web shell a tunlion daemon serves to another device, whatever the
+//! terminal, the flags or the phrase. That is an accident guard, not a
+//! boundary: it stops approving from the wrong place, and a peer casually
+//! raising an owner prompt; code running as the account can get around it
+//! (`served_procs::in_served_session` lists how), as it can read the owner
+//! key file. A `tunlion ssh` login reaches the device's own sshd with the
+//! account's own credentials and is not a served session; a tunlion-served
+//! ssh server would record its roots (`served_procs::record_root`) and set
+//! the marker (`served_procs::hand_out_marker`) like exec and shell.
 
 use std::path::{Path, PathBuf};
 
@@ -224,12 +236,16 @@ enum Held {
     Phrase(PhraseKey),
 }
 
-/// Which consents may sign with which key held in software. A hardware
-/// prompt or the phone signs with its own key, never with these. Pure.
-pub(crate) fn software_key_allows(phrase: bool, way: Way) -> bool {
+/// Which consents may sign what with which key held in software (`object`:
+/// `None` for an approval's bytes). A hardware prompt or the phone signs
+/// with its own key, never with these. A program's word (the desktop
+/// window's yes, one unauthenticated stdin line) is taken only for the one
+/// thing it was asked: a code join's Enrol. Pure.
+pub(crate) fn software_key_allows(phrase: bool, way: Way, object: Option<&Object>) -> bool {
     match (phrase, way) {
         (true, Way::Phrase) => true,
-        (false, Way::Terminal | Way::PrimaryDeviceFlag | Way::Program) => true,
+        (false, Way::Terminal | Way::PrimaryDeviceFlag) => true,
+        (false, Way::Program) => matches!(object, Some(Object::Enrol { .. })),
         _ => false,
     }
 }
@@ -249,8 +265,8 @@ impl OwnerKey {
         }
     }
 
-    fn check(&self, consent: &Consent) -> Result<()> {
-        if !software_key_allows(matches!(self.0, Held::Phrase(_)), consent.way) {
+    fn check(&self, consent: &Consent, object: Option<&Object>) -> Result<()> {
+        if !software_key_allows(matches!(self.0, Held::Phrase(_)), consent.way, object) {
             return Err(err(ExitKind::Denied, format!("refused: consent by {:?} does not let this key sign; nothing was signed", consent.way)));
         }
         Ok(())
@@ -258,13 +274,13 @@ impl OwnerKey {
 
     /// THE signer for an owner object with a key held in software.
     pub(crate) fn sign(&self, object: Object, consent: &Consent) -> Result<Signed> {
-        self.check(consent)?;
+        self.check(consent, Some(&object))?;
         Ok(Signed::sign(object, self.public(), |m| self.raw_sign(m)))
     }
 
     /// [`OwnerKey::sign`] for an approval's bytes (lockdown off).
     pub(crate) fn sign_bytes(&self, message: &[u8], consent: &Consent) -> Result<(PublicKey, Vec<u8>)> {
-        self.check(consent)?;
+        self.check(consent, None)?;
         Ok((self.public(), self.raw_sign(message)))
     }
 
@@ -345,12 +361,19 @@ mod tests {
     /// OS prompt's or the phone's consent, which sign with their own keys.
     #[test]
     fn each_key_in_software_signs_only_after_its_consents() {
+        let enrol = Object::Enrol { device: [3; 32], until: None, name: None };
+        let freeze = Object::Freeze { device: [1; 32] };
         for way in [Way::Terminal, Way::PrimaryDeviceFlag, Way::Program, Way::Phrase, Way::OsUnlock, Way::Phone] {
-            assert_eq!(software_key_allows(false, way), matches!(way, Way::Terminal | Way::PrimaryDeviceFlag | Way::Program), "file key, {way:?}");
-            assert_eq!(software_key_allows(true, way), way == Way::Phrase, "phrase key, {way:?}");
+            assert_eq!(software_key_allows(false, way, Some(&freeze)), matches!(way, Way::Terminal | Way::PrimaryDeviceFlag), "file key, {way:?}");
+            assert_eq!(software_key_allows(false, way, Some(&enrol)), matches!(way, Way::Terminal | Way::PrimaryDeviceFlag | Way::Program), "file key, enrol, {way:?}");
+            assert_eq!(software_key_allows(true, way, Some(&freeze)), way == Way::Phrase, "phrase key, {way:?}");
         }
         let (file, _) = new_file_key().unwrap();
-        let obj = Object::Freeze { device: [1; 32] };
+        // A program's yes signs the code join's Enrol and nothing else.
+        assert!(file.sign(enrol, &consent(Way::Program)).is_ok());
+        assert!(file.sign(freeze.clone(), &consent(Way::Program)).is_err());
+        assert!(file.sign_bytes(b"lockdown off", &consent(Way::Program)).is_err());
+        let obj = freeze;
         let s = file.sign(obj.clone(), &consent(Way::Terminal)).unwrap();
         assert!(verifies(&s) && s.signer == file.public());
         assert!(file.sign(obj.clone(), &consent(Way::OsUnlock)).is_err());

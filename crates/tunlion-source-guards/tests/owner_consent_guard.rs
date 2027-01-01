@@ -169,6 +169,10 @@ fn a_remote_session_is_decided_once() {
     assert!(bad.is_empty(), "read the served-session marker through consent::remote_session: {bad:#?}");
     let bad = hits(&["cli/src"], &["this_process_served_blocking(", "in_served_session("], &[(CONSENT, "the CLI's one call")]);
     assert!(bad.is_empty(), "ask consent::remote_session: {bad:#?}");
+    // A served child's marker comes from `hand_out_marker`, which records the
+    // server first; reading the rule never writes a record.
+    let bad = hits(&["cli/src", "crates"], &["served_procs::session_marker()", "crate::served_procs::session_marker()"], &[]);
+    assert!(bad.is_empty(), "ask consent::remote_session: {bad:#?}");
     // Each consent constructor refuses a remote session before anything else.
     let src = tunlion_source_scan::workspace_read(CONSENT);
     for head in ["pub(crate) fn primary_device_flag(", "pub(crate) fn ask_program(", "pub(crate) fn typed_phrase(", "pub(crate) fn piped_phrase(", "pub(crate) fn phrase_in_hand(", "pub(crate) fn os_unlock(", "pub(crate) fn phone(", "fn terminal_gate("] {
