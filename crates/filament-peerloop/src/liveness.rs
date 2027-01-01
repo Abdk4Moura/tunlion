@@ -152,6 +152,29 @@ pub fn session_end(host: &dyn HostServices, idev: Option<&[u8; 32]>, withdrawn: 
     Some(SessionEnd { reason, code, ended_at, cut })
 }
 
+/// What a live session's peer standing in the access store ends it as
+/// ([`crate::access_store::PeerStanding`]), the refusal handed to
+/// [`session_end`] as its withdrawn half. A cut device's session ends as
+/// revoked. A store this device did not read just now ends it too (fail
+/// closed, as every other consumer refuses on `Unknown`), but as busy, in
+/// the words that say so, never as revoked. An admitted peer keeps it.
+/// The one decision every live session asks of the cut snapshot. Pure.
+pub fn standing_end(standing: crate::access_store::PeerStanding) -> Option<crate::refusal::Refusal> {
+    use crate::access_store::PeerStanding;
+    use crate::refusal::{Code, Refusal};
+    match standing {
+        PeerStanding::Admitted => None,
+        PeerStanding::Cut => Some(Refusal {
+            reason: filament_cap::capability::REVOKED_REASON.to_string(),
+            ..Refusal::new(Code::Revoked, None)
+        }),
+        PeerStanding::Unknown => Some(Refusal {
+            reason: crate::access_store::STANDING_UNKNOWN.to_string(),
+            ..Refusal::new(Code::Busy, None)
+        }),
+    }
+}
+
 /// The rate-limited live-session re-check a request-shaped serving loop uses.
 ///
 /// A mount server answers one request at a time and has no ticker; asking the
@@ -208,6 +231,25 @@ impl RevokeRecheck {
 
 #[cfg(test)]
 mod tests {
+    /// A live session's standing ends it: a cut as revoked, a store not read
+    /// just now as busy with its own words (never "revoked"), an admitted
+    /// peer not at all.
+    #[test]
+    fn a_live_session_ends_on_every_refusing_standing_and_only_a_cut_is_revoked() {
+        use crate::access_store::PeerStanding;
+        use crate::refusal::Code;
+        assert!(super::standing_end(PeerStanding::Admitted).is_none());
+        let cut = super::standing_end(PeerStanding::Cut).expect("a cut ends the session");
+        assert_eq!((cut.code, cut.reason.as_str()), (Code::Revoked, filament_cap::capability::REVOKED_REASON));
+        let unknown = super::standing_end(PeerStanding::Unknown).expect("an unread store ends it (fail closed)");
+        assert_eq!(unknown.code, Code::Busy);
+        assert_eq!(unknown.reason, crate::access_store::STANDING_UNKNOWN);
+        assert!(!unknown.reason.contains("revoked"));
+        for s in [PeerStanding::Admitted, PeerStanding::Cut, PeerStanding::Unknown] {
+            assert_eq!(super::standing_end(s).is_some(), s.refuses(), "{s:?}: ends exactly when the standing refuses");
+        }
+    }
+
     use super::*;
 
     /// The gate scripts (l2-revoke, mount-revoke, invite-expiry) grep these.

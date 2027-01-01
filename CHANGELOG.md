@@ -278,9 +278,10 @@ release build failed and nothing was published under it.
   a running daemon reads, it says not to restart that daemon, which keeps
   running the previous binary.
 - A daemon that cannot read its access store while it runs still refuses
-  every link and joiner, but no longer tells a peer it was revoked, refuses
-  a joiner as "frozen or removed", or ends a live shell as revoked, on any
-  path: only a device the owner removed or froze is told so.
+  every link and joiner and ends live shells, but no longer tells a peer
+  it was revoked, refuses a joiner as "frozen or removed", or ends a live
+  shell as revoked, on any path: only a device the owner removed or froze
+  is told so.
 - A link whose heartbeat answers while the channel sessions ride has
   carried nothing from its peer for 20 s is no longer Up: it is given up and
   dialled again. After a Mac woke on a new network, its shell reattached
