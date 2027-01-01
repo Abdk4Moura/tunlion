@@ -165,7 +165,7 @@ pub fn physical_interface() -> Option<u32> {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::os::fd::{BorrowedFd, RawFd};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -174,11 +174,11 @@ mod apple {
     /// One lock for both, so a socket registered while the interface moves
     /// is bound to the new one.
     struct Registry {
-        fds: HashMap<u64, RawFd>,
+        fds: BTreeMap<u64, RawFd>,
         bound: Option<u32>,
     }
 
-    static REGISTRY: Mutex<Registry> = Mutex::new(Registry { fds: HashMap::new(), bound: None });
+    static REGISTRY: Mutex<Registry> = Mutex::new(Registry { fds: BTreeMap::new(), bound: None });
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
     fn registry() -> MutexGuard<'static, Registry> {
@@ -202,7 +202,8 @@ mod apple {
     fn apply(fd: RawFd, index: Option<u32>) {
         // The descriptor is live: its token is registered, and a token drops
         // before its socket closes.
-        let s = socket2::SockRef::from(unsafe { &BorrowedFd::borrow_raw(fd) });
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let s = socket2::SockRef::from(&fd);
         let i = index.and_then(std::num::NonZeroU32::new);
         let _ = s.bind_device_by_index_v4(i);
         let _ = s.bind_device_by_index_v6(i);
