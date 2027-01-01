@@ -556,8 +556,12 @@ impl NameService {
         let zone = self.zone();
         // The zone leaves out a service of a device it does not hold; compare
         // only what it could hold.
-        now.retain(|s| zone.holds_device(&s.device));
+        for s in now.iter_mut() {
+            s.name = dns::canonical(&s.name);
+        }
+        now.retain(|s| dns::servable(&s.name) && zone.holds_device(&s.device));
         now.sort();
+        now.dedup();
         let mut had: Vec<dns::Svc> = zone.services().to_vec();
         had.sort();
         now != had
