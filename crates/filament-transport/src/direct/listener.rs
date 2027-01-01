@@ -114,6 +114,22 @@ impl Waiters {
         Some((x.id, answer))
     }
 
+    /// Name claim `id`'s devices and attempts. A change drops its
+    /// reservation: the connection being answered was matched (and answered)
+    /// under the old names, so it must not be handed over under the new ones
+    /// (`take` then fails and `hand_over` closes it); the claim is free for a
+    /// dial that names the new ones.
+    fn name(&mut self, id: u64, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
+        let Some(x) = self.list.iter_mut().find(|x| x.id == id) else { return };
+        let nonces = nonces.map(|(m, p)| (m.to_string(), p.to_string()));
+        if x.me != me || x.peer.as_deref() != Some(peer) || x.nonces != nonces {
+            x.reserved = None;
+        }
+        x.me = me.to_string();
+        x.peer = Some(peer.to_string());
+        x.nonces = nonces;
+    }
+
     /// Give claim `id` back, when `conn` holds it.
     fn release(&mut self, id: u64, conn: usize) {
         if let Some(x) = self.list.iter_mut().find(|x| x.id == id && x.reserved == Some(conn)) {
@@ -314,13 +330,7 @@ impl DirectListener {
 /// Set claim `id`'s devices and attempt nonces, and wake the parked
 /// connections to look again.
 fn name_peer(l: &DirectListener, id: u64, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
-    let mut w = l.waiters.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(x) = w.list.iter_mut().find(|x| x.id == id) {
-        x.me = me.to_string();
-        x.peer = Some(peer.to_string());
-        x.nonces = nonces.map(|(m, p)| (m.to_string(), p.to_string()));
-    }
-    drop(w);
+    l.waiters.lock().unwrap_or_else(|p| p.into_inner()).name(id, me, peer, nonces);
     l.changed.notify_waiters();
 }
 
@@ -1108,6 +1118,31 @@ mod tests {
         assert!(w.reserve(&km, &tag, 11).is_some(), "a released claim is free again");
         assert!(w.take(id, 11).is_some());
         assert!(w.list.is_empty());
+    }
+
+    /// A re-key while a connection holds the claim: that connection, answered
+    /// under the old nonces, is never handed over, and the claim is free for
+    /// a dial from the new attempt. The same names again change nothing.
+    #[test]
+    fn a_rekey_drops_the_reservation_of_a_connection_answered_under_the_old_names() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let key = super::super::transport_key("pair");
+        let mut w = Waiters::default();
+        w.list.push(Waiter { id: 1, tkey: key, me: String::new(), peer: None, nonces: None, reserved: None, tx });
+        w.name(1, "uid-vps", "uid-peer", Some(("vps-n", "peer-1")));
+        let km = [5u8; 32];
+        let tag = |peer_nonce: &str| {
+            let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: Some((peer_nonce, "vps-n")) };
+            super::super::auth_tag_bound(&key, &km, "dialer", ids)
+        };
+        let (id, _) = w.reserve(&km, &tag("peer-1"), 10).expect("the old attempt's dial reserves it");
+        w.name(1, "uid-vps", "uid-peer", Some(("vps-n", "peer-1")));
+        assert!(w.list[0].reserved == Some(10), "the same names dropped a reservation");
+        w.name(1, "uid-vps", "uid-peer", Some(("vps-n", "peer-2")));
+        assert!(w.take(id, 10).is_none(), "the old attempt's connection was handed over after the re-key");
+        assert!(w.reserve(&km, &tag("peer-1"), 12).is_none(), "the old attempt still matches");
+        assert!(w.reserve(&km, &tag("peer-2"), 11).is_some(), "the new attempt's dial cannot reserve it");
+        assert!(w.take(id, 11).is_some());
     }
 
     /// Last review M3: a claim re-keyed to the peer's newer attempt matches

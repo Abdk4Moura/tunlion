@@ -2487,7 +2487,12 @@ pub async fn race_connect_legs(
     // The pair secret's key, and the two devices every tag of this race is
     // bound to (`handshake::LinkIds`): this end's uid and the peer's, the
     // same two the role election reads.
-    // With both offers' nonces, the attempts too.
+    // With both offers' nonces, the attempts too. They are fixed at race
+    // start: the race dials every candidate at once and each dial
+    // authenticates about a round trip later, before a newer offer from the
+    // peer can arrive, so a re-key (`ClaimHandle::rekey`) reaches only the
+    // inbound claim; meeting the peer's newer attempt outbound takes a new
+    // race, which its own offer starts.
     struct RaceAuth {
         tkey: [u8; 32],
         me: String,
