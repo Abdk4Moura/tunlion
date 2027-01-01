@@ -105,6 +105,8 @@ pub mod l2;
 pub mod dns;
 pub mod share_name;
 pub mod services_view;
+/// Whether device names resolve system-wide here: the one verdict.
+pub mod names_reach;
 #[cfg(feature = "l3")]
 pub mod l3;
 pub mod lan_glue;

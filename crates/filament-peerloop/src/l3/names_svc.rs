@@ -825,7 +825,17 @@ impl NameService {
             self.announce_served(served);
         }
         let dev = self.dev()?;
-        Some(RebuiltZone { dev, search, apexes, now })
+        // Read here, on the blocking pool: whether the host's lookups would
+        // reach the registration at all.
+        #[cfg(target_os = "linux")]
+        let (resolved, in_path) = crate::names_reach::linux_lookup_path();
+        #[cfg(not(target_os = "linux"))]
+        let (resolved, in_path) = (true, true);
+        let reach = crate::names_reach::reach(
+            std::env::consts::OS,
+            &crate::names_reach::HostResolver { resolved, in_path, registered: true },
+        );
+        Some(RebuiltZone { dev, search, apexes, now, reach })
     }
 
     /// Announce each bare name when the zone starts serving it, after the
@@ -873,24 +883,10 @@ impl NameService {
                         st.reg.failed_want = None;
                     }
                 }
-                // Skipped: this host resolves names under it. Refused: the
-                // OS side turned it down while the rest went in.
+                // Skipped: this host resolves names under it.
                 let skipped: Vec<&str> = apexes.iter().filter(|a| !want.contains(a)).map(String::as_str).collect();
-                let forms: Vec<String> = applied.domains.iter().map(|d| format!("`<device>.{d}`")).collect();
-                let mut line = match (applied.domains.is_empty(), skipped.is_empty()) {
-                    (true, true) => "  device names: no mesh yet (`tunlion setup`)".to_string(),
-                    (_, false) => format!(
-                        "  device names: {} not registered, this host already resolves names under {}{}",
-                        skipped.join(", "),
-                        if skipped.len() == 1 { "it" } else { "them" },
-                        if forms.is_empty() { String::new() } else { format!("; `<device>` and {} resolve", forms.join(", ")) }
-                    ),
-                    (false, true) => format!("  device names: `<device>` and {} resolve on this host", forms.join(", ")),
-                };
-                if let Some((d, why, _)) = applied.refused {
-                    line.push_str(&format!("; the local mesh name {d} was refused: {why}"));
-                }
-                line
+                let refused = applied.refused.as_ref().map(|(d, why, _)| (d.as_str(), why.as_str()));
+                registered_line(&applied.domains, &skipped, refused, z.reach)
             }
             Err(e) => {
                 st.reg.applied = None;
@@ -916,6 +912,42 @@ struct RebuiltZone {
     search: Vec<String>,
     apexes: Vec<String>,
     now: u64,
+    /// How far names reach on this host once registered
+    /// ([`crate::names_reach::reach`], the verdict `status` and `doctor` read).
+    reach: crate::names_reach::Reach,
+}
+
+/// The daemon's line for a registration that went in: `domains` registered,
+/// `skipped` apexes the host already resolves, the local mesh name `refused`
+/// (with why). It claims what `reach` decides and nothing more. Pure.
+fn registered_line(domains: &[String], skipped: &[&str], refused: Option<(&str, &str)>, reach: crate::names_reach::Reach) -> String {
+    let forms: Vec<String> = domains.iter().map(|d| format!("`<device>.{d}`")).collect();
+    // What the registered names give this host: every form, or (the host's
+    // lookups bypassing resolved's search list) the full names alone.
+    let reached = match reach {
+        crate::names_reach::Reach::Partial => format!(
+            "{} registered with systemd-resolved; bare names are not searched here: /etc/resolv.conf is not its stub file (`tunlion doctor` says how)",
+            forms.join(", ")
+        ),
+        _ => format!("`<device>` and {} resolve", forms.join(", ")),
+    };
+    let mut line = match (domains.is_empty(), skipped.is_empty()) {
+        (true, true) => "  device names: no mesh yet (`tunlion setup`)".to_string(),
+        (_, false) => format!(
+            "  device names: {} not registered, this host already resolves names under {}{}",
+            skipped.join(", "),
+            if skipped.len() == 1 { "it" } else { "them" },
+            if forms.is_empty() { String::new() } else { format!("; {reached}") }
+        ),
+        (false, true) => match reach {
+            crate::names_reach::Reach::Partial => format!("  device names: {reached}"),
+            _ => format!("  device names: {reached} on this host"),
+        },
+    };
+    if let Some((d, why)) = refused {
+        line.push_str(&format!("; the local mesh name {d} was refused: {why}"));
+    }
+    line
 }
 
 /// The rebuild single-flight latch, released when the rebuild task ends by
@@ -1587,6 +1619,22 @@ mod signed_label_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// The startup line says what `status` and `doctor` say: on a host whose
+    /// lookups bypass systemd-resolved's search list (a resolv.conf that is not
+    /// its stub file), bare names are not claimed.
+    #[test]
+    fn the_registration_line_claims_only_what_the_verdict_allows() {
+        use crate::names_reach::Reach;
+        let domains = vec!["lion".to_string()];
+        let wide = registered_line(&domains, &[], None, Reach::SystemWide);
+        assert_eq!(wide, "  device names: `<device>` and `<device>.lion` resolve on this host");
+        let partial = registered_line(&domains, &[], None, Reach::Partial);
+        assert!(!partial.contains("resolve on this host") && !partial.contains("`<device>` and"), "{partial}");
+        assert!(partial.contains("bare names are not searched here") && partial.contains("`tunlion doctor`"), "{partial}");
+        let skipped = registered_line(&domains, &["homelab"], None, Reach::Partial);
+        assert!(!skipped.contains("`<device>` and"), "{skipped}");
+    }
     use super::*;
 
     #[test]

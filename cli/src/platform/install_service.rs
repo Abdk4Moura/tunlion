@@ -42,11 +42,21 @@ fn write_root_file(am_root: bool, path: &str, content: &str) -> bool {
     }
 }
 
+/// May this run write a root file now? Root may. A run whose sudo has
+/// already been answered (the system installer, right after it wrote the unit
+/// file through sudo) may. Otherwise only with a terminal for sudo's prompt:
+/// plain `up` never waits on a prompt nobody can answer. Pure.
+#[cfg(target_os = "linux")]
+pub(crate) fn may_write_as_root(am_root: bool, terminal: bool, sudo_answered: bool) -> bool {
+    am_root || sudo_answered || terminal
+}
+
 /// The systemd-resolved polkit rule for `user`, written through the same
 /// root-file path as the system installer. Returns true when the rule is in
-/// place; non-root without a terminal does not prompt.
+/// place. `sudo_answered`: this run already wrote a root file through sudo
+/// ([`may_write_as_root`]).
 #[cfg(target_os = "linux")]
-pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
+pub(crate) fn ensure_resolved_polkit_rule_for(user: &str, sudo_answered: bool) -> bool {
     use std::io::IsTerminal as _;
     let path = crate::platform::POLKIT_RESOLVED_RULE_PATH;
     let want = crate::platform::polkit_resolved_rule(user);
@@ -57,7 +67,7 @@ pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
         return false;
     }
     let am_root = unsafe { libc::geteuid() } == 0;
-    if !am_root && !std::io::stdin().is_terminal() {
+    if !may_write_as_root(am_root, std::io::stdin().is_terminal(), sudo_answered) {
         return false;
     }
     if !write_root_file(am_root, path, &want) {
@@ -84,7 +94,7 @@ pub(crate) fn ensure_resolved_polkit_rule() -> bool {
     if unsafe { libc::geteuid() } == 0 {
         return true;
     }
-    crate::platform::current_username().is_some_and(|u| ensure_resolved_polkit_rule_for(&u))
+    crate::platform::current_username().is_some_and(|u| ensure_resolved_polkit_rule_for(&u, false))
 }
 
 /// The steps that put an installed unit into effect, in order. The last is a
@@ -182,7 +192,10 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
         crate::platform::Posture::Root => None,
     };
     let wrote_polkit = match &runs_as {
-        Some(a) => ensure_resolved_polkit_rule_for(a),
+        // The unit file just went in through the same sudo: no terminal is
+        // needed to answer it again (a non-interactive install wrote the unit
+        // and then skipped the rule, so the service could not register names).
+        Some(a) => ensure_resolved_polkit_rule_for(a, wrote),
         None => true,
     };
     if !wrote_polkit {
@@ -255,5 +268,16 @@ mod tests {
         assert_eq!(last[1], "restart");
         assert!(SYSTEM_ACTIVATE.iter().all(|s| !s.contains(&"--now")), "enable --now leaves a running unit on the old config");
         assert_eq!(SYSTEM_ACTIVATE[0][1], "daemon-reload");
+    }
+
+    /// `up --install --system` with no terminal (CI, a provisioning script)
+    /// wrote the unit through sudo and then skipped the resolved polkit rule,
+    /// so the service could never register device names. The rule follows the
+    /// unit: an answered sudo is enough. Plain `up` still never prompts blind.
+    #[test]
+    fn an_install_that_wrote_the_unit_also_writes_the_rule_without_a_terminal() {
+        assert!(may_write_as_root(false, false, true), "the installer's sudo is already answered");
+        assert!(!may_write_as_root(false, false, false), "plain up with no terminal never prompts");
+        assert!(may_write_as_root(false, true, false) && may_write_as_root(true, false, false));
     }
 }

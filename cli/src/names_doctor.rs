@@ -73,31 +73,29 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
     }
     let m = f.names.join(", <device>.");
     const TOOLS: &str = "device names work only in tunlion's own commands (`tunlion shell`, the proxy)";
-    let r = &f.resolver;
-    if os == "linux" && !r.resolved {
-        return Some((
+    use filament_peerloop::names_reach::Reach;
+    match filament_peerloop::names_reach::reach(os, &f.resolver) {
+        Reach::ToolsOnly => Some((
             Tone::Warn,
             "TOOLS ONLY",
             format!("this host does not run systemd-resolved, and resolv.conf and the hosts file are never edited, so {TOOLS}"),
             Some("for system-wide names, run systemd-resolved: `sudo systemctl enable --now systemd-resolved`, `sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf`, then restart tunlion".into()),
-        ));
-    }
-    if os == "linux" && !r.in_path {
-        return Some((
+        )),
+        Reach::Partial => Some((
             Tone::Warn,
             "PARTIAL",
             "/etc/resolv.conf is not systemd-resolved's stub file, so bare names are never searched here (full names resolve only where a listed nameserver is resolved's)".into(),
             Some("point /etc/resolv.conf at its stub: `sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf`".into()),
-        ));
+        )),
+        Reach::NotRegistered => {
+            let detail = match &f.why_unregistered {
+                Some(why) => format!("not registered: {why}; {TOOLS}: {}", registers_how(os)),
+                None => format!("{TOOLS}: {}", registers_how(os)),
+            };
+            Some((Tone::Warn, "NOT REGISTERED", detail, None))
+        }
+        Reach::SystemWide => Some((Tone::Ok, SYSTEM_WIDE, format!("local names <device> and <device>.{m}"), None)),
     }
-    if !r.registered {
-        let detail = match &f.why_unregistered {
-            Some(why) => format!("not registered: {why}; {TOOLS}: {}", registers_how(os)),
-            None => format!("{TOOLS}: {}", registers_how(os)),
-        };
-        return Some((Tone::Warn, "NOT REGISTERED", detail, None));
-    }
-    Some((Tone::Ok, SYSTEM_WIDE, format!("local names <device> and <device>.{m}"), None))
 }
 
 /// The facts on this host. The OS is asked only once this device is in a

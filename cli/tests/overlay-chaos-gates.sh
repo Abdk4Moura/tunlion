@@ -122,6 +122,17 @@ ip netns exec "$NS" ip link set lo up
 H() { env TUNLION_CONFIG_DIR="$HOST_CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
 HS() { env TUNLION_CONFIG_DIR="$HOST_CFG" TUNLION_L2=1 TUNLION_LOG=debug TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
 P() { ip netns exec "$NS" env TUNLION_CONFIG_DIR="$PEER_CFG" HOME="$WORK" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 TUNLION_AUTO_PROXY=0 "$BIN" "$@"; }
+# Names reach this host's lookups: tunlion's own verdict (`status --json`
+# names.system_wide, the one decision doctor and the daemon also read), never
+# the wording of a log line.
+names_wide_within() { # secs
+  local i
+  for i in $(seq 1 $(( $1 * 2 ))); do
+    [ "$(H status --json 2>/dev/null | "$PYV" -c 'import json,sys; print((json.load(sys.stdin).get("names") or {}).get("system_wide"))' 2>/dev/null)" = True ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
 H set server "$URL" >>"$EV/setup.log" 2>&1 || die "owner set server"
 H setup --posture files --primary-device --name owner --phrase-out "$WORK/phrase.txt" --yes >>"$EV/setup.log" 2>&1 || die "owner setup"
 H set l3-mode kernel >>"$EV/setup.log" 2>&1 || die "owner l3-mode"
@@ -144,7 +155,7 @@ PIDS+=("$BACKEND_PID")
 wait_log "$HOST_LOG" "$HFROM" 'signaling reconnected, re-announcing presence' 30 \
   || die "owner daemon never connected to the signaling server: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" 'L3 overlay .* on tunlion0' 60 || die "owner kernel L3 never ready: $(tail -20 "$HOST_LOG")"
-wait_log "$HOST_LOG" "$HFROM" "device names: .*${MESH}.*resolve on this host" 60 || die "owner names never registered: $(tail -30 "$HOST_LOG")"
+names_wide_within 60 || die "owner names never system-wide: $(H status --json 2>&1 | grep -o '"names":{[^}]*}'); $(tail -30 "$HOST_LOG")"
 OWNER_V6=$(H addr --json | "$PYV" -c 'import json,sys; print(json.load(sys.stdin)["overlayV6"])')
 OWNER_V4=$(H addr --json | "$PYV" -c 'import json,sys; print(json.load(sys.stdin)["overlayV4"])')
 log "owner overlay $OWNER_V4 $OWNER_V6"
@@ -277,7 +288,7 @@ if [ -n "$CHILD_PID" ]; then
 
   ready=1
   wait_log "$HOST_LOG" "$HFROM" 'L3 overlay .* on tunlion0' 60 || ready=0
-  wait_log "$HOST_LOG" "$HFROM" "device names: .*${MESH}.*resolve on this host" 60 || ready=0
+  names_wide_within 60 || ready=0
   wait_log "$HOST_LOG" "$HFROM" 'L3 route to' 60 || ready=0
   wait_log "$HOST_LOG" "$HFROM" "names: 'peer' served on this host" 60 || ready=0
   if [ "$ready" = 1 ]; then
