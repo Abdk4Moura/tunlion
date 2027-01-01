@@ -1,24 +1,120 @@
-✓ exit-node: none → ci-linux-owner (global)
-  applied to the running daemon
-halves=0 at 100x2s
-Fri Jan  1 17:19:34 UTC 2027
-   route to: 1.1.1.1
-    gateway: 192.168.64.1
-  interface: en0
-    gateway: 192.168.64.1
-  interface: en0
-bound=False connect_first=False -> answer 61 bytes src 0.0.0.0
-bound=False connect_first=True -> answer 61 bytes src 192.168.64.5
-bound=True connect_first=False -> answer 61 bytes src 0.0.0.0
-bound=True connect_first=True -> answer 61 bytes src 192.168.64.5
-✓ exit-node: ci-linux-owner → none (global)
-  applied to the running daemon
-0
-2027-01-01T17:15:30Z link verdict Up -> Down (transport dead): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=52 age=14s
-2027-01-01T17:15:31Z link verdict Up -> Down (transport dead): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=46 age=164s
-2027-01-01T17:15:36Z   exit route withdrawn; traffic uses the ordinary path again
-2027-01-01T17:19:35Z   ✓ exit route active: internet traffic via ci-linux-owner
-2027-01-01T17:19:35Z   exit: 26 of 26 underlay socket(s) bound to interface 7
-2027-01-01T17:19:35Z link verdict Up -> Down (transport dead): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=58 age=90s
-2027-01-01T17:19:35Z link verdict Up -> Down (transport dead): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=55 age=229s
-2027-01-01T17:19:38Z   exit route withdrawn; traffic uses the ordinary path again
+31979:2027-01-01T17:19:35Z   exit pass: chosen Some("ci-linux-owner"), 1 live default route(s)
+31980:2027-01-01T17:19:35Z   exit pass: started
+31981:2027-01-01T17:19:35Z   exit pass: bypass ready true, physical Some(7), plan Install(ExitRoutes { capture: ["0.0.0.0/1", "128.0.0.0/1"], bypass: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] })
+31982:2027-01-01T17:19:35Z   ✓ exit route active: internet traffic via ci-linux-owner
+31983:2027-01-01T17:19:35Z   exit: 26 of 26 underlay socket(s) bound to interface 7
+31986:2027-01-01T17:19:35Z   exit pass: chosen Some("ci-linux-owner"), 1 live default route(s)
+31987:2027-01-01T17:19:35Z   exit pass: started
+31988:2027-01-01T17:19:35Z   exit pass: bypass ready true, physical Some(7), plan Install(ExitRoutes { capture: ["0.0.0.0/1", "128.0.0.0/1"], bypass: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] })
+31989:2027-01-01T17:19:35Z link verdict Up -> Down (transport dead): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=58 age=90s
+31990:2027-01-01T17:19:35Z heartbeat: link 5nZhycw0MfWqRZtsAIJe needs a redial
+31991:2027-01-01T17:19:35Z heartbeat: link 5nZhycw0MfWqRZtsAIJe down (its transport ended); retiring it
+31992:2027-01-01T17:19:35Z   drop_link(5nZhycw0MfWqRZtsAIJe) ordered by crates/filament-peerloop/src/conn.rs:3486:14
+31993:2027-01-01T17:19:35Z link closed (VerdictDown): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=Some("ci-linux-owner") key=a1f9eb605cd81301f325 route=webrtc gen=58 age=90s
+31994:2027-01-01T17:19:35Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
+31996:2027-01-01T17:19:35Z tunlion: ICE-CONFIG peer=5nZhycw0MfWqRZtsAIJe servers=3 urls=["stun:stun.l.google.com:19302", "turn:162.35.114.254:3478", "turns:turn.tunlion.autumated.com:443?transport=tcp", "turns:turn.tunlion.autumated.com:443", "turn:turn.cloudf
+31997:2027-01-01T17:19:35Z tunlion: peer connection freed peer=5nZhycw0MfWqRZtsAIJe
+31998:2027-01-01T17:19:35Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:53588
+31999:2027-01-01T17:19:35Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:63108
+32000:2027-01-01T17:19:35Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:64753
+32001:2027-01-01T17:19:35Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:63309
+32002:2027-01-01T17:19:35Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:58579
+32003:2027-01-01T17:19:35Z tunlion: ice socket freed port=61019
+32004:2027-01-01T17:19:35Z tunlion: ice socket freed port=60628
+32005:2027-01-01T17:19:35Z tunlion: ice socket freed port=60606
+32006:2027-01-01T17:19:35Z tunlion: ice socket freed port=51756
+32007:2027-01-01T17:19:35Z tunlion: ice socket freed port=61247
+32008:2027-01-01T17:19:35Z tunlion: ice socket freed port=61251
+32009:2027-01-01T17:19:35Z tunlion: ice socket freed port=61114
+32010:2027-01-01T17:19:35Z tunlion: ice socket freed port=57670
+32011:2027-01-01T17:19:35Z tunlion: ice socket freed port=59519
+32012:2027-01-01T17:19:35Z tunlion: ice socket freed port=63465
+32013:2027-01-01T17:19:35Z tunlion: peer connection built peer=5nZhycw0MfWqRZtsAIJe
+32015:2027-01-01T17:19:35Z   drop_link(5nZhycw0MfWqRZtsAIJe) ordered by crates/filament-peerloop/src/conn/builds.rs:1502:35
+32016:2027-01-01T17:19:35Z link opened (built): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=none route=webrtc gen=59 age=0s
+32017:2027-01-01T17:19:35Z tunlion: ESTABLISH peer=5nZhycw0MfWqRZtsAIJe caller=crates/filament-peerloop/src/conn.rs:3245:18 early=0 signals=0
+32020:2027-01-01T17:19:35Z link verdict Up -> Down (transport dead): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=55 age=229s
+32021:2027-01-01T17:19:35Z heartbeat: link Qu8liNm1UJL0jiw3AIJi needs a redial
+32022:2027-01-01T17:19:35Z heartbeat: link Qu8liNm1UJL0jiw3AIJi down (its transport ended); retiring it
+32023:2027-01-01T17:19:35Z   drop_link(Qu8liNm1UJL0jiw3AIJi) ordered by crates/filament-peerloop/src/conn.rs:3486:14
+32024:2027-01-01T17:19:35Z link closed (VerdictDown): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=712fd84dc3936c574214 route=webrtc gen=55 age=229s
+32025:2027-01-01T17:19:35Z tunlion: ADOPT peer=Qu8liNm1UJL0jiw3AIJi source=Contact want_active=true
+32026:2027-01-01T17:19:35Z tunlion: ICE-CONFIG peer=Qu8liNm1UJL0jiw3AIJi servers=3 urls=["stun:stun.l.google.com:19302", "turn:162.35.114.254:3478", "turns:turn.tunlion.autumated.com:443?transport=tcp", "turns:turn.tunlion.autumated.com:443", "turn:turn.cloudf
+32027:2027-01-01T17:19:35Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:62187
+32028:2027-01-01T17:19:35Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:63501
+32029:2027-01-01T17:19:35Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:52270
+32030:2027-01-01T17:19:35Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:63483
+32031:2027-01-01T17:19:35Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:58044
+32033:2027-01-01T17:19:35Z tunlion: peer connection built peer=Qu8liNm1UJL0jiw3AIJi
+32034:2027-01-01T17:19:35Z tunlion: peer connection freed peer=Qu8liNm1UJL0jiw3AIJi
+32035:2027-01-01T17:19:35Z tunlion: ice socket freed port=54276
+32036:2027-01-01T17:19:35Z tunlion: ice socket freed port=62050
+32037:2027-01-01T17:19:35Z tunlion: ice socket freed port=59421
+32038:2027-01-01T17:19:35Z tunlion: ice socket freed port=53839
+32039:2027-01-01T17:19:35Z tunlion: ice socket freed port=54728
+32040:2027-01-01T17:19:35Z tunlion: ice socket freed port=50075
+32041:2027-01-01T17:19:35Z tunlion: ice socket freed port=62343
+32042:2027-01-01T17:19:35Z tunlion: ice socket freed port=59085
+32043:2027-01-01T17:19:35Z tunlion: ice socket freed port=52600
+32045:2027-01-01T17:19:35Z tunlion: ice socket bound port=54763
+32046:2027-01-01T17:19:35Z tunlion: ice socket bound port=62716
+32047:2027-01-01T17:19:35Z tunlion: ice socket bound port=57561
+32048:2027-01-01T17:19:35Z   drop_link(Qu8liNm1UJL0jiw3AIJi) ordered by crates/filament-peerloop/src/conn/builds.rs:1502:35
+32049:2027-01-01T17:19:35Z link opened (built): pid=Qu8liNm1UJL0jiw3AIJi name="ci-outsider" verified=None key=none route=webrtc gen=60 age=0s
+32050:2027-01-01T17:19:35Z tunlion: ESTABLISH peer=Qu8liNm1UJL0jiw3AIJi caller=crates/filament-peerloop/src/conn.rs:3245:18 early=0 signals=0
+32051:2027-01-01T17:19:35Z tunlion: ice socket bound port=56192
+32052:2027-01-01T17:19:35Z tunlion: ice socket bound port=57650
+32053:2027-01-01T17:19:35Z tunlion: ice socket bound port=63900
+32054:2027-01-01T17:19:35Z tunlion: ice socket bound port=56654
+32055:2027-01-01T17:19:35Z tunlion: ice socket bound port=52945
+32056:2027-01-01T17:19:35Z tunlion: ice socket bound port=62562
+32057:2027-01-01T17:19:35Z tunlion: peer connection socket peer=Qu8liNm1UJL0jiw3AIJi port=57650
+32060:2027-01-01T17:19:35Z tunlion: ice socket bound port=59116
+32061:2027-01-01T17:19:35Z tunlion: ice socket bound port=61344
+32064:2027-01-01T17:19:35Z tunlion: ice socket freed port=62716
+32065:2027-01-01T17:19:35Z tunlion: ice socket bound port=51234
+32066:2027-01-01T17:19:35Z tunlion: ice socket freed port=63900
+32067:2027-01-01T17:19:35Z tunlion: ice socket bound port=50904
+32068:2027-01-01T17:19:35Z tunlion: ice socket bound port=49228
+32069:2027-01-01T17:19:35Z tunlion: ice socket bound port=62388
+32070:2027-01-01T17:19:35Z tunlion: peer connection socket peer=Qu8liNm1UJL0jiw3AIJi port=56654
+32071:2027-01-01T17:19:35Z tunlion: peer connection socket peer=Qu8liNm1UJL0jiw3AIJi port=59116
+32072:2027-01-01T17:19:35Z tunlion: ice socket bound port=56188
+32073:2027-01-01T17:19:35Z tunlion: ice socket freed port=52945
+32074:2027-01-01T17:19:35Z tunlion: ice socket bound port=50610
+32075:2027-01-01T17:19:35Z tunlion: ice socket bound port=59252
+32076:2027-01-01T17:19:35Z tunlion: ice socket freed port=51234
+32077:2027-01-01T17:19:35Z tunlion: ice socket freed port=56188
+32078:2027-01-01T17:19:35Z tunlion: ice socket bound port=57279
+32079:2027-01-01T17:19:35Z tunlion: ice socket freed port=57279
+32080:2027-01-01T17:19:35Z tunlion: ice socket bound port=51153
+32081:2027-01-01T17:19:35Z tunlion: ice socket freed port=51153
+32092:2027-01-01T17:19:36Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
+32103:2027-01-01T17:19:36Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
+32106:2027-01-01T17:19:36Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
+32109:2027-01-01T17:19:36Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
+32110:2027-01-01T17:19:36Z   dns: forward 46 byte query from fdf1:1af7:c30d:513c:35b4:c6af:ac6c:18e1#60200 to 0 upstream(s)
+32111:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:3478: allocating (no UDP relay yet)
+32112:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:80: allocating (no UDP relay yet)
+32113:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:3478: allocating (no UDP relay yet)
+32114:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:80: allocating (no UDP relay yet)
+32115:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:80: Network is unreachable (os error 51)
+32116:2027-01-01T17:19:37Z tunlion: ice socket freed port=59252
+32117:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:3478: Network is unreachable (os error 51)
+32118:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.cloudflare.com:5349: allocating (no UDP relay yet)
+32119:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.cloudflare.com:5349: allocating (no UDP relay yet)
+32120:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.cloudflare.com:443: allocating (no UDP relay yet)
+32121:2027-01-01T17:19:37Z tunlion: ice socket freed port=57561
+32122:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.cloudflare.com:443: allocating (no UDP relay yet)
+32123:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.tunlion.autumated.com:443: allocating (no UDP relay yet)
+32124:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.tunlion.autumated.com:443: allocating (no UDP relay yet)
+32125:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:80: Network is unreachable (os error 51)
+32126:2027-01-01T17:19:37Z tunlion: ice socket freed port=61344
+32127:2027-01-01T17:19:37Z tunlion: TURN over tcp to turn.cloudflare.com:3478: Network is unreachable (os error 51)
+32128:2027-01-01T17:19:37Z tunlion: ice socket freed port=49228
+32129:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.cloudflare.com:5349: Network is unreachable (os error 51)
+32130:2027-01-01T17:19:37Z tunlion: ice socket freed port=62388
+32131:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.tunlion.autumated.com:443: Network is unreachable (os error 51)
+32132:2027-01-01T17:19:37Z tunlion: ice socket freed port=62562
+32133:2027-01-01T17:19:37Z tunlion: TURN over tls to turn.cloudflare.com:443: Network is unreachable (os error 51)
+32134:2027-01-01T17:19:37Z tunlion: ice socket freed port=54763
