@@ -206,9 +206,18 @@ pub(crate) async fn page_title(target: &str) -> Option<String> {
                 break;
             }
         }
-        html_title(&String::from_utf8_lossy(&buf))
+        // Only a page that answered: an error page's title ("404 Not Found",
+        // "Error response") names no service.
+        let text = String::from_utf8_lossy(&buf);
+        answered_ok(&text).then(|| html_title(&text)).flatten()
     };
     tokio::time::timeout(WITHIN, fetch).await.ok().flatten()
+}
+
+/// Did the response start with a 2xx status line? Pure.
+pub(crate) fn answered_ok(response: &str) -> bool {
+    let mut w = response.split_whitespace();
+    matches!(w.next(), Some(v) if v.starts_with("HTTP/")) && w.next().is_some_and(|c| c.len() == 3 && c.starts_with('2'))
 }
 
 /// The text of the first `<title>` in `html`, entities left alone. Pure.
@@ -258,5 +267,8 @@ mod tests {
         assert_eq!(d.get(&3001).map(String::as_str), Some("grafana"));
         assert_eq!(html_title("<html><head><TITLE>\n  Jellyfin\n</TITLE></head>"), Some("Jellyfin".into()));
         assert_eq!(html_title("<html><title></title>"), None);
+        assert!(answered_ok("HTTP/1.1 200 OK\r\n"));
+        assert!(!answered_ok("HTTP/1.0 404 File not found\r\n"), "an error page names nothing");
+        assert!(!answered_ok("garbage"));
     }
 }
