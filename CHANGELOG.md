@@ -262,6 +262,12 @@ release build failed and nothing was published under it.
   only.
 
 ### Fixes
+- macOS: `tunlion up --install --system` no longer installs a root
+  LaunchDaemon. That daemon ran as root with root's config directory, a
+  different identity from your user service. It now refuses before asking for
+  your password: `tunlion up --install` is all a Mac needs, and the network
+  helper it offers gives the kernel overlay. `up --install` and `uninstall`
+  remove a LaunchDaemon an earlier `--system` left, or say what to run.
 - A relayed link whose TURN server stops answering is noticed on the next
   send, not about ten seconds later, and is redialled at once instead of at
   the next warm-hold tick (relay gate R5).
