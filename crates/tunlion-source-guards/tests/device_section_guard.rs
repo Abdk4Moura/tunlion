@@ -128,5 +128,5 @@ fn a_devices_section_and_details_are_decided_in_one_place() {
     }
     // A removed device is in no section, in the shared rule.
     let shared = tunlion_source_scan::workspace_read(SHARED);
-    assert!(shared.contains("if f.removed {\n        return None;"), "section_of no longer leaves a removed device out");
+    assert!(shared.contains("if f.removed || f.standing_unknown {\n        return None;"), "section_of no longer leaves a removed or unread device out");
 }

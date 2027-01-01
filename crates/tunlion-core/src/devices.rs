@@ -837,6 +837,8 @@ fn engine_access(
     use std::sync::Arc;
     let has_store = PersistentAccessStore::has_files(dir);
     let opened = Arc::new(has_store.then(|| PersistentAccessStore::open_shared(dir).ok()).flatten());
+    // A store on disk that did not open gives no verdict (see `cut` below).
+    let unread = has_store && opened.is_none();
     // Read the key only when there is a store to ask: inspection must never
     // create this device's identity.
     let self_key = opened
@@ -881,7 +883,6 @@ fn engine_access(
     };
     // A store on disk that did not open gives no verdict (None): nothing is
     // listed as if it were outside. No store: no opinion (Outside).
-    let unread = has_store && opened.is_none();
     let cut = move |subject: &[u8; 32]| {
         if unread {
             return None;
