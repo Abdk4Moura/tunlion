@@ -225,7 +225,26 @@ pub fn native_notes(state: &Value) -> Vec<String> {
         }
         _ => {}
     }
+    notes.extend(v4_withheld_note(state));
     notes
+}
+
+/// One line for the devices whose v4 overlay address another device holds
+/// (the daemon's `access.v4_withheld`), in the daemon's own words
+/// (`l3::v4_withheld_words`). `None` when there are none. Pure.
+pub fn v4_withheld_note(state: &Value) -> Option<String> {
+    let rows = state["access"]["v4_withheld"].as_array().filter(|r| !r.is_empty())?;
+    let name = |name: &Value, key: &Value| {
+        name.as_str().map(str::to_string).unwrap_or_else(|| key.as_str().unwrap_or("").chars().take(20).collect())
+    };
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let by = r["held_by"].is_string().then(|| name(&r["held_by_device"], &r["held_by"]));
+            filament_peerloop::l3::v4_withheld_words(&name(&r["device"], &r["key"]), r["addr"].as_str().unwrap_or("?"), by.as_deref())
+        })
+        .collect();
+    Some(parts.join("; "))
 }
 
 #[cfg(test)]
@@ -235,6 +254,22 @@ mod tests {
     /// Only a live kernel endpoint is reached by the system's sockets: no
     /// daemon, a starting one and a userspace netstack are not, so `tunlion
     /// ssh` never asks the system resolver for a device name there.
+    /// A device whose v4 overlay address another device holds is one line
+    /// in `status` and `doctor`: who, the address, and who keeps it.
+    #[test]
+    fn a_withheld_v4_address_is_one_line() {
+        let mut v = serde_json::to_value(L3Status::ready("kernel")).unwrap();
+        assert!(native_notes(&v).is_empty());
+        v["access"] = json!({ "v4_withheld": [{
+            "addr": "198.18.3.7", "key": "ab".repeat(32), "device": "evil",
+            "held_by": "cd".repeat(32), "held_by_device": "mac"
+        }]});
+        let notes = native_notes(&v);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("evil") && notes[0].contains("198.18.3.7") && notes[0].contains("mac"), "{}", notes[0]);
+        assert!(!notes[0].contains('\n'));
+    }
+
     #[test]
     fn only_a_ready_kernel_endpoint_is_reached_by_system_sockets() {
         let v = |s: L3Status| serde_json::to_value(s).unwrap();

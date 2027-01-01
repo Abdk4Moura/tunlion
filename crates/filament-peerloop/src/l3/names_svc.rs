@@ -61,6 +61,8 @@ struct State {
     reapply: bool,
     /// Device names whose being served was already announced.
     served_said: BTreeSet<String>,
+    /// Who holds each v4 overlay address (`v4_owner`): what may answer `A`.
+    v4: super::v4_owner::Held,
 }
 
 /// The OS registration, as far as this daemon knows it.
@@ -160,9 +162,11 @@ const KNOWN_MAX: usize = 1024;
 
 /// The served entries: the live links' names, plus each remembered device
 /// that is a member now and that no live link clashes with. A live link
-/// always wins: a remembered entry is dropped when a live one holds its v6,
-/// its v4 (the v4 overlay is a /15, so two devices can share one) or its
-/// name (a stale same-name entry would make the live name ambiguous). A
+/// always wins: a remembered entry is dropped when a live one holds its v6
+/// or its name (a stale same-name entry would make the live name
+/// ambiguous). A shared v4 address drops nothing: it only loses its `A`
+/// record ([`a_records`]), so a key that grinds another device's v4 address
+/// cannot take that device's name off the zone. A
 /// device that left the mesh, was removed or is cut is never served from
 /// memory. Pure.
 pub(crate) fn merge_known(
@@ -223,13 +227,23 @@ pub(crate) fn served_entries(
     merge_known(live, known, members)
 }
 
-/// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
+/// Does a live entry hold this remembered entry's v6 or name? Pure.
 fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
-    live.iter().any(|l| {
-        l.v6 == e.v6
-            || (l.v4.is_some() && l.v4 == e.v4)
-            || dns::canonical(&l.name) == dns::canonical(&e.name)
-    })
+    live.iter().any(|l| l.v6 == e.v6 || dns::canonical(&l.name) == dns::canonical(&e.name))
+}
+
+/// Each entry keeps its v4 address only when its key holds it and no other
+/// key claims it ([`super::v4_owner::Held::answers_a`]): a name answers
+/// `AAAA` always and `A` only then. The one place a name's `A` is decided.
+/// Pure.
+pub(crate) fn a_records(entries: Vec<Entry>, held: &super::v4_owner::Held) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .map(|mut e| {
+            e.v4 = e.v4.filter(|a| held.answers_a(*a, e.v6));
+            e
+        })
+        .collect()
 }
 
 /// The host's domains without our own `b.<apex>`, which a crashed daemon may
@@ -460,6 +474,18 @@ impl NameService {
         self.rebuild_soon();
     }
 
+    /// Who holds each v4 overlay address now: rebuild when it changed.
+    pub(crate) fn set_v4(self: &Arc<Self>, held: super::v4_owner::Held) {
+        {
+            let Ok(mut st) = self.state.lock() else { return };
+            if st.v4 == held {
+                return;
+            }
+            st.v4 = held;
+        }
+        self.rebuild_soon();
+    }
+
     /// Remember a verified link's device and name, for offline restarts.
     pub(crate) fn remember(self: &Arc<Self>, device: [u8; 32], entry: Entry) {
         let Ok(mut st) = self.state.lock() else { return };
@@ -491,11 +517,11 @@ impl NameService {
     /// same signed labels the zone serves.
     pub(crate) fn with_known(&self, live: Vec<Entry>) -> Vec<Entry> {
         let live = signed_labels(live, &self.given_names());
-        let Ok(st) = self.state.lock() else { return live };
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let remembered: Vec<Entry> = st.merged.iter().filter(|e| !clashes_with_live(&live, e)).cloned().collect();
         let mut out = live;
         out.extend(remembered);
-        out
+        a_records(out, &st.v4)
     }
 
     fn rebuild_soon(self: &Arc<Self>) -> bool {
@@ -669,7 +695,10 @@ impl NameService {
         };
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let merged = signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names());
+            let merged = a_records(
+                signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names()),
+                &st.v4,
+            );
             st.merged = merged.clone();
             merged
         };
@@ -921,7 +950,7 @@ fn save_known(path: &std::path::Path, known: &BTreeMap<[u8; 32], Entry>) {
 
 /// Write a state file only its owner can read or write, whatever the umask:
 /// the device names it holds are this mesh's business.
-fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
@@ -1637,14 +1666,42 @@ mod tests {
         // one keeps the name; the stale one never makes it ambiguous.
         let took = vec![entry("dvps", 9)];
         assert_eq!(merge_known(&took, &known, &members), took);
-        // A live device on the remembered device's v4 (the /15 collides).
+        // A live device on the remembered device's v4 (the /15 collides):
+        // both stay named. Which of them answers `A` is `a_records`'s.
         let mut v4 = entry("other", 8);
         v4.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
         let mut k4 = BTreeMap::new();
         let mut kept = entry("dvps", 1);
         kept.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
-        k4.insert([1u8; 32], kept);
-        assert_eq!(merge_known(&[v4.clone()], &k4, &members), vec![v4]);
+        k4.insert([1u8; 32], kept.clone());
+        assert_eq!(merge_known(&[v4.clone()], &k4, &members), vec![v4, kept]);
+    }
+
+    /// A key that derives another device's v4 address takes neither its
+    /// name nor its `A` record: the names answer `AAAA` for both, and `A`
+    /// only for an address one key claims and holds.
+    #[test]
+    fn a_shared_v4_address_answers_aaaa_only_and_drops_no_name() {
+        use super::super::v4_owner::{decide, Claim, Rank};
+        let (victim, grinder, lone) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let shared = std::net::Ipv4Addr::new(198, 18, 0, 1);
+        let alone = std::net::Ipv4Addr::new(198, 18, 0, 2);
+        let e = |name: &str, k: &[u8; 32], a| Entry { name: name.into(), v6: filament_overlay::addr_from_pubkey(k), v4: Some(a) };
+        let held = decide(&[
+            (shared, Claim { key: victim, rank: Rank::Outside, first: Some(0) }),
+            (shared, Claim { key: grinder, rank: Rank::Outside, first: Some(1) }),
+            (alone, Claim { key: lone, rank: Rank::Outside, first: Some(2) }),
+        ]);
+        let out = a_records(vec![e("mac", &victim, shared), e("evil", &grinder, shared), e("pi", &lone, alone)], &held);
+        assert_eq!(out.iter().map(|e| (e.name.as_str(), e.v4)).collect::<Vec<_>>(), vec![("mac", None), ("evil", None), ("pi", Some(alone))]);
+        // An address a key never claimed here answers no A either.
+        assert_eq!(a_records(vec![e("pi", &lone, shared)], &held)[0].v4, None);
+        // The remembered victim is still served beside the live grinder.
+        let mut known = BTreeMap::new();
+        known.insert(victim, e("mac", &victim, shared));
+        let members: BTreeSet<[u8; 32]> = [victim].into_iter().collect();
+        let served = merge_known(&[e("evil", &grinder, shared)], &known, &members);
+        assert!(served.iter().any(|x| x.name == "mac"), "the victim's name stays: {served:?}");
     }
 
     /// The Rust functions agree with proofs/names_model.py on every case it

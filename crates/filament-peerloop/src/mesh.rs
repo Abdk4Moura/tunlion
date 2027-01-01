@@ -393,9 +393,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
-    /// Point the peer's host routes at link `pid`: called only with
-    /// `link_manager::route_link`'s answer (`recv::l3_route`).
-    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>);
+    /// Point the peer's host route at link `pid`: called only with
+    /// `link_manager::route_link`'s answer (`recv::l3_route`). Its v4 address
+    /// follows while its key holds it (`l3::v4_owner`).
+    async fn route_host(&self, pid: &str, v6: IpAddr, t: Arc<dyn Transport>);
     /// The inbound gate's drop counters and tracked flows (`status --json`).
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null

@@ -145,6 +145,7 @@ pub mod exit_route;
 mod health;
 mod names_svc;
 pub mod resolve1;
+pub(crate) mod v4_owner;
 pub use crate::access_store::mesh_label_of;
 pub use names_svc::{host_domains_now, nrpt_comment, nrpt_comment_is_ours, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
@@ -617,6 +618,9 @@ pub struct L3 {
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     /// Upstream resolvers for forwarded VPN DNS queries.
     upstream_dns: Vec<IpAddr>,
+    /// When this device first verified each key: what decides who holds a
+    /// shared v4 overlay address ([`v4_owner`]).
+    v4_ledger: Arc<std::sync::Mutex<v4_owner::Ledger>>,
 }
 
 type ExitRoutePlan = exit_route::ExitRoutes;
@@ -892,6 +896,7 @@ impl L3 {
         let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
         let endpoint = Arc::new(Endpoint::new(tun));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
+        let v4_path = names_cache.as_deref().map(|c| c.with_file_name("v4-held.json"));
         let names_svc = Arc::new(names_svc::NameService::new(
             if userspace { None } else { Some(endpoint.name()) },
             access.clone(),
@@ -906,21 +911,37 @@ impl L3 {
             .map(|id| vec![IpAddr::V6(id.addr()), IpAddr::V4(id.addr_v4())])
             .unwrap_or_default();
         let gate = Arc::new(Gate::new(overlay.clone()));
-        gate.refresh(access(), gate::interface_addrs(), &overlay);
+        let me = identity.as_ref().map(|id| id.pubkey());
+        let v4_ledger = Arc::new(std::sync::Mutex::new(
+            tokio::task::spawn_blocking(move || v4_owner::Ledger::load_blocking(v4_path)).await.unwrap_or_default(),
+        ));
+        {
+            let host = access();
+            let held = held_now(&v4_ledger, me, &host);
+            gate.refresh(host, gate::interface_addrs(), &overlay);
+            apply_v4(held, &routes, &gate, &names_svc, log.as_ref()).await;
+        }
         let gate_refresher = {
             let gate = gate.clone();
             let access = access.clone();
             let overlay = overlay.clone();
+            let (ledger, routes, names_svc, log) = (v4_ledger.clone(), routes.clone(), names_svc.clone(), log.clone());
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(GATE_REFRESH).await;
                     let access = access.clone();
-                    let Ok((host, ifaces)) =
-                        tokio::task::spawn_blocking(move || (access(), gate::interface_addrs())).await
+                    let ledger = ledger.clone();
+                    let Ok((host, ifaces, held)) = tokio::task::spawn_blocking(move || {
+                        let host = access();
+                        let held = held_now(&ledger, me, &host);
+                        (host, gate::interface_addrs(), held)
+                    })
+                    .await
                     else {
                         continue;
                     };
                     gate.refresh(host, ifaces, &overlay);
+                    apply_v4(held, &routes, &gate, &names_svc, log.as_ref()).await;
                 }
             })
         };
@@ -965,6 +986,7 @@ impl L3 {
             _gate_refresher: Some(gate_refresher),
             access,
             upstream_dns,
+            v4_ledger,
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -1121,8 +1143,33 @@ impl L3 {
             .as_ref()
             .map(|id| vec![IpAddr::V6(id.addr()), IpAddr::V4(id.addr_v4())])
             .unwrap_or_default();
-        if let Ok((host, ifaces)) = tokio::task::spawn_blocking(move || (access(), gate::interface_addrs())).await {
+        let (ledger, me) = (self.v4_ledger.clone(), self.identity.as_ref().map(|id| id.pubkey()));
+        if let Ok((host, ifaces, held)) = tokio::task::spawn_blocking(move || {
+            let host = access();
+            let held = held_now(&ledger, me, &host);
+            (host, gate::interface_addrs(), held)
+        })
+        .await
+        {
             self.gate.refresh(host, ifaces, &overlay);
+            apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
+        }
+    }
+
+    /// `verified` (when given) claims its v4 address from now on; who holds
+    /// each v4 overlay address now is handed to every consumer.
+    async fn settle_v4(&self, verified: Option<[u8; 32]>) {
+        let access = self.access.clone();
+        let (ledger, me) = (self.v4_ledger.clone(), self.identity.as_ref().map(|id| id.pubkey()));
+        if let Ok(held) = tokio::task::spawn_blocking(move || {
+            if let Some(k) = verified {
+                ledger.lock().unwrap_or_else(|e| e.into_inner()).saw_blocking(&k);
+            }
+            held_now(&ledger, me, &access())
+        })
+        .await
+        {
+            apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
         }
     }
 
@@ -1402,7 +1449,7 @@ impl L3 {
         t: Arc<dyn Transport>,
     ) {
         self.attach_peer(pid, petname, peer_ip, peer_ip_v4, device_key, t.clone()).await;
-        self.route_host(pid, peer_ip, peer_ip_v4, t).await;
+        self.route_host(pid, peer_ip, t).await;
     }
 
     /// Attach a VERIFIED link of a peer to the overlay, without routing to it:
@@ -1460,6 +1507,11 @@ impl L3 {
                 self.names_svc.remember(k, dns::Entry { name: sanitize_host(petname), v6, v4 });
             }
             self.refresh_names().await;
+        }
+        // The key is verified: it claims its v4 address from now on, and who
+        // holds that address is settled before the gate learns the peer.
+        if let Some(k) = device_key {
+            self.settle_v4(Some(k)).await;
         }
         // The gate learns the peer before its first packet can arrive.
         self.gate.peer_up(pid, petname, ips.clone(), device_key);
@@ -1545,18 +1597,16 @@ impl L3 {
         }
     }
 
-    /// Point the peer's host routes (`peer_ip`, and `peer_ip_v4` in dual-stack)
-    /// at link `pid`'s transport. THE one place a host route is installed or
-    /// moved; the receive loop calls it only with `link_manager::route_link`'s
-    /// answer (guarded in `recv::l3_route`).
-    pub async fn route_host(&self, pid: &str, peer_ip: IpAddr, peer_ip_v4: Option<IpAddr>, t: Arc<dyn Transport>) {
+    /// Point the peer's host route (`peer_ip`, its v6 address) at link
+    /// `pid`'s transport. THE one place a host route is installed or moved;
+    /// the receive loop calls it only with `link_manager::route_link`'s
+    /// answer (guarded in `recv::l3_route`). Its v4 address follows the v6
+    /// route when, and only while, its key holds it ([`v4_owner`]).
+    pub async fn route_host(&self, pid: &str, peer_ip: IpAddr, t: Arc<dyn Transport>) {
         if !t.supports_datagrams() || peer_ip == IpAddr::V6(dns::RESPONDER_V6) {
             return;
         }
-        let mut map = self.routes.lock().await;
-        for ip in std::iter::once(peer_ip).chain(peer_ip_v4) {
-            map.insert_host(ip, t.clone(), pid);
-        }
+        self.routes.lock().await.insert_host(peer_ip, t, pid);
     }
 
     /// Install the subnet routes a peer is authorized to carry, replacing any it
@@ -2217,8 +2267,8 @@ impl MeshTunnel for L3 {
     ) {
         L3::attach_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
     }
-    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>) {
-        L3::route_host(self, pid, v6, v4.map(IpAddr::V4), t).await
+    async fn route_host(&self, pid: &str, v6: IpAddr, t: Arc<dyn Transport>) {
+        L3::route_host(self, pid, v6, t).await
     }
     fn access_report(&self) -> serde_json::Value {
         let mut r = self.gate.report();
@@ -2539,6 +2589,10 @@ fn link_lost(verdicts: &std::sync::Mutex<HashMap<String, Liveness>>, pid: &str) 
 struct RouteTable {
     /// overlay address -> (transport, the pid that installed it).
     hosts: HashMap<IpAddr, (Arc<dyn Transport>, String)>,
+    /// v4 overlay address -> the v6 address of the key that holds it
+    /// ([`v4_owner::Held::route_alias`]): a v4 address rides its holder's v6
+    /// route, and no other key's.
+    v4: HashMap<Ipv4Addr, Ipv6Addr>,
     /// (network, prefix_len, via). Small and read on every packet that misses the
     /// host map, so a linear longest-match scan is the right shape until a node
     /// carries enough prefixes for that to show up in a profile.
@@ -2553,9 +2607,25 @@ impl RouteTable {
         self.lookup_with_pid(dst).map(|(t, _)| t)
     }
 
+    /// The host route for `ip`: a held v4 overlay address is its holder's v6
+    /// route; an unheld one has none.
+    fn host(&self, ip: &IpAddr) -> Option<&(Arc<dyn Transport>, String)> {
+        match ip {
+            IpAddr::V4(a) if filament_overlay::prefix_contains_v4(a) => {
+                self.v4.get(a).and_then(|v6| self.hosts.get(&IpAddr::V6(*v6)))
+            }
+            _ => self.hosts.get(ip),
+        }
+    }
+
+    /// Who holds each v4 overlay address, as [`v4_owner::decide`] said.
+    fn set_v4(&mut self, alias: HashMap<Ipv4Addr, Ipv6Addr>) {
+        self.v4 = alias;
+    }
+
     /// The transport for `dst` and the pid of the peer it reaches.
     fn lookup_with_pid(&self, dst: IpAddr) -> Option<(Arc<dyn Transport>, String)> {
-        if let Some((t, pid)) = self.hosts.get(&dst) {
+        if let Some((t, pid)) = self.host(&dst) {
             return Some((t.clone(), pid.clone()));
         }
         self.subnets
@@ -2578,11 +2648,11 @@ impl RouteTable {
     }
 
     fn contains_host(&self, ip: &IpAddr) -> bool {
-        self.hosts.contains_key(ip)
+        self.host(ip).is_some()
     }
 
     fn pid_of_host(&self, ip: &IpAddr) -> Option<String> {
-        self.hosts.get(ip).map(|(_, pid)| pid.clone())
+        self.host(ip).map(|(_, pid)| pid.clone())
     }
 
     /// Test-only, and marked so rather than `allow(dead_code)`: an unused method
@@ -2614,6 +2684,62 @@ impl RouteTable {
 
     fn remove_subnets_by_pid(&mut self, pid: &str) {
         self.subnets.retain(|(_, _, _, owner)| owner != pid);
+    }
+}
+
+/// Who holds each v4 overlay address, from the ledger and the store
+/// ([`v4_owner::decide`]). Blocking: it reads the store.
+fn held_now(
+    ledger: &std::sync::Mutex<v4_owner::Ledger>,
+    me: Option<[u8; 32]>,
+    host: &HostAccess,
+) -> v4_owner::Held {
+    let ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let claims = match &host.store {
+        Some(store) => {
+            let (me_key, local, now) = (host.self_key.as_ref(), &host.local, host.now_utc);
+            let enrolled = crate::access_store::owner_enrolled_devices(store, me_key, local, now);
+            let standing = |keys: &[[u8; 32]]| -> Vec<Option<v4_owner::Rank>> {
+                let (s, _) = crate::access_store::standings_until(store, me_key, local, keys, now);
+                s.into_iter().map(v4_owner::rank_of).collect()
+            };
+            v4_owner::claims(me, &ledger, &enrolled, &standing)
+        }
+        None => v4_owner::claims(me, &ledger, &[], &|keys| vec![Some(v4_owner::Rank::Outside); keys.len()]),
+    };
+    v4_owner::decide(&claims)
+}
+
+/// Hand who holds each v4 overlay address to everything that reads one: the
+/// route table (a v4 address rides its holder's route), the gate (a v4
+/// source is accepted only from its holder) and the names (an `A` record only
+/// for an address one key claims). Says once each key that is withheld.
+async fn apply_v4(
+    held: v4_owner::Held,
+    routes: &Mutex<RouteTable>,
+    gate: &Gate,
+    names: &Arc<names_svc::NameService>,
+    log: &dyn LogSink,
+) {
+    routes.lock().await.set_v4(held.route_alias());
+    names.set_v4(held.clone());
+    let before = gate.set_v4(held.clone());
+    for (addr, key, holder) in held.withheld() {
+        if before.withheld().iter().any(|(a, k, _)| *a == addr && *k == key) {
+            continue;
+        }
+        let who = crate::mesh::l3_peer_name(None, &key);
+        let by = holder.map(|h| crate::mesh::l3_peer_name(None, &h));
+        log.say(&format!("  {}", v4_withheld_words(&who, &addr.to_string(), by.as_deref())));
+    }
+}
+
+/// The one sentence for a key whose v4 overlay address another key holds:
+/// the daemon's log line and the status/doctor note both say it. Pure.
+pub fn v4_withheld_words(who: &str, addr: &str, holder: Option<&str>) -> String {
+    match holder {
+        Some(h) => format!("{who} shares IPv4 {addr} with {h}, which keeps it; {who} is reached over IPv6 and by name"),
+        None => format!("{who} shares IPv4 {addr} with another device; neither uses it, both are reached over IPv6 and by name"),
     }
 }
 
@@ -3362,6 +3488,7 @@ mod tests {
             gate: std::sync::Arc::new(super::gate::Gate::new(Vec::new())),
             _gate_refresher: None,
             access: std::sync::Arc::new(super::HostAccess::default),
+            v4_ledger: Default::default(),
         })
     }
 
@@ -3638,16 +3765,73 @@ mod tests {
         assert_eq!(exits_via(l3.installed_routes().await, a6), vec!["0.0.0.0/0"], "back to one granted: in use");
     }
 
+    /// A peer key and the two overlay addresses it derives.
+    fn keyed(seed: u64) -> ([u8; 32], IpAddr, IpAddr) {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&seed.to_le_bytes());
+        k[31] = 0x5a;
+        (k, IpAddr::V6(filament_overlay::addr_from_pubkey(&k)), IpAddr::V4(filament_overlay::addr_v4_from_pubkey(&k)))
+    }
+
+    /// Two keys whose v4 overlay addresses collide (a birthday search over
+    /// the 17-bit space: a few hundred keys).
+    fn colliding() -> (([u8; 32], IpAddr, IpAddr), ([u8; 32], IpAddr, IpAddr)) {
+        let mut seen: std::collections::HashMap<IpAddr, u64> = std::collections::HashMap::new();
+        for i in 0u64.. {
+            let (_, _, v4) = keyed(i);
+            if let Some(j) = seen.insert(v4, i) {
+                return (keyed(j), keyed(i));
+            }
+        }
+        unreachable!()
+    }
+
+    /// A key that derives another device's v4 address (ground on purpose)
+    /// never takes it: the first verified key keeps the v4 route, the later
+    /// one is reached over v6 only, neither name answers `A`, and the later
+    /// key cannot send from the shared address.
+    #[tokio::test]
+    async fn a_later_key_on_a_held_v4_address_never_takes_its_route_or_name() {
+        let l3 = test_l3();
+        let ((victim, v6a, v4), (grinder, v6b, v4b)) = colliding();
+        assert_eq!(v4, v4b);
+        let ta: Arc<dyn Transport> = Arc::new(DgramTransport);
+        let tb: Arc<dyn Transport> = Arc::new(DgramTransport);
+        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(victim), ta.clone()).await;
+        assert_eq!(l3.routes.lock().await.pid_of_host(&v4).as_deref(), Some("pidA"));
+        assert_eq!(l3.addr_v4_of("mac").await, Some(match v4 { IpAddr::V4(a) => a, _ => unreachable!() }));
+        l3.add_peer("pidB", "evil", v6b, Some(v4), Some(grinder), tb.clone()).await;
+        {
+            let map = l3.routes.lock().await;
+            let (t, pid) = map.lookup_with_pid(v4).expect("the holder keeps its v4 route");
+            assert_eq!(pid, "pidA");
+            assert!(Arc::ptr_eq(&t, &ta));
+            assert_eq!(map.pid_of_host(&v6b).as_deref(), Some("pidB"), "the later key keeps its v6 route");
+        }
+        assert_eq!(l3.addr_v4_of("mac").await, None, "a shared v4 address answers no A");
+        assert_eq!(l3.addr_v4_of("evil").await, None);
+        assert_eq!(l3.addr_of("mac").await, Some(match v6a { IpAddr::V6(a) => a, _ => unreachable!() }));
+        let report = l3.gate.report();
+        let withheld = report["v4_withheld"].as_array().unwrap();
+        assert_eq!(withheld.len(), 1, "{report}");
+        assert_eq!(withheld[0]["key"], hex::encode(grinder));
+        assert_eq!(withheld[0]["held_by"], hex::encode(victim));
+        // The same two keys seen in the other order: the first still holds.
+        let l3 = test_l3();
+        l3.add_peer("pidB", "evil", v6b, Some(v4), Some(grinder), tb.clone()).await;
+        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(victim), ta).await;
+        assert_eq!(l3.routes.lock().await.pid_of_host(&v4).as_deref(), Some("pidB"));
+    }
+
     #[tokio::test]
     async fn dual_stack_add_peer_routes_both_families_and_retracts() {
         use super::Transport;
         let l3 = test_l3();
-        let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
-        let v4: IpAddr = "198.18.5.6".parse().unwrap();
+        let (k, v6, v4) = keyed(1);
         let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
 
         // A verified dual-stack peer installs BOTH families, one pump for the link.
-        l3.add_peer("pidA", "alice", v6, Some(v4), None, t.clone()).await;
+        l3.add_peer("pidA", "alice", v6, Some(v4), Some(k), t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(map.contains_host(&v6), "v6 route installed");
@@ -3657,14 +3841,13 @@ mod tests {
 
         // Re-key: the same link now announces a different v6+v4; the old pair is
         // retracted and only the new pair remains, still one pump.
-        let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
-        let v4b: IpAddr = "198.18.9.9".parse().unwrap();
-        l3.add_peer("pidA", "alice", v6b, Some(v4b), None, t.clone()).await;
+        let (kb, v6b, v4b) = keyed(2);
+        l3.add_peer("pidA", "alice", v6b, Some(v4b), Some(kb), t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(!map.contains_host(&v6) && !map.contains_host(&v4), "stale pair retracted on re-key");
             assert!(map.contains_host(&v6b) && map.contains_host(&v4b), "new pair installed");
-            assert_eq!(map.len(), 2, "no leaked routes");
+            assert_eq!(map.len(), 1, "no leaked routes: one v6 host route, v4 rides it");
         }
         assert_eq!(l3.readers.lock().await.len(), 1, "still one pump after supersede");
 
@@ -3896,13 +4079,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let l3 = test_l3();
-            let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
-            let v4: IpAddr = "198.18.5.6".parse().unwrap();
+            let (k, v6, v4) = keyed(1);
             let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidA", "alice", v6, Some(v4), None, t).await;
+            l3.add_peer("pidA", "alice", v6, Some(v4), Some(k), t).await;
             // addr_of returns v6; addr_v4_of returns v4
-            assert_eq!(l3.addr_of("alice").await, Some("fdf1:1af7:c30d::1".parse().unwrap()));
-            assert_eq!(l3.addr_v4_of("alice").await, Some("198.18.5.6".parse().unwrap()));
+            assert_eq!(l3.addr_of("alice").await.map(IpAddr::V6), Some(v6));
+            assert_eq!(l3.addr_v4_of("alice").await.map(IpAddr::V4), Some(v4));
             // v6-only peer: addr_v4_of returns None
             let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
             let t2: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
@@ -3915,13 +4097,12 @@ mod tests {
     #[tokio::test]
     async fn old_pid_cleanup_preserves_the_replacement_overlay_routes() {
         let l3 = test_l3();
-        let v6 = "fdf1:1af7:c30d::1".parse().unwrap();
-        let v4 = "198.18.5.6".parse().unwrap();
+        let (k, v6, v4) = keyed(1);
         let old: Arc<dyn Transport> = Arc::new(DgramTransport);
         let replacement: Arc<dyn Transport> = Arc::new(DgramTransport);
 
-        l3.add_peer("old", "peer", v6, Some(v4), None, old).await;
-        l3.add_peer("new", "peer", v6, Some(v4), None, replacement.clone()).await;
+        l3.add_peer("old", "peer", v6, Some(v4), Some(k), old).await;
+        l3.add_peer("new", "peer", v6, Some(v4), Some(k), replacement.clone()).await;
         l3.remove_by_pid("old").await;
 
         let table = l3.routes.lock().await;
@@ -4103,15 +4284,13 @@ mod tests {
         rt.block_on(async {
             let l3 = test_l3();
             // Two peers with the same petname "host1" but different addresses
-            let v6a: IpAddr = "fdf1:1af7:c30d::aa".parse().unwrap();
-            let v4a: IpAddr = "198.18.1.1".parse().unwrap();
-            let v6b: IpAddr = "fdf1:1af7:c30d::bb".parse().unwrap();
-            let v4b: IpAddr = "198.18.2.2".parse().unwrap();
+            let (ka, v6a, v4a) = keyed(1);
+            let (kb, v6b, v4b) = keyed(2);
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Both registered under same name, different pids
-            l3.add_peer("pidA", "host1", v6a, Some(v4a), None, ta).await;
-            l3.add_peer("pidB", "host1", v6b, Some(v4b), None, tb).await;
+            l3.add_peer("pidA", "host1", v6a, Some(v4a), Some(ka), ta).await;
+            l3.add_peer("pidB", "host1", v6b, Some(v4b), Some(kb), tb).await;
             // Both addresses are routable
             assert!(l3.has_route(v6a).await);
             assert!(l3.has_route(v6b).await);
