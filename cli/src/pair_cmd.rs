@@ -178,15 +178,6 @@ fn ask_channel_here() -> AskChannel {
     })
 }
 
-/// Is a person at the program that ran this command, to answer for it?
-/// The program's first stdin line says so (the desktop window writes
-/// [`PERSON_HERE`] before anything else); it is waited for, or the pipe's end.
-/// Then the one rule, [`ask_channel`]. False with no held pipe at all.
-pub(crate) fn person_at_program() -> bool {
-    crate::program_stdin::start().wait_first();
-    ask_channel_here() == AskChannel::Program
-}
-
 /// Ask the program's person: the `confirm` event on stdout, then the first
 /// answer line on stdin given after it. A stdin that ends first is a no.
 fn ask_program(name: &str, key: &[u8; 32]) -> bool {
