@@ -2687,10 +2687,11 @@ mod tests {
             {"name": "x", "tier": "PAIRED", "state": "revoked"},
             {"name": "g", "tier": "EXTERNAL", "details": [{"label": "Last change", "value": "Delivered", "at": 5000}, {"label": "Access ends", "value": "", "at": 9000}]}
         ]}}));
-        assert_eq!(facts(&d[0], 1000), [("Joined".to_string(), "Your device".to_string()), ("State".to_string(), "Frozen by your owner".to_string())]);
-        assert!(facts(&d[1], 1000).is_empty(), "no rows said, none made up");
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(facts(by("pi"), 1000), [("Joined".to_string(), "Your device".to_string()), ("State".to_string(), "Frozen by your owner".to_string())]);
+        assert!(facts(by("x"), 1000).is_empty(), "no rows said, none made up");
         // A time is written in this window's words, after the CLI's words.
-        let timed = facts(&d[2], 1000);
+        let timed = facts(by("g"), 1000);
         assert_eq!(timed[0].0, "Last change");
         assert_eq!(timed[0].1, format!("Delivered {}", when_words(5000, 1000)));
         assert_eq!(timed[1], ("Access ends".to_string(), when_words(9000, 1000)));
