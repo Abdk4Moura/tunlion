@@ -175,7 +175,7 @@ wait_log "$HOST_LOG" "$HFROM" "waiting for network: can't reach the tunlion serv
 backend_start "$BACKEND" "$PYV" "$WORK/backend.log" \
   PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1
 PIDS+=("$BACKEND_PID")
-wait_log "$HOST_LOG" "$HFROM" 'signaling reconnected, re-announcing presence' 30 \
+wait_log "$HOST_LOG" "$HFROM" 'signaling reconnected, re-announcing presence|network is back; connected to' 30 \
   || die "owner daemon never connected to the signaling server: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" 'L3 overlay .* on tunlion0' 60 || die "owner kernel L3 never ready: $(tail -20 "$HOST_LOG")"
 wait_log "$HOST_LOG" "$HFROM" "device names: .*${MESH}.*resolve on this host" 60 || die "owner names never registered: $(tail -30 "$HOST_LOG")"
@@ -238,7 +238,7 @@ HSH() { env HOME="$WORK" ssh "${SSHO[@]}" -o HostKeyAlias=peer "$@"; }
 # S2 first: a host listener on 22 (this runner's sshd, or one we start), so
 # every gate below runs with the port taken on the host.
 HOST22=""
-if ss -ltnH '( sport = :22 )' | grep -q .; then
+if output_has -q . ss -ltnH '( sport = :22 )'; then
   HOST22="the runner's own listener"
 else
   "$PYV" -c 'import socket,time
@@ -358,7 +358,7 @@ restart_peer() {
   local from=$(( $(wc -l < "$PEER_LOG") + 1 ))
   P up --dir "$PEER_DROP" >>"$PEER_LOG" 2>&1 </dev/null &
   PIDS+=($!)
-  wait_log "$PEER_LOG" "$from" 'L3 route to' 90 || die "peer never routed to the owner after a restart: $(tail -20 "$PEER_LOG")"
+  wait_log "$PEER_LOG" "$from" 'L3 peer owner' 90 || die "peer never routed to the owner after a restart: $(tail -20 "$PEER_LOG")"
 }
 for _ in $(seq "$COLD_N"); do
   restart_peer

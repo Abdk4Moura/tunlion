@@ -64,12 +64,14 @@ fn cli_spawns_only_through_the_platform_helper() {
 fn crate_spawns_set_create_no_window() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("crates");
     let Ok(rd) = std::fs::read_dir(&crates) else { return };
+    // Production code only, as the cli arm reads it: a test module is not a
+    // path the daemon reaches.
     let mut bad = Vec::new();
     for c in rd.flatten() {
         let mut files = Vec::new();
         rs_files(&c.path().join("src"), &mut files);
         for f in files {
-            let text = tunlion_source_scan::read_to_string(&f).unwrap();
+            let text = tunlion_source_scan::production(&tunlion_source_scan::read_to_string(&f).unwrap());
             if !spawn_lines(&text).is_empty() && !text.contains("CREATE_NO_WINDOW") {
                 bad.push(f.display().to_string());
             }
@@ -80,4 +82,14 @@ fn crate_spawns_set_create_no_window() {
         "these crate files spawn a process without CREATE_NO_WINDOW on Windows:\n  {}",
         bad.join("\n  ")
     );
+}
+
+/// The crate arm judges production code: a spawn in it is found, one inside
+/// a test module is not (the daemon never reaches it).
+#[test]
+fn the_crate_spawn_scan_reads_production_code() {
+    let prod = "fn run() {\n    let c = std::process::Command::new(\"x\");\n}\n";
+    assert_eq!(spawn_lines(&tunlion_source_scan::production(prod)).len(), 1);
+    let test_only = "fn run() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n        let c = std::process::Command::new(\"x\");\n    }\n}\n";
+    assert!(spawn_lines(&tunlion_source_scan::production(test_only)).is_empty());
 }
