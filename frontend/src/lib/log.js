@@ -11,7 +11,7 @@
 //   - localStorage.setItem('tunlionLog','debug')
 //   - window.__tunlionLog.setLevel('trace')   (live, from devtools)
 //
-// tel.js beacons lifecycle to /api/telemetry, only when the user opted in.
+// tel.js beacons lifecycle to /api/telemetry unless the user turned it off.
 // log.js is purely the console tier; the two are independent.
 
 const LEVELS = { error: 0, warn: 1, info: 2, debug: 3, trace: 4 }

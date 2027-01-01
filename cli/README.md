@@ -115,8 +115,8 @@ tunlion set stun +stun:stun.example.org:3478     # add a STUN server
 tunlion set stun -- -stun:stun.l.google.com:19302 # remove one
 tunlion set stun none                            # no STUN: the relay carries what has no direct path
 tunlion set stun --unset                         # back to the default list
-tunlion set telemetry on                         # send connection diagnostics (off by default)
-tunlion set telemetry off
+tunlion set telemetry off                        # stop sending connection diagnostics (on by default)
+tunlion set telemetry on
 ```
 
 ## CLI-specific transfer features
@@ -164,8 +164,8 @@ update`; and, when you name a mesh (`tunlion set mesh-name`), your system's
 DNS resolvers, plus Cloudflare (1.1.1.1) and Quad9 (9.9.9.9) if those drop
 the query, to check the name is not a real top-level domain. Connection
 diagnostics (timings and failure reasons, no names or contents) are sent to
-the signaling server only if you opt in (`tunlion set telemetry on`; setup
-asks, default no). [PRIVACY.md](../PRIVACY.md) says what the hosted
+the signaling server unless you turn them off (`tunlion set telemetry off`;
+setup asks, default yes). [PRIVACY.md](../PRIVACY.md) says what the hosted
 servers see and keep.
 
 ## Build from source

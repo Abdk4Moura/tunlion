@@ -187,3 +187,76 @@ fn the_persons_default_length_is_the_clis() {
     let cli = tunlion_source_scan::workspace_read("cli/src/pair_cmd.rs");
     assert!(cli.contains("OUTSIDER_PAIR_LIFETIME: u64 = crate::let_in::PERSON_PAIR_SECS"), "the CLI's default is let_in's");
 }
+
+/// Every shipped line that names the `telemetry` setting, and why it may.
+/// Whether connection diagnostics are on when never set is the settings
+/// registry's `default` (cli/src/settings.rs, read through `resolve`,
+/// `get_bool` and `default_on`): a line that reads the key to decide it
+/// again (`global_get("telemetry").map_or(false, ..)`) is not listed here.
+const TELEMETRY_READERS: &[(&str, &str, &str)] = &[
+    ("cli/src/settings.rs", "key: \"telemetry\",", "the registry entry, whose default decides"),
+    ("cli/src/settings.rs", "store: \"telemetry\",", "the registry entry"),
+    ("cli/src/settings.rs", "(\"telemetry\", if telemetry { \"on\" } else { \"off\" }),", "setup writes the answer it was given"),
+    ("cli/src/settings.rs", "let telemetry = if asked(\"telemetry\") {", "setup asks once"),
+    ("cli/src/settings.rs", "Some(yes_no_answer(&crate::prompt_line(TELEMETRY_PROMPT).unwrap_or_default(), default_on(\"telemetry\")))", "setup's default, the registry's"),
+    ("cli/src/settings.rs", "let [t, g] = privacy_values(telemetry.unwrap_or_else(|| default_on(\"telemetry\")), stun.unwrap_or(true));", "setup's default, the registry's"),
+    ("cli/src/diag.rs", "crate::settings::get_bool(\"telemetry\", None)", "the daemon's reader, through the registry"),
+    ("cli/src/set_menu.rs", "(\"This device\", &[\"name\", \"drop-dir\", \"auto-extract\", \"verbosity\", \"explicit-only\", \"lockdown\", \"telemetry\"]),", "the Settings group it is listed in"),
+    ("desktop/popover/src/window.rs", "ui.set_set_telemetry(v(\"telemetry\").is_some_and(|x| x.value == \"on\"));", "shows the value the CLI resolved"),
+    ("desktop/popover/ui/window.slint", "root.set-value(\"telemetry\", v ? \"on\" : \"off\", \"\", \"\");", "writes the owner's choice"),
+];
+
+/// The client lines that name the `telemetry` key and are not listed.
+fn unlisted_telemetry_readers(files: &[(String, String)]) -> Vec<String> {
+    let mut hits = vec![];
+    for (f, text) in files {
+        for (i, l) in text.lines().enumerate() {
+            let code = l.split("//").next().unwrap_or_default().trim();
+            if code.contains("\"telemetry\"") && !TELEMETRY_READERS.iter().any(|(file, line, _)| file == f && *line == code) {
+                hits.push(format!("{f}:{}: {code}", i + 1));
+            }
+        }
+    }
+    hits
+}
+
+/// The shipped Rust and Slint of every client.
+fn shipped_with_slint() -> Vec<(String, String)> {
+    let mut files = shipped(CLIENTS);
+    for (f, p) in tunlion_source_scan::workspace_files_with(&["desktop"], "slint") {
+        files.push((f, tunlion_source_scan::read(p)));
+    }
+    files
+}
+
+/// Connection diagnostics are on by default (owner decision 2027-01-01, like
+/// the Google STUN server), decided once: the registry entry's `default`.
+#[test]
+fn one_place_decides_diagnostics_are_on_by_default() {
+    let files = shipped_with_slint();
+    let hits = unlisted_telemetry_readers(&files);
+    assert!(hits.is_empty(), "the telemetry default is decided again outside the settings registry (or a new reader of the key): {hits:#?}");
+    for (file, line, why) in TELEMETRY_READERS {
+        let text = &files.iter().find(|(f, _)| f == file).unwrap_or_else(|| panic!("{file} ({why}) is not scanned")).1;
+        assert!(text.lines().any(|l| l.split("//").next().unwrap_or_default().trim() == *line), "{file} no longer has `{line}` ({why}): drop it from TELEMETRY_READERS");
+    }
+    // The registry entry says on: the line after `key: "telemetry",` that
+    // sets `default:` is `default: "on",`.
+    let settings = &files.iter().find(|(f, _)| f == "cli/src/settings.rs").unwrap().1;
+    let entry: Vec<&str> = settings.lines().skip_while(|l| l.trim() != "key: \"telemetry\",").take(8).map(str::trim).collect();
+    let default = entry.iter().find(|l| l.starts_with("default:")).unwrap_or_else(|| panic!("no default in {entry:?}"));
+    assert_eq!(*default, "default: \"on\",", "connection diagnostics are on by default");
+}
+
+/// The revert arm: a second default, in any client, is caught.
+#[test]
+fn a_second_telemetry_default_is_caught() {
+    for (f, copy) in [
+        ("cli/src/doctor.rs", "    let on = global_get(\"telemetry\").map_or(false, |v| v == \"on\");\n"),
+        ("desktop/popover/src/window.rs", "    ui.set_set_telemetry(v(\"telemetry\").map_or(false, |x| x.value == \"on\"));\n"),
+        ("crates/tunlion-core/src/phone_net.rs", "    let on = settings.get(\"telemetry\").unwrap_or(\"off\") == \"on\";\n"),
+    ] {
+        let hits = unlisted_telemetry_readers(&[(f.to_string(), format!("fn decide() {{\n{copy}}}\n"))]);
+        assert_eq!(hits.len(), 1, "{f}: {copy}");
+    }
+}

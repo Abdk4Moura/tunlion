@@ -11,10 +11,11 @@
 //       file", Save; the saved bytes hash to the sent file's sha256
 //   F2  browser to CLI: "Create a code" in the browser, `tunlion receive
 //       <code>`, a file picked on the peer row; the bytes on disk match
-//   T1  telemetry is off by default: S1, S2, F1 and F2 send no request to
-//       /api/telemetry, pagehide flushes included
-//   T2  the "Send connection diagnostics" toggle on Devices turns it on: a
-//       connect then sends events to /api/telemetry (the control for T1)
+//   T1  diagnostics are on by default (like the Google STUN server): S1, S2,
+//       F1 and F2 send events to /api/telemetry and the relay takes them in
+//   T2  the "Send connection diagnostics" toggle on Devices turns them off:
+//       a connect after that sends no request to /api/telemetry, pagehide
+//       flushes included (the control for T1)
 //   I1  /api/config advertises only TURN; every RTCPeerConnection the page
 //       built holds the browser's own STUN and that TURN, and S1/F1/F2
 //       connected under that config
@@ -314,14 +315,14 @@ async function typeLine(page, line) {
     await closeAll(ctx);
   }
 
-  // ---- T1: nothing went to /api/telemetry while it was off.
-  const offSent = telemetry.filter((t) => ['s1', 's2', 'f1', 'f2'].includes(t.tag));
+  // ---- T1: diagnostics went to /api/telemetry without being turned on.
+  const onSent = telemetry.filter((t) => ['s1', 's2', 'f1', 'f2'].includes(t.tag));
   // The relay prints one `TEL {"ev":"web:..."}` line per browser event it took
-  // in (backend/app.py telemetry); T2 is the control that this count moves.
+  // in (backend/app.py telemetry); T2 is the control that turns this off.
   const relayTel = () => (readOr(path.join(W, 'backend.log')).match(/"ev":"web:/g) || []).length;
-  const backendTel = relayTel();
-  record('T1 telemetry off by default: S1, S2, F1, F2 sent nothing to /api/telemetry',
-    offSent.length === 0 && backendTel === 0, `browser requests ${offSent.length}; relay took in ${backendTel} browser events`);
+  const backendTel = await waitFor(() => relayTel() > 0, 10000) ? relayTel() : 0;
+  record('T1 diagnostics on by default: S1, S2, F1, F2 sent events to /api/telemetry',
+    onSent.length > 0 && backendTel > 0, `browser requests ${onSent.length}; relay took in ${backendTel} browser events`);
 
   // ---- I1: the browser's own STUN, next to the TURN the relay advertised.
   {
@@ -338,25 +339,24 @@ async function typeLine(page, line) {
       `/api/config ${JSON.stringify(servedUrls)}; peer connections ${perTag}; first ${JSON.stringify(built[0] && urlsOf(built[0].cfg.iceServers))}; without both ${bad.length}`);
   }
 
-  // ---- T2: the toggle turns it on, and a connect then reports.
+  // ---- T2: the toggle turns it off, and a connect then sends nothing.
   {
     const host = await startCli('t2-add', ['add', '--allow', 'shell', '--expires', '10m']);
     const { ctx, page } = await openPage(browser, 't2');
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /^Devices/ }).click();
     const box = page.getByTestId('telemetry-checkbox');
     const wasOn = await box.isChecked();
-    await box.check();
+    await box.uncheck();
+    const offAt = Date.now();
     const stored = await page.evaluate(() => localStorage.getItem('tunlion.telemetry'));
     await page.screenshot({ path: path.join(OUT, 't2-toggle.png') });
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /^Home/ }).click();
-    await redeemAndAccept(page, host.code, 't2');
-    const sent = await waitFor(() => telemetry.some((t) => t.tag === 't2'), 30000);
-    const relayGot = await waitFor(() => relayTel() > 0, 10000);
-    const events = telemetry.filter((t) => t.tag === 't2').flatMap((t) => { try { return JSON.parse(t.body).map((e) => e.ev); } catch { return ['?']; } });
-    record('T2 the Devices toggle turns diagnostics on; a connect then sends events',
-      !wasOn && stored === '1' && !!sent && events.length > 0 && !!relayGot,
-      `default checked ${wasOn}; stored ${JSON.stringify(stored)}; requests ${telemetry.filter((t) => t.tag === 't2').length}; events ${JSON.stringify([...new Set(events)])}; relay took in ${relayTel()}`);
+    await redeemAndAccept(page, host.code, 't2'); // a failed connect ends the run
     await closeAll(ctx);
+    const after = telemetry.filter((t) => t.tag === 't2' && t.at > offAt);
+    record('T2 the Devices toggle turns diagnostics off; a connect then sends nothing',
+      wasOn && stored === '0' && after.length === 0,
+      `default checked ${wasOn}; stored ${JSON.stringify(stored)}; requests after off ${after.length}; before off ${telemetry.filter((t) => t.tag === 't2' && t.at <= offAt).length}`);
     host.kill();
     await host.done(15000);
   }

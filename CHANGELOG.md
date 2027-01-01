@@ -240,9 +240,10 @@ release build failed and nothing was published under it.
   that cannot be chosen is listed with the reason.
 
 ### Telemetry and STUN
-- Telemetry is opt-in and off by default, in the CLI and the browser app.
-  Connection diagnostics leave the machine only when `telemetry` is on; the
-  local diagnostics log is kept.
+- Connection diagnostics are on by default, in the CLI and the browser app,
+  the same way the Google STUN server is. They leave the machine only while
+  `telemetry` is on (`tunlion set telemetry off` turns them off); the local
+  diagnostics log is kept.
 - The STUN list is your setting (`stun`, default
   `stun:stun.l.google.com:19302`; `none` turns STUN off and keeps the
   relays). The server no longer hands out a STUN server, only relays.
