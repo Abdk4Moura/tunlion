@@ -41,9 +41,13 @@ pub struct Access {
     pub device: String,
     /// Made under a code pairing.
     pub by_pairing: bool,
-    /// The end "Extend 1 hour" gives it; None: Extend cannot move it (no
-    /// end, or it already ends with the code pairing it rests on).
+    /// The end "Extend 1 hour" gives it, as the engine will apply it; None:
+    /// Extend cannot move it (no end, or it already ends with the code
+    /// pairing or enrolment it rests on).
     pub extends_to: Option<u64>,
+    /// `grant --on` that makes the same grant again (its accounts, or its
+    /// service); None: this device, the default.
+    pub on: Option<String>,
 }
 
 /// `grants --json`. None when the CLI has no such command (main before
@@ -72,6 +76,7 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
                         device: d.to_ascii_lowercase(),
                         by_pairing: g["access"]["by"].as_str() == Some("pairing"),
                         extends_to: g["access"]["extends_to"].as_u64(),
+                        on: g["access"]["on"].as_str().map(str::to_string),
                     }),
                 })
             })
@@ -110,23 +115,29 @@ pub fn extend_args(grants: &[&Grant], device: &str) -> Vec<Vec<String>> {
     let mut steps = vec![];
     for g in grants {
         let Some(to) = g.access.as_ref().and_then(|a| a.extends_to) else { continue };
-        steps.push(grant_args(device, &g.verb, Some(to)));
+        steps.push(regrant_args(g, device, Some(to)));
         steps.push(revoke_args(&g.name));
     }
     steps
 }
 
-/// `grant DEVICE VERB --until WHEN --json`: WHEN is Unix seconds (an exact
-/// end, as Undo needs), or `never`.
-pub fn grant_args(device: &str, cap: &str, until: Option<u64>) -> Vec<String> {
-    vec![
-        "grant".into(),
-        device.into(),
-        verb(cap).into(),
-        "--until".into(),
-        until.map_or_else(|| "never".to_string(), |t| t.to_string()),
-        "--json".into(),
-    ]
+/// `grant DEVICE VERB [--on ON] --until WHEN --json`: WHEN is Unix seconds
+/// (an exact end, as Undo needs), or `never`; ON names the accounts or the
+/// service when the grant has them.
+pub fn grant_args(device: &str, cap: &str, until: Option<u64>, on: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = vec!["grant".into(), device.into(), verb(cap).into()];
+    if let Some(on) = on {
+        a.extend(["--on".into(), on.into()]);
+    }
+    a.extend(["--until".into(), until.map_or_else(|| "never".to_string(), |t| t.to_string()), "--json".into()]);
+    a
+}
+
+/// `grant` for the same grant `g` again to `device`, ending at `until`: its
+/// verb and `--on` exactly as the CLI said them, so a shell keeps its
+/// accounts and a connect its service.
+pub fn regrant_args(g: &Grant, device: &str, until: Option<u64>) -> Vec<String> {
+    grant_args(device, &g.verb, until, g.access.as_ref().and_then(|a| a.on.as_deref()))
 }
 
 /// `revoke NAME --json`.
@@ -214,6 +225,24 @@ mod tests {
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
     }
 
+    /// A shell as alice is granted again as alice, a connect to a service
+    /// again to that service: Extend and Undo pass the CLI's `--on`.
+    #[test]
+    fn a_regrant_keeps_accounts_and_service() {
+        let all = parse(&json!({"ok": true, "grants": [
+            {"name": "aa", "summary": "s", "counts": true, "verb": "shell", "until": 1800000000u64,
+             "access": {"device": SAM, "by": "grant", "ends_by": "this device", "extends_to": 1800003600u64, "on": "alice@me00"}},
+            {"name": "bb", "summary": "s", "counts": true, "verb": "connect", "until": null,
+             "access": {"device": SAM, "by": "grant", "ends_by": "this device", "extends_to": null, "on": "me00/web"}}
+        ]}))
+        .unwrap();
+        assert_eq!(extend_args(&of_device(&all, SAM), "sam"), [
+            vec!["grant", "sam", "shell", "--on", "alice@me00", "--until", "1800003600", "--json"].into_iter().map(String::from).collect::<Vec<_>>(),
+            revoke_args("aa"),
+        ]);
+        assert_eq!(regrant_args(&all[1], "sam", None), ["grant", "sam", "connect", "--on", "me00/web", "--until", "never", "--json"]);
+    }
+
     /// Extend runs only what the CLI said it can extend, to the end it said:
     /// a code pairing's grant that ends with the pairing is left out.
     #[test]
@@ -221,7 +250,7 @@ mod tests {
         let r = rows();
         assert_eq!(
             extend_args(&of_device(&r, SAM), "5a1c00000000000000aa"),
-            [grant_args("5a1c00000000000000aa", "folders", Some(1800003600)), revoke_args("ee55")]
+            [grant_args("5a1c00000000000000aa", "folders", Some(1800003600), None), revoke_args("ee55")]
         );
         assert!(extend_args(&[&r[0]], "sam").is_empty(), "the code pairing's grant cannot outlast it");
     }
@@ -244,9 +273,9 @@ mod tests {
     /// or `revoke D CAP`.
     #[test]
     fn no_old_cap_writing_argv() {
-        let g = grant_args("sam", "transfer", Some(1800000000));
+        let g = grant_args("sam", "transfer", Some(1800000000), None);
         assert_eq!(g, ["grant", "sam", "files", "--until", "1800000000", "--json"]);
-        assert_eq!(grant_args("sam", "shell", None)[4], "never");
+        assert_eq!(grant_args("sam", "shell", None, None)[4], "never");
         assert_eq!(revoke_args("aa11"), ["revoke", "aa11", "--json"]);
         for a in [g, revoke_args("aa11")] {
             assert!(!a.iter().any(|x| x == "--for" || x == "-y" || x == "transfer"), "{a:?}");

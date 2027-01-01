@@ -935,11 +935,10 @@ impl Core {
             // old one revoked by name (#1002's object commands; nothing
             // writes the capability store). A change that needs owner proof
             // is queued and said so: it has not happened.
-            Cmd::Extend { device, capability, window } => {
+            Cmd::Extend { device, key, capability, window } => {
                 use common::grants::{self as g, Outcome};
                 let t = Duration::from_secs(20);
-                // Its grants by its key, as `requests --json` names it.
-                let key = self.snap.requests.as_ref().and_then(|r| r.ending_soon.iter().find(|e| e.name == device)).and_then(|e| e.key.clone()).unwrap_or_default();
+                // Its grants by its key, as `requests --json` named it.
                 let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &key, &capability).cloned());
                 let run = |a: Vec<String>| {
                     let a: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -951,11 +950,12 @@ impl Core {
                         Outcome::Signed => run(steps[1].clone()),
                         other => other,
                     },
-                    Some(_) => Outcome::Refused("it ends with its code, and cannot be extended past it".into()),
+                    Some(_) => Outcome::Refused("it already ends with the code or enrolment it rests on".into()),
                     None => Outcome::Refused("no grant to extend here".into()),
                 };
                 log(&format!("extend {device} {capability} by {window}: {r:?}"));
-                let n = crate::notice::extend_result(&device, &capability, &r);
+                let to = old.as_ref().and_then(|o| o.access.as_ref()?.extends_to);
+                let n = crate::notice::extend_result(&device, &capability, &r, to);
                 if self.notifier.is_none() {
                     self.notifier = self.events.clone().and_then(crate::notifier::backend);
                 }
@@ -979,10 +979,10 @@ impl Core {
                 let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
                     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
                 match common::answer::extend_window(&req, fresh.as_ref(), common::now_secs()) {
-                    Some(window) => return self.run(Cmd::Extend { device: req.extend, capability: req.capability, window }),
+                    Some(window) => return self.run(Cmd::Extend { device: req.extend, key: req.key.unwrap_or_default(), capability: req.capability, window }),
                     None => {
                         log(&format!("popover extend {}: nothing of it ends soon now", req.extend));
-                        let n = crate::notice::extend_result(&req.extend, &req.capability, &common::grants::Outcome::Refused("nothing of it ends soon any more".into()));
+                        let n = crate::notice::extend_result(&req.extend, &req.capability, &common::grants::Outcome::Refused("nothing of it ends soon any more".into()), None);
                         if self.notifier.is_none() {
                             self.notifier = self.events.clone().and_then(crate::notifier::backend);
                         }

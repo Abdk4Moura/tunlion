@@ -1219,6 +1219,14 @@ impl<'a> Engine<'a> {
         self.grant_end_for(g, t, Some(s))
     }
 
+    /// When grant `g` on `t` ends for subject `s`, as every decision caps it
+    /// ([`Engine::grant_end_for`]: its own end, the subject's membership, the
+    /// introduction it rests on, the mesh). For a caller that must say an
+    /// end truthfully before it signs one (Extend).
+    pub fn effective_grant_end(&self, g: &Grant, t: &str, s: &str) -> Time {
+        self.grant_end(g, t, s)
+    }
+
     /// When grant `g` on `t` ends: its own end, capped by how long the
     /// subject `s` stays inside, by the introduction it was made under and,
     /// for a grant `t` did not sign, by the mesh. With no subject (a router

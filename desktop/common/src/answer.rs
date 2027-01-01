@@ -179,6 +179,10 @@ pub struct ExtendRequest {
     pub extend: String,
     /// Its capability that ends, in the CLI's names (`transfer`).
     pub capability: String,
+    /// The device's key (hex), as `requests --json` names it: how the tray
+    /// finds that end and its grants again, never by the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// The `--for` window that moves `req`'s end an hour past where it is,
@@ -188,7 +192,11 @@ pub fn extend_window(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
         return None;
     }
-    let e = fresh?.ending_soon.iter().find(|e| e.name == req.extend && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability))))?;
+    let same = |e: &crate::api_types::EndingSoon| match &req.key {
+        Some(k) => e.key.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(k)),
+        None => e.name == req.extend,
+    };
+    let e = fresh?.ending_soon.iter().find(|e| same(e) && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability))))?;
     let mins = e.ends.checked_sub(now)?.div_ceil(60);
     Some(format!("{}m", mins + 60))
 }
@@ -396,7 +404,7 @@ mod tests {
             "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60}]
         }))
         .unwrap();
-        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into() };
+        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into(), key: None };
         assert_eq!(extend_window(&r, Some(&fresh), 1000).as_deref(), Some("85m"));
         // An answer line is not an extend line, and the other way round.
         assert!(serde_json::from_str::<ExtendRequest>(&serde_json::to_string(&req(true, "1h")).unwrap()).is_err());
@@ -405,7 +413,16 @@ mod tests {
         assert_eq!(extend_window(&ExtendRequest { extend: "jane".into(), ..r.clone() }, Some(&fresh), 1000), None);
         assert_eq!(extend_window(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
         assert_eq!(extend_window(&r, None, 1000), None, "no read, nothing run");
-        assert_eq!(extend_window(&ExtendRequest { at: 3000, ..r }, Some(&fresh), 3000), None, "already ended");
+        assert_eq!(extend_window(&ExtendRequest { at: 3000, ..r.clone() }, Some(&fresh), 3000), None, "already ended");
+        // With a key, the end is found by the key alone: a row under the same
+        // name with another key is not it.
+        let keyed: RequestsReport = serde_json::from_value(serde_json::json!({
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "key": "bb22"}]
+        }))
+        .unwrap();
+        assert_eq!(extend_window(&ExtendRequest { key: Some("bb22".into()), ..r.clone() }, Some(&keyed), 1000).as_deref(), Some("85m"));
+        assert_eq!(extend_window(&ExtendRequest { key: Some("aa11".into()), ..r }, Some(&keyed), 1000), None, "same name, another device");
     }
 
     fn req(accept: bool, pick: &str) -> AnswerRequest {

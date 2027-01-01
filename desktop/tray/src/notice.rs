@@ -60,11 +60,17 @@ impl Notice {
 
 /// What the heads-up's Extend did, said in a notification (it used to
 /// reach only the log): it moved the end, or it changed nothing. Pure.
-pub fn extend_result(device: &str, cap: &str, r: &tunlion_desktop_common::grants::Outcome) -> Notice {
+/// `to`: the end the CLI said Extend gives (`grants --json`
+/// `access.extends_to`), which may be sooner than an hour on when what the
+/// access rests on ends first.
+pub fn extend_result(device: &str, cap: &str, r: &tunlion_desktop_common::grants::Outcome, to: Option<u64>) -> Notice {
     use tunlion_desktop_common::grants::{Outcome, QUEUED_LINE};
     let key = format!("extend-{device}-{cap}");
     match r {
-        Outcome::Signed => Notice::info(&key, format!("{device}'s {cap} extended by 1 hour"), "It now ends an hour later"),
+        Outcome::Signed => match to.and_then(crate::notifier::clock) {
+            Some(at) => Notice::info(&key, format!("{device}'s {cap} extended to {at}"), format!("It now ends at {at}.")),
+            None => Notice::info(&key, format!("{device}'s {cap} extended"), "tunlion grants shows its new end."),
+        },
         Outcome::Queued => Notice::info(&key, format!("Extending {device}'s {cap} waits for you"), QUEUED_LINE),
         Outcome::Refused(why) => Notice::info(&key, format!("Could not extend {device}'s {cap}"), why.clone()),
     }
