@@ -112,7 +112,7 @@ Native { & $Tl overlay-service install --owner-sid $sid --adapter $Adapter } | T
 $installed = $LASTEXITCODE -eq 0
 $svc = Get-CimInstance Win32_Service -Filter "Name='tunlion-overlay'"
 $null = Check 'service-installed-running-as-system' ($installed -and $svc.State -eq 'Running' -and $svc.StartName -eq 'LocalSystem') $svc
-$pf = Join-Path $env:ProgramFiles 'tunlion'
+$pf = Join-Path $env:ProgramFiles 'tunlion-overlay'
 $null = Check 'service-runs-from-program-files' ($svc.PathName -like "`"$pf\tunlion.exe`"*" -and (Test-Path "$pf\wintun.dll")) $svc.PathName
 if (-not $installed) { throw 'install failed' }
 

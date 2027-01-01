@@ -4,7 +4,7 @@
 //! (`attach`, `request`).
 
 use super::*;
-use crate::l3::tun::utun_helper::{one_line, parse, validate, Host, Refused, Request};
+use crate::l3::tun::helper::{one_line, parse, validate, Host, Refused, Request};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -19,8 +19,7 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
-use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// How long a connection may sit before `open`; after it the session is the
 /// daemon's for as long as the overlay is up.
@@ -30,6 +29,26 @@ const OPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Packets queued per direction before the sender waits.
 const PACKET_QUEUE: usize = 1024;
+/// Control lines queued per direction: a client that does not read its
+/// replies stalls only its own session.
+const CONTROL_QUEUE: usize = 64;
+/// Refusals a session writes to the log; later ones are only counted.
+const LOGGED_REFUSALS: u32 = 16;
+/// Bytes the service writes to its log in one run.
+const LOG_BUDGET: u64 = 4 << 20;
+
+/// One line to the service's log, within [`LOG_BUDGET`].
+fn note(msg: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = msg.len() as u64 + 1;
+    let before = LOGGED.fetch_add(n, Ordering::Relaxed);
+    if before + n <= LOG_BUDGET {
+        eprintln!("{msg}");
+    } else if before <= LOG_BUDGET {
+        eprintln!("the log budget is spent; later lines are dropped until the service restarts");
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -64,22 +83,79 @@ unsafe fn token_sid(tok: HANDLE) -> Option<String> {
     Some(out)
 }
 
-/// The account SID of process `pid`, from its token.
-fn process_sid(pid: u32) -> Option<String> {
+/// The owner SID of the object behind `handle` (a pipe), as `S-1-...`.
+fn pipe_owner_sid(handle: HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let rc = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 || owner.is_null() {
+            return None;
+        }
+        let mut s: *mut u16 = std::ptr::null_mut();
+        let out = (ConvertSidToStringSidW(owner, &mut s) != 0).then(|| from_wide(s));
+        if !s.is_null() {
+            LocalFree(s.cast());
+        }
+        LocalFree(sd);
+        out
+    }
+}
+
+/// The SID of the client of pipe `pipe`, read from its own token by
+/// impersonating it (identification level is enough) on this thread, then
+/// reverting. Call on a thread of its own (the blocking pool), after a read.
+fn impersonated_sid(pipe: HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::RevertToSelf;
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe) == 0 {
             return None;
         }
         let mut tok: HANDLE = std::ptr::null_mut();
-        let ok = OpenProcessToken(h, TOKEN_QUERY, &mut tok);
-        CloseHandle(h);
-        if ok == 0 {
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut tok);
+        if RevertToSelf() == 0 {
+            // Never go on running as the client.
+            std::process::abort();
+        }
+        if opened == 0 {
             return None;
         }
         let sid = token_sid(tok);
         CloseHandle(tok);
         sid
+    }
+}
+
+/// Is `sid` a user account (not a group, alias, well-known or computer
+/// account), as this machine resolves it?
+pub fn sid_is_user(sid: &str) -> bool {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{LookupAccountSidW, SidTypeUser, SID_NAME_USE};
+    let w = wide(sid);
+    unsafe {
+        let mut psid: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSidToSidW(w.as_ptr(), &mut psid) == 0 {
+            return false;
+        }
+        let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+        let (mut n, mut d) = (name.len() as u32, domain.len() as u32);
+        let mut kind: SID_NAME_USE = 0;
+        let ok = LookupAccountSidW(std::ptr::null(), psid, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind);
+        LocalFree(psid);
+        ok != 0 && kind == SidTypeUser
     }
 }
 
@@ -145,7 +221,7 @@ async fn put_frame<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, body: &[u8]) -> s
 /// large writes and flushed when nothing more is queued.
 async fn write_frames<W: AsyncWrite + Unpin>(
     w: W,
-    mut ctrl: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut ctrl: mpsc::Receiver<Vec<u8>>,
     mut pkts: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut w = tokio::io::BufWriter::with_capacity(256 * 1024, w);
@@ -210,21 +286,24 @@ pub async fn serve(opts: ServiceOptions, ready: impl FnOnce(), stop: impl std::f
     if !crate::l3::tun::windows::process_is_elevated() {
         bail!("the overlay service must run as SYSTEM");
     }
+    if !sid_is_user(&opts.owner) {
+        bail!("{} is not a user account on this machine; the overlay service serves one user", opts.owner);
+    }
     // Rules a service that did not get to clean up left (a crash, power loss).
     if let Err(e) = names(&opts.adapter, &[]) {
-        eprintln!("could not remove leftover device-name rules: {e}");
+        note(&format!("could not remove leftover device-name rules: {e}"));
     }
     let sa = security_attributes(&opts.owner)?;
     // First instance: nobody else may already own this pipe name.
     let mut server = pipe_instance(sa, true).with_context(|| format!("create {PIPE} (is another copy running?)"))?;
     ready();
-    eprintln!(
+    note(&format!(
         "overlay service: serving {} on {PIPE}, adapter {}, allowlist {:?}, exit nodes {}",
         opts.owner,
         opts.adapter,
         opts.allow,
         if opts.exits { "allowed" } else { "not allowed" }
-    );
+    ));
     let opts = Arc::new(opts);
     let slot = Arc::new(tokio::sync::Semaphore::new(1));
     let (end_tx, end_rx) = tokio::sync::watch::channel(false);
@@ -242,7 +321,7 @@ pub async fn serve(opts: ServiceOptions, ready: impl FnOnce(), stop: impl std::f
             Ok(()) => {
                 sessions.spawn(session(conn, opts.clone(), slot.clone(), end_rx.clone()));
             }
-            Err(e) => eprintln!("accept: {e}"),
+            Err(e) => note(&format!("accept: {e}")),
         }
     }
     let _ = end_tx.send(true);
@@ -250,31 +329,36 @@ pub async fn serve(opts: ServiceOptions, ready: impl FnOnce(), stop: impl std::f
     Ok(())
 }
 
-/// One connection's live adapter.
+/// One connection's live adapter. Dropping it ends the session on the
+/// machine: its names, then the adapter (Wintun deletes it with its
+/// addresses and routes), whatever ended the connection, an unwind
+/// included. Fail open: nothing of ours is left to capture traffic.
 struct Live {
     name: String,
     index: u32,
-    adapter: Arc<wintun::Adapter>,
     session: Arc<wintun::Session>,
+    /// Kept so the adapter outlives the session's shutdown below.
+    _adapter: Arc<wintun::Adapter>,
+    reader: Option<std::thread::JoinHandle<()>>,
     addrs: Vec<IpAddr>,
     routes: Vec<Prefix>,
     dns: bool,
 }
 
-impl Live {
-    /// The end of a session: its names, then the adapter (Wintun deletes it
-    /// with its addresses and routes). Fail open: nothing of ours is left to
-    /// capture the machine's traffic.
-    fn teardown(self) {
+impl Drop for Live {
+    fn drop(&mut self) {
         if self.dns {
             if let Err(e) = names(&self.name, &[]) {
-                eprintln!("could not remove the device-name rules of {}: {e}", self.name);
+                note(&format!("could not remove the device-name rules of {}: {e}", self.name));
             }
         }
+        // The reader's receive_blocking returns once the session shuts
+        // down; join it so no reference to the session outlives this.
         let _ = self.session.shutdown();
-        drop(self.session);
-        drop(self.adapter);
-        eprintln!("session ended: {} removed", self.name);
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        note(&format!("session ended: {} removed", self.name));
     }
 }
 
@@ -284,38 +368,47 @@ async fn session(
     slot: Arc<tokio::sync::Semaphore>,
     mut end: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut pid = 0u32;
-    let peer = (unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } != 0)
-        .then(|| process_sid(pid))
-        .flatten();
+    let raw = pipe.as_raw_handle() as usize;
     let (mut rd, mut wr) = tokio::io::split(pipe);
+    // One deadline for the whole time before `open`, however many frames.
+    let deadline = tokio::time::Instant::now() + OPEN_WITHIN;
+    // The client is identified from its token once it has written (a pipe
+    // client can be impersonated only after a read).
+    let Ok(Ok(first)) = tokio::time::timeout_at(deadline, read_frame(&mut rd)).await else { return };
+    // SAFETY of `raw`: the pipe's halves live in this task, which awaits.
+    let peer = tokio::task::spawn_blocking(move || impersonated_sid(raw as HANDLE)).await.ok().flatten();
     if !sid_allowed(peer.as_deref(), &opts.owner) {
-        eprintln!("refused a connection from pid {pid} ({peer:?})");
+        note(&format!("refused a connection from {}", peer.as_deref().unwrap_or("an unidentified client")));
         let _ = put_frame(&mut wr, FRAME_CONTROL, b"err not permitted").await;
         let _ = wr.flush().await;
         return;
     }
     let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, slot.acquire_owned()).await else {
-        eprintln!("refused a second session (pid {pid})");
+        note("refused a second session");
         let _ = put_frame(&mut wr, FRAME_CONTROL, b"err busy: another session holds the overlay service").await;
         return;
     };
-    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE);
     let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
     let writer = tokio::spawn(write_frames(wr, ctrl_rx, pkt_rx));
     let mut live: Option<Live> = None;
+    let mut refusals = 0u32;
+    let mut pending = Some(first);
     loop {
-        let frame = tokio::select! {
-            _ = end.changed() => break,
-            f = async {
-                if live.is_none() {
-                    tokio::time::timeout(OPEN_WITHIN, read_frame(&mut rd)).await.unwrap_or_else(|_| {
-                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no open"))
-                    })
-                } else {
-                    read_frame(&mut rd).await
-                }
-            } => f,
+        let frame = match pending.take() {
+            Some(f) => Ok(f),
+            None => tokio::select! {
+                _ = end.changed() => break,
+                f = async {
+                    if live.is_none() {
+                        tokio::time::timeout_at(deadline, read_frame(&mut rd)).await.unwrap_or_else(|_| {
+                            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no open"))
+                        })
+                    } else {
+                        read_frame(&mut rd).await
+                    }
+                } => f,
+            },
         };
         match frame {
             Ok((FRAME_CONTROL, body)) => {
@@ -327,20 +420,23 @@ async fn session(
                 let (back, reply) = tokio::task::spawn_blocking(move || {
                     let mut live = live;
                     let r = handle(&opts, &mut live, &line, &pkts);
-                    if let Err(e) = &r {
-                        eprintln!("refused {line:?}: {e}");
-                    }
-                    (live, r)
+                    (live, r.map_err(|e| (line, e)))
                 })
                 .await
-                .unwrap_or_else(|e| (None, Err(format!("request task: {e}"))));
+                .unwrap_or_else(|e| (None, Err((String::new(), format!("request task: {e}")))));
                 live = back;
                 let text = match reply {
                     Ok(Some(name)) => format!("ok {name}"),
                     Ok(None) => "ok".into(),
-                    Err(e) => format!("err {}", one_line(&e)),
+                    Err((line, e)) => {
+                        refusals += 1;
+                        if refusals <= LOGGED_REFUSALS {
+                            note(&format!("refused {line:?}: {e}"));
+                        }
+                        format!("err {}", one_line(&e))
+                    }
                 };
-                if ctrl_tx.send(text.into_bytes()).is_err() {
+                if ctrl_tx.send(text.into_bytes()).await.is_err() {
                     break;
                 }
             }
@@ -354,10 +450,16 @@ async fn session(
             Err(_) => break,
         }
     }
-    if let Some(l) = live {
-        let _ = tokio::task::spawn_blocking(move || l.teardown()).await;
+    if refusals > LOGGED_REFUSALS {
+        note(&format!("{} more refusals in that session", refusals - LOGGED_REFUSALS));
     }
+    // The writer first: the Wintun reader may be waiting on its queue.
     writer.abort();
+    let _ = writer.await;
+    drop(pkt_tx);
+    if let Some(l) = live {
+        let _ = tokio::task::spawn_blocking(move || drop(l)).await;
+    }
 }
 
 /// Validate and carry out one request for this connection. `Ok(Some(name))`:
@@ -396,6 +498,7 @@ fn handle(opts: &ServiceOptions, live: &mut Option<Live>, line: &str, pkts: &mps
         upstream,
     };
     validate(&req, live.is_some(), &host)?;
+    session_rule(&req, live.as_ref().map(|l| l.routes.as_slice()).unwrap_or_default())?;
     match req {
         Request::Open { addr, mtu } => {
             let (adapter, session) =
@@ -404,7 +507,7 @@ fn handle(opts: &ServiceOptions, live: &mut Option<Live>, line: &str, pkts: &mps
             // Wintun ring -> the pipe. Ends when the session shuts down or
             // the connection's writer is gone.
             let (rs, tx) = (session.clone(), pkts.clone());
-            std::thread::spawn(move || {
+            let reader = std::thread::spawn(move || {
                 while let Ok(p) = rs.receive_blocking() {
                     if tx.blocking_send(p.bytes().to_vec()).is_err() {
                         break;
@@ -414,8 +517,9 @@ fn handle(opts: &ServiceOptions, live: &mut Option<Live>, line: &str, pkts: &mps
             *live = Some(Live {
                 name: opts.adapter.clone(),
                 index,
-                adapter,
                 session,
+                _adapter: adapter,
+                reader: Some(reader),
                 addrs: vec![IpAddr::V6(addr)],
                 routes: Vec::new(),
                 dns: false,
@@ -430,9 +534,6 @@ fn handle(opts: &ServiceOptions, live: &mut Option<Live>, line: &str, pkts: &mps
         }
         Request::Route { add, net } => {
             let l = live.as_mut().expect("validated");
-            if !add && !l.routes.contains(&net) {
-                return Err(format!("{net} was not added by this connection"));
-            }
             if add {
                 crate::l3::tun::windows::netsh_route_add(&net.to_string(), &l.name).map_err(e)?;
                 // netsh reports an existing route as "already exists": own it
@@ -455,13 +556,20 @@ fn handle(opts: &ServiceOptions, live: &mut Option<Live>, line: &str, pkts: &mps
             l.dns = !labels.is_empty();
             Ok(None)
         }
+        // Refused by `session_rule` above.
         Request::Exit(_) => Err(EXIT_NOT_BUILT.into()),
     }
 }
 
 /// Apply (or, empty, withdraw) the NRPT rules for `domains` on `dev`.
+/// Remove the device-name rules the service set (uninstall runs this even
+/// when the service is not running).
+pub fn withdraw_names(dev: &str) -> Result<()> {
+    names(dev, &[])
+}
+
 fn names(dev: &str, domains: &[String]) -> Result<()> {
-    let out = crate::l3::command("powershell")
+    let out = crate::l3::tun::windows::powershell()
         .args(["-NoProfile", "-NonInteractive", "-Command", &crate::l3::nrpt_script(dev, domains)])
         .output()
         .context("exec powershell")?;
@@ -538,7 +646,7 @@ fn routing_table() -> Result<Vec<(Prefix, String)>> {
 
 /// One connection to the service, shared by the device and the requests.
 struct Conn {
-    ctrl: mpsc::UnboundedSender<Vec<u8>>,
+    ctrl: mpsc::Sender<Vec<u8>>,
     /// Replies owed, oldest first: the service answers in order.
     replies: Mutex<VecDeque<oneshot::Sender<String>>>,
 }
@@ -560,7 +668,10 @@ impl Conn {
         let (tx, rx) = oneshot::channel();
         let mut q = self.replies.lock().unwrap_or_else(|p| p.into_inner());
         q.push_back(tx);
-        self.ctrl.send(line.as_bytes().to_vec()).map_err(|_| anyhow!("the overlay service session ended"))?;
+        self.ctrl.try_send(line.as_bytes().to_vec()).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => anyhow!("{CONTROL_QUEUE} overlay service requests are already waiting"),
+            mpsc::error::TrySendError::Closed(_) => anyhow!("the overlay service session ended"),
+        })?;
         Ok(rx)
     }
 }
@@ -625,7 +736,7 @@ fn connect_blocking() -> Result<tokio::net::windows::named_pipe::NamedPipeClient
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .access_mode(0x0012_019b)
+        .access_mode(PIPE_OWNER_ACCESS)
         .custom_flags(FILE_FLAG_OVERLAPPED)
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(PIPE)
@@ -636,13 +747,13 @@ fn connect_blocking() -> Result<tokio::net::windows::named_pipe::NamedPipeClient
         ),
         Err(e) => bail!("the tunlion overlay service did not accept this account at {PIPE}: {e}"),
     };
-    let mut server_pid = 0u32;
-    if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut server_pid) } == 0 {
-        bail!("{PIPE}: who serves it: {}", std::io::Error::last_os_error());
-    }
-    let server = process_sid(server_pid);
-    if server.as_deref() != Some(SYSTEM_SID) {
-        bail!("{PIPE} is served by pid {server_pid} ({}), not the overlay service; refusing it", server.unwrap_or_else(|| "unknown account".into()));
+    // Only SYSTEM (or an administrator) can make SYSTEM the owner of a pipe:
+    // the service does (`pipe_sddl`), a program that took the name first
+    // cannot. A standard user may not open the service's process to ask
+    // who it runs as, but may read the pipe's owner (READ_CONTROL).
+    let owner = pipe_owner_sid(file.as_raw_handle());
+    if owner.as_deref() != Some(SYSTEM_SID) {
+        bail!("{PIPE} is owned by {}, not by SYSTEM as the overlay service's is; refusing it", owner.unwrap_or_else(|| "an unknown account".into()));
     }
     // SAFETY: an owned, overlapped pipe handle; tokio takes it over.
     Ok(unsafe { tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?)
@@ -655,7 +766,7 @@ pub fn attach(cidr: &str, mtu: u32) -> Result<(Attached, String)> {
     *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let pipe = connect_blocking()?;
     let (mut rd, wr) = tokio::io::split(pipe);
-    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
     let conn = Arc::new(Conn { ctrl: ctrl_tx, replies: Mutex::new(VecDeque::new()) });

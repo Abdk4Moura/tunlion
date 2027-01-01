@@ -11,8 +11,8 @@
 //! The user's daemon connects to [`PIPE`]. The pipe's DACL admits only that
 //! account's SID and SYSTEM, and the service checks the connecting process's
 //! token SID again. One session at a time. The protocol is the macOS
-//! helper's, word for word: the same [`utun_helper::parse`] and
-//! [`utun_helper::validate`] decide every request (`open`, `addr`,
+//! helper's, word for word: the same [`helper::parse`] and
+//! [`helper::validate`] decide every request (`open`, `addr`,
 //! `route add|del`, `dns set|clear`, `exit ...`), so both helpers enforce the
 //! same bounds: overlay addresses only, routes inside the overlay, private
 //! space or the install-time allowlist, no default routes, nothing that
@@ -40,8 +40,10 @@ pub const SERVICE: &str = "tunlion-overlay";
 pub const DISPLAY: &str = "tunlion overlay";
 /// Where the service listens.
 pub const PIPE: &str = r"\\.\pipe\tunlion-overlay";
-/// The folder under `%ProgramFiles%` the service runs from.
-pub const INSTALL_DIR: &str = "tunlion";
+/// The folder under `%ProgramFiles%` the service runs from. Its own: never
+/// `tunlion` (where `install.ps1 -AllUsers` and hand copies go), so
+/// installing and removing the service touches nothing else.
+pub const INSTALL_DIR: &str = "tunlion-overlay";
 /// The Windows account SID of LocalSystem, which the service runs as.
 pub const SYSTEM_SID: &str = "S-1-5-18";
 
@@ -54,6 +56,82 @@ pub const PROTOCOL: u32 = 1;
 /// Why an `exit` request is refused on Windows even when the installer
 /// allowed exit nodes: the service does not carry them out yet.
 pub const EXIT_NOT_BUILT: &str = "exit nodes through the Windows overlay service are not built yet";
+
+/// The one Windows payload manifest (`packaging/windows-payload.txt`):
+/// what every Windows package ships and the pins that check it. Compiled in,
+/// so the service checks exactly what the packages were checked against.
+pub const PAYLOAD: &str = include_str!("../../../../../packaging/windows-payload.txt");
+
+/// The manifest's entries of `kind`, each as its words after the kind. Pure.
+fn payload_entries<'a>(manifest: &'a str, kind: &str) -> Vec<Vec<&'a str>> {
+    manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some(kind)).then(|| w.collect())
+        })
+        .collect()
+}
+
+/// Wintun's name for this build's architecture.
+const WINTUN_ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else if cfg!(target_arch = "x86") {
+    "x86"
+} else {
+    "amd64"
+};
+
+/// The pinned SHA-256 of the wintun.dll tunlion ships for `arch`, from
+/// `manifest`. Pure.
+pub fn wintun_dll_pin_in<'a>(manifest: &'a str, arch: &str) -> Option<&'a str> {
+    payload_entries(manifest, "wintun-dll-sha256").into_iter().find(|w| w.first() == Some(&arch)).and_then(|w| w.get(1).copied())
+}
+
+/// This build's wintun.dll pin ([`PAYLOAD`]).
+pub fn wintun_dll_pin() -> &'static str {
+    wintun_dll_pin_in(PAYLOAD, WINTUN_ARCH).unwrap_or("")
+}
+
+/// The files the overlay service copies to its own folder. Pure.
+pub fn service_files() -> Vec<&'static str> {
+    payload_entries(PAYLOAD, "service").into_iter().filter_map(|w| w.first().copied()).collect()
+}
+
+/// Is `dll` the wintun.dll tunlion ships for this architecture
+/// ([`wintun_dll_pin`])? The service is installed and runs only with
+/// exactly this file: a hash pin names one file, which a publisher check
+/// (any DLL WireGuard LLC ever signed) does not. Pure.
+pub fn wintun_pinned(dll: &[u8]) -> bool {
+    let d = ring::digest::digest(&ring::digest::SHA256, dll);
+    let hex: String = d.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let pin = wintun_dll_pin();
+    pin.len() == 64 && hex == pin
+}
+
+/// The owner's access to the pipe: FILE_GENERIC_READ | FILE_GENERIC_WRITE
+/// without FILE_APPEND_DATA, which on a pipe is FILE_CREATE_PIPE_INSTANCE.
+/// The pipe's DACL grants it ([`pipe_sddl`]) and the client opens with
+/// exactly it.
+pub const PIPE_OWNER_ACCESS: u32 = 0x0012_019b;
+/// FILE_CREATE_PIPE_INSTANCE (= FILE_APPEND_DATA).
+pub const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
+
+/// What a session itself refuses after [`helper::validate`] passed:
+/// exit requests (not built on Windows) and removing a route this session
+/// did not add. Pure.
+pub fn session_rule(req: &super::helper::Request, owned_routes: &[Prefix]) -> Result<(), String> {
+    use super::helper::Request;
+    match req {
+        Request::Exit(_) => Err(EXIT_NOT_BUILT.into()),
+        Request::Route { add: false, net } if !owned_routes.contains(net) => {
+            Err(format!("{net} was not added by this connection"))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Frame kinds.
 pub const FRAME_CONTROL: u8 = b'C';
@@ -138,7 +216,7 @@ pub fn pipe_sddl(owner: &str) -> Result<String, String> {
     if !user_sid_ok(owner) {
         return Err(format!("{owner} is not a user account SID"));
     }
-    Ok(format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;0x12019b;;;{owner})"))
+    Ok(format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;{PIPE_OWNER_ACCESS:#x};;;{owner})"))
 }
 
 /// What the service is installed with (its command line after
@@ -183,7 +261,7 @@ pub fn parse_options(args: &[&str], owner_default: Option<&str>) -> Result<Servi
         match *flag {
             "--owner-sid" if user_sid_ok(v) => o.owner = v.to_string(),
             "--owner-sid" => return Err(format!("--owner-sid {v}: not a user account SID")),
-            "--allow-route" => o.allow.push(super::utun_helper::install_allow_route(v)?),
+            "--allow-route" => o.allow.push(super::helper::install_allow_route(v)?),
             "--adapter" if adapter_name_ok(v) => o.adapter = v.to_string(),
             "--adapter" => return Err(format!("--adapter {v}: 1 to 32 letters, digits, - or _")),
             "--protocol" => o.protocol = Some(v.parse().map_err(|_| "--protocol must be a number".to_string())?),
@@ -231,19 +309,14 @@ pub fn parse_image_path(cmd: &str) -> Option<(String, ServiceOptions)> {
 /// account with this protocol; else why `tunlion up --install` would
 /// replace it. Pure.
 pub fn image_note(cmd: Option<&str>, me: &str) -> Option<String> {
+    use super::helper::{protocol_note, refresh};
     let Some((_, o)) = cmd.and_then(parse_image_path) else {
-        return Some("the overlay service is not one this tunlion installs; refresh it: tunlion up --install".into());
+        return Some(refresh("the overlay service is not one this tunlion installs"));
     };
     if o.owner != me {
-        return Some("the overlay service serves another Windows account; install it for this one: tunlion up --install".into());
+        return Some(refresh("the overlay service serves another Windows account"));
     }
-    match o.protocol {
-        Some(p) if p == PROTOCOL => None,
-        Some(p) => Some(format!(
-            "the overlay service speaks protocol {p}, this tunlion needs {PROTOCOL}; refresh it: tunlion up --install"
-        )),
-        None => Some(format!("the overlay service predates protocol {PROTOCOL}; refresh it: tunlion up --install")),
-    }
+    protocol_note("the overlay service", o.protocol, PROTOCOL)
 }
 
 /// Does the installed service (its command line) serve account `me`? Pure.
@@ -254,7 +327,10 @@ pub fn serves(cmd: Option<&str>, me: &str) -> bool {
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
-pub use shell::{attach, attached, current_user_sid, installed_image_path, request, serve, serves_this_user, Attached};
+pub use shell::{
+    attach, attached, current_user_sid, installed_image_path, request, serve, serves_this_user, sid_is_user, withdraw_names,
+    Attached,
+};
 
 /// No Windows: no service.
 #[cfg(not(windows))]
@@ -342,12 +418,94 @@ mod tests {
     fn the_pipe_admits_system_and_the_owner_only() {
         let sddl = pipe_sddl(ANN).unwrap();
         assert_eq!(sddl, format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;0x12019b;;;{ANN})"));
-        // 0x12019b is FILE_GENERIC_READ | FILE_GENERIC_WRITE without
-        // FILE_APPEND_DATA, which on a pipe is FILE_CREATE_PIPE_INSTANCE.
-        assert_eq!(0x12019bu32 & 0x4, 0);
-        assert_eq!(0x120089u32 | 0x120116, 0x12019f);
+        // The ACE the DACL grants is the one access mask the client opens
+        // with, and that mask cannot create pipe instances.
+        let granted = sddl.rsplit("(A;;").next().unwrap().split(';').next().unwrap();
+        assert_eq!(u32::from_str_radix(granted.trim_start_matches("0x"), 16).unwrap(), PIPE_OWNER_ACCESS);
+        assert_eq!(PIPE_OWNER_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0, "the owner never creates pipe instances");
+        // It is read and write (FILE_GENERIC_READ 0x120089, FILE_WRITE_DATA 0x2).
+        assert_eq!(PIPE_OWNER_ACCESS & 0x120089, 0x120089);
+        assert_eq!(PIPE_OWNER_ACCESS & 0x2, 0x2);
         assert!(pipe_sddl("S-1-1-0").is_err(), "never Everyone");
         assert!(pipe_sddl("S-1-5-21-1-2)(A;;GA;;;WD").is_err(), "no SDDL injection");
+    }
+
+    /// Only the shipped wintun.dll passes; any other bytes, including an
+    /// empty file, do not. The pin and the service's files come from the
+    /// one payload manifest.
+    #[test]
+    fn only_the_shipped_wintun_dll_is_pinned() {
+        for arch in ["amd64", "arm64", "x86"] {
+            let pin = wintun_dll_pin_in(PAYLOAD, arch).unwrap_or_else(|| panic!("the manifest pins {arch}"));
+            assert!(pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{pin}");
+        }
+        assert_eq!(wintun_dll_pin().len(), 64);
+        assert!(!wintun_pinned(b""));
+        assert!(!wintun_pinned(b"MZ not wintun"));
+        // The check computes a lower-case hex SHA-256, as the manifest holds.
+        let d = ring::digest::digest(&ring::digest::SHA256, b"abc");
+        let hex: String = d.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let m = "# c\nwintun-dll-sha256 amd64 aa\nship tunlion.exe\nservice wintun.dll\n";
+        assert_eq!(wintun_dll_pin_in(m, "amd64"), Some("aa"));
+        assert_eq!(wintun_dll_pin_in(m, "arm64"), None);
+        assert_eq!(service_files(), ["tunlion.exe", "wintun.dll"]);
+    }
+
+    /// After validation the session refuses exit requests and removing a
+    /// route it did not add.
+    #[test]
+    fn a_session_refuses_exits_and_foreign_route_removal() {
+        use super::super::helper::parse;
+        let mine: Vec<Prefix> = vec!["10.20.0.0/16".parse().unwrap()];
+        for (line, ok) in [
+            ("route del 10.20.0.0/16", true),
+            ("route del 10.30.0.0/16", false),
+            ("route add 10.30.0.0/16", true),
+            ("exit on 4", false),
+            ("exit off", false),
+            ("exit pin 162.35.114.254/32", false),
+            ("dns clear", true),
+        ] {
+            let r = session_rule(&parse(line).unwrap(), &mine);
+            assert_eq!(r.is_ok(), ok, "{line}: {r:?}");
+        }
+        assert_eq!(session_rule(&parse("exit on 46").unwrap(), &mine), Err(EXIT_NOT_BUILT.to_string()));
+    }
+
+    /// The service names interfaces by index: a route on this session's
+    /// adapter (its index) is its own, the same route on another index is
+    /// another interface's and is refused.
+    #[test]
+    fn overlap_is_judged_by_interface_index() {
+        use super::super::helper::{parse, validate, Host};
+        use std::net::IpAddr;
+        let me6: IpAddr = "fdf1:1af7:c30d:1:2:3:4:5".parse().unwrap();
+        let own = vec![me6];
+        let routes: Vec<(Prefix, String)> = vec![("10.20.0.0/16".parse().unwrap(), "17".into()), ("10.40.0.0/16".parse().unwrap(), "9".into())];
+        let host = |own_if: &'static str| Host {
+            addrs: &own,
+            subnets: &[],
+            routes: &routes,
+            own: &own,
+            own_pins: &[],
+            own_if: Some(own_if),
+            allow: &[],
+            allow_exit: false,
+            resolver_domains: &[],
+            upstream: [crate::l3::dns::Upstream::Absent; 2],
+        };
+        let req = parse("route add 10.20.0.0/16").unwrap();
+        assert_eq!(validate(&req, true, &host("17")), Ok(()), "its own adapter's route");
+        assert!(validate(&req, true, &host("23")).is_err(), "another interface's route");
+        let other = parse("route add 10.40.0.0/16").unwrap();
+        assert!(validate(&other, true, &host("17")).unwrap_err().contains("via 9"));
+        // A route the default gateway covers today is not "another
+        // interface's": the owner may route a private range over the mesh
+        // (as on macOS and Linux).
+        let def: Vec<(Prefix, String)> = vec![("0.0.0.0/0".parse().unwrap(), "9".into())];
+        let h = Host { routes: &def, ..host("17") };
+        assert_eq!(validate(&parse("route add 10.50.0.0/16").unwrap(), true, &h), Ok(()));
     }
 
     #[test]
@@ -399,7 +557,7 @@ mod tests {
     /// validator: table of what a same-account client may and may not ask.
     #[test]
     fn the_service_validates_every_request_as_the_macos_helper_does() {
-        use super::super::utun_helper::{parse, validate, Host};
+        use super::super::helper::{parse, validate, Host};
         use std::net::IpAddr;
         let me6: IpAddr = "fdf1:1af7:c30d:1:2:3:4:5".parse().unwrap();
         let own = vec![me6];
@@ -454,7 +612,7 @@ mod tests {
         // Exit requests pass validation only with --allow-exit; the service
         // then refuses them itself (EXIT_NOT_BUILT).
         assert_eq!(check("exit on 46", true, true), Ok(()));
-        assert!(check("exit on 46", true, false).unwrap_err().contains("not allowed when the network helper was installed"));
+        assert!(check("exit on 46", true, false).unwrap_err().contains(&format!("not allowed when {} was installed", super::super::helper::HELPER_NAME)));
         // Any line at all: never a panic, and only the grammar's forms pass.
         let mut seed = 0x9e3779b97f4a7c15u64;
         let alphabet = b"opendradsutexic 0123456789abcdef.:/-_\"";

@@ -985,7 +985,7 @@ fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
 /// the NRPT namespaces that are not ours.
 #[cfg(windows)]
 fn windows_resolv(dev: &str) -> (Vec<IpAddr>, Vec<String>) {
-    let out = super::command("powershell")
+    let out = super::tun::windows::powershell()
         .args(["-NoProfile", "-NonInteractive", "-Command", &windows_resolver_script(dev)])
         .output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
@@ -1067,7 +1067,7 @@ async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<boo
     {
         let dev = dev.to_string();
         let out = tokio::task::spawn_blocking(move || {
-            super::command("powershell")
+            super::tun::windows::powershell()
                 .args(["-NoProfile", "-NonInteractive", "-Command", &windows_registration_script(&dev)])
                 .output()
         })
@@ -1322,8 +1322,8 @@ async fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
         Err(e) if d.len() == 2 => match super::tun::set_mesh_dns_async(&d[..1]).await {
             Ok(()) => {
                 let permanent = e
-                    .downcast_ref::<super::tun::utun_helper::Refused>()
-                    .is_some_and(super::tun::utun_helper::Refused::unknown_request);
+                    .downcast_ref::<super::tun::helper::Refused>()
+                    .is_some_and(super::tun::helper::Refused::unknown_request);
                 Ok(Applied { domains: domains[..1].to_vec(), refused: Some((domains[1].clone(), format!("{e:#}"), permanent)) })
             }
             Err(_) => Err(format!("{e:#}")),
@@ -1360,7 +1360,7 @@ fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
         let line = if domains.is_empty() { "dns clear".to_string() } else { format!("dns set {}", domains.join(" ")) };
         return super::tun::overlay_svc::request(&line).map(|()| Applied::all(domains)).map_err(|e| format!("{e:#}"));
     }
-    let out = super::command("powershell")
+    let out = super::tun::windows::powershell()
         .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
         .map_err(|e| format!("powershell: {e}"))?;

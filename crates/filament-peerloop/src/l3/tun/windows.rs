@@ -132,7 +132,9 @@ pub(crate) fn wintun_adapter(
     mtu: u32,
     take_existing: bool,
 ) -> Result<(Arc<wintun::Adapter>, Arc<wintun::Session>)> {
-    let wintun = load_wintun()?;
+    // The service (which never takes an existing adapter) loads only the
+    // pinned DLL.
+    let wintun = load_wintun(!take_existing)?;
     // Wintun 0.5 does not surface GetLastError: every adapter/session
     // failure is "Failed to create adapter" / "WintunStartSession failed".
     // The token state is therefore the only reliable separator between the
@@ -274,7 +276,7 @@ impl Drop for KernelTun {
 /// so honoring CWD/PATH would be a classic DLL-planting privilege-escalation
 /// vector - an attacker drops a malicious `wintun.dll` and gets code execution as
 /// Administrator. Refuse to run instead.
-pub(crate) fn load_wintun() -> Result<wintun::Wintun> {
+pub(crate) fn load_wintun(pinned: bool) -> Result<wintun::Wintun> {
     let exe = std::env::current_exe().context("resolve current exe")?;
     let beside = exe.parent().context("exe directory")?.join("wintun.dll");
     let system32 = {
@@ -290,6 +292,14 @@ pub(crate) fn load_wintun() -> Result<wintun::Wintun> {
             "{WINTUN_DLL_ABSENT}; refusing to search CWD/PATH (DLL-hijack guard)"
         );
     };
+    // The overlay service runs only the wintun.dll tunlion ships, byte for
+    // byte (`overlay_svc::wintun_pinned`).
+    if pinned {
+        let bytes = std::fs::read(&dll).with_context(|| format!("read {}", dll.display()))?;
+        if !super::overlay_svc::wintun_pinned(&bytes) {
+            bail!("{} is not the wintun.dll released with tunlion (SHA-256 differs); refusing to load it", dll.display());
+        }
+    }
     unsafe { wintun::load_from_path(&dll) }.map_err(|e| anyhow::anyhow!("load {}: {e}", dll.display()))
 }
 
@@ -333,8 +343,8 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
 /// The netsh half of [`add_route`], also the overlay service's.
 pub(crate) fn netsh_route_add(cidr: &str, dev: &str) -> Result<()> {
     let proto = if cidr.contains(':') { "ipv6" } else { "ipv4" };
-    let out = crate::l3::command("netsh")
-        .args(["interface", proto, "add", "route", cidr, &format!("interface={dev}")])
+    let out = netsh_command()
+        .args(["interface", proto, "add", "route", cidr, &format!("interface={dev}"), "store=active"])
         .output()
         .context("exec netsh")?;
     if !out.status.success() {
@@ -366,7 +376,7 @@ pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
 /// The netsh half of [`del_route`], also the overlay service's.
 pub(crate) fn netsh_route_del(cidr: &str, dev: &str) -> Result<()> {
     let proto = if cidr.contains(':') { "ipv6" } else { "ipv4" };
-    let out = crate::l3::command("netsh")
+    let out = netsh_command()
         .args(["interface", proto, "delete", "route", cidr, &format!("interface={dev}")])
         .output()
         .context("exec netsh delete route")?;
@@ -445,7 +455,7 @@ fn verify_listed(proto: &str, dev: &str, addr: &str) -> Result<()> {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let out = crate::l3::command("netsh")
+        let out = netsh_command()
             // Positional name: ipv4 takes `name=` and ipv6 `interface=`, but
             // both accept the bare adapter name.
             .args(["interface", proto, "show", "addresses", dev])
@@ -547,8 +557,31 @@ pub fn kernel_rights() -> super::KernelRights {
     }
 }
 
+/// The System32 folder, from the system (never PATH or the environment):
+/// every program the overlay service or an elevated daemon runs comes from
+/// here, so a planted `netsh.exe` or `powershell.exe` on PATH is never run.
+pub(crate) fn system_dir() -> std::path::PathBuf {
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".to_string() };
+    std::path::PathBuf::from(dir)
+}
+
+/// `netsh`, by its absolute System32 path.
+pub(crate) fn netsh_command() -> std::process::Command {
+    crate::l3::command(system_dir().join("netsh.exe"))
+}
+
+/// Windows PowerShell, by its absolute System32 path.
+pub(crate) fn powershell() -> std::process::Command {
+    crate::l3::command(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"))
+}
+
 fn netsh(args: &[&str]) -> Result<()> {
-    let out = crate::l3::command("netsh").args(args).output().context("exec netsh")?;
+    let out = netsh_command().args(args).output().context("exec netsh")?;
     if !out.status.success() {
         let msg = format!(
             "{}{}",

@@ -295,6 +295,9 @@ mod macos;
 // The macOS network helper's protocol and policy. Pure parts compile (and are
 // tested) everywhere; the socket and utun shell is macOS-only.
 pub mod utun_helper;
+// The protocol, policy and staleness wording both privileged helpers share
+// (the macOS network helper above, the Windows overlay service below).
+pub mod helper;
 #[cfg(unix)]
 pub mod label_record;
 #[cfg(target_os = "macos")]

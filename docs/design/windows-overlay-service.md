@@ -30,7 +30,7 @@ The macOS network helper's split, on Windows.
 | | macOS network helper | Windows overlay service |
 |---|---|---|
 | runs as | root, launchd LaunchDaemon | LocalSystem, SCM service `tunlion-overlay` |
-| binary | root-owned copy in /Library/PrivilegedHelperTools | own copy of tunlion.exe and wintun.dll in `%ProgramFiles%\tunlion` (administrators-only) |
+| binary | root-owned copy in /Library/PrivilegedHelperTools | own copy of tunlion.exe and wintun.dll in `%ProgramFiles%\tunlion-overlay` (administrators-only) |
 | installed by | `sudo tunlion utun-helper install` (`up --install` offers it) | `tunlion overlay-service install`, one UAC approval (`up --install` and the desktop installer offer it) |
 | serves | one uid, recorded in the plist | one account SID, recorded in the service's command line |
 | endpoint | Unix socket, mode 0600, owned by that uid; peer uid checked | named pipe `\\.\pipe\tunlion-overlay`, DACL SYSTEM + that SID; client token SID checked |
@@ -68,13 +68,36 @@ The macOS network helper's split, on Windows.
    `overlay-service install --owner-sid <that SID> ...`: the UAC prompt.
    The SID is passed, not re-read, because an over-the-shoulder approval
    runs the elevated copy as the administrator's account.
-3. The elevated copy stops an existing service, copies tunlion.exe and
-   wintun.dll to `%ProgramFiles%\tunlion` (from the shell's known folder,
-   not the environment; a link there is refused), creates or reconfigures
+3. The elevated copy's first act is to hold its own tunlion.exe and the
+   wintun.dll beside it with read-only sharing (nobody can write, rename or
+   delete them while held) and read both through those handles. The held
+   tunlion.exe must be the file the process runs from (its NT path equals
+   the image's mapped-file name, which follows a rename), and wintun.dll
+   must hash to its pin in `packaging/windows-payload.txt` (the one Windows
+   payload manifest, compiled in), the DLL tunlion ships
+   (WireGuard LLC's Wintun 0.14.1). Neither is reopened by path. Then it
+   stops an existing service and writes those bytes to `%ProgramFiles%\tunlion-overlay` (from the shell's known folder,
+   not the environment; a link there is refused; a folder only the service
+   uses, so `install.ps1 -AllUsers` and hand copies in `%ProgramFiles%\tunlion`
+   are never touched, and uninstall removes only its own files), creates or reconfigures
    the service (automatic start, LocalSystem, restart on failure), starts it
    and waits for RUNNING, which the service reports only once its pipe
    exists.
-4. The service's stderr goes to `%ProgramFiles%\tunlion\overlay-service.log`.
+4. The service's stderr goes to `%ProgramFiles%\tunlion-overlay\overlay-service.log`.
+
+The elevated process loads nothing from the folder it runs from: its
+static imports resolve from System32 only (`/DEPENDENTLOADFLAG:0x800`,
+`cli/build.rs`), and `overlay-service` sets `SetDefaultDllDirectories
+(LOAD_LIBRARY_SEARCH_SYSTEM32)` before anything else. The service loads
+wintun.dll by absolute path and checks its hash first. Every program it
+runs (`netsh`, `powershell`) is named by its System32 path
+(`GetSystemDirectoryW`), never found through PATH.
+
+An install that is not given `--owner-sid` (the desktop installer) never
+moves a service that serves another account; only `up --install`, after
+saying so, does. Uninstall removes only a service that serves this account
+(as Administrator, any), and removes the device-name rules even when the
+service was not running.
 
 An update of tunlion does not touch the service. `up --install` and the
 desktop installer's `/UPDATE` run `overlay-service install`, which does
@@ -116,10 +139,12 @@ the user's overlay traffic.
 - Who can open the pipe: the DACL (`overlay_svc::pipe_sddl`) grants SYSTEM
   full access and the installing account read/write without
   `FILE_CREATE_PIPE_INSTANCE`; nobody else, not Administrators, not other
-  users, not network clients (`reject_remote_clients`). The service then
-  reads the connecting process's token SID (`GetNamedPipeClientProcessId`,
-  `OpenProcessToken`) and refuses any other account
-  (`overlay_svc::sid_allowed`). A different user cannot connect.
+  users, not network clients (`reject_remote_clients`). After the client's
+  first frame the service impersonates it (`ImpersonateNamedPipeClient`,
+  identification level), reads the SID from the thread token, reverts, and
+  refuses any other account (`overlay_svc::sid_allowed`). The owner must be
+  a user account (`LookupAccountSid` says `SidTypeUser`) at install and at
+  every start. A different user cannot connect.
 - A malicious program running as the same user can connect, as on macOS
   (any process of that uid can use the helper). It can ask for at most what
   the installer allowed: one adapter with an overlay address, routes inside
@@ -134,12 +159,16 @@ the user's overlay traffic.
   the daemon's memory and keys, so the service gives it nothing new beyond
   the overlay routes the owner allowed.
 - One session at a time: a second connection waits 2 s for the first to
-  end, then is refused. A connection that has not sent `open` within 10 s
-  is closed.
+  end, then is refused. A connection has one 10 s deadline, from connect, to
+  open; whatever it sends before does not extend it. Control replies queue
+  at most 64 deep (a client that does not read stalls only itself), and
+  the log takes at most 16 refusals per session and 4 MB per run.
 - Pipe squatting: the service creates the first instance with
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it fails to start if anything else
-  holds the name. The client checks the server process is SYSTEM
-  (`GetNamedPipeServerProcessId`) before sending anything and connects with
+  holds the name. Before sending anything the client checks the pipe's
+  owner is SYSTEM (`GetSecurityInfo`; the service sets `O:SY`, which no
+  standard user can; a standard user may not open the SYSTEM process to ask
+  who runs it, measured on a runner) and connects with
   identification-level impersonation only.
 - The service never reads tunlion's config, keys, settings or the
   environment beyond what Windows gives a service: `main.rs` routes
@@ -152,11 +181,36 @@ the user's overlay traffic.
   outright loses the adapter with its process; its NRPT rules are removed
   when the SCM restarts it. Nothing of ours is left to capture traffic.
 - The install step: the elevated copy is the tunlion.exe in the user's
-  folder, which a same-user program could have replaced before the approval.
-  This is inherent to installing a per-user program's privileged part (the
-  macOS helper's `sudo` has the same shape); the UAC prompt names the
-  binary and its signature. After install, nothing in the user's folder runs
-  elevated.
+  folder, which a same-user program could have replaced before the approval
+  (it is held and checked only once the elevated process runs). This is
+  inherent to installing a per-user program's privileged part (the macOS
+  helper's `sudo` has the same shape); the UAC prompt names the binary and
+  its signature. Until tunlion.exe is Authenticode-signed, the prompt shows
+  an unknown publisher, so EVERY approval (the first install and each
+  update that changes tunlion.exe) is a moment a same-user program could
+  have swapped the binary the administrator approves. wintun.dll is not:
+  only the pinned bytes are ever installed or loaded. After install,
+  nothing in the user's folder runs elevated.
+- Machine-wide overlay (decided, disclosed): the adapter, its routes and
+  the NRPT rules are the machine's, so other local accounts' programs reach
+  the mesh as the owner's device while the session is up. This is the
+  macOS helper's and the Linux service's behaviour too, and `plan()` says
+  so before the approval. Per-account filtering is feasible with WFP
+  (block at `ALE_AUTH_CONNECT_V4/V6` and `ALE_AUTH_RECV_ACCEPT_V4/V6` on the
+  adapter's LUID unless `FWPM_CONDITION_ALE_USER_ID` matches a descriptor
+  admitting the owner and SYSTEM), and it is not in this release: it would
+  make Windows the only platform with the restriction (the rule belongs to
+  all three, decided once), its filters need their own failure tests (a
+  dynamic WFP session dies with the service, but ICMP and forwarded
+  packets sit at other layers), and no Windows machine was available to
+  prove it in this change.
+- Private ranges over the default route (decided): `validate` counts
+  another interface's routes, addresses and subnets as taken, but not the
+  default route. So the owner may route a private range that is reached
+  through the default gateway today (say a corporate 10/8) over the mesh;
+  that is what subnet routes are for, it is the same on macOS, and `plan()`
+  says so. A range on another interface (a LAN subnet, another VPN's
+  route) stays refused.
 
 ### Tests
 
@@ -180,7 +234,7 @@ box's own tunlion held `tunlion0`):
 
 - `overlay-service install --owner-sid <standard user> --adapter tlsvc0`
   as Administrator: the service ran as LocalSystem from
-  `C:\Program Files\tunlion\tunlion.exe` with wintun.dll beside it, and
+  `C:\Program Files\tunlion\tunlion.exe` (the folder before it became `tunlion-overlay`) with wintun.dll beside it, and
   logged `serving <sid> on \\.\pipe\tunlion-overlay, adapter tlsvc0`.
 - The pipe refused the Administrator account (not the owner).
 - The standard user (not in Administrators, batch logon) ran `setup` and
@@ -201,3 +255,5 @@ box's own tunlion held `tunlion0`):
 - A tray menu item to install the service later; `tunlion up --install`
   does it.
 - A throughput measurement of the pipe data path.
+- WFP per-account filtering (see the threat model).
+- Authenticode signing of tunlion.exe.

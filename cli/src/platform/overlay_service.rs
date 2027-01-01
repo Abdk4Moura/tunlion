@@ -4,7 +4,7 @@
 //! as the macOS network helper (`network_helper_offer` / `_remove` / `_note`).
 //!
 //! The service (`filament_peerloop::l3::tun::overlay_svc`) is this same
-//! binary, copied with the wintun.dll beside it to `%ProgramFiles%\tunlion`
+//! binary, copied with the wintun.dll beside it to `%ProgramFiles%\tunlion-overlay`
 //! (administrators-only) and run by the SCM as LocalSystem:
 //! `"...\tunlion.exe" overlay-service serve --owner-sid <sid> --protocol <n>
 //! --adapter <name> [--allow-route <prefix>]... [--allow-exit]`. `main.rs`
@@ -32,6 +32,13 @@ const ERROR_CANCELLED: i32 = 1223;
 
 /// `tunlion overlay-service serve|install [options] | uninstall`.
 pub(crate) fn main(args: &[String]) -> ExitCode {
+    // Whatever this process loads by name from here on comes from System32,
+    // never from the folder it runs from (a per-user folder for `install`).
+    // Its static imports are System32-only too (/DEPENDENTLOADFLAG, build.rs).
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let r = match args.as_slice() {
         ["serve", rest @ ..] => svc::parse_options(rest, None).map_err(anyhow::Error::msg).and_then(scm::run),
@@ -127,31 +134,116 @@ fn elevated(args: &[String]) -> Result<()> {
 /// `overlay-service install`: as a standard user, ask for the approval and
 /// install for this account; as Administrator, install.
 fn install(rest: &[&str]) -> Result<()> {
+    if crate::platform::process_is_elevated() {
+        // First: hold this binary and the wintun.dll beside it where no
+        // other program can change them, and read them ([`Sources`]).
+        let src = Sources::hold_blocking()?;
+        let o = svc::parse_options(rest, svc::current_user_sid().as_deref()).map_err(anyhow::Error::msg)?;
+        if !svc::sid_is_user(&o.owner) {
+            bail!("{} is not a user account on this machine", o.owner);
+        }
+        return install_elevated_blocking(&o, &src);
+    }
     let me = svc::current_user_sid();
     let o = svc::parse_options(rest, me.as_deref()).map_err(anyhow::Error::msg)?;
-    if !crate::platform::process_is_elevated() {
-        // Nothing to approve when this build already serves this account
-        // (the desktop installer runs this on every update).
-        if me.as_deref() == Some(o.owner.as_str()) && current(&o.owner, svc::installed_image_path().as_deref()) {
-            crate::render::line("overlay service: installed, this build (nothing to do)");
-            return Ok(());
-        }
-        let mut args = svc::service_args(&o);
-        args[1] = "install".into();
-        return elevated(&args[1..].to_vec());
+    let image = svc::installed_image_path();
+    // Nothing to approve when this build already serves this account
+    // (the desktop installer runs this on every update).
+    if me.as_deref() == Some(o.owner.as_str()) && current(&o.owner, image.as_deref()) {
+        crate::render::line("overlay service: installed, this build (nothing to do)");
+        return Ok(());
     }
-    install_elevated_blocking(&o)
+    // Never move another account's service here unless asked by name
+    // (`up --install` names this account after saying so).
+    if let Some((_, installed)) = image.as_deref().and_then(svc::parse_image_path) {
+        if installed.owner != o.owner && !rest.contains(&"--owner-sid") {
+            bail!(
+                "the overlay service serves another Windows account ({}); it was left as it is. `tunlion up --install` as this account offers to move it here",
+                installed.owner
+            );
+        }
+    }
+    let mut args = svc::service_args(&o);
+    args[1] = "install".into();
+    elevated(&args[1..].to_vec())
 }
 
-/// Administrator: copy this binary and its wintun.dll to Program Files,
-/// register the service for `o`, start it and see it serve.
-fn install_elevated_blocking(o: &ServiceOptions) -> Result<()> {
-    let exe = std::env::current_exe().context("resolve this binary")?;
-    let src_dir = exe.parent().context("this binary's folder")?.to_path_buf();
-    let dll = src_dir.join("wintun.dll");
-    if !dll.exists() {
-        bail!("{} is missing: the service needs WireGuard's signed wintun.dll beside tunlion.exe", dll.display());
+/// What the elevated install copies, read while held: this binary (checked
+/// to be the very file this process runs from) and the wintun.dll beside it
+/// (checked against [`svc::wintun_dll_pin`], from the payload manifest). Both are opened with read-only
+/// sharing, so while they are held nobody can write, rename or delete them,
+/// and they are read through those handles only: never reopened by path.
+struct Sources {
+    exe: Vec<u8>,
+    dll: Vec<u8>,
+}
+
+impl Sources {
+    fn hold_blocking() -> Result<Sources> {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let open = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(p)
+                .with_context(|| format!("hold {} (is another program writing it?)", p.display()))
+        };
+        let exe_path = std::env::current_exe().context("resolve this binary")?;
+        let mut exe = open(&exe_path)?;
+        let (held, running) = (nt_path_of_handle(&exe)?, nt_path_of_image()?);
+        if !held.eq_ignore_ascii_case(&running) {
+            bail!("{} is not the file this process runs from ({running}); it was replaced, so nothing is installed", exe_path.display());
+        }
+        let dll_path = exe_path.parent().context("this binary's folder")?.join("wintun.dll");
+        let mut dll = open(&dll_path)?;
+        let (mut exe_bytes, mut dll_bytes) = (Vec::new(), Vec::new());
+        exe.read_to_end(&mut exe_bytes)?;
+        dll.read_to_end(&mut dll_bytes)?;
+        if !svc::wintun_pinned(&dll_bytes) {
+            bail!(
+                "{} is not the wintun.dll released with tunlion (SHA-256 {}); nothing is installed",
+                dll_path.display(),
+                svc::wintun_dll_pin()
+            );
+        }
+        Ok(Sources { exe: exe_bytes, dll: dll_bytes })
     }
+}
+
+/// The NT path (`\Device\HarddiskVolumeN\...`) of an open file.
+fn nt_path_of_handle(f: &std::fs::File) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+    let mut buf = vec![0u16; 2048];
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_NT) } as usize;
+    if n == 0 || n >= buf.len() {
+        bail!("name the held binary: {}", std::io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The NT path of the file this process's image is mapped from, as it is
+/// named now (a running binary renamed away shows its new name).
+fn nt_path_of_image() -> Result<String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut buf = vec![0u16; 2048];
+    let n = unsafe {
+        let base = GetModuleHandleW(std::ptr::null());
+        GetMappedFileNameW(GetCurrentProcess(), base as *const std::ffi::c_void, buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        bail!("name this process's image: {}", std::io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// Administrator: write the held binary and DLL to the service's own folder
+/// in Program Files, register the service for `o`, start it and see it serve.
+fn install_elevated_blocking(o: &ServiceOptions, src: &Sources) -> Result<()> {
     let dir = install_dir()?;
     let binary = dir.join("tunlion.exe");
     scm::stop()?;
@@ -159,9 +251,14 @@ fn install_elevated_blocking(o: &ServiceOptions) -> Result<()> {
         bail!("{} is a link; refusing to install through it", dir.display());
     }
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    if !same_file_blocking(&exe, &binary) {
-        place_blocking(&exe, &binary)?;
-        place_blocking(&dll, &dir.join("wintun.dll"))?;
+    // Exactly the payload manifest's `service` files, from the held bytes.
+    for f in svc::service_files() {
+        let bytes = match f {
+            "tunlion.exe" => &src.exe,
+            "wintun.dll" => &src.dll,
+            other => bail!("the payload manifest lists {other} for the service, which this build does not hold"),
+        };
+        place_blocking(bytes, &dir.join(f))?;
     }
     let image = svc::image_path(&binary.display().to_string(), o);
     scm::install(&image)?;
@@ -170,20 +267,13 @@ fn install_elevated_blocking(o: &ServiceOptions) -> Result<()> {
     Ok(())
 }
 
-fn same_file_blocking(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Put `src` at `dst`: copy beside it, move the old one aside (a running
+/// Put `bytes` at `dst`: write beside it, move the old one aside (a running
 /// binary can be renamed, not replaced), then rename into place.
-fn place_blocking(src: &Path, dst: &Path) -> Result<()> {
+fn place_blocking(bytes: &[u8], dst: &Path) -> Result<()> {
     let new = dst.with_extension("new");
     let old = dst.with_extension("old");
     let _ = std::fs::remove_file(&new);
-    std::fs::copy(src, &new).with_context(|| format!("copy {} to {}", src.display(), new.display()))?;
+    std::fs::write(&new, bytes).with_context(|| format!("write {}", new.display()))?;
     let _ = std::fs::remove_file(&old);
     if dst.exists() {
         std::fs::rename(dst, &old).with_context(|| format!("move {} aside", dst.display()))?;
@@ -193,19 +283,45 @@ fn place_blocking(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `overlay-service uninstall`: as a standard user, ask for the approval;
-/// as Administrator, stop and delete the service (it removes its adapter
-/// and names as it stops) and its folder's files.
+/// The files the service's own folder may hold: the payload manifest's
+/// `service` files, the `.new`/`.old` names [`place_blocking`] uses, and
+/// the log. Uninstall removes these and nothing else.
+fn own_files() -> Vec<String> {
+    let mut out = Vec::new();
+    for f in svc::service_files() {
+        let stem = Path::new(f).file_stem().and_then(|s| s.to_str()).unwrap_or(f);
+        out.extend([f.to_string(), format!("{stem}.new"), format!("{stem}.old")]);
+    }
+    out.push(LOG.to_string());
+    out
+}
+
+/// `overlay-service uninstall`: as a standard user, ask for the approval
+/// (only for a service that serves this account); as Administrator, stop
+/// and delete the service (it removes its adapter and names as it stops),
+/// remove any device-name rules it left, and its own folder's files.
 fn uninstall_blocking() -> Result<()> {
+    let image = svc::installed_image_path();
+    let installed = image.as_deref().and_then(svc::parse_image_path);
     if !crate::platform::process_is_elevated() {
+        if let (Some((_, o)), Some(me)) = (&installed, svc::current_user_sid()) {
+            if o.owner != me {
+                bail!("the overlay service serves another Windows account ({}); it was left as it is", o.owner);
+            }
+        }
         return elevated(&["uninstall".to_string()]);
     }
     scm::stop()?;
+    // A service that was not running (or crashed) may have left rules.
+    let adapter = installed.map(|(_, o)| o.adapter).unwrap_or_else(|| filament_peerloop::mesh::IFNAME.to_string());
+    if let Err(e) = svc::withdraw_names(&adapter) {
+        crate::render::line(&format!("  could not remove the overlay service's device-name rules: {e:#}"));
+    }
     scm::delete()?;
     let dir = install_dir()?;
-    for f in ["tunlion.exe", "wintun.dll", "tunlion.old", "wintun.old", "tunlion.new", "wintun.new", LOG] {
-        match std::fs::remove_file(dir.join(f)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => crate::render::line(&format!("  could not remove {}: {e}", dir.join(f).display())),
+    for f in own_files() {
+        match std::fs::remove_file(dir.join(&f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => crate::render::line(&format!("  could not remove {}: {e}", dir.join(&f).display())),
             _ => {}
         }
     }
@@ -250,20 +366,24 @@ fn plan(exe: &Path, owner: &str) -> Vec<String> {
          while the daemon runs as you. Installing it asks once for an administrator's approval, then:"
             .into(),
         format!(
-            "  1. copies {} and the wintun.dll beside it to %ProgramFiles%\\{INSTALL_DIR} (only administrators can change it)",
+            "  1. copies {} and the wintun.dll beside it to %ProgramFiles%\\{INSTALL_DIR}, a folder of its own only administrators can change",
             exe.display()
         ),
         format!("  2. registers and starts the Windows service {SERVICE} ({DISPLAY}), running as SYSTEM"),
-        format!(
-            "It listens on {PIPE} for the account {owner} only (any program you run can use it), serves \
-             one session at a time, creates the overlay adapter, sets its overlay addresses and the \
-             device-name rules, and routes only the overlay and private space (10/8, 172.16/12, \
-             192.168/16, 100.64/10, fc00::/7) that nothing else already uses. Exit nodes are not \
-             routed through it yet. It holds no keys. When the daemon stops, it removes the adapter, \
-             its routes and the rules. `tunlion uninstall` removes it."
-        ),
-        format!("Command: {}", install_command()),
     ]
+    .into_iter()
+    .chain(filament_peerloop::l3::tun::helper::install_disclosure(
+        &format!("{PIPE} for the account {owner} only"),
+        "the overlay adapter",
+        "Exit nodes are not routed through it yet.",
+    ))
+    .chain([
+        "It installs only the wintun.dll released with tunlion (checked by its SHA-256), and asks \
+         again for every update that changes tunlion.exe."
+            .into(),
+        format!("Command: {}", install_command()),
+    ])
+    .collect()
 }
 
 /// `up --install`: offer the service when the daemon will not own Wintun
@@ -276,7 +396,7 @@ pub(crate) fn offer(caps: &UiCapability) {
         return;
     }
     if let Some(note) = image.as_deref().and_then(|i| svc::image_note(Some(i), &me)) {
-        crate::render::utun_helper_warn_note(&note);
+        crate::render::helper_warn_note(&note);
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| "tunlion".into());
     for line in plan(&exe, &me) {
@@ -297,12 +417,10 @@ pub(crate) fn offer(caps: &UiCapability) {
             args.push("--allow-exit".into());
         }
     }
-    let r = if crate::platform::process_is_elevated() {
-        let words: Vec<&str> = args[1..].iter().map(String::as_str).collect();
-        svc::parse_options(&words, None).map_err(anyhow::Error::msg).and_then(|o| install_elevated_blocking(&o))
-    } else {
-        elevated(&args)
-    };
+    // The one install path: elevated, it holds and checks its sources
+    // first; otherwise it asks for the approval.
+    let words: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let r = install(&words);
     match r {
         Ok(()) => crate::render::overlay_service_offer_installed(),
         Err(e) => crate::render::overlay_service_offer_failed(&e, &install_command()),
@@ -311,7 +429,10 @@ pub(crate) fn offer(caps: &UiCapability) {
 
 /// `tunlion uninstall`: remove the service when it is installed.
 pub(crate) fn remove(caps: &UiCapability) -> Result<()> {
-    if svc::installed_image_path().is_none() {
+    let Some(image) = svc::installed_image_path() else { return Ok(()) };
+    // Another account's service is not this uninstall's to remove.
+    if !svc::current_user_sid().is_some_and(|me| svc::serves(Some(&image), &me)) {
+        crate::render::line("  the overlay service serves another Windows account; it was left installed");
         return Ok(());
     }
     if crate::platform::process_is_elevated() {
