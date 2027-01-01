@@ -66,14 +66,19 @@ pub struct Hooks {
 /// Select the winit backend with the software renderer. Call once, before
 /// any window. The popover is an accessory: no Dock icon or menu bar of its
 /// own on macOS, no taskbar button on Windows. The app window (`popover`
-/// false) is a normal app's window, found with Cmd-Tab or the taskbar.
+/// false) is a normal app's window, found with Cmd-Tab or the taskbar. On
+/// macOS both run from the main bundle's Contents/MacOS (an LSUIElement
+/// bundle, common::popover_exe), so the window's one Dock tile is the app's
+/// own, "tunlion": clicking it brings the window forward, and Quit on it
+/// closes the window (the tray, with its own Quit, keeps running).
 pub fn init_backend(popover: bool) -> Result<(), slint::PlatformError> {
     #[allow(unused_mut)]
     let mut b = winit::event_loop::EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        b.with_activation_policy(if popover { ActivationPolicy::Accessory } else { ActivationPolicy::Regular });
+        let role = if popover { common::Role::Popover } else { common::Role::Window };
+        b.with_activation_policy(if common::shows_in_dock(role) { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
     }
     slint::BackendSelector::new()
         .backend_name("winit-software".into())
@@ -244,19 +249,23 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
     let lens = ask_lengths(a.wants.as_deref());
     let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len().saturating_sub(1));
     let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
-    let kind = match at.person {
-        Some(false) => ux::Kind::YourDevice,
-        Some(true) => ux::Kind::Person,
-        // The popover does not know who the asker is: the warning fails
-        // safe, and the kind word is left out rather than guessed.
-        None => ux::Kind::Person,
-    };
+    // The asker's relation is the core's decision when the CLI sent it
+    // (`asker_kind`, `access_store::asker_kind_here`): a device that joined
+    // with a join key is never "your device". An older CLI sent none: then
+    // what this surface knows of it, else no kind word at all.
+    let core_kind = a.asker_kind.as_deref().map(ux::Kind::of);
+    let known = core_kind.or(at.person.map(|p| if p { ux::Kind::Person } else { ux::Kind::YourDevice }));
+    // The popover does not know who the asker is: the warning fails safe,
+    // and the kind word is left out rather than guessed.
+    let kind = known.unwrap_or(ux::Kind::Person);
+    // The asker by the name `devices` lists it under, never its key.
+    let asker = a.asker_name.clone().unwrap_or_else(|| a.peer.clone());
     let on = ux::on(at.here, true, at.here);
     let end = ux::pick_end(&pick, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
     let lens_choice: Vec<Choice> = lens.iter().map(|(v, l)| Choice { value: v.clone().into(), label: l.clone().into() }).collect();
     let mut sub = Vec::new();
-    match at.person {
-        Some(p) => sub.push(ux::sub(&on, if p { ux::Kind::Person } else { ux::Kind::YourDevice }, &a.ago, a.wants.as_deref())),
+    match known {
+        Some(k) => sub.push(ux::sub(&on, k, &a.ago, a.wants.as_deref())),
         None => {
             // No kind word when this surface cannot name the asker: the
             // lines that do not apply are omitted, never guessed.
@@ -271,20 +280,20 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
     }
     AskRow {
         id: a.id as i32,
-        peer: ux::shown(&a.peer).into(),
+        peer: ux::shown(&asker).into(),
         what: verb.what().into(),
-        title: ux::title(&a.peer, verb).into(),
+        title: ux::title(&asker, verb).into(),
         sub: sub.join("").into(),
         until: ux::until_line(&label, &end).into(),
         asker_note: SharedString::default(),
-        warn: ux::warn(verb, &a.peer, &on, kind).into(),
+        warn: ux::warn(verb, &asker, &on, kind).into(),
         note: SharedString::default(),
         lockdown: SharedString::default(),
         accept_label: ux::accept_label(0, false, &label, window_model::proof_word()).into(),
-        accept_spoken: ux::accept_spoken(0, window_model::proof_word(), &a.peer, verb, &on, &label, &end).into(),
+        accept_spoken: ux::accept_spoken(0, window_model::proof_word(), &asker, verb, &on, &label, &end).into(),
         decline_label: ux::decline_label(ux::Route::TargetPerson).into(),
-        decline_spoken: ux::decline_spoken(&a.peer, verb).into(),
-        change_spoken: ux::change_spoken(&a.peer, verb, &label).into(),
+        decline_spoken: ux::decline_spoken(&asker, verb).into(),
+        change_spoken: ux::change_spoken(&asker, verb, &label).into(),
         kind: 0,
         owner_ready: false,
         owner_why: SharedString::default(),
@@ -297,7 +306,7 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
         done: r.done.clone().unwrap_or_default().into(),
         done_dot: false,
         choosing_open: false,
-        spoken: ux::card_spoken(&a.peer, verb, &on, if at.person.is_some() { Some(kind) } else { None }, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
+        spoken: ux::card_spoken(&asker, verb, &on, known, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
     }
 }
 
@@ -337,7 +346,11 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
         unavailable.unwrap_or(ux::PROOF_UNKNOWN)
     };
     let route = q.route;
-    let context = if kind == 2 { ux::context_line(route, &q.target, q.target_headless.unwrap_or(true)) } else { String::new() };
+    let context = match kind {
+        2 if q.is_route() => ux::ROUTE_CONTEXT.to_string(),
+        2 => ux::context_line(route, &q.target, q.target_headless.unwrap_or(true)),
+        _ => String::new(),
+    };
     let holds = q.holds_until.map(|t| ux::holds_line(&q.asker_name, &ux::end_word(t, now))).unwrap_or_default();
     let context = [context, holds].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let lockdown = if q.target_lockdown && q.verb != ux::Verb::Files { ux::lockdown_line(&on) } else { String::new() };
@@ -360,7 +373,7 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
         id: r.key,
         peer: ux::shown(&q.asker_name).into(),
         what: q.verb.what().into(),
-        title: ux::title(&q.asker_name, q.verb).into(),
+        title: q.title().into(),
         sub: ux::sub(&on, q.asker_kind, &ago, q.wants.as_deref()).into(),
         until: ux::until_line(&label, &end).into(),
         asker_note: if q.note.is_empty() { SharedString::default() } else { ux::note_line(&q.note).into() },
@@ -457,6 +470,9 @@ pub fn ending_row(i: usize, e: &tunlion_desktop_common::api_types::EndingSoon, d
         title: format!("{} can use {} for: {what}", e.name, lower_first(window_model::this_word())).into(),
         sub: format!("{}{}", window_model::until_word(e.ends, now), if window_model::ending_soon(e.ends, now) { " · ending soon" } else { "" }).into(),
         done: done.get(&ending_key(e)).cloned().unwrap_or_default().into(),
+        // The CLI's one decision (`grant_cmd::access_here`): drawn only where
+        // it can move the end; the tray's refusal is the backstop.
+        extend: e.extends_to.is_some() && e.key.is_some(),
     }
 }
 
@@ -473,7 +489,7 @@ fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
         caps.iter().try_for_each(|cap| {
-            let req = common::answer::ExtendRequest { at, extend: e.name.clone(), capability: cap.clone() };
+            let req = common::answer::ExtendRequest { at, extend: e.name.clone(), capability: cap.clone(), key: e.key.clone() };
             writeln!(out, "{}", serde_json::to_string(&req).unwrap_or_default())
         })
         .and_then(|_| out.flush())
@@ -489,14 +505,14 @@ fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
 }
 
 /// Apply a fresh `requests --json` (None: the CLI did not answer).
-fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me: Option<String>) {
+fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: common::DaemonReply<RequestsReport>, me: Option<String>) {
     let mut s = st.borrow_mut();
     if let Some(me) = me {
         s.me = me;
     }
     let first = s.report.is_none();
     match rep {
-        Some(r) => {
+        common::DaemonReply::Answered(r) => {
             let now = s.now.unwrap_or_else(common::now_secs);
             let mut changed = model::merge(&mut s.rows, &r.asks);
             let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&r).into_iter().filter(|q| q.card_here()).collect();
@@ -508,7 +524,13 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
             s.report = Some(r);
             s.read_failed = false;
         }
-        None => {
+        // It said no: its own words.
+        common::DaemonReply::Refused(why) => {
+            s.read_failed = true;
+            ui.set_note(why.into());
+        }
+        // No answer: said as that, never as "nothing waiting".
+        common::DaemonReply::NoAnswer(_) => {
             s.read_failed = true;
             ui.set_note(ux::SERVICE_READ_RESULT.into());
         }
@@ -601,14 +623,18 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
     });
 }
 
-pub(crate) fn read_requests() -> Option<RequestsReport> {
-    common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
+pub(crate) fn read_requests() -> common::DaemonReply<RequestsReport> {
+    common::read_requests(Duration::from_secs(8))
 }
 
+/// This device's name, when `set name --json` answered one. A read that
+/// refused or did not answer changes no name shown (the caller keeps the
+/// one it has).
 pub(crate) fn read_me() -> Option<String> {
-    common::run_json(&["set", "name", "--json"], Duration::from_secs(8))
-        .and_then(|v| v.get("value").and_then(|x| x.as_str()).map(str::to_string))
-        .filter(|s| !s.is_empty())
+    match common::run_json(&["set", "name", "--json"], Duration::from_secs(8)) {
+        common::DaemonReply::Answered(v) => v.get("value").and_then(|x| x.as_str()).map(str::to_string).filter(|s| !s.is_empty()),
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => None,
+    }
 }
 
 thread_local! {
@@ -681,7 +707,7 @@ pub fn watch_workers(tx: std::sync::mpsc::Sender<()>) {
 }
 
 #[cfg(feature = "renders")]
-fn worker_done() {
+pub(crate) fn worker_done() {
     if let Some(tx) = WORKER_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         let _ = tx.send(());
     }
@@ -704,7 +730,9 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
     off_thread(
         || bridge::devices::read(Duration::from_secs(8)),
         move |d| {
-            if let (Some(ui), Some(Some(devs))) = (wd.upgrade(), d) {
+            // A read that refused or did not answer keeps the devices shown;
+            // the asks' own read says whether tunlion answers.
+            if let (Some(ui), Some(common::DaemonReply::Answered(devs))) = (wd.upgrade(), d) {
                 set_devices(&ui, &devs, common::now_secs());
             }
         },
@@ -717,7 +745,8 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
             (read_requests(), me)
         },
         move |r| {
-            let (rep, me) = r.unwrap_or_default();
+            // The worker ended without a result (it panicked): no answer.
+            let (rep, me) = r.unwrap_or((common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch), None));
             if let Some(ui) = w.upgrade() {
                 apply(&ui, &st, rep, me);
                 if let Some(t) = &timing {
@@ -1393,7 +1422,7 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
         model::merge_signed(&mut s.signed, &fresh, &mut next, -1, now.unwrap_or_else(common::now_secs));
         s.next_key = next;
     }
-    apply(ui, &st, Some(rep), None);
+    apply(ui, &st, common::DaemonReply::Answered(rep), None);
     if let Some((k, t)) = status {
         ui.set_status(k);
         ui.set_status_text(SharedString::from(t));
@@ -1409,8 +1438,10 @@ pub fn live_state(ui: &Popover, open_more: bool) {
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
     apply(ui, &st, read_requests(), None);
-    if let Some(d) = bridge::devices::read(Duration::from_secs(8)) {
-        set_devices(ui, &d, common::now_secs());
+    match bridge::devices::read(Duration::from_secs(8)) {
+        common::DaemonReply::Answered(d) => set_devices(ui, &d, common::now_secs()),
+        common::DaemonReply::Refused(why) => eprintln!("devices: {why}"),
+        common::DaemonReply::NoAnswer(n) => eprintln!("devices: {n}"),
     }
     ui.set_more_open(open_more);
     show_devices(ui);
@@ -1599,7 +1630,7 @@ mod tests {
 
     #[test]
     fn a_shell_ask_warns_unless_the_asker_is_one_of_yours() {
-        let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None }, done: None };
+        let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None, asker_name: None, asker_kind: None }, done: None };
         let warn = |person| ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person }, 1_800_000_000).warn.to_string();
         assert_eq!(warn(Some(true)), "A shell lets jane do anything you can on this Mac.");
         assert_eq!(warn(None), warn(Some(true)), "unknown asker (the popover, a failed read): the warning shows");
@@ -1613,6 +1644,23 @@ mod tests {
         assert_eq!(row.until.as_str(), format!("For 1 hour, until {}", ux::end_word(now + 3600, now)));
         assert_eq!(row.decline_label.as_str(), "Decline");
         assert_eq!(row.accept_label.as_str(), "Accept for 1 hour");
+        // A key-joined agent, as `requests --json` sends it now: named as
+        // `devices` lists it and related as the core decided. It listed
+        // among this surface's devices (is_mine counts a key member) used to
+        // make it "your device", shown by its key (agent demo 2027-01-01).
+        let agent = model::RowState {
+            ask: tunlion_desktop_common::api_types::Ask {
+                peer: "c2e5e8bf3e3b19ee662f".into(),
+                asker_name: Some("agent".into()),
+                asker_kind: Some("person".into()),
+                ..r.ask.clone()
+            },
+            done: None,
+        };
+        let row = ask_row(&agent, None, None, false, &AskPlace { here: "This Mac", person: Some(false) }, now);
+        assert_eq!(row.title.as_str(), "agent asks to open a shell");
+        assert!(!row.sub.contains("your device") && row.sub.contains("person"), "{}", row.sub);
+        assert!(!row.spoken.contains("c2e5e8bf"), "{}", row.spoken);
     }
 
     /// The card offers no end nowhere: the lengths are exactly length.rs's,
@@ -1620,7 +1668,7 @@ mod tests {
     #[test]
     fn the_popover_offers_no_end_and_answers_with_a_length_from_the_list() {
         let mut s = State::new(Some("mac".into()), None);
-        let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None };
+        let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None, asker_name: None, asker_kind: None };
         model::merge(&mut s.rows, &[ask]);
         assert_eq!(ask_lengths(None), vec![("1h".to_string(), "1 hour".to_string()), ("today".into(), "Today".into()), ("7d".into(), "7 days".into()), ("30d".into(), "30 days".into())]);
         s.picked.insert(8, ask_lengths(None).len() - 1);

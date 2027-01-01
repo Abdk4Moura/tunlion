@@ -1,7 +1,7 @@
 # Local discovery protocol, version 1
 
 Status: normative for tunlion clients (CLI/daemon, Android, browser, third
-parties). Design rationale: `docs/design-local-discovery.md`. Reference core:
+parties). Design rationale: `docs/design/local-discovery.md`. Reference core:
 `crates/tunlion-lan` (sans-IO Rust). Second, independent implementation and
 test vectors: `crates/tunlion-lan/vectors/gen_vectors.py` and `vectors/v1.json`.
 A client conforms when it reproduces every vector in `v1.json`.
@@ -147,9 +147,36 @@ classes it from its flags only:
 | `shared` | not point-to-point, and multicast or broadcast | group multicast, subnet broadcast, mDNS |
 | `p2p` | point-to-point, or neither multicast nor broadcast | bounded unicast sweep, neighbor hints |
 
-This covers Ethernet, Wi-Fi, USB tethering, Hyper-V/WSL switches, WireGuard,
+This covers Ethernet, Wi-Fi, USB tethering, Hyper-V switches, WireGuard,
 ZeroTier, Tailscale, Nebula and tunlion's own overlay without listing any of
-them. A client MUST NOT keep a list of interface names it treats specially.
+them. The class decides only how discovery reaches an interface.
+
+### 6.1.1 Local-network candidates
+
+Which addresses are offered in a hello (section 8), remembered (section 9) and
+dialed is one decision (`tunlion_lan::iface::lan_candidate`). An address on a
+network that lives inside one host means nothing on any other host, and the
+same address repeats on many hosts (docker0 is 172.17.0.1 nearly everywhere),
+so a dial meant for one device reaches another device, or this host. Never a
+candidate, unless the user's interface membership setting (`only`/`include`)
+names the interface or its network:
+
+- an address that is not advertisable (section 8) or is IPv4 link-local;
+- an address in tunlion's overlay (`fdf1:1af7:c30d::/48`, `198.18.0.0/15`),
+  which reaches a peer only over a link that is already up;
+- any address on a loopback interface, on tunlion's overlay interface, or on
+  a host-internal one: Docker (`docker*`, `br-` and twelve hex digits), veth
+  pairs, `virbr*`, `cni*`, `podman*`, `lxc*`, `lxdbr*`, `vboxnet*`, `vmnet*`,
+  and Windows' `vEthernet (WSL...)` and `vEthernet (Default Switch)`. This is
+  the one place names are read; a bridge named otherwise (`br0`, OpenWrt's
+  `br-lan`, a Hyper-V external switch) is a shared network.
+
+`avoid` takes an address or interface out the same way. A peer's address is
+judged on the receiver's own interface it is on-link through (the longest
+prefix holding it), or as routed when none holds it: a peer's 172.17.0.1 is
+the receiver's own docker0. A remembered address that fails the rule is
+dropped when the remembered file is read, so it is never dialed or written
+back.
 
 Remembered addresses (section 9) are dialed on every class.
 
@@ -229,9 +256,10 @@ sends one control message on it:
  "addrs":[{"ip":"192.168.1.20","class":"shared"},{"ip":"10.8.0.2","class":"p2p"}]}
 ```
 
-`addrs` lists every unicast address on every up interface except loopback,
-unspecified, multicast and IPv6 link-local (which cannot be dialed without a
-scope id), each with its interface class. A receiver MUST ignore unknown
+`addrs` lists every local-network candidate (section 6.1.1) on every up
+interface, each with its interface class. An address is advertisable when it is
+unicast and not loopback, unspecified, multicast or IPv6 link-local (which
+cannot be dialed without a scope id). A receiver MUST ignore unknown
 fields, and MUST skip entries whose class it does not know or whose address is
 not advertisable as just defined. It MUST NOT accept a hello on a link whose
 peer identity is not yet proven.
@@ -282,14 +310,13 @@ duplicate links.
 ### 9.3 The circular-route guard
 
 A device MUST NOT dial peer X at an address whose route is carried by its own
-link to X (for example X's address on tunlion's overlay, which only exists
-while that link is up). The test is route ownership, never the interface name:
-an overlay address carried by a link to some other device is a real path (a
-third device relays) and is dialed like any other.
+link to X (for example a subnet X routes for the mesh, reachable only while
+that link is up). The test is route ownership, never the interface name.
+tunlion's overlay addresses are not candidates at all (section 6.1.1).
 
 ## 10. The handshake on a discovered address
 
-The listener is a QUIC endpoint (ALPN `filament-direct/3` only, any
+The listener is a QUIC endpoint (ALPN `filament-direct/5` only (`direct::protocol::LINK_PROTOCOL`), any
 certificate; a dialer offering another fails the handshake)
 that authenticates each connection as in `direct.rs`: `km` = the 32-byte TLS
 exporter value with label `filament-direct-auth` and empty context; `tkey` =

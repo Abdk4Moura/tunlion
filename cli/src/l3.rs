@@ -3,8 +3,7 @@
 //! The implementation moved, whole, to `filament-peerloop::l3`: the same TUN and
 //! userspace-netstack paths, routes, exit-route plan and device-name responder the
 //! daemon used before. This module only supplies the two facts that are still
-//! the CLI's own — the `advertise-routes` setting and this machine's short name —
-//! and re-exports the library API (`L3::start`, `dial`, `bind`, `addr_of`,
+//! the CLI's own (this machine's short name and mesh names) and re-exports the library API (`L3::start`, `dial`, `bind`, `addr_of`,
 //! `is_verified_peer`, …). No implementation is duplicated here.
 
 pub use filament_peerloop::l3::*;
@@ -51,13 +50,6 @@ pub(crate) fn strip_mesh_suffix<'a>(host: &'a str, meshes: &[String]) -> &'a str
 /// How native tools spell a device here (shared with the Core library).
 pub(crate) use filament_peerloop::dns::device_host;
 
-/// The prefixes this machine offers to carry, read from the CLI's setting.
-pub fn advertised_prefixes() -> Vec<String> {
-    filament_peerloop::mesh::advertised_prefixes(
-        crate::settings::get_str("advertise-routes", None).as_deref(),
-    )
-}
-
 pub(crate) fn access_inputs_for(
     cache: &filament_peerloop::access_store::SharedAccessStore,
     config_dir: &std::path::Path,
@@ -77,30 +69,13 @@ pub(crate) fn access_inputs_for(
                 local.explicit_only = Some(true);
             }
             let rev = ps.revision();
-            let cuts_privs = if !cache.cuts_fresh_for(rev, now_utc, 30) {
-                let cuts: std::collections::BTreeSet<[u8; 32]> =
-                    filament_peerloop::access_store::all_cut_devices(
-                        ps.store(),
-                        self_key.as_ref(),
-                        &local,
-                        now_utc,
-                    )
-                    .into_iter()
-                    .collect();
-                let privs = filament_peerloop::access_store::privileged_signers(
-                    ps.store(),
-                    self_key.as_ref(),
-                    &local,
-                    now_utc,
-                );
-                let held = filament_peerloop::access_store::held_hashes_from_store(ps.store());
-                Some((cuts, privs, held, rev))
-            } else {
-                None
-            };
+            // The snapshot's one publisher (`SharedAccessStore::publish_read`).
+            if !cache.cuts_fresh_for(rev, now_utc, 30) {
+                cache.publish_read(ps.store(), &local, rev, self_key.as_ref(), now_utc);
+            }
             let store = ps.store_arc();
             (
-                cuts_privs,
+                (),
                 HostAccess {
                     self_key,
                     store: Some(store),
@@ -110,20 +85,9 @@ pub(crate) fn access_inputs_for(
             )
         };
         return match filament_peerloop::access_store::PersistentAccessStore::open_shared(config_dir).map(|ps| read(&ps)) {
-            Ok((cuts_privs, host)) => {
-                if let Some((cuts, privs, held, rev)) = cuts_privs {
-                    cache.set_snapshots_for_rev(
-                        filament_peerloop::access_store::CutSnapshot::Active(cuts),
-                        privs,
-                        held,
-                        rev,
-                        now_utc,
-                    );
-                }
-                host
-            }
+            Ok(((), host)) => host,
             Err(_) => {
-                cache.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::FailClosed);
+                cache.publish_unreadable();
                 HostAccess {
                     self_key,
                     // Fail closed when a persisted access store is corrupt.
@@ -136,8 +100,13 @@ pub(crate) fn access_inputs_for(
     }
     // No access store: the gate holds no objects and drops what needs a
     // decision. Nothing is derived from older local state.
-    cache.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Inactive);
+    cache.publish_no_store();
     HostAccess { self_key, now_utc, ..HostAccess::default() }
+}
+
+/// Where the daemon's name checks persist (and, beside them, the v4 ledger).
+pub(crate) fn names_cache_path() -> std::path::PathBuf {
+    crate::settings::config_dir().join("names-checked.json")
 }
 
 /// The inbound gate's inputs from this host: its verified access store, its

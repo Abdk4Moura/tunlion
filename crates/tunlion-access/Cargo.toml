@@ -1,4 +1,4 @@
-# tunlion-access: the access engine (docs/design-access.md, CONTRACT.md A1-A14)
+# tunlion-access: the access engine (docs/design/access.md, CONTRACT.md A1-A14)
 # as a pure functional core. Held objects, local settings and the time go in;
 # a decision with its reason comes out. The stateful inbound packet filter is
 # here too, with the packet parser and connection tracking. No I/O, no clock,

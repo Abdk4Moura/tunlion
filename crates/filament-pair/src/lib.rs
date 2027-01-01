@@ -1,5 +1,5 @@
 //! Tunlion PAKE core: the single pairing implementation shared by the CLI
-//! (native) and the browser (wasm32). See docs/L1-pake-protocol.md.
+//! (native) and the browser (wasm32). See docs/protocol/pake-pairing.md.
 //!
 //! A pairing [`Session`] runs symmetric SPAKE2 (`Spake2::<Ed25519Group>`,
 //! either peer may initiate) together with an ML-KEM-768 exchange, and

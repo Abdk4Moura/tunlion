@@ -1,0 +1,17 @@
+{
+ "ok": true,
+ "gains": [],
+ "loses": [
+  {
+   "device": "mac",
+   "on": "build-1",
+   "verb": "shell"
+  },
+  {
+   "device": "mac",
+   "on": "dovm",
+   "verb": "shell"
+  }
+ ],
+ "sentence": "Delete servers: build-1, dovm leave it; the 2 rules that name it are revoked: \"everyone may open a shell on servers\", \"guests never open a shell on servers\""
+}

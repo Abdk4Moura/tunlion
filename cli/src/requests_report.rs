@@ -14,7 +14,7 @@ use crate::api_types as api;
 const SOON_SECS: u64 = 7 * 86400;
 
 /// How long ago, in the words `tunlion requests` uses.
-fn ago(now: u64, then: u64) -> String {
+pub(crate) fn ago(now: u64, then: u64) -> String {
     let s = now.saturating_sub(then);
     if s < 60 {
         format!("{s}s ago")
@@ -126,6 +126,8 @@ pub(crate) fn report(
                 caps: d["caps"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default(),
                 ends: until,
                 name: name.to_string(),
+                key: d["key"].as_str().map(str::to_string),
+                extends_to: None,
             })
         })
         .collect();
@@ -165,16 +167,29 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
         (perms, requests)
     });
     let mut r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
+    // Each asker by the one naming and the core's one relationship decision,
+    // as a signed request's row carries them.
+    let me = crate::overlay::existing_pubkey_bytes();
+    for a in &mut r.asks {
+        a.asker_name = Some(crate::device_names::shown(&a.peer));
+        let key = requests.iter().find(|q| q.id == a.id).and_then(|q| q.device_key());
+        a.asker_kind = key.zip(me).and_then(|(k, me)| {
+            crate::access_book::read_active(|ps| {
+                filament_peerloop::access_store::asker_kind_here(ps.store(), &me, ps.local_state(), &k, now).word().to_string()
+            })
+        });
+    }
+    // Where Extend takes each end: the one decision, over the grants.
+    crate::grant_cmd::fill_extends_to(&mut r.ending_soon, now);
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();
-    r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
+    r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::consent::remote_session());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
-    // A request this device can answer as the owner lists the phone first
+    // The signed requests (the one request model): route asks among them. A
+    // request this device approves with owner proof lists the phone first
     // when a phone can receive the ask (10.5).
-    for a in r.access_requests.iter_mut().filter(|a| !a.proofs.is_empty()) {
-        a.proofs = crate::phone_ask::proofs_with_phone(std::mem::take(&mut a.proofs), r.phone_available);
-    }
+    r.access_requests = crate::signed_requests::access_requests_here(r.phone_available);
     crate::ui::json_out(&serde_json::to_value(&r)?);
     Ok(())
 }

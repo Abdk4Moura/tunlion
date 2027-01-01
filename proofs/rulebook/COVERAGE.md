@@ -10,11 +10,10 @@ observes it per viewer.
 ## What the fuzzer explores today (and what it does not)
 
 * Random, seeded sequences (`fuzz.py --seed`), each at most `--steps` actions
-  long, over 3 devices (a, b, c). The actions are the 19 in `model.RULES`:
-  setup, code_join, group_join, owned_join, legacy_join, upgrade, owner_add,
-  rename, remove, grant, revoke, restart, offline, online, partition, heal,
-  reset_device, exec, send, ping_ip, ping_name (legacy_join and upgrade need the
-  previous build). Which action runs next is chosen at random among those the
+  long, over 3 devices (a, b, c). The actions are the 20 in `model.RULES`:
+  setup, code_join, group_join, owned_join, owner_add, rename, remove,
+  remove_ghost, grant, revoke, restart, offline, online, partition, heal,
+  reset_device, exec, send, ping_ip, ping_name. Which action runs next is chosen at random among those the
   model allows, biased towards edges not yet covered.
 * One CI run is about 10 sequences of 8 steps. At the last run: 59 of 5891
   (state-key, action) edges covered. That is a sample, not exploration.

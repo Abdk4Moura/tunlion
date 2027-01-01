@@ -75,7 +75,6 @@ fn fleet_service() -> FleetService {
         ),
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),
-        crate::l3::advertised_prefixes(),
     );
     // Built before the receive loop starts; every hello in it then takes its
     // sequence from memory.
@@ -214,11 +213,8 @@ impl PtyBackend for CliPty {
         shell_argv(None, shell_user.as_deref()).0
     }
     fn user_drop_available(&self, shell_user: &Option<String>) -> bool {
-        // One source for the admission fact: `--shell-user` is set, this
-        // process is not root, and the platform can actually drop to it.
-        shell_user.is_some()
-            && shell_root_note().is_empty()
-            && shell_argv(None, shell_user.as_deref()).1
+        // Named for the opposite: the library refuses when this is true.
+        crate::shell_support::user_drop_unavailable(shell_user)
     }
     async fn evict_detached(
         &self,
@@ -393,11 +389,9 @@ impl RecvIdentity for CliRecv {
         self.fleet.is_fleet_channel(ch)
     }
     fn make_fleet_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
-        // The route list is a live config fact; resolve it at hello time and
-        // hand it to the library explicitly.
-        self.fleet
-            .with_routes(crate::l3::advertised_prefixes())
-            .make_hello(cb, name)
+        // Routes ride the overlay's own announce (`L3::set_served`), never
+        // the hello.
+        self.fleet.make_hello(cb, name)
     }
     fn fleet_owner_pub(&self) -> Option<[u8; 32]> {
         self.fleet.owner_pub()
@@ -434,17 +428,6 @@ impl RecvStore for CliRecv {
     }
     fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &identity::DeviceCert) -> Result<()> {
         crate::devices_store::store().devices_set_remembered_cert(name, secret, cert)
-    }
-    fn devices_store_new(
-        &self,
-        name: &str,
-        secret: &str,
-        introduced_by: Option<&str>,
-    ) -> Result<String> {
-        crate::devices_store::devices_store_new(name, secret, introduced_by)
-    }
-    fn device_was_introduced(&self, name: &str) -> bool {
-        crate::devices_store::device_was_introduced(name)
     }
     fn devices_sweep_lapsed(&self, now: u64) -> usize {
         crate::device_view::devices_sweep_lapsed(now)
@@ -675,8 +658,8 @@ impl RecvDaemon for CliRecv {
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, pid: &str, reply: &Value) {
         crate::platform::complete_warm_bootstrap(&mut self.pending_bootstrap, pid, reply).await
     }
-    fn reap_warm_bootstraps(&mut self) {
-        crate::platform::reap_warm_bootstraps(&mut self.pending_bootstrap)
+    fn reap_warm_bootstraps(&mut self, tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {
+        crate::platform::reap_warm_bootstraps(&mut self.pending_bootstrap, tx)
     }
     fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
         Arc::new(crate::revocation_live::LiveRevocationReads)
@@ -741,7 +724,7 @@ impl RecvDaemon for CliRecv {
         .await
     }
     fn subnet_enable(&mut self, ifname: &str, prefixes: &[String], snat: bool) -> Result<()> {
-        crate::subnet_forward::enable(ifname, prefixes, snat).map(|_| ())
+        crate::subnet_forward::apply(ifname, prefixes, snat)
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()

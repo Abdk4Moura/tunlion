@@ -1,4 +1,4 @@
-//! Ratchet on bare print macros. See docs/ui/OUTPUT.md.
+//! Ratchet on bare print macros. See docs/contributing/output-rules.md.
 //!
 //! Human-facing output goes through `ui::say` / `ui::critical` / `ui::trace`,
 //! which apply the verbosity gate, colour capability and glyph fallbacks.
@@ -146,7 +146,7 @@ fn bare_print_macros_do_not_grow() {
 
     assert!(
         over.is_empty(),
-        "new bare print macros (see docs/ui/OUTPUT.md):\n{}",
+        "new bare print macros (see docs/contributing/output-rules.md):\n{}",
         over.join("\n")
     );
     // Progress is not a failure, but it should not go unrecorded either: a

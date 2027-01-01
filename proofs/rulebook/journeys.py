@@ -79,6 +79,57 @@ RESTART = [
     ("ping_ip", {"a": "b", "b": "a"}),
 ]
 
+# A removed device holds no name. The owner removes c, c is reset and joins
+# again by code with no name given: it keeps the name it announces. FAILS on
+# 1722ab51 (fuzz root seed 2662): the removed device's leftover pairing record
+# still held "dev-c", so the new device was signed "dev-c-<key>".
+REMOVED_NAME_IS_FREE = [
+    ("setup", {"d": "b"}),
+    ("owned_join", {"d": "c"}),
+    ("remove", {"d": "c"}),
+    ("reset_device", {"d": "c"}),
+    ("code_join", {"d": "c"}),
+]
+
+# An owner credential no other store holds is listed nowhere. a takes an
+# owner key while cut off and is reset before the heal; c takes one while cut
+# off and b removes it. Neither cred_add ever reaches b, so b's `owner list`
+# says 2/2 live throughout. The model said 3/3 after the reset and 3/4 at the
+# end (mesh-matrix fuzz user seed 2180 on 8859366a: setup b, owned_join a,
+# partition a, owner_add a, reset_device a, heal; the real mesh said 2/2).
+# At the last heal c is told of its removal by b's refusal. FAILED on
+# 7aabfc3d on the userspace lane (mesh-matrix run 52980034562): c dropped the
+# notice each refusal carried on a link it had not proven yet, and the oracle
+# read c's listing before a later refusal told it.
+UNRECORDED_OWNER_CREDENTIAL = [
+    ("setup", {"d": "b"}),
+    ("owned_join", {"d": "a"}),
+    ("owned_join", {"d": "c"}),
+    ("partition", {"d": "a"}),
+    ("owner_add", {"d": "a"}),
+    ("reset_device", {"d": "a"}),
+    ("heal", {}),
+    ("partition", {"d": "c"}),
+    ("owner_add", {"d": "c"}),
+    ("remove", {"d": "c"}),
+    ("heal", {}),
+]
+
+# A rename signed after another holds. The owner renames c twice within a
+# second; both were dated that second and the tie went by hash, so every
+# device, the owner included, kept the first name (mesh-matrix fuzz root seed
+# 1061 on b1b06b3b: a, joined after, saw dev-c-r1 where the model says
+# dev-c-r2). FAILS on b1b06b3b when the two renames share a second and the
+# hashes fall against the second one.
+RENAME_TWICE = [
+    ("setup", {"d": "c"}),
+    ("rename", {"d": "c"}),
+    ("send", {"a": "c", "b": "b"}),
+    ("rename", {"d": "c"}),
+    ("code_join", {"d": "a"}),
+    ("reset_device", {"d": "a"}),
+]
+
 JOURNEYS = {
     "code_join_then_owner_add": (["a", "b", "c"], CODE_JOIN_THEN_OWNER_ADD),
     "signed_names": (["a", "b", "c"], SIGNED_NAMES),
@@ -86,75 +137,8 @@ JOURNEYS = {
     "exec_reasons": (["a", "b"], EXEC_REASONS),
     "group_join": (["a", "c"], GROUP_JOIN),
     "restart": (["a", "b"], RESTART),
+    "removed_name_is_free": (["a", "b", "c"], REMOVED_NAME_IS_FREE),
+    "unrecorded_owner_credential": (["a", "b", "c"], UNRECORDED_OWNER_CREDENTIAL),
+    "rename_twice": (["a", "b", "c"], RENAME_TWICE),
 }
 
-
-# ----------------------------------------------------------------- fleet-shaped
-# A journey that starts from a history the real fleet has, not from fresh
-# meshes: (labels, previous, actions). `previous` names the devices that run
-# the PREVIOUS build (the last release, or the parent commit: --previous-tunlion
-# or RULEBOOK_PREVIOUS_BIN) until an `upgrade` step moves them. The histories
-# are made by the flows that make them, never by writing files:
-#   1  legacy_join   the previous build's invitation file (`add --for device
-#                    --out`, `join FILE`): a delegated record (caps [transfer],
-#                    an expiry), NOT a member and not one of the owner's devices
-#   2  reset_device, then a join again: the owner still lists the abandoned key
-#   3  upgrade       one device on the previous build while the others moved
-# Reach by IP and name is observed for every pair after every step; after each
-# stage every ordered pair also runs a real exec, and the oracle compares the four membership answers (listing, hello and
-# announce, the "another owner" notice) and the three views of every link
-# (devices, reach, exec).
-
-def _probes(labels):
-    out = []
-    for a in labels:
-        for b in labels:
-            if a != b:
-                out.append(("exec", {"a": a, "b": b}))
-    return out
-
-
-# (a) Upgrade in place of a fleet with histories 1, 2 and 3.
-FLEET_UPGRADE = [
-    ("setup", {"d": "a"}),
-    ("legacy_join", {"d": "b"}),
-    ("code_join", {"d": "c"}),
-    ("reset_device", {"d": "c"}),
-    ("code_join", {"d": "c"}),
-    ("grant", {"a": "a", "b": "c"}),
-    *_probes(["a", "b", "c"]),
-    ("upgrade", {"d": "a"}),       # the owner first: the others still on the previous build
-    *_probes(["a", "b", "c"]),
-    ("upgrade", {"d": "b"}),
-    *_probes(["a", "b", "c"]),
-    ("upgrade", {"d": "c"}),
-    *_probes(["a", "b", "c"]),     # the delegated b is no member: its listing, admission and exec say so, as before the upgrade
-    ("remove", {"d": "b"}),        # the one owner action the core offers for it
-    *_probes(["a", "c"]),
-]
-
-# (b) One device stays on the previous build while the others move to the one
-# under test. Owner decision 2026-12-24: two builds hold no link, so the fleet
-# is made on the previous build (an old device cannot join an upgraded mesh)
-# and a and b upgrade; every pair with c is refused with "version". Last, a
-# fresh device on the previous build tries to join the upgraded mesh: refused
-# with "version" (`cross_join`).
-FLEET_MIXED = [
-    ("setup", {"d": "a"}),
-    ("code_join", {"d": "b"}),
-    ("code_join", {"d": "c"}),
-    ("grant", {"a": "a", "b": "c"}),
-    *_probes(["a", "b", "c"]),
-    ("upgrade", {"d": "a"}),
-    ("upgrade", {"d": "b"}),
-    *_probes(["a", "b", "c"]),
-    ("restart", {"d": "a"}),
-    ("owner_add", {"d": "b"}),
-    *_probes(["a", "b", "c"]),
-    ("cross_join", {"d": "d"}),
-]
-
-FLEET_JOURNEYS = {
-    "fleet_upgrade": (["a", "b", "c"], ["a", "b", "c"], FLEET_UPGRADE),
-    "fleet_mixed": (["a", "b", "c", "d"], ["a", "b", "c", "d"], FLEET_MIXED),
-}

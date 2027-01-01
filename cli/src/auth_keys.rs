@@ -1,4 +1,4 @@
-//! Join keys (docs/design-access.md section 9): `tunlion join-key create`,
+//! Join keys (docs/design/access.md section 9): `tunlion join-key create`,
 //! `tunlion join-keys`, `tunlion join-key revoke`, and joining with
 //! `tunlion up --join-key <token>`.
 //!
@@ -226,7 +226,7 @@ pub(crate) async fn key_create_cmd(
 ) -> Result<()> {
     // A served shell or exec never makes a join key, on any path (an
     // accident guard on the session marker; lockdown_off::refuse_served).
-    crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), KEY_SERVED)?;
+    crate::lockdown_off::served_refusal(crate::consent::remote_session(), KEY_SERVED)?;
     // From the main menu (or typed bare) at a terminal: ask for the group
     // instead of refusing. Without a terminal, --group stays required.
     let groups = if own.is_none() && groups.is_empty() && !json_output && interactive_allowed() {
@@ -329,7 +329,7 @@ pub(crate) async fn key_create_cmd(
             &*crate::phone_ask::core(&config_dir),
             tunlion_objects::AskPayload::Object(Box::new(object.clone())),
             true,
-            crate::phone_ask::served_marked(),
+            crate::consent::remote_session(),
             now,
         )
         .is_some();
@@ -339,7 +339,7 @@ pub(crate) async fn key_create_cmd(
             crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none()
         });
     let (signed, counter) = if use_phone {
-        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: can_prompt, touchid: true }, &verifier)?
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { given: None, owner_key: can_prompt, touchid: true }, &verifier)?
     } else if !can_prompt && touch_id_only(&auth) {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
@@ -349,11 +349,11 @@ pub(crate) async fn key_create_cmd(
             Some(name) => owned_key_reason(name, expires_at),
             None => key_reason(&groups, uses, expires_at, ephemeral),
         };
-        let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, &reason)
+        let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, &reason, &crate::consent::os_unlock()?)
             .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
         (signed, None)
     } else {
-        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: can_prompt, touchid: true }, &verifier)?
+        crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { given: None, owner_key: can_prompt, touchid: true }, &verifier)?
     };
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
@@ -453,7 +453,7 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
         return crate::owner_proof::print_or_json_challenge(&object, Some(&ps), &auth, &verifier, json_output, None, None);
     }
     // Revoking only narrows, so any owner proof may sign it.
-    let (signed, counter) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: true, touchid: true }, &verifier)?;
+    let (signed, counter) = crate::owner_ceremony::sign_blocking(&config_dir, &ps, object, &auth, crate::owner_ceremony::Proof { given: None, owner_key: true, touchid: true }, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     crate::membership_confirm::after_change().await;

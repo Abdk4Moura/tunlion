@@ -24,12 +24,12 @@ use crate::ui::{self, Tone};
 /// The menu's first page. Every registry key sits in exactly one group (a test
 /// holds this), so a new setting cannot be left out of the menu.
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
-    ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only", "lockdown"]),
+    ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only", "lockdown", "telemetry"]),
     (
         "Shell",
         &["shell-user", "shell-program", "gate.settle_ms"],
     ),
-    ("Connections", &["relay", "server", "prefer", "avoid", "only", "warm-max", "warm-peers"]),
+    ("Connections", &["relay", "server", "stun", "direct-port", "prefer", "avoid", "only", "warm-max", "warm-peers"]),
     (
         "Network",
         &[
@@ -37,8 +37,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
             "l3-mode",
             "wireguard",
             "auto-proxy",
-            "advertise-routes",
-            "accept-routes",
+            "exit-node",
             "route-snat",
             "network.transports",
             "network.lan-skip",
@@ -416,7 +415,7 @@ async fn scope_screen(s: &'static Setting, crumb: &str, peer: Option<&str>, dry_
                 return Ok(Next::Done);
             }
             Action::Edit => {
-                let edited = control(s, peer, &value)?;
+                let edited = if s.key == "exit-node" { exit_control(&value).await? } else { control(s, peer, &value)? };
                 erase(shown_lines);
                 match edited {
                     Edited::Value(v, hard) => {
@@ -473,6 +472,21 @@ fn control(s: &Setting, peer: Option<&str>, value: &str) -> Result<Edited> {
     let ordered = s.key == "prefer";
     let hard = ordered && settings::prefer_strength(peer) == "hard";
     run_checklist(Checklist::new(&saved, offered, ordered, hard))
+}
+
+/// The `exit-node` control: the exit nodes the owner granted this device, as
+/// the running daemon holds them, and None.
+async fn exit_control(value: &str) -> Result<Edited> {
+    let l3 = crate::l3_state::current().await;
+    let allowed: Vec<String> = l3["exits"]["allowed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    let c = crate::api_types::exit_choices(&allowed, l3["exits"]["inUse"].as_str(), value);
+    let labels: Vec<String> = c.rows.iter().map(|(_, l)| l.clone()).collect();
+    Ok(match codeentry::pick_opts("", &labels, PickOpts { collapse: Some(Collapse::Erase), initial: c.picked, ..Default::default() })? {
+        Picked::Item(i) if c.rows[i].0 == value => Edited::Unchanged,
+        Picked::Item(i) => Edited::Value(c.rows[i].0.clone(), false),
+        Picked::Interrupted => Edited::Interrupted,
+        _ => Edited::Back,
+    })
 }
 
 /// A checklist's state, apart from the terminal. With `ordered`, the order
@@ -869,10 +883,6 @@ mod tests {
         assert_eq!(judge_line(warm, "8", "12").0, Tone::Ok);
         let server = settings::find("server").unwrap();
         assert!(judge_line(server, "ftp://x", "").1.contains("http(s)"));
-        let routes = settings::find("advertise-routes").unwrap();
-        assert_eq!(judge_line(routes, "192.168.1.0/24,10.0.0.0/8", "").0, Tone::Ok);
-        assert_eq!(judge_line(routes, "192.168.1.0", "").0, Tone::Warn);
-        assert_eq!(judge_line(routes, "", "10.0.0.0/8").0, Tone::Ok, "empty withdraws the routes");
         let addr = settings::find("tun-addr").unwrap();
         for ok in ["auto", "", "10.9.0.1/24", "fd00::1/64"] {
             assert_eq!(judge_line(addr, ok, "x").0, Tone::Ok, "{ok}");

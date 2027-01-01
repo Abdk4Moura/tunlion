@@ -46,9 +46,9 @@ pub(crate) fn exe_id(path: &Path) -> Option<api::ExeId> {
     Some(api::ExeId { created: secs(m.created()), dev, ino, len: m.len(), mtime: secs(m.modified()).unwrap_or(0) })
 }
 
-/// Whether two identities name the same file. Each field counts only when
-/// both sides have it: a record written by an older build carries no
-/// dev/inode, and that alone must not read as a replaced binary.
+/// Whether two identities name the same file. Each optional field counts
+/// only when both sides have it (a filesystem without creation times, a
+/// platform without a device and inode).
 pub(crate) fn same_file(a: &api::ExeId, b: &api::ExeId) -> bool {
     fn agree<T: PartialEq>(x: &Option<T>, y: &Option<T>) -> bool {
         match (x, y) {
@@ -309,17 +309,11 @@ mod tests {
         assert!(s.contains("systemctl --user restart tunlion"), "{s}");
     }
 
-    /// A record from an older build has no dev/inode: comparing it with a
-    /// reading that has them must not call the daemon stale.
+    /// The same size and times on another inode is another file.
     #[test]
-    fn a_record_without_an_inode_is_not_stale_by_that_alone() {
-        let old = api::ExeId { created: Some(2), dev: None, ino: None, len: 3, mtime: 4 };
+    fn the_same_times_on_another_inode_is_stale() {
         let now = api::ExeId { created: Some(2), dev: Some(5), ino: Some(6), len: 3, mtime: 4 };
-        assert!(!is_stale(&rec(42, Some(old)), Some(&now), false));
-        // An older record also reads back from JSON with no dev/ino at all.
-        let r: api::ExeId = serde_json::from_str(r#"{"created":2,"len":3,"mtime":4}"#).unwrap();
-        assert_eq!((r.dev, r.ino), (None, None));
-        // The same size and times on another inode is another file.
+        assert!(!is_stale(&rec(42, Some(now.clone())), Some(&now), false));
         let moved = api::ExeId { ino: Some(7), ..now.clone() };
         assert!(is_stale(&rec(42, Some(now)), Some(&moved), false));
     }

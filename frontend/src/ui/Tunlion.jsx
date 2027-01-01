@@ -20,8 +20,10 @@ import { randomDeviceName } from '../lib/identity.js'
 import { mintNameplate } from '../lib/words.js'
 import { deviceRowKey, devicesDedupe } from '../lib/devices.js'
 import { oneRowPerDevice } from '../net/app/peerRows.js'
-import { secondsLeft, durationLabel } from '../net/app/temporaryAccess.js'
+import { untilLine } from '../net/app/temporaryAccess.js'
 import { codeFeedback } from './codeFeedback.js'
+import { landingFromStorage, TEMPORARY_KEY } from './landing.js'
+import { telemetryEnabled, setTelemetryEnabled } from '../lib/tel.js'
 
 // Relay honesty (transport-resilience P1, §3.5). Relay (TURN) is still
 // end-to-end encrypted but is NOT a direct link; the "no middleman on the wire"
@@ -74,11 +76,7 @@ function TemporaryAccessCard({ access, peer, onAccept, onDecline, onEnd, onOpenS
     const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
     return () => clearInterval(t)
   }, [access.phase])
-  const left = secondsLeft(access.lifetime || 'UntilEnded', now)
-  const endsAt = access.lifetime && access.lifetime !== 'UntilEnded'
-    ? new Date(access.lifetime.ExpiresAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : null
-  const until = left == null ? 'until they end it' : `for ${durationLabel(left)} more (ends at ${endsAt})`
+  const until = untilLine(access.lifetime, now)
   // The name the other device gave itself: not proven, so shown as such.
   const who = access.name ? `"${access.name}"` : 'the other device'
   const box = { display: 'grid', gap: 10, padding: '14px 16px', borderRadius: 10, border: '1.5px solid ' + T.ink, background: T.soft }
@@ -804,6 +802,28 @@ function DeviceNameField({ name, onRename, T, narrow }) {
   )
 }
 
+// Connection diagnostics, on unless turned off. Same wording as the CLI's
+// setup prompt; the decision itself is telemetryEnabled() in lib/tel.js.
+function TelemetryToggle({ T }) {
+  const [on, setOn] = useState(() => telemetryEnabled())
+  return (
+    <label data-testid="telemetry-toggle" style={{
+      display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer',
+      fontSize: 13, lineHeight: 1.5, color: T.sub,
+    }}>
+      <input
+        type="checkbox"
+        data-testid="telemetry-checkbox"
+        className="tl-focus"
+        checked={on}
+        onChange={(e) => setOn(setTelemetryEnabled(e.target.checked))}
+        style={{ marginTop: 3, accentColor: T.ink }}
+      />
+      <span>Send connection diagnostics to help fix failures? Timings and failure reasons only, no names or contents.</span>
+    </label>
+  )
+}
+
 export default function Tunlion(props) {
   const { state, onSendFiles, onAccept, onDecline, onSave, onClear, onCopyRoomLink,
     onPairWithCode, onReceiveWithCode, onGenerateCode, onUseAutoRoom, onAcceptKeep, onDeclineKeep,
@@ -824,13 +844,16 @@ export default function Tunlion(props) {
 
   const isDeepLink = !!initialCode || state.scope === 'link'
   const [toast, showToast] = useToast()
-  const [screen, setScreen] = useState(() => {
-    try {
-      return !isDeepLink && localStorage.getItem('tunlion.connected') === '1' ? 'devices' : 'home'
-    } catch {
-      return 'home'
-    }
+  // Where this visit starts, decided once at mount (see landing.js).
+  const [landed] = useState(() => {
+    let storage = null
+    try { storage = localStorage } catch {}
+    return landingFromStorage(storage, { deepLink: isDeepLink, knownDevices: knownDevices.length })
   })
+  const [screen, setScreen] = useState(landed.screen)
+  // A temporary session that ran here and is gone: said once on Home, until
+  // a new code is entered.
+  const [temporaryEndedNotice, setTemporaryEndedNotice] = useState(landed.notice === 'temporary-ended')
 
   useEffect(() => {
     if (isDeepLink) setScreen('home')
@@ -1158,6 +1181,27 @@ export default function Tunlion(props) {
     }
   }, [readyPeers.length, state.pairStatus])
 
+  // A temporary session leaves nothing behind but this mark, so the next visit
+  // can say it ended. Remembering a device makes the mark moot.
+  useEffect(() => {
+    try {
+      if (knownDevices.length > 0 || state.pairStatus === 'paired') localStorage.removeItem(TEMPORARY_KEY)
+      else if (state.temporaryAccess) localStorage.setItem(TEMPORARY_KEY, '1')
+    } catch {}
+  }, [!!state.temporaryAccess, knownDevices.length, state.pairStatus])
+  useEffect(() => {
+    if (state.temporaryAccess || state.pairStatus) setTemporaryEndedNotice(false)
+  }, [!!state.temporaryAccess, state.pairStatus])
+
+  const temporaryEndedLine = temporaryEndedNotice && !state.temporaryAccess ? (
+    <div role="status" data-testid="temporary-ended-notice" style={{
+      padding: '12px 14px', borderRadius: 10, border: '1px solid ' + T.rule, background: T.soft,
+      fontSize: 14.5, lineHeight: 1.5,
+    }}>
+      Your temporary session ended. Ask for a new code to connect again.
+    </div>
+  ) : null
+
   const temporaryCard = state.temporaryAccess ? (
     <TemporaryAccessCard access={state.temporaryAccess}
       peer={peers.find((p) => p.id === state.temporaryAccess.peerId) || null}
@@ -1167,6 +1211,7 @@ export default function Tunlion(props) {
 
   const codeEntryBlock = (
     <div style={{ display: 'grid', gap: 12 }}>
+      {temporaryEndedLine}
       {temporaryCard}
       {scope === 'code' && state.roomCode
         ? <CodeCard code={state.roomCode} onDone={onUseAutoRoom || (() => {})} T={T} narrow={narrow} toast={showToast} />
@@ -1269,6 +1314,7 @@ export default function Tunlion(props) {
         Remembered devices are stored only in this browser. Clearing site data forgets them. What each device lets this browser do is decided on that device.{' '}
         <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>What is tunlion?</a>
       </p>
+      <TelemetryToggle T={T} />
     </>,
   )
 

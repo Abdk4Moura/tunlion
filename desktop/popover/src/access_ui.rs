@@ -2,19 +2,24 @@
 //! Rules page, the composer, the Groups page and a device's groups. It reads
 //! `rules --json` and `groups --json`, asks `--preview --json` before every
 //! change, and runs one CLI verb per change: `grant`/`never` (Save),
-//! `revoke`, `pending confirm|discard NAME`, `group NAME add|remove DEVICE`.
+//! `revoke`, `pending confirm|discard NAME`, `group NAME add|remove DEVICE`,
+//! `group ID rename NEW` and `group ID delete`.
+//! It reads `pending list --json` too: a group change queued for owner proof
+//! shows where it applies, with the queued rule's Confirm and Discard.
 //! The words and argv come from tunlion_desktop_common::access; nothing here
 //! works out who a rule reaches.
 
 use super::{Ctx, State};
-use crate::{Access, AppWindow, Choice, MemberRow, OtherRow, RuleRow};
+use crate::window_model as wm;
+use crate::{Access, AppWindow, Choice, ExitRow, MemberRow, OtherRow, RouteRow, RuleRow, UseRow, WaitRow};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::time::Duration;
 use tunlion_desktop_common as common;
 use tunlion_desktop_common::access as ax;
 
-/// A membership change waiting for Save: where it shows, and what it is.
+/// A group change waiting for Save: where it shows ("group", "device",
+/// "create", "rename", "delete"), and what it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Move {
     pub at: &'static str,
@@ -31,11 +36,19 @@ pub(super) struct Move {
 pub(super) struct AccessState {
     /// None: the CLI has no `rules`/`groups` (or did not answer).
     pub rules: Option<Vec<ax::Rule>>,
+    /// What the form may offer, as the CLI says (`rules --json` `forms`):
+    /// None offers every choice.
+    pub forms: Option<ax::Forms>,
     pub groups: Option<Vec<ax::Group>>,
     pub composing: bool,
     pub never: bool,
     pub who: Option<ax::Sel>,
+    /// An index into `verbs()`: the fixed verbs, then `routes`.
     pub verb: usize,
+    /// The prefixes this composer offers as `route:CIDR` verbs, after the
+    /// fixed ones, each with the CLI's `exit`: the router's
+    /// (`wm::composer_routes`), when Share with… or Use a network opened it.
+    pub routes: Vec<tunlion_desktop_common::api_types::RouteOffer>,
     pub on: Option<ax::Sel>,
     pub until: usize,
     pub patterning: bool,
@@ -57,6 +70,10 @@ pub(super) struct AccessState {
     pub change_effect: (i32, String),
     pub change_for: Option<Vec<String>>,
     pub busy: bool,
+    /// The CLI queued the last change and said it is confirmed on this
+    /// device, at its terminal, with this argv (`confirm_here`): the page
+    /// offers "Approve in a terminal". None otherwise.
+    pub confirm_here: Option<Vec<String>>,
     pub said: (i32, String),
     /// The open slot's filter, as typed.
     pub query: String,
@@ -65,9 +82,29 @@ pub(super) struct AccessState {
     pub gains: String,
     pub loses: String,
     pub refusal: String,
+    /// `groups --json`'s devices (name, key): a queued change names a
+    /// device by its key.
+    pub devices: Vec<(String, String)>,
+    /// The group changes waiting for owner proof (`pending list --json`).
+    pub waiting: Vec<ax::Waiting>,
+    /// Why there are no rules or groups to show, in words (empty: not read
+    /// yet).
+    pub missing: String,
+    /// Revoke or End now pressed on this rule (by key): asked, not run.
+    pub asking: Option<(ax::Taking, String)>,
 }
 
 impl AccessState {
+    /// The verbs the composer offers now, in its order.
+    fn verbs(&self) -> Vec<String> {
+        ax::VERBS
+            .iter()
+            .map(|v| v.to_string())
+            .chain(self.routes.iter().map(|o| ax::route_verb(&o.cidr)))
+            .filter(|v| self.forms.as_ref().is_none_or(|f| f.verb_ok(self.never, v)))
+            .collect()
+    }
+
     fn known(&self) -> Vec<String> {
         ax::known_devices(self.groups.as_deref().unwrap_or_default(), self.rules.as_deref().unwrap_or_default())
     }
@@ -80,7 +117,14 @@ impl AccessState {
     }
 
     fn on_list(&self, slot: i32) -> Vec<ax::Sel> {
-        let all = ax::sel_choices(self.groups.as_deref().unwrap_or_default(), &self.known(), false);
+        let groups = self.groups.as_deref().unwrap_or_default();
+        let verb = self.verbs().get(self.verb).cloned().unwrap_or_default();
+        // Only where the CLI takes this verb (a service takes connect, a
+        // never is on devices).
+        let all: Vec<ax::Sel> = ax::sel_choices(groups, &self.known(), false)
+            .into_iter()
+            .filter(|o| self.forms.as_ref().is_none_or(|f| f.on_ok(self.never, &verb, &ax::on_kind(o, groups))))
+            .collect();
         if slot == 3 { ax::narrow(&all, &self.query) } else { all }
     }
 
@@ -95,28 +139,82 @@ impl AccessState {
         tabs.iter().find(|g| g.name == self.group).or(tabs.first()).copied()
     }
 
+    /// Close the composer, cancelled or saved: its sentence ends with it, so
+    /// it opens again on a new one. A sentence kept without its effect
+    /// would show whole with a Save that cannot be pressed.
+    fn close_composer(&mut self) {
+        self.composing = false;
+        self.never = false;
+        self.who = None;
+        self.verb = 0;
+        self.routes.clear();
+        self.on = None;
+        self.until = 0;
+        self.patterning = false;
+        self.pattern.clear();
+        self.effect = (0, String::new());
+        self.effect_for = None;
+        self.matches.clear();
+        self.query.clear();
+        self.problem.clear();
+        self.gains.clear();
+        self.loses.clear();
+        self.refusal.clear();
+        // A preview still out is for the old sentence.
+        self.asked += 1;
+    }
+
+    /// Leave the page: a change waiting for Save, an open group list, a
+    /// rename and Create a group belong to the page they were started on.
+    /// Nothing waiting was signed, so nothing is lost but the preview.
+    fn leave_page(&mut self) {
+        self.asking = None;
+        self.change = None;
+        self.change_for = None;
+        self.change_effect = (0, String::new());
+        self.rename_problem.clear();
+        self.asked += 1;
+    }
+
     pub fn draft(&self, now: u64) -> Option<ax::Draft> {
         let who = self.who.clone().filter(|w| w.kind != "pattern" || !w.name.trim().is_empty())?;
-        let d = ax::Draft { never: self.never, who, verb: ax::VERBS.get(self.verb)?.to_string(), on: self.on.clone()?, until: ax::UNTILS.get(self.until).and_then(|u| u.at(now)) };
+        let d = ax::Draft { never: self.never, who, verb: self.verbs().get(self.verb)?.clone(), on: self.on.clone()?, until: ax::UNTILS.get(self.until).and_then(|u| u.at(now)) };
         d.complete().then_some(d)
     }
 }
 
-/// The CLI read for these pages: `rules --json` and `groups --json`.
-pub(super) fn read() -> (Option<Value>, Option<Value>) {
-    (common::run_json(&["rules", "--json"], super::READ), common::run_json(&["groups", "--json"], super::READ))
+/// One read for these pages: `rules --json`, `groups --json` and `pending
+/// list --json`, each as it ended.
+pub(super) type Reads = (common::DaemonReply<Value>, common::DaemonReply<Value>, common::DaemonReply<Value>);
+
+/// The CLI read for these pages.
+pub(super) fn read() -> Reads {
+    // Three processes at once, as the window's other reads.
+    std::thread::scope(|sc| {
+        let run = |argv: &'static [&'static str]| sc.spawn(move || common::run_json(argv, super::READ));
+        let (rules, groups, pending) = (run(&["rules", "--json"]), run(&["groups", "--json"]), run(&["pending", "list", "--json"]));
+        // A read whose thread died is a read with no answer.
+        let got = |h: std::thread::ScopedJoinHandle<'_, common::DaemonReply<Value>>| h.join().unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+        (got(rules), got(groups), got(pending))
+    })
 }
 
-/// The contract's own examples (desktop/common/access-contract), for preview renders
-/// and the tests until the CLI's `rules` and `groups` land.
-pub(super) fn contract() -> (Value, Value) {
-    let p = |t: &str| serde_json::from_str(t).expect("desktop/common/access-contract");
-    (p(include_str!("../../common/access-contract/rules.json")), p(include_str!("../../common/access-contract/groups.json")))
+/// The contract's own examples (desktop/common/access-contract), for preview
+/// renders and the tests: the rules and groups, and for `waiting` a queue of
+/// group changes.
+pub(super) fn contract(key: &str) -> Reads {
+    let p = |t: &str| common::DaemonReply::Answered(serde_json::from_str(t).expect("desktop/common/access-contract"));
+    let pending = if key == "waiting" {
+        p(include_str!("../../common/access-contract/pending-groups.json"))
+    } else {
+        common::DaemonReply::Answered(serde_json::json!({"ok": true, "items": []}))
+    };
+    (p(include_str!("../../common/access-contract/rules.json")), p(include_str!("../../common/access-contract/groups.json")), pending)
 }
 
 /// A preview render's state on these pages: "open" shows the first rule
 /// expanded, "compose" the composer with the contract's example sentence and
-/// its effect.
+/// its effect, "asked" End now asked on the first rule with an end.
 pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
     match key {
         "open" => {
@@ -134,13 +232,73 @@ pub(super) fn fixture_state(ui: &AppWindow, s: &mut State, key: &str) {
             a.effect = (2, ax::effect_words(&p));
             (a.gains, a.loses) = ax::effect_parts(&p);
         }
+        // Share with… pressed on studio's exit prefix, pixel picked.
+        "routeexit" => {
+            let routes = s.device("studio").map(wm::composer_routes).unwrap_or_default();
+            let a = &mut s.access;
+            a.composing = true;
+            a.who = Some(ax::Sel::named("device", "pixel"));
+            a.verb = ax::VERBS.len() + routes.iter().position(|o| o.exit).unwrap_or(0);
+            a.routes = routes;
+            a.on = Some(ax::Sel::named("device", "studio"));
+            a.effect = (2, String::new());
+            a.gains = "pixel gains send all internet traffic (exit node) via studio.".into();
+        }
+        // Route rules on studio: its LAN shared with two devices, its exit
+        // granted to this Mac; and, for exituse, the same seen from here.
+        "routegrants" | "exituse" => {
+            let me = s.me.clone();
+            let extra = ax::rules(&serde_json::json!({"ok": true, "rules": [
+                {"name": "9a1e", "kind": "grant", "verb": "route:192.168.1.0/24", "who": {"type": "group", "name": "laptops"}, "on": {"type": "device", "name": "studio"}, "who_matches": [me, "pixel"], "on_matches": ["studio"], "state": "counts"},
+                {"name": "9a1f", "kind": "grant", "verb": "route:0.0.0.0/0", "exit": true, "who": {"type": "device", "name": me}, "on": {"type": "device", "name": "studio"}, "who_matches": [me], "on_matches": ["studio"], "state": "counts"}
+            ]}))
+            .unwrap_or_default();
+            if let Some(r) = s.access.rules.as_mut() {
+                r.extend(extra);
+            }
+        }
+        "asked" => {
+            let now = s.now;
+            let a = &mut s.access;
+            a.asking = a.rules.as_ref().and_then(|r| ax::rule_rows(r, now).into_iter().find(|x| x.ends)).map(|x| (ax::Taking::EndNow, x.key));
+        }
         _ => {}
     }
 }
 
-pub(super) fn apply(s: &mut State, rules: Option<Value>, groups: Option<Value>) {
-    s.access.rules = rules.as_ref().and_then(ax::rules);
-    s.access.groups = groups.as_ref().and_then(ax::groups);
+pub(super) fn apply(s: &mut State, reads: Reads) {
+    apply_reads(&mut s.access, reads);
+}
+
+fn apply_reads(a: &mut AccessState, (rules, groups, pending): Reads) {
+    // Why the pages have no rules or groups: a CLI without them (no JSON,
+    // or a document with none), or a read that did not answer, and why.
+    a.missing = match (&rules, &groups) {
+        (common::DaemonReply::NoAnswer(n), _) | (_, common::DaemonReply::NoAnswer(n)) if *n != common::NoAnswer::Mismatch => {
+            format!("Rules and groups couldn't be read: {n}.")
+        }
+        (common::DaemonReply::Refused(why), _) | (_, common::DaemonReply::Refused(why)) => {
+            format!("Rules and groups couldn't be read: {}.", why.trim_end_matches('.'))
+        }
+        _ => MISSING.into(),
+    };
+    let answered = |r: &common::DaemonReply<Value>| match r {
+        common::DaemonReply::Answered(v) => Some(v.clone()),
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => None,
+    };
+    let (rules, groups, pending) = (answered(&rules), answered(&groups), answered(&pending));
+    a.rules = rules.as_ref().and_then(ax::rules);
+    a.forms = rules.as_ref().and_then(ax::forms);
+    a.groups = groups.as_ref().and_then(ax::groups);
+    a.devices = groups.as_ref().map(ax::devices).unwrap_or_default();
+    a.waiting = pending.as_ref().map(|p| ax::waiting(p, a.groups.as_deref().unwrap_or_default(), &a.devices)).unwrap_or_default();
+}
+
+/// The pages' line where the CLI has no `rules`/`groups`.
+const MISSING: &str = "Rules and groups need a newer tunlion: this one has no `tunlion rules` yet.";
+
+fn wait_rows<'a>(v: impl IntoIterator<Item = &'a ax::Waiting>) -> ModelRc<WaitRow> {
+    ModelRc::new(VecModel::from(v.into_iter().map(|w| WaitRow { key: w.key().into(), words: w.words().into() }).collect::<Vec<_>>()))
 }
 
 fn choices(v: impl IntoIterator<Item = (String, String)>) -> ModelRc<Choice> {
@@ -188,6 +346,19 @@ fn rows(v: Vec<ax::RuleRow>) -> ModelRc<RuleRow> {
 
 /// The device whose groups and access the page shows: this device on its
 /// own page, else the device on show.
+/// The name `rules`/`groups --json` call a device by, for the device the
+/// window addresses as `addr` (its key name, from `devices --json`): by its
+/// key. This device is `me` in both.
+pub(super) fn rules_name(s: &State, addr: &str) -> String {
+    s.device(addr).and_then(|d| ax::rules_name(&s.access.devices, &d.key)).unwrap_or(addr).to_string()
+}
+
+/// The device page (its key name) of the device the rules call `name`
+/// (`access::device_of_rules_name`); None when no row is that device.
+fn device_of_rules_name(s: &State, name: &str) -> Option<String> {
+    ax::device_of_rules_name(&s.devices, |d| d.key.as_str(), &s.access.devices, name).map(|d| d.name.clone())
+}
+
 fn device_shown(s: &State) -> Option<String> {
     if s.sel == "this" {
         Some(s.me.clone())
@@ -203,7 +374,7 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     let a = &s.access;
     let live = a.rules.is_some() && a.groups.is_some();
     g.set_live(live);
-    g.set_missing("Rules and groups need a newer tunlion: this one has no `tunlion rules` yet.".into());
+    g.set_missing(if a.missing.is_empty() { MISSING.into() } else { a.missing.clone().into() });
     let rules = a.rules.clone().unwrap_or_default();
     let groups = a.groups.clone().unwrap_or_default();
     g.set_rules(rows(ax::rule_rows(&rules, s.now)));
@@ -211,6 +382,15 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     g.set_busy(a.busy);
     g.set_said_kind(a.said.0);
     g.set_said(a.said.1.clone().into());
+    g.set_confirm_here(a.confirm_here.is_some());
+
+    // Revoke or End now, asked before it runs.
+    let asked = a.asking.as_ref().and_then(|(t, k)| Some((*t, a.rules.as_ref()?.iter().find(|r| &r.name == k)?)));
+    g.set_ask_key(asked.map(|(_, r)| r.name.clone()).unwrap_or_default().into());
+    let question = asked.map(|(t, r)| t.question(r)).unwrap_or_default();
+    g.set_ask_spoken(question.trim_end_matches('?').into());
+    g.set_ask_question(question.into());
+    g.set_ask_action(asked.map(|(t, _)| t.action()).unwrap_or_default().into());
 
     // The composer.
     g.set_composing(a.composing);
@@ -239,7 +419,8 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     if g.get_query().as_str() != a.query {
         g.set_query(a.query.clone().into());
     }
-    g.set_verb_choices(choices(ax::VERBS.iter().map(|v| (v.to_string(), ax::verb_phrase(v)))));
+    let verbs = a.verbs();
+    g.set_verb_choices(choices(verbs.iter().map(|v| (v.clone(), ax::verb_phrase(v)))));
     g.set_until_choices(choices(ax::UNTILS.iter().map(|u| (String::new(), u.label(s.now)))));
     let at = |list: &[ax::Sel], x: &Option<ax::Sel>| x.as_ref().and_then(|x| list.iter().position(|c| c == x || (c.kind == "pattern" && x.kind == "pattern"))).map_or(-1, |i| i as i32);
     g.set_who(at(&who, &a.who));
@@ -247,9 +428,11 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
     g.set_never(a.never);
     g.set_verb(a.verb as i32);
     g.set_until(a.until as i32);
-    let verb = ax::VERBS.get(a.verb).copied().unwrap_or("shell");
+    let verb = verbs.get(a.verb).map_or("shell", String::as_str);
     g.set_verb_word(ax::verb_phrase(verb).into());
     g.set_prep(ax::prep(verb).into());
+    let exit = a.routes.iter().any(|o| o.exit && ax::route_verb(&o.cidr) == verb);
+    g.set_exit_line(a.composing.then(|| ax::exit_line(exit, a.who.as_ref(), a.on.as_ref())).flatten().unwrap_or_default().into());
     g.set_who_word(a.who.as_ref().map(|w| if w.kind == "pattern" && w.name.is_empty() { "a pattern…".to_string() } else { w.word() }).unwrap_or_else(|| "pick who".into()).into());
     g.set_who_picked(a.who.is_some());
     g.set_on_picked(a.on.is_some());
@@ -275,8 +458,14 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
         g.set_members(ModelRc::new(VecModel::from(ax::member_rows(sg).into_iter().map(|m| MemberRow { name: m.name.into(), removable: m.removable }).collect::<Vec<_>>())));
         g.set_group_rules(rows(ax::group_rule_rows(sg, &rules, s.now)));
         g.set_add_choices(names(&add_list(a, sg)));
+        g.set_group_waits(wait_rows(ax::waiting_for_group(&a.waiting, &sg.id)));
     }
     g.set_creating(a.creating);
+    // Waiting creates: in the form when its name is the one typed, else
+    // above the groups.
+    let in_form = if a.creating { ax::waiting_create(&a.waiting, &a.new_name) } else { None };
+    g.set_form_waits(wait_rows(in_form));
+    g.set_new_waits(wait_rows(a.waiting.iter().filter(|w| w.kind == ax::WaitKind::Create && Some(*w) != in_form)));
     let problem = if a.new_name.is_empty() { String::new() } else { ax::group_name_problem(&a.new_name, &groups).unwrap_or_default() };
     g.set_new_problem(problem.into());
     g.set_rename_problem(a.rename_problem.clone().into());
@@ -293,14 +482,91 @@ pub(super) fn render(ui: &AppWindow, s: &State) {
 
     // A device's groups and what others can do on it.
     if let Some(d) = device_shown(s) {
-        g.set_dev_name(d.clone().into());
-        let mine = ax::groups_of(&groups, &d);
+        // Drawn by its name; matched in the rules and groups by theirs.
+        let named = rules_name(s, &d);
+        g.set_dev_name(s.device(&d).map_or_else(|| d.clone(), |x| x.shown()).into());
+        let mine = ax::groups_of(&groups, &named);
         g.set_dev_groups(ModelRc::new(VecModel::from(mine.iter().map(|x| SharedString::from(x.as_str())).collect::<Vec<_>>())));
-        g.set_join_choices(names(&join_list(a, &d)));
+        g.set_dev_waits(wait_rows(ax::waiting_for_device(&a.waiting, &named)));
+        g.set_join_choices(names(&join_list(a, &named)));
         g.set_others(ModelRc::new(VecModel::from(
-            ax::other_rows(&rules, &d).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
+            ax::other_rows(&rules, &named).into_iter().map(|o| OtherRow { what: o.what.into(), who: o.who.into(), from: o.from.into(), never: o.never, rule: o.rule.into() }).collect::<Vec<_>>(),
         )));
+        // The networks it is on (what it serves, then what it says it is
+        // on, then its exit when it forwards), each with who the rules let
+        // use it; its exit node grants; and the networks it could use
+        // through the devices that forward, each with its state.
+        let rules_read = a.rules.as_deref();
+        let shown = s.device(&d).cloned();
+        let mut rows: Vec<RouteRow> = shown
+            .as_ref()
+            .map(|x| wm::router_nets(x, rules_read))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| RouteRow {
+                words: if n.iface.is_empty() { n.cidr.clone() } else { format!("{} ({})", n.cidr, n.iface) }.into(),
+                spoken: format!("Grant access to {d}'s {}…", n.cidr).into(),
+                cidr: n.cidr.into(),
+                exit: false,
+                state: n.state.into(),
+                sub: n.sub.into(),
+                shared: n.shared,
+            })
+            .collect();
+        let exits = rules_read.map(|all| wm::exit_users(&d, &shown.as_ref().map(wm::Device::shown).unwrap_or_else(|| d.clone()), all)).unwrap_or_default();
+        if shown.as_ref().is_some_and(|x| wm::composer_routes(x).iter().any(|o| o.exit)) {
+            rows.push(RouteRow {
+                cidr: tunlion_desktop_common::api_types::EXIT_ROUTE.into(),
+                words: "Exit node".into(),
+                exit: true,
+                spoken: format!("Grant a device {d} as exit node…").into(),
+                state: if rules_read.is_none() { "" } else if exits.is_empty() { "Not granted" } else { "Granted" }.into(),
+                sub: format!("All internet traffic of a device granted it goes out through {d}.").into(),
+                shared: !exits.is_empty(),
+            });
+        }
+        g.set_dev_routes(ModelRc::new(VecModel::from(rows)));
+        g.set_dev_exits(ModelRc::new(VecModel::from(exits.into_iter().map(|x| ExitRow { rule: x.rule.into(), who: x.who.into(), sub: x.sub.into() }).collect::<Vec<_>>())));
+        let l3_exits = s.status.pointer("/l3/exits");
+        g.set_ask_owner(wm::asks_owner(d == s.me, &s.status));
+        g.set_dev_uses(ModelRc::new(VecModel::from(
+            wm::use_offers(&s.devices, &d)
+                .into_iter()
+                .map(|u| {
+                    let state = wm::use_state(&u, rules_read, &d, &s.me, l3_exits);
+                    UseRow { router: u.router.into(), cidr: u.cidr.into(), exit: u.exit, words: u.words.into(), state: state.into() }
+                })
+                .collect::<Vec<_>>(),
+        )));
+    } else {
+        g.set_dev_routes(ModelRc::default());
+        g.set_dev_exits(ModelRc::default());
+        g.set_dev_uses(ModelRc::default());
     }
+}
+
+/// Open the composer on the Rules page for a router's prefix: the verb
+/// `route:CIDR` (the router's other offers one pick away), where = the
+/// router, and who as given (None: the owner picks, its picker open). The
+/// one composer: its effect before Save, its Confirm, its refusal.
+fn compose_route(c: &Ctx, who: Option<ax::Sel>, router: &str, cidr: &str) {
+    let Some(routes) = c.st.borrow().device(router).map(wm::composer_routes).filter(|r| r.iter().any(|x| x.cidr == cidr)) else { return };
+    c.select("rules");
+    {
+        let mut s = c.st.borrow_mut();
+        s.access.said = (0, String::new());
+        let a = &mut s.access;
+        a.close_composer();
+        a.composing = true;
+        a.verb = ax::VERBS.len() + routes.iter().position(|x| x.cidr == cidr).unwrap_or(0);
+        a.routes = routes;
+        a.who = who.clone();
+        a.on = Some(ax::Sel::named("device", router));
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        ui.global::<Access>().set_slot(if who.is_none() { 0 } else { -1 });
+    }
+    ask_effect(c);
 }
 
 fn add_list(a: &AccessState, g: &ax::Group) -> Vec<String> {
@@ -364,8 +630,10 @@ fn ask_effect(c: &Ctx) {
                 return;
             }
             let pattern = s.access.who.clone().filter(|w| w.kind == "pattern").map(|w| w.name);
-            match v.flatten().map(|v| ax::preview(&v)) {
-                Some(Ok(p)) => {
+            // The worker died: no answer.
+            let v = v.unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+            match v.map(|v| ax::preview(&v)) {
+                common::DaemonReply::Answered(Ok(p)) => {
                     s.access.effect = (2, ax::effect_words(&p));
                     (s.access.gains, s.access.loses) = ax::effect_parts(&p);
                     let mut save = argv.clone();
@@ -376,12 +644,12 @@ fn ask_effect(c: &Ctx) {
                         _ => String::new(),
                     };
                 }
-                Some(Err(why)) => {
+                common::DaemonReply::Answered(Err(why)) | common::DaemonReply::Refused(why) => {
                     s.access.effect = (3, why);
                     s.access.effect_for = None;
                 }
-                None => {
-                    s.access.effect = (3, "tunlion did not answer; nothing was worked out.".into());
+                common::DaemonReply::NoAnswer(n) => {
+                    s.access.effect = (3, format!("Nothing was worked out: {n}."));
                     s.access.effect_for = None;
                 }
             }
@@ -393,7 +661,13 @@ fn ask_effect(c: &Ctx) {
 
 /// Work out the effect of a membership change, before Save.
 fn change_args(m: &Move, preview: bool) -> Vec<String> {
-    if m.rename.is_empty() { ax::group_args(&m.group_ref, m.add, &m.device, preview) } else { ax::rename_args(&m.group_ref, &m.rename, preview) }
+    if m.at == "delete" {
+        ax::delete_args(&m.group_ref, preview)
+    } else if m.rename.is_empty() {
+        ax::group_args(&m.group_ref, m.add, &m.device, preview)
+    } else {
+        ax::rename_args(&m.group_ref, &m.rename, preview)
+    }
 }
 
 fn ask_change(c: &Ctx, m: Move) {
@@ -420,14 +694,23 @@ fn ask_change(c: &Ctx, m: Move) {
             }
             let now = s.now;
             let rules = s.access.rules.clone().unwrap_or_default();
-            let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &m.device);
-            match v.flatten().map(|v| ax::preview(&v)) {
-                Some(Ok(p)) => {
-                    s.access.change_effect = (2, if m.rename.is_empty() { ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now) } else { ax::rename_effect(&p, &m.group, &m.rename) });
+            let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &rules_name(&s, &m.device));
+            // The worker died: no answer.
+            let v = v.unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+            match v.map(|v| ax::preview(&v)) {
+                common::DaemonReply::Answered(Ok(p)) => {
+                    let words = if m.at == "delete" {
+                        ax::delete_effect(&p)
+                    } else if m.rename.is_empty() {
+                        ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now)
+                    } else {
+                        ax::rename_effect(&p, &m.group, &m.rename)
+                    };
+                    s.access.change_effect = (2, words);
                     s.access.change_for = Some(change_args(&m, false));
                 }
-                Some(Err(why)) => s.access.change_effect = (3, why),
-                None => s.access.change_effect = (3, "tunlion did not answer; nothing was worked out.".into()),
+                common::DaemonReply::Answered(Err(why)) | common::DaemonReply::Refused(why) => s.access.change_effect = (3, why),
+                common::DaemonReply::NoAnswer(n) => s.access.change_effect = (3, format!("Nothing was worked out: {n}.")),
             }
             drop(s);
             redraw(&c2);
@@ -435,9 +718,36 @@ fn ask_change(c: &Ctx, m: Move) {
     );
 }
 
+/// What a change's steps come to: its outcome and the CLI's own words.
+type StepsDone = Box<dyn Fn(&Ctx, common::grants::Outcome, Option<String>)>;
+
+thread_local! {
+    /// The running change's answer, until its steps end (one at a time).
+    static RUNNING: std::cell::RefCell<Option<StepsDone>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Run steps in order, stopping at the first that did not happen; then read
 /// the rules and groups again and say what happened. One at a time.
 fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+    run_owner_steps(c, steps, move |c, r, _| done(c, r));
+}
+
+/// Run one CLI rule action (`grants end-rule|extend-rule RULE`): the CLI
+/// acts on the rule as it lists it at that moment, as one change, and says
+/// what it did; then read the rules and groups again. One at a time.
+fn run_rule_action(c: &Ctx, argv: Vec<String>, done: impl Fn(&Ctx, common::grants::Outcome, Option<String>) + 'static) {
+    run_owner_steps(c, vec![argv], done);
+}
+
+/// THE runner of every change on the Rules and Groups pages. Each is an
+/// owner action: it runs as the window's owner proof run
+/// (`ProofFor::Access`), so the CLI reaches the person at this window (the
+/// phone ask shown here, then Touch ID, Windows Hello or the OS password)
+/// instead of queueing it as if nobody were there.
+fn run_owner_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome, Option<String>) + 'static) {
+    if steps.is_empty() || c.st.borrow().proof.is_some() {
+        return;
+    }
     {
         let mut s = c.st.borrow_mut();
         if s.access.busy {
@@ -446,33 +756,71 @@ fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grant
         s.access.busy = true;
         s.access.said = (3, "Working…".into());
     }
+    c.st.borrow_mut().access.confirm_here = None;
     redraw(c);
+    RUNNING.with(|r| *r.borrow_mut() = Some(Box::new(done)));
+    super::start_proof(c, super::ProofFor::Access { steps }, false);
+    // It could not start (the window already said why): nothing runs.
+    if c.st.borrow().proof.is_none() {
+        RUNNING.with(|r| r.borrow_mut().take());
+        c.st.borrow_mut().access.busy = false;
+        redraw(c);
+    }
+}
+
+/// A step of a change ended (`finish_proof`): the next step, or the read
+/// again and the change's answer.
+pub(super) fn step_done(c: &Ctx, steps: Vec<Vec<String>>, code: Option<i32>, out: String) {
+    let ran: common::Ran = match code {
+        Some(0) => common::DaemonReply::Answered(out),
+        Some(code) => common::DaemonReply::Refused(common::Exited { code, out }),
+        None => common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut),
+    };
+    let outcome = common::grants::outcome(&ran);
+    // Where a queued change is confirmed is the CLI's to say, never the
+    // window's: on the primary itself it is this device, at its terminal.
+    let here = match (&outcome, &ran) {
+        (common::grants::Outcome::Queued, common::DaemonReply::Refused(e)) => common::grants::confirm_here(&e.out),
+        _ => None,
+    };
+    if outcome == common::grants::Outcome::Signed && steps.len() > 1 {
+        super::start_proof(c, super::ProofFor::Access { steps: steps[1..].to_vec() }, false);
+        if c.st.borrow().proof.is_some() {
+            return;
+        }
+    }
+    let message = match (&outcome, &ran) {
+        (common::grants::Outcome::Signed, common::DaemonReply::Answered(out)) => common::grants::done(out).map(|d| d.message),
+        _ => None,
+    };
     let c2 = c.clone();
-    crate::off_thread(
-        move || {
-            let mut last = common::grants::Outcome::Signed;
-            for a in &steps {
-                let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-                let r = common::run_cli_said(&argv, Duration::from_secs(60));
-                last = common::grants::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
-                if last != common::grants::Outcome::Signed {
-                    break;
-                }
-            }
-            (last, read())
-        },
-        move |out| {
-            c2.st.borrow_mut().access.busy = false;
-            match out {
-                Some((r, (rules, groups))) => {
-                    apply(&mut c2.st.borrow_mut(), rules, groups);
-                    done(&c2, r);
-                }
-                None => c2.st.borrow_mut().access.said = (2, "The change stopped unexpectedly; `tunlion rules` shows what holds.".into()),
-            }
-            redraw(&c2);
-        },
-    );
+    crate::off_thread(read, move |reads| {
+        c2.st.borrow_mut().access.busy = false;
+        if let Some(reads) = reads {
+            apply(&mut c2.st.borrow_mut(), reads);
+        }
+        if let Some(done) = RUNNING.with(|r| r.borrow_mut().take()) {
+            done(&c2, outcome.clone(), message.clone());
+        }
+        if let Some(argv) = here.clone() {
+            let mut s = c2.st.borrow_mut();
+            s.access.said = (2, common::grants::NO_PROMPT_HERE.into());
+            s.access.confirm_here = Some(argv);
+        }
+        redraw(&c2);
+    });
+}
+
+/// The person chose to approve in a terminal instead: the change is theirs
+/// to finish there.
+pub(super) fn left_to_terminal(c: &Ctx, opened: bool) {
+    RUNNING.with(|r| r.borrow_mut().take());
+    {
+        let mut s = c.st.borrow_mut();
+        s.access.busy = false;
+        s.access.said = if opened { (3, "Approve the change in the terminal that opened.".into()) } else { (2, "No terminal found; pick one in Settings.".into()) };
+    }
+    redraw(c);
 }
 
 fn said(c: &Ctx, r: &common::grants::Outcome, done: String) -> bool {
@@ -481,27 +829,59 @@ fn said(c: &Ctx, r: &common::grants::Outcome, done: String) -> bool {
         common::grants::Outcome::Signed => (1, done),
         common::grants::Outcome::Queued => (3, common::grants::QUEUED_LINE.into()),
         common::grants::Outcome::Refused(why) => (2, why.clone()),
+        common::grants::Outcome::NoAnswer(n) => (2, format!("Couldn't confirm the change: {n}. `tunlion rules` shows what holds.")),
     };
-    !matches!(r, common::grants::Outcome::Refused(_))
+    !matches!(r, common::grants::Outcome::Refused(_) | common::grants::Outcome::NoAnswer(_))
 }
 
 fn rule(c: &Ctx, key: &str) -> Option<ax::Rule> {
     c.st.borrow().access.rules.as_ref()?.iter().find(|r| r.name == key).cloned()
 }
 
+/// A queued change by its row's key, for Confirm and Discard: a queued rule
+/// (one item) or a waiting group change (a create is two). Its words, and the
+/// steps that confirm or discard it, by name.
+fn queued(c: &Ctx, key: &str, confirm: bool) -> Option<(String, Vec<Vec<String>>)> {
+    if let Some(r) = rule(c, key).filter(|r| r.state == "queued") {
+        return Some((ax::sentence(&r), vec![ax::pending_args(confirm, &r.name)]));
+    }
+    let s = c.st.borrow();
+    let w = s.access.waiting.iter().find(|w| w.key() == key)?;
+    Some((w.words(), ax::waiting_args(w, confirm)))
+}
+
+/// Revoke or End now: asked first (`render` shows the question on the
+/// rule's row); nothing runs until it is answered.
+fn ask_first(c: &Ctx, taking: ax::Taking, key: &str) {
+    if rule(c, key).is_none() {
+        return;
+    }
+    c.st.borrow_mut().access.asking = Some((taking, key.to_string()));
+    redraw(c);
+}
+
 pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     let g = ui.global::<Access>();
+    {
+        let c = c.clone();
+        // Approve in a terminal: the argv the CLI named for confirming the
+        // queued change here, in a terminal on this device.
+        g.on_confirm_in_terminal(move || {
+            let Some(argv) = c.st.borrow_mut().access.confirm_here.take() else { return };
+            let opened = super::terminal_with(&argv);
+            left_to_terminal(&c, opened);
+        });
+    }
     {
         let c = c.clone();
         g.on_compose(move |open| {
             {
                 let mut s = c.st.borrow_mut();
-                s.access.composing = open;
                 s.access.said = (0, String::new());
-                if !open {
-                    s.access.asked += 1;
-                    s.access.effect = (0, String::new());
-                    s.access.effect_for = None;
+                if open {
+                    s.access.composing = true;
+                } else {
+                    s.access.close_composer();
                 }
             }
             if let Some(ui) = c.ui.upgrade() {
@@ -529,10 +909,25 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                             a.who = Some(if a.patterning { ax::Sel::named("pattern", a.pattern.trim()) } else { w });
                         }
                     }
-                    1 => a.never = i == 1,
-                    2 => a.verb = i.min(ax::VERBS.len() - 1),
+                    1 => {
+                        // The verb stays when the new kind of rule takes it.
+                        let was = a.verbs().get(a.verb).cloned();
+                        a.never = i == 1;
+                        a.verb = was.and_then(|w| a.verbs().iter().position(|v| *v == w)).unwrap_or(0);
+                    }
+                    2 => a.verb = i.min(a.verbs().len().saturating_sub(1)),
                     3 => a.on = a.on_list(3).get(i).cloned(),
                     _ => a.until = i.min(ax::UNTILS.len() - 1),
+                }
+                // A side the new verb or kind of rule cannot take is picked
+                // again.
+                let verb = a.verbs().get(a.verb).cloned().unwrap_or_default();
+                let groups = a.groups.clone().unwrap_or_default();
+                if (slot == 1 || slot == 2)
+                    && let (Some(f), Some(o)) = (a.forms.as_ref(), a.on.as_ref())
+                    && !f.on_ok(a.never, &verb, &ax::on_kind(o, &groups))
+                {
+                    a.on = None;
                 }
                 a.query.clear();
                 a.refusal.clear();
@@ -578,31 +973,39 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                     c.st.borrow_mut().access.refusal = why.clone();
                 }
                 if said(c, &r, format!("Saved: {words}.")) {
-                    let mut s = c.st.borrow_mut();
-                    s.access.composing = false;
-                    s.access.effect = (0, String::new());
-                    s.access.effect_for = None;
+                    c.st.borrow_mut().access.close_composer();
                 }
             });
         });
     }
     {
         let c = c.clone();
-        g.on_revoke(move |key| {
-            let Some(r) = rule(&c, &key) else { return };
-            let words = ax::sentence(&r);
-            run_steps(&c, vec![ax::revoke_args(&r.name)], move |c, o| {
-                said(c, &o, format!("Revoked: {words}."));
-            });
+        g.on_revoke(move |key| ask_first(&c, ax::Taking::Revoke, &key));
+    }
+    {
+        let c = c.clone();
+        g.on_end_now(move |key| ask_first(&c, ax::Taking::EndNow, &key));
+    }
+    {
+        let c = c.clone();
+        g.on_ask_cancel(move || {
+            c.st.borrow_mut().access.asking = None;
+            redraw(&c);
         });
     }
     {
         let c = c.clone();
-        g.on_end_now(move |key| {
-            let Some(r) = rule(&c, &key) else { return };
-            let words = ax::sentence(&r);
-            run_steps(&c, vec![ax::revoke_args(&r.name)], move |c, o| {
-                said(c, &o, format!("Ended now: {words}."));
+        // The asked action: the one that was asked, on the rule as it is now
+        // (gone since: nothing runs).
+        g.on_ask_confirmed(move || {
+            let Some((taking, key)) = c.st.borrow_mut().access.asking.take() else { return };
+            let Some(r) = rule(&c, &key) else {
+                redraw(&c);
+                return;
+            };
+            let done = taking.done(&r);
+            run_rule_action(&c, ax::end_rule_args(&r.name), move |c, o, _| {
+                said(c, &o, done.clone());
             });
         });
     }
@@ -610,19 +1013,17 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         let c = c.clone();
         g.on_extend(move |key| {
             let Some(r) = rule(&c, &key) else { return };
-            let now = c.st.borrow().now;
             let words = ax::sentence(&r);
-            run_steps(&c, ax::extend_args(&r, now), move |c, o| {
-                said(c, &o, format!("Extended by 1 hour: {words}."));
+            run_rule_action(&c, ax::extend_rule_args(&r.name), move |c, o, message| {
+                said(c, &o, message.unwrap_or_else(|| format!("Extended: {words}.")));
             });
         });
     }
     {
         let c = c.clone();
         g.on_confirm(move |key| {
-            let Some(r) = rule(&c, &key) else { return };
-            let words = ax::sentence(&r);
-            run_steps(&c, vec![ax::pending_args(true, &r.name)], move |c, o| {
+            let Some((words, steps)) = queued(&c, &key, true) else { return };
+            run_steps(&c, steps, move |c, o| {
                 said(c, &o, format!("Confirmed: {words}."));
             });
         });
@@ -630,9 +1031,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     {
         let c = c.clone();
         g.on_discard(move |key| {
-            let Some(r) = rule(&c, &key) else { return };
-            let words = ax::sentence(&r);
-            run_steps(&c, vec![ax::pending_args(false, &r.name)], move |c, o| {
+            let Some((words, steps)) = queued(&c, &key, false) else { return };
+            run_steps(&c, steps, move |c, o| {
                 said(c, &o, format!("Discarded: {words}."));
             });
         });
@@ -677,6 +1077,20 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         g.on_remove_member(move |d| {
             let Some((group, group_ref)) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| (g.name.clone(), ax::group_ref(g))) else { return };
             ask_change(&c, Move { rename: String::new(), at: "group", group, group_ref, device: d.to_string(), add: false });
+        });
+    }
+    {
+        let c = c.clone();
+        // Delete group: the CLI's sentence of what it removes (members and
+        // rules) and its effect first, then Save with the owner proof.
+        g.on_delete_group(move || {
+            let Some((group, group_ref)) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| (g.name.clone(), ax::group_ref(g))) else { return };
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_adding(false);
+                ui.global::<Access>().set_renaming(false);
+            }
+            c.st.borrow_mut().access.rename_problem.clear();
+            ask_change(&c, Move { rename: String::new(), at: "delete", group, group_ref, device: String::new(), add: false });
         });
     }
     {
@@ -734,8 +1148,21 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         let c = c.clone();
         g.on_save_change(move || {
             let (Some(argv), Some(m)) = (c.st.borrow().access.change_for.clone(), c.st.borrow().access.change.clone()) else { return };
+            // A create whose name came to wait meanwhile (a read since its
+            // preview) is not queued again.
+            if m.at == "create" && ax::waiting_create(&c.st.borrow().access.waiting, &m.group).is_some() {
+                let mut s = c.st.borrow_mut();
+                s.access.change = None;
+                s.access.change_for = None;
+                drop(s);
+                redraw(&c);
+                return;
+            }
             run_steps(&c, vec![argv], move |c, o| {
-                let done = if !m.rename.is_empty() {
+                let deleted = m.at == "delete" && o == common::grants::Outcome::Signed;
+                let done = if m.at == "delete" {
+                    format!("Deleted {}.", m.group)
+                } else if !m.rename.is_empty() {
                     format!("{} is now {}.", m.group, m.rename)
                 } else if m.add {
                     format!("{} joined {}.", m.device, m.group)
@@ -746,6 +1173,10 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                     let mut s = c.st.borrow_mut();
                     s.access.change = None;
                     s.access.change_for = None;
+                    // Gone from the groups just read: the page shows the first.
+                    if deleted {
+                        s.access.group.clear();
+                    }
                     if m.at == "rename" {
                         s.access.group = m.rename.clone();
                         if let Some(ui) = c.ui.upgrade() {
@@ -753,10 +1184,9 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                         }
                     }
                     if m.at == "create" {
-                        s.access.creating = false;
                         s.access.group = m.group.clone();
-                        s.access.new_name.clear();
-                        s.access.new_device = None;
+                        drop(s);
+                        set_creating(c, false);
                     }
                 }
             });
@@ -769,11 +1199,16 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 let mut s = c.st.borrow_mut();
                 s.access.change = None;
                 s.access.change_for = None;
+                s.access.rename_problem.clear();
                 s.access.asked += 1;
-                if !c.ui.upgrade().is_some_and(|u| u.global::<Access>().get_creating()) {
-                    s.access.creating = false;
-                }
             }
+            redraw(&c);
+        });
+    }
+    {
+        let c = c.clone();
+        g.on_create(move |open| {
+            set_creating(&c, open);
             redraw(&c);
         });
     }
@@ -783,7 +1218,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             let m = {
                 let s = c.st.borrow();
                 let Some(d) = device_shown(&s) else { return };
-                let Some(g) = join_groups(&s.access, &d).get(i.max(0) as usize).copied() else { return };
+                let Some(g) = join_groups(&s.access, &rules_name(&s, &d)).get(i.max(0) as usize).copied() else { return };
                 Move { rename: String::new(), at: "device", group: g.name.clone(), group_ref: ax::group_ref(g), device: d, add: true }
             };
             if let Some(ui) = c.ui.upgrade() {
@@ -807,9 +1242,9 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
             redraw(&c);
             let c2 = c.clone();
             crate::off_thread(read, move |r| {
-                if let Some((rules, groups)) = r {
+                if let Some(reads) = r {
                     let mut s = c2.st.borrow_mut();
-                    apply(&mut s, rules, groups);
+                    apply(&mut s, reads);
                     s.access.said = (0, String::new());
                 }
                 redraw(&c2);
@@ -818,10 +1253,38 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     }
     {
         let c = c.clone();
+        // Share with… on a router's page: who is left to pick.
+        g.on_share_route(move |cidr| {
+            let Some(d) = device_shown(&c.st.borrow()) else { return };
+            compose_route(&c, None, &d, &cidr);
+        });
+    }
+    {
+        let c = c.clone();
+        // A Use row on another device's page: who is this device, the verb
+        // the row's prefix (a network, or the exit), where the router.
+        g.on_use_route(move |router, cidr| {
+            let Some(who) = device_shown(&c.st.borrow()) else { return };
+            // Not the owner, on this device's own page: ask the owner with
+            // the same command a terminal uses, filed (`--yes`).
+            if wm::asks_owner(who == c.st.borrow().me, &c.st.borrow().status) {
+                let exit = wm::use_offers(&c.st.borrow().devices, &who).iter().any(|u| u.router == router.as_str() && u.cidr == cidr.as_str() && u.exit);
+                let words = wm::ask_owner_title(&who, &router, &cidr, exit);
+                let step = wm::ask_owner_args(&who, &router, &cidr);
+                run_steps(&c, vec![step], move |c, r| {
+                    said(c, &r, format!("Asked the owner: {words}. It waits in their requests; the route starts once approved."));
+                });
+                return;
+            }
+            compose_route(&c, Some(ax::Sel::named("device", &who)), &router, &cidr);
+        });
+    }
+    {
+        let c = c.clone();
         g.on_open_device(move |name| {
-            // A device's page is addressed by its key; a member is named by
-            // the rules' device name, which is the same in a mesh.
-            let key = c.st.borrow().devices.iter().find(|d| d.name == name.as_str()).map(|d| d.name.clone()).unwrap_or_else(|| name.to_string());
+            // A device's page is addressed by its key name; a member is
+            // named by the rules' device name: the two meet at its key.
+            let Some(key) = device_of_rules_name(&c.st.borrow(), &name) else { return };
             c.select(&key);
         });
     }
@@ -838,14 +1301,52 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     }
 }
 
+/// The window leaves the Rules, Groups or a device's page: what was started
+/// there ends (`AccessState::leave_page`), so another page never shows a
+/// Save for it.
+pub(super) fn left_page(c: &Ctx) {
+    c.st.borrow_mut().access.leave_page();
+    set_creating(c, false);
+    if let Some(ui) = c.ui.upgrade() {
+        let g = ui.global::<Access>();
+        g.set_adding(false);
+        g.set_joining(false);
+        g.set_renaming(false);
+    }
+}
+
+/// Open or close Create a group. The window's state alone says whether the
+/// form is open (`render` draws it from there, on every key and every poll),
+/// and the form starts and ends empty: no name, no first device, no create
+/// waiting for Save.
+fn set_creating(c: &Ctx, open: bool) {
+    {
+        let mut s = c.st.borrow_mut();
+        let a = &mut s.access;
+        a.creating = open;
+        a.new_name.clear();
+        a.new_device = None;
+        if a.change.as_ref().is_some_and(|m| m.at == "create") {
+            a.change = None;
+            a.change_for = None;
+            a.asked += 1;
+        }
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        ui.global::<Access>().set_new_name(SharedString::new());
+    }
+}
+
 /// Create a group: once the name is good and a first device is picked, the
-/// effect of adding it.
+/// effect of adding it. A name with a create waiting already asks nothing:
+/// the form shows that one instead.
 fn ask_create(c: &Ctx) {
     let m = {
         let s = c.st.borrow();
         let groups = s.access.groups.clone().unwrap_or_default();
+        let waits = ax::waiting_create(&s.access.waiting, &s.access.new_name).is_some();
         match (&s.access.new_device, ax::group_name_problem(&s.access.new_name, &groups)) {
-            (Some(d), None) => Some(Move { rename: String::new(), at: "create", group: s.access.new_name.clone(), group_ref: s.access.new_name.clone(), device: d.clone(), add: true }),
+            (Some(d), None) if !waits => Some(Move { rename: String::new(), at: "create", group: s.access.new_name.clone(), group_ref: s.access.new_name.clone(), device: d.clone(), add: true }),
             _ => None,
         }
     };
@@ -855,5 +1356,43 @@ fn ask_create(c: &Ctx) {
             c.st.borrow_mut().access.change = None;
             redraw(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The form offers only what the CLI takes, as `rules --json` `forms`
+    /// says it (the contract's recording of the CLI's output): over every
+    /// verb, kind of rule and side, each combination offered is one the
+    /// forms allow, and the two the CLI always refused are not offered.
+    #[test]
+    fn the_rule_form_offers_only_what_the_cli_takes() {
+        let mut a = AccessState::default();
+        apply_reads(&mut a, contract("rules"));
+        let forms = a.forms.clone().expect("the contract carries forms");
+        let groups = a.groups.clone().unwrap_or_default();
+        a.routes = [("192.168.1.0/24", false), ("0.0.0.0/0", true)]
+            .map(|(cidr, exit)| tunlion_desktop_common::api_types::RouteOffer { cidr: cidr.into(), iface: String::new(), exit })
+            .to_vec();
+        let mut offered = 0;
+        for never in [false, true] {
+            a.never = never;
+            for (i, verb) in a.verbs().into_iter().enumerate() {
+                assert!(forms.verb_ok(never, &verb), "never={never} {verb}");
+                a.verb = i;
+                for on in a.on_list(-1) {
+                    assert!(forms.on_ok(never, &verb, &ax::on_kind(&on, &groups)), "never={never} {verb} on {on:?}");
+                    offered += 1;
+                }
+            }
+        }
+        assert!(offered > 10, "{offered}");
+        a.never = true;
+        assert!(!a.verbs().iter().any(|v| v == "connect"), "never connect is refused by the CLI");
+        a.never = false;
+        a.verb = a.verbs().iter().position(|v| v == "connect").unwrap();
+        assert!(a.on_list(-1).iter().all(|o| o.kind != "all" && o.kind != "default"), "connect on @all/@default is refused by the CLI");
     }
 }

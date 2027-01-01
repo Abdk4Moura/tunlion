@@ -98,17 +98,12 @@ pub struct FileStat {
     pub uid: u32,
     pub gid: u32,
     pub mtime: u64,
-    #[serde(default)]
     pub nlink: u32,
-    #[serde(default)]
     pub blocks: u64,
-    #[serde(default = "default_blksize")]
     pub blksize: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<FileKind>,
 }
-
-fn default_blksize() -> u32 { 4096 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -145,18 +140,13 @@ pub struct MountCaps {
     pub case_sensitive: bool,
     pub max_path_len: u32,
     pub max_component_len: u32,
-    #[serde(default)]
     pub forbidden_bytes: Vec<u8>,
-    #[serde(default)]
     pub forbidden_names: Vec<String>,
     pub supports_symlinks: bool,
     pub supports_hardlinks: bool,
     pub supports_fifo: bool,
-    #[serde(default)]
     pub metadata_fields: Vec<String>,
-    #[serde(default)]
     pub max_read_size: u32,
-    #[serde(default)]
     pub max_write_size: u32,
 }
 
@@ -211,15 +201,13 @@ pub fn parse_mount_caps(value: serde_json::Value) -> Result<MountCaps> {
     if value.is_null() {
         anyhow::bail!("peer did not advertise mount capabilities; upgrade tunlion");
     }
-    let caps: MountCaps = serde_json::from_value(value)
-        .map_err(|e| anyhow::anyhow!("peer mount capabilities unreadable ({e}); upgrade tunlion"))?;
-    if caps.protocol_version < 2 {
-        anyhow::bail!(
-            "peer mount protocol version {} unsupported (need v2); upgrade tunlion",
-            caps.protocol_version
-        );
+    // The version first: an older server's caps are refused by their
+    // version, not by the fields this version added.
+    if let Some(v) = value["protocol_version"].as_u64().filter(|v| *v < 2) {
+        anyhow::bail!("peer mount protocol version {v} unsupported (need v2); upgrade tunlion");
     }
-    Ok(caps)
+    serde_json::from_value(value)
+        .map_err(|e| anyhow::anyhow!("peer mount capabilities unreadable ({e}); upgrade tunlion"))
 }
 
 #[cfg(unix)]
@@ -4062,9 +4050,14 @@ pub(crate) mod tests {
             "case_sensitive": true,
             "max_path_len": 4096,
             "max_component_len": 255,
+            "forbidden_bytes": [0],
+            "forbidden_names": [],
             "supports_symlinks": true,
             "supports_hardlinks": false,
-            "supports_fifo": false
+            "supports_fifo": false,
+            "metadata_fields": ["mtime"],
+            "max_read_size": 32768,
+            "max_write_size": 32768
         });
         let caps = parse_mount_caps(json).unwrap();
         assert_eq!(caps.protocol_version, 2);
@@ -4373,7 +4366,11 @@ pub(crate) mod tests {
         .await;
         assert!(served, "the grant held when the mount opened");
         let why = closed.expect("the revoked grant ends the mount");
-        assert!(why.contains("mount refused"), "{why}");
+        assert_eq!(
+            crate::refusal::grant_ended_from_reason(&why),
+            Some(("mount".to_string(), crate::access_gate::GrantEnded::ByOwner)),
+            "{why}"
+        );
     }
 
     #[tokio::test]
@@ -4386,7 +4383,7 @@ pub(crate) mod tests {
         assert!(served, "the grant held when the mount opened");
         let why = closed.expect("a passed end ends the mount");
         // The grant reached its own end: the close says it ended, and when.
-        assert_eq!(crate::refusal::grant_ended_from_reason(&why), Some(("mount".to_string(), end)), "{why}");
+        assert_eq!(crate::refusal::grant_ended_from_reason(&why), Some(("mount".to_string(), crate::access_gate::GrantEnded::At(end))), "{why}");
     }
 
     #[tokio::test]

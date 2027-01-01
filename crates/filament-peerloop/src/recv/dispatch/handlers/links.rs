@@ -1,5 +1,6 @@
 //! Link lifecycle events: direct and WebRTC links coming up, failing, leaving.
 
+use crate::link_manager::liveness::{carries, writable};
 use super::*;
 
 impl RecvLoop<'_> {
@@ -54,7 +55,7 @@ impl RecvLoop<'_> {
             .links
             .get(&pid)
             .and_then(|l| l.transport.as_ref())
-            .is_some_and(|t| t.is_dead() || !t.is_alive());
+            .is_some_and(|t| !carries(t));
         if conn.links.contains_key(&pid) && (!heartbeat_live || transport_dead) {
             log.debug(&format!(
                 "tunlion: dropping zombie warm link to '{pid}' (black-holed a stream)"
@@ -225,19 +226,17 @@ impl RecvLoop<'_> {
         } = *self;
         let conn = &mut **conn;
         let st = &mut **st;
-        if conn.peer_is_cut(&pid) {
-            log.debug(&format!(
-                "direct link from {pid} refused: frozen or removed in access store"
-            ));
+        let standing = conn.peer_standing_of(&pid);
+        if standing.refuses() {
+            log.debug(&format!("direct link from {pid} refused: {standing}"));
             t.force_close();
             return Ok(Step::NextPass);
         }
         let named_before = conn.link(&pid).and_then(|l| l.verified_name.clone());
         let verdict = conn.adopt_direct(&pid, t.clone(), route);
-        let tkey = match verdict {
-            crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,
-            _ => return Ok(Step::NextPass),
-        };
+        if !matches!(verdict, crate::conn::DirectAdoption::Adopted { .. }) {
+            return Ok(Step::NextPass);
+        }
         // The adoption started the link's identity over: its fleet standing
         // ends too, and only a fresh hello on this transport earns it back.
         crate::recv::fleet::end_standing_on_adoption(fleet_verified, fleet_standing, &pid);
@@ -253,9 +252,6 @@ impl RecvLoop<'_> {
                     log.say(&format!("identity verified: '{n}' (auto-accepting)"));
                 }
             }
-        }
-        if let Some(k) = tkey.filter(|_| route != filament_transport::lan::ROUTE_LAN) {
-            conn.spawn_direct_workers(&pid, &t, k);
         }
         // A link on a brokered meeting place: adoption just copied the
         // dial name into verified_name and marked it trusted. Re-bind it
@@ -280,7 +276,7 @@ impl RecvLoop<'_> {
             crate::identity::resolve_peer_identity_in(l, view.as_deref());
         }
         if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
-            if super::control_links::check_peer_cut(access_cache, &dk) {
+            if super::control_links::check_peer_cut(access_cache, &dk).refuses() {
                 conn.cut_link(&pid, None);
                 return Ok(Step::NextPass);
             }
@@ -359,27 +355,6 @@ impl RecvLoop<'_> {
             let _ = tx.send(Ev::sourced_channel_ready(pid, t));
         }
         Ok(Step::Proceed)
-    }
-
-    /// `Ev::DirectWorkersReady(pid, workers, primary_source)`.
-    pub(in crate::recv::dispatch) fn on_direct_workers_ready(
-        &mut self,
-        pid: String,
-        workers: Vec<Arc<dyn Transport>>,
-        primary_source: net::SourceId,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        if conn.accept_workers_ready(&pid, workers, primary_source) {
-            let count = conn.link(&pid).map(|l| l.workers.len()).unwrap_or(0);
-            log.debug(&format!("worker transports ready: {pid} {count} workers"));
-        } else {
-            log.debug(&format!("stale worker transports refused: {pid}"));
-        }
     }
 
     /// `Ev::DirectUpgradeReady(pid, t, route)`.
@@ -601,7 +576,7 @@ impl RecvLoop<'_> {
             // tear down the mux riding the selected, still-live path.
             let selected_transport_dead = l2_muxes
                 .get(&pid)
-                .is_some_and(|mux| !mux.transport().is_alive());
+                .is_some_and(|mux| !writable(&mux.transport()));
             if selected_transport_dead {
                 // No drop here: the transport is already dead, so a
                 // parked write has errored; the join is still bounded.

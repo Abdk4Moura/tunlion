@@ -12,7 +12,7 @@
 //   tar c logs | tunlion send - --name logs.tar --code
 //   tunlion receive -y --dir ~/Drops       auto-accept into a directory
 //
-// Failure-mode ledger: ../docs/cli-resilience.md, every resilience behavior
+// Failure-mode ledger: ../docs/design/resilience-cli.md, every resilience behavior
 // in this file carries its ledger number (C1..C17 / F1..F4).
 
 #[cfg(test)]
@@ -20,9 +20,11 @@
 mod build_profile;
 mod doc_commands;
 mod codeentry;
+mod consent;
 mod owner_ceremony;
 mod keys;
 mod version_order;
+mod versions;
 mod identity_role;
 mod armed;
 mod ask_window;
@@ -32,6 +34,13 @@ mod auth_keys;
 mod access_target;
 mod owner_sign;
 mod grant_cmd;
+// The windows' "Let someone in" plans; the CLI takes its default length from it.
+#[allow(dead_code)]
+mod let_in;
+/// The section and detail rows of a listed device: the one file (compiled in
+/// `filament-peerloop`, included by path into the desktop).
+pub(crate) use filament_peerloop::device_section;
+mod grant_pick;
 mod rules_cmd;
 mod freeze_cmd;
 mod own_device;
@@ -45,6 +54,7 @@ mod lan_pair;
 mod lockdown_off;
 mod owner_ask_api;
 mod phone_ask;
+mod program_stdin;
 mod pair_code;
 mod subnet_forward;
 mod diag;
@@ -64,7 +74,7 @@ use filament_transfer::{
 };
 mod enrollment_review;
 mod fleet_renewal;
-mod exit_route;
+
 mod exec_recv;
 mod exec_send;
 mod exec_warm;
@@ -85,8 +95,6 @@ mod forward_view;
 mod proxy_state;
 mod mount;
 mod mount_proto;
-#[cfg(feature = "mount-server")]
-mod mount_recv;
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "mount-macos")))]
 mod mount_fuse;
 #[cfg(all(target_os = "windows", feature = "mount-windows"))]
@@ -110,6 +118,7 @@ mod daemon_stop;
 mod daemon_health;
 /// The daemon's signaling link: re-dial policy, log collapse, reported health.
 mod signaling_health;
+mod signed_requests;
 /// What to say when a paired device was reset and came back under a new key.
 mod reset_hints;
 // The wire vocabulary and its pure decisions now live in their own crate. Kept
@@ -385,11 +394,6 @@ fn rejoin_unwarned() -> Duration {
 /// EXACTLY as if the hook were absent. See cli/Cargo.toml [features].test-hooks.
 #[cfg(feature = "test-hooks")]
 mod test_hooks {
-    /// Temporary-access browser gate: a shorter claim window, so the time
-    /// limit that counts from its end can be reached inside a CI step.
-    pub fn claim_window_secs() -> Option<u64> {
-        std::env::var("TUNLION_TEST_CLAIM_WINDOW_SECS").ok().and_then(|v| v.parse().ok())
-    }
     /// gate 17b: connect but never send our SPAKE2 element so the ceremony budget fires.
     pub fn pair_stall() -> bool {
         std::env::var("TUNLION_TEST_PAIR_STALL").is_ok()
@@ -555,7 +559,6 @@ mod test_hooks {
 /// logic is byte-for-byte the shipped behavior when `test-hooks` is off.
 #[cfg(not(feature = "test-hooks"))]
 mod test_hooks {
-    #[inline] pub fn claim_window_secs() -> Option<u64> { None }
     #[inline] pub fn pair_stall() -> bool { false }
     #[inline] pub fn drop_identity_expose() -> bool { false }
     /// No stall in a build without test hooks: the send loop is untouched.
@@ -819,28 +822,29 @@ fn config_set(key: &str, value: &str) -> Result<()> {
     crate::devices_store::store().set_config(key, value)
 }
 
+/// This device's name, from its one owner
+/// ([`filament_peerloop::device_name::this_device`]): the name the owner signed
+/// for it (the one every other device lists it by), else its proposal (the
+/// `name` setting, `TUNLION_NAME`), else this host's, else its key's. Asked
+/// each time, never cached: the store is opened once per process.
 pub(crate) fn display_name() -> String {
-    display_name_of(crate::overlay::overlay_pubkey_bytes().ok().as_ref())
+    this_device().name(&crate::platform::os_hostname().unwrap_or_default())
 }
 
-/// The name for the device whose key is `key` (none yet: no key is made to
-/// find out). A configured name, else the host's, with the key's suffix when
-/// the mesh could not serve the bare one.
-pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
-    let configured = std::env::var("TUNLION_NAME").ok().or_else(|| config_get("name"));
-    own_name(configured.as_deref(), key)
+/// What this device's name is made of, read from its config directory.
+pub(crate) fn this_device() -> filament_peerloop::device_name::ThisDevice {
+    filament_peerloop::device_name::this_device(&crate::settings::config_dir(), config_get("name"))
 }
 
-/// The computed display name when nothing is configured: the short hostname
-/// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
-/// readout can show the true default.
+/// The owner-signed name of this device: what `set name` shows and decides by.
+pub(crate) fn own_signed_name() -> filament_peerloop::device_name::SignedName {
+    this_device().signed
+}
+
+/// The name this device would take with nothing chosen: this host's, else
+/// its key's. Kept separate so the settings readout can show the true default.
 pub(crate) fn default_display_name() -> String {
-    own_name(None, crate::overlay::overlay_pubkey_bytes().ok().as_ref())
-}
-
-/// This device's name from the one maker, with this machine's host name.
-fn own_name(configured: Option<&str>, key: Option<&[u8; 32]>) -> String {
-    filament_peerloop::device_name::own_name(configured, &crate::platform::os_hostname().unwrap_or_default(), key)
+    this_device().unchosen(&crate::platform::os_hostname().unwrap_or_default())
 }
 
 /// Byte counts and rates for all transfer output, in binary units: the divisor
@@ -1242,7 +1246,7 @@ fn command_arg(value: &str) -> String {
 
 
 // ----------------------------------------------------------- consent queue --
-// Pending-request queue for live-approval consent (docs/design-identity-access-ux.md §2).
+// Pending-request queue for live-approval consent.
 // Requests arrive via the daemon from peers requesting shell/mount/transfer.
 // The daemon holds them until the owner explicitly approves or denies via CLI.
 // Deny-by-default: a pending request carries NO access.
@@ -1462,7 +1466,9 @@ fn request_entry(value: &Value) -> Option<fleet_ui::requests::RequestEntry> {
     let capability = value["capability"].as_str()?;
     Some(fleet_ui::requests::RequestEntry {
         id: value["id"].as_u64()?,
-        peer: value["peer"].as_str()?.to_string(),
+        // Requests go by key name; the row names the device as `devices`
+        // lists it (a join-key member by its link name).
+        peer: crate::device_names::shown(value["peer"].as_str()?),
         capability: capability.to_string(),
         ago: request_ago(value["timestamp"].as_u64().unwrap_or(0)),
         // The request protocol does not carry provenance or a fingerprint.
@@ -1835,13 +1841,6 @@ fn reset_remove(path: &std::path::Path) -> std::io::Result<bool> {
 }
 
 
-// ------------------------------------------------------------ introduce ----
-// Vouched pairing: the hub (which already trusts A and B) mints a fresh
-// secret and delivers it to both over channels it has PROVEN itself on
-// (fingerprint-bound, C20). Receivers only honor pair-intro from a verified
-// link, so a stranger, or the server, can't inject trust.
-
-
 // ----------------------------------------------------------------- pair ----
 // L1-a (PAKE v2): remembering a device is a first-class ceremony, no file
 // transfer to pretend through. The first-pairing now runs a real SPAKE2 PAKE
@@ -2009,6 +2008,13 @@ fn main() -> std::process::ExitCode {
 
 fn main_inner() -> std::process::ExitCode {
     filament_peerloop::test_latmark("exec cli-start");
+    // The owner's authority here counts this Mac's Touch ID key only while
+    // this program can sign with it (the helper it pins, ready).
+    filament_peerloop::owner_authority::register_passkey_signer(crate::owner_proof::touchid_signs);
+    // Every session this process serves (the daemon's shells and execs, a
+    // foreground `pair`'s temporary access) is recorded where the CLI reads
+    // it: an owner action is never taken inside one (`consent::remote_session`).
+    filament_peerloop::served_procs::record_roots_in(crate::consent::served_dir);
     // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();

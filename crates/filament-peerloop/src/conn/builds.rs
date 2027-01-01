@@ -1,10 +1,11 @@
+use crate::link_manager::liveness::carries;
 #[cfg(test)]
 use super::test_inline;
 use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is_candidate_sdp_signal};
 use super::{
     Conn, DirectAuthDomain, DropReason, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
     close_dropped_link,
-    ev_weight, ice_fallback_allowed, schedule_retry, stuck_backoff,
+    ev_weight, ice_fallback_allowed, schedule_retry,
 };
 use crate::host::Tone;
 use crate::sim_rt::{SimHashMap, SimHashSet};
@@ -63,20 +64,10 @@ const ICE_CONFIG_FRESH: Duration = Duration::from_secs(60);
 const ICE_CONFIG_BUDGET: Duration = Duration::from_secs(3);
 /// A failed GET falls back to a cached config younger than this.
 const ICE_CONFIG_STALE_OK: Duration = Duration::from_secs(20 * 60);
-/// The STUN server used when the config API does not answer in time; the same
-/// default the backend hands out (backend/config.py DEFAULT_ICE).
-const FALLBACK_STUN: &str = "stun:stun.l.google.com:19302";
-
-/// A config that finds direct paths without the API: STUN only, default chunks.
-pub(super) fn stun_only_ice_config() -> net::ServerConfig {
-    net::ServerConfig {
-        ice_servers: vec![webrtc::ice_transport::ice_server::RTCIceServer {
-            urls: vec![FALLBACK_STUN.to_string()],
-            username: String::new(),
-            credential: String::new(),
-        }],
-        chunk_size: 64 * 1024,
-    }
+/// A config that finds direct paths without the API: the owner's STUN list
+/// (the `stun` setting, possibly empty), default chunks.
+pub(super) fn stun_only_ice_config(context: &filament_transport::TransportContext) -> net::ServerConfig {
+    net::stun_only_config(context)
 }
 /// Ceiling on building a WebRTC peer connection inside an establish.
 pub(super) const PEER_BUILD_BUDGET: Duration = Duration::from_secs(5);
@@ -372,7 +363,7 @@ async fn run_build_task(
                     lock_ice(&cache).cfg = Some((Instant::now(), cfg.clone()));
                     cfg
                 }
-                _ if ice_fallback_allowed(connect_relay) => stun_only_ice_config(),
+                _ if ice_fallback_allowed(connect_relay) => stun_only_ice_config(&context),
                 _ => anyhow::bail!("ICE config: no answer within {ICE_CONFIG_BUDGET:?}"),
             },
         };
@@ -669,7 +660,7 @@ impl Conn {
                 self.log.debug(&format!("{e:#}; continuing with STUN only, TURN when the config arrives"));
             }
             self.refresh_ice_config_off_loop();
-            return Ok(stun_only_ice_config());
+            return Ok(stun_only_ice_config(&self.transport_context));
         }
         got
     }
@@ -721,6 +712,17 @@ impl Conn {
                  its intent was revoked and no fresh binding authorized it"
             ));
             return Ok(None);
+        }
+        // The ladder's rung asked when it was scheduled (`on_stuck`), and
+        // runs when the decision said it may. A responder to the peer's offer
+        // answers: only `ensure_responder` builds with `force_polite` set to
+        // answering (`build_pacing_guard`).
+        let role = if force_polite == Some(true) { super::BuildRole::Answer } else { super::BuildRole::Start };
+        if replace != Replace::StuckAttempt {
+            if let super::Pace::NotBefore(at) = self.may_build(&peer_id, role) {
+                self.note_build_paced(&peer_id, "a WebRTC build", at);
+                return Ok(None);
+            }
         }
         // A first establish yields to a direct attempt: the attempt owns the
         // peer and builds WebRTC itself when it runs out. The retry ladder's
@@ -784,7 +786,6 @@ impl Conn {
             self.retire_build(&peer_id);
         }
         let uid = info["uid"].as_str().map(|s| s.to_string());
-        let peer_present = self.roster.contains_key(&peer_id);
         let name = info["name"].as_str().unwrap_or("peer").to_string();
         // An offer held during the direct attempt makes this build its
         // responder: the peer already offered, so answering it is the only role
@@ -801,16 +802,13 @@ impl Conn {
             None if held_offer => true,
             None => match uid.as_deref() {
                 Some(uid) => net::polite_role(&self.my_uid, uid, &self.my_id, &peer_id)?,
+                // Without the peer's uid the two ends could take the same
+                // role: defer until presence delivers it.
                 None => {
-                    let source = if peer_present { "presence" } else { "absent-roster" };
-                    net::polite_role_legacy(
-                        &self.my_uid,
-                        None,
-                        &self.my_id,
-                        &peer_id,
-                        source,
-                        peer_present,
-                    )?
+                    self.log.debug(&format!(
+                        "role election deferred for {peer_id} caller={caller}: no peer UID"
+                    ));
+                    return Ok(None);
                 }
             },
         };
@@ -888,9 +886,9 @@ impl Conn {
         caller: &'static std::panic::Location<'static>,
         replace: Replace,
     ) -> Result<()> {
-        if info["id"].as_str().is_some_and(|pid| self.peer_is_cut(pid)) {
+        if let Some(standing) = info["id"].as_str().map(|pid| self.peer_standing_of(pid)).filter(|s| s.refuses()) {
             self.log.debug(&format!(
-                "tunlion: not establishing a link to {}: frozen or removed in access store",
+                "tunlion: not establishing a link to {}: {standing}",
                 info["id"].as_str().unwrap_or_default()
             ));
             return Ok(());
@@ -925,7 +923,7 @@ impl Conn {
             .await
             {
                 Ok(Ok(cfg)) => cfg,
-                _ if ice_fallback_allowed(plan.relay_ice) => stun_only_ice_config(),
+                _ if ice_fallback_allowed(plan.relay_ice) => stun_only_ice_config(&self.transport_context),
                 _ => anyhow::bail!("ICE config: no answer within {ICE_CONFIG_BUDGET:?}"),
             },
         };
@@ -1434,8 +1432,7 @@ impl Conn {
                     && !l.direct
                     && l.attempts > 0
                     && l.peer.as_ref().is_some_and(|p| !p.is_connected())
-                    && l.transport.as_ref().is_none_or(|t| t.is_dead())
-                    && l.workers.iter().all(|w| w.is_dead())
+                    && l.transport.as_ref().is_none_or(|t| !carries(t))
                     && self.active.as_deref() != Some(pid.as_str())
             })
             .max_by_key(|(_, l)| l.attempts)
@@ -1535,11 +1532,9 @@ impl Conn {
                 name: built.name,
                 uid: built.uid,
                 transport: None,
-                workers: vec![],
                 generation: built.generation,
                 source: built.source,
                 attempt: None,
-                worker_sources: SimHashSet::default(),
                 attempts: 0,
                 trusted: false,
                 expected_secret: binding,
@@ -1611,9 +1606,13 @@ impl Conn {
                 "replaying buffered transport-offer from {} on link install",
                 built.peer_id
             ));
-            let _ = self
-                .tx
-                .send(Ev::Signal(buffered_offer_signal(&built.peer_id, offer)));
+            let mut signal = buffered_offer_signal(&built.peer_id, offer);
+            // The replay says what the original offer said beyond its
+            // candidates (its nonce, whether its port is fixed).
+            if let Some(facts) = self.direct.peer_offers.get(&built.peer_id) {
+                facts.stamp(&mut signal["data"]);
+            }
+            let _ = self.tx.send(Ev::Signal(signal));
         }
     }
 
@@ -1759,7 +1758,7 @@ impl Conn {
         if link.direct || link.lan_binding.is_some() || link.expected_secret.is_some() {
             return;
         }
-        let Some(t) = link.transport.as_ref().filter(|t| !t.is_dead()).cloned() else {
+        let Some(t) = link.transport.as_ref().filter(|t| carries(t)).cloned() else {
             return;
         };
         if let Some(link) = self.links.get_mut(peer_id) {
@@ -1889,6 +1888,26 @@ impl Conn {
     /// key the link authenticated (a key-joined device, placed by that name:
     /// `link_manager::eligible`). Display/roster names are NEVER used; a
     /// revoked, unbound or keyless link answers `None`.
+    /// The name a sentence about the peer on `pid` gives it, as the owner's
+    /// `devices` lists it: its proven name ([`Self::link_peer_name`]), else,
+    /// for a device known only by its key (a member through a join key), the
+    /// name its own presence said ([`crate::daemon_ctl::said_name`], the
+    /// listing's `said`), else its key name. A claim about itself, for
+    /// display only (a refusal's `as`): never a name to decide or key by.
+    pub fn link_shown_name(&self, pid: &str) -> Option<String> {
+        let proven = self.link_peer_name(pid)?;
+        if !crate::device_ref::DeviceRef::is_key_name(&proven) {
+            return Some(proven);
+        }
+        let l = self.links.get(pid)?;
+        Some(
+            crate::daemon_ctl::said_name(l.verified_name.as_deref(), &l.info, &l.name)
+                .as_str()
+                .filter(|n| !crate::device_ref::DeviceRef::is_key_name(n))
+                .map_or(proven, str::to_string),
+        )
+    }
+
     pub fn link_peer_name(&self, pid: &str) -> Option<String> {
         self.links
             .get(pid)
@@ -2311,7 +2330,13 @@ impl Conn {
         // sleeping here froze every control request, peer exec and signaling
         // event for the whole ladder (measured: ctl latency up to 4008ms against
         // 7-10ms normal, the loop frozen ~30% of the time with 2-3 ladders).
-        let backoff = stuck_backoff(attempts);
+        // The attempt that went stuck ended unproven: the next rung starts
+        // when the one pacing decision allows (`Conn::may_build`).
+        self.note_build_unproven(pid, generation);
+        let backoff = match self.may_build(pid, super::BuildRole::Start) {
+            super::Pace::Now => Duration::ZERO,
+            super::Pace::NotBefore(at) => at.saturating_duration_since(Instant::now()),
+        };
         // The next rung has to earn its rebuild with fresh SDP from the peer.
         self.builds.sdp_heard.remove(pid);
         if attempts == 1 {

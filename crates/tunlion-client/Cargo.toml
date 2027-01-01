@@ -40,4 +40,4 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
-tokio = { version = "1.52.3", features = ["full"] }
+tokio = { version = "1.52.3", features = ["full", "test-util"] }

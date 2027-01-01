@@ -1,6 +1,6 @@
 # Web-Shell Security Review
 
-**Feature:** "web-shell" — a browser opens an interactive PTY (login shell) on a
+**Feature:** "web-shell": a browser opens an interactive PTY (login shell) on a
 device running `tunlion up --shell`, carried over a WebRTC data channel (or a
 direct-QUIC link), gated by a pairing proof plus a `shell` capability grant.
 
@@ -36,7 +36,7 @@ acknowledgement, but remains a capability that must be documented loudly.
 
 ---
 
-## 1. Trust boundary — can a non-verified peer get a PTY or L2 stream?
+## 1. Trust boundary: can a non-verified peer get a PTY or L2 stream?
 
 **No.** Traced end-to-end on both paths.
 
@@ -54,18 +54,18 @@ acknowledgement, but remains a capability that must be documented loudly.
     (l2.rs:397–399).
   - `shell-bootstrap` gate: same `trusted && …` (main.rs:4165–4169).
 - A `pty-open`/`l2-open` arriving **before** the proof simply sees
-  `trusted == false` and is refused — there is no early-accept window.
+  `trusted == false` and is refused: there is no early-accept window.
 
 ### Direct-QUIC pre-trust path (`adopt_direct`)
 - The acceptor only starts a direct race for a peer it matched by **presence
-  channel of a specific known secret** (`KnownPeer`, main.rs:3099–3108) — i.e.
+  channel of a specific known secret** (`KnownPeer`, main.rs:3099–3108): i.e.
   it commits to one device's secret up front.
 - `start_direct` → `on_transport_offer` runs `race_connect` with **that one
   secret** (main.rs:2032, 2043). `authenticate` exchanges an HMAC tag over the
   QUIC exporter keying material and rejects on mismatch (direct.rs:372–375).
 - Only on the authenticated winner does `Ev::DirectReady` fire and
   `adopt_direct` create a `Link { trusted: true, verified_name: Some(name), … }`
-  (main.rs:2107–2110). The `verified_name` is the matched petname — exactly the
+  (main.rs:2107–2110). The `verified_name` is the matched petname: exactly the
   cap-store key the PTY gate uses.
 - The comment block at l2.rs:746–755 documents the deliberate decision that the
   direct link is "born trusted" because the pair-secret MAC already proved
@@ -77,12 +77,12 @@ QUIC-MAC-authenticated (direct) cannot obtain a PTY or any L2 stream.
 
 ---
 
-## 2. Capability gate — bypassable? does `--shell` over-grant?
+## 2. Capability gate: bypassable? does `--shell` over-grant?
 
 The gate is `trusted && (shell_policy.auto_allows(name) || device_allows(name,"shell"))`,
 evaluated identically for `shell-bootstrap` (main.rs:4165) and `pty-open`
 (main.rs:4233). The name used is `verified_name` (the proven petname, main.rs:4161,
-4232), **not** the spoofable presence display name — correct.
+4232), **not** the spoofable presence display name, correct.
 
 - **Default policy `Granted`:** `auto_allows` returns `false` (main.rs:817), so
   only devices with the `shell` cap in `devices.json` pass. `device_allows`
@@ -93,28 +93,28 @@ evaluated identically for `shell-bootstrap` (main.rs:4165) and `pty-open`
   **broad over-grant**: it hands a root shell (see §6) to *all* current and
   *future* paired devices, including any device introduced later via
   `pair-intro` (main.rs:4409). See **Finding M-2**.
-- **`--shell-only a,b`:** scoped to the named set (main.rs:819). Good — this is
+- **`--shell-only a,b`:** scoped to the named set (main.rs:819). Good, this is
   the safer way to express the same intent and should be the documented default.
 
 No bypass of the gate itself was found.
 
 ---
 
-## 3. Broadcasting the `caps`/`shell` hint — info leak?
+## 3. Broadcasting the `caps`/`shell` hint: info leak?
 
 `{ "type": "caps", "shell": l2_enabled }` is sent to a peer on `ChannelReady`
 (main.rs:4066) and only flips a UI button (`peerShell`, webrtc.js:387–389). It is
 sent **only after** a data channel exists, i.e. to a peer that already reached this
 host. It reveals one bit ("this host can offer a terminal") to any peer that
-connects — including, briefly, a not-yet-verified WebRTC peer, since the actual
+connects: including, briefly, a not-yet-verified WebRTC peer, since the actual
 gate is server-side. This is **not a secret** and leaks no credential or target
 information; the design comment correctly notes the real gate is enforced
-server-side regardless of the hint. **Acceptable** (Low — see L-3 for the minor
+server-side regardless of the hint. **Acceptable** (Low, see L-3 for the minor
 recommendation to defer it until trusted).
 
 ---
 
-## 4. Self-connect guard `is_self_uid` — complete on both sides?
+## 4. Self-connect guard `is_self_uid`: complete on both sides?
 
 The original concern: pair secrets are symmetric, so a same-host process can pass
 the pair-proof and tunnel a caller into the **local** daemon's sshd instead of the
@@ -129,10 +129,10 @@ fn is_self_uid(my_uid, peer_uid) -> bool {
 `install_id()` is a per-install random persisted in `device.id` (main.rs:336–350),
 embedded in every uid (`mk_uid`, main.rs:363).
 
-- **Dial side (`bring_up_to_known`):** checked at candidate intake —
+- **Dial side (`bring_up_to_known`):** checked at candidate intake,
   `if is_self_uid(&my_uid, v["uid"]) { continue }` (l2.rs:655). Our own install is
   never queued/dialed. ✔
-- **Accept side (pair-proof verifier):** checked before secret matching —
+- **Accept side (pair-proof verifier):** checked before secret matching,
   `is_self_uid(...)` short-circuits to `None`/refuse (main.rs:4374–4377). A
   self-originated pair-proof is refused even though our store holds the secret. ✔
 - **Direct accept side:** `KnownPeer` self-uid filtered before `start_direct`
@@ -143,15 +143,15 @@ The fix is present on **both** sides. Two residual notes:
 - **Test hook (L-4):** `is_self_uid` returns `false` whenever `TUNLION_UID` is
   set in the environment (main.rs:368–369), *disabling* the self-connect defense.
   This is a test affordance, but it is an env var, not a compile-time `#[cfg(test)]`
-  gate — anyone running the daemon with `TUNLION_UID` set loses the guard.
+  gate: anyone running the daemon with `TUNLION_UID` set loses the guard.
 - **Substring matching (L-1):** the guard is a `contains("-{id}-")` substring test.
   `install_id` is an 8-hex-char slice of a fresh secret (main.rs:344); collision
   is ~2^-32 and the consequence is a false *positive* (refusing a real peer), not
-  a bypass — acceptable, but worth a comment.
+  a bypass: acceptable, but worth a comment.
 
 ---
 
-## 5. Pair-proof binding — bound to DTLS fingerprints? replay/MITM safe?
+## 5. Pair-proof binding: bound to DTLS fingerprints? replay/MITM safe?
 
 **Confirmed bound.** `proof_for` mixes **both** certificate fingerprints in sorted
 order into the HMAC (main.rs:727–734):
@@ -169,13 +169,13 @@ reflecting the verifier's own proof back. Replay to a *different* session fails
 because the session's fingerprints differ.
 
 The direct-QUIC path achieves the equivalent with RFC-5705 exported keying
-material (`keying_material`, direct.rs:327–332) — a relay terminating QUIC on each
+material (`keying_material`, direct.rs:327–332): a relay terminating QUIC on each
 leg gets a different exporter value, so the tag can't be forwarded
 (direct.rs:324–326, 334–342). Both bindings are correct.
 
 ---
 
-## 6. PTY runs as the `up` user (often root) — gated owner-equivalence
+## 6. PTY runs as the `up` user (often root): gated owner-equivalence
 
 `shell_argv()` spawns the up-process user's login shell unless `--shell-user`
 selects a Unix `runuser -l <user>` boundary (main.rs:2433–2447;
@@ -195,13 +195,13 @@ limited transfer or mount permission.
 
 ---
 
-## 7. SSRF / loopback — can an l2-open or PTY reach a non-loopback target?
+## 7. SSRF / loopback: can an l2-open or PTY reach a non-loopback target?
 
 **No (for L2 dials).** `accept_control` refuses any `l2-open` whose host is not
 loopback: `if !host_is_loopback(&host) { Deny "non-loopback denied" }`
 (l2.rs:416–418). `host_is_loopback` accepts only the literal `localhost` or an IP
 that parses to a loopback address, and deliberately does **not** resolve arbitrary
-DNS names (l2.rs:464–469) — so a name like `internal.corp` is treated as
+DNS names (l2.rs:464–469): so a name like `internal.corp` is treated as
 non-loopback and refused. Port 0 is rejected (l2.rs:409–411). The test-only
 `TUNLION_L2_DIALHOST` override is initiator-side (l2.rs:850) and cannot relax the
 acceptor's check. **Solid.**
@@ -221,17 +221,17 @@ There is **no concurrency limit anywhere** on the acceptor (confirmed: no
 `MAX_STREAMS`/`max_streams`/rate-limit in l2.rs or main.rs). A single trusted,
 shell-capable peer can:
 
-- **Flood `pty-open`** with distinct high-half sids — each spawns a login shell
+- **Flood `pty-open`** with distinct high-half sids: each spawns a login shell
   plus **three OS threads** (reader, writer in `serve_pty` l2.rs:299–321, and the
   portable-pty machinery) and a tokio task (main.rs:4257). Nothing caps the count.
-- **Leak `pty_resizers`** — entries are inserted on `pty-open` (main.rs:4254) and
+- **Leak `pty_resizers`**: entries are inserted on `pty-open` (main.rs:4254) and
   removed **only** on an explicit `l2-close` for that sid (main.rs:4144–4147). A
   PTY that ends because the **shell exits** (`serve_pty` returns at l2.rs:351–352
   after sending its own `l2-close`) does not pass back through the acceptor's
   `l2-close` arm for the resizer map in all cases, and a peer that simply never
   sends `l2-close` keeps the entry forever. The map grows unbounded across a
   session.
-- **Exhaust sids** only theoretically — `alloc_sid` wraps inside the high half
+- **Exhaust sids** only theoretically:`alloc_sid` wraps inside the high half
   (l2.rs:91–96), and the acceptor's `accepted` map dedups (l2.rs:386–392) but is
   only cleaned for L2 *dial* streams (l2.rs:446), not PTYs.
 
@@ -241,7 +241,7 @@ compromised paired device). Recommended fixes:
 
 - Cap concurrent PTYs per link (e.g. 8) and total streams per link; refuse
   `pty-open` over the cap with an `l2-close{err:"too many sessions"}`.
-- Remove the `pty_resizers` entry when `serve_pty` ends — have the spawned task
+- Remove the `pty_resizers` entry when `serve_pty` ends: have the spawned task
   signal completion (or sweep entries whose sid is no longer in the mux). Don't
   rely solely on a peer-sent `l2-close`.
 - Optionally rate-limit `pty-open`/`l2-open` per link.
@@ -252,7 +252,7 @@ compromised paired device). Recommended fixes:
 
 ### High
 
-**H-1 — Unbounded PTY/stream fan-out + `pty_resizers` map leak (DoS).**
+**H-1: Unbounded PTY/stream fan-out + `pty_resizers` map leak (DoS).**
 `main.rs:pty-open arm`, `l2.rs:Mux`/`serve_pty`. **STATUS: FIXED.** Added a
 per-link cap `MAX_STREAMS_PER_LINK = 8` (enforced in `accept_control` for
 `l2-open` and in the `pty-open` arm via `Mux::at_stream_cap`) and a process-wide
@@ -260,7 +260,7 @@ per-link cap `MAX_STREAMS_PER_LINK = 8` (enforced in `accept_control` for
 either cap the open is refused with `l2-close{err:"too many streams"}` + a log
 line and NO shell is spawned. The `pty_resizers` leak is closed by moving the
 resize senders INTO the `Mux` (`resizers` map), so they are dropped on EVERY
-teardown path — inbound `l2-close` (`on_close`/`drop_stream`), `serve_pty` exit
+teardown path: inbound `l2-close` (`on_close`/`drop_stream`), `serve_pty` exit
 (`drop_pty`, including all early-error returns), and link/mux death
 (`shutdown_all`). `PtyGuard` frees the global slot on every `serve_pty` exit.
 Regression test `l2::h1_tests::pty_open_close_leaves_maps_empty` opens+closes N
@@ -273,7 +273,7 @@ and `global_pty_cap_is_enforced` cover the caps.
 **M-1, Owner-equivalent shell authority.** `shell_support.rs:shell_argv`,
 `l2.rs:serve_pty`. **STATUS: decided by the access engine.** There is no
 startup acknowledgement any more: a device opens a shell only when the access
-engine allows it `Use(Shell)` (docs/design-access.md), and `up` warns when its
+engine allows it `Use(Shell)` (docs/design/access.md), and `up` warns when its
 store holds a shell grant naming this device. `up --shell-user <name>`
 drops the web-shell/ssh PTY to a named account via `runuser -l <user>`. Without
 that flag the PTY is owner-equivalent. This applies at **any uid** because the PTY runs
@@ -285,17 +285,17 @@ bounded permission. `runuser` requires the daemon itself to be root (it is a
 setuid login wrapper with no password prompt). The acknowledgement makes the
 operator accept owner-equivalence; it does not make shell safe or limited.
 
-**M-2 — `--shell` over-grants to all paired + future devices.** `main.rs:818`,
+**M-2:`--shell` over-grants to all paired + future devices.** `main.rs:818`,
 `main.rs:840`, `main.rs:4409` (pair-intro adds devices later). `ShellPolicy::All`
 auto-allows every petname. **STATUS: DOCUMENTED (intentional).** `--shell` is
-designed to grant ALL proof-verified paired devices — current and any introduced
-later via pair-intro — as a deliberate convenience; `--shell-only <a,b>` is the
+designed to grant ALL proof-verified paired devices, current and any introduced
+later via pair-intro: as a deliberate convenience; `--shell-only <a,b>` is the
 scoped alternative. This is now called out in the `ShellPolicy::All` doc comment,
 the `up --shell` banner ("ANY paired device, now or paired later"), and here.
 **Fix (optional, deferred):** consider excluding `pair-intro`-introduced devices
 from `All` unless re-granted.
 
-**M-3 — Multi-line pubkey injection in `shell-bootstrap`.** `main.rs:4182–4195`,
+**M-3: Multi-line pubkey injection in `shell-bootstrap`.** `main.rs:4182–4195`,
 `sshkeys.rs:97–112`. The pubkey is validated only by prefix (`ssh-`/`ecdsa-`,
 main.rs:4185); `install_authorized_key` writes `pubkey.trim()` verbatim
 (sshkeys.rs:108), which does **not** strip interior newlines. A trusted+shell peer
@@ -307,38 +307,38 @@ not unauthenticated RCE. **STATUS: FIXED.** New `sshkeys::validate_pubkey` rejec
 any pubkey containing a control character (newline, CR, tab, …) and validates the
 shape (`<key-type> <base64-blob> [single-line comment]`, key-type in
 `ssh-`/`ecdsa-`/`sk-`, base64 middle). It is enforced in BOTH the `shell-bootstrap`
-arm (before install) AND inside `install_authorized_key` (defense in depth — runs
+arm (before install) AND inside `install_authorized_key` (defense in depth: runs
 before any filesystem write). Regression test
 `sshkeys::tests::validate_pubkey_rejects_multiline_injection` proves a
 newline-bearing key is rejected and `install_authorized_key` errors out without
 writing.
 
-**M-4 — `shell-bootstrap` reports `$USER` as the login account, decoupled from
+**M-4:`shell-bootstrap` reports `$USER` as the login account, decoupled from
 where the key was installed.** `main.rs:4198`, `sshkeys.rs:87–89`. The ack returns
 `USER` (main.rs:4198) while the key is installed into `authorized_keys_path()`
 derived from `HOME` (sshkeys.rs:88). If `up` runs with `HOME` and `USER`
 disagreeing (systemd unit, `sudo` without `-i`, container), the initiator pins a
 host key and logs in as an account whose `authorized_keys` may not be the one
-written — a confusing auth failure at best, and at worst installs the key into an
+written: a confusing auth failure at best, and at worst installs the key into an
 unexpected account's file. **Fix:** derive both the install target and the reported
 login from a single source of truth (the resolved home/owner of the file actually
 written).
 
 ### Low
 
-**L-1 — `is_self_uid` substring match.** `main.rs:373`. `contains("-{id}-")` can
+**L-1:`is_self_uid` substring match.** `main.rs:373`. `contains("-{id}-")` can
 false-positive on an 8-hex collision (~2^-32); consequence is refusing a real peer,
 not a bypass. Document, or match the uid field exactly.
 
-**L-2 — `host_is_loopback` accepts all of 127.0.0.0/8 and ::1.** `l2.rs:464–469`.
-Correct for loopback; noted for completeness — no action required.
+**L-2:`host_is_loopback` accepts all of 127.0.0.0/8 and ::1.** `l2.rs:464–469`.
+Correct for loopback; noted for completeness, no action required.
 
-**L-3 — `caps` hint sent before trust.** `main.rs:4066`, `webrtc.js:387–389`.
+**L-3:`caps` hint sent before trust.** `main.rs:4066`, `webrtc.js:387–389`.
 Leaks one bit ("offers a terminal") to any connected peer, including pre-verified
 WebRTC peers. Not a secret; optionally defer the `caps` send until `trusted` to
 avoid advertising the capability to strangers.
 
-**L-4 — `TUNLION_UID` env var disables the self-connect guard.** `main.rs:368–369`.
+**L-4:`TUNLION_UID` env var disables the self-connect guard.** `main.rs:368–369`.
 A test hook reachable in production via environment. **Fix:** gate it behind a
 build cfg or an explicit `TUNLION_TEST=1`, and never let it neutralize
 `is_self_uid` in a release binary.
@@ -348,7 +348,7 @@ build cfg or an explicit `TUNLION_TEST=1`, and never let it neutralize
 ## Ship-readiness verdict
 
 **Ship-blocked on H-1 and M-3; ship-ready once those are fixed and M-1/M-2 are
-documented and acknowledged — the trust gate and channel bindings themselves
+documented and acknowledged: the trust gate and channel bindings themselves
 are sound.**
 
 **UPDATE (hardening pass applied):** H-1 and M-3 are FIXED with regression tests;

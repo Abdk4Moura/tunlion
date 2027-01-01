@@ -154,4 +154,24 @@ fn freeze_and_remove_run_the_cli_and_refuse_without_the_owner_unlock() {
     assert_eq!(ui.get_status(), 2);
     assert!(ui.get_status_text().contains("Touch ID"), "{}", ui.get_status_text());
     assert_eq!(argv(&fake.dir), ["freeze --json -- studio"]);
+
+    // A device the CLI addresses by its key name (`keyName`) is still named
+    // by its name: "key 9b25 0fdc is removed." named nothing.
+    const KEY_NAME: &str = "9b250fdc2c970810309d";
+    let mut v: serde_json::Value = serde_json::from_str(pop::window::FIXTURE).unwrap();
+    for d in v["devices"]["data"]["devices"].as_array_mut().unwrap() {
+        if d["name"] == "studio" {
+            d["keyName"] = serde_json::json!(KEY_NAME);
+        }
+    }
+    std::fs::write(fake.dir.join("devices.json"), v["devices"].to_string()).unwrap();
+    fake.arm("signed");
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::live(&ui, &format!("device={KEY_NAME}"), "").unwrap();
+    ui.window().set_size(slint::LogicalSize::new(pop::window::WIDTH, 2400.0));
+    ui.show().unwrap();
+    btn(&ui, "Remove studio from your mesh for good").invoke_accessible_default_action();
+    wait_result(&rx);
+    assert_eq!(ui.get_status_text().as_str(), "studio is removed.");
+    assert_eq!(argv(&fake.dir), [format!("remove --json -- {KEY_NAME}")]);
 }

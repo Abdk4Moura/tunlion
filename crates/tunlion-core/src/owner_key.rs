@@ -28,11 +28,8 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use filament_peerloop::access_store::{
-    bridge_store, cred_id, device_id, effective_now, now_utc_secs, PersistentAccessStore,
-};
+use filament_peerloop::access_store::{device_id, PersistentAccessStore};
 use sha2::{Digest, Sha256};
-use tunlion_access::Engine;
 use tunlion_objects::{Alg, CredKind, Credential, DeviceKey, GrantVerb, Grantee, Kind, Object, PublicKey, Signed, Store, Target};
 use tunlion_owner_proof::phrase::RecoveryPhrase;
 use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, TUNLION_RP_ID};
@@ -406,26 +403,23 @@ pub fn recover_registry_with_phrase(dir: &Path, words: &str) -> Result<[u8; 32],
     Ok(*ps.store().root())
 }
 
-/// The live owner credentials held on `me`, by key. Pure over the store.
-fn keys_held_on(store: &Store, me: &DeviceKey, ps: &PersistentAccessStore) -> Vec<PublicKey> {
-    let clock = now_utc_secs();
-    let now = effective_now(clock, store, Some(me), ps.local_state());
-    let b = bridge_store(store, Some(me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
-    let engine = b.engine(now);
-    let me_id = device_id(me);
-    let mut out: Vec<PublicKey> = Vec::new();
-    for (_, s) in store.iter() {
-        if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
-            if out.contains(&cred.key) {
-                continue;
-            }
-            let (live, declared) = engine.credential(&cred_id(&cred.key));
-            if live && declared.is_some_and(|(_, holder)| holder.as_deref() == Some(me_id.as_str())) {
-                out.push(cred.key.clone());
-            }
-        }
-    }
-    out
+/// The live owner credentials held on `me`, by key: the owner's one holder
+/// rule (`owner_authority::keys_held_here`).
+fn keys_held_on(_store: &Store, me: &DeviceKey, ps: &PersistentAccessStore) -> Vec<PublicKey> {
+    filament_peerloop::owner_authority::keys_held_here(ps, me).into_iter().filter(|k| k.live).map(|k| k.key).collect()
+}
+
+/// The core's passkey signer (`owner_authority::register_passkey_signer`):
+/// the phone's chip key, when its public key here is `key`.
+fn chip_signs(dir: &Path, key: &PublicKey) -> bool {
+    key.alg == Alg::P256 && stored_public_key(dir).is_some_and(|p| key.key == p.as_slice())
+}
+
+/// Register [`chip_signs`] as this program's passkey signer, once: the
+/// owner's authority here then counts the chip key the phone signs with.
+pub(crate) fn register_chip_signer() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| filament_peerloop::owner_authority::register_passkey_signer(chip_signs));
 }
 
 /// The recovery phrase's key: the genesis credential.
@@ -570,26 +564,24 @@ pub(crate) fn complete_rooted_store(
 
 /// Where the chip key stands here. Read only.
 pub(crate) fn status(dir: &Path) -> Result<OwnerKeyStatus, CoreError> {
+    register_chip_signer();
     let public = stored_public_key(dir);
     let public_hex = public.map(hex::encode);
     let (Some(me), Some(ps)) = (self_device(dir), open_rooted(dir)?) else {
         return Ok(OwnerKeyStatus { state: OwnerKeyState::NoMesh, public_key: public_hex });
     };
-    let held = keys_held_on(ps.store(), &me, &ps);
+    // Ready is the owner's one answer (`owner_authority::owner_key_here_for`):
+    // the chip key, held here, is the passkey this phone signs with.
+    let signs = filament_peerloop::owner_authority::owner_key_here_for(dir, &ps, &me).passkey;
+    let held = filament_peerloop::owner_authority::keys_held_here(&ps, &me);
+    let p256 = |k: &filament_peerloop::owner_authority::HeldKey| k.key.alg == Alg::P256;
     let state = match public {
-        Some(p) if held.iter().any(|k| k.alg == Alg::P256 && k.key == p) => OwnerKeyState::Ready,
-        _ if held.iter().any(|k| k.alg == Alg::P256) => OwnerKeyState::OtherKeyHere,
-        Some(p) if declared_here(ps.store(), &p, &me) => OwnerKeyState::NotCounting,
+        Some(p) if signs.is_some_and(|k| k.key == p.as_slice()) => OwnerKeyState::Ready,
+        _ if held.iter().any(|k| k.live && p256(k)) => OwnerKeyState::OtherKeyHere,
+        Some(p) if held.iter().any(|k| !k.live && p256(k) && k.key.key == p.as_slice()) => OwnerKeyState::NotCounting,
         _ => OwnerKeyState::NotSetUp,
     };
     Ok(OwnerKeyStatus { state, public_key: public_hex })
-}
-
-fn declared_here(store: &Store, public: &[u8; 33], me: &DeviceKey) -> bool {
-    store.iter().any(|(_, s)| {
-        matches!(&s.object, Object::CredAdd { cred }
-            if cred.key.alg == Alg::P256 && cred.key.key == public.as_slice() && cred.held_on.as_ref() == Some(me))
-    })
 }
 
 /// The chip key's public key, when it is a live owner key held here: what
@@ -706,12 +698,21 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
         }),
         Object::Grant(g) => {
             let (Grantee::Device(from), Target::Device(on)) = (&g.from, &g.target) else { return None };
+            if let GrantVerb::Route(p) = &g.verb {
+                let (from, on) = (label(from)?, label(on)?);
+                let title = if p.is_exit() {
+                    format!("Send all of {from}'s internet traffic through {on}")
+                } else {
+                    format!("Let {from} use {on}'s network {}/{}", p.addr(), p.len())
+                };
+                return Some(OwnerPrompt { title, detail: String::new(), subtitle: String::new() });
+            }
             let what = match &g.verb {
                 GrantVerb::Use(tunlion_objects::Verb::Files) => "use files on",
                 GrantVerb::Use(tunlion_objects::Verb::Folders) => "use folders on",
                 GrantVerb::Use(tunlion_objects::Verb::Shell) => "use a shell on",
                 GrantVerb::Connect => "connect to",
-                GrantVerb::Route(_) => return None,
+                GrantVerb::Route(_) => unreachable!("a route is titled above"),
             };
             Some(OwnerPrompt {
                 title: format!("Let {} {what} {}", label(from)?, label(on)?),
@@ -864,6 +865,7 @@ pub(crate) type SharedSigner = Arc<dyn OwnerSigner>;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use filament_peerloop::access_store::{bridge_store, cred_id, effective_now, now_utc_secs};
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use std::sync::Mutex;
@@ -955,6 +957,26 @@ pub(crate) mod tests {
         let other = SoftChip::new(9);
         let r = chip_sign(&other.public(), Object::Mesh { window: 60, until: None }, &chip, prompt);
         assert!(matches!(r.unwrap_err(), CoreError::Refused(_)));
+    }
+
+    /// The phone's "owner key ready" and the owner's authority here are one
+    /// answer (`owner_authority::owner_key_here`): before, the core said
+    /// Ready while owner_authority counted no passkey held here off a Mac, so
+    /// the phone and everything asking owner_authority disagreed.
+    #[test]
+    fn a_ready_chip_key_is_the_owner_key_here() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, _me) = joined_phone(&phrase);
+        let chip = SoftChip::new(8);
+        assert!(!owner_authority(dir.path()).holds_authority_here());
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        assert_eq!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+        assert_eq!(owner_authority(dir.path()), OwnerAuthority::PasskeyHere, "the ready chip key is this phone's owner key");
+        // The chip's public file gone: the core cannot sign with it, and both
+        // answers say so.
+        std::fs::remove_file(public_path(dir.path())).unwrap();
+        assert_ne!(status(dir.path()).unwrap().state, OwnerKeyState::Ready);
+        assert!(!owner_authority(dir.path()).holds_authority_here());
     }
 
     #[test]
@@ -1796,11 +1818,12 @@ pub(crate) mod tests {
         let (dir2, me2) = joined_phone(&phrase);
         let chip = SoftChip::new(1);
         enrol(dir2.path(), &chip.public(), &words(&phrase), &chip).unwrap();
-        // On non-Android/non-macOS, Passkey held_on without a local signer is not usable.
-        if !cfg!(target_os = "android") && !cfg!(target_os = "macos") {
-            assert_eq!(owner_authority(dir2.path()), OwnerAuthority::None);
-            assert!(!owner_authority(dir2.path()).can_enrol_own_device());
-        }
+        // The chip key held here is the passkey this core signs with (its
+        // registered signer): the owner's authority here, as the core's
+        // own status says Ready. One answer, on every OS.
+        assert_eq!(status(dir2.path()).unwrap().state, OwnerKeyState::Ready);
+        assert_eq!(owner_authority(dir2.path()), OwnerAuthority::PasskeyHere);
+        assert!(owner_authority(dir2.path()).can_enrol_own_device());
 
         // Declare an owner-device key held_on this device WITHOUT the pkcs8 signer file -> None (must not trust held_on alone!).
         use ring::signature::KeyPair as _;
@@ -1813,8 +1836,10 @@ pub(crate) mod tests {
         let phrase_signer = phrase.signing_key();
         let add_dev = Signed::sign(Object::CredAdd { cred: dev_cred }, phrase_signer.public_key(), |m| phrase_signer.sign(m).to_vec());
         ps.insert_signed(&add_dev).unwrap();
-        assert_eq!(owner_authority(dir2.path()), OwnerAuthority::None);
-        assert!(!owner_authority(dir2.path()).can_enrol_own_device());
+        // The declaration alone is not the owner-device key here: still only
+        // the chip signs.
+        assert!(!filament_peerloop::owner_authority::owner_key_here(dir2.path()).device_key);
+        assert_eq!(owner_authority(dir2.path()), OwnerAuthority::PasskeyHere);
 
         // Write the matching owner-device.pkcs8 signer -> OwnerDevice (rank 1).
         std::fs::create_dir_all(dir2.path().join("access")).unwrap();

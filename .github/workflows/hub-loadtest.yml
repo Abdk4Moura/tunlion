@@ -6,7 +6,7 @@ name: hub-loadtest
 # holds the last step while the churn group runs pairing bursts on top.
 # Point it at a STAGING worker (default: tunlion-signal-loadtest, the
 # lifted-limits env in wrangler.toml). No secrets and no Cloudflare account:
-# the runners are plain clients. See docs/cf-signaling.md, "Hub load test".
+# the runners are plain clients. See docs/operations/cf-signaling.md, "Hub load test".
 
 on:
   # The push trigger exists only so GitHub registers this workflow while it

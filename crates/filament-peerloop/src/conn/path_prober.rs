@@ -31,7 +31,7 @@ impl Conn {
             .filter_map(|pid| self.path_probe_binding(pid).map(|b| (pid.clone(), b)))
             .collect();
         for (pid, (name, secret)) in wanted {
-            self.start_direct_inner(&pid, &name, &secret, DirectIntent::Probe).await;
+            self.start_direct_inner(&pid, &name, &secret, DirectIntent::Probe, super::BuildRole::Start).await;
         }
     }
 

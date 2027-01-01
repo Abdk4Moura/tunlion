@@ -75,6 +75,13 @@ impl RouteKind {
     pub fn is_relay(label: &str) -> bool {
         RouteKind::parse(label) == Some(RouteKind::Relay)
     }
+
+    /// Is `label` a direct path between the two devices (`direct-quic`,
+    /// `holepunched`, `direct over ...`)? Never a relay (`relay via ...`) and
+    /// never a LAN route.
+    pub fn is_direct(label: &str) -> bool {
+        RouteKind::parse(label) == Some(RouteKind::Direct)
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +107,12 @@ mod tests {
         }
         assert!(RouteKind::is_relay("relayed") && !RouteKind::is_relay("direct over lo"));
         assert!(!RouteKind::is_relay("relayed-ish"));
+        for direct in ["direct-quic", "holepunched", "direct over eth0"] {
+            assert!(RouteKind::is_direct(direct), "{direct:?}");
+        }
+        for not in ["relay via tunlion", "relay via cloudflare over tls", "relay", "lan", "lan (direct over wlan0)", "webrtc", ""] {
+            assert!(!RouteKind::is_direct(not), "{not:?}");
+        }
     }
 
     /// Every label a relayed QUIC link can carry reads as relay here, the

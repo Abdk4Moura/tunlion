@@ -106,9 +106,6 @@ pub fn version_refusal(e: &quinn::ConnectionError) -> bool {
     }
 }
 
-/// What a peer of another direct link protocol is told it was refused for.
-pub const VERSION_REFUSAL_LINE: &str = "the other device runs another version of the direct link protocol \
-     (this one runs filament-direct/3); update both devices";
 
 /// Why a failed QUIC handshake was a refusal, as (gate marker, the sentence
 /// said to the person), or None when it was not one. The one decision
@@ -141,10 +138,13 @@ impl std::fmt::Display for HandshakeRefused {
 impl std::error::Error for HandshakeRefused {}
 
 /// The error for a failed QUIC handshake. A refusal (`handshake_refusal`: no
-/// key exchange group or no direct protocol in common) is said to the person
-/// (at most once every 30 s: a race dials every candidate, and each one fails
-/// the same way) and is a `HandshakeRefused` carrying its marker for the
-/// gates; anything else keeps its context.
+/// key exchange group or no direct protocol in common) is a
+/// `HandshakeRefused` carrying its marker for the gates; anything else keeps
+/// its context. A key exchange refusal is said to the person here (at most
+/// once every 30 s: a race dials every candidate, and each one fails the same
+/// way). A version refusal is not: nothing here knows which device or which
+/// version, so the daemon says it by name and both versions
+/// (`protocol::version_refusal_line`) when it holds the refusal.
 pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
     let Some((marker, line)) = handshake_refusal(&e) else {
         return anyhow::Error::new(e).context(what.to_string());
@@ -152,7 +152,9 @@ pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::
     static LAST_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms().max(1);
     let last = LAST_SAID.load(std::sync::atomic::Ordering::Relaxed);
-    if (last == 0 || now.saturating_sub(last) >= 30_000) && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+    if marker != "DIRECT-VERSION-REFUSED"
+        && (last == 0 || now.saturating_sub(last) >= 30_000)
+        && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
         crate::hooks::say(&format!("tunlion: a direct link was refused: {line}"));
     }
     crate::hooks::trace(&format!("tunlion: {marker} ({what}: {e})"));
@@ -351,22 +353,36 @@ pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
 /// the test module below. An unbounded await in a test does not fail, it HANGS,
 /// and a hang has no verdict at all: no failing test name, no count, just a job
 /// that times out and reads as infrastructure.
-pub fn bind_endpoint_with_context(context: &crate::TransportContext) -> Result<(BoundEndpoint, u16)> {
+///
+/// In a daemon (its context runs a direct listener, `direct::listener`) the
+/// endpoint is the listener's: every attempt dials from the one fixed port
+/// and advertises it, and the attempt claims the inbound connection its peer
+/// makes there: under `secret`, from device `peer` to this device `me`
+/// (uids; `peer` may be named when the race starts). Elsewhere (a one-shot
+/// command) the attempt binds its own.
+pub fn bind_endpoint_with_context(
+    context: &crate::TransportContext,
+    secret: &str,
+    me: &str,
+    peer: Option<&str>,
+) -> Result<AttemptEndpoint> {
     #[cfg(feature = "sim")]
     if let Some(backend) = context.direct_backend() {
         let port = backend.bind_port()?;
-        return Ok((BoundEndpoint::Sim { port }, port));
+        return Ok(AttemptEndpoint { endpoint: BoundEndpoint::Sim { port }, port, inbound: None });
     }
+    let (ep, port, inbound) = match super::listener::live(context) {
+        Some(l) => (l.endpoint().clone(), l.port().port, Some(l.expect(secret, me, peer))),
+        None => {
+            let (ep, port) = bind_endpoint()?;
+            (ep, port, None)
+        }
+    };
     #[cfg(not(feature = "sim"))]
-    {
-        let _ = context;
-        bind_endpoint()
-    }
+    let endpoint = ep;
     #[cfg(feature = "sim")]
-    {
-        let (ep, port) = bind_endpoint()?;
-        Ok((BoundEndpoint::Real(ep), port))
-    }
+    let endpoint = BoundEndpoint::Real(ep);
+    Ok(AttemptEndpoint { endpoint, port, inbound })
 }
 
 /// The socket buffers a link's UDP socket asks for, each way.
@@ -422,12 +438,18 @@ pub(crate) fn size_udp_buffers(sock: &socket2::Socket, want: usize) -> Result<()
 }
 
 pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
+    bind_endpoint_on(0)
+}
+
+/// [`bind_endpoint`] on `port` (0 = any): the daemon's direct listener binds
+/// the port `direct::port` decides through here.
+pub(crate) fn bind_endpoint_on(port: u16) -> Result<(Endpoint, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("socket2 UDP socket")?;
     size_udp_buffers(&sock, UDP_BUFFER_BYTES)?;
-    sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
-        .context("bind socket")?;
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+    sock.bind(&addr.into()).with_context(|| format!("bind UDP {port}"))?;
     let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
     let ep = counted_endpoint(sock.into(), Some(server_config()?))?;
     Ok((ep, port))
@@ -438,9 +460,11 @@ pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
 /// and the endpoint dials with the direct client config.
 pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
     socket.set_nonblocking(true).context("set nonblocking")?;
+    let underlay = crate::underlay::bind_underlay(&socket);
     let port = socket.local_addr().context("socket local addr")?.port();
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
     let counted = Arc::new(CountedSocket {
+        _underlay: underlay,
         inner: runtime.wrap_udp_socket(socket)?,
         _token: crate::live::SocketToken::new(port),
     });
@@ -453,6 +477,8 @@ pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::Serve
 /// the socket, once the endpoint and every connection on it have let go.
 #[derive(Debug)]
 struct CountedSocket {
+    /// Before `inner`: dropped before the socket can close.
+    _underlay: crate::underlay::UnderlayToken,
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     _token: crate::live::SocketToken,
 }
@@ -525,6 +551,58 @@ pub(crate) fn auth_tag(tkey: &[u8; 32], km: &[u8; 32], who: &str) -> [u8; 32] {
     hmac_sha256_raw(tkey, &msg)
 }
 
+/// Who a signaled direct link is between, as both ends name each other: the
+/// dialer's install uid and the acceptor's. Each end knows both (its own, and
+/// the peer's from the roster the role election already reads), so the tags
+/// of a race bind the connection to that pair of devices: a dial from a
+/// sibling that holds the same secret (the fleet secret) never verifies as
+/// another sibling's.
+///
+/// `nonces` is (the dialer's attempt nonce, the acceptor's), each from its
+/// transport-offer, when both offers carried one: it binds the connection to
+/// that pair of attempts, so a connection from an earlier attempt of either
+/// end never authenticates for a later one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinkIds<'a> {
+    pub dialer: &'a str,
+    pub acceptor: &'a str,
+    pub nonces: Option<(&'a str, &'a str)>,
+}
+
+/// [`auth_tag`] bound to the two devices of the link: HMAC(transport_key,
+/// keying_material || "|" || who || "|" || len16(dialer) || dialer ||
+/// len16(acceptor) || acceptor), followed, when the link's attempts carry
+/// nonces, by "|n|" || len16(dialer_nonce) || dialer_nonce ||
+/// len16(acceptor_nonce) || acceptor_nonce. Pure.
+pub(crate) fn auth_tag_bound(tkey: &[u8; 32], km: &[u8; 32], who: &str, ids: LinkIds<'_>) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(32 + 16 + ids.dialer.len() + ids.acceptor.len() + 5);
+    msg.extend_from_slice(km);
+    msg.push(b'|');
+    msg.extend_from_slice(who.as_bytes());
+    msg.push(b'|');
+    let mut put = |v: &str, msg: &mut Vec<u8>| {
+        let len = u16::try_from(v.len()).unwrap_or(u16::MAX);
+        msg.extend_from_slice(&len.to_be_bytes());
+        msg.extend_from_slice(&v.as_bytes()[..usize::from(len)]);
+    };
+    put(ids.dialer, &mut msg);
+    put(ids.acceptor, &mut msg);
+    if let Some((d, a)) = ids.nonces {
+        msg.extend_from_slice(b"|n|");
+        put(d, &mut msg);
+        put(a, &mut msg);
+    }
+    hmac_sha256_raw(tkey, &msg)
+}
+
+/// The tag `who` sends: bound to the link's devices when `ids` names them.
+fn tag_for(tkey: &[u8; 32], km: &[u8; 32], who: &str, ids: Option<LinkIds<'_>>) -> [u8; 32] {
+    match ids {
+        Some(ids) => auth_tag_bound(tkey, km, who, ids),
+        None => auth_tag(tkey, km, who),
+    }
+}
+
 /// Run the mutual confirm-MAC over a fresh bidirectional QUIC stream BEFORE any
 /// transfer byte. Both sides SEND their tag and VERIFY the peer's; mismatch ⇒
 /// reject. `is_dialer` only decides the two direction tags (so dialer-tag and
@@ -535,10 +613,21 @@ pub(crate) async fn authenticate(
     tkey: &[u8; 32],
     is_dialer: bool,
 ) -> Result<(SendStream, RecvStream)> {
+    authenticate_bound(conn, tkey, is_dialer, None).await
+}
+
+/// [`authenticate`], with the tags bound to the link's two devices when
+/// `ids` names them (every signaled direct race does, `LinkIds`).
+pub(crate) async fn authenticate_bound(
+    conn: &quinn::Connection,
+    tkey: &[u8; 32],
+    is_dialer: bool,
+    ids: Option<LinkIds<'_>>,
+) -> Result<(SendStream, RecvStream)> {
     let km = keying_material(conn)?;
     let (my_who, their_who) = if is_dialer { ("dialer", "acceptor") } else { ("acceptor", "dialer") };
-    let my_tag = auth_tag(tkey, &km, my_who);
-    let their_expected = auth_tag(tkey, &km, their_who);
+    let my_tag = tag_for(tkey, &km, my_who, ids);
+    let their_expected = tag_for(tkey, &km, their_who, ids);
 
     // Dialer opens the auth stream; acceptor accepts it. Deterministic so the
     // two sides never both wait.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Edit-to-run times for the dev loop, as recorded in docs/dev-fast-loop.md.
+# Edit-to-run times for the dev loop, as recorded in docs/contributing/dev-loop.md.
 #
 #   scripts/dev_bench.sh [reps]            dev.sh (fast-dev + fast linker)
 #   scripts/dev_bench.sh --cranelift [reps]

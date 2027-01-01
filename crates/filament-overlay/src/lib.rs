@@ -51,7 +51,7 @@ const DTLS_BIND_LABEL: &[u8] = b"filament/dtls-link-binding/v1\0";
 /// terminates DTLS on each leg, so each leg has a DIFFERENT fingerprint pair
 /// and a binding computed on one leg never verifies on the other. The nonce is
 /// kept for freshness, because the fingerprint pair alone is stable across
-/// reconnects between the same two peers (docs/design-l3-over-relay.md).
+/// reconnects between the same two peers (docs/design/l3-over-relay.md).
 ///
 /// The fingerprints are sorted, so both ends (which see them as local/remote
 /// in opposite order) compute the same bytes. They are trimmed and uppercased
@@ -413,7 +413,22 @@ impl Identity {
             relay_datagrams: true,
             routes: Vec::new(),
             routes_sig: None,
+            facts: Facts::default(),
+            facts_sig: None,
         }
+    }
+
+    /// `a` with this device's [`Facts`] (the networks it is on and whether it
+    /// can forward), signed under their own domain like the routes. An empty
+    /// set of facts is sent as none.
+    pub fn with_facts(&self, mut a: Announce, cb: &[u8], facts: Facts) -> Announce {
+        if facts == Facts::default() {
+            return a;
+        }
+        let msg = facts_message(&self.pubkey, a.seq, cb, &facts);
+        a.facts_sig = Some(self.sign(&msg));
+        a.facts = facts;
+        a
     }
 
     /// An announce that also advertises `routes`, each signed under its own
@@ -489,6 +504,90 @@ fn routes_message(pubkey: &[u8; 32], seq: u64, cb: &[u8], routes: &[String]) -> 
     msg
 }
 
+/// Domain for the signature over a device's [`Facts`].
+// PROTOCOL LITERAL: frozen, do not rename.
+const FACTS_DOMAIN: &[u8] = b"filament-l3-facts-v1";
+
+/// Bytes signed to authenticate [`Facts`]: whose (`pubkey`), which announce
+/// generation (`seq`) and which link (`cb`), then the forwarding flag and each
+/// network's prefix and interface, every string length-prefixed.
+fn facts_message(pubkey: &[u8; 32], seq: u64, cb: &[u8], facts: &Facts) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(FACTS_DOMAIN.len() + 32 + 8 + cb.len() + 48 * facts.networks.len());
+    msg.extend_from_slice(FACTS_DOMAIN);
+    msg.extend_from_slice(pubkey);
+    msg.extend_from_slice(&seq.to_be_bytes());
+    msg.extend_from_slice(&(cb.len() as u32).to_be_bytes());
+    msg.extend_from_slice(cb);
+    msg.push(u8::from(facts.forwards));
+    msg.extend_from_slice(&(facts.networks.len() as u32).to_be_bytes());
+    for n in &facts.networks {
+        for part in [&n.cidr, &n.iface] {
+            msg.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            msg.extend_from_slice(part.as_bytes());
+        }
+    }
+    // Only when present, so a router that forwards signs what it always did.
+    if let Some(why) = &facts.cannot_forward {
+        msg.extend_from_slice(b"cannot-forward");
+        msg.extend_from_slice(&(why.len() as u32).to_be_bytes());
+        msg.extend_from_slice(why.as_bytes());
+    }
+    msg
+}
+
+/// A network a device is on: its prefix and the interface that holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Network {
+    pub cidr: String,
+    pub iface: String,
+}
+
+/// What a device says about itself for the owner choosing a router: the
+/// networks it is on and whether it can forward for peers (a Linux kernel
+/// TUN). Signed, so they are its own words, and NEVER authority: a route
+/// installs only on an owner-signed grant, and the router serves a prefix
+/// only when a grant names it (`filament_peerloop::mesh::route`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub forwards: bool,
+    pub networks: Vec<Network>,
+    /// Why it cannot forward, when it cannot: a reason code
+    /// (`filament_peerloop::mesh::route::ForwardBlock::code`), so a device
+    /// granted an exit through it can say why the exit is not usable.
+    pub cannot_forward: Option<String>,
+}
+
+impl Facts {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "forwards": self.forwards,
+            "networks": self.networks.iter().map(|n| serde_json::json!({"cidr": n.cidr, "iface": n.iface})).collect::<Vec<_>>(),
+        });
+        if let Some(why) = &self.cannot_forward {
+            v["cannotForward"] = serde_json::json!(why);
+        }
+        v
+    }
+
+    /// Absent or malformed fields read as none.
+    pub fn from_json(v: &serde_json::Value) -> Facts {
+        let networks = v["networks"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|n| Some(Network { cidr: n["cidr"].as_str()?.to_string(), iface: n["iface"].as_str().unwrap_or("").to_string() }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A reason is a short code; anything else is not one.
+        let cannot_forward = v["cannotForward"]
+            .as_str()
+            .filter(|w| !w.is_empty() && w.len() <= 32 && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+            .map(str::to_string);
+        Facts { forwards: v["forwards"].as_bool().unwrap_or(false), networks, cannot_forward }
+    }
+}
+
 // ----------------------------------------------------------------- announce --
 
 /// A peer's signed claim to an overlay address over a specific link.
@@ -519,10 +618,16 @@ pub struct Announce {
     /// this, now, on this link".
     ///
     /// Being signed is NOT authorization. It proves who said it; whether to
-    /// install it is a CAP_ROUTE decision plus the receiver's accept-routes.
+    /// install it is the receiver's: an owner-signed route grant covering it
+    /// (`filament_peerloop::mesh::route::decide_route`).
     pub routes: Vec<String>,
     /// Signature over `routes_message`. `None` from a peer that advertises none.
     pub routes_sig: Option<[u8; 64]>,
+    /// What the sender says about itself ([`Facts`]); read through
+    /// [`Announce::verify_facts`].
+    pub facts: Facts,
+    /// Signature over `facts_message`. `None` when there are no facts.
+    pub facts_sig: Option<[u8; 64]>,
 }
 
 impl Announce {
@@ -555,6 +660,8 @@ impl Announce {
             // bind_message.
             "routes": self.routes,
             "routes_sig": self.routes_sig.map(|s| b64(&s)),
+            "facts": self.facts.to_json(),
+            "facts_sig": self.facts_sig.map(|s| b64(&s)),
         })
     }
 
@@ -587,7 +694,13 @@ impl Announce {
             }
             None => None,
         };
-        Ok(Announce { pubkey, addr, seq, sig, relay_datagrams, routes, routes_sig })
+        // Absent or malformed: no facts (a device that says nothing).
+        let facts = Facts::from_json(&v["facts"]);
+        let facts_sig = match v["facts_sig"].as_str() {
+            Some(s) => Some(unb64(s)?.try_into().map_err(|_| anyhow!("announce facts_sig not 64 bytes"))?),
+            None => None,
+        };
+        Ok(Announce { pubkey, addr, seq, sig, relay_datagrams, routes, routes_sig, facts, facts_sig })
     }
 
     /// Verify the advertised route set, SEPARATELY from the announce itself.
@@ -604,7 +717,7 @@ impl Announce {
     /// safe reading of each.
     ///
     /// PROVES AUTHORSHIP, NOT PERMISSION. The caller must still check CAP_ROUTE
-    /// for every prefix and the receiver's own accept-routes.
+    /// for every prefix: an owner-signed route grant (`decide_route`).
     pub fn verify_routes(&self, cb: &[u8]) -> Vec<String> {
         if self.routes.is_empty() {
             return Vec::new();
@@ -619,6 +732,18 @@ impl Announce {
         match UnparsedPublicKey::new(&ED25519, &self.pubkey).verify(&msg, &sig) {
             Ok(()) => self.routes.clone(),
             Err(_) => Vec::new(),
+        }
+    }
+
+    /// The sender's [`Facts`] when their signature checks out for this
+    /// announce on this link; none otherwise. Like the routes, a bad
+    /// signature here never invalidates the address.
+    pub fn verify_facts(&self, cb: &[u8]) -> Facts {
+        let Some(sig) = self.facts_sig else { return Facts::default() };
+        let msg = facts_message(&self.pubkey, self.seq, cb, &self.facts);
+        match UnparsedPublicKey::new(&ED25519, &self.pubkey).verify(&msg, &sig) {
+            Ok(()) => self.facts.clone(),
+            Err(_) => Facts::default(),
         }
     }
 
@@ -692,6 +817,45 @@ pub fn unb64(s: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// A device's facts travel signed: they survive the wire, and a changed
+    /// network, flag, sequence or link reads as no facts at all (never as
+    /// the changed ones), while the address still verifies.
+    #[test]
+    fn signed_facts_survive_the_wire_and_any_change_drops_them() {
+        let id = ident();
+        let cb: &[u8] = b"link-binding";
+        let facts = Facts { forwards: true, networks: vec![Network { cidr: "192.168.1.0/24".into(), iface: "Ethernet 2".into() }], cannot_forward: None };
+        let a = id.with_facts(id.announce(4, cb), cb, facts.clone());
+        let back = Announce::from_json(&a.to_json()).unwrap();
+        assert_eq!(back.verify_facts(cb), facts);
+        assert!(back.verify(cb).is_ok());
+        assert_eq!(back.verify_facts(b"other-link"), Facts::default(), "another link");
+        let mut moved = back.clone();
+        moved.facts.networks[0].cidr = "10.0.0.0/8".into();
+        assert_eq!(moved.verify_facts(cb), Facts::default());
+        let mut flag = back.clone();
+        flag.facts.forwards = false;
+        assert_eq!(flag.verify_facts(cb), Facts::default());
+        let mut later = back.clone();
+        later.seq = 5;
+        assert_eq!(later.verify_facts(cb), Facts::default(), "spliced onto another announce");
+        assert_eq!(Announce::from_json(&id.announce(1, cb).to_json()).unwrap().verify_facts(cb), Facts::default());
+        // Why it cannot forward travels signed too: a router that forwards
+        // signs what it always did, and a stripped or changed reason drops
+        // the facts.
+        let blocked = Facts { forwards: false, networks: vec![], cannot_forward: Some("userspace".into()) };
+        let b = id.with_facts(id.announce(6, cb), cb, blocked.clone());
+        assert_eq!(b.verify_facts(cb), blocked);
+        assert_eq!(Facts::from_json(&blocked.to_json()), blocked, "the reason survives the wire");
+        let mut stripped = b.clone();
+        stripped.facts.cannot_forward = None;
+        assert_eq!(stripped.verify_facts(cb), Facts::default());
+        let mut other = b.clone();
+        other.facts.cannot_forward = Some("platform".into());
+        assert_eq!(other.verify_facts(cb), Facts::default());
+        assert_eq!(Facts::from_json(&serde_json::json!({"forwards": false, "cannotForward": "Not A Code!"})).cannot_forward, None);
+    }
+
     #[test]
     fn signed_routes_survive_roundtrip_and_resist_the_attacks_they_exist_for() {
         let id = ident();

@@ -1,9 +1,12 @@
 // Groups (brief 7.4): members, the rules that name the group, Add and
-// Remove; @default and @all read-only, with how they are computed. And
-// Create a group: a name and its first device.
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList, TextField, Choice } from "@tunlion";
+// Remove, Rename and Delete group; @default and @all read-only, with how they are computed. And
+// Create a group: a name and its first device. Group changes waiting for
+// owner proof show where they apply, each with Discard and Confirm: a create
+// above the groups (in the form when its name is typed again), the others in
+// their group's view.
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icons, SectionLabel, SelectList, TextField, Choice, FocusVisible } from "@tunlion";
 import { Access } from "model.slint";
-import { RuleLine, SaidLine, Hairline, ChangeBox } from "parts.slint";
+import { RuleLine, SaidLine, Hairline, ChangeBox, WaitingLine } from "parts.slint";
 
 // The groups, as a row of tabs.
 component Tabs inherits HorizontalLayout {
@@ -33,11 +36,15 @@ component Tabs inherits HorizontalLayout {
         ta := TouchArea {
             mouse-cursor: pointer;
             clicked => {
+                FocusVisible.pointer();
                 fs.focus();
                 Access.pick-group(i);
             }
         }
         fs := FocusScope {
+            focus-changed-event(why) => {
+                FocusVisible.moved(why);
+            }
             focus-on-click: false;
             key-pressed(e) => {
                 if (e.text == " " || e.text == "\n") {
@@ -55,7 +62,7 @@ component Tabs inherits HorizontalLayout {
                 reject
             }
         }
-        if fs.has-focus: Rectangle {
+        if FocusVisible.shown(fs.has-focus): Rectangle {
             x: -3px;
             y: -3px;
             width: parent.width + 6px;
@@ -97,11 +104,15 @@ component MemberName inherits Rectangle {
         x: 0;
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             Access.open-device(root.name);
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") {
@@ -111,7 +122,7 @@ component MemberName inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: Rectangle {
+    if FocusVisible.shown(fs.has-focus): Rectangle {
         x: -3px;
         y: (parent.height - t.preferred-height) / 2 - 3px;
         width: t.preferred-width + 6px;
@@ -148,8 +159,8 @@ export component GroupsPage inherits VerticalLayout {
             Button {
                 text: "Create a group";
                 clicked => {
-                    Access.creating = true;
                     Access.adding = false;
+                    Access.create(true);
                 }
             }
         }
@@ -159,6 +170,23 @@ export component GroupsPage inherits VerticalLayout {
         text: Access.missing;
         color: Theme.sub;
         wrap: word-wrap;
+    }
+    // Groups made here and waiting for owner proof: not groups yet.
+    if Access.live && Access.new-waits.length > 0: VerticalLayout {
+        padding-top: Space.s8;
+        spacing: Space.s4;
+        SectionLabel {
+            text: "Waiting for owner proof · " + Access.new-waits.length;
+            spoken: "New groups waiting for owner proof, " + Access.new-waits.length;
+        }
+        Hairline { }
+        VerticalLayout {
+            accessible-role: list;
+            accessible-label: "New groups waiting for owner proof";
+            for w in Access.new-waits: WaitingLine {
+                change: w;
+            }
+        }
     }
     // Create a group: its name and a first device, then the effect.
     if Access.creating: Rectangle {
@@ -210,14 +238,37 @@ export component GroupsPage inherits VerticalLayout {
                     Access.new-device(i);
                 }
             }
+            // That name is waiting already: the waiting create, not a second.
+            for w in Access.form-waits: Rectangle {
+                border-radius: Radius.card;
+                border-width: 1px;
+                border-color: Theme.acc;
+                background: Theme.bg;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: Access.new-name + " is waiting for owner proof";
+                VerticalLayout {
+                    padding-left: Space.s12;
+                    padding-right: Space.s12;
+                    padding-top: Space.s8;
+                    Text {
+                        text: Access.new-name + " is waiting for owner proof. Confirm it, or discard it to make it again.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    WaitingLine {
+                        change: w;
+                    }
+                }
+            }
             if Access.change-at == "create": ChangeBox { }
             if Access.change-at != "create": HorizontalLayout {
                 alignment: start;
                 Button {
                     text: "Cancel";
                     clicked => {
-                        Access.creating = false;
-                        Access.cancel-change();
+                        Access.create(false);
                     }
                 }
             }
@@ -259,8 +310,11 @@ export component GroupsPage inherits VerticalLayout {
         }
         // Rename: a name you make, by the group's id; a disputed name
         // ("alpha / beta") is settled by the same rename.
+        // Delete group: what it removes (its members, and each rule that
+        // names it, revoked) is shown first, then saved with owner proof.
         if !Access.group-fixed && !Access.renaming: HorizontalLayout {
             alignment: start;
+            spacing: Space.s8;
             Button {
                 text: "Rename";
                 kind: ButtonKind.quiet;
@@ -269,6 +323,20 @@ export component GroupsPage inherits VerticalLayout {
                     Access.renaming = true;
                 }
             }
+            Button {
+                text: "Delete group";
+                kind: ButtonKind.quiet;
+                spoken: "Delete " + Access.group-name;
+                enabled: !Access.busy && Access.change-at != "delete";
+                clicked => {
+                    Access.adding = false;
+                    Access.delete-group();
+                }
+            }
+        }
+        if !Access.group-fixed && Access.change-at == "delete": ChangeBox {
+            title: "Delete " + Access.change-group + "?";
+            action: "Delete";
         }
         if !Access.group-fixed && Access.renaming: VerticalLayout {
             spacing: Space.s4;
@@ -305,6 +373,14 @@ export component GroupsPage inherits VerticalLayout {
             color: Theme.sub;
             wrap: word-wrap;
             accessible-role: AccessibleRole.text;
+        }
+        // This group's changes waiting for owner proof: not in force yet.
+        if Access.group-waits.length > 0: VerticalLayout {
+            accessible-role: list;
+            accessible-label: "Changes to " + Access.group-name + " waiting for owner proof";
+            for w in Access.group-waits: WaitingLine {
+                change: w;
+            }
         }
     }
     if Access.live: HorizontalLayout {

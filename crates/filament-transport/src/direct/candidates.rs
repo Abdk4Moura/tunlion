@@ -13,18 +13,6 @@ struct CidrRule {
     prefix_len: u8,
 }
 
-fn parse_cidr(s: &str) -> Option<CidrRule> {
-    let s = s.trim();
-    let (ip_str, len_str) = s.split_once('/')?;
-    let ip: IpAddr = ip_str.parse().ok()?;
-    let prefix_len: u8 = len_str.parse().ok()?;
-    let max = if ip.is_ipv4() { 32 } else { 128 };
-    if prefix_len > max {
-        return None;
-    }
-    Some(CidrRule { ip, prefix_len })
-}
-
 fn ip_matches_cidr(ip: &IpAddr, rule: &CidrRule) -> bool {
     match (ip, &rule.ip) {
         (IpAddr::V4(a), IpAddr::V4(net)) => {
@@ -39,35 +27,18 @@ fn ip_matches_cidr(ip: &IpAddr, rule: &CidrRule) -> bool {
     }
 }
 
-/// Expand a friendly group name into CIDR rules. Groups:
-///   tailscale → 100.64.0.0/10  (Tailscale / CGNAT overlay)
-///   docker    → 172.17.0.0/16  (docker0 bridge default)
-fn expand_group(item: &str) -> Vec<CidrRule> {
-    match item.to_ascii_lowercase().as_str() {
-        "tailscale" => parse_cidr("100.64.0.0/10").into_iter().collect(),
-        "docker" => parse_cidr("172.17.0.0/16").into_iter().collect(),
-        _ => vec![],
-    }
-}
-
-/// Parse one avoid/prefer CSV entry, normalizing both CIDRs and groups.
+/// One prefer entry: a CIDR or a friendly group (`tailscale`, `docker`), as
+/// the membership setting reads them ([`tunlion_lan::iface::Membership`]).
 fn parse_rule_item(item: &str) -> Vec<CidrRule> {
     let item = item.trim();
     if item.is_empty() {
         return vec![];
     }
-    // Try as CIDR first
-    if let Some(r) = parse_cidr(item) {
-        return vec![r];
+    if let Some((ip, prefix_len)) = tunlion_lan::iface::parse_net(item) {
+        return vec![CidrRule { ip, prefix_len }];
     }
-    // Try as friendly group
-    let groups = expand_group(item);
-    if !groups.is_empty() {
-        return groups;
-    }
-    // Not a CIDR or group — could be an interface name (not supported yet).
-    // Silently ignore; avoid being noisy.
-    vec![]
+    // A group, or an interface name (prefer does not order by name yet).
+    tunlion_lan::iface::group_nets(item).into_iter().map(|(ip, prefix_len)| CidrRule { ip, prefix_len }).collect()
 }
 
 fn parse_rule_list(csv: &str) -> Vec<CidrRule> {
@@ -90,45 +61,24 @@ fn read_iface_setting(context: &crate::TransportContext, key: &str, peer: Option
 /// prefer only orders the survivors.
 pub(super) fn filter_local_ips(context: &crate::TransportContext, ips: Vec<IpAddr>, peer: Option<&str>) -> Vec<IpAddr> {
     // --- membership: eligible set from the shared interfaces store ---
-    let membership_raw = read_iface_setting(context, "interfaces", peer);
-    let (membership_mode, membership_items) = parse_membership(&membership_raw);
-    let avoid_rules = if membership_mode == "avoid" {
-        parse_rule_list(&membership_items)
-    } else {
-        vec![]
-    };
-    let only_rules = if membership_mode == "only" {
-        parse_rule_list(&membership_items)
-    } else {
-        vec![]
-    };
+    let user = tunlion_lan::iface::Membership::parse(&read_iface_setting(context, "interfaces", peer));
 
     // --- arrangement: prefer ordering (soft by default) ---
     let prefer = read_iface_setting(context, "prefer", peer);
     let prefer_rules = parse_rule_list(&prefer);
 
     // If no rules at all, pass through unchanged
-    if membership_mode.is_empty() && prefer.is_empty() {
+    if user == tunlion_lan::iface::Membership::default() && prefer.is_empty() {
         return ips;
     }
 
     let mut kept: Vec<(IpAddr, u8)> = ips
         .into_iter()
         .filter(|ip| {
-            if ip.is_loopback() {
-                return true; // never filter loopback
-            }
-            // Avoid mode: drop matching IPs (deny list)
-            for r in &avoid_rules {
-                if ip_matches_cidr(ip, r) {
-                    return false;
-                }
-            }
-            // Only mode: keep only matching IPs (allow list)
-            if !only_rules.is_empty() {
-                return only_rules.iter().any(|r| ip_matches_cidr(ip, r));
-            }
-            true
+            // Never filter loopback. Otherwise the user's word: `avoid`
+            // drops, an `only` list keeps what it names (names alone cannot
+            // judge an address here, so such a list keeps everything).
+            ip.is_loopback() || user.says(None, *ip) != Some(false)
         })
         .map(|ip| {
             // Prefer: weight 0 for preferred, 1 for fallback
@@ -148,20 +98,6 @@ pub(super) fn filter_local_ips(context: &crate::TransportContext, ips: Vec<IpAdd
 
     kept.sort_by_key(|(_, w)| *w);
     kept.into_iter().map(|(ip, _)| ip).collect()
-}
-
-/// Parse the shared interfaces store value (JSON membership) into (mode, items).
-/// Returns ("", "") when the store is empty or unparseable.
-fn parse_membership(raw: &str) -> (String, String) {
-    if raw.is_empty() {
-        return (String::new(), String::new());
-    }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-        let mode = v["m"].as_str().unwrap_or("").to_string();
-        let items = v["i"].as_str().unwrap_or("").to_string();
-        return (mode, items);
-    }
-    (String::new(), String::new())
 }
 
 /// Every local non-loopback interface IP (v4+v6). Std-only: enumerate by
@@ -227,7 +163,7 @@ pub fn local_ip_snapshot() -> Vec<String> {
 }
 
 /// Public IP for cross-NAT reachability: `TUNLION_PUBLIC_IP` override wins,
-/// else a one-line `GET /api/whoami` echo of CF-Connecting-IP (the droplet is
+/// else a one-line `GET /api/whoami` echo of CF-Connecting-IP (the VPS is
 /// behind Cloudflare; the backend reads that header). Best-effort, failure
 /// just means we advertise no public candidate.
 /// Our public IP, learned from `{server}/api/whoami`. This sits on the
@@ -338,15 +274,8 @@ pub async fn warm_public_ip(context: &crate::TransportContext, server: &str) {
 }
 
 /// Format an addr as a candidate string; v6 gets brackets so `[ip]:port` parses.
-/// tunlion's overlay prefixes. They equal `filament_overlay::prefix_cidr` and
-/// `prefix_v4_cidr` (pinned by a CLI test); not a dependency, because the
-/// overlay crate must stay out of a transport graph built without the mesh.
-pub const OVERLAY_PREFIXES: [&str; 2] = ["fdf1:1af7:c30d::/48", "198.18.0.0/15"];
-
-/// Inside tunlion's overlay prefixes.
-fn in_own_overlay_range(ip: &IpAddr) -> bool {
-    OVERLAY_PREFIXES.iter().filter_map(|c| parse_cidr(c)).any(|r| ip_matches_cidr(ip, &r))
-}
+/// tunlion's overlay prefixes ([`tunlion_lan::iface::OVERLAY_PREFIXES`]).
+pub use tunlion_lan::iface::OVERLAY_PREFIXES;
 
 fn cand_str(ip: IpAddr, port: u16) -> String {
     SocketAddr::new(ip, port).to_string()
@@ -432,24 +361,19 @@ pub async fn gather_candidates(context: &crate::TransportContext, server: &str, 
     // Local discovery on: offer every interface's addresses, not only the
     // default-route sources, so a peer on the same switch, tunnel or overlay
     // is dialed there (docs/protocol/local-discovery.md, "candidate merge").
-    // Interfaces by capability, none by name; the membership filter below
-    // still applies.
+    // Only local-network candidates (tunlion_lan::iface::lan_candidate, the
+    // rule the lan hello uses): never a loopback, container or VM bridge,
+    // veth or tunlion's overlay, whose addresses repeat on other hosts or
+    // ride the link itself. The membership filter below still applies.
     if crate::lan::enabled(context) {
         let skip = crate::lan::skip(context);
+        let user = crate::lan::membership(context);
         for i in crate::lan::interfaces() {
-            if skip.matches(&i) || i.flags.loopback {
+            if skip.matches(&i) {
                 continue;
             }
             for a in &i.addrs {
-                // The signaled race on the far end has no route-ownership
-                // guard, and our own overlay address is only reachable over
-                // our link to that peer: keep tunlion's overlay ranges out of
-                // this path. (The lan hello carries them; its receiver drops
-                // exactly the circular ones by ownership.)
-                if in_own_overlay_range(&a.ip) {
-                    continue;
-                }
-                if tunlion_lan::record::advertisable(&a.ip) && !all_local.contains(&a.ip) {
+                if tunlion_lan::iface::lan_candidate(a.ip, Some(&i), &user) && !all_local.contains(&a.ip) {
                     all_local.insert(all_local.len().saturating_sub(1), a.ip);
                 }
             }

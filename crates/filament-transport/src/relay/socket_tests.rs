@@ -219,6 +219,100 @@ async fn a_dropped_allocation_latches_lost_on_the_next_check() {
     srv.close().await.expect("close");
 }
 
+/// The TURN server goes away while data streams: its port refuses the next
+/// packet, and the kernel reports that refusal once, to whichever call on the
+/// socket comes next. On the end that streams (R5's sender) that call is a
+/// send far more often than the reader's receive. The socket must latch lost
+/// either way: a refusal only the reader could hear left the sending end on a
+/// dead allocation until the verdict's Suspect asked the server (R5, #1364).
+///
+/// One thread, and the sends run back to back with no await between them, so
+/// the reader task cannot take the refusal first: a send hears it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refusal_heard_by_a_send_latches_the_allocation_lost() {
+    use quinn::AsyncUdpSocket;
+    let (srv, addr) = server().await;
+    let a = bounded("allocate", RelaySocket::allocate(addr, creds(Duration::from_secs(3600))))
+        .await
+        .expect("a");
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    bounded("bind a channel", a.bind(peer)).await.expect("channel");
+    let view = a.view(Some(peer));
+
+    // The server's port closes: nothing listens there any more.
+    bounded("close", srv.close()).await.expect("close");
+    drop(srv);
+    bounded("port free", async {
+        loop {
+            match tokio::net::UdpSocket::bind(addr).await {
+                Ok(probe) => {
+                    drop(probe);
+                    break;
+                }
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await;
+    assert!(!a.lost(), "nothing has told the socket yet");
+
+    let payload = [0u8; 64];
+    let send = || {
+        view.try_send(&quinn::udp::Transmit {
+            destination: peer,
+            ecn: None,
+            contents: &payload,
+            segment_size: None,
+            src_ip: None,
+        })
+    };
+    let mut heard = None;
+    for _ in 0..64 {
+        if let Err(e) = send() {
+            heard = Some(e);
+            break;
+        }
+    }
+    let heard = heard.expect("a send on the closed port is refused");
+    assert_eq!(heard.kind(), std::io::ErrorKind::ConnectionRefused, "{heard}");
+
+    tokio::time::timeout(Duration::from_secs(2), a.until_lost())
+        .await
+        .expect("a refusal a send heard latches the allocation lost");
+    assert!(
+        a.lost_reason().is_some_and(|w| w.contains("refused")),
+        "{:?}",
+        a.lost_reason()
+    );
+}
+
+/// Guard for the rule above: every call on the allocation's UDP socket in
+/// `socket.rs` hands its result to `RelaySocket::heard` on the same line, so
+/// no send or receive can take the server's refusal without latching the
+/// allocation lost. A new call that skips it fails here, naming the line.
+#[test]
+fn every_call_on_the_allocation_socket_is_heard() {
+    let src = tunlion_source_scan::source!("socket.rs");
+    let calls = ["io.send(", "io.try_send(", "io.recv(", "io.try_recv(", "io.send_to(", "io.recv_from(", "io.poll_"];
+    let mut seen = 0;
+    let mut unheard = Vec::new();
+    for (i, line) in src.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        let io_calls = calls.iter().filter(|c| code.contains(*c)).count();
+        // `poll_send_ready` only asks for writability: no datagram, no error
+        // report consumed.
+        if io_calls == 0 || code.contains("io.poll_send_ready(") {
+            continue;
+        }
+        seen += io_calls;
+        if !code.contains("heard(") {
+            unheard.push(format!("socket.rs:{}: {}", i + 1, line.trim()));
+        }
+    }
+    assert!(seen >= 4, "the scan found the socket calls it guards ({seen})");
+    assert!(unheard.is_empty(), "a call on the allocation socket whose result is not heard:\n{}", unheard.join("\n"));
+}
+
 /// A full-size overlay packet (1280 bytes, the TUN MTU) crosses a relayed
 /// link from its first datagram. `turn::server` refuses DONT-FRAGMENT, as
 /// Cloudflare does, so quinn never runs path MTU discovery here: the link

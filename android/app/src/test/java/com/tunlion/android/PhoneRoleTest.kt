@@ -71,7 +71,7 @@ class PhoneRoleTest {
     @Test fun noRoleOrConnectStringUsesADashAsPunctuation() {
         val strings = listOf(RoleStrings.JOINED_NO_KEY, RoleStrings.JOINED_KEY, RoleStrings.JOINED_KEY_NOT_COUNTING,
             RoleStrings.JOINED_OTHER_KEY, ConnectStrings.WHY_VERSION, ConnectStrings.WHY_APPROVE, ConnectStrings.WHY_JOINED,
-            ConnectStrings.APPROVE_TITLE, ConnectStrings.ELSEWHERE_TITLE, ConnectStrings.WHOSE, ConnectStrings.UNTIL, ConnectStrings.SHOW, ConnectStrings.JOIN_KEY_SUB)
+            ConnectStrings.APPROVE_TITLE, ConnectStrings.ELSEWHERE_TITLE, LetInStrings.SUB, ConnectStrings.SHOW, LetInStrings.sub(uniffi.tunlion_core.LetInPath.NOBODY))
         for (s in strings) assertFalse(s, s.contains('\u2014') || s.contains('\u2013') || s.contains(" - "))
     }
 }

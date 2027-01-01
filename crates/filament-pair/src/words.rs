@@ -369,8 +369,7 @@ mod tests {
 // the channel being established, they authenticate nothing on their own, and
 // they are discarded once the handshake completes.
 //
-// Two other surfaces in this product also want words, and both are documented
-// in docs/ux-copy-final.md. Neither may be built from the vocabulary above:
+// Two other surfaces in this product also want words. Neither may be built from the vocabulary above:
 //
 //   SURFACE 2d  spoken words compared aloud AFTER the handshake, to detect a
 //               machine in the middle. The copy states "the words are the
@@ -384,7 +383,7 @@ mod tests {
 // The types are deliberately uninhabitable until the real derivations exist.
 
 /// Words spoken aloud after a completed handshake so two humans can detect a
-/// machine in the middle (docs/ux-copy-final.md SURFACE 2d).
+/// machine in the middle (SURFACE 2d above).
 ///
 /// NOT the pairing code. A pairing code renders IDENTICALLY on both sides under
 /// an attacker who knows it, because both sides ran their handshake against that
@@ -411,7 +410,7 @@ impl SpokenSas {
     }
 }
 
-/// The recovery phrase a user writes down (docs/ux-copy-final.md SURFACE 4a).
+/// The recovery phrase a user writes down (SURFACE 4a above).
 ///
 /// NOT a pairing code. The copy calls this "the only way back if you LOSE every
 /// device". A pairing code is a transient handshake password that is never

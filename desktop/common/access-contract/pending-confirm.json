@@ -1,0 +1,1 @@
+{"batch_hash":"08d59a3b5815262e0e40efaae6d54ca24a3ff75acb184ec2c04587c38b204ceb","items":[{"kind":"grant","name":"f0f14b74c39b6c37e5e3c117b03ed4d558e001ed12caa5af8e58e2202c5a8c0e","summary":"allow everyone -> folders on all-devices (until revoked)"}],"items_confirmed":1,"needs_review":false,"ok":true,"signer_alg":"p256"}

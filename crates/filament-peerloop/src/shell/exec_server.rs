@@ -27,6 +27,7 @@
 //! adapter: the library never reads a settings path, an environment variable,
 //! a process id or a clock for those facts.
 
+use crate::link_manager::liveness::carries;
 use crate::conn::Conn;
 use crate::host::{HostServices, LogSink};
 use crate::l2;
@@ -165,7 +166,9 @@ pub(crate) fn prepare_exec(
     let env = build_env(process, explicit_env, &user, dropped, account).map_err(said)?;
     let spec = ExecSpawnSpec { program: plan.program, args: plan.args, cwd, env };
     crate::test_hooks::latmark("exec spawn");
-    process.spawn(spec).map_err(|e| quiet(&format!("spawn failed: {e}")))
+    let spawned = process.spawn(spec).map_err(|e| quiet(&format!("spawn failed: {e}")));
+    crate::test_hooks::latmark("exec spawned");
+    spawned
 }
 
 fn default_exec_cwd(user: &ExecUserContext) -> PathBuf {
@@ -198,7 +201,7 @@ fn build_env(
     env.retain(|(k, _)| !k.eq_ignore_ascii_case(super::user_env::REMOTE_SESSION_ENV));
     // Its value names the serving daemon, so lockdown ends this daemon's
     // sessions and never another's on the same host.
-    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), crate::served_procs::session_marker()));
+    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), crate::served_procs::hand_out_marker()));
     Ok(env)
 }
 
@@ -650,7 +653,7 @@ pub async fn serve_exec(
             },
             _ = liveness.tick() => {
                 let silent = heartbeat_deadline.is_some_and(|d| last_heard.elapsed() >= d);
-                let link_gone = t.is_dead() || !t.is_alive();
+                let link_gone = !carries(&t);
                 if silent || link_gone {
                     let why = if link_gone {
                         "the link to the initiator died"
@@ -740,13 +743,8 @@ pub async fn serve_exec(
                         r.annotate(&mut close);
                     }
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
-                        // The host carries the invitation end as a typed fact;
-                        // parsing the reason is only the compatibility fallback
-                        // for an older host that did not fill `expires_at`.
-                        let at = cut
-                            .as_ref()
-                            .and_then(|c| c.expires_at)
-                            .or_else(|| expired_at_from_reason(&reason));
+                        // The host carries the invitation end as a typed fact.
+                        let at = cut.as_ref().and_then(|c| c.expires_at);
                         let r = match at {
                             Some(at) => Refusal::expired(
                                 at,

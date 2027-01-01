@@ -2,10 +2,10 @@
 //! `requests::state` (REQ-WITHDRAW, REQ-ONCE, REQ-STALE, REQ-EXPIRY,
 //! REQ-CARD, REQ-OWNER). The state comes from the set of signed objects
 //! held, never from the order they arrived in, so every row gives the same
-//! answer whatever order its objects are listed in; docs/requests-contract.md
+//! answer whatever order its objects are listed in; docs/protocol/requests.md
 //! section 2 has the rules.
 //!
-//! Every row runs: the life is M2's proof (docs/requests-contract.md).
+//! Every row runs: the life is M2's proof (docs/protocol/requests.md).
 
 use tunlion_access::requests::*;
 use tunlion_access::Verb;
@@ -19,7 +19,7 @@ fn req(id: &str, verb: Verb, at: i64) -> HeldRequest {
         id: id.into(),
         asker: "asker".into(),
         target: "target".into(),
-        verb,
+        verb: verb.into(),
         at,
         until: Some(at + H),
         note: None,
@@ -33,15 +33,15 @@ fn req_noted(id: &str, verb: Verb, at: i64, note: &str) -> HeldRequest {
 }
 
 fn scope(verb: Verb, until: Option<i64>) -> Scope {
-    Scope { from: "asker".into(), target: "target".into(), verb, until }
+    Scope { from: "asker".into(), target: "target".into(), verb: verb.into(), until }
 }
 
 fn accept(id: &str, request: &str, from: AnswerFrom, until: i64) -> HeldAnswer {
-    HeldAnswer { id: id.into(), request: request.into(), from, scope: Some(scope(Verb::Files, Some(until))) }
+    HeldAnswer { id: id.into(), request: request.into(), from, rank: 0, scope: Some(scope(Verb::Files, Some(until))) }
 }
 
 fn decline(id: &str, request: &str, from: AnswerFrom) -> HeldAnswer {
-    HeldAnswer { id: id.into(), request: request.into(), from, scope: None }
+    HeldAnswer { id: id.into(), request: request.into(), from, rank: 0, scope: None }
 }
 
 fn accepted(a: &str, until: i64) -> RequestState {
@@ -149,6 +149,7 @@ fn an_old_store_keeps_every_grant() {
             id: format!("a{i}"),
             request: r.id.clone(),
             from: AnswerFrom::Target,
+            rank: 0,
             scope: Some(scope(verb, Some(at + 30 * D))),
         };
         assert_eq!(state(&r, std::slice::from_ref(&r), std::slice::from_ref(&a), now), accepted(&a.id, at + 30 * D), "{verb:?}");
@@ -214,6 +215,7 @@ fn a_newer_request_keeps_an_earlier_accept() {
         id: "a2".into(),
         request: "r2".into(),
         from: AnswerFrom::Target,
+        rank: 0,
         scope: Some(scope(Verb::Files, Some(T + H))),
     };
     assert_eq!(both_orders(&r1, &rs, &[a_new], T + 300), RequestState::Superseded { by: "r2".into() });
@@ -310,7 +312,7 @@ fn an_accept_counts_only_as_the_card_with_skew() {
     r.until = Some(T + 45 * D);
     let rs = [r.clone()];
     let max = T + 24 * H + 45 * D + SKEW;
-    let with = |s: Scope| HeldAnswer { id: "a1".into(), request: "r1".into(), from: AnswerFrom::Target, scope: Some(s) };
+    let with = |s: Scope| HeldAnswer { id: "a1".into(), request: "r1".into(), from: AnswerFrom::Target, rank: 0, scope: Some(s) };
     for good in [max, T - SKEW + 1, T + H] {
         let s = scope(Verb::Files, Some(good));
         assert!(scope_fits(&r, &rs, &s), "{s:?}");
@@ -394,6 +396,7 @@ fn a_card_end_is_one_of_the_offered_lengths() {
         id: "a1".into(),
         request: "f".into(),
         from: AnswerFrom::Target,
+        rank: 0,
         scope: Some(scope(Verb::Files, Some(T + 14 * D))),
     };
     assert_eq!(state(&f, &rs, &[a], T + 60), RequestState::Pending);
@@ -422,6 +425,7 @@ fn the_asked_token_survives_the_today_round_trip() {
         id: "a1".into(),
         request: "t".into(),
         from: AnswerFrom::Target,
+        rank: 0,
         scope: Some(scope(Verb::Files, Some(T + 14 * H))),
     };
     assert_eq!(
@@ -462,4 +466,94 @@ fn a_re_ask_for_another_verb_supersedes() {
     let s2 = req_noted("s2", Verb::Shell, T, note);
     let a2 = accept("a2", "f2", AnswerFrom::Target, T + H);
     assert_eq!(both_orders(&f2, &[f2.clone(), s2.clone()], &[a2], T + 60), accepted("a2", T + H));
+}
+
+// --- route asks (REQ-ROUTER, REQ-EXIT) ----------------------------------------
+
+fn prefix(s: &str) -> tunlion_access::Prefix {
+    s.parse().unwrap()
+}
+
+/// A request to use the target's network: a route grant from the asker on the
+/// target (the router) with this prefix.
+fn route_req(id: &str, cidr: &str, at: i64) -> HeldRequest {
+    HeldRequest { verb: Asked::Route(prefix(cidr)), ..req(id, Verb::Files, at) }
+}
+
+fn route_answer(id: &str, request: &str, from: AnswerFrom, rank: u8, cidr: &str, until: i64) -> HeldAnswer {
+    let scope = Scope { verb: Asked::Route(prefix(cidr)), ..scope(Verb::Files, Some(until)) };
+    HeldAnswer { id: id.into(), request: request.into(), from, rank, scope: Some(scope) }
+}
+
+/// REQ-ROUTER: only the router's owner approves the use of its network. The
+/// router's own device key proves nothing about what it reaches, so its
+/// accept counts for nothing; it may still decline. A subnet counts at any
+/// owner rank.
+#[test]
+fn a_route_ask_is_approved_by_the_owner_only() {
+    let r = route_req("r1", "192.168.1.0/24", T);
+    let rs = [r.clone()];
+    let by = |from, rank| route_answer("a1", "r1", from, rank, "192.168.1.0/24", T + H);
+    assert_eq!(both_orders(&r, &rs, &[by(AnswerFrom::Target, 0)], T + 120), RequestState::Pending);
+    assert_eq!(both_orders(&r, &rs, &[by(AnswerFrom::TargetOwner, 1)], T + 120), accepted("a1", T + H));
+    assert_eq!(both_orders(&r, &rs, &[by(AnswerFrom::TargetOwner, 2)], T + 120), accepted("a1", T + H));
+    assert_eq!(both_orders(&r, &rs, &[by(AnswerFrom::Asker, 0)], T + 120), RequestState::Pending);
+    // The router's person may say no.
+    let d = decline("d1", "r1", AnswerFrom::Target);
+    assert_eq!(both_orders(&r, &rs, &[by(AnswerFrom::TargetOwner, 2), d], T + 120), RequestState::Declined { answer: "d1".into() });
+}
+
+/// REQ-EXIT: an exit ask (0.0.0.0/0 or ::/0) counts only at rank 2 or more
+/// (a passkey, Touch ID, the phrase). The rank-1 owner key held in a file
+/// approves a subnet, never the exit: its accept leaves the request pending,
+/// in either order with any other answer.
+#[test]
+fn an_exit_ask_needs_a_rank_2_signer() {
+    for cidr in ["0.0.0.0/0", "::/0"] {
+        let r = route_req("r1", cidr, T);
+        let rs = [r.clone()];
+        let rank1 = route_answer("a1", "r1", AnswerFrom::TargetOwner, 1, cidr, T + H);
+        let rank2 = route_answer("a2", "r1", AnswerFrom::TargetOwner, 2, cidr, T + 7 * D);
+        let phrase = route_answer("a3", "r1", AnswerFrom::TargetOwner, 3, cidr, T + 7 * D);
+        assert_eq!(both_orders(&r, &rs, std::slice::from_ref(&rank1), T + 120), RequestState::Pending, "{cidr}");
+        // The rank-1 accept has the earlier end, yet only the rank-2 one counts.
+        assert_eq!(both_orders(&r, &rs, &[rank1.clone(), rank2.clone()], T + 120), accepted("a2", T + 7 * D), "{cidr}");
+        assert_eq!(both_orders(&r, &rs, &[rank1, phrase], T + 120), accepted("a3", T + 7 * D), "{cidr}");
+        assert!(r.verb.is_exit());
+        assert_eq!(r.verb.word(), "exit");
+    }
+    assert!(!Asked::Route(prefix("0.0.0.0/1")).is_exit());
+    assert_eq!(Asked::Route(prefix("10.0.0.0/8")).word(), "route");
+}
+
+/// REQ-CARD for a route: the answer's prefix is the asked one exactly; a
+/// wider or narrower one, or a device verb, is not the card.
+#[test]
+fn a_route_answer_is_the_asked_prefix_exactly() {
+    let r = route_req("r1", "192.168.1.0/24", T);
+    let rs = [r.clone()];
+    for cidr in ["192.168.0.0/16", "192.168.1.0/25", "0.0.0.0/0"] {
+        let a = route_answer("a1", "r1", AnswerFrom::TargetOwner, 2, cidr, T + H);
+        assert_eq!(state(&r, &rs, &[a], T + 120), RequestState::Pending, "{cidr}");
+    }
+    let files = HeldAnswer { rank: 2, ..accept("a1", "r1", AnswerFrom::TargetOwner, T + H) };
+    assert_eq!(state(&r, &rs, &[files], T + 120), RequestState::Pending);
+}
+
+/// A route ask lives 24 hours (REQ-TTL) and carries its asked length and the
+/// person's text in its note like any ask (`ask:route for:3d\n...`); it is
+/// never a sibling of a device-verb ask, and a re-ask supersedes it.
+#[test]
+fn a_route_ask_lives_a_day_and_its_note_reads_as_any_asks() {
+    let r = HeldRequest { note: Some("ask:exit for:1h\nfrom the airport".into()), ..route_req("r1", "::/0", T) };
+    assert_eq!(expires_at(&r, std::slice::from_ref(&r)), T + 24 * H);
+    assert_eq!(asked_token(r.note.as_deref()).as_deref(), Some("1h"));
+    assert_eq!(note_text(r.note.as_deref()).as_deref(), Some("from the airport"));
+    assert_eq!(note_text(Some("ask:route for:3d")), None);
+    assert_eq!(ask_verbs(Some("ask:route")), None);
+    // A shell ask at the same `at` noting a route is not its sibling.
+    let s = req_noted("s1", Verb::Shell, T, "ask:shell,route");
+    assert!(!r.siblings(&s));
+    let newer = route_req("r2", "192.168.1.0/24", T + 60);
+    assert_eq!(state(&r, &[r.clone(), newer], &[], T + 120), RequestState::Superseded { by: "r2".into() });
 }

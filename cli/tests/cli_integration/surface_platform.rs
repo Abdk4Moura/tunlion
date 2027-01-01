@@ -1,5 +1,5 @@
 //! Ratchet on platform-conditional code outside `platform/`. See
-//! docs/architecture/PLATFORM.md.
+//! docs/design/platform-boundaries.md.
 //!
 //! The rule: platform differences live in `platform/`; everything else calls a
 //! portable function. We had that structure and routed around it. At the time
@@ -48,7 +48,10 @@ fn budget() -> BTreeMap<&'static str, usize> {
         ("file_io.rs", 5),
         // 5 -> 4: the reload answer is portable (ctl's Windows stub says
         // None) and the daemon's argv and launchd job moved into platform/.
-        ("update_cmd.rs", 4),
+        // 4 -> 3: staging the new build as a program and swapping it over the
+        // running one moved into platform/ (write_executable_blocking,
+        // swap_in_running_exe_blocking).
+        ("update_cmd.rs", 3),
         ("mount_cmd.rs", 4),
         ("dispatch.rs", 3),
         ("exec_send.rs", 3),
@@ -167,7 +170,7 @@ fn platform_conditionals_outside_the_adapter_do_not_grow() {
             over.push(format!(
                 "  {file}: {n} platform-conditional blocks, budget {allowed}. \
                  Put the branch in platform/ and call a portable function; \
-                 write BOTH arms in the same commit (see docs/architecture/PLATFORM.md)."
+                 write BOTH arms in the same commit (see docs/design/platform-boundaries.md)."
             ));
         } else if n < allowed {
             under.push(format!("  {file}: {n}, budget {allowed} — lower it"));

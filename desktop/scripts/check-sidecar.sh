@@ -5,7 +5,8 @@
 #
 # BUNDLE_DIR is the Tauri bundle output for one target and CLI_BIN is the
 # release CLI built from the checkout. Each package must contain a tunlion
-# sidecar stamped with the checkout commit (cli/build.rs TUNLION_BUILD_INFO).
+# sidecar stamped with the checkout commit (cli/build.rs TUNLION_BUILD_INFO),
+# and on Windows wintun.dll beside it (check-wintun.sh).
 set -euo pipefail
 
 triple=${1:?usage: check-sidecar.sh TRIPLE BUNDLE_DIR CLI_BIN}
@@ -82,6 +83,7 @@ case "$triple" in
     "$setup" //S //D="$(cygpath -w "$inst")" || true
     [ -f "$inst/tunlion-desktop.exe" ] || inst="$LOCALAPPDATA/tunlion"
     check nsis "$inst/tunlion.exe"
+    bash "$desktop/scripts/check-wintun.sh" "$inst"
     ;;
   *) fail "unknown target triple $triple" ;;
 esac

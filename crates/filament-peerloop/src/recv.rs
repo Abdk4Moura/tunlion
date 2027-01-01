@@ -20,8 +20,7 @@
 //!     `.part` open (`safe_create_part` / `safe_resume_part`, behind the
 //!     `mount-server` feature that owns the beneath-root open primitive);
 //!   * the transfer truth (`transfer_truth`, moved out of
-//!     `cli/src/transfer_truth.rs`): the sequential-accept decision, the
-//!     resume line, the partials a receive recorded (`SessionPart`,
+//!     `cli/src/transfer_truth.rs`): the resume line, the partials a receive recorded (`SessionPart`,
 //!     `note_part`), the ones actually on disk (`KeptPartial`,
 //!     `kept_partials`; an empty partial is deleted, not reported), and the
 //!     sender-gone sentence;
@@ -225,9 +224,9 @@ pub use crate::mesh::MeshTunnel;
 pub use mesh_stub::MeshTunnel;
 
 // Re-exported at the receive module root so the CLI shim (and library callers)
-// can name `recv::accept_is_sequential` without reaching through the child.
+// can name `recv::kept_partials` without reaching through the child.
 pub use transfer_truth::{
-    accept_is_sequential, kept_partials, note_part, resume_line, sender_gone_message, KeptPartial,
+    kept_partials, note_part, resume_line, sender_gone_message, KeptPartial,
     SessionPart,
 };
 // The per-invocation receive report (files, last refusal, outcome, JSON
@@ -242,8 +241,9 @@ pub use report::{
 /// never be declared "done" (the runner had to bolt this above the transport;
 /// P4 makes it a core guarantee). Streamed in 1 MiB reads so a large payload
 /// doesn't have to be slurped into RAM. `None` if the file can't be read, the
-/// offer then omits `full` and the receiver degrades to the legacy size-only
-/// check (backward-compat; bounded, never a hang).
+/// offer then omits `full` and the receiver checks the size only, as for any
+/// offer without a digest (the enrolment file offer, a browser on an origin
+/// without Web Crypto).
 pub fn full_hash(path: &Path) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut h = Sha256::new();
@@ -349,9 +349,9 @@ pub fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Sidecar metadata for a partial receive (`<name>.part.meta`).
-/// JSON {"size":N,"head":"hex","full":"hex"}; legacy files hold a bare size
-/// string. `full` is the whole-file sha256 the sender offered (P4), persisted so
-/// a resume after a process restart can still verify-on-completion.
+/// JSON {"size":N,"head":"hex","full":"hex"}. `full` is the whole-file sha256
+/// the sender offered (P4), persisted so a resume after a process restart can
+/// still verify-on-completion.
 pub struct PartMeta {
     pub size: u64,
     pub head: Option<String>,
@@ -361,19 +361,11 @@ pub struct PartMeta {
 impl PartMeta {
     pub fn load(path: &Path) -> Option<PartMeta> {
         let raw = std::fs::read_to_string(path).ok()?;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(size) = v["size"].as_u64() {
-                return Some(PartMeta {
-                    size,
-                    head: v["head"].as_str().map(|s| s.to_string()),
-                    full: v["full"].as_str().map(|s| s.to_string()),
-                });
-            }
-        }
-        raw.trim().parse::<u64>().ok().map(|size| PartMeta {
-            size,
-            head: None,
-            full: None,
+        let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+        Some(PartMeta {
+            size: v["size"].as_u64()?,
+            head: v["head"].as_str().map(|s| s.to_string()),
+            full: v["full"].as_str().map(|s| s.to_string()),
         })
     }
 
@@ -852,8 +844,9 @@ pub struct IncomingFile {
     /// Atomic counter so background writer tasks can publish received bytes
     /// without locking. The event loop polls this for progress updates.
     pub received: Arc<AtomicU64>,
-    /// Disjoint sorted byte intervals [start, end) received so far, for
-    /// out-of-order reassembly from multi-stream transports. Shared via
+    /// Disjoint sorted byte intervals [start, end) received so far: the
+    /// writer tasks land chunks out of order, and a resume or re-request
+    /// leaves gaps. Shared via
     /// Mutex so concurrent spawn_blocking writer tasks can update safely.
     pub ranges: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
     /// Raw file handle shared across concurrent spawn_blocking writer tasks.
@@ -864,9 +857,10 @@ pub struct IncomingFile {
     pub part_path: PathBuf,
     /// P4 (GAP-5): the whole-file sha256 the SENDER offered (`full`). On
     /// completion we hash the received `.part` and compare, only a match
-    /// finalizes + acks. `None` = the sender offered no digest (old peer / an
-    /// un-hashable source); we fall back to the legacy size-only acceptance and
-    /// do NOT ack (nothing to verify), which the sender's bounded fallback covers.
+    /// finalizes + acks. `None` = the sender offered no digest (the enrolment
+    /// file offer, a browser without Web Crypto, a source it could not read
+    /// to hash); we accept on size alone and do NOT ack (nothing to verify),
+    /// which the sender's bounded fallback covers.
     pub full: Option<String>,
     /// Number of inflight spawn_blocking write tasks. The event loop uses
     /// this to decide when a file is ready for finalization:
@@ -1121,8 +1115,6 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
             ));
         }
         clear_nonblock(&file)?;
-        // A partial left by an older build may be group/world readable.
-        let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
     // Other Unix (macOS, the BSDs): no RESOLVE_BENEATH, so O_NOFOLLOW, and
@@ -1132,7 +1124,6 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
         let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true);
         let file = open_regular_nonblocking(path, opts).await?;
-        let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
 }
@@ -1265,11 +1256,7 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
         ));
     }
 
-    // Portable tighten-through-the-handle (a no-op on this platform, where
-    // the file takes the directory's ACL); kept so every resume does it.
-    let file = file.into_std().await;
-    let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
-    Ok(tokio::fs::File::from_std(file))
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -1499,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn part_meta_roundtrip_and_legacy() {
+    fn part_meta_roundtrip() {
         let dir = mode_dir("meta");
         let p = dir.join("x.part.meta");
         PartMeta {
@@ -1514,13 +1501,9 @@ mod tests {
         assert_eq!(m.head.as_deref(), Some("abc"));
         // P4: the whole-file digest survives the round-trip too.
         assert_eq!(m.full.as_deref(), Some("deadbeef"));
-        // legacy plain-size format still parses
+        // a bare size is not a sidecar, nor is garbage
         std::fs::write(&p, "1234").unwrap();
-        let m = PartMeta::load(&p).unwrap();
-        assert_eq!(m.size, 1234);
-        assert!(m.head.is_none());
-        assert!(m.full.is_none());
-        // garbage does not
+        assert!(PartMeta::load(&p).is_none());
         std::fs::write(&p, "{not json").unwrap();
         assert!(PartMeta::load(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1775,22 +1758,6 @@ mod tests {
         drop(safe_create_part(&p).await.unwrap());
         if let Some(m) = file_mode(&p) {
             assert_eq!(m & 0o777, 0o600, "a fresh .part must be 0600, got {m:o}");
-        }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// Resuming a partial an older build left group/world readable tightens it.
-    #[cfg(all(unix, feature = "mount-server"))]
-    #[tokio::test]
-    async fn resumed_part_is_tightened_to_owner_only() {
-        let d = mode_dir("resume");
-        let p = d.join("data.bin.part");
-        let f = std::fs::File::create(&p).unwrap();
-        crate::fs_at::set_mode_via_handle(&f, 0o666).unwrap();
-        drop(f);
-        drop(safe_resume_part(&p).await.unwrap());
-        if let Some(m) = file_mode(&p) {
-            assert_eq!(m & 0o777, 0o600, "a resumed .part must be 0600, got {m:o}");
         }
         let _ = std::fs::remove_dir_all(&d);
     }

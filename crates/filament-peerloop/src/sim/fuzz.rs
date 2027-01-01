@@ -153,7 +153,6 @@ pub struct FuzzSchedule {
     status_query: Option<(usize, u64)>,
     msg_chaos: Option<(MessageChaosPolicy, u64, u64)>,
     semantic_faults: Vec<SemanticFault>,
-    #[serde(default)]
     reach: Option<ReachDraw>,
 }
 

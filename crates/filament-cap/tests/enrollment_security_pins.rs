@@ -58,7 +58,7 @@ fn join(
     let device_pub = pubkey(&device_kp);
     let wire = Invitation::from_payload(&inv.to_payload()).expect("payload parses");
     let p = EnrollmentPayload::build(
-        EnrollmentPrincipal::Compact(wire),
+        wire,
         device_pub,
         &enroll_kp,
         &device_kp,

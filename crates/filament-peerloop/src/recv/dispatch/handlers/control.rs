@@ -141,10 +141,6 @@ impl RecvLoop<'_> {
             // Verify, upgrade binding to Proven so capability gates pass.
             // Needed by the dispatch-only Core profile, not just mesh.
             Some("identity-expose") => self.on_identity_expose(pid, v).await?,
-            Some("worker-ports") => {
-                self.on_worker_ports(v);
-                Step::Proceed
-            }
             // The WireGuard key exchange (wg_exchange): the initiator's offer
             // and the responder's answer. It rides the control channel
             // because an out-of-band QUIC stream races with tunlion's own
@@ -552,10 +548,6 @@ impl RecvLoop<'_> {
                 Step::Proceed
             }
             Some("pair-proof") => self.on_pair_proof(pid, v).await?,
-            Some("pair-intro") => {
-                self.on_pair_intro(pid, v).await;
-                Step::Proceed
-            }
             Some("file-offer") => self.on_file_offer(pid, v, event_source).await?,
             // The sender stopped streaming this transfer ON THIS LINK and
             // will resume it on another (a warm send that fell back to its
@@ -590,11 +582,9 @@ mod tests {
             ("shell-bootstrap", "shell-bootstrap-deny"),
             ("identity-cert-renew-request", "identity-cert-renew-error"),
             ("identity-auth-key-enroll-request", "identity-auth-key-enroll-error"),
-            ("pair-intro", "link-revoked"),
             ("fleet-rendezvous", "link-revoked"),
             ("wg-key", "link-revoked"),
             ("wg-key-ack", "link-revoked"),
-            ("worker-ports", "link-revoked"),
             ("depart", "link-revoked"),
         ] {
             let f = cut_control_refusal_frame(&json!({"type": ty, "sid": 7}));

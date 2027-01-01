@@ -107,6 +107,38 @@ fn signers_by_kind() {
     assert!(st.insert(&phrase.raw(batch), &Ed25519).is_ok());
 }
 
+/// The store takes a credential add exactly when the one rule says its signer
+/// may add it (`tunlion_access::may_add`, the rule the engine admits
+/// declarations by): a passkey adds passkeys and owner keys, an owner key
+/// owner keys, and nothing adds the phrase. So no declaration counts at the
+/// store that the engine would not admit.
+#[test]
+fn the_store_takes_a_credential_add_by_the_engines_rule() {
+    let kinds = [CredKind::Phrase, CredKind::Passkey, CredKind::Device];
+    let held = |k: CredKind| (k == CredKind::Device).then_some([6; 32]);
+    for signer_kind in kinds {
+        for declared in kinds {
+            let (phrase, other) = (Key::new(1), Key::new(30));
+            let mut st = Store::new(owner_fingerprint(&phrase.pk()));
+            st.insert(&phrase.raw(Object::Genesis { cred: cred(CredKind::Phrase, phrase.pk(), None) }), &Ed25519).unwrap();
+            let signer = if signer_kind == CredKind::Phrase {
+                &phrase
+            } else {
+                let add = Object::CredAdd { cred: cred(signer_kind, other.pk(), held(signer_kind)) };
+                st.insert(&phrase.raw(add), &Ed25519).unwrap();
+                &other
+            };
+            let o = Object::CredAdd { cred: cred(declared, Key::new(31).pk(), held(declared)) };
+            let took = st.insert(&signer.raw(o), &Ed25519).is_ok();
+            assert_eq!(
+                took,
+                tunlion_access::may_add(signer_kind.rank(), declared.rank()),
+                "{signer_kind:?} adding {declared:?}"
+            );
+        }
+    }
+}
+
 /// The seam the owner-proof work plugs into: a stand-in P-256 scheme (a
 /// keyed digest, NOT a signature) shows a passkey credential signing through
 /// a verifier that dispatches on the algorithm.

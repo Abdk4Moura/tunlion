@@ -19,13 +19,17 @@ on:
     paths:
       - "desktop/**"
       - "cli/src/api_types.rs"
+      - "cli/src/let_in.rs"
       - ".github/workflows/desktop-weight.yml"
       - ".github/workflows/desktop-release.yml"
+      - "scripts/fetch-wintun.ps1"
   push:
     branches: [main]
     paths:
       - "desktop/**"
       - "cli/src/api_types.rs"
+      - "cli/src/let_in.rs"
+      - "scripts/fetch-wintun.ps1"
   workflow_dispatch:
 
     inputs:
@@ -90,7 +94,7 @@ jobs:
             name="${st//\//-}"
             flag=""
             if [ "$kind" = preview ]; then flag=--preview; name="$name-preview"; fi
-            case "$st" in C/sheet|C/shell|C/code|C/long|C/remote|C/rwait|C/rcode|C/make|C/making|C/mcode|C/mdone|C/cancelled|C/connect|C/key|C/keymaking|C/keyshow|C/keyshown|F/keyask|F/keydeclined|A/join|A/rename) name="sheet-$name" ;; esac
+            case "$st" in A/join|A/rename) name="sheet-$name" ;; esac
             for t in light dark; do
               TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
               case "$st" in B/loading)
@@ -242,11 +246,16 @@ jobs:
               cp -R $b/macos/*.app "$inst/"
               app=$(ls -d "$inst"/*.app | head -1)
               helper="$app/Contents/Helpers/tunlion-tray.app"
-              ls -la "$helper/Contents/MacOS"
-              codesign --verify --strict --verbose=2 "$helper/Contents/MacOS/tunlion-popover"
+              ls -la "$app/Contents/MacOS" "$helper/Contents/MacOS"
+              # One Dock identity: the main app is an LSUIElement bundle and
+              # the popover (the window too) runs from its Contents/MacOS;
+              # the helper holds the tray only.
+              [ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" = true ] || { echo "::error::the main app's Info.plist has no LSUIElement"; exit 1; }
+              [ ! -e "$helper/Contents/MacOS/tunlion-popover" ] || { echo "::error::a popover is still in the tray helper"; exit 1; }
+              [ -x "$app/Contents/MacOS/tunlion-popover" ] || { echo "::error::no popover in the main app's Contents/MacOS"; exit 1; }
               codesign --verify --strict --verbose=2 "$helper"
               echo "bin=$app/Contents/MacOS" >> "$GITHUB_OUTPUT"
-              echo "popover=$helper/Contents/MacOS/tunlion-popover" >> "$GITHUB_OUTPUT"
+              echo "popover=$app/Contents/MacOS/tunlion-popover" >> "$GITHUB_OUTPUT"
               echo "tray=$helper/Contents/MacOS/tunlion-tray" >> "$GITHUB_OUTPUT"
               echo "installers=$(ls $b/dmg/*.dmg | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
             Windows)
@@ -255,6 +264,7 @@ jobs:
               # A per-user NSIS install may ignore /D; fall back to its default.
               if [ ! -f "$inst/tunlion-desktop.exe" ]; then inst="$LOCALAPPDATA/tunlion"; fi
               ls -la "$inst/tunlion-popover.exe"
+              bash desktop/scripts/check-wintun.sh "$inst"
               echo "bin=$inst" >> "$GITHUB_OUTPUT"
               echo "popover=$inst/tunlion-popover.exe" >> "$GITHUB_OUTPUT"
               echo "tray=$inst/tunlion-tray.exe" >> "$GITHUB_OUTPUT"
@@ -361,6 +371,13 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: bash desktop/scripts/macos-tray-check.sh "$(ls -d "${{ steps.lay.outputs.dir }}"/*.app | head -1)"
+      # macOS: one Dock tile, the app's own ("tunlion"), only while the
+      # window is open; the login item follows the app (lsappinfo, on the
+      # runner's logged-in session).
+      - name: macOS Dock identity and login item
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash desktop/scripts/macos-dock-check.sh "$(ls -d "${{ steps.lay.outputs.dir }}"/*.app | head -1)"
       - name: MSIX prototype (unsigned; the Store signs on submission)
         if: runner.os == 'Windows'
         shell: pwsh

@@ -190,6 +190,11 @@ impl HostServices for CliHost {
     fn relay_banner(&self) -> String {
         crate::relay_banner()
     }
+    fn relay_cause_line(&self, address: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+        // The daemon hands the device's address; the sentence names it as a
+        // person knows it (`DeviceAddr::shown`).
+        crate::render::relay_cause_line(&crate::device_names::DeviceAddr::new(address), cause)
+    }
     fn relay_forbidden(&self) -> bool {
         crate::relay_forbidden()
     }
@@ -238,18 +243,15 @@ impl HostServices for CliHost {
         >,
     > {
         // Host facts travel in, rather than the library reading CLI settings:
-        // the prefixes to advertise, the signaling addresses to carve out of an
-        // exit route, the terminal sink, and the PERSISTED announce sequence.
+        // the terminal sink and the PERSISTED announce sequence.
         // The sequence is opened here, before the receive loop starts, so an
         // announce signed in the loop takes its number from memory.
         let seq = crate::overlay::announce_seq();
         let opts = filament_peerloop::l3::L3Options {
-            advertised_prefixes: crate::l3::advertised_prefixes(),
-            signaling_addrs: crate::exit_route::signaling_addrs(),
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
             access: Arc::new(crate::l3::access_inputs),
-            names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
+            names_cache: Some(crate::l3::names_cache_path()),
             upstream_dns: Vec::new(),
         };
         Box::pin(async move {

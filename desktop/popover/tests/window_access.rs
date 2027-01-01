@@ -1,7 +1,9 @@
 //! Rules and groups in the window (the access brief, 7) against a fake
 //! `tunlion` that answers `rules`, `groups` and `--preview` from
 //! desktop/common/access-contract, and each change the way the CLI can: signed,
-//! queued for owner proof (exit 17), refused (exit 4). The window must show
+//! queued for owner proof (exit 17), refused (exit 4). `pending confirm`
+//! answers with the CLI's own documents (pending-confirm.json, and
+//! pending-confirm-refused.json when no owner key here counts). The window must show
 //! the effect before Save, save exactly the sentence whose effect it showed,
 //! never call a queued change done, and say a refusal in full.
 //!
@@ -34,11 +36,11 @@ case "$1" in
   devices) cat "$d/devices.json" ;;
   requests) cat "$d/requests.json" ;;
   status) cat "$d/status.json" ;;
-  grant|never|revoke|pending|group)
+  grant|grants|never|revoke|pending|group)
     case "$(cat "$d/mode")" in
-      signed) echo '{"ok":true,"action":"x","summary":"s","hash":"h","signed_by":"this device"}' ;;
+      signed) case "$1 $2" in "pending confirm") cat "$c/pending-confirm.json" ;; *) echo '{"ok":true,"action":"x","summary":"s","hash":"h","signed_by":"this device"}' ;; esac ;;
       queued) cat "$c/queued.json"; exit 17 ;;
-      denied) cat "$c/error.json"; exit 4 ;;
+      denied) case "$1 $2" in "pending confirm") cat "$c/pending-confirm-refused.json" ;; *) cat "$c/error.json" ;; esac; exit 4 ;;
     esac ;;
   *) exit 2 ;;
 esac
@@ -75,8 +77,9 @@ fn until(what: &str, f: impl Fn() -> bool) {
     }
 }
 
+/// The changes the window ran (`pending list` is a read, not a change).
 fn changes(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| ["grant ", "never ", "revoke ", "pending ", "group "].iter().any(|p| l.starts_with(p))).map(str::to_string).collect()
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| ["grant ", "grants end-rule ", "grants extend-rule ", "never ", "revoke ", "pending confirm ", "pending discard ", "group "].iter().any(|p| l.starts_with(p))).map(str::to_string).collect()
 }
 
 fn btn(ui: &pop::AppWindow, label: &str) -> ElementHandle {
@@ -168,6 +171,20 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     btn(&ui, &format!("Confirm with {}: {}", proof(&ui), rows[4].spoken)).invoke_accessible_default_action();
     until("the confirm", || g.get_said_kind() == 1);
     assert_eq!(changes(&fake.dir), [format!("pending confirm {sam} --json")], "that one item, by name");
+    assert!(g.get_said().starts_with("Confirmed: "), "{}", g.get_said());
+
+    // `pending confirm --json` unlocks the owner key here (the phone, then
+    // Touch ID); with none that counts, the CLI's refusal is said in full
+    // and the rule stays queued.
+    fake.arm("denied", "ok");
+    let ui = page("R/rules");
+    let g = ui.global::<pop::Access>();
+    let row = g.get_rules().row_data(4).unwrap();
+    assert!(row.queued);
+    btn(&ui, &format!("Confirm with {}: {}", proof(&ui), row.spoken)).invoke_accessible_default_action();
+    until("the refusal", || g.get_said_kind() == 2);
+    assert_eq!(changes(&fake.dir), [format!("pending confirm {} --json", row.key)]);
+    assert!(g.get_said().contains("needs the owner key on this device (Touch ID, Windows Hello, or the OS password)"), "{}", g.get_said());
 
     // The composer: no Save before the effect; the effect from --preview;
     // Save runs exactly that sentence, once, without --preview.
@@ -217,22 +234,22 @@ fn rules_and_groups_show_the_effect_first_and_say_what_the_cli_did() {
     assert!(g.get_effect().contains("needs owner proof (tunlion pending confirm)"), "{}", g.get_effect());
     assert_eq!(btn(&ui, &format!("Confirm with {}", proof(&ui))).accessible_enabled(), Some(false));
 
-    // Extend: the same grant an hour past its end, then the old one revoked;
-    // a refusal stops there and is said in full.
+    // Extend: the CLI's action on the rule by its name (it signs the later
+    // rule and revokes the old one as one change); a refusal is said in full.
     fake.arm("signed", "ok");
     let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     let laptops = g.get_rules().row_data(3).unwrap();
     btn(&ui, &format!("Extend by 1 hour: {}", laptops.spoken)).invoke_accessible_default_action();
     until("the extension", || g.get_said_kind() == 1);
-    let c = changes(&fake.dir);
-    assert_eq!(c[0], format!("grant group:{} folders --on dovm --until {} --json", gid("laptops"), 1796407200 + 3600));
-    assert!(c[1].starts_with("revoke ") && c[1].ends_with(" --json"));
+    assert_eq!(changes(&fake.dir), [format!("grants extend-rule {} --json", laptops.key)], "one CLI action, no grant or revoke composed here");
     fake.arm("denied", "ok");
     let ui = page("R/rules");
     let g = ui.global::<pop::Access>();
     let laptops = g.get_rules().row_data(3).unwrap();
+    // End now asks first; its answer runs the revoke.
     btn(&ui, &format!("End now: {}", laptops.spoken)).invoke_accessible_default_action();
+    btn(&ui, &g.get_ask_spoken()).invoke_accessible_default_action();
     until("the refusal", || g.get_said_kind() == 2);
     assert!(g.get_said().contains("needs owner proof (tunlion pending confirm)"));
 

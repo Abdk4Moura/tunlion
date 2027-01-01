@@ -235,37 +235,44 @@ pub fn choose(sidecar: Option<&Build>, exe: Result<(PathBuf, Build), String>, ru
     (Choice { cli: None, skew }, format!("using the app's tunlion ({exe_why})"))
 }
 
-/// Run `exe --version` (bounded). None when it does not answer like tunlion.
+/// Run `exe --version` (bounded). None when it does not answer like tunlion:
+/// a candidate that refuses, says nothing or cannot run is never used.
 pub fn build_of(exe: &Path) -> Option<Build> {
-    let (code, out) = crate::run_exe(exe, &["--version"], Duration::from_secs(5))?;
-    if code != 0 {
-        return None;
+    match crate::run_exe(exe, &["--version"], Duration::from_secs(5)) {
+        crate::DaemonReply::Answered(out) => Build::parse(&out),
+        crate::DaemonReply::Refused(_) | crate::DaemonReply::NoAnswer(_) => None,
     }
-    Build::parse(&out)
 }
 
 // ---------------------------------------------------------------------------
 // The process-wide choice
 
-/// None: not decided in this process yet (then the tray's choice is read
-/// from state.json once). Some(None): the sidecar. Some(Some(p)): p.
+/// The tray's own decision: None in every other process (the popover and
+/// the window follow the tray). Some(None): the sidecar. Some(Some(p)): p.
 static CHOSEN: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 
 /// The binary commands run with in this process: the chosen daemon binary,
 /// else the sidecar. TUNLION_DESKTOP_CLI always wins (development and the
 /// weight harness name their binary explicitly).
+///
+/// One rule, every time: the tray decides, and a window or popover process
+/// reads the tray's current choice for each command (state.json, the file
+/// checked again before it runs). A choice kept from the process's first
+/// command made a window opened before the tray's first decision run the
+/// sidecar for its whole life, and the next window the daemon's binary.
 pub fn command_exe() -> PathBuf {
     if std::env::var_os("TUNLION_DESKTOP_CLI").is_some() {
         return crate::cli_exe();
     }
-    let mut g = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
-        // A window or popover process: follow the tray, checking the file
-        // again before it runs anything.
-        let shared: crate::Shared = crate::read_json(&crate::state_file("state.json")).unwrap_or_default();
-        *g = Some(shared.cli.and_then(|p| validate_exe(Path::new(&p)).ok()));
-    }
-    g.clone().flatten().unwrap_or_else(crate::cli_exe)
+    let tray = CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let chosen = match tray {
+        Some(c) => c,
+        None => {
+            let shared: crate::Shared = crate::read_json(&crate::state_file("state.json")).unwrap_or_default();
+            shared.cli.and_then(|p| validate_exe(Path::new(&p)).ok())
+        }
+    };
+    chosen.unwrap_or_else(crate::cli_exe)
 }
 
 /// Set this process's choice (the tray, after each status).
@@ -300,7 +307,13 @@ impl Resolver {
 
     /// The decision for this status, applied to the process (set_chosen).
     /// Returns it, and a log line when the reason changed.
-    pub fn update(&mut self, st: Option<&DaemonStatus>) -> (Choice, Option<String>) {
+    pub fn update(&mut self, st: &crate::DaemonReply<DaemonStatus>) -> (Choice, Option<String>) {
+        // Only a status that answered names a daemon to run commands with;
+        // a refusal or no answer leaves the app's own tunlion.
+        let st = match st {
+            crate::DaemonReply::Answered(s) => Some(s),
+            crate::DaemonReply::Refused(_) | crate::DaemonReply::NoAnswer(_) => None,
+        };
         let (choice, why) = self.decide(st);
         set_chosen(choice.cli.clone());
         self.last = choice.clone();
@@ -464,7 +477,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         set(&dir, 0o755);
         let exe = dir.join("tunlion");
-        std::fs::write(&exe, b"#!/bin/sh\necho 'tunlion 0.9.9 (abc1234 2026-12-02 profile=release)'\n").unwrap();
+        // Written by a child process, never through a write handle of this
+        // one: a child another test spawns between its fork and its exec
+        // holds a copy of every open handle, and running a file that a handle
+        // still has open for writing fails ("text file busy").
+        let wrote = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s\\n' '#!/bin/sh' \"$2\" > \"$1\"", "sh"])
+            .arg(&exe)
+            .arg("echo 'tunlion 0.9.9 (abc1234 2026-12-02 profile=release)'")
+            .status()
+            .unwrap();
+        assert!(wrote.success(), "the fixture was not written");
         set(&exe, 0o755);
         assert_eq!(validate_exe(&exe).unwrap(), exe.canonicalize().unwrap());
         // Through a symlink: the target is what is checked and returned.
@@ -509,19 +532,19 @@ mod tests {
         };
         let st = DaemonStatus { running: true, responding: true, pid: Some(pid), health: Some("serving".into()), info: Some(info(pid)) };
         let mut r = Resolver::new();
-        let (c, why) = r.update(Some(&st));
+        let (c, why) = r.update(&crate::DaemonReply::Answered(st.clone()));
         assert_eq!(c.cli, None, "{why:?}");
         assert!(why.unwrap_or_default().contains("did not report a tunlion version"));
         assert_eq!(chosen(), None);
         // Steady state: nothing new to say, nothing run again.
-        assert_eq!(r.update(Some(&st)).1, None);
+        assert_eq!(r.update(&crate::DaemonReply::Answered(st.clone())).1, None);
         // The record names another pid: never followed.
         let other = DaemonStatus { info: Some(info(pid + 1)), ..st.clone() };
-        let (c, why) = r.update(Some(&other));
+        let (c, why) = r.update(&crate::DaemonReply::Answered(other.clone()));
         assert_eq!(c, Choice::default());
         assert!(why.unwrap_or_default().contains("another"));
         // No daemon: the sidecar.
-        assert_eq!(r.update(None).0, Choice::default());
+        assert_eq!(r.update(&crate::DaemonReply::NoAnswer(crate::NoAnswer::TimedOut)).0, Choice::default());
     }
 
     #[cfg(target_os = "linux")]

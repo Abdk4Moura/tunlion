@@ -21,7 +21,7 @@ Faithfulness: the FSM below is extracted from the deployed code
   - crates/filament-transport/src/net.rs + cli/src/{main,session}.rs
     (Rust client / `up` daemon; net.rs moved out of cli/src on 2026-08-27)
   - frontend/src/lib/{webrtc,useTunlion}.js   (web client)
-  - signaling.py (the relay), CONTRACT.md, docs/observability-state-machine.md
+  - signaling.py (the relay), CONTRACT.md, docs/design/observability.md
 See proofs/README.md for the state<->code mapping. Both clients implement the
 SAME protocol (cross-impl parity is pinned by tests), so one canonical FSM
 models both.
@@ -245,7 +245,7 @@ class Model:
     #
     # This is the same discipline as red-before-green on the gate board, one
     # level up: that proves a TEST can fail, this proves a PROPERTY can.
-    # Related, in prose rather than code: docs/ui/OUTPUT.md, "A true sentence
+    # Related, in prose rather than code: docs/contributing/output-rules.md, "A true sentence
     # can still be the bug", and #224, where a test asserted
     # is_tunlion_process(own_pid) with a binary named tunlion-<hash>, so the
     # input could not fail.

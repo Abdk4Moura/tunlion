@@ -17,8 +17,10 @@
 #               namespace on the Linux runner): the same listener is
 #               refused, the non-owner's daemon counts the packets as
 #               unrouted (a group-key member has no overlay route) and this
-#               Mac delivers nothing from it; explicit-only off and back on
-#               changes neither side (control)
+#               Mac delivers nothing from it. Control: `set explicit-only on`
+#               takes the owner's reach to the unexposed listener away (the
+#               exposed port still answers), `auto` (this member's default,
+#               off) gives it back; the non-owner is refused throughout
 #   security    a non-owner uid and root are refused by the socket check; a
 #               second session is refused while the daemon holds one; an idle
 #               connection is closed; after `down` frees the session: public
@@ -36,6 +38,10 @@
 #               name, a domain another resolver handles and one the host
 #               searches; the mesh domain is the LAST search domain; the key
 #               goes when the connection does
+#   exit        the Linux owner is a real exit node: on and off three times,
+#               the daemon and the helper SIGKILLed with it on; the routing
+#               table, `status` and the public address agree after every
+#               step (scripts/macos-utun-helper-exit.sh)
 #   teardown    `down` removes the utun and its routes; `uninstall --yes`
 #               removes the helper and its log; the next daemon falls back
 #
@@ -86,7 +92,9 @@ stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 # of the owner's devices, under the name the key carries.
 TUNLION_JOIN_KEY="$(cat "$INV/mac.key")" T up --detach >>"$EV/mac.log" 2>&1 || { rec join FAIL "up with the owned join key"; exit 1; }
 stop
-T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
+# No explicit-only setting: this Mac is one of the owner's devices and holds no
+# owner key, so `auto` is off and the owner's devices reach what listens here.
+# The inbound control below turns it on and back to auto.
 
 # ---- fallback: no helper ----------------------------------------------------
 [ ! -e "$PLIST" ] && [ ! -e "$SOCK" ] || rec fallback FAIL "a helper is already installed"
@@ -200,16 +208,19 @@ python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b,a=d.get("no_route
   && rec inbound-denied-gate PASS "no overlay route between the non-owner and this Mac: its daemon counted the packets unrouted ($nr), this Mac delivered nothing from it ($o0 -> $o1)" \
   || rec inbound-denied-gate FAIL "non-owner unrouted $nr; this Mac delivered from others $o0 -> $o1"
 T status --json > "$EV/status-after-denied.json" 2>&1
-# Control: explicit-only off changes neither answer (it is about the owner's
-# devices' LAN rule; a device that is not the owner's has no route at all).
-T set explicit-only off >>"$EV/mac.log" 2>&1
+# Control: the same listeners with only this Mac's explicit-only setting
+# changed. On, the owner's devices reach only what this Mac shares: the
+# unexposed :8082 is refused while the exposed :8081 still answers (the
+# refusal is the setting, not a dead listener or link). Back to auto (off on a
+# member), :8082 answers again. The non-owner has no overlay route either way.
+T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
 sleep 6
-rc=$(probe 8082); orc=$(outsider 8082 gate-off)
-[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-control-gate-off PASS "explicit-only off: the owner's device reaches :8082 (rc 0), the non-owner still does not (rc $orc)" || rec inbound-control-gate-off FAIL "owner rc '$rc', non-owner rc '$orc'"
-T set explicit-only on >>"$EV/mac.log" 2>&1
+rc=$(probe 8082); erc=$(probe 8081); orc=$(outsider 8082 explicit-on)
+[ -n "$OUT_OK" ] && [ -n "$rc" ] && [ "$rc" != 0 ] && [ "$erc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && rec inbound-explicit-only-on PASS "explicit-only on: the owner's device is refused at the unexposed :8082 (rc $rc) and reaches the exposed :8081 (rc 0); the non-owner is refused (rc $orc)" || rec inbound-explicit-only-on FAIL "owner :8082 rc '$rc', owner :8081 rc '$erc', non-owner rc '$orc'"
+T set explicit-only auto >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only auto"
 sleep 6
 rc=$(probe 8082); orc=$(outsider 8082 again); o2=$(others_rx)
-[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && [ "${o2:-x}" = "${o0:-y}" ] && rec inbound-denied-again PASS "explicit-only back on: the non-owner is refused again (rc $orc, delivered from others $o0 -> $o2), the owner's device still reaches :8082" || rec inbound-denied-again FAIL "owner rc '$rc', non-owner rc '$orc', delivered from others $o0 -> $o2"
+[ -n "$OUT_OK" ] && [ "$rc" = 0 ] && [ -n "$orc" ] && [ "$orc" != 0 ] && [ "${o2:-x}" = "${o0:-y}" ] && rec inbound-explicit-only-auto PASS "explicit-only back to auto: the owner's device reaches :8082 again (rc 0), the non-owner is still refused (rc $orc, delivered from others $o0 -> $o2)" || rec inbound-explicit-only-auto FAIL "owner rc '$rc', non-owner rc '$orc', delivered from others $o0 -> $o2"
 T status --json > "$EV/status-after-controls.json" 2>&1
 kill $S2 2>/dev/null; wait $S2 2>/dev/null  # no job notice in the next file
 
@@ -444,6 +455,10 @@ if [ -n "${HOLDER_PID:-}" ]; then
   wait "$HOLDER_PID" 2>/dev/null || true
   HOLDER_PID=""
 fi
+
+# ---- exit: this Mac uses the Linux owner as its exit node -------------------------
+# shellcheck source=scripts/macos-utun-helper-exit.sh
+source "$(cd "$(dirname "$0")" && pwd)/macos-utun-helper-exit.sh"
 
 # ---- security: the helper's socket check and request validation -----------------
 cat > "$WORK/hclient.py" <<'PY'

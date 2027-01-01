@@ -13,7 +13,15 @@ use crate::DEFAULT_SERVER;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-const VERSION: &str = env!("TUNLION_BUILD_INFO"); // stamped by build.rs
+// Stamped by build.rs, then the state formats this build reads and the
+// link protocol it speaks (`versions`), which `update` reads from a download.
+const VERSION: &str = concat!(env!("TUNLION_BUILD_INFO"), " ", crate::versions_stamp!());
+
+/// The `--version` line's text (what `versions` checks it carries).
+#[cfg(test)]
+pub(crate) fn version_line() -> &'static str {
+    VERSION
+}
 
 pub(crate) const EXAMPLES: &str = "\
 COMMANDS
@@ -213,9 +221,9 @@ pub(crate) struct Cli {
     /// leave the background service off, as a script would. On grant, revoke,
     /// never, freeze, unfreeze and remove with owner proof, skipping the prompt
     /// queues the change for `pending confirm`: it is never signed without a
-    /// person. On freeze and remove, `--json` without `--yes` asks for the
-    /// owner unlock (phone, then Touch ID or the OS password) and refuses
-    /// without one.
+    /// person. On freeze, remove and pending confirm, `--json` without `--yes`
+    /// asks for the owner unlock (phone, then Touch ID or the OS password) and
+    /// refuses without one; it never uses an owner key in a file.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]
@@ -226,6 +234,9 @@ pub(crate) struct Cli {
 pub(crate) enum Cmd {
     // ── Start ───────────────────────────────────────────────────────
     /// Create your mesh access root, initial credentials, and sharing posture.
+    ///
+    /// On a Mac with Touch ID, at a terminal, it also makes this Mac's Touch ID
+    /// key (rank 2, one touch), declared by the new recovery phrase.
     ///
     /// Never stores the recovery phrase on disk. Without a terminal it asks
     /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file -`
@@ -238,7 +249,10 @@ pub(crate) enum Cmd {
         /// Optional device display name to record for this machine.
         #[arg(long)]
         name: Option<String>,
-        /// Also add a rank-1 owner key held on this device.
+        /// Make this a primary device: it holds an owner key. On a Mac with
+        /// Touch ID, at a terminal, that is its Touch ID key (rank 2), made
+        /// with or without this flag, and no key file. Elsewhere, a rank-1
+        /// owner key in a file.
         #[arg(long = "primary-device")]
         owner_device: bool,
         /// Fail-closed window for outside peers in seconds (default: 86400).
@@ -408,7 +422,8 @@ pub(crate) enum Cmd {
         /// --expires 10m`) it is temporary access instead, and the name only
         /// labels the guest.
         who: Option<String>,
-        /// What to call them (asked interactively if omitted)
+        /// What to call them. Optional: without it they keep the name they
+        /// give themselves (a name another device holds gets its key suffix).
         #[arg(long)]
         name: Option<String>,
         /// Choose your own pairing words instead of minting (the SPAKE2
@@ -572,8 +587,9 @@ pub(crate) enum Cmd {
         /// one. On Linux, a system unit (one-time sudo) that runs as you and gets
         /// CAP_NET_ADMIN from systemd via AmbientCapabilities, so the overlay's
         /// kernel TUN needs NO setcap on the binary and `tunlion update` never
-        /// prompts for a password again. On macOS, a LaunchDaemon (administrator
-        /// prompt). Not available on Windows yet.
+        /// prompts for a password again. Not needed on macOS (the user service
+        /// already has the kernel overlay through the network helper) and not
+        /// available on Windows yet.
         #[arg(long, requires = "install")]
         system: bool,
         /// Force the ZERO-PRIVILEGE userspace overlay (an in-process smoltcp netstack
@@ -684,6 +700,8 @@ pub(crate) enum Cmd {
         tunlion set auto-extract on          change one setting (partial, never resets others)\n  \
         tunlion set shell on --peer laptop   per-device override\n  \
         tunlion set drop-dir                 read one value (bare value on stdout when piped)\n  \
+        tunlion set stun +stun:host:3478     add to a list setting\n  \
+        tunlion set stun -- -stun:host:3478  remove from a list setting\n  \
         tunlion set relay --unset            reset one setting to its default\n  \
         tunlion set --reset --yes            reset ALL settings to their defaults\n\n\
         Some keys: name, server, drop-dir, relay, auto-extract, shell, shell-user (`tunlion set` lists all)"
@@ -693,7 +711,8 @@ pub(crate) enum Cmd {
         key: Option<String>,
         /// New value. `tunlion set` with no arguments opens the settings menu
         /// at a terminal and lists every setting otherwise; `tunlion set <key>`
-        /// edits one at a terminal and reads it otherwise.
+        /// edits one at a terminal and reads it otherwise. For a list
+        /// setting, `+item` adds an entry and `-item` (after `--`) removes one.
         value: Option<String>,
         /// Scope this change to one or more known devices (per-peer settings
         /// only). Comma-separated or repeatable: --peer a,b  or  --peer a --peer b
@@ -921,14 +940,17 @@ pub(crate) enum Cmd {
     ///   tunlion grant '*' shell --on servers --preview
     ///   tunlion grant phone route:192.168.1.0/24 --on studio
     ///   tunlion grant mesh:<id> connect --on studio/jellyfin --until 2026-12-31
+    ///   tunlion grant phone                           at a terminal: pick what
     Grant {
         /// Who: a device, a group (group:<name> for one with no members
         /// yet), @all or '*', @default, a pattern, or mesh:<id>
         #[arg(value_name = "WHO")]
-        from: String,
-        /// files, folders, shell, connect, or route:<cidr>
+        from: Option<String>,
+        /// files, folders, shell, connect, or route:<cidr>. Left out at a
+        /// terminal, a list offers them, with each network another device
+        /// carries and each exit node.
         #[arg(value_name = "VERB")]
-        verb: String,
+        verb: Option<String>,
         /// Words a shell made of an unquoted '*' (refused with what to type)
         #[arg(hide = true, value_name = "MORE")]
         more: Vec<String>,
@@ -948,21 +970,23 @@ pub(crate) enum Cmd {
     /// Every grant and never, with the devices each reaches now, the nevers
     /// that cut a grant, and its state.
     Rules,
-    /// Put devices in a group, or take them out (owner proof). A group is
-    /// made by its first member.
+    /// Put devices in a group, take them out, rename it, or delete it
+    /// (owner proof). A group is made by its first member; delete takes
+    /// every member out and revokes the rules that name it.
     ///
     ///   tunlion group servers add dovm build-1
     ///   tunlion group servers remove build-1
     ///   tunlion group laptops add mac --preview
+    ///   tunlion group guests delete --preview
     Group {
         /// The group
         #[arg(value_name = "GROUP")]
         group: String,
-        /// add, remove, or rename (one new name)
-        #[arg(value_name = "ACTION", value_parser = ["add", "remove", "rename"])]
+        /// add, remove, rename (one new name), or delete (no devices)
+        #[arg(value_name = "ACTION", value_parser = ["add", "remove", "rename", "delete"])]
         action: String,
         /// The devices
-        #[arg(value_name = "DEVICE", required = true, num_args = 1..)]
+        #[arg(value_name = "DEVICE", num_args = 0..)]
         devices: Vec<String>,
         /// Show who gains and loses what, and sign nothing
         #[arg(long)]
@@ -974,8 +998,11 @@ pub(crate) enum Cmd {
     /// and the computed @default and @all.
     Groups,
     /// List the grants that count now (all with -v), by the name the revoke
-    /// command takes.
-    Grants,
+    /// command takes; or end, extend or restore one device's own access here.
+    Grants {
+        #[command(subcommand)]
+        action: Option<GrantsAction>,
+    },
     /// Revoke a grant by its name (from `tunlion grants`). A grant on this
     /// device, or signed by it, this device revokes itself; any other needs
     /// owner proof.
@@ -1338,6 +1365,67 @@ pub(crate) enum IdAction {
     },
 }
 
+/// One device's own access here: end, extend or restore it (`tunlion grants`).
+#[derive(Subcommand)]
+pub(crate) enum GrantsAction {
+    /// End a device's own access on this device now: every grant that is its
+    /// own here (files, folders, shell, services) is revoked, as one change.
+    /// A route through this device is the owner's: `tunlion revoke`.
+    End {
+        /// The device: its name here, or its key
+        #[arg(value_name = "DEVICE")]
+        device: String,
+    },
+    /// Move the end of a device's own access here: each of its grants with
+    /// an end is granted again to end later and the old one revoked, as one
+    /// change. The end never passes what the access rests on (its code
+    /// pairing, its enrolment).
+    Extend {
+        /// The device: its name here, or its key
+        #[arg(value_name = "DEVICE")]
+        device: String,
+        /// Only this capability (files, folders, shell; transfer, mount)
+        #[arg(long, value_name = "CAP")]
+        cap: Option<String>,
+        /// How much later, such as 1h or 30m
+        #[arg(long, value_name = "LENGTH", default_value = "1h")]
+        by: String,
+    },
+    /// End a rule now, by the name `tunlion rules` gives it: the rule as it
+    /// is listed now (the one that replaced it, when `grants extend-rule`
+    /// replaced it), revoked. A rule on this device is ended here; any other
+    /// takes owner proof.
+    EndRule {
+        /// The rule's name, or its first characters
+        #[arg(value_name = "RULE")]
+        rule: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Move a rule's end later, by its name: a new rule with the same who,
+    /// verb and on that ends later, and the old one revoked, as one change.
+    ExtendRule {
+        /// The rule's name, or its first characters
+        #[arg(value_name = "RULE")]
+        rule: String,
+        /// How much later, such as 1h or 30m
+        #[arg(long, value_name = "LENGTH", default_value = "1h")]
+        by: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Bring back what `grants end` ended: the grants it named, granted again
+    /// with the terms they had. Only when `grants end` said it can.
+    Restore {
+        /// The device: its name here, or its key
+        #[arg(value_name = "DEVICE")]
+        device: String,
+        /// The ended grants' names, as `grants end --json` gave them
+        #[arg(value_name = "GRANT", required = true)]
+        grants: Vec<String>,
+    },
+}
+
 /// Consent request management: list, approve, or deny pending requests.
 #[derive(Subcommand)]
 pub(crate) enum RequestsAction {
@@ -1385,9 +1473,27 @@ pub(crate) enum DevicesAction {
     /// Rename a device (a member of your mesh: the owner's device signs it, no other
     /// device names devices)
     Rename { old: String, new: String },
-    /// Vouch between two known devices: mints a fresh secret and delivers it
-    /// to both over verified channels (run on the device that knows both)
-    Vouch { a: String, b: String },
+}
+
+/// `grant` with its WHO or VERB missing and no person at the terminal: the
+/// usage error clap gives when both are required, for this command line
+/// (`argv`, the program name first). At a terminal the words are picked
+/// instead (`grant_pick`).
+pub(crate) fn grant_words_missing<I, T>(argv: I) -> clap::Error
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::CommandFactory;
+    // Explicit places: changing an argument moves it last, and the
+    // positionals are ordered by where they sit.
+    let mut strict = Cli::command().mut_subcommand("grant", |g| {
+        g.mut_arg("from", |a| a.required(true).index(1)).mut_arg("verb", |a| a.required(true).index(2)).mut_arg("more", |a| a.index(3))
+    });
+    match strict.try_get_matches_from_mut(argv) {
+        Err(e) => e,
+        Ok(_) => strict.error(clap::error::ErrorKind::MissingRequiredArgument, "grant takes <WHO> and <VERB>"),
+    }
 }
 
 /// Shared owner-proof authentication flags for `owner` and `pending confirm`.
@@ -1698,13 +1804,22 @@ mod tests {
     fn grant_names_from_verb_and_target() {
         match parse(&["grant", "group:laptops", "shell", "--on", "group:servers", "--until", "7d"]).unwrap().cmd {
             Some(crate::Cmd::Grant { from, verb, on, until, .. }) => {
-                assert_eq!((from.as_str(), verb.as_str()), ("group:laptops", "shell"));
+                assert_eq!((from.as_deref(), verb.as_deref()), (Some("group:laptops"), Some("shell")));
                 assert_eq!(on.as_deref(), Some("group:servers"));
                 assert_eq!(until.as_deref(), Some("7d"));
             }
             _ => unreachable!(),
         }
-        assert!(parse(&["grant", "laptop"]).is_err(), "a grant needs a verb");
+        // A missing word is the terminal's list; anywhere else, the same
+        // usage error clap gave when both words were required.
+        assert!(matches!(parse(&["grant", "laptop"]).unwrap().cmd, Some(crate::Cmd::Grant { verb: None, .. })));
+        for words in [&["grant", "laptop"][..], &["grant"][..], &["grant", "--on", "studio"][..]] {
+            let argv: Vec<&str> = std::iter::once("tunlion").chain(words.iter().copied()).collect();
+            let e = super::grant_words_missing(argv);
+            assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{words:?}");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("<VERB>"), "{e}");
+        }
         assert!(parse(&["grant", "--tag", "ci", "shell"]).is_err());
         assert!(parse(&["grant", "laptop", "shell", "--for", "7d"]).is_err());
         assert!(parse(&["revoke", "laptop", "shell"]).is_err(), "revoke takes one grant name");

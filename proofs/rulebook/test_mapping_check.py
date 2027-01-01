@@ -32,5 +32,15 @@ class FnAllow(unittest.TestCase):
         self.assertFalse(mc._fn_allowed(rule, "a/c.rs", SRC, self.pos(1)), "another file is not allowed")
 
 
+class OwnerLabels(unittest.TestCase):
+    def test_an_agent_session_is_not_an_owner_label(self):
+        self.assertEqual(mc.owner_problems({"cli": "fresh-mesh", "android": "android app (work/android-one-interface)"}), [])
+        self.assertEqual(len(mc.owner_problems({"desktop": "claude-build-1-48118d50 (work/x)"})), 1)
+        self.assertEqual(len(mc.owner_problems({"desktop": "lane-93b02bd8"})), 1)
+
+    def test_the_committed_owners_name_no_agent(self):
+        self.assertEqual(mc.owner_problems(mc.load()["owners"]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

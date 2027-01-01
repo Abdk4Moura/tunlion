@@ -91,7 +91,6 @@ impl RelayPath {
         peer_uid: String,
         my_id: String,
         tx: tokio::sync::mpsc::UnboundedSender<crate::net::Ev>,
-        exchange: bool,
         server_public_dialed: Arc<std::sync::atomic::AtomicBool>,
         answered: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<crate::direct::UnreadTransport> {
@@ -125,7 +124,6 @@ impl RelayPath {
             my_id,
             tx,
             self.route_label(),
-            exchange,
             None,
             server_public_dialed,
             answered,

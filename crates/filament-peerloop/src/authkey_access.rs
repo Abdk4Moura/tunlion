@@ -1,6 +1,6 @@
 //! Auth keys (`tlk_` tokens, mesh-held `AuthKey` records, joiner-signed
 //! redemptions, use counts settled by recorder time, and ephemeral departures).
-//! Design: `docs/design-access.md` section 9 and `CONTRACT.md` A10.
+//! Design: `docs/design/access.md` section 9 and `CONTRACT.md` A10.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -2735,5 +2735,162 @@ mod tests {
         assert!(shown.contains(&rec.hash()));
         assert!(shown.contains(&mate_rec.hash()), "another key of its group");
         assert!(!shown.contains(&other_rec.hash()), "a key of another group");
+    }
+
+    /// Two members of different groups are hidden from each other until the
+    /// owner's grant names both: then each is shown the other's key record
+    /// and redemption (so its access mesh counts the other and admits its
+    /// link), and no other member of that group. 2027-01-01 agent demo: two
+    /// key-joined devices refused each other with an owner grant between
+    /// them ("fleet-hello ... refused: another owner's device").
+    #[test]
+    fn an_owner_grant_shows_two_members_of_different_groups_to_each_other() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j_kp, j) = gen_ed25519();
+        let (k_kp, k) = gen_ed25519();
+        let (x_kp, x) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("vis-grant");
+        let mut ps = mesh.store(&d.0);
+        let (agents, agents_rec) = mesh.key_in("agents", None, 20_000, false);
+        let (servers, servers_rec) = mesh.key_in("servers", None, 20_000, false);
+        ps.insert_signed(&agents_rec).unwrap();
+        ps.insert_signed(&servers_rec).unwrap();
+        let mut state = AdmitterState::default();
+        for (tok, (kp, dk), pid) in [(&agents, (&j_kp, &j), "j"), (&servers, (&k_kp, &k), "k"), (&servers, (&x_kp, &x), "x")] {
+            let (ack, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), tok, (kp, dk), pid, 1000);
+            assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+        }
+        let redeem_of = |ps: &PersistentAccessStore, dev: &DeviceKey| -> Hash {
+            ps.store()
+                .iter()
+                .find(|(_, s)| matches!(&s.object, Object::Redeem { device, .. } if device == dev))
+                .map(|(h, _)| *h)
+                .expect("a redemption")
+        };
+        let (rk, rx) = (redeem_of(&ps, &k), redeem_of(&ps, &x));
+        let to_j = crate::access_store::GossipPeerScope::KeyJoined(j);
+        let shown = crate::access_store::visible_hashes(ps.store(), to_j);
+        assert!(!shown.contains(&servers_rec.hash()) && !shown.contains(&rk), "another group stays hidden");
+        // The owner grants j a shell on k.
+        let grant = tunlion_objects::Grant {
+            from: tunlion_objects::Grantee::Device(j),
+            verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
+            target: tunlion_objects::Target::Device(k),
+            until: None,
+            intro: None,
+            accounts: None,
+        };
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Grant(grant))).unwrap();
+        let shown = crate::access_store::visible_hashes(ps.store(), to_j);
+        assert!(shown.contains(&servers_rec.hash()) && shown.contains(&rk), "j is shown k's membership");
+        assert!(!shown.contains(&rx), "and no other member of k's group");
+        let to_k = crate::access_store::GossipPeerScope::KeyJoined(k);
+        let shown = crate::access_store::visible_hashes(ps.store(), to_k);
+        assert!(shown.contains(&agents_rec.hash()) && shown.contains(&redeem_of(&ps, &j)), "k, the target, is shown j's");
+        let to_x = crate::access_store::GossipPeerScope::KeyJoined(x);
+        assert!(!crate::access_store::visible_hashes(ps.store(), to_x).contains(&agents_rec.hash()), "x is not named by the grant");
+    }
+
+    /// Which grant relates two members of different groups is the engine's
+    /// one answer (`Engine::grant_relates`), so gossip shows them to each
+    /// other only while that grant counts: an approved answer to the agent's
+    /// request relates them as a grant does, and a revoked grant, a
+    /// grant past its end, or one whose signing credential the owner removed
+    /// relates nobody. (A second, looser reading of "owner grant" missed the
+    /// answer and kept revealing after a revoke, an end or a `CredRm`.)
+    #[test]
+    fn only_a_live_owner_grant_or_approved_answer_shows_two_groups_to_each_other() {
+        const NOW: u64 = 5_000;
+        let shell = |j: DeviceKey, k: DeviceKey, until: Option<u64>| tunlion_objects::Grant {
+            from: tunlion_objects::Grantee::Device(j),
+            verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
+            target: tunlion_objects::Target::Device(k),
+            until,
+            intro: None,
+            accounts: None,
+        };
+        let sign_kp = |kp: &Ed25519KeyPair, obj: Object| {
+            let pk = PublicKey::ed25519(kp.public_key().as_ref().try_into().unwrap());
+            Signed::sign(obj, pk, |m| kp.sign(m).as_ref().to_vec())
+        };
+        // Two members, j (agents) and k (servers), and what j is shown of k.
+        struct Two {
+            _d: TempDir,
+            mesh: Mesh,
+            ps: PersistentAccessStore,
+            j: DeviceKey,
+            j_kp: Ed25519KeyPair,
+            k: DeviceKey,
+            k_kp: Ed25519KeyPair,
+            k_records: [Hash; 2],
+        }
+        let two = |tag: &str| {
+            let (adm_kp, adm) = gen_ed25519();
+            let (j_kp, j) = gen_ed25519();
+            let (k_kp, k) = gen_ed25519();
+            let mesh = Mesh::new(&[adm]);
+            let d = TempDir::new(tag);
+            let mut ps = mesh.store(&d.0);
+            let (agents, agents_rec) = mesh.key_in("agents", None, 20_000, false);
+            let (servers, servers_rec) = mesh.key_in("servers", None, 20_000, false);
+            ps.insert_signed(&agents_rec).unwrap();
+            ps.insert_signed(&servers_rec).unwrap();
+            let mut state = AdmitterState::default();
+            for (tok, (kp, dk), pid) in [(&agents, (&j_kp, &j), "j"), (&servers, (&k_kp, &k), "k")] {
+                let (ack, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), tok, (kp, dk), pid, 1000);
+                assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+            }
+            let rk = ps.store().iter().find(|(_, s)| matches!(&s.object, Object::Redeem { device, .. } if *device == k)).map(|(h, _)| *h).unwrap();
+            Two { _d: d, mesh, ps, j, j_kp, k, k_kp, k_records: [servers_rec.hash(), rk] }
+        };
+        let sees_k = |t: &Two, now: u64| {
+            let shown = crate::access_store::visible_hashes_at(t.ps.store(), None, crate::access_store::GossipPeerScope::KeyJoined(t.j), now);
+            t.k_records.iter().all(|h| shown.contains(h))
+        };
+
+        // A grant past its end relates nobody; before its end it does.
+        let mut t = two("vis-end");
+        t.ps.insert_signed(&sign_phrase(&t.mesh.phrase, Object::Grant(shell(t.j, t.k, Some(4_000))))).unwrap();
+        assert!(sees_k(&t, 3_000), "before its end");
+        assert!(!sees_k(&t, NOW), "a grant past its end");
+
+        // A revoked grant relates nobody.
+        let mut t = two("vis-revoke");
+        let g = sign_phrase(&t.mesh.phrase, Object::Grant(shell(t.j, t.k, None)));
+        t.ps.insert_signed(&g).unwrap();
+        assert!(sees_k(&t, NOW));
+        t.ps.insert_signed(&sign_phrase(&t.mesh.phrase, Object::Revoke { grant: g.hash() })).unwrap();
+        assert!(!sees_k(&t, NOW), "a revoked grant");
+
+        // A grant signed by a credential the owner removed relates nobody.
+        let mut t = two("vis-credrm");
+        let (c_kp, c) = gen_ed25519();
+        let key = PublicKey::ed25519(c);
+        t.ps.insert_signed(&sign_phrase(&t.mesh.phrase, Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: key.clone(), label: "c".into(), held_on: Some(gen_ed25519().1) },
+        }))
+        .unwrap();
+        t.ps.insert_signed(&sign_kp(&c_kp, Object::Grant(shell(t.j, t.k, None)))).unwrap();
+        assert!(sees_k(&t, NOW), "a grant signed by a live owner credential");
+        t.ps.insert_signed(&sign_phrase(&t.mesh.phrase, Object::CredRm { key, keep: vec![] })).unwrap();
+        assert!(!sees_k(&t, NOW), "its credential removed");
+
+        // The agent asks for a shell on k and it is approved: by k's own key
+        // (a key-joined target answers for itself; the owner's answer counts
+        // only for one of the owner's own devices, `requests::answer_from`,
+        // and such a device is shown to every member anyway). The approved
+        // answer relates them as a grant does.
+        let mut t = two("vis-answer");
+        let req = sign_kp(&t.j_kp, Object::Request { grant: shell(t.j, t.k, Some(NOW + 3_600)), at: NOW - 10, note: None });
+        t.ps.insert_signed(&req).unwrap();
+        assert!(!sees_k(&t, NOW), "an ask alone relates nobody");
+        let answer = Object::Answer { request: req.hash(), scope: Some(shell(t.j, t.k, Some(NOW + 3_600))) };
+        t.ps.insert_signed(&sign_phrase(&t.mesh.phrase, answer.clone())).unwrap();
+        assert!(!sees_k(&t, NOW), "an answer the request engine does not count relates nobody");
+        t.ps.insert_signed(&sign_kp(&t.k_kp, answer)).unwrap();
+        let rows = crate::access_store::request_rows(t.ps.store(), &t.j, t.ps.local_state(), NOW);
+        assert!(rows.iter().all(|r| matches!(r.state, tunlion_access::requests::RequestState::Accepted { .. })), "the target's own answer counts");
+        assert!(sees_k(&t, NOW), "an approved answer relates them");
     }
 }

@@ -3,8 +3,8 @@
   "owners": {
     "cli": "fresh-mesh",
     "crates": "fresh-mesh",
-    "android": "claude-build-1-93b02bd8 (work/android-one-interface)",
-    "desktop": "claude-build-1-48118d50 (work/desktop-one-interface)",
+    "android": "android app (work/android-one-interface)",
+    "desktop": "desktop app (work/desktop-one-interface)",
     "frontend": "parked (browser)",
     "backend": "parked (signaling backend)"
   },
@@ -365,9 +365,6 @@
         "r_code_join",
         "r_group_join",
         "r_owned_join",
-        "r_legacy_join",
-        "r_cross_join",
-        "r_upgrade",
         "r_owner_add",
         "r_rename",
         "r_remove",
@@ -408,11 +405,12 @@
       "guard": "crates/tunlion-source-guards/tests/key_listeners_guard.rs"
     },
     "owner_ceremony": {
-      "says": "Every owner-signed action (freeze, unfreeze, rename, remove, grant, revoke, never, owner enrol, join keys, credential add) goes through one ceremony: begin (mode from terminal and flags), ask (one consent, per-item choices), finish (sign behind the owner key / queue / challenge), result.",
+      "says": "Every owner-signed action (freeze, unfreeze, rename, remove, grant, revoke, never, owner enrol, join keys, credential add) goes through one ceremony: begin_owner_unlock (mode from terminal and flags), then reaching (the unlock where this device can reach a proof, else the queue), ask (one consent, per-item choices), finish (sign behind the owner key / queue / challenge), result.",
       "model": null,
       "model_gap": "the ceremony's states (consent, signed, queued) are not in the model yet; the invariant is 'one consent per ceremony'",
       "code": [
-        "cli/src/owner_ceremony.rs::begin",
+        "cli/src/owner_ceremony.rs::begin_owner_unlock",
+        "cli/src/owner_ceremony.rs::reaching",
         "cli/src/owner_ceremony.rs::sign_blocking"
       ],
       "guard": "crates/tunlion-source-guards/tests/owner_actions_guard.rs::the_terminal_signs_and_queues_through_the_ceremony",
@@ -440,10 +438,75 @@
         }
       ]
     },
+    "owner_consent": {
+      "says": "An owner signature (an owner object or an owner approval's bytes) is made only with a person's consent this run: a yes or a pick at an interactive terminal, --primary-device on the command line, the desktop window's yes to a code join, the recovery phrase, an OS or hardware prompt (Touch ID, the macOS password, Windows Hello, a security key, a passkey assertion) or the owner's phone. The consent is a value only consent.rs constructs; the key file and the phrase key sign only through OwnerKey::sign with it, and every hardware signer takes one.",
+      "model": null,
+      "model_gap": "consent is a property of the signing run, not of the signed-object state the model reasons about",
+      "code": [
+        "cli/src/consent.rs::sign",
+        "cli/src/consent.rs::at_terminal"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/owner_consent_guard.rs::each_consent_constructor_has_its_listed_callers",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "\\.signing_key\\(\\)|owner_device_signer_for\\(|load_owner_device_signer(_in)?\\(",
+          "allow": [
+            "cli/src/consent.rs",
+            "cli/src/identity_flow.rs",
+            "cli/src/runtime_support.rs"
+          ],
+          "why": "an owner key held in software reached outside consent.rs (identity_flow and runtime_support: device certificates, OPEN)"
+        },
+        {
+          "surface": "crates",
+          "pattern": "load_owner_device_signer(_in)?\\(",
+          "allow": [
+            "crates/filament-peerloop/src/owner_authority.rs",
+            "crates/filament-peerloop/src/pair_host.rs",
+            "crates/filament-peerloop/src/authkey_access.rs",
+            "crates/filament-peerloop/src/recv/enrollment.rs",
+            "crates/filament-peerloop/src/recv/identity.rs",
+            "crates/tunlion-core/src/owner_key.rs",
+            "crates/tunlion-core/src/enrollment.rs",
+            "crates/tunlion-core/src/join_codes.rs",
+            "crates/tunlion-core/src/owner_join.rs"
+          ],
+          "why": "the owner key file signing outside the CLI's consent door: device certificates and consent given earlier (an owned join key, an invitation), OPEN"
+        }
+      ]
+    },
+    "remote_session": {
+      "says": "Does this process run in a session a tunlion daemon of this config directory serves to another device (remote exec, shell, web shell, ssh server): in a served tree read from the process table, or carrying the serving daemon's marker. Inside one, every owner action refuses in one sentence, whatever the terminal, flags or phrase.",
+      "model": null,
+      "model_gap": "process trees and environments are outside the mesh model",
+      "code": [
+        "crates/filament-peerloop/src/served_procs/mod.rs::in_served_session",
+        "cli/src/consent.rs::remote_session"
+      ],
+      "guard": "crates/tunlion-source-guards/tests/owner_consent_guard.rs::a_remote_session_is_decided_once",
+      "second_sources": [
+        {
+          "surface": "cli",
+          "pattern": "var_os\\([^)]*REMOTE_SESSION_ENV|env::var\\([^)]*REMOTE_SESSION_ENV",
+          "allow": [],
+          "why": "the served-session marker read beside the one rule"
+        },
+        {
+          "surface": "crates",
+          "pattern": "var_os\\([^)]*REMOTE_SESSION_ENV|env::var\\([^)]*REMOTE_SESSION_ENV",
+          "allow": [
+            "crates/filament-peerloop/src/served_procs/mod.rs"
+          ],
+          "why": "the served-session marker read beside the one rule"
+        }
+      ]
+    },
     "owner_authority": {
       "says": "Owner authority has one owner: nothing else reads the owner signing key files or re-derives 'is the owner key here'.",
       "model": [
-        "holds_credential_here"
+        "holds_credential_here",
+        "cred_recorded_elsewhere"
       ],
       "code": [
         "crates/filament-peerloop/src/owner_authority.rs"
@@ -639,9 +702,13 @@
       "model_gap": "The model has no per-device knowledge of its own removal; its removed device answers nothing (dns false). The sim test checks the device holds its removal online at the cut and after being offline.",
       "code": [
         "crates/filament-peerloop/src/access_store.rs::cert_revoked_frame",
-        "crates/filament-peerloop/src/access_store.rs::cut_objects_for"
+        "crates/filament-peerloop/src/access_store.rs::cut_objects_for",
+        "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs::gossip_taking"
       ],
       "guard": "crates/filament-peerloop/tests/dst_sim.rs::test_a_device_offline_at_its_removal_learns_it_when_it_returns",
+      "guard_also": [
+        "crates/filament-peerloop/src/recv/dispatch/handlers/control_links.rs::a_cut_notice_is_taken_whoever_carried_it"
+      ],
       "second_sources": [
         {
           "surface": "crates",
@@ -945,9 +1012,7 @@
     },
     "link_protocol": {
       "says": "Do two builds link: only on one link protocol, with no compatibility mode (owner decision 2026-12-24). A peer of another version is refused at the handshake with a version reason: the direct ALPN (filament-direct/2, one offered and accepted; a mismatch is no_application_protocol, classified by handshake_refusal) and the channel key exchange's VERSION (parse refuses any other).",
-      "model": [
-        "same_build"
-      ],
+      "model_gap": "one build runs: the mesh model has no versions; the refusal of another one is the product's alone",
       "code": [
         "crates/filament-transport/src/direct/handshake.rs::handshake_refusal",
         "crates/filament-pair/src/channel.rs::parse"

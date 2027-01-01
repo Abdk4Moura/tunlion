@@ -11,7 +11,7 @@
 //! shell) verifies signatures, holds the store, enumerates interface addresses
 //! and passes the time in.
 //!
-//! The rules are `docs/design-access.md` and CONTRACT.md "Access model"
+//! The rules are `docs/design/access.md` and CONTRACT.md "Access model"
 //! (A1-A14). `proofs/access_model.py` is the reference: this crate must
 //! reproduce its decisions and reasons, and the tests replay every row of
 //! `proofs/access_vectors.json`.
@@ -25,7 +25,7 @@ pub mod packet;
 pub mod requests;
 pub mod selector;
 
-pub use engine::{Ask, DeclState, Engine, Reason, Service, ShellCover};
+pub use engine::{may_add, Ask, DeclState, Engine, Reason, Service, ShellCover};
 pub use net::Prefix;
 pub use selector::{Membership, Selector};
 pub use objects::*;

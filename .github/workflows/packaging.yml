@@ -13,6 +13,9 @@ on:
       - ".github/workflows/cli-release.yml"
       - ".github/workflows/packaging.yml"
       - "README.md"
+      - "desktop/packaging/**"
+      - "desktop/src-tauri/tauri*.json"
+      - "desktop/tray/src/cmdline.rs"
   push:
     branches: ["main"]
     paths:
@@ -23,6 +26,9 @@ on:
       - ".github/workflows/cli-release.yml"
       - ".github/workflows/packaging.yml"
       - "README.md"
+      - "desktop/packaging/**"
+      - "desktop/src-tauri/tauri*.json"
+      - "desktop/tray/src/cmdline.rs"
 
 permissions:
   contents: read
@@ -44,6 +50,8 @@ jobs:
           node-version: "22"
       - name: Formula / npm / Windows / winget shape
         run: python3 packaging/check-package-shape.py
+      - name: winget single-submission tests (stubbed gh)
+        run: bash packaging/test-winget-pr.sh
       - name: npm launcher tests
         working-directory: packaging/npm
         run: npm test

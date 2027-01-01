@@ -40,12 +40,21 @@ pub struct Ask {
     /// The window it asked for (`1h`, `3d`, `never`); absent when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants: Option<String>,
+    /// The asker as `devices` lists it (`device_names::shown`: a join-key
+    /// member by its link name, never its key); absent when not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker_name: Option<String>,
+    /// The asker's relation to the owner (`your_device`, `person`, `guest`),
+    /// the core's one decision (`access_store::asker_kind_here`), as a signed
+    /// request's `asker_kind`; absent when this device holds no access store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker_kind: Option<String>,
 }
 
 impl Ask {
     /// An ask row, with the length its Accept grants filled in by the rule.
     pub fn new(ago: String, capability: String, id: u64, peer: String, wants: Option<String>) -> Ask {
-        Ask { accept: accept_window(wants.as_deref()), ago, capability, id, peer, wants }
+        Ask { accept: accept_window(wants.as_deref()), ago, capability, id, peer, wants, asker_name: None, asker_kind: None }
     }
 }
 
@@ -155,7 +164,7 @@ pub fn card_lengths(wants: Option<&str>) -> Vec<(String, String)> {
 /// asked until it expires, whatever its status (the asker's waiting line
 /// reads it here). One shape for the CLI card, the window and the popover.
 /// The field names and meanings are the requests UX spec's (section 1);
-/// where each comes from is docs/requests-contract.md. Every field reads as
+/// where each comes from is docs/protocol/requests.md. Every field reads as
 /// its default when absent, so a reader takes a line from an older CLI.
 ///
 /// Names: a device or person this device has no name for is shown as
@@ -168,6 +177,12 @@ pub struct AccessRequest {
     pub accept: Option<String>,
     /// The device a counted answer came from, when it was not this one.
     pub answered_on: Option<String>,
+    /// How this device may approve it (`requests::approve_with`, the core's
+    /// rule): `device_key` (it is the target and answers with its own key),
+    /// `owner_proof`, or `owner_proof_rank2` (an exit: a passkey, Touch ID or
+    /// the phrase). Absent: this device cannot approve it. Clients render
+    /// this; none decides it from `capability` or `target_is_here`.
+    pub approve_with: Option<String>,
     /// A root shell. Always false: no signed object carries it yet.
     pub as_root: bool,
     /// When it was made: the request's signed `at`, Unix seconds.
@@ -179,7 +194,8 @@ pub struct AccessRequest {
     /// The person's name for a person or guest, the device name for your
     /// own device.
     pub asker_name: String,
-    /// What: `files`, `folders` or `shell`.
+    /// What: `files`, `folders` or `shell`; `route` to use the target's
+    /// network (`network`), or `exit` to use the target as exit node.
     pub capability: String,
     /// `asked_at` + the ask's TTL (1 h when it includes a shell, else 24 h).
     pub expires_at: u64,
@@ -199,6 +215,10 @@ pub struct AccessRequest {
     /// This device asked it: the asker's side (the waiting line; Esc, or
     /// `requests deny` here, withdraws it).
     pub mine: bool,
+    /// For a `route` or `exit` ask: the prefix asked through the target
+    /// (`192.168.1.0/24`, `0.0.0.0/0`). Absent for a device verb.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     /// The asker's note, one short line, verbatim.
     pub note: Option<String>,
     /// `touchid_unavailable`, `windows_hello_unavailable` or
@@ -230,6 +250,34 @@ pub struct AccessRequest {
     /// The asked length as a `--for` word (`3d`, `never`), from `until -
     /// at`: the `wants` that `accept_window` and `card_lengths` take.
     pub wants: Option<String>,
+}
+
+/// Whether a request puts a card on this device: still pending, not refused
+/// (`refused`), not this device's own ask (`mine`, its waiting line), and
+/// approvable here as `approve_with` says: with this device's key, or as the
+/// owner with a proof at hand (`proofs`, the phone among them). The one rule
+/// the window, the popover and the tray read; who may approve is the core's
+/// (`approve_with`), never re-decided from the verb. Pure.
+pub fn card_here(pending: bool, refused: bool, mine: bool, approve_with: Option<&str>, proofs: &[String]) -> bool {
+    let approves = match approve_with {
+        Some("device_key") => true,
+        Some(_) => !proofs.is_empty(),
+        None => false,
+    };
+    pending && !refused && !mine && approves
+}
+
+/// The card's kind for `approve_with`: 0 when this device answers with its
+/// own key, 2 when the owner answers with proof. Pure.
+pub fn card_kind(approve_with: Option<&str>) -> i32 {
+    if approve_with == Some("device_key") { 0 } else { 2 }
+}
+
+impl AccessRequest {
+    /// [`card_here`] for this row.
+    pub fn card_here(&self) -> bool {
+        card_here(self.status == "pending", self.route == "refused_lockdown", self.mine, self.approve_with.as_deref(), &self.proofs)
+    }
 }
 
 /// How many of your own devices this one knows (active, not cut off or
@@ -291,6 +339,17 @@ pub struct EndingSoon {
     /// When its access (or `cap`) here ends, in Unix seconds.
     pub ends: u64,
     pub name: String,
+    /// The device's key (hex), from its `devices --json` row: how a client
+    /// finds that device's grants (`grants --json` `access.device`) without
+    /// matching names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The end "Extend 1 hour" gives it (`grant_cmd::access_here`, the
+    /// one decision); absent when Extend cannot move it (no end, or it
+    /// already ends with the code pairing it rests on). A client draws
+    /// Extend only when it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extends_to: Option<u64>,
 }
 
 /// How long before an end the owner gets a heads-up (the tray's "ends in 10
@@ -366,12 +425,9 @@ pub struct OwnerAskRow {
 pub struct ExeId {
     /// Creation time, Unix seconds.
     pub created: Option<u64>,
-    /// Device and inode of the file, where the platform has them (unix).
-    /// Absent in a record written by an older build; then they are not
-    /// compared.
-    #[serde(default)]
+    /// Device and inode of the file (a file index on Windows), where the
+    /// platform has them; null otherwise, and then they are not compared.
     pub dev: Option<u64>,
-    #[serde(default)]
     pub ino: Option<u64>,
     pub len: u64,
     /// Modification time, Unix seconds.
@@ -475,4 +531,107 @@ impl Version {
 
 fn pre_number(pre: Option<&str>) -> u64 {
     pre.and_then(|p| p.rsplit('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+// --------------------------------------------------- routes and exit nodes --
+//
+// What every client offers for subnet routes and exit nodes, from what the
+// CLI's JSON says (`devices --json` rows' `networks` and `forwards`, and
+// `l3.exits` of `status --json`): the CLI's `grant` pick list and `set`
+// menu, and the window's device page and Settings, render these and decide
+// nothing of their own.
+
+/// The route a "Use <router> as exit node" choice grants.
+pub const EXIT_ROUTE: &str = "0.0.0.0/0";
+
+/// One way to use a device as a router: a network it is on, or its exit
+/// node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteOffer {
+    pub cidr: String,
+    pub iface: String,
+    pub exit: bool,
+}
+
+/// What a device offers as a router, from what it says about itself
+/// (`networks` as (prefix, interface, exit), `forwards`): nothing unless it
+/// can forward; then each network it is on, each once (an exit prefix is no
+/// network: its `exit` is the core's rule, carried in the JSON), then its
+/// exit node. Pure.
+pub fn route_offers(networks: &[(String, String, bool)], forwards: bool) -> Vec<RouteOffer> {
+    if !forwards {
+        return Vec::new();
+    }
+    let mut out: Vec<RouteOffer> = Vec::new();
+    for (cidr, iface, exit) in networks {
+        let cidr = cidr.trim();
+        if !cidr.is_empty() && !exit && !out.iter().any(|o| o.cidr == cidr) {
+            out.push(RouteOffer { cidr: cidr.to_string(), iface: iface.trim().to_string(), exit: false });
+        }
+    }
+    out.push(RouteOffer { cidr: EXIT_ROUTE.to_string(), iface: String::new(), exit: true });
+    out
+}
+
+/// An offer in words: "Use studio's network 192.168.1.0/24 (eth0)", "Use
+/// studio as exit node". Pure.
+pub fn route_offer_words(router: &str, o: &RouteOffer) -> String {
+    match (o.exit, o.iface.is_empty()) {
+        (true, _) => format!("Use {router} as exit node"),
+        (false, true) => format!("Use {router}'s network {}", o.cidr),
+        (false, false) => format!("Use {router}'s network {} ({})", o.cidr, o.iface),
+    }
+}
+
+/// Why an exit node granted to this device cannot carry its traffic, in the
+/// words every client shows (the desktop's Settings line, `status`): `why`
+/// is the router's own reason code from `status --json`'s
+/// `l3.exits.unusable` (`mesh::route::ForwardBlock::code`, or
+/// `not-serving`). Pure.
+pub fn exit_unusable_words(router: &str, why: &str) -> String {
+    let reason = match why {
+        "userspace" => "it runs without the kernel overlay",
+        "platform" => "only Linux devices can be exit nodes",
+        _ => "it has not taken the grant up yet",
+    };
+    format!("Granted, but {router} cannot carry it: {reason}.")
+}
+
+/// The exit node picker: (value `set exit-node` stores, label) per row, and
+/// the row the setting points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitChoices {
+    pub rows: Vec<(String, String)>,
+    pub picked: usize,
+}
+
+/// The exit node picker every client shows: None, then each router whose
+/// exit route this device holds (`allowed`), the one in use marked, then a
+/// router the setting names that is not granted now. The setting
+/// (`granted`, the default, or empty: the one in use; `none`; a router)
+/// points at its row. Pure.
+pub fn exit_choices(allowed: &[String], in_use: Option<&str>, setting: &str) -> ExitChoices {
+    let mut routers: Vec<&str> = Vec::new();
+    for a in allowed.iter().map(|a| a.trim()) {
+        if !a.is_empty() && !a.eq_ignore_ascii_case("none") && !a.eq_ignore_ascii_case("granted") && !routers.contains(&a) {
+            routers.push(a);
+        }
+    }
+    let in_use = in_use.filter(|u| routers.contains(u));
+    let mut rows = vec![("none".to_string(), "None".to_string())];
+    rows.extend(routers.iter().map(|r| (r.to_string(), if in_use == Some(*r) { format!("{r} (in use)") } else { r.to_string() })));
+    let named = setting.trim();
+    let unset = named.is_empty() || named.eq_ignore_ascii_case("granted");
+    if !unset && !named.eq_ignore_ascii_case("none") && !routers.contains(&named) {
+        rows.push((named.to_string(), format!("{named} (not granted now)")));
+    }
+    let at = |v: &str| rows.iter().position(|(x, _)| x == v);
+    let picked = if named.eq_ignore_ascii_case("none") {
+        0
+    } else if unset {
+        in_use.and_then(at).unwrap_or(0)
+    } else {
+        at(named).unwrap_or(0)
+    };
+    ExitChoices { rows, picked }
 }

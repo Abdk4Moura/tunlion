@@ -29,7 +29,12 @@ pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
     let lapsed = record["principalState"].as_str() == Some(crate::PRINCIPAL_STATE_LAPSED);
     // The owner's signed objects first: a device they removed or froze is that,
     // whatever its pairing record still says.
-    let standing = cert.as_ref().map(|c| crate::device_names::standing_here(&c.device_pub));
+    // By the record's key, a certless record's too (a code join keeps none).
+    let standing = cert
+        .as_ref()
+        .map(|c| c.device_pub)
+        .or_else(|| filament_peerloop::recv::store::record_key(record))
+        .map(|k| crate::device_names::standing_here(&k));
     let state = if let Some(word) = standing.and_then(|s| s.word()) {
         word
     } else if revoked {

@@ -14,8 +14,12 @@ use tunlion_access::{Reason, Verb};
 
 /// One shell-class decision for the peer on a link.
 pub struct ShellGate {
-    /// This device's petname for the peer, when the link named it. Display only.
+    /// This device's petname for the peer, when the link named it: the name
+    /// its requests are filed under (the refusal's `as`).
     pub device: Option<String>,
+    /// The peer as the owner's devices list it ([`Conn::link_shown_name`]),
+    /// for the refusal's words only.
+    pub shown: Option<String>,
     /// The device key the link authenticated.
     pub device_pub: Option<[u8; 32]>,
     pub verdict: Verdict,
@@ -39,7 +43,7 @@ impl ShellGate {
         {
             return Refusal::new(crate::refusal::Code::StaleCert, self.device.clone());
         }
-        Refusal::from_verdict(self.verdict, "shell", self.device.clone())
+        Refusal::from_verdict_named(self.verdict, "shell", self.device.clone(), self.shown.clone())
     }
 }
 
@@ -47,6 +51,7 @@ impl ShellGate {
 pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     let link = conn.link(pid);
     let device = conn.link_peer_name(pid);
+    let shown = conn.link_shown_name(pid);
     let device_pub = conn.authenticated_device_key(pid);
     let stale_cert = link
         .and_then(|l| {
@@ -68,7 +73,7 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
     // one translation of it for the engine: this runs on the daemon's loop
     // for every shell-class open.
     let (verdict, cover) = access_gate::shell_decision_for(conn.host.as_ref(), conn.access_cache(), device_pub);
-    ShellGate { device, device_pub, verdict, cover, stale_cert }
+    ShellGate { device, shown, device_pub, verdict, cover, stale_cert }
 }
 
 /// The authenticated scope of one terminal: the device key its link
@@ -175,11 +180,9 @@ pub(crate) mod link_fixture {
             name: "untrusted display name".into(),
             uid: None,
             transport: None,
-            workers: vec![],
             generation: 1,
             source: Default::default(),
             attempt: None,
-            worker_sources: Default::default(),
             attempts: 0,
             trusted: false,
             expected_secret: None,
@@ -290,7 +293,7 @@ mod tests {
         let host = rig.host();
         let (conn, _far) = conn_with(host.clone(), link(host, Some(rig.peer), None)).await;
         let before = crate::access_store::bridges_in_process();
-        let gate = shell_gate(&conn, PID);
+        let gate = crate::access_store::with_own_translations(|| shell_gate(&conn, PID));
         let translated = crate::access_store::bridges_in_process() - before;
         assert!(gate.allowed(), "a held grant allows");
         assert_eq!(translated, 1, "the admission translated the store {translated} times");
@@ -355,6 +358,9 @@ mod tests {
         let r = g.refusal();
         assert_eq!(r.as_name.as_deref(), Some(crate::device_ref::DeviceRef::for_key(&rig.peer, None).key_name.as_str()));
         assert!(crate::shell::off::ask_subject(&r).is_some(), "an ask by a key-named member has a subject: {r:?}");
+        // Its words name it as the owner's devices list it (the name its
+        // presence said, display only); its requests stay under its key.
+        assert!(r.reason.contains("'untrusted display name'"), "{}", r.reason);
     }
 
     /// The engine decides a link known only by its announced key exactly as
@@ -501,13 +507,13 @@ mod tests {
         let host = rig.host();
         let cache = crate::access_store::SharedAccessStore::new();
         let cidrs: Vec<String> = (0..8).map(|i| format!("10.{i}.0.0/24")).collect();
-        let free = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
-        assert_eq!(free, Ok(vec![false; 8]), "no route grant: none granted");
+        let free = crate::access_gate::route_ranks_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
+        assert_eq!(free, Ok(vec![0; 8]), "no route grant: none granted");
         let held = hold_lock(&rig);
         let at = std::time::Instant::now();
-        let busy = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
+        let busy = crate::access_gate::route_ranks_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
         let took = at.elapsed();
-        assert_eq!(busy, Ok(vec![false; 8]), "the snapshot answers for all eight");
+        assert_eq!(busy, Ok(vec![0; 8]), "the snapshot answers for all eight");
         assert!(took < std::time::Duration::from_secs(1), "no wait for all eight: {took:?}");
         drop(held);
     }
@@ -546,7 +552,10 @@ mod tests {
         let _ = &ticks;
         drop(held);
         rig.mesh.owner(Object::Revoke { grant });
-        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.reason.contains("not granted")));
+        // End now on a live grant: said as ended by its owner.
+        assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| {
+            crate::refusal::grant_ended_from_reason(&why.reason) == Some(("shell".to_string(), crate::access_gate::GrantEnded::ByOwner))
+        }));
         ticker.abort();
     }
 
@@ -560,7 +569,11 @@ mod tests {
         assert!(!scope.withdrawn(host.as_ref()));
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn(host.as_ref()), "the revoked grant ends the terminal");
-        assert!(scope.withdrawn_reason(host.as_ref()).reason.contains("not granted"));
+        assert_eq!(
+            crate::refusal::grant_ended_from_reason(&scope.withdrawn_reason(host.as_ref()).reason),
+            Some(("shell".to_string(), crate::access_gate::GrantEnded::ByOwner)),
+            "a revoked live grant reads as ended by its owner, not as never granted"
+        );
     }
 }
 
@@ -571,7 +584,9 @@ mod missing_grant_tests {
 
     fn gate(reason: Reason, stale_cert: bool) -> ShellGate {
         ShellGate {
-            cover: tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false },            device: Some("build-2".into()),
+            cover: tunlion_access::ShellCover { accounts: Vec::new(), owner_device: false },
+            device: Some("build-2".into()),
+            shown: None,
             device_pub: Some([1; 32]),
             verdict: Verdict { allowed: false, reason, until: None, ended: None, ended_on: None, rule: None },
             stale_cert,

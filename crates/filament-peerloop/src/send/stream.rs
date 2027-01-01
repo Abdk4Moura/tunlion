@@ -1,10 +1,16 @@
-//! One file, streamed over one or more established transports.
+//! One file, streamed over its link's one established transport.
 //!
 //! Moved from `cli/src/send_cmd.rs` so the library sender and the CLI use one
-//! chunking/completion implementation. The caller supplies the transport set,
-//! the log/presentation seams, and the event sender; this module owns the byte
-//! loop, the parallel ranges, `file-end`, and the "bytes sent, not yet acked"
-//! state. It does not decide whether a transfer may start.
+//! chunking/completion implementation. The caller supplies the transport, the
+//! log/presentation seams, and the event sender; this module owns the byte
+//! loop, `file-end`, and the "bytes sent, not yet acked" state. It does not
+//! decide whether a transfer may start.
+//!
+//! One transport, so a file's `file-end` follows every byte of it on the lane
+//! the bytes rode (`lane::lane_of`). Striping a file over parallel
+//! connections to the same peer was removed: it gained about 1% over one
+//! bottleneck, and nothing ordered a file's end, sent on the primary, after
+//! the range a worker connection carried.
 
 use crate::host::LogSink;
 use crate::present::{Presentation, Progress};
@@ -26,7 +32,7 @@ use tokio::sync::mpsc;
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_one(
     outgoing: Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
-    transports: Vec<Arc<dyn Transport>>,
+    t: Arc<dyn Transport>,
     id: String,
     offset: u64,
     chunk: usize,
@@ -49,7 +55,6 @@ pub async fn stream_one(
     }
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let inject_at: Option<u64> = test_hooks::inject_peer_left_at();
-    let num = transports.len().max(1);
     let bar: Arc<tokio::sync::Mutex<Box<dyn Progress>>> =
         Arc::new(tokio::sync::Mutex::new(present.progress(&name, size)));
     {
@@ -61,194 +66,170 @@ pub async fn stream_one(
     }
     let progress = Arc::new(std::sync::atomic::AtomicU64::new(offset));
     let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let remaining = size.saturating_sub(offset);
-    let per = remaining / num as u64;
-    // The range tasks belong to this stream: a JoinSet aborts them when the
-    // stream is dropped or aborted (the send is over), so none outlives it.
-    let mut handles = tokio::task::JoinSet::new();
-    for i in 0..num {
-        let start = offset + i as u64 * per;
-        let end = if i == num - 1 { size } else { start + per };
-        if start >= end {
-            continue;
-        }
-        let t = transports[i].clone();
-        let path = path.clone();
-        let bar = bar.clone();
-        let progress = progress.clone();
-        let injected = injected.clone();
-        let tx = tx.clone();
-        let active_sid = active_sid.clone();
-        let log = log.clone();
-        let stop = stop.clone();
-        handles.spawn(async move {
-            let trace =
-                cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
-            use crate::send::source::source_read;
-            let mut f = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| source_read(&path, e))?;
-            f.seek(SeekFrom::Start(start))
-                .await
-                .map_err(|e| source_read(&path, e))?;
-            let mut pos = start;
-            let mut buf_a = vec![0u8; chunk];
-            let mut buf_b = vec![0u8; chunk];
-            let mut using_buf_a = true;
-            let mut chunk_idx: u64 = 0;
+    let (start, end) = (offset, size);
+    let bytes = async {
+        let trace =
+            cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
+        use crate::send::source::source_read;
+        let mut f = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| source_read(&path, e))?;
+        f.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| source_read(&path, e))?;
+        let mut pos = start;
+        let mut buf_a = vec![0u8; chunk];
+        let mut buf_b = vec![0u8; chunk];
+        let mut using_buf_a = true;
+        let mut chunk_idx: u64 = 0;
 
-            let first_want = std::cmp::min(chunk as u64, end - pos) as usize;
-            if first_want == 0 {
+        let first_want = std::cmp::min(chunk as u64, end - pos) as usize;
+        if first_want == 0 {
+            return Ok(());
+        }
+        let t_first_read = if trace {
+            Some(filament_transport::clock::Instant::now())
+        } else {
+            None
+        };
+        let mut cur_n = f
+            .read(&mut buf_a[..first_want])
+            .await
+            .map_err(|e| source_read(&path, e))?;
+        let _first_read_us = t_first_read.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        if cur_n == 0 {
+            return Err(source_read(
+                &path,
+                format!("it ended at {pos} bytes, shorter than offered"),
+            ));
+        }
+
+        while pos < end {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
-            let t_first_read = if trace {
+            let stall = test_hooks::transfer_stall_ms();
+            if stall > 0 {
+                let units = (cur_n as u64).div_ceil(64 * 1024).max(1);
+                tokio::time::sleep(Duration::from_millis(stall.saturating_mul(units))).await;
+                // Replaced while the test hook slept: still no frame
+                // after the one in progress.
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
+            let next_want = std::cmp::min(chunk as u64, end - (pos + cur_n as u64)) as usize;
+            let next_read = if next_want > 0 {
+                let mut f2 = tokio::fs::File::open(&path)
+                    .await
+                    .map_err(|e| source_read(&path, e))?;
+                f2.seek(SeekFrom::Start(pos + cur_n as u64))
+                    .await
+                    .map_err(|e| source_read(&path, e))?;
+                let alt_buf = if using_buf_a {
+                    std::mem::replace(&mut buf_b, vec![0u8; chunk])
+                } else {
+                    std::mem::replace(&mut buf_a, vec![0u8; chunk])
+                };
+                let read_path = path.clone();
+                Some(tokio::spawn(async move {
+                    let mut buf = alt_buf;
+                    let n = f2
+                        .read(&mut buf[..next_want])
+                        .await
+                        .map_err(|e| source_read(&read_path, e))?;
+                    Ok::<(Vec<u8>, usize), anyhow::Error>((buf, n))
+                }))
+            } else {
+                None
+            };
+
+            let cur_buf = if using_buf_a {
+                &buf_a[..cur_n]
+            } else {
+                &buf_b[..cur_n]
+            };
+            let t_send_start = if trace {
                 Some(filament_transport::clock::Instant::now())
             } else {
                 None
             };
-            let mut cur_n = f
-                .read(&mut buf_a[..first_want])
-                .await
-                .map_err(|e| source_read(&path, e))?;
-            let _first_read_us = t_first_read.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-            if cur_n == 0 {
-                return Err(source_read(
-                    &path,
-                    format!("it ended at {pos} bytes, shorter than offered"),
+            t.send_bulk_frame(sid, pos, cur_buf).await?;
+            let send_us = t_send_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+            pos += cur_n as u64;
+
+            let total = progress.fetch_add(cur_n as u64, std::sync::atomic::Ordering::Relaxed)
+                + cur_n as u64;
+            chunk_idx += 1;
+            let should_tick = chunk_idx % 8 == 0 || pos >= end;
+            let t_tick_start = if trace && should_tick {
+                Some(filament_transport::clock::Instant::now())
+            } else {
+                None
+            };
+            if should_tick {
+                bar.lock().await.tick(total);
+            }
+            let tick_us = t_tick_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+            // Compiled out unless `debug-logs`: a runtime `trace` check alone
+            // still links the format string, and cli-release fails any
+            // release binary that carries a `[TRACE ...]` marker.
+            #[cfg(not(feature = "debug-logs"))]
+            let _ = (trace, send_us, tick_us);
+            #[cfg(feature = "debug-logs")]
+            if trace && (chunk_idx % 10 == 0 || send_us + tick_us > 5000) {
+                log.debug(&format!(
+                    "[TRACE stream_one] chunk={} offset={} len={} send_frame={}us tick={}us",
+                    chunk_idx,
+                    pos - cur_n as u64,
+                    cur_n,
+                    send_us,
+                    tick_us
                 ));
             }
-
-            while pos < end {
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(());
-                }
-                let stall = test_hooks::transfer_stall_ms();
-                if stall > 0 {
-                    let units = (cur_n as u64).div_ceil(64 * 1024).max(1);
-                    tokio::time::sleep(Duration::from_millis(stall.saturating_mul(units))).await;
-                    // Replaced while the test hook slept: still no frame
-                    // after the one in progress.
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Ok(());
-                    }
-                }
-                let next_want = std::cmp::min(chunk as u64, end - (pos + cur_n as u64)) as usize;
-                let next_read = if next_want > 0 {
-                    let mut f2 = tokio::fs::File::open(&path)
-                        .await
-                        .map_err(|e| source_read(&path, e))?;
-                    f2.seek(SeekFrom::Start(pos + cur_n as u64))
-                        .await
-                        .map_err(|e| source_read(&path, e))?;
-                    let alt_buf = if using_buf_a {
-                        std::mem::replace(&mut buf_b, vec![0u8; chunk])
-                    } else {
-                        std::mem::replace(&mut buf_a, vec![0u8; chunk])
-                    };
-                    let read_path = path.clone();
-                    Some(tokio::spawn(async move {
-                        let mut buf = alt_buf;
-                        let n = f2
-                            .read(&mut buf[..next_want])
-                            .await
-                            .map_err(|e| source_read(&read_path, e))?;
-                        Ok::<(Vec<u8>, usize), anyhow::Error>((buf, n))
-                    }))
-                } else {
-                    None
-                };
-
-                let cur_buf = if using_buf_a {
-                    &buf_a[..cur_n]
-                } else {
-                    &buf_b[..cur_n]
-                };
-                let t_send_start = if trace {
-                    Some(filament_transport::clock::Instant::now())
-                } else {
-                    None
-                };
-                t.send_bulk_frame(sid, pos, cur_buf).await?;
-                let send_us = t_send_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-                pos += cur_n as u64;
-
-                let total = progress.fetch_add(cur_n as u64, std::sync::atomic::Ordering::Relaxed)
-                    + cur_n as u64;
-                chunk_idx += 1;
-                let should_tick = chunk_idx % 8 == 0 || pos >= end;
-                let t_tick_start = if trace && should_tick {
-                    Some(filament_transport::clock::Instant::now())
-                } else {
-                    None
-                };
-                if should_tick {
-                    bar.lock().await.tick(total);
-                }
-                let tick_us = t_tick_start.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-                // Compiled out unless `debug-logs`: a runtime `trace` check alone
-                // still links the format string, and cli-release fails any
-                // release binary that carries a `[TRACE ...]` marker.
-                #[cfg(not(feature = "debug-logs"))]
-                let _ = (trace, send_us, tick_us);
-                #[cfg(feature = "debug-logs")]
-                if trace && (chunk_idx % 10 == 0 || send_us + tick_us > 5000) {
-                    log.debug(&format!(
-                        "[TRACE stream_one] chunk={} offset={} len={} send_frame={}us tick={}us",
-                        chunk_idx,
-                        pos - cur_n as u64,
-                        cur_n,
-                        send_us,
-                        tick_us
-                    ));
-                }
-                if let (Some(at), Some(asid)) = (inject_at, active_sid.as_ref()) {
-                    if total >= at && !injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        eprintln!(
-                            "[test] injecting synthetic peer-left for active sid at {total} bytes"
-                        );
-                        let _ = tx.send(Ev::PeerLeft(json!({ "id": asid })));
-                    }
-                }
-
-                match next_read {
-                    Some(handle) => match handle.await {
-                        Ok(Ok((buf, n))) => {
-                            if using_buf_a {
-                                buf_b = buf;
-                            } else {
-                                buf_a = buf;
-                            }
-                            using_buf_a = !using_buf_a;
-                            cur_n = n;
-                            if cur_n == 0 {
-                                return Err(source_read(
-                                    &path,
-                                    format!("it ended at {pos} bytes, shorter than offered"),
-                                ));
-                            }
-                        }
-                        Ok(Err(e)) => return Err(e.into()),
-                        Err(e) => return Err(anyhow!("read-ahead task panicked: {e}")),
-                    },
-                    None => break,
+            if let (Some(at), Some(asid)) = (inject_at, active_sid.as_ref()) {
+                if total >= at && !injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!(
+                        "[test] injecting synthetic peer-left for active sid at {total} bytes"
+                    );
+                    let _ = tx.send(Ev::PeerLeft(json!({ "id": asid })));
                 }
             }
-            t.flush().await?;
-            Ok::<(), anyhow::Error>(())
-        });
-    }
-    while let Some(r) = handles.join_next().await {
-        r.map_err(|e| anyhow!("stream task join: {e}"))??;
+
+            match next_read {
+                Some(handle) => match handle.await {
+                    Ok(Ok((buf, n))) => {
+                        if using_buf_a {
+                            buf_b = buf;
+                        } else {
+                            buf_a = buf;
+                        }
+                        using_buf_a = !using_buf_a;
+                        cur_n = n;
+                        if cur_n == 0 {
+                            return Err(source_read(
+                                &path,
+                                format!("it ended at {pos} bytes, shorter than offered"),
+                            ));
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(e) => return Err(anyhow!("read-ahead task panicked: {e}")),
+                },
+                None => break,
+            }
+        }
+        t.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    if start < end {
+        bytes.await?;
     }
     if stop.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    transports[0]
-        .send_control(&protocol::end_msg(&id, sid))
-        .await?;
-    for t in &transports {
-        t.flush().await?;
-    }
+    t.send_control(&protocol::end_msg(&id, sid)).await?;
+    t.flush().await?;
     let mut out = outgoing.lock().await;
     if let Some(o) = out.iter_mut().find(|o| o.id == id) {
         o.sent = true;
@@ -360,12 +341,12 @@ mod tests {
         stop: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let transports: Vec<Arc<dyn Transport>> = vec![t.clone()];
+        let transport: Arc<dyn Transport> = t.clone();
         let out = outgoing.clone();
         tokio::spawn(async move {
             let _ = stream_one(
                 out,
-                transports,
+                transport,
                 "t1".into(),
                 offset,
                 1024,

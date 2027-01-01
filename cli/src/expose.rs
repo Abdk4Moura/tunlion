@@ -236,19 +236,16 @@ pub(crate) struct Reacher {
     pub(crate) kind: Kind,
 }
 
-/// Which kind a device record is. Short-lived devices (ephemeral, or invited
-/// as a runner) are runners and never `mine`; a device
-/// certified by this owner, and not recorded as joined as a person, is the
-/// owner's own; anything else is a person's. Pure.
-pub(crate) fn classify(own_cert: bool, invited_as: Option<&str>, ephemeral: bool) -> Kind {
-    // The same test as the devices list (tunlion-core `devices.rs`): a
-    // record marked ephemeral, or one invited as a runner, is temporary.
-    if ephemeral || invited_as == Some("runner") {
-        Kind::Runner
-    } else if own_cert && invited_as != Some("person") {
-        Kind::Own
-    } else {
-        Kind::Person
+/// The kind a device's section is, to the share picker: the section
+/// `devices` lists it under (`device_view::record_section`), never a rule of
+/// its own. A runner is never `mine`; the owner's own devices are; anyone
+/// else's, paired or not yet certified, is a person's. Pure.
+pub(crate) fn kind_of(section: crate::device_section::Section) -> Kind {
+    use crate::device_section::Section;
+    match section {
+        Section::Ephemeral => Kind::Runner,
+        Section::Fleet => Kind::Own,
+        Section::External | Section::Paired | Section::NeedsReview => Kind::Person,
     }
 }
 
@@ -271,12 +268,8 @@ pub(crate) fn reachers() -> Vec<Reacher> {
             if Some(key) == me {
                 return None;
             }
-            let own_cert = crate::device_names::owner_device_here(&key);
-            let kind = classify(
-                own_cert,
-                r["invitedAs"].as_str().filter(|k| matches!(*k, "person" | "runner")),
-                filament_peerloop::recv::store::record_is_ephemeral(r),
-            );
+            // Not listed (the owner removed it): not offered either.
+            let kind = kind_of(crate::device_view::record_section(r, Some(key))?);
             Some(Reacher { name, key, kind })
         })
         .collect();
@@ -483,6 +476,9 @@ pub async fn expose_cmd(
     } else {
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
+    // A share lives in the access store: with none, refuse before saying or
+    // saving anything.
+    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
     ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()))));
     let peers = Some(peers);
 
@@ -490,23 +486,15 @@ pub async fn expose_cmd(
     // The command that repeats this one exactly, for the hints below: plain
     // `expose <port>` asks or refuses now, so it must carry `--peer`.
     let rerun = rerun_command(&binding);
-    // With an access store the port is a share: this device publishes it and
-    // grants connect to exactly the peers named (`mine` is each of the
-    // owner's own devices, live), before any listener exists. A
-    // name with no known key refuses the whole command rather than widening
-    // or silently narrowing the share.
-    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
-        let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
-        crate::owner_proof::share_port_in_store(
-            &mut ps,
-            id.public_key_bytes(),
-            |m| id.sign(m).to_vec(),
-            port,
-            &grantees,
-        )?;
-        drop(ps);
-        let _ = crate::ctl::try_access_sync().await;
-    }
+    // The port is a share: this device publishes it and grants connect to
+    // exactly the peers named (`mine` is each of the owner's own devices,
+    // live), before any listener exists. With no access store this refuses
+    // and writes nothing (above). A name with no known key refuses the whole
+    // command rather than widening or silently narrowing the share.
+    let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
+    crate::owner_proof::share_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port, &grantees)?;
+    drop(ps);
+    let _ = crate::ctl::try_access_sync().await;
     let mut cfg = load();
     cfg.retain(|b| b.port != port);
     cfg.push(binding.clone());
@@ -634,12 +622,13 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
         ui::say(&ui::paint(ui::Tone::Dim, &format!("  :{port} was not exposed")));
         return Ok(());
     }
+    // The share leaves the store first; with no store this refuses and
+    // expose.json is left as it is.
+    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
+    crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
+    drop(ps);
     save(&cfg)?;
-    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
-        crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
-        drop(ps);
-        let _ = crate::ctl::try_access_sync().await;
-    }
+    let _ = crate::ctl::try_access_sync().await;
     ui::say(&format!("  {} stopped exposing :{port}", ui::paint(ui::Tone::Ok, ui::glyph_ok())));
     notify_daemon().await;
     Ok(())
@@ -692,27 +681,21 @@ async fn print_list() -> Result<()> {
 
 /// Push the change to the running daemon; fall back to a clear "next up" note.
 async fn notify_daemon() {
-    {
-        match crate::ctl::try_reload_expose().await {
-            Some(v) if v["live"].as_bool() == Some(true) => {
-                let n = v["count"].as_u64().unwrap_or(0);
-                ui::say(&ui::paint(
-                    ui::Tone::Dim,
-                    &format!("  applied to the running daemon ({n} port(s) bound on the overlay)"),
-                ));
-                return;
-            }
-            Some(_) => {
-                ui::say(&ui::paint(
-                    ui::Tone::Dim,
-                    "  saved; the daemon has no L3 overlay up (run: tunlion set tun-addr auto, then tunlion up)",
-                ));
-                return;
-            }
-            None => {}
+    let line = match crate::ctl::try_reload_expose().await {
+        crate::ctl::DaemonReply::Answered(v) if v["live"].as_bool() == Some(true) => {
+            let n = v["count"].as_u64().unwrap_or(0);
+            format!("  applied to the running daemon ({n} port(s) bound on the overlay)")
         }
-    }
-    ui::say(&ui::paint(ui::Tone::Dim, "  saved; takes effect on next `tunlion up`"));
+        crate::ctl::DaemonReply::Answered(_) => {
+            "  saved; the daemon has no L3 overlay up (run: tunlion set tun-addr auto, then tunlion up)".to_string()
+        }
+        crate::ctl::DaemonReply::Refused(why) => format!("  saved; the running daemon did not apply it ({why}); it takes effect on next `tunlion up`"),
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => "  saved; takes effect on next `tunlion up`".to_string(),
+        crate::ctl::DaemonReply::NoAnswer(why) => {
+            format!("  saved, NOT applied: {}; restart the daemon to apply it", why.sentence())
+        }
+    };
+    ui::say(&ui::paint(ui::Tone::Dim, &line));
 }
 
 // -------------------------------------------------------------- daemon side --
@@ -1019,6 +1002,18 @@ mod tests {
 
     #[test]
     fn devices_are_classified_own_person_runner() {
+        // The share picker's kind is the section `devices` lists it under,
+        // read off the record as every list reads it (`device_view::row_tier`).
+        let key = [1u8; 32];
+        let cert = crate::identity::DeviceCert { device_pub: key, user_pub: [7u8; 32], expires: u64::MAX, issued: 0, sig: [0u8; 64] };
+        let tier = |owner: bool, invited_as: Option<&str>, ephemeral: bool, standing| {
+            let record = serde_json::json!({"deviceCert": cert.to_json(), "invitedAs": invited_as, "ephemeral": ephemeral});
+            crate::device_view::row_tier(&record, None, true, |_| Some(standing), |_| owner)
+        };
+        let classify = |owner: bool, invited_as: Option<&str>, ephemeral: bool| {
+            kind_of(tier(owner, invited_as, ephemeral, filament_peerloop::access_store::Standing::Outside).expect("listed"))
+        };
+        assert_eq!(tier(true, None, false, filament_peerloop::access_store::Standing::Removed), None, "a removed device is not offered");
         // A runner is never `mine`: neither an ephemeral record nor one invited
         // as a runner, even with this owner's certificate (as the devices list).
         assert_eq!(classify(true, Some("runner"), false), Kind::Runner);

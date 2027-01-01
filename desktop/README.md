@@ -37,9 +37,10 @@ The app talks to tunlion only by running the CLI: `status --json`,
 approve|deny`, `set`, `grant`, `revoke`, `add --via code --json`, `join`,
 `devices rename`).
 
-It links no tunlion crate. The one shared source file is
-`cli/src/api_types.rs`, the JSON lines' wire types, which `desktop/common` includes
-by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
+It links no tunlion crate. The shared source files are `cli/src/api_types.rs`
+(the JSON lines' wire types), `cli/src/let_in.rs` (the Let someone in plans) and
+`cli/src/request_words.rs` (a request's words), which `desktop/common` includes by
+`#[path]`. `scripts/check-deps.py` lists them and enforces that boundary in CI.
 
 ### The daemon
 
@@ -216,9 +217,11 @@ desktop-window-design.md with the owner's settled answers.
   screenshots and screen sharing (macOS `NSWindowSharingNone`, Windows
   `WDA_EXCLUDEFROMCAPTURE`).
 - **Make a code** (Add one of my devices, Share with someone, the popover's
-  and the menu's Make a code): pick a device of yours or a person and a name,
-  and Show code runs `tunlion add --for device|person --name NAME --via
-  code --json`. The CLI mints the words; its first line,
+  and the menu's Make a code): pick a device of yours or a person and,
+  optionally, a name, and Show code runs `tunlion add --for device|person
+  [--name NAME] --via code --json`. With no name, the device or person
+  keeps the name it gives itself, and the window says the name the result
+  line's `label` gives. The CLI mints the words; its first line,
   `{"event":"code","code":"..."}`, is drawn large, with a QR of the
   same link (qrcodegen, ink on white), Copy code and Copy link, while the
   window waits for the result line, whose `outcome`
@@ -373,12 +376,26 @@ one before the app can show them.
     it got no menu-bar item on macOS 26: the menu bar refused its
     status-item scene and AppKit asked again every second. It shows as
     "tunlion" in System Settings > Menu Bar.
+  - **One Dock tile, only with a window open:** the main app is an
+    `LSUIElement` bundle (`src-tauri/Info.plist`), and the popover and the
+    app window (`tunlion-popover`) run from its `Contents/MacOS`, never from
+    the tray helper. The window turns itself into a regular app while it is
+    open, so the Dock shows one tile, "tunlion" with the app icon, for
+    `com.autumated.tunlion.desktop`. Clicking it, or opening tunlion.app
+    again, brings the window forward. Quit on it closes the window; the
+    tray keeps running (its menu has the Quit that ends tunlion). The
+    launcher, the popover and the updater have no tile.
   - **Start at login** is the LaunchAgent
     `~/Library/LaunchAgents/com.autumated.tunlion.desktop.plist`, which runs
     the tray helper. The agent from earlier versions (label `tunlion`) is
-    replaced on the first start after an upgrade.
+    replaced on the first start after an upgrade. On every start, a login
+    item that is on but runs another copy is rewritten for the running copy
+    (on Linux and Windows too); a translocated copy is never recorded.
   - CI checks the item on the runner's real menu bar
-    (`scripts/macos-tray-check.sh`): created once, and no scene errors.
+    (`scripts/macos-tray-check.sh`): created once, and no scene errors. It
+    checks the Dock (`scripts/macos-dock-check.sh`, with `lsappinfo`):
+    exactly one Foreground tunlion app, the main bundle's, while the window
+    is open, none after, and a stale login item rewritten.
 - **Linux**: an indicator menu with text items and submenus only. Send
   opens a small window; Make a code opens the app window's sheet.
   - **No tray host:** where no StatusNotifierWatcher is on the session bus
@@ -402,7 +419,7 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 | Linux | `.AppImage` | Updates itself. "Add tunlion to the command line" writes a small shim in `~/.local/bin` |
 | Linux | `.deb`, `.rpm` (package `tunlion-desktop`) | Puts `/usr/bin/tunlion` in place: provides `tunlion-cli` and conflicts with (deb: replaces) the `tunlion` CLI package, so the two swap cleanly. Your package manager updates it; the app never rewrites its files |
 | Linux | AUR `tunlion-desktop-bin` | Tier 2, generated from each release's .deb |
-| Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer offers "Add tunlion to the command line" (`/PATH` when silent). Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
+| Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer adds tunlion and its `tl` shortcut to the command line (the user PATH) by default; `/NOPATH` opts out, interactive or silent. Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
 | macOS | `.dmg` | Ad-hoc signed, not notarized. The first time, open it, then go to System Settings > Privacy & Security and click **Open Anyway**. On older macOS, right-click the app and choose Open. "Add tunlion to the command line" symlinks `~/.local/bin/tunlion` |
 
 **First launch on the unsigned builds:** on macOS, open the app, then go to

@@ -9,7 +9,7 @@ private keys and tokens the same way.
 - **Atomic:** write to a temp file in the same directory, then rename over the
   target, so a reader never sees a half-written or world-readable intermediate.
 
-Pure `std` (plus `std::process::Command` for the Windows ACL path) — no `windows`
+Pure `std` (plus `std::process::Command` for the Windows ACL path): no `windows`
 crate, no async runtime, no app coupling. Extracted from
 [tunlion](https://github.com/Abdk4Moura/tunlion) so its trust crates share one
 byte-identical secret writer.

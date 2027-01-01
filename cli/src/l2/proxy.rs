@@ -1,5 +1,6 @@
 //! Local SOCKS5 / HTTP CONNECT mesh proxy and cold-link retry manager.
 
+use filament_peerloop::link_manager::liveness::writable;
 #[cfg(feature = "forward-server")]
 use super::ForwardActivity;
 use super::bridge_streams;
@@ -750,7 +751,7 @@ async fn wait_live_mux(rx: &mut tokio::sync::watch::Receiver<Option<Arc<Mux>>>) 
     loop {
         let cur = rx.borrow_and_update().clone();
         match cur {
-            Some(m) if m.transport().is_alive() => return Some(m),
+            Some(m) if writable(&m.transport()) => return Some(m),
             _ => {
                 if rx.changed().await.is_err() {
                     return None;
@@ -762,7 +763,7 @@ async fn wait_live_mux(rx: &mut tokio::sync::watch::Receiver<Option<Arc<Mux>>>) 
 
 /// True when the cold-link channel holds a live link right now.
 pub(super) fn cold_link_live(rx: &tokio::sync::watch::Receiver<Option<Arc<Mux>>>) -> bool {
-    rx.borrow().as_ref().is_some_and(|m| m.transport().is_alive())
+    rx.borrow().as_ref().is_some_and(|m| writable(&m.transport()))
 }
 
 /// Route one proxy CONNECT to `<device>:<dport>` and answer the client only
@@ -808,25 +809,37 @@ async fn serve_mesh_connect(
         let mut l2_refusal: Option<filament_peerloop::refusal::Refused> = None;
         if paired {
             match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(&peer, dport)).await {
-                Ok(Ok(usock)) => {
+                Ok(crate::ctl::DaemonReply::Answered(usock)) => {
                     proto.ok(&mut sock).await?;
                     return bridge_streams(sock, usock).await.map_err(Into::into);
                 }
-                Ok(Err(Some(tunlion_client::DaemonNo::Peer(said)))) => {
+                Ok(crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Peer(said))) => {
                     l2_refusal = Some(crate::refusal::from_client(said));
                 }
-                _ => {}
+                // No warm link for the loopback open, no answer, or out of
+                // time: the overlay dial below is the other way.
+                Ok(crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_)) | Err(_) => {}
             }
         }
         let l3 = match tokio::time::timeout_at(deadline, crate::ctl::try_dial_reason(&dial_name, dport)).await {
-            Ok(Ok(usock)) => {
+            Ok(crate::ctl::DaemonReply::Answered(usock)) => {
                 proto.ok(&mut sock).await?;
                 return bridge_streams(sock, usock).await.map_err(Into::into);
             }
-            Ok(Err(r)) => r.map(|no| match no {
-                tunlion_client::DaemonNo::Peer(said) => said.reason,
-                tunlion_client::DaemonNo::Daemon(words) => words,
-            }),
+            Ok(crate::ctl::DaemonReply::Refused(no)) => Some(no.to_string()),
+            // Held for a link that never came: that sentence is the answer.
+            Ok(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::HeldTooLong)) => {
+                Some(crate::ctl::NoAnswer::HeldTooLong.sentence().to_string())
+            }
+            // Nothing to ask, or nothing readable came: the cold path below
+            // is the other way.
+            Ok(crate::ctl::DaemonReply::NoAnswer(
+                crate::ctl::NoAnswer::NotRunning
+                | crate::ctl::NoAnswer::NotUsed
+                | crate::ctl::NoAnswer::CouldNotStart
+                | crate::ctl::NoAnswer::TimedOut
+                | crate::ctl::NoAnswer::Mismatch,
+            )) => None,
             Err(_) => Some(OVERLAY_DIAL_TIMED_OUT.to_string()),
         };
         if let Some(f) = mesh_verdict(l2_refusal.as_ref(), l3.as_deref()) {
@@ -1089,7 +1102,7 @@ pub(super) async fn manage_cold_link(
                     }
                 }
             }
-            if !mux.transport().is_alive() {
+            if !writable(&mux.transport()) {
                 match &fwd {
                     #[cfg(feature = "forward-server")]
                     Some((a, _)) => a.view.link_down(1, None),

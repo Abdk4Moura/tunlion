@@ -12,12 +12,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vpn_pair import find_code  # noqa: E402
 
-REVIEW = (
-    "  Relationship: your device (requests fleet membership)\r\n"
-    "  Certified siblings discover each other and can send files into their inboxes by default.\r\n"
-    "  Requested permissions: transfer\r\n"
-    "  This reviews the request; access is not confirmed until enrollment and the receiver's checks succeed.\r\n"
-)
+REVIEW = "  Adding one of your own devices. It may send you files.\r\n"
 
 
 def screen(code):
@@ -27,14 +22,11 @@ def screen(code):
         + "]52;c;Y29kZQ==\r\n"
         + f"      {code.upper()}\r\n"
         + "\r\n"
-        + "  The device that joins will be one of YOUR devices\r\n"
-        + "  certified with your owner key · it may send you files\r\n"
-        + "  On the other device: tunlion join\r\n"
-        + "  Enter this code there. Keep this window open.\r\n"
+        + "  On the other device: tunlion join, then enter this code. Keep this window open.\r\n"
         + f"  or open https://tunlion.net/j#{code}\r\n"
         + "  (the QR needs 14 rows and this window has 0; the top would be cut off)\r\n"
         + f"  {code}\r\n"
-        + "  works once · 10 min · or scan it in the Tunlion app\r\n"
+        + "  It works once, for 10 minutes. The Tunlion app can scan it.\r\n"
     )
 
 

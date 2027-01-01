@@ -65,6 +65,6 @@ fn doctor_and_reach_take_the_same_reach_decision() {
     let reach = tunlion_source_scan::body_of(&ping, "pub async fn ping_cmd(", "}");
     assert!(reach.contains("how_reached(peer, relay)"), "reach decides with how_reached");
     assert!(!reach.contains("try_ping("), "reach reads the daemon's link outside the one decision");
-    let decision = tunlion_source_scan::body_of(&ping, "pub(crate) fn reached_from(", "}");
-    assert!(decision.contains("crate::l2::dials_cold("), "the cold path is the gate every verb's own dial passes");
+    let decision = tunlion_source_scan::body_of(&ping, "pub(crate) async fn how_reached(", "}");
+    assert!(decision.contains("crate::l2::dials_cold_to("), "the cold path is the gate every verb's own dial passes");
 }

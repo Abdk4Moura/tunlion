@@ -4,9 +4,10 @@
 use super::*;
 
 /// `devices --json`: the rows in the shared `--json` envelope. Pure.
-pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
+pub(crate) fn devices_json_envelope(mut rows: Vec<Value>, l3: Value) -> Value {
     // `data.l3` is the LOCAL endpoint's live state, shared by every row: a
     // stored overlay address does not become reachable because it is listed.
+    attach_routes(&mut rows, &l3);
     json!({
         "ok": true,
         "verb": "devices",
@@ -15,6 +16,39 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
     })
 }
 
+
+/// Each row's `routes`: the prefixes that device serves (its signed
+/// announce, as the daemon holds it in `l3.routes`), each `{cidr, exit}`
+/// with the core's exit rule (`access_gate::is_exit_cidr`), and
+/// `routesInstalled`, those this device routes through it now (an owner
+/// grant covers them); and what the device says about itself, `networks`
+/// (the networks it is on, each `{cidr, iface, exit}`, as the daemon reports
+/// them) and `forwards` (it can carry for peers).
+/// Matched by key; a device that serves nothing has no `routes`, one that
+/// said nothing no `networks`. Pure.
+pub(crate) fn attach_routes(rows: &mut [Value], l3: &Value) {
+    let Some(claims) = l3.get("routes").and_then(Value::as_array) else { return };
+    for row in rows.iter_mut() {
+        let Some(key) = row.get("key").and_then(Value::as_str).map(str::to_string) else { continue };
+        if let Some(c) = claims.iter().find(|c| c.get("key").and_then(Value::as_str) == Some(key.as_str())) {
+            if c.get("networks").and_then(Value::as_array).is_some_and(|n| !n.is_empty()) || c["forwards"].as_bool() == Some(true) {
+                row["networks"] = c.get("networks").cloned().unwrap_or_else(|| json!([]));
+                row["forwards"] = json!(c["forwards"].as_bool() == Some(true));
+            }
+            let advertised: Vec<Value> = c["advertised"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|cidr| json!({"cidr": cidr, "exit": filament_peerloop::access_gate::is_exit_cidr(cidr)}))
+                .collect();
+            if !advertised.is_empty() {
+                row["routes"] = Value::Array(advertised);
+                row["routesInstalled"] = c.get("installed").cloned().unwrap_or_else(|| json!([]));
+            }
+        }
+    }
+}
 
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
 /// the gate enforces now, liveness from the daemon's answering links, and the
@@ -26,7 +60,71 @@ pub(crate) async fn devices_json_rows_in(
     // list-warm lists only the links the registry holds Up (a peer daemon
     // that answered within the window): that is the whole of "online".
     let warm = ctl::try_list_warm().await;
-    listing.run(|| devices_json_rows_from(warm.as_ref()))
+    let signaling = match &warm {
+        ctl::DaemonReply::Answered(_) => crate::daemon_health::signaling().await,
+        ctl::DaemonReply::Refused(_) | ctl::DaemonReply::NoAnswer(_) => None,
+    };
+    let mut rows = listing.run(|| devices_json_rows_from(warm.answered()));
+    set_offline_why(&mut rows, &warm, signaling.as_ref());
+    rows
+}
+
+/// The line the human `devices` screen adds when the daemon's links are not
+/// known: it refused to list them, or it runs and gave no answer. None when
+/// it answered, or when nothing runs (the screen says so itself). Pure.
+pub(crate) fn links_unknown(warm: &ctl::DaemonReply<Value>) -> Option<String> {
+    match warm {
+        ctl::DaemonReply::Answered(_) | ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning) => None,
+        ctl::DaemonReply::Refused(why) => Some(format!("online is not known: the daemon did not list its links ({why})")),
+        ctl::DaemonReply::NoAnswer(why) => Some(format!("online is not known: {why}")),
+    }
+}
+
+/// Why a device that is not online here is offline, as far as this device
+/// knows: the first known failure, in this order: tunlion is not running
+/// here (`not_running`), the daemon runs but gave no answer (`no_answer`,
+/// with its `reason` sentence), this device is off the tunlion server
+/// (`off_server`, with the signaling `state`), the device refused its last
+/// link with this one (`refused`, with its `reason` and `at`), its access
+/// here is not active (`access`, with its `state`). None: no failure is
+/// known. The one order every surface renders (`devices --json`
+/// `offlineWhy`). Pure.
+/// `daemon` is how the daemon answered the listing of its links.
+pub(crate) fn offline_why(daemon: ctl::DaemonReply<(), &str>, signaling: Option<&str>, refused: Option<&Value>, state: &str) -> Option<Value> {
+    match daemon {
+        ctl::DaemonReply::Answered(()) => {}
+        ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning) => return Some(json!({ "kind": "not_running" })),
+        ctl::DaemonReply::NoAnswer(why) => return Some(json!({ "kind": "no_answer", "reason": why.sentence() })),
+        ctl::DaemonReply::Refused(words) => return Some(json!({ "kind": "no_answer", "reason": words })),
+    }
+    if let Some(s) = signaling.filter(|s| *s != "connected") {
+        return Some(json!({ "kind": "off_server", "state": s }));
+    }
+    if let Some(r) = refused {
+        return Some(json!({ "kind": "refused", "reason": r["reason"].as_str().unwrap_or_default(), "at": r["at"].as_u64().filter(|t| *t > 0) }));
+    }
+    if !state.is_empty() && state != "active" {
+        return Some(json!({ "kind": "access", "state": state }));
+    }
+    None
+}
+
+/// [`offline_why`] as each row's `offlineWhy`, for the rows not online
+/// here, from the daemon's `list-warm` (`warm`) and `cap-status`
+/// `signaling`.
+pub(crate) fn set_offline_why(rows: &mut [Value], warm: &ctl::DaemonReply<Value>, signaling: Option<&Value>) {
+    let daemon = warm.as_ref().map(|_| ()).map_refusal(String::as_str);
+    let warm = warm.answered();
+    let sig = signaling.and_then(|s| s["state"].as_str());
+    for row in rows.iter_mut().filter(|r| r["online"].as_bool() != Some(true)) {
+        let key = row["key"].as_str().and_then(|k| <[u8; 32]>::try_from(hex::decode(k).ok()?).ok());
+        let addr = row["keyName"].as_str().filter(|k| !k.is_empty()).or_else(|| row["name"].as_str()).unwrap_or_default().to_string();
+        let refused = crate::daemon_health::refused_entry(warm, &crate::device_names::DeviceAddr::new(addr), key.as_ref());
+        let why = offline_why(daemon.clone(), sig, refused, row["state"].as_str().unwrap_or_default());
+        if let Some(why) = why {
+            row["offlineWhy"] = why;
+        }
+    }
 }
 
 /// [`devices_json_rows_in`] once the daemon's answering links are known.
@@ -117,6 +215,20 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
                 // and the text never disagree on whose device this is.
                 "membership": { "by": crate::device_view::membership_by(*tier) },
                 "ephemeral": ephemeral,
+                // Whether Forget is offered for it (`device_view::forget_applies`):
+                // the CLI decides, a client only renders it.
+                "canForget": crate::device_view::forget_applies(*tier, record.is_some()),
+                // The rows its Details show: decided here (`device_section`),
+                // rendered by clients.
+                "details": details_json(&crate::device_section::DetailFacts {
+                    section: Some(*tier),
+                    invitation_allows: record
+                        .and_then(filament_peerloop::recv::store::delegated_ceiling)
+                        .unwrap_or_default(),
+                    state: access["state"].as_str().filter(|s| *s != "active").map(str::to_string),
+                    access_ends: access["accessUntil"].as_u64(),
+                    ..Default::default()
+                }),
                 // A fleet sibling has no pair secret, so no pair channel.
                 "channel": s.as_deref().map_or(Value::Null, |s| json!(channel_of(s))),
                 "caps": caps,
@@ -215,12 +327,42 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
         complete_row(row, key);
     }
     arr.extend(key_member_rows(&records, warm, &labels));
+    crate::device_names::set_command_names(&mut arr, warm);
     arr
 }
 
 #[cfg(test)]
 mod row_fields_tests {
     use super::*;
+
+    /// Why an offline device is offline: the first known failure, in one
+    /// order (not running here, off the server, a refused link, access not
+    /// active), and nothing when none is known. Each row's `offlineWhy`.
+    #[test]
+    fn an_offline_rows_reason_is_the_first_known_failure() {
+        let refused = json!({"name": "pixel", "reason": "it did not run the link key exchange", "at": 5});
+        assert_eq!(offline_why(ctl::DaemonReply::NoAnswer(ctl::NoAnswer::NotRunning), Some("reconnecting"), Some(&refused), "revoked"), Some(json!({"kind": "not_running"})));
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), Some("reconnecting"), Some(&refused), "revoked"), Some(json!({"kind": "off_server", "state": "reconnecting"})));
+        // A daemon that runs and timed out is not "not running": it says so.
+        assert_eq!(
+            offline_why(ctl::DaemonReply::NoAnswer(ctl::NoAnswer::TimedOut), Some("connected"), None, "active"),
+            Some(json!({"kind": "no_answer", "reason": ctl::NoAnswer::TimedOut.sentence()}))
+        );
+        assert_eq!(
+            offline_why(ctl::DaemonReply::Answered(()), Some("connected"), Some(&refused), "revoked"),
+            Some(json!({"kind": "refused", "reason": "it did not run the link key exchange", "at": 5}))
+        );
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), None, None, "revoked"), Some(json!({"kind": "access", "state": "revoked"})));
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), Some("connected"), None, "active"), None);
+        assert_eq!(offline_why(ctl::DaemonReply::Answered(()), None, None, ""), None, "an older daemon with no signaling word claims nothing");
+        // Only rows not online carry it, matched to the refusal by key.
+        let k = [9u8; 32];
+        let warm = json!({"ok": true, "links": [], "refused": [{"key": hex::encode(k), "name": "x", "reason": "no", "at": 0}]});
+        let mut rows = vec![json!({"name": "pixel", "key": hex::encode(k), "online": false}), json!({"name": "mac", "online": true})];
+        set_offline_why(&mut rows, &ctl::DaemonReply::Answered(warm.clone()), Some(&json!({"state": "connected"})));
+        assert_eq!(rows[0]["offlineWhy"], json!({"kind": "refused", "reason": "no", "at": null}));
+        assert!(rows[1].get("offlineWhy").is_none());
+    }
 
     /// A row from a pair record (the shape the builder gives a paired device)
     /// carries every field a roster-only row does.
@@ -298,7 +440,7 @@ fn taken_names() -> Vec<String> {
         .collect();
     // Naming this device makes no key: a look at the names (the error edge
     // of a cancelled command runs this) never creates the device key.
-    taken.push(crate::display_name_of(crate::overlay::existing_pubkey_bytes().as_ref()));
+    taken.push(crate::display_name());
     taken
 }
 
@@ -514,6 +656,11 @@ pub(crate) fn key_member_row(
     json!({
         "name": name,
         "tier": "KEY",
+        "details": details_json(&crate::device_section::DetailFacts {
+            through_join_key: true,
+            groups: m.groups.clone(),
+            ..Default::default()
+        }),
         "key": hex::encode(m.device),
         "keyName": DeviceRef::for_key(&m.device, None).key_name,
         "membership": {
@@ -555,16 +702,22 @@ fn cap_ends_json(name: &str, caps: &Value, now: u64) -> Value {
     Value::Object(out)
 }
 
-/// The row's tier in the words the window's rows use.
+/// The row's tier in the words the window's rows use: its section's word
+/// (`device_section::Section::word`).
 pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str {
-    use crate::fleet_ui::devices::DeviceTier as T;
-    match t {
-        T::Fleet => "FLEET",
-        T::External => "EXTERNAL",
-        T::NeedsReview => "NEEDS REVIEW",
-        T::Paired => "PAIRED",
-        T::Ephemeral => "EPHEMERAL",
-    }
+    t.word()
+}
+
+/// A row's detail rows (`details` in `devices --json`), as the shared
+/// `device_section::detail_rows` says them: the window shows these and adds
+/// none. Pure.
+pub(crate) fn details_json(f: &crate::device_section::DetailFacts) -> Value {
+    Value::Array(
+        crate::device_section::detail_rows(f)
+            .into_iter()
+            .map(|r| json!({"label": r.label, "value": r.value, "at": r.at}))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -682,7 +835,29 @@ mod l3_envelope_tests {
 
     #[test]
     fn devices_envelope_carries_ready_and_mode() {
-        let l3 = json!({"state": "ready", "mode": "userspace"});
+        let l3 = json!({"state": "ready", "mode": "userspace", "routes": [
+            {"key": "aa", "advertised": ["192.168.1.0/24", "0.0.0.0/0"], "installed": ["192.168.1.0/24"]},
+            {"key": "bb", "advertised": [], "installed": []}
+        ]});
+        let v = devices_json_envelope(vec![json!({"name": "studio", "key": "aa"}), json!({"name": "nas", "key": "bb"}), json!({"name": "x"})], l3.clone());
+        let d = &v["data"]["devices"];
+        assert_eq!(
+            d[0]["routes"],
+            json!([{"cidr": "192.168.1.0/24", "exit": false}, {"cidr": "0.0.0.0/0", "exit": true}]),
+            "a router's row carries its advertised networks, each with the core's exit rule"
+        );
+        assert_eq!(d[0]["routesInstalled"], json!(["192.168.1.0/24"]));
+        assert!(d[1].get("routes").is_none() && d[2].get("routes").is_none(), "nothing advertised, no routes");
+        let facts_l3 = json!({"routes": [
+            {"key": "aa", "advertised": [], "installed": [], "forwards": true, "networks": [{"cidr": "192.168.1.0/24", "iface": "eth0"}]},
+            {"key": "bb", "advertised": [], "installed": [], "forwards": false, "networks": []}
+        ]});
+        let v = devices_json_envelope(vec![json!({"name": "studio", "key": "aa"}), json!({"name": "nas", "key": "bb"})], facts_l3);
+        let d = &v["data"]["devices"];
+        assert_eq!(d[0]["networks"], json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}]), "what a device says it is on");
+        assert_eq!(d[0]["forwards"], json!(true));
+        assert!(d[0].get("routes").is_none(), "on a network is not serving it");
+        assert!(d[1].get("networks").is_none(), "nothing said, nothing shown");
         let v = devices_json_envelope(vec![], l3);
         assert_eq!(v["data"]["l3"]["state"], "ready");
         assert_eq!(v["data"]["l3"]["mode"], "userspace");

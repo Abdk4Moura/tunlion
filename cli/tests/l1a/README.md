@@ -1,7 +1,7 @@
 # L1-a PAKE first-pairing gates
 
 Standalone validation for the SPAKE2 first-pairing change (spec
-`docs/L1-pake-protocol.md` §10). These run on **port 8093** (a private fixture
+`docs/protocol/pake-pairing.md` §10). These run on **port 8093** (a private fixture
 backend), independent of the main `gates.sh` suite (which pins 8077).
 
 ## Prerequisites

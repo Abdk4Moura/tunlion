@@ -140,7 +140,7 @@ impl Core {
 /// `handle`, the runtime the loop runs on; this thread only waits for the
 /// outcome, which that task always sends (it bounds itself by `wait`) unless
 /// the runtime drops it, which ends this wait too.
-fn ask_engine(
+pub(crate) fn ask_engine(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
     handle: &tokio::runtime::Handle,
     kind: filament_peerloop::control::ReqKind,
@@ -174,6 +174,15 @@ fn ask_engine(
     match done_rx.recv() {
         Ok(outcome) => outcome.map_err(crate::io_err),
         Err(_) => Ok(Some(None)),
+    }
+}
+
+impl crate::Core {
+    /// The running engine's one-line reply to `kind`; `None` when it is off or silent.
+    pub(crate) fn engine_line(&self, kind: filament_peerloop::control::ReqKind) -> Option<String> {
+        let tx = self.control.sender()?;
+        let handle = self.runtime.lock().ok()?.as_ref().map(|r| r.handle().clone())?;
+        ask_engine(&tx, &handle, kind, LIVE_SNAPSHOT_WAIT, 1 << 20).ok().flatten().flatten()
     }
 }
 

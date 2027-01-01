@@ -13,8 +13,7 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-use filament_peerloop::l3::tun::{KernelRights, OverlayPlatform, OverlayPreference};
-use filament_peerloop::mesh::{L3Mode, L3Status};
+use filament_peerloop::mesh::L3Status;
 
 /// How long a `ready` file record stays trustworthy without a refresh. The
 /// daemon rewrites it about once a second while its endpoint is live.
@@ -129,17 +128,29 @@ pub fn read_file_for(daemon: Option<u32>) -> Value {
 /// The live state: ask the daemon on a platform with a control socket, else
 /// read the PID-checked record. Never blocks on a missing daemon for long.
 pub async fn current() -> Value {
-    if let Some(l3) = crate::platform::l3_state_over_control().await {
-        if l3.is_object() {
-            return l3;
+    match crate::platform::l3_state_over_control().await {
+        crate::ctl::DaemonReply::Answered(l3) if l3.is_object() => l3,
+        // The daemon's own record, PID-checked, says what it published last;
+        // with no daemon it says down.
+        crate::ctl::DaemonReply::Answered(_) | crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => {
+            read_file_for(crate::daemon_alive())
         }
     }
-    read_file_for(crate::daemon_alive())
 }
 
 /// Is this state live enough to bind/dial?
 pub fn is_ready(state: &Value) -> bool {
     state["state"].as_str() == Some("ready")
+}
+
+/// Does a socket of the operating system (its resolver, a TCP connect) reach
+/// the overlay in this state? Only a live KERNEL endpoint: the TUN carries the
+/// overlay prefix and the daemon's responder answers device names. A
+/// userspace netstack or no endpoint reaches nothing there, and asking the
+/// system resolver for a device name then only waits on the upstream DNS (10 s
+/// on a host with search domains, every `tunlion ssh`). Pure.
+pub fn system_sockets_reach(state: &Value) -> bool {
+    is_ready(state) && state["mode"].as_str() == Some("kernel")
 }
 
 /// The one-line text warning for a non-ready state, or `None` when ready.
@@ -156,29 +167,26 @@ pub fn not_ready_note(state: &Value) -> Option<String> {
     ))
 }
 
-/// What the userspace overlay means, plainly, with the exact command that gives
-/// kernel mode. On macOS the network helper; elsewhere the installed service,
-/// which sets up the TUN capability and names (one sudo, asked by the command). Pure.
-pub fn userspace_note(macos: bool) -> String {
+/// What the userspace overlay means, plainly, with what gives kernel mode on
+/// `platform` ([`kernel_overlay_how`], the one hint). Pure.
+pub fn userspace_note(platform: filament_peerloop::mesh::OverlayPlatform) -> String {
     format!(
         "L3 userspace: other apps can't reach devices by name or IP (ping, ssh, a browser); only tunlion's own commands do. \
-         Install the kernel overlay for all apps (kernel mode: {}).",
-        if macos { "tunlion up --install   (installs the network helper)" } else { "tunlion up --install   (asks for sudo once)" }
+         The kernel overlay for all apps comes from {}.",
+        filament_peerloop::mesh::kernel_overlay_how(platform)
     )
 }
 
-/// The doctor's overlay row: the mode word from the one overlay-mode decision,
-/// plus the userspace explanation or the kernel v4 problem. Pure.
-pub(crate) fn doctor_overlay_row(
-    platform: OverlayPlatform,
-    rights: KernelRights,
-    preference: OverlayPreference,
-    state: &Value,
-) -> (crate::ui::Tone, &'static str, Vec<String>) {
-    let mode = filament_peerloop::l3::tun::overlay_mode(platform, rights, preference);
-    let word = match mode {
-        L3Mode::Userspace => "USERSPACE",
-        L3Mode::Kernel | L3Mode::Auto => "KERNEL",
+/// The doctor's overlay row: the running daemon's mode as `status` reads it
+/// ([`current`]), plus why it is not live, or the same notes `status` and
+/// `addr` print for a live endpoint. This process's own rights never enter it:
+/// the doctor runs as the plain user while the daemon may hold the capability
+/// (a system service with AmbientCapabilities). Pure.
+pub(crate) fn doctor_overlay_row(state: &Value) -> (crate::ui::Tone, &'static str, Vec<String>) {
+    let word = match state["mode"].as_str() {
+        Some("kernel") => "KERNEL",
+        Some("userspace") => "USERSPACE",
+        _ => "DOWN",
     };
     if !is_ready(state) {
         let reason = state["reason"].as_str().unwrap_or("no live overlay endpoint");
@@ -189,21 +197,9 @@ pub(crate) fn doctor_overlay_row(
         };
         return (crate::ui::Tone::Warn, word, vec![note]);
     }
-    match mode {
-        L3Mode::Userspace => (
-            crate::ui::Tone::Warn,
-            word,
-            vec![userspace_note(platform == OverlayPlatform::Macos)],
-        ),
-        L3Mode::Kernel | L3Mode::Auto => (
-            crate::ui::Tone::Ok,
-            word,
-            native_notes(state)
-                .into_iter()
-                .filter(|n| n.starts_with("native IPv4"))
-                .collect(),
-        ),
-    }
+    let notes = native_notes(state);
+    let tone = if notes.is_empty() { crate::ui::Tone::Ok } else { crate::ui::Tone::Warn };
+    (tone, word, notes)
 }
 
 /// Warnings for a READY endpoint that still is not what a person expects from
@@ -218,7 +214,7 @@ pub fn native_notes(state: &Value) -> Vec<String> {
         return notes;
     }
     match state["mode"].as_str() {
-        Some("userspace") => notes.push(userspace_note(cfg!(target_os = "macos"))),
+        Some("userspace") => notes.push(userspace_note(filament_peerloop::mesh::OverlayPlatform::host())),
         Some("kernel") => {
             if let Some(problem) = state["v4Problem"].as_str() {
                 notes.push(format!(
@@ -229,12 +225,59 @@ pub fn native_notes(state: &Value) -> Vec<String> {
         }
         _ => {}
     }
+    notes.extend(v4_withheld_note(state));
     notes
+}
+
+/// One line for the devices whose v4 overlay address another device holds
+/// (the daemon's `access.v4_withheld`), in the daemon's own words
+/// (`l3::v4_withheld_words`). `None` when there are none. Pure.
+pub fn v4_withheld_note(state: &Value) -> Option<String> {
+    let rows = state["access"]["v4_withheld"].as_array().filter(|r| !r.is_empty())?;
+    let name = |name: &Value, key: &Value| {
+        name.as_str().map(str::to_string).unwrap_or_else(|| key.as_str().unwrap_or("").chars().take(20).collect())
+    };
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let by = r["held_by"].is_string().then(|| name(&r["held_by_device"], &r["held_by"]));
+            filament_peerloop::l3::v4_withheld_words(&name(&r["device"], &r["key"]), r["addr"].as_str().unwrap_or("?"), by.as_deref())
+        })
+        .collect();
+    Some(parts.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a live kernel endpoint is reached by the system's sockets: no
+    /// daemon, a starting one and a userspace netstack are not, so `tunlion
+    /// ssh` never asks the system resolver for a device name there.
+    /// A device whose v4 overlay address another device holds is one line
+    /// in `status` and `doctor`: who, the address, and who keeps it.
+    #[test]
+    fn a_withheld_v4_address_is_one_line() {
+        let mut v = serde_json::to_value(L3Status::ready("kernel")).unwrap();
+        assert!(native_notes(&v).is_empty());
+        v["access"] = json!({ "v4_withheld": [{
+            "addr": "198.18.3.7", "key": "ab".repeat(32), "device": "laptop",
+            "held_by": "cd".repeat(32), "held_by_device": "mac"
+        }]});
+        let notes = native_notes(&v);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("laptop") && notes[0].contains("198.18.3.7") && notes[0].contains("mac"), "{}", notes[0]);
+        assert!(!notes[0].contains('\n'));
+    }
+
+    #[test]
+    fn only_a_ready_kernel_endpoint_is_reached_by_system_sockets() {
+        let v = |s: L3Status| serde_json::to_value(s).unwrap();
+        assert!(system_sockets_reach(&v(L3Status::ready("kernel"))));
+        assert!(!system_sockets_reach(&v(L3Status::ready("userspace"))));
+        assert!(!system_sockets_reach(&v(L3Status::starting("kernel"))));
+        assert!(!system_sockets_reach(&no_daemon()));
+    }
 
     /// Windows reads the L3 state from the daemon's record, never over a
     /// control socket. A recorded v4Problem must reach `addr`/`status`.
@@ -273,13 +316,18 @@ mod tests {
         let notes = native_notes(&user);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("L3 userspace") && notes[0].contains("by name or IP") && notes[0].contains("tunlion up --install"), "{notes:?}");
-        // The command it names parses as typed (Linux's is the system service).
+        // Every command it names, on every platform, parses as typed.
         use clap::Parser;
-        for macos in [true, false] {
-            let note = userspace_note(macos);
-            let cmd = note.split("kernel mode: ").nth(1).unwrap().split("   (").next().unwrap();
-            let argv: Vec<&str> = cmd.split_whitespace().collect();
-            assert!(crate::Cli::try_parse_from(&argv).is_ok(), "{cmd}");
+        use filament_peerloop::mesh::OverlayPlatform;
+        for platform in [OverlayPlatform::Linux, OverlayPlatform::Macos, OverlayPlatform::Windows] {
+            let note = userspace_note(platform);
+            // The `tunlion ...` ones.
+            let cmds: Vec<&str> = note.split('`').skip(1).step_by(2).filter(|c| c.starts_with("tunlion ")).collect();
+            assert!(!cmds.is_empty(), "{platform:?}: {note}");
+            for cmd in cmds {
+                let argv: Vec<&str> = cmd.split_whitespace().collect();
+                assert!(crate::Cli::try_parse_from(&argv).is_ok(), "{platform:?}: {cmd}");
+            }
         }
         let v4_missing = serde_json::to_value(
             L3Status::ready("kernel").with_v4_problem(Some("IPv4 198.18.194.149 not installed on tunlion0: x".into())),
@@ -390,28 +438,47 @@ mod tests {
         );
     }
 
-    /// Doctor reports KERNEL or USERSPACE from the same decision function for
-    /// every platform and rights combination, and a refused overlay row still
-    /// prints that word with `refused: <reason>`.
+    /// Incident: a Linux daemon running as a system service with
+    /// AmbientCapabilities=cap_net_admin is in kernel mode, while the doctor
+    /// runs as the plain user without the capability. The row reports the
+    /// daemon's mode, not this process's rights.
     #[test]
-    fn doctor_overlay_row_reports_the_mode_decision() {
-        use filament_peerloop::l3::tun::{overlay_mode, KernelRights::*, OverlayPlatform::*, OverlayPreference::Auto};
+    fn doctor_overlay_row_reports_a_kernel_daemon_as_kernel_whatever_this_process_holds() {
         let kernel = serde_json::to_value(L3Status::ready("kernel")).unwrap();
-        for platform in [Linux, Macos, Windows, Android, Other] {
-            for rights in [Present, Missing, Unavailable] {
-                let expected = if overlay_mode(platform, rights, Auto) == L3Mode::Kernel { "KERNEL" } else { "USERSPACE" };
-                let (_, word, notes) = doctor_overlay_row(platform, rights, Auto, &kernel);
-                assert_eq!(word, expected, "{platform:?} {rights:?}");
-                if expected == "USERSPACE" {
-                    assert_eq!(notes.len(), 1);
-                    assert!(notes[0].contains("tunlion up --install"), "{notes:?}");
-                }
-            }
-        }
+        let (tone, word, notes) = doctor_overlay_row(&kernel);
+        assert_eq!(word, "KERNEL");
+        assert_eq!(tone, crate::ui::Tone::Ok);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The row's word is the daemon state's mode, and its notes are the ones
+    /// `status` and `addr` print for the same state; a refused or starting
+    /// overlay says why.
+    #[test]
+    fn doctor_overlay_row_reads_the_daemon_state() {
+        let user = serde_json::to_value(L3Status::ready("userspace")).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(&user);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "USERSPACE"));
+        assert_eq!(notes, native_notes(&user));
+        assert!(notes[0].contains("tunlion up --install"), "{notes:?}");
+
+        let v4 = serde_json::to_value(L3Status::ready("kernel").with_v4_problem(Some("no v4 on tunlion0".into()))).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(&v4);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "KERNEL"));
+        assert_eq!(notes, native_notes(&v4));
+
+        let starting = serde_json::to_value(L3Status::starting("kernel")).unwrap();
+        let (tone, word, notes) = doctor_overlay_row(&starting);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "KERNEL"));
+        assert!(notes[0].starts_with("starting: "), "{notes:?}");
+
         let refused = serde_json::to_value(L3Status::down("none", "the network helper refused: utun6 holds the address")).unwrap();
-        let (tone, word, notes) = doctor_overlay_row(Macos, Present, Auto, &refused);
-        assert_eq!(tone, crate::ui::Tone::Warn);
-        assert_eq!(word, "KERNEL", "the row still follows overlay_mode");
+        let (tone, word, notes) = doctor_overlay_row(&refused);
+        assert_eq!((tone, word), (crate::ui::Tone::Warn, "DOWN"));
         assert_eq!(notes, vec!["refused: the network helper refused: utun6 holds the address".to_string()]);
+
+        let (_, word, notes) = doctor_overlay_row(&no_daemon());
+        assert_eq!(word, "DOWN");
+        assert!(notes[0].contains("no running tunlion daemon"), "{notes:?}");
     }
 }

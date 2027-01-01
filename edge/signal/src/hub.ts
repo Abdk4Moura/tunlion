@@ -8,7 +8,7 @@
 // session tokens are global. Splitting by room or channel would need a
 // gateway in front of every socket fanning out to several objects, which is
 // both a new protocol surface and several billed requests per event. One
-// object is the faithful port; docs/cf-signaling.md has the numbers for when
+// object is the faithful port; docs/operations/cf-signaling.md has the numbers for when
 // it would need splitting (it is far past launch traffic).
 //
 // Layout of this file, top to bottom:

@@ -16,7 +16,7 @@
 
 use anyhow::Result;
 use filament_cap::ephemeral::{
-    enrollment_possession_msg, enroll_channel_fp, EnrollmentPayload, EnrollmentPrincipal,
+    enrollment_possession_msg, enroll_channel_fp, EnrollmentPayload,
     Invitation,
 };
 use filament_id::{now_secs, DeviceCert};
@@ -184,7 +184,7 @@ impl JoinState {
         enroll_possession_sig.copy_from_slice(enroll_signature.as_ref());
         let device_possession_sig = overlay.sign(&message).ok()?;
         let payload = EnrollmentPayload {
-            principal: EnrollmentPrincipal::Compact(claim.invitation.clone()),
+            invitation: claim.invitation.clone(),
             device_pub: claim.device_pub,
             enroll_possession_sig,
             device_possession_sig,

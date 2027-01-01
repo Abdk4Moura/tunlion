@@ -3,7 +3,7 @@
 #
 # WHAT THIS PROVES, and why a unit test cannot. Renewal is a conversation: the
 # joined device asks, a device holding the owner signing key decides, and the
-# answer has to survive a real link. `docs/design-pairing-ux.md` rule 2 makes
+# answer has to survive a real link. The pairing design's rule 2 makes
 # that conversation load-bearing twice over, because expiry is the only bound
 # this system has:
 #

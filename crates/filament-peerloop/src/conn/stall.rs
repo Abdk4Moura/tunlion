@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::{carries, writable};
 use super::direct::DirectReadyCheck;
 use super::{Conn, DirectAdoption, DirectAuth, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
 use crate::host::Tone;
@@ -401,45 +402,16 @@ impl Conn {
     // correction. Run from the main event loop's tick (no new concurrency: F8).
 
     /// Build the detector's transport observation without treating presence or
-    /// an idle sentinel as proof of liveness. Dead transports are excluded from
-    /// the activity sample, and the maximum idle age prevents a worker from
-    /// masking a stalled primary.
-    /// Whether a transport can never carry another byte: latched dead, or
-    /// reporting itself not alive. A WebRTC data channel answers both the same
-    /// way (its `is_dead` is the latch `is_alive` reads). Both are still asked
-    /// because a direct QUIC link disagrees for a moment: quinn has closed the
-    /// connection (`is_alive() == false`) before the reader latched `dead`, and
-    /// a link in that window is just as gone.
-    pub fn transport_severed(t: &dyn Transport) -> bool {
-        t.is_dead() || !t.is_alive()
-    }
-
-    pub fn stall_observation(
-        transport: Option<&dyn Transport>,
-        workers: &[Arc<dyn Transport>],
-    ) -> (bool, bool, u64) {
-        let mut transport_up = false;
-        let mut flowed = false;
-        let mut idle_ms: Option<u64> = None;
-
-        let mut observe = |t: &dyn Transport| {
-            if !t.is_alive() {
-                return;
-            }
-            transport_up = true;
-            if let Some(idle) = t.idle_ms_tracked() {
-                flowed = true;
-                idle_ms = Some(idle_ms.map_or(idle, |current| current.max(idle)));
-            }
-        };
-        if let Some(t) = transport {
-            observe(t);
+    /// an idle sentinel as proof of liveness. A dead transport is excluded from
+    /// the activity sample.
+    pub fn stall_observation(transport: Option<&dyn Transport>) -> (bool, bool, u64) {
+        match transport.filter(|t| writable(t)) {
+            None => (false, false, u64::MAX),
+            Some(t) => match t.idle_ms_tracked() {
+                Some(idle) => (true, true, idle),
+                None => (true, false, u64::MAX),
+            },
         }
-        for worker in workers {
-            observe(worker.as_ref());
-        }
-
-        (transport_up, flowed, idle_ms.unwrap_or(u64::MAX))
     }
 
     /// Per-tick check: if a transfer is in flight (`in_flight`) on a link whose
@@ -469,22 +441,15 @@ impl Conn {
         // byte yet) is judged by the generous grace and a FLOWING one by the tight
         // stall threshold. This makes "judge a still-establishing link by the 6 s
         // flowing threshold" - the high-RTT relay repair loop - unrepresentable.
-        // See docs/transfer-state-machine.md.
-        // Aggregate across primary + worker transports: during multi-stream
-        // transfers data rides the workers, so the primary can appear idle.
+        // See docs/design/transfer-state-machine.md.
         // Do not infer liveness from presence or idle sentinels.
         let link = self.links.get(pid);
         let transport = link.and_then(|l| l.transport.as_ref());
-        let workers: Vec<Arc<dyn Transport>> = link.map(|l| l.workers.clone()).unwrap_or_default();
-        let (transport_up, flowed, idle_ms) =
-            Self::stall_observation(transport.map(|t| t.as_ref()), &workers);
-        // A severed primary with no live worker beside it: the link
-        // had a transport and lost it. The send loop already routes a dead
+        let (transport_up, flowed, idle_ms) = Self::stall_observation(transport.map(|t| t.as_ref()));
+        // A severed transport: the link had a transport and lost it. The send loop already routes a dead
         // transport to the ladder (`transport_dead || link_alive`); without
         // this the classifier read it as an establishment and never got there.
-        let transport_dead = dead_is_stall
-            && transport.is_some_and(|t| Self::transport_severed(t.as_ref()))
-            && workers.iter().all(|w| Self::transport_severed(w.as_ref()));
+        let transport_dead = dead_is_stall && transport.is_some_and(|t| !carries(t));
         // The stall clock starts when THIS transfer did. A link's idle time
         // counts from when it opened (or last moved bytes), so a link that sat
         // idle before a transfer was offered on it read as stalled the moment
@@ -508,13 +473,8 @@ impl Conn {
         // a log file can wait on the filesystem's journal for tens of ms.
         #[cfg(debug_assertions)]
         self.log.debug(&format!(
-            "[STALL] pid={pid} in_flight={in_flight} transport_up={transport_up} flowed={flowed} idle_ms={idle_ms} workers={} cluster={:?}",
-            workers.len(),
-            transport
-                .map(|t| t.idle_ms())
-                .into_iter()
-                .chain(workers.iter().map(|w| w.idle_ms()))
-                .collect::<Vec<_>>()
+            "[STALL] pid={pid} in_flight={in_flight} transport_up={transport_up} flowed={flowed} idle_ms={idle_ms} transport_idle={:?}",
+            transport.map(|t| t.idle_ms())
         ));
         let obs = resilience::LiveObs {
             in_flight,
@@ -642,7 +602,7 @@ impl Conn {
         // the first ladder tick, collapsing a wasted stall cycle.
         let dead_on_entry = self
             .transport_of(pid)
-            .is_some_and(|t| Self::transport_severed(t.as_ref()));
+            .is_some_and(|t| !carries(&t));
         let st = self.resil.stall_repairs.entry(pid.to_string()).or_default();
         st.pending = true;
         if dead_on_entry && st.attempts == 0 {
@@ -787,8 +747,7 @@ impl Conn {
         // a channel that already latched dead (a write or flush the association
         // never acknowledged). That transport stays dead whatever ICE does, so
         // a dead WebRTC link is rebuilt the way a wedged direct one is.
-        let dead = l.transport.as_ref().is_some_and(|t| Self::transport_severed(t.as_ref()))
-            && l.workers.iter().all(|w| Self::transport_severed(w.as_ref()));
+        let dead = l.transport.as_ref().is_some_and(|t| !carries(t));
         if l.direct || dead {
             // Fresh QUIC dial of the known device. Pull the (name,secret) the
             // link was born with so the re-dial re-authenticates to the SAME pair
@@ -1185,6 +1144,7 @@ impl Conn {
         self.resil.iface_snapshot = snap;
         if changed {
             self.resil.net_changed_at = Some(Instant::now());
+            self.forget_build_pacing();
         }
         changed
     }
@@ -1257,7 +1217,14 @@ impl Conn {
             let building = self.builds.builds.contains_key(&pid);
             if !self.served_on_relay(&pid) || (!self.links.contains_key(&pid) && !building) {
                 self.resil.upgrade_probe.remove(&pid);
-                let _ = self.take_direct_pending(&pid);
+                // Only the prober's own probe goes with it. Any other pending
+                // is a dial of its own: the redial a retired link's Down
+                // verdict made earlier in this pass (`redial_for_verdict`),
+                // which taken here sent no offer and left the pair unlinked
+                // until the next warm-hold tick (relay-quic-gates R5).
+                if self.direct_pending.get(&pid).is_some_and(|p| p.probe) {
+                    let _ = self.take_direct_pending(&pid);
+                }
                 continue;
             }
             if !self.links.contains_key(&pid) {
@@ -1426,7 +1393,7 @@ impl Conn {
                 ));
                 self.log.debug(&format!(
                     "tunlion: UPGRADE-DISCARD peer={pid} beat_ok={beat_ok} idle_ms={idle} dead={}",
-                    standby.is_dead()
+                    !carries(&standby)
                 ));
                 self.take_direct_pending(pid);
                 self.mark_probe_failed(pid);
@@ -1492,11 +1459,11 @@ async fn release_retiring_when_quiet(
 ) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
-        while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t).await {
+        while Instant::now() < until && carries(&t) && Self::retiring_path_ridden(pid, &t).await {
             // allowance: time (a poll of session state; RELEASE_BOUND is the stated bound)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if !t.is_dead() {
+        if carries(&t) {
             let done = crate::handoff::message(crate::handoff::PATH_DONE);
             let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&done)).await;
         }
@@ -1505,7 +1472,7 @@ async fn release_retiring_when_quiet(
             peer_done.load(std::sync::atomic::Ordering::Relaxed)
                 && done_acked.load(std::sync::atomic::Ordering::Relaxed)
         };
-        while Instant::now() < until && !t.is_dead() && !both() {
+        while Instant::now() < until && carries(&t) && !both() {
             // allowance: time (a poll of the peer's word; RELEASE_BOUND is the stated bound)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1768,8 +1735,8 @@ pub(super) fn retire_replaced_path(
             auth,
             carried_identity,
         );
-        let tkey = match adopted {
-            DirectAdoption::Adopted { tkey, .. } => tkey,
+        match adopted {
+            DirectAdoption::Adopted { .. } => {}
             DirectAdoption::Duplicate | DirectAdoption::Rejected => {
                 if let (Some(ret), Some(l)) = (retiring, self.links.get_mut(pid)) {
                     l.transport = ret.transport;
@@ -1801,9 +1768,6 @@ pub(super) fn retire_replaced_path(
             if l.uid.is_none() {
                 l.uid = uid;
             }
-        }
-        if let Some(k) = tkey {
-            self.spawn_direct_workers(pid, &t, k);
         }
         if was_active {
             self.active = Some(pid.to_string());
@@ -1937,7 +1901,7 @@ pub(super) fn retire_replaced_path(
         let direct_t = link.transport.clone();
         let direct_dead = direct_t
             .as_ref()
-            .is_none_or(|t| t.is_dead() || !t.is_alive());
+            .is_none_or(|t| !carries(t));
         let verdict_down = matches!(
             self.link_liveness(pid),
             crate::link_manager::liveness::Liveness::Down
@@ -2045,7 +2009,6 @@ pub(super) fn retire_replaced_path(
         carried_identity: Option<CarriedIdentity>,
     ) -> DirectAdoption {
         let attempt = expected_attempt;
-        let tkey = auth.as_ref().and_then(DirectAuth::transport_key);
         let source = match self.check_direct_ready(pid, &t, attempt, auth.as_ref(), None) {
             DirectReadyCheck::Duplicate => return DirectAdoption::Duplicate,
             DirectReadyCheck::Reject => {
@@ -2076,11 +2039,9 @@ pub(super) fn retire_replaced_path(
                 name,
                 uid,
                 transport: Some(t),
-                workers: vec![],
                 generation,
                 source,
                 attempt: Some(attempt),
-                worker_sources: SimHashSet::default(),
                 attempts: 0,
                 trusted: upgrade_principal(&carried).0,
                 // The binding names the peer only when it is a pairing's
@@ -2150,7 +2111,7 @@ pub(super) fn retire_replaced_path(
         self.note_link_open(pid, "direct path adopted");
         self.flush_pending_source(source);
         self.discard_held(pid, "the direct path was adopted");
-        DirectAdoption::Adopted { attempt, tkey }
+        DirectAdoption::Adopted { attempt }
     }
 
     /// P5 (GAP-6): a relay->direct upgrade probe's direct standby CONNECTED. Stash
@@ -2373,7 +2334,7 @@ impl Conn {
     /// recorded as a chosen end, not a strike (#892 review: a restarted
     /// daemon sends no QUIC close, so our side reads a lost path).
     pub fn note_sid_departed(&mut self, pid: &str) {
-        if self.links.get(pid).is_some_and(|l| l.direct) {
+        if self.links.get(pid).is_some_and(|l| l.on_direct_path()) {
             self.resil.departed.insert(pid.to_string());
         }
     }
@@ -2386,10 +2347,13 @@ impl Conn {
         use crate::link_manager::{DirectEnd, classify_direct_end, note_direct_end};
         let departed = self.resil.departed.remove(pid);
         let Some(l) = self.links.get(pid) else { return };
-        // Only the path `start_direct_inner` chooses is remembered: a LAN
-        // link rides the local network, which an internet path's NAT says
-        // nothing about, and it is adopted by the LAN listener, not chosen.
-        if !l.direct || l.lan_binding.is_some() {
+        // Only a direct path `start_direct_inner` chose is remembered
+        // (`Link::on_direct_path`): a relayed QUIC link (`relay via ...`)
+        // rides a relay server, so its end says nothing about whether the
+        // direct path to the device holds; a LAN link rides the local
+        // network, which an internet path's NAT says nothing about, and it is
+        // adopted by the LAN listener, not chosen.
+        if !l.on_direct_path() || l.lan_binding.is_some() {
             return;
         }
         let Some(life) = l.transport.as_ref().and_then(|t| t.path_life()) else {

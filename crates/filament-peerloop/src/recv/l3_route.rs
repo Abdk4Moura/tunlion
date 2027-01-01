@@ -113,8 +113,7 @@ pub async fn derive(
 ) {
     for mv in plan(conn, bound, st) {
         let v6 = IpAddr::V6(filament_overlay::addr_from_pubkey(&mv.key));
-        let v4 = filament_overlay::addr_v4_from_pubkey(&mv.key);
-        mesh.route_host(&mv.pid, v6, Some(v4), mv.t.clone()).await;
+        mesh.route_host(&mv.pid, v6, mv.t.clone()).await;
         match &mv.from {
             Some(from) => log.say_folded(&format!("  L3 route to {} moved from link {from} to {}", mv.who, mv.pid)),
             None => log.debug(&format!("  L3 route to {} rides link {}", mv.who, mv.pid)),

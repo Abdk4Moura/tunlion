@@ -179,33 +179,42 @@ pub struct ExtendRequest {
     pub extend: String,
     /// Its capability that ends, in the CLI's names (`transfer`).
     pub capability: String,
+    /// The device's key (hex), as `requests --json` names it: how the tray
+    /// finds that end and its grants again, never by the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
-/// The `--for` window that moves `req`'s end an hour past where it is,
-/// from a fresh read; None when the press is too old or nothing of that
-/// device and capability ends soon any more. Pure.
-pub fn extend_window(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u64) -> Option<String> {
+/// The device key `grants extend` takes for `req`, from a fresh read: the
+/// end it names is still coming and the CLI can move it. None when the press
+/// is too old, it names no key (a device is never found by its name), or
+/// that end is gone or cannot move. Pure.
+pub fn extend_key(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u64) -> Option<String> {
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
         return None;
     }
-    let e = fresh?.ending_soon.iter().find(|e| e.name == req.extend && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability))))?;
-    let mins = e.ends.checked_sub(now)?.div_ceil(60);
-    Some(format!("{}m", mins + 60))
+    let key = req.key.as_deref()?;
+    let e = fresh?.ending_soon.iter().find(|e| {
+        e.key.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(key)) && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability)))
+    })?;
+    (e.ends > now && e.extends_to.is_some()).then(|| key.to_string())
 }
 
-/// What the CLI's reply means. `cli` is its exit code and what it printed
-/// (None: it did not finish in time).
-pub fn outcome(req: &AnswerRequest, cli: Option<(i32, String)>) -> AnswerResult {
+/// What the CLI's reply means: how its run ended ([`crate::run_cli_said`]).
+pub fn outcome(req: &AnswerRequest, cli: crate::Ran) -> AnswerResult {
+    use crate::DaemonReply;
     match cli {
-        Some((0, said)) if req.accept => {
+        DaemonReply::Answered(said) if req.accept => {
             // The CLI's own result line names the real end, also when the
             // device already held it longer and nothing changed.
             let said = result_line(&said);
             let text = if said.is_empty() { applied_line(&req.me, &req.peer, &req.capability, &req.pick) } else { said };
             req.result(Outcome::Applied, text)
         }
-        Some((0, _)) => req.result(Outcome::Declined, DECLINED_LINE.into()),
-        _ => req.result(Outcome::Unconfirmed, ux::unconfirmed_result(&req.peer, req.accept)),
+        DaemonReply::Answered(_) => req.result(Outcome::Declined, DECLINED_LINE.into()),
+        DaemonReply::Refused(_) => req.result(Outcome::Unconfirmed, ux::unconfirmed_result(&req.peer, req.accept)),
+        // No answer: unconfirmed, and why, never a guessed outcome.
+        DaemonReply::NoAnswer(n) => req.result(Outcome::Unconfirmed, ux::unconfirmed_because(&req.peer, req.accept, n)),
     }
 }
 
@@ -305,7 +314,7 @@ mod tests {
                     "asker_kind": "your_device", "capability": capability, "target": "build-server",
                     "target_is_here": false, "wants": wants, "asked_at": 900, "expires_at": 9000,
                     "note": null, "mine": false, "route": "primary", "holder_device": "dvps",
-                    "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": status,
+                    "holder_is_mine": true, "approve_with": "owner_proof", "proofs": ["owner_key_touchid"], "status": status,
                     "accept": null
                 }]
             }))
@@ -355,7 +364,7 @@ mod tests {
                     "capability": "shell", "target": "build-server", "target_is_here": false,
                     "wants": "1h", "asked_at": 900, "expires_at": 9000, "note": null,
                     "as_root": root, "mine": mine, "route": "primary",
-                    "holder_device": "dvps", "holder_is_mine": true, "proofs": ["owner_key_touchid"],
+                    "holder_device": "dvps", "holder_is_mine": true, "approve_with": "owner_proof", "proofs": ["owner_key_touchid"],
                     "status": "pending", "accept": null
                 }]
             }))
@@ -393,19 +402,29 @@ mod tests {
     fn extend_moves_only_an_end_still_coming_by_an_hour() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
             "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
-            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60}]
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "key": "bb22", "extends_to": 1000 + 85 * 60}]
         }))
         .unwrap();
-        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into() };
-        assert_eq!(extend_window(&r, Some(&fresh), 1000).as_deref(), Some("85m"));
+        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into(), key: Some("bb22".into()) };
+        assert_eq!(extend_key(&r, Some(&fresh), 1000).as_deref(), Some("bb22"));
         // An answer line is not an extend line, and the other way round.
         assert!(serde_json::from_str::<ExtendRequest>(&serde_json::to_string(&req(true, "1h")).unwrap()).is_err());
         assert!(serde_json::from_str::<AnswerRequest>(&serde_json::to_string(&r).unwrap()).is_err());
-        assert_eq!(extend_window(&ExtendRequest { capability: "shell".into(), ..r.clone() }, Some(&fresh), 1000), None, "not what ends");
-        assert_eq!(extend_window(&ExtendRequest { extend: "jane".into(), ..r.clone() }, Some(&fresh), 1000), None);
-        assert_eq!(extend_window(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
-        assert_eq!(extend_window(&r, None, 1000), None, "no read, nothing run");
-        assert_eq!(extend_window(&ExtendRequest { at: 3000, ..r }, Some(&fresh), 3000), None, "already ended");
+        assert_eq!(extend_key(&ExtendRequest { capability: "shell".into(), ..r.clone() }, Some(&fresh), 1000), None, "not what ends");
+        assert_eq!(extend_key(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
+        assert_eq!(extend_key(&r, None, 1000), None, "no read, nothing run");
+        assert_eq!(extend_key(&ExtendRequest { at: 3000, ..r.clone() }, Some(&fresh), 3000), None, "already ended");
+        // By the key alone: the same name with another key, or no key at all,
+        // is not it (a device is never found by its name).
+        assert_eq!(extend_key(&ExtendRequest { key: Some("aa11".into()), ..r.clone() }, Some(&fresh), 1000), None, "same name, another device");
+        assert_eq!(extend_key(&ExtendRequest { key: None, ..r.clone() }, Some(&fresh), 1000), None, "no key, no guess by name");
+        // An end the CLI cannot move is not extended.
+        let fixed: RequestsReport = serde_json::from_value(serde_json::json!({
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "key": "bb22"}]
+        }))
+        .unwrap();
+        assert_eq!(extend_key(&r, Some(&fixed), 1000), None);
     }
 
     fn req(accept: bool, pick: &str) -> AnswerRequest {
@@ -473,22 +492,25 @@ mod tests {
     fn the_line_says_what_happened() {
         // The CLI's words, also when nothing changed.
         let said = "warning: the daemon is older than this CLI\n\u{1b}[32m✓\u{1b}[0m phone can transfer until 2026-12-08 19:00. \u{1b}[2m(the length you picked)\u{1b}[0m\nnote: something else\n";
-        let r = outcome(&req(true, "7d"), Some((0, said.into())));
+        let ok = |s: &str| crate::DaemonReply::Answered(s.to_string());
+        let r = outcome(&req(true, "7d"), ok(said));
         assert_eq!((r.outcome, r.text.as_str()), (Outcome::Applied, "phone can transfer until 2026-12-08 19:00."));
-        let r = outcome(&req(true, "1h"), Some((0, "  phone already has transfer until 2026-12-30 10:00; nothing changed\n".into())));
+        let r = outcome(&req(true, "1h"), ok("  phone already has transfer until 2026-12-30 10:00; nothing changed\n"));
         assert_eq!(r.text, "phone already has transfer until 2026-12-30 10:00; nothing changed");
         // Silent success: what was picked.
-        assert_eq!(outcome(&req(true, "7d"), Some((0, String::new()))).text, "Applied on dvps. phone can use files for 7 days.");
-        assert_eq!(outcome(&req(true, "today"), Some((0, String::new()))).text, "Applied on dvps. phone can use files until midnight.");
-        assert_eq!(outcome(&req(false, "7d"), Some((0, String::new()))).text, DECLINED_LINE);
+        assert_eq!(outcome(&req(true, "7d"), ok("")).text, "Applied on dvps. phone can use files for 7 days.");
+        assert_eq!(outcome(&req(true, "today"), ok("")).text, "Applied on dvps. phone can use files until midnight.");
+        assert_eq!(outcome(&req(false, "7d"), ok("")).text, DECLINED_LINE);
         // A timeout or a failure after the command started never says
         // "Nothing changed".
-        for cli in [None, Some((1, "error".to_string()))] {
-            let r = outcome(&req(true, "7d"), cli);
-            assert_eq!(r.outcome, Outcome::Unconfirmed);
-            assert_eq!(r.text, "Couldn't confirm that phone's request was accepted. Check the Requests page.");
-        }
-        assert!(!outcome(&req(false, "7d"), None).text.contains("Nothing changed"));
+        let r = outcome(&req(true, "7d"), crate::DaemonReply::Refused(crate::Exited { code: 1, out: "error".into() }));
+        assert_eq!(r.outcome, Outcome::Unconfirmed);
+        assert_eq!(r.text, "Couldn't confirm that phone's request was accepted. Check the Requests page.");
+        // No answer says why, not a guessed outcome.
+        let r = outcome(&req(true, "7d"), crate::DaemonReply::NoAnswer(crate::NoAnswer::TimedOut));
+        assert_eq!(r.outcome, Outcome::Unconfirmed);
+        assert_eq!(r.text, "Couldn't confirm that phone's request was accepted: tunlion did not answer in time. Check the Requests page.");
+        assert!(!outcome(&req(false, "7d"), crate::DaemonReply::NoAnswer(crate::NoAnswer::TimedOut)).text.contains("Nothing changed"));
         assert_eq!(DECLINED_LINE, "Declined. Nothing was granted.");
     }
 }

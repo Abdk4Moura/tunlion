@@ -22,6 +22,7 @@
 //! `dg_relay` in its announce: an older peer discards the reserved sid silently,
 //! and a route that black-holes is worse than no route.
 
+use crate::link_manager::liveness::carries;
 use std::collections::HashMap;
 use filament_proto::link_liveness::Liveness;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -111,6 +112,12 @@ impl PumpLinks {
         map.remove(pid);
     }
 
+    /// Whether the pump that `insert` gave `token` is link `pid`'s current one.
+    fn current(&self, pid: &str, token: u64) -> bool {
+        let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(pid).is_some_and(|(t, _)| *t == token)
+    }
+
     /// Whether a live pump reads link `pid`'s datagrams from transport `t`.
     fn pumping(&self, pid: &str, t: &Arc<dyn Transport>) -> bool {
         let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -138,8 +145,9 @@ pub mod exit_route;
 mod health;
 mod names_svc;
 pub mod resolve1;
+pub mod v4_owner;
 pub use crate::access_store::mesh_label_of;
-pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
+pub use names_svc::{host_domains_now, nrpt_comment, nrpt_comment_is_ours, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
 pub mod too_big;
@@ -153,19 +161,17 @@ pub use crate::mesh::L3Mode;
 /// The pure mesh naming rules, re-exported for callers of this module.
 pub use crate::mesh::sanitize_host;
 
+pub use crate::mesh::route::{Exits, Served};
+
 /// Host facts the L3 data plane needs but does not own.
 ///
 /// The library supplies honest defaults so `L3::start(cidr, mtu, identity,
 /// mode)` works for an embedder with no config directory. A full daemon passes
-/// its own values through [`L3::start_with`]: the prefixes to advertise, the
-/// signaling addresses to carve out of an exit route, one terminal sink, and
+/// its own values through [`L3::start_with`]: the
+/// addresses to keep off an exit route, one terminal sink, and
 /// the PERSISTED announce-sequence counter (an in-process counter restarts at
 /// zero and locks a restarted peer out; the CLI supplies its file-backed one).
 pub struct L3Options {
-    /// Prefixes this node offers to carry, carried in its signed announce.
-    pub advertised_prefixes: Vec<String>,
-    /// Signaling-server addresses kept out of an accepted exit route.
-    pub signaling_addrs: Vec<IpAddr>,
     /// Where operator-facing and debug lines go. Silent by default.
     pub log: Arc<dyn LogSink>,
     /// Next announce sequence. Defaults to an in-process counter.
@@ -187,8 +193,6 @@ impl Default for L3Options {
     fn default() -> Self {
         let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
         Self {
-            advertised_prefixes: Vec::new(),
-            signaling_addrs: Vec::new(),
             log: Arc::new(NoLog),
             next_seq: Arc::new(move || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             access: Arc::new(HostAccess::default),
@@ -200,10 +204,7 @@ impl Default for L3Options {
 
 impl std::fmt::Debug for L3Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("L3Options")
-            .field("advertised_prefixes", &self.advertised_prefixes)
-            .field("signaling_addrs", &self.signaling_addrs)
-            .finish_non_exhaustive()
+        f.debug_struct("L3Options").finish_non_exhaustive()
     }
 }
 
@@ -522,6 +523,9 @@ pub struct L3 {
     /// carry both families; the pump just forwards each to the TUN, which demuxes by
     /// dest), aborted when the link is replaced/removed so it is never leaked (fix #2).
     readers: Mutex<HashMap<String, AbortHandle>>,
+    /// Pumps still reading a transport their link moved off, by pid
+    /// ([`pump_keeps_reading`]); each ends by itself, and with its link.
+    drains: Mutex<HashMap<String, Vec<AbortHandle>>>,
     /// pid -> every overlay IP that link installed (v6 always; v4 in dual-stack), so a
     /// link drop or re-key (keyed by pid in main.rs) can retract exactly those routes.
     by_pid: Mutex<HashMap<String, Vec<IpAddr>>>,
@@ -544,8 +548,12 @@ pub struct L3 {
     /// rather than re-read from the kernel so tunlion only ever deletes routes
     /// it created, and never a route the operator put there.
     kernel_subnets: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// The active exit-route install plan, or a plan awaiting successful teardown.
-    exit_route_state: Mutex<Option<ExitRouteState>>,
+    /// macOS: what the last split reconcile decided (the decision, never
+    /// what is installed: the helper answers that, `exit status`). One
+    /// reconcile at a time holds it.
+    split_decided: Mutex<Option<exit_route::SplitInstalled>>,
+    /// The last correction of the exit routes, as said (said once).
+    exit_corrected: std::sync::Mutex<Option<String>>,
     /// Highest announce sequence ACCEPTED from each peer identity, so a stale
     /// announce cannot roll an address back. Keyed by the announcing PUBKEY,
     /// not by pid: pid is a session artefact, and the signature binds the key.
@@ -564,10 +572,18 @@ pub struct L3 {
     netstack: Option<Arc<NetstackTun>>,
     /// Where this endpoint's lines go (silent for a library embedder).
     log: Arc<dyn LogSink>,
-    /// Prefixes carried in this node's signed announce (host-configured).
-    advertised: Vec<String>,
-    /// Signaling addresses carved out of an accepted default route.
-    signaling: Vec<IpAddr>,
+    /// What this node's signed announce carries about routing: the prefixes
+    /// it serves and its facts (`set_served`, from the daemon's serve
+    /// decision, `mesh::route::served_prefixes`).
+    served: std::sync::RwLock<Served>,
+    /// Every peer's prefixes as the route decision accepted them, before the
+    /// exit choice: what the route table is built from (`apply_granted`).
+    granted: Mutex<HashMap<String, (Arc<dyn Transport>, Vec<(IpAddr, u8)>)>>,
+    /// The `exit-node` setting, and the exits it leaves (`exits`).
+    exit_pref: std::sync::Mutex<crate::mesh::route::ExitPref>,
+    exits: std::sync::Mutex<Exits>,
+    /// Why the chosen exit node is not in use, as last said (said once).
+    exit_refusal: std::sync::Mutex<Option<String>>,
     /// Persisted next-sequence provider (host-configured).
     next_seq: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The names served (see `dns`), rebuilt by `refresh_names`.
@@ -584,54 +600,103 @@ pub struct L3 {
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     /// Upstream resolvers for forwarded VPN DNS queries.
     upstream_dns: Vec<IpAddr>,
+    /// When this device first verified each key: what decides who holds a
+    /// shared v4 overlay address ([`v4_owner`]).
+    v4_ledger: Arc<std::sync::Mutex<v4_owner::Ledger>>,
 }
 
-type ExitRoutePlan = Vec<Vec<String>>;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ExitRouteState {
-    /// This plan was applied successfully and is believed active.
-    Active(ExitRoutePlan),
-    /// Teardown failed (or rollback after a partial install failed). Retrying
-    /// teardown is required before another desired plan may be installed.
-    PendingTeardown(ExitRoutePlan),
+/// What `status` says is in use: the exit whose routes the system reports
+/// capturing traffic now (the helper's `exit status` on macOS, `ip` on
+/// Linux, the VPN interface's plan on Android), named by the decision it
+/// carries; never the choice alone, never a memory of an install. Pure.
+fn exit_in_use_now(captures: bool, exit: Option<&str>) -> Option<String> {
+    captures.then(|| exit.unwrap_or("an exit node").to_string())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ExitRouteChange {
-    Unchanged,
-    Installed,
-    Withdrawn,
+/// The physical interface's index (the one the system default route leaves
+/// by), macOS only. Blocking.
+fn physical_interface() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        tun::physical_interface_index()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
-/// Policy routing for exit nodes. Expressed in iproute2 terms, which are
-/// Linux's; elsewhere `supported()` is false and `run_plan` refuses rather than
-/// silently leaving traffic untunnelled.
+/// `ip`, for [`exit_route::policy_pass`]. Blocking: run on the blocking pool.
+struct IpPolicy;
+
+impl exit_route::PolicyHost for IpPolicy {
+    fn installed(&mut self) -> Result<exit_route::PolicyInstalled, String> {
+        let read = |args: &[&str]| -> Result<(bool, String, String), String> {
+            let out = command("ip").args(args).output().map_err(|e| format!("ip {}: {e}", args.join(" ")))?;
+            Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
+        };
+        let (ok, rules, err) = read(&["rule", "show"])?;
+        if !ok {
+            return Err(format!("ip rule show: {}", err.trim()));
+        }
+        let args = ["-4", "route", "show", "table", exit_route::EXIT_TABLE];
+        let (ok, table, err) = read(&args)?;
+        let table = exit_route::exit_table_listing(ok, &table, &err).map_err(|e| format!("ip {}: {e}", args.join(" ")))?;
+        Ok(exit_route::parse_policy(&rules, &table))
+    }
+
+    fn run(&mut self, plan: &[Vec<String>]) -> Result<(), String> {
+        policy_route::run_plan(plan)
+    }
+}
+
+/// The macOS network helper session, for [`exit_route::split_pass`]: the
+/// one owner of which exit routes are installed. Blocking: run on the
+/// blocking pool.
+struct HelperSplit;
+
+/// A helper refusal, typed: an older helper's refusal of the form is
+/// [`exit_route::HelperFault::Predates`] (`Refused::unknown_request`), never
+/// matched from its words.
+#[cfg(target_os = "macos")]
+fn helper_fault(e: anyhow::Error) -> exit_route::HelperFault {
+    if e.downcast_ref::<tun::helper::Refused>().is_some_and(|r| r.unknown_request()) {
+        exit_route::HelperFault::Predates
+    } else {
+        exit_route::HelperFault::Refused(format!("{e:#}"))
+    }
+}
+
+impl exit_route::SplitHost for HelperSplit {
+    fn request(&mut self, line: &str) -> Result<(), exit_route::HelperFault> {
+        #[cfg(target_os = "macos")]
+        {
+            tun::exit_request(line).map_err(helper_fault)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = line;
+            Err(exit_route::HelperFault::Refused("the network helper is macOS only".into()))
+        }
+    }
+
+    fn status(&mut self) -> Result<tun::helper::ExitStatus, exit_route::HelperFault> {
+        #[cfg(target_os = "macos")]
+        {
+            tun::exit_status().map_err(helper_fault)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(exit_route::HelperFault::Refused("the network helper is macOS only".into()))
+        }
+    }
+}
+
+/// Policy routing for exit nodes (`exit_route::Capture::PolicyTable`).
+/// Expressed in iproute2 terms, which are Linux's; elsewhere `run_plan`
+/// refuses rather than silently leaving traffic untunnelled.
 pub mod policy_route {
     use super::command;
-
-    pub fn supported() -> bool {
-        cfg!(target_os = "linux")
-    }
-
-    pub fn default_gateway() -> Option<String> {
-        #[cfg(target_os = "linux")]
-        {
-            let out = command("ip").args(["-4", "route", "show", "default"]).output().ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut fields = text.split_whitespace();
-            while let Some(f) = fields.next() {
-                if f == "via" {
-                    return fields.next().map(str::to_string);
-                }
-            }
-            None
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
 
     /// Run one `ip` plan. Every step is attempted even after one fails: a
     /// partly-applied plan whose CARVE-OUTS succeeded is safer than one
@@ -692,7 +757,7 @@ impl L3 {
         mode: L3Mode,
         opts: L3Options,
     ) -> Result<Arc<L3>> {
-        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache, upstream_dns } = opts;
+        let L3Options { log, next_seq, access, names_cache, upstream_dns } = opts;
         cidr.split('/')
             .next()
             .and_then(|a| a.parse::<IpAddr>().ok())
@@ -720,7 +785,19 @@ impl L3 {
             Ok((ns.clone() as Arc<dyn TunDevice>, Some(ns)))
         };
         let (tun, netstack): (Option<Arc<dyn TunDevice>>, Option<Arc<NetstackTun>>) = match mode {
-            L3Mode::Userspace => open_netstack().map(|(t, ns)| (Some(t), ns))?,
+            L3Mode::Userspace => {
+                // Windows: an elevated daemon in a folder the user can change
+                // is userspace by decision (`kernel_rights`); say why once.
+                #[cfg(windows)]
+                if let Some(why) = tun::l3_blocker() {
+                    log.say(&format!(
+                        "  {} no kernel TUN: {}",
+                        log.paint(Tone::Brand, "●"),
+                        diagnose_tun_failure(&why, false)
+                    ));
+                }
+                open_netstack().map(|(t, ns)| (Some(t), ns))?
+            }
             L3Mode::Kernel => match open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await {
                 Ok(t) => (Some(t), None),
                 Err(e) if kernel_open_failure_is_final(tun::device_from_helper()) => return Err(e),
@@ -752,6 +829,7 @@ impl L3 {
         let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
         let endpoint = Arc::new(Endpoint::new(tun));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
+        let v4_path = names_cache.as_deref().map(v4_ledger_path);
         let names_svc = Arc::new(names_svc::NameService::new(
             if userspace { None } else { Some(endpoint.name()) },
             access.clone(),
@@ -766,21 +844,42 @@ impl L3 {
             .map(|id| vec![IpAddr::V6(id.addr()), IpAddr::V4(id.addr_v4())])
             .unwrap_or_default();
         let gate = Arc::new(Gate::new(overlay.clone()));
-        gate.refresh(access(), gate::interface_addrs(), &overlay);
+        let me = identity.as_ref().map(|id| id.pubkey());
+        let v4_ledger = Arc::new(std::sync::Mutex::new(v4_owner::Ledger::default()));
+        {
+            let (ledger, read_access) = (v4_ledger.clone(), access.clone());
+            let read = tokio::task::spawn_blocking(move || {
+                *ledger.lock().unwrap_or_else(|e| e.into_inner()) = v4_owner::Ledger::load_blocking(v4_path);
+                let host = read_access();
+                let held = held_now_blocking(&ledger, me, &host);
+                (host, held)
+            })
+            .await;
+            let (host, held) = read.unwrap_or_else(|_| (access(), v4_owner::Held::default()));
+            gate.refresh(host, gate::interface_addrs(), &overlay);
+            apply_v4(held, &routes, &gate, &names_svc, log.as_ref()).await;
+        }
         let gate_refresher = {
             let gate = gate.clone();
             let access = access.clone();
             let overlay = overlay.clone();
+            let (ledger, routes, names_svc, log) = (v4_ledger.clone(), routes.clone(), names_svc.clone(), log.clone());
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(GATE_REFRESH).await;
                     let access = access.clone();
-                    let Ok((host, ifaces)) =
-                        tokio::task::spawn_blocking(move || (access(), gate::interface_addrs())).await
+                    let ledger = ledger.clone();
+                    let Ok((host, ifaces, held)) = tokio::task::spawn_blocking(move || {
+                        let host = access();
+                        let held = held_now_blocking(&ledger, me, &host);
+                        (host, gate::interface_addrs(), held)
+                    })
+                    .await
                     else {
                         continue;
                     };
                     gate.refresh(host, ifaces, &overlay);
+                    apply_v4(held, &routes, &gate, &names_svc, log.as_ref()).await;
                 }
             })
         };
@@ -795,19 +894,24 @@ impl L3 {
             health: health.clone(),
             routes: routes.clone(),
             readers: Mutex::new(HashMap::new()),
+            drains: Mutex::new(HashMap::new()),
             by_pid: Mutex::new(HashMap::new()),
             verdicts: Default::default(),
             too_big: Default::default(),
             pump_links: Default::default(),
             identity,
             kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            exit_route_state: Mutex::new(None),
+            split_decided: Mutex::new(None),
+            exit_corrected: std::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
             netstack,
             log,
-            advertised: advertised_prefixes,
-            signaling: signaling_addrs,
+            served: Default::default(),
+            granted: Mutex::new(HashMap::new()),
+            exit_pref: std::sync::Mutex::new(crate::mesh::route::ExitPref::Granted),
+            exits: Default::default(),
+            exit_refusal: std::sync::Mutex::new(None),
             next_seq,
             names_svc: names_svc.clone(),
             endpoint_alive,
@@ -815,6 +919,7 @@ impl L3 {
             _gate_refresher: Some(gate_refresher),
             access,
             upstream_dns,
+            v4_ledger,
         });
         let _ = names_svc.spawn_rebuilder();
         l3.start_reader().await;
@@ -969,8 +1074,33 @@ impl L3 {
             .as_ref()
             .map(|id| vec![IpAddr::V6(id.addr()), IpAddr::V4(id.addr_v4())])
             .unwrap_or_default();
-        if let Ok((host, ifaces)) = tokio::task::spawn_blocking(move || (access(), gate::interface_addrs())).await {
+        let (ledger, me) = (self.v4_ledger.clone(), self.identity.as_ref().map(|id| id.pubkey()));
+        if let Ok((host, ifaces, held)) = tokio::task::spawn_blocking(move || {
+            let host = access();
+            let held = held_now_blocking(&ledger, me, &host);
+            (host, gate::interface_addrs(), held)
+        })
+        .await
+        {
             self.gate.refresh(host, ifaces, &overlay);
+            apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
+        }
+    }
+
+    /// `verified` (when given) claims its v4 address from now on; who holds
+    /// each v4 overlay address now is handed to every consumer.
+    async fn settle_v4(&self, verified: Option<[u8; 32]>) {
+        let access = self.access.clone();
+        let (ledger, me) = (self.v4_ledger.clone(), self.identity.as_ref().map(|id| id.pubkey()));
+        if let Ok(held) = tokio::task::spawn_blocking(move || {
+            if let Some(k) = verified {
+                ledger.lock().unwrap_or_else(|e| e.into_inner()).saw_blocking(&k);
+            }
+            held_now_blocking(&ledger, me, &access())
+        })
+        .await
+        {
+            apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
         }
     }
 
@@ -1158,19 +1288,46 @@ impl L3 {
         // A counter that restarts at zero gets a restarted peer rejected forever
         // by the very check below; the default is honest about being in-process.
         let seq = (self.next_seq)();
-        // CARRY THE ADVERTISED PREFIXES. This used to call `announce`, which
-        // hardcodes `routes: Vec::new()`, so a router configured with
-        // advertise-routes set up its own forwarding, printed "carrying
-        // 10.66.0.0/24 for peers", and then told no one. The receiving half was
+        // CARRY THE SERVED PREFIXES. This used to call `announce`, which
+        // hardcodes `routes: Vec::new()`, so a router set up its own
+        // forwarding, printed "carrying 10.66.0.0/24 for peers", and then
+        // told no one. The receiving half was
         // complete and correct the whole time: it called verify_routes, found an
         // empty set, and installed nothing. Nothing logged an error at either
         // end, because neither end was wrong on its own.
-        let routes = self.advertised.clone();
-        if routes.is_empty() {
-            Some(id.announce(seq, cb))
-        } else {
-            Some(id.announce_with_routes(seq, cb, routes))
+        let served = self.served.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let a = if served.routes.is_empty() { id.announce(seq, cb) } else { id.announce_with_routes(seq, cb, served.routes) };
+        Some(id.with_facts(a, cb, served.facts))
+    }
+
+    /// What this node serves and says about itself, for its next announces.
+    /// True when it changed (the caller announces it again on every link).
+    pub fn set_served(&self, served: Served) -> bool {
+        let mut cur = self.served.write().unwrap_or_else(|e| e.into_inner());
+        if *cur == served {
+            return false;
         }
+        *cur = served;
+        true
+    }
+
+    /// The `exit-node` setting; applied to the route table now.
+    pub async fn set_exit_pref(&self, pref: crate::mesh::route::ExitPref) {
+        let changed = {
+            let mut cur = self.exit_pref.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *cur != pref;
+            *cur = pref;
+            changed
+        };
+        if changed {
+            self.apply_granted().await;
+        }
+    }
+
+    /// The routers whose exit route is installed for this device, and the
+    /// one in use ([`crate::mesh::route::exit_choice`]).
+    pub fn exits(&self) -> Exits {
+        self.exits.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Accept an announce's sequence number, or reject it as stale.
@@ -1223,7 +1380,7 @@ impl L3 {
         t: Arc<dyn Transport>,
     ) {
         self.attach_peer(pid, petname, peer_ip, peer_ip_v4, device_key, t.clone()).await;
-        self.route_host(pid, peer_ip, peer_ip_v4, t).await;
+        self.route_host(pid, peer_ip, t).await;
     }
 
     /// Attach a VERIFIED link of a peer to the overlay, without routing to it:
@@ -1231,9 +1388,10 @@ impl L3 {
     /// its overlay addresses are recorded under `pid` so a link drop can retract
     /// them, and `petname` is registered for MagicDNS. `peer_ip` is the v6 ULA
     /// (always); `peer_ip_v4` is the peer's v4 address in dual-stack mode (both
-    /// derive from the same verified key). Aborts any prior pump for this pid,
-    /// so a repair/supersede never leaks the old reader or its connection (fix
-    /// #2). Skips links that can't carry datagrams. Which link the host route
+    /// derive from the same verified key). A prior pump for this pid on the
+    /// same transport is aborted; one on a transport the link moved off keeps
+    /// reading it while it lives ([`pump_keeps_reading`]), and neither leaks
+    /// the old reader or its connection (fix #2). Skips links that can't carry datagrams. Which link the host route
     /// rides is [`L3::route_host`]'s, decided by `link_manager::route_link`.
     pub async fn attach_peer(
         &self,
@@ -1281,6 +1439,11 @@ impl L3 {
             }
             self.refresh_names().await;
         }
+        // The key is verified: it claims its v4 address from now on, and who
+        // holds that address is settled before the gate learns the peer.
+        if let Some(k) = device_key {
+            self.settle_v4(Some(k)).await;
+        }
         // The gate learns the peer before its first packet can arrive.
         self.gate.peer_up(pid, petname, ips.clone(), device_key);
         // ONE datagram->TUN pump per link (a peer's datagrams carry both families;
@@ -1292,6 +1455,9 @@ impl L3 {
         let pump_pid = pid.to_string();
         let pump_verdicts = self.verdicts.clone();
         let tun_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // One pump reads a transport: the same transport attached again
+        // replaces its pump, a different one leaves the old pump draining.
+        let same_transport = self.pump_links.pumping(pid, &t);
         let pump_token = self.pump_links.insert(pid, petname, t.clone(), tun_err.clone());
         let pumps = self.pump_links.clone();
         let handle = tokio::spawn(async move {
@@ -1320,9 +1486,17 @@ impl L3 {
                         Err(_) => break, // link closed
                     },
                     // Wake periodically so a zombie link (alive at QUIC but dead
-                    // for datagrams) is noticed even if read_datagram never errors.
+                    // for datagrams) is noticed even if read_datagram never errors,
+                    // and a replaced transport nobody holds is let go.
                     _ = tick.tick() => {
-                        if link_lost(&pump_verdicts, &pump_pid) { break; }
+                        let current = pumps.current(&pump_pid, pump_token);
+                        // Held by something besides this pump (the drain of a
+                        // replaced path, a route, the transport's own tasks).
+                        // The registry's clone counts only while current.
+                        let held_elsewhere = Arc::strong_count(&t_reader) > 1;
+                        if !pump_keeps_reading(current, link_lost(&pump_verdicts, &pump_pid), !carries(&t_reader), held_elsewhere) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1338,23 +1512,32 @@ impl L3 {
             // transport (aborting this finished pump). Retracting here would open a
             // routability gap that can reset a live session across a link repair.
         });
-        if let Some(old) = self.readers.lock().await.insert(pid.to_string(), handle.abort_handle()) {
-            old.abort(); // stop the superseded pump now
+        let old = self.readers.lock().await.insert(pid.to_string(), handle.abort_handle());
+        let mut drains = self.drains.lock().await;
+        let draining = drains.entry(pid.to_string()).or_default();
+        draining.retain(|h| !h.is_finished());
+        match old {
+            // The same transport: the new pump reads it.
+            Some(old) if same_transport => old.abort(),
+            // A transport the link moved off: read until it closes.
+            Some(old) => draining.push(old),
+            None => {}
+        }
+        if draining.is_empty() {
+            drains.remove(pid);
         }
     }
 
-    /// Point the peer's host routes (`peer_ip`, and `peer_ip_v4` in dual-stack)
-    /// at link `pid`'s transport. THE one place a host route is installed or
-    /// moved; the receive loop calls it only with `link_manager::route_link`'s
-    /// answer (guarded in `recv::l3_route`).
-    pub async fn route_host(&self, pid: &str, peer_ip: IpAddr, peer_ip_v4: Option<IpAddr>, t: Arc<dyn Transport>) {
+    /// Point the peer's host route (`peer_ip`, its v6 address) at link
+    /// `pid`'s transport. THE one place a host route is installed or moved;
+    /// the receive loop calls it only with `link_manager::route_link`'s
+    /// answer (guarded in `recv::l3_route`). Its v4 address follows the v6
+    /// route when, and only while, its key holds it ([`v4_owner`]).
+    pub async fn route_host(&self, pid: &str, peer_ip: IpAddr, t: Arc<dyn Transport>) {
         if !t.supports_datagrams() || peer_ip == IpAddr::V6(dns::RESPONDER_V6) {
             return;
         }
-        let mut map = self.routes.lock().await;
-        for ip in std::iter::once(peer_ip).chain(peer_ip_v4) {
-            map.insert_host(ip, t.clone(), pid);
-        }
+        self.routes.lock().await.insert_host(peer_ip, t, pid);
     }
 
     /// Install the subnet routes a peer is authorized to carry, replacing any it
@@ -1374,14 +1557,10 @@ impl L3 {
     }
 
     /// The underlay address of every transport currently carrying a DEFAULT
-    /// route, and whether any of them could not report one.
-    ///
-    /// `Transport::remote_addr` is `None` on a relay link, whose path is an ICE
-    /// candidate pair rather than a single UDP 5-tuple. Without an address there
-    /// is no carve-out, and without a carve-out the tunnel routes through
-    /// itself, so the caller must refuse rather than guess. The bool is that
-    /// signal, kept separate from an empty list because "no default routes" and
-    /// "a default route we cannot make safe" are opposite situations.
+    /// route, and whether any of them could not report one (a WebRTC link,
+    /// whose path is an ICE pair): what `exit_route::exit_plan` checks the
+    /// exit's reachability by on macOS. Tunlion's own sockets are kept off
+    /// the route by marking, not by these addresses.
     async fn default_route_underlay(&self) -> (Vec<IpAddr>, bool) {
         let mut addrs = Vec::new();
         let mut unknown = false;
@@ -1390,11 +1569,41 @@ impl L3 {
                 continue;
             }
             match t.remote_addr() {
-                Some(sa) => addrs.push(sa.ip()),
+                Some(sa) => addrs.push(sa.ip().to_canonical()),
                 None => unknown = true,
             }
         }
         (addrs, unknown)
+    }
+
+    /// Every attached peer's overlay address (v6) with the prefixes installed
+    /// through it, as the route table holds them now: what
+    /// [`exit_route::exit_defaults`] reads to say whether a peer may be the
+    /// exit node. Snapshots, so no lock is held across the two tables.
+    pub async fn installed_routes(&self) -> Vec<(IpAddr, Vec<(IpAddr, u8)>)> {
+        let by_pid = self.by_pid.lock().await.clone();
+        let table = self.routes.lock().await;
+        let mut out: Vec<(IpAddr, Vec<(IpAddr, u8)>)> = Vec::new();
+        for (pid, ips) in by_pid {
+            let Some(v6) = ips.iter().find(|i| i.is_ipv6()).copied() else { continue };
+            let prefixes: Vec<(IpAddr, u8)> = table
+                .subnets
+                .iter()
+                .filter(|(_, _, _, owner)| *owner == pid)
+                .map(|(n, l, _, _)| (*n, *l))
+                .collect();
+            match out.iter_mut().find(|(o, _)| *o == v6) {
+                Some((_, have)) => {
+                    for p in prefixes {
+                        if !have.contains(&p) {
+                            have.push(p);
+                        }
+                    }
+                }
+                None => out.push((v6, prefixes)),
+            }
+        }
+        out
     }
 
     pub async fn set_peer_subnets(
@@ -1420,8 +1629,52 @@ impl L3 {
             prefixes.push((net, len));
         }
         {
+            let mut granted = self.granted.lock().await;
+            if prefixes.is_empty() {
+                granted.remove(pid);
+                self.routes.lock().await.set_subnets(pid, t, &[]);
+            } else {
+                granted.insert(pid.to_string(), (t.clone(), prefixes));
+            }
+        }
+        self.apply_granted().await;
+    }
+
+    /// Build the route table's prefixes from every peer's accepted set: all
+    /// of each, except that default routes stay only for the one exit node in
+    /// use ([`crate::mesh::route::exit_choice`] over the routers whose exit
+    /// route was accepted). Without this the table's lookup would take
+    /// whichever equal-length default came last.
+    async fn apply_granted(&self) {
+        let granted = self.granted.lock().await.clone();
+        let names = self.names.lock().await.clone();
+        let name_of = |pid: &str| names.get(pid).map(|n| n.0.clone()).unwrap_or_else(|| pid.to_string());
+        let mut allowed: Vec<String> = granted
+            .iter()
+            .filter(|(_, (_, ps))| ps.iter().any(|(n, l)| exit_route::is_default_route(*n, *l)))
+            .map(|(pid, _)| name_of(pid))
+            .collect();
+        allowed.sort();
+        allowed.dedup();
+        let pref = self.exit_pref.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let chosen = crate::mesh::route::exit_choice(&pref, &allowed);
+        {
             let mut map = self.routes.lock().await;
-            map.set_subnets(pid, t, &prefixes);
+            for (pid, (t, ps)) in &granted {
+                let keep: Vec<(IpAddr, u8)> = ps
+                    .iter()
+                    .filter(|(n, l)| !exit_route::is_default_route(*n, *l) || chosen.as_deref() == Some(name_of(pid).as_str()))
+                    .copied()
+                    .collect();
+                map.set_subnets(pid, t, &keep);
+            }
+        }
+        {
+            // In use is not the choice: only the reconcile below, from what
+            // is installed, changes it.
+            let mut exits = self.exits.lock().unwrap_or_else(|e| e.into_inner());
+            exits.allowed = allowed;
+            exits.chosen = chosen;
         }
         self.sync_kernel_subnets().await;
     }
@@ -1491,78 +1744,126 @@ impl L3 {
         self.sync_kernel_subnets().await;
     }
 
-    /// Install or withdraw an accepted DEFAULT route, using policy routing so it
-    /// cannot capture the traffic that carries it. See `exit_route`.
-    async fn sync_exit_route(&self, defaults: &[(IpAddr, u8)]) {
-        // On Android the VPN interface's route set is the one decision: the
-        // app installs `0.0.0.0/0` and `::/0` from the core plan when an exit
-        // node is chosen, and its own sockets are disallowed from the VPN so
-        // the route cannot capture the link carrying it.
-        #[cfg(target_os = "android")]
-        {
-            let _ = defaults;
+    /// Say once why the chosen exit node is not in use (and nothing again
+    /// until the reason changes); `None` clears it.
+    fn note_exit_refusal(&self, why: Option<String>) {
+        let mut last = self.exit_refusal.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == why {
             return;
         }
-        if !policy_route::supported() {
-            if !defaults.is_empty() {
-                self.log.say(&format!(
-                    "  {} ignoring an exit route: policy routing is implemented for Linux only",
-                    self.log.paint(Tone::Warn, self.log.glyph_warn())
-                ));
+        if let Some(w) = &why {
+            self.log.say(&format!("  {} {w}", self.log.paint(Tone::Warn, self.log.glyph_warn())));
+        }
+        *last = why;
+    }
+
+    /// Say once what the exit reconcile corrected (nothing again until it
+    /// is something else).
+    fn note_exit_corrected(&self, what: Option<String>) {
+        let mut last = self.exit_corrected.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = &what {
+            if last.as_ref() != Some(w) {
+                self.log.say(&format!("  {} {w}; corrected", self.log.paint(Tone::Warn, self.log.glyph_warn())));
             }
-            return;
         }
-        let mut desired = None;
-        let mut excluded = 0;
-        if !defaults.is_empty() {
-            let (mut underlay, unknown) = self.default_route_underlay().await;
-            if unknown {
-                // A relay link cannot name its own endpoint, so there is no
-                // carve-out to make and installing anyway would route the tunnel
-                // through itself. Refuse loudly rather than disconnect.
-                self.log.say(&format!(
-                    "  {} not accepting an exit route over a relay link: its underlay address is unknown, so it cannot be excluded from the route it offers",
-                    self.log.paint(Tone::Warn, self.log.glyph_warn())
-                ));
-            } else {
-                // The signaling server must retain its ordinary path so a lost
-                // exit-node link can always be renegotiated and withdrawn.
-                underlay.extend(self.signaling.clone());
-                if underlay.is_empty() {
-                    self.log.say(&format!(
-                        "  {} not accepting an exit route: no underlay address to exclude",
-                        self.log.paint(Tone::Warn, self.log.glyph_warn())
-                    ));
-                } else {
-                    let gw = policy_route::default_gateway();
-                    desired = Some(exit_route::install_plan(ifname(), gw.as_deref(), &underlay));
-                    excluded = underlay.len();
+        *last = what;
+    }
+
+    /// Install, move or withdraw the exit node's routes as
+    /// [`exit_route::exit_plan`] decides, reading back every pass what the
+    /// system holds ([`exit_route::split_pass`] against the macOS helper,
+    /// [`exit_route::policy_pass`] against `ip`), correcting any difference in
+    /// that pass, and setting `Exits::in_use` from what it reports. Tunlion's
+    /// own sockets are kept off the route by marking them
+    /// (`filament_transport::underlay`), so the plan never lists their
+    /// addresses. See `exit_route`.
+    async fn sync_exit_route(&self, defaults: &[(IpAddr, u8)]) {
+        let capture = exit_route::Capture::here();
+        let chosen = self.exits().chosen;
+        // One pass at a time.
+        let mut decided = self.split_decided.lock().await;
+        let (exit_addrs, relay) = if defaults.is_empty() { (Vec::new(), false) } else { self.default_route_underlay().await };
+        // Where tunlion's own sockets go while an exit is on: Linux marks them
+        // (it must be able to), macOS binds them to the physical interface.
+        let wanted = !defaults.is_empty();
+        let (bypass_ready, physical) = match tokio::task::spawn_blocking(move || match capture {
+            exit_route::Capture::PolicyTable => (filament_transport::underlay::can_mark(), None),
+            exit_route::Capture::SplitDefault if wanted => physical_interface().map_or((false, None), |i| (true, Some(i))),
+            _ => (true, None),
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => (false, None),
+        };
+        let plan = exit_route::exit_plan(
+            capture,
+            &exit_route::ExitInputs { defaults, exit_underlay: (!relay).then_some(&exit_addrs[..]), bypass_ready },
+        );
+        let (desired, mut refusal) = match plan {
+            exit_route::ExitPlan::Idle => (None, None),
+            exit_route::ExitPlan::Refused(why) => (None, Some(why)),
+            exit_route::ExitPlan::Install(r) => (Some(r), None),
+        };
+        if let (Some(name), None, true) = (&chosen, &refusal, defaults.is_empty()) {
+            refusal = Some(format!("not using the exit node {name}: its link is not up; traffic keeps the ordinary path"));
+        }
+        let exit = chosen.clone();
+        let (captures, corrected, error) = match capture {
+            exit_route::Capture::SplitDefault => {
+                let want = desired.map(|routes| exit_route::SplitInstalled { exit: exit.clone().unwrap_or_default(), routes });
+                let taken = decided.take();
+                match tokio::task::spawn_blocking(move || {
+                    // Bound first: no split route stands before tunlion's own
+                    // sockets leave by the physical interface.
+                    if want.is_some() {
+                        filament_transport::underlay::set_physical_interface(physical);
+                    }
+                    let mut l = taken;
+                    let p = exit_route::split_pass(&mut HelperSplit, &mut l, want);
+                    if p.in_use.is_none() {
+                        filament_transport::underlay::set_physical_interface(None);
+                    }
+                    (l, p)
+                })
+                .await
+                {
+                    Ok((l, p)) => {
+                        *decided = l;
+                        (p.in_use.is_some(), p.corrected, p.error)
+                    }
+                    Err(e) => (false, None, Some(format!("exit route task: {e}"))),
                 }
             }
+            exit_route::Capture::PolicyTable => {
+                let dev = ifname().to_string();
+                match tokio::task::spawn_blocking(move || exit_route::policy_pass(&mut IpPolicy, &dev, desired.as_ref())).await {
+                    Ok(p) => (p.captures, None, p.error),
+                    Err(e) => (false, None, Some(format!("exit route task: {e}"))),
+                }
+            }
+            // The VPN interface carries the plan the app installs from.
+            exit_route::Capture::VpnInterface => (desired.is_some(), None, None),
+            exit_route::Capture::Unsupported => (false, None, None),
+        };
+        drop(decided);
+        let in_use = exit_in_use_now(captures, exit.as_deref());
+        let was = std::mem::replace(&mut self.exits.lock().unwrap_or_else(|e| e.into_inner()).in_use, in_use.clone());
+        self.note_exit_corrected(corrected);
+        if in_use.is_some() && was.is_none() {
+            self.log.say(&format!(
+                "  {} exit route active: internet traffic via {}",
+                self.log.paint(Tone::Ok, self.log.glyph_ok()),
+                in_use.as_deref().unwrap_or("the exit node"),
+            ));
+            if let Some(i) = filament_transport::underlay::physical_interface() {
+                let (live, bound) = filament_transport::underlay::registered();
+                self.log.debug(&format!("  exit: {bound} of {live} underlay socket(s) bound to interface {i}"));
+            }
+        } else if in_use.is_none() && was.is_some() {
+            self.log.say("  exit route withdrawn; traffic uses the ordinary path again");
         }
-
-        let mut state = self.exit_route_state.lock().await;
-        let result = reconcile_exit_route_state(
-            &mut state,
-            desired,
-            || policy_route::run_plan(&exit_route::teardown_plan()).map_err(|e| e.to_string()),
-            |plan| policy_route::run_plan(plan).map_err(|e| e.to_string()),
-        );
-        match result {
-            Ok(ExitRouteChange::Unchanged) => {}
-            Ok(ExitRouteChange::Withdrawn) => {
-                self.log.say("  exit route withdrawn; traffic uses the ordinary path again");
-            }
-            Ok(ExitRouteChange::Installed) => {
-                self.log.say(&format!(
-                    "  {} exit route active: all traffic via the mesh, except {excluded} excluded address(es)",
-                    self.log.paint(Tone::Ok, self.log.glyph_ok())
-                ));
-            }
-            Err(e) => {
-                self.log.debug(&format!("  could not reconcile the exit route: {e}"));
-            }
-        }
+        self.note_exit_refusal(error.map(|e| format!("not using the exit node: {e}")).or(refusal));
     }
 
     /// Make the KERNEL routing table match the prefixes we accepted.
@@ -1599,13 +1900,10 @@ impl L3 {
         // usually lost the path to the signaling server first, so it cannot even
         // be told to stop.
         //
-        // Accepting one safely needs the policy-routing plan in `exit_route`
-        // (separate table, rule, and carve-outs for the peer's own endpoint and
-        // the signaling server). The carve-out for the PEER needs its underlay
-        // address, and `net::Transport` does not expose one, so this refuses
-        // loudly instead of installing something that disconnects the machine.
-        // Advertising a default route already works; it is accepting one that
-        // waits on that accessor.
+        // So default routes never reach the subnet reconcile below: they go to
+        // `sync_exit_route`, which installs what `exit_route::exit_plan`
+        // decides (a policy table on Linux, split routes on macOS, each with
+        // the underlay kept on the ordinary path) or refuses.
         let (defaults, subnets): (Vec<_>, Vec<_>) = self
             .subnet_prefixes()
             .await
@@ -1683,6 +1981,9 @@ impl L3 {
         if let Some(r) = self.readers.lock().await.remove(pid) {
             r.abort();
         }
+        for r in self.drains.lock().await.remove(pid).unwrap_or_default() {
+            r.abort();
+        }
     }
 
     /// Retract every route a link (by pid) installed and abort its pump. NOT called
@@ -1691,6 +1992,9 @@ impl L3 {
     #[allow(dead_code)]
     pub async fn remove_by_pid(&self, pid: &str) {
         self.routes.lock().await.remove_subnets_by_pid(pid);
+        if self.granted.lock().await.remove(pid).is_some() {
+            self.apply_granted().await;
+        }
         if let Some(ips) = self.by_pid.lock().await.remove(pid) {
             let mut map = self.routes.lock().await;
             for ip in ips {
@@ -1699,6 +2003,9 @@ impl L3 {
         }
         self.pump_links.forget(pid);
         if let Some(r) = self.readers.lock().await.remove(pid) {
+            r.abort();
+        }
+        for r in self.drains.lock().await.remove(pid).unwrap_or_default() {
             r.abort();
         }
         self.gate.peer_gone(pid);
@@ -1760,6 +2067,15 @@ impl MeshTunnel for L3 {
     async fn refresh_names(&self) {
         L3::refresh_names(self).await
     }
+    fn set_served(&self, served: Served) -> bool {
+        L3::set_served(self, served)
+    }
+    async fn set_exit_pref(&self, pref: crate::mesh::route::ExitPref) {
+        L3::set_exit_pref(self, pref).await
+    }
+    fn exits(&self) -> Exits {
+        L3::exits(self)
+    }
     fn make_announce(&self, cb: &[u8]) -> Option<Announce> {
         L3::make_announce(self, cb)
     }
@@ -1798,8 +2114,8 @@ impl MeshTunnel for L3 {
     ) {
         L3::attach_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
     }
-    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>) {
-        L3::route_host(self, pid, v6, v4.map(IpAddr::V4), t).await
+    async fn route_host(&self, pid: &str, v6: IpAddr, t: Arc<dyn Transport>) {
+        L3::route_host(self, pid, v6, t).await
     }
     fn access_report(&self) -> serde_json::Value {
         let mut r = self.gate.report();
@@ -2072,16 +2388,27 @@ fn prefix_contains(net: IpAddr, len: u8, addr: IpAddr) -> bool {
     }
 }
 
-/// Overlay routing table: exact host routes, plus advertised subnet prefixes.
+/// THE decision whether a datagram pump keeps reading, at each look (a read
+/// error, the transport closing, ends any pump at once). Pure.
 ///
-/// SPLIT DELIBERATELY. Host routes keep their own `HashMap` and their exact-match
-/// fast path completely unchanged, because that path works and carries every
-/// transfer today. Prefixes are consulted ONLY on a host miss, so adding subnet
-/// routing cannot alter how an existing peer-to-peer packet is routed.
-///
-/// Precedence is host-before-prefix, then longest prefix. A host route is just a
-/// /32 or /128, so "most specific wins" is the single rule; keeping hosts separate
-/// is a performance and blast-radius choice, not a semantic one.
+/// The link's current pump reads until the link goes Down (`link_lost`). A
+/// pump whose link moved to another transport keeps reading the one it has
+/// while that transport is open and held by something besides the pump: the
+/// far end moves its route at its own verdict, not ours, and the replaced
+/// path stays open while it drains (`Conn::retire_replaced_path`, closed at
+/// the peer's `path-done` or RELEASE_BOUND). Aborted at the new transport's
+/// attach, everything the far end still sent on the old path was lost: a
+/// dropped ping at every upgrade from WebRTC or relay to direct QUIC. Held by
+/// nothing else, the transport is let go, so the pump never keeps a
+/// connection alive (fix #2, ab224a86e).
+pub(crate) fn pump_keeps_reading(current: bool, link_lost: bool, transport_dead: bool, held_elsewhere: bool) -> bool {
+    if current {
+        !link_lost
+    } else {
+        !transport_dead && held_elsewhere
+    }
+}
+
 /// Has the registry given the link up (Down)? The one question the datagram
 /// pump asks to end itself: a connected transport that delivers no datagrams
 /// is a zombie the verdict calls Down. A link no verdict was said of is not
@@ -2095,10 +2422,24 @@ fn link_lost(verdicts: &std::sync::Mutex<HashMap<String, Liveness>>, pid: &str) 
         .is_some_and(|v| !v.usable_for_continuity())
 }
 
+/// Overlay routing table: exact host routes, plus advertised subnet prefixes.
+///
+/// SPLIT DELIBERATELY. Host routes keep their own `HashMap` and their exact-match
+/// fast path completely unchanged, because that path works and carries every
+/// transfer today. Prefixes are consulted ONLY on a host miss, so adding subnet
+/// routing cannot alter how an existing peer-to-peer packet is routed.
+///
+/// Precedence is host-before-prefix, then longest prefix. A host route is just a
+/// /32 or /128, so "most specific wins" is the single rule; keeping hosts separate
+/// is a performance and blast-radius choice, not a semantic one.
 #[derive(Default)]
 struct RouteTable {
     /// overlay address -> (transport, the pid that installed it).
     hosts: HashMap<IpAddr, (Arc<dyn Transport>, String)>,
+    /// v4 overlay address -> the v6 address of the key that holds it
+    /// ([`v4_owner::Held::route_alias`]): a v4 address rides its holder's v6
+    /// route, and no other key's.
+    v4: HashMap<Ipv4Addr, Ipv6Addr>,
     /// (network, prefix_len, via). Small and read on every packet that misses the
     /// host map, so a linear longest-match scan is the right shape until a node
     /// carries enough prefixes for that to show up in a profile.
@@ -2113,9 +2454,25 @@ impl RouteTable {
         self.lookup_with_pid(dst).map(|(t, _)| t)
     }
 
+    /// The host route for `ip`: a held v4 overlay address is its holder's v6
+    /// route; an unheld one has none.
+    fn host(&self, ip: &IpAddr) -> Option<&(Arc<dyn Transport>, String)> {
+        match ip {
+            IpAddr::V4(a) if filament_overlay::prefix_contains_v4(a) => {
+                self.v4.get(a).and_then(|v6| self.hosts.get(&IpAddr::V6(*v6)))
+            }
+            _ => self.hosts.get(ip),
+        }
+    }
+
+    /// Who holds each v4 overlay address, as [`v4_owner::decide`] said.
+    fn set_v4(&mut self, alias: HashMap<Ipv4Addr, Ipv6Addr>) {
+        self.v4 = alias;
+    }
+
     /// The transport for `dst` and the pid of the peer it reaches.
     fn lookup_with_pid(&self, dst: IpAddr) -> Option<(Arc<dyn Transport>, String)> {
-        if let Some((t, pid)) = self.hosts.get(&dst) {
+        if let Some((t, pid)) = self.host(&dst) {
             return Some((t.clone(), pid.clone()));
         }
         self.subnets
@@ -2138,11 +2495,11 @@ impl RouteTable {
     }
 
     fn contains_host(&self, ip: &IpAddr) -> bool {
-        self.hosts.contains_key(ip)
+        self.host(ip).is_some()
     }
 
     fn pid_of_host(&self, ip: &IpAddr) -> Option<String> {
-        self.hosts.get(ip).map(|(_, pid)| pid.clone())
+        self.host(ip).map(|(_, pid)| pid.clone())
     }
 
     /// Test-only, and marked so rather than `allow(dead_code)`: an unused method
@@ -2174,6 +2531,89 @@ impl RouteTable {
 
     fn remove_subnets_by_pid(&mut self, pid: &str) {
         self.subnets.retain(|(_, _, _, owner)| owner != pid);
+    }
+}
+
+/// Where the v4 ledger lives: beside the names cache.
+pub fn v4_ledger_path(names_cache: &std::path::Path) -> std::path::PathBuf {
+    names_cache.with_file_name("v4-held.json")
+}
+
+/// Who holds each v4 overlay address, from the ledger and the store
+/// ([`v4_owner::decide`]), and the ledger's keys that claim nothing now (not
+/// admitted here). With no store, every ledger key claims as a non-owner
+/// device and none is dropped. Reads the store.
+fn held_from(ledger: &v4_owner::Ledger, me: Option<[u8; 32]>, host: &HostAccess) -> (v4_owner::Held, Vec<[u8; 32]>) {
+    let claims = match &host.store {
+        Some(store) => {
+            let (me_key, local, now) = (host.self_key.as_ref(), &host.local, host.now_utc);
+            let enrolled = crate::access_store::owner_enrolled_devices(store, me_key, local, now);
+            let admitted = |keys: &[[u8; 32]]| -> Vec<Option<v4_owner::Rank>> {
+                crate::access_store::admissions(store, me_key, local, keys, now).into_iter().map(v4_owner::rank_of).collect()
+            };
+            v4_owner::claims(me, ledger, &enrolled, &admitted)
+        }
+        None => v4_owner::claims(me, ledger, &[], &|keys| vec![Some(v4_owner::Rank::Outside); keys.len()]),
+    };
+    let gone = v4_owner::unclaimed(ledger, &claims);
+    (v4_owner::decide(&claims), gone)
+}
+
+/// [`held_from`] for the daemon: a key no longer admitted here leaves the
+/// ledger, so it neither keeps an address nor holds a ledger slot.
+fn held_now_blocking(
+    ledger: &std::sync::Mutex<v4_owner::Ledger>,
+    me: Option<[u8; 32]>,
+    host: &HostAccess,
+) -> v4_owner::Held {
+    let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let (held, gone) = held_from(&ledger, me, host);
+    // An empty store is one that could not be read (it fails closed): it
+    // says nothing about who is admitted, so nothing is forgotten on it.
+    if host.store.as_ref().is_some_and(|s| !s.is_empty()) {
+        ledger.forget_blocking(&gone);
+    }
+    held
+}
+
+/// Who holds each v4 overlay address as the daemon decides it, for a command
+/// that shows one (`tunlion addr`): the same ledger (read, never written) and
+/// the same decision.
+pub fn v4_held_blocking(names_cache: &std::path::Path, me: Option<[u8; 32]>, host: &HostAccess) -> v4_owner::Held {
+    let ledger = v4_owner::Ledger::load_blocking(Some(v4_ledger_path(names_cache)));
+    held_from(&ledger, me, host).0
+}
+
+/// Hand who holds each v4 overlay address to everything that reads one: the
+/// route table (a v4 address rides its holder's route), the gate (a v4
+/// source is accepted only from its holder) and the names (an `A` record only
+/// for an address one key claims). Says once each key that is withheld.
+async fn apply_v4(
+    held: v4_owner::Held,
+    routes: &Mutex<RouteTable>,
+    gate: &Gate,
+    names: &Arc<names_svc::NameService>,
+    log: &dyn LogSink,
+) {
+    routes.lock().await.set_v4(held.route_alias());
+    names.set_v4(held.clone());
+    let before = gate.set_v4(held.clone());
+    for (addr, key, holder) in held.withheld() {
+        if before.withheld().iter().any(|(a, k, _)| *a == addr && *k == key) {
+            continue;
+        }
+        let who = crate::mesh::l3_peer_name(None, &key);
+        let by = holder.map(|h| crate::mesh::l3_peer_name(None, &h));
+        log.say(&format!("  {}", v4_withheld_words(&who, &addr.to_string(), by.as_deref())));
+    }
+}
+
+/// The one sentence for a key whose v4 overlay address another key holds:
+/// the daemon's log line and the status/doctor note both say it. Pure.
+pub fn v4_withheld_words(who: &str, addr: &str, holder: Option<&str>) -> String {
+    match holder {
+        Some(h) => format!("{who} shares IPv4 {addr} with {h}, which keeps it; {who} is reached over IPv6 and by name"),
+        None => format!("{who} shares IPv4 {addr} with another device; neither uses it, both are reached over IPv6 and by name"),
     }
 }
 
@@ -2257,71 +2697,9 @@ where
     errors
 }
 
-/// Reconcile the active exit-route plan with the newly desired plan. Teardown is
-/// always completed before installing a changed plan. If teardown fails, retain
-/// the old plan as pending and retry it on the next reconciliation, even when
-/// that next reconciliation desires a different plan.
-fn reconcile_exit_route_state<T, I>(
-    state: &mut Option<ExitRouteState>,
-    desired: Option<ExitRoutePlan>,
-    mut teardown: T,
-    mut install: I,
-) -> Result<ExitRouteChange, String>
-where
-    T: FnMut() -> Result<(), String>,
-    I: FnMut(&ExitRoutePlan) -> Result<(), String>,
-{
-    if state.is_none() && desired.is_none() {
-        return Ok(ExitRouteChange::Unchanged);
-    }
-    if let (Some(ExitRouteState::Active(active)), Some(desired_plan)) =
-        (state.as_ref(), desired.as_ref())
-    {
-        if active == desired_plan {
-            return Ok(ExitRouteChange::Unchanged);
-        }
-    }
-
-    if let Some(previous) = state.take() {
-        let previous_plan = match previous {
-            ExitRouteState::Active(plan) | ExitRouteState::PendingTeardown(plan) => plan,
-        };
-        if let Err(error) = teardown() {
-            *state = Some(ExitRouteState::PendingTeardown(previous_plan));
-            return Err(format!("could not remove previous exit-route plan: {error}"));
-        }
-    }
-
-    let Some(desired_plan) = desired else {
-        return Ok(ExitRouteChange::Withdrawn);
-    };
-    match install(&desired_plan) {
-        Ok(()) => {
-            *state = Some(ExitRouteState::Active(desired_plan));
-            Ok(ExitRouteChange::Installed)
-        }
-        Err(install_error) => {
-            // Installation commands can fail partway through. Try the global
-            // teardown, and remember a pending cleanup if that too fails.
-            match teardown() {
-                Ok(()) => *state = None,
-                Err(teardown_error) => {
-                    *state = Some(ExitRouteState::PendingTeardown(desired_plan));
-                    return Err(format!(
-                        "install failed ({install_error}) and rollback failed ({teardown_error})"
-                    ));
-                }
-            }
-            Err(format!("install failed ({install_error}); rollback completed"))
-        }
-    }
-}
-
 #[cfg(test)]
 mod route_reconcile_tests {
-    use super::{
-        reconcile_exit_route_state, reconcile_installed_routes, ExitRouteChange, ExitRouteState,
-    };
+    use super::reconcile_installed_routes;
     use std::collections::HashSet;
 
     #[test]
@@ -2364,90 +2742,14 @@ mod route_reconcile_tests {
         assert!(!installed.contains("192.0.2.0/24"));
     }
 
+    /// `status` says in use exactly what the system reports capturing, named
+    /// by the decision; never the choice alone.
     #[test]
-    fn failed_exit_route_teardown_remains_pending_and_retries() {
-        let plan = vec![vec!["exit-plan-A".to_string()]];
-        let mut state = Some(ExitRouteState::Active(plan));
-        let mut teardown_calls = 0;
-
-        let result = reconcile_exit_route_state(
-            &mut state,
-            None,
-            || {
-                teardown_calls += 1;
-                Err("simulated teardown failure".to_string())
-            },
-            |_| panic!("no installation expected"),
-        );
-        assert!(result.is_err());
-        assert!(matches!(state.as_ref(), Some(ExitRouteState::PendingTeardown(_))));
-
-        let result = reconcile_exit_route_state(
-            &mut state,
-            None,
-            || {
-                teardown_calls += 1;
-                Ok(())
-            },
-            |_| panic!("no installation expected"),
-        );
-        assert_eq!(result, Ok(ExitRouteChange::Withdrawn));
-        assert_eq!(teardown_calls, 2);
-        assert!(state.is_none(), "successful retry clears the pending teardown");
-    }
-
-    #[test]
-    fn failed_exit_teardown_reconciles_changed_desired_plan_before_stabilizing() {
-        use std::cell::RefCell;
-
-        let plan_a = vec![vec!["exit-plan-A".to_string()]];
-        let plan_b = vec![vec!["exit-plan-B".to_string()]];
-        let mut state = Some(ExitRouteState::Active(plan_a.clone()));
-        let os_plan = RefCell::new(Some(plan_a.clone()));
-        let mut teardown_calls = 0;
-
-        let result = reconcile_exit_route_state(
-            &mut state,
-            Some(plan_b.clone()),
-            || {
-                teardown_calls += 1;
-                Err("simulated teardown failure".to_string())
-            },
-            |_| panic!("B must not install while A may still be active"),
-        );
-        assert!(result.is_err());
-        assert_eq!(*os_plan.borrow(), Some(plan_a.clone()));
-        assert_eq!(state, Some(ExitRouteState::PendingTeardown(plan_a)));
-
-        let result = reconcile_exit_route_state(
-            &mut state,
-            Some(plan_b.clone()),
-            || {
-                teardown_calls += 1;
-                *os_plan.borrow_mut() = None;
-                Ok(())
-            },
-            |plan| {
-                *os_plan.borrow_mut() = Some(plan.clone());
-                Ok(())
-            },
-        );
-        assert_eq!(result, Ok(ExitRouteChange::Installed));
-        assert_eq!(
-            *os_plan.borrow(),
-            Some(plan_b.clone()),
-            "stale A is removed before B is installed"
-        );
-        assert_eq!(state, Some(ExitRouteState::Active(plan_b.clone())));
-
-        let result = reconcile_exit_route_state(
-            &mut state,
-            Some(plan_b),
-            || panic!("stable plan must not teardown"),
-            |_| panic!("stable plan must not reinstall"),
-        );
-        assert_eq!(result, Ok(ExitRouteChange::Unchanged));
-        assert_eq!(teardown_calls, 2);
+    fn an_exit_is_in_use_only_while_its_routes_capture() {
+        use super::exit_in_use_now;
+        assert_eq!(exit_in_use_now(false, Some("dovm")), None);
+        assert_eq!(exit_in_use_now(true, Some("dovm")).as_deref(), Some("dovm"));
+        assert_eq!(exit_in_use_now(true, None).as_deref(), Some("an exit node"), "routes that stand are said even with none chosen");
     }
 }
 
@@ -2591,11 +2893,12 @@ mod tests {
              {WINTUN_NOT_ELEVATED}."
         );
         assert_eq!(classify_wintun_failure(&denied), Some(WintunFailure::NotElevated));
-        assert_eq!(WintunFailure::NotElevated.command(), Some("tunlion up --install"));
+        assert_eq!(WintunFailure::NotElevated.command(), None);
         let banner = diagnose_tun_failure(&denied, false);
         assert!(banner.contains("not elevated"), "{banner}");
-        assert!(banner.contains("tunlion up --install"), "{banner}");
-        assert!(banner.contains("Administrator"), "{banner}");
+        assert!(banner.contains(super::tun::kernel_overlay_how(super::tun::OverlayPlatform::Windows)), "{banner}");
+        // The fix is the overlay service, which `up --install` offers.
+        assert!(banner.contains("overlay service") && banner.contains("tunlion up --install"), "{banner}");
         assert!(banner.contains(&denied), "keep the original error: {banner}");
         assert!(!banner.contains("wintun.dll is missing"), "{banner}");
 
@@ -2870,19 +3173,24 @@ mod tests {
             health,
             routes: std::sync::Arc::new(tokio::sync::Mutex::new(RouteTable::default())),
             readers: tokio::sync::Mutex::new(HashMap::new()),
+            drains: tokio::sync::Mutex::new(HashMap::new()),
             by_pid: tokio::sync::Mutex::new(HashMap::new()),
             verdicts: Default::default(),
             too_big: Default::default(),
             pump_links: Default::default(),
             identity: None,
             kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
-            exit_route_state: tokio::sync::Mutex::new(None),
+            split_decided: tokio::sync::Mutex::new(None),
+            exit_corrected: std::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: tokio::sync::Mutex::new(HashMap::new()),
             netstack,
             log: std::sync::Arc::new(crate::host::NoLog),
-            advertised: Vec::new(),
-            signaling: Vec::new(),
+            served: Default::default(),
+            granted: tokio::sync::Mutex::new(HashMap::new()),
+            exit_pref: std::sync::Mutex::new(crate::mesh::route::ExitPref::Granted),
+            exits: Default::default(),
+            exit_refusal: std::sync::Mutex::new(None),
             next_seq: std::sync::Arc::new(|| 1),
             upstream_dns: Vec::new(),
             names_svc: std::sync::Arc::new(names_svc::NameService::new(
@@ -2895,6 +3203,7 @@ mod tests {
             gate: std::sync::Arc::new(super::gate::Gate::new(Vec::new())),
             _gate_refresher: None,
             access: std::sync::Arc::new(super::HostAccess::default),
+            v4_ledger: Default::default(),
         })
     }
 
@@ -3042,16 +3351,201 @@ mod tests {
         assert!(!l3.l3_live(), "a stopped pump means the endpoint is gone");
     }
 
+    /// The guard on "may this peer be the exit node". Exhaustive over the
+    /// owner rank behind the grant (0 none, 1 the owner key file, 2 and 3),
+    /// every subset the router advertises of {v4 default, v6 default, a
+    /// subnet}, and what happens next (the grant revoked, re-ranked, or the
+    /// advertisement withdrawn): the decision (`RouteBook` over
+    /// `mesh::route::decide_route`) is applied as the daemon applies it
+    /// (`set_peer_subnets`), and the exit routes read back from the table
+    /// ([`exit_route::exit_defaults`] of [`L3::installed_routes`]) are
+    /// exactly the advertised default routes granted at rank 2 or more, at
+    /// every step.
+    #[tokio::test]
+    async fn the_exit_node_is_exactly_the_one_its_installed_decision_allows() {
+        use crate::mesh::route::{RouteBasis, RouteBook};
+        let universe = ["0.0.0.0/0", "::/0", "10.9.0.0/16"];
+        let subsets: Vec<Vec<String>> = (0u32..8)
+            .map(|m| (0..3).filter(|i| m & (1 << i) != 0).map(|i| universe[i].to_string()).collect())
+            .collect();
+        let oracle = |advertised: &[String], rank: u8| -> Vec<String> {
+            ["0.0.0.0/0", "::/0"]
+                .into_iter()
+                .filter(|d| rank >= 2 && advertised.iter().any(|a| a == d))
+                .map(str::to_string)
+                .collect()
+        };
+        let v6: IpAddr = "fdf1:1af7:c30d::7".parse().unwrap();
+        let key = [7u8; 32];
+        let mut cases = 0;
+        for first_rank in 0u8..=3 {
+            for advertised in &subsets {
+                for second_rank in 0u8..=3 {
+                    for withdraw in [false, true] {
+                        let l3 = test_l3();
+                        let t: std::sync::Arc<dyn super::Transport> = std::sync::Arc::new(DgramTransport);
+                        l3.add_peer("pidX", "desk", v6, None, Some(key), t.clone()).await;
+                        let mut book: RouteBook<dyn super::Transport> = RouteBook::default();
+                        let exits = |installed: Vec<(IpAddr, Vec<(IpAddr, u8)>)>| -> Vec<String> {
+                            let through: Vec<(IpAddr, u8)> = installed
+                                .into_iter()
+                                .filter(|(o, _)| *o == v6)
+                                .flat_map(|(_, p)| p)
+                                .collect();
+                            super::exit_route::exit_defaults(&through)
+                        };
+                        let step = |book: &mut RouteBook<_>, revision: u64, rank: u8| {
+                            book.judge(
+                                RouteBasis { revision, connected: Vec::new(), epoch: 0 },
+                                |_| true,
+                                move |_, _| rank,
+                            )
+                        };
+                        book.claim("pidX", key, "desk", advertised.clone(), &t);
+                        for ch in step(&mut book, 1, first_rank) {
+                            if let Some(set) = &ch.install {
+                                l3.set_peer_subnets(&ch.pid, &ch.transport, set).await;
+                            }
+                        }
+                        assert_eq!(
+                            exits(l3.installed_routes().await),
+                            oracle(advertised, first_rank),
+                            "first: {advertised:?} at rank {first_rank}"
+                        );
+                        let now: Vec<String> = if withdraw { Vec::new() } else { advertised.clone() };
+                        book.claim("pidX", key, "desk", now.clone(), &t);
+                        for ch in step(&mut book, 2, second_rank) {
+                            if let Some(set) = &ch.install {
+                                l3.set_peer_subnets(&ch.pid, &ch.transport, set).await;
+                            }
+                        }
+                        assert_eq!(
+                            exits(l3.installed_routes().await),
+                            oracle(&now, second_rank),
+                            "then: {now:?} at rank {second_rank} (was {advertised:?} at rank {first_rank})"
+                        );
+                        l3.remove_by_pid("pidX").await;
+                        assert!(exits(l3.installed_routes().await).is_empty(), "a gone link is no exit node");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 8 * 4 * 2);
+    }
+
+    /// Two routers granted as exit nodes: the route table holds the default
+    /// routes of the one the exit choice names and no other, whichever
+    /// announce came last. Unset with two granted is none in use (never an
+    /// arbitrary one); `none` is none; naming one moves the defaults to it,
+    /// and its other prefixes stay either way.
+    #[tokio::test]
+    async fn the_table_holds_only_the_chosen_exit_nodes_default_routes() {
+        use crate::mesh::route::ExitPref;
+        let l3 = test_l3();
+        let t: std::sync::Arc<dyn super::Transport> = std::sync::Arc::new(DgramTransport);
+        let (a6, b6): (IpAddr, IpAddr) = ("fdf1:1af7:c30d::a".parse().unwrap(), "fdf1:1af7:c30d::b".parse().unwrap());
+        l3.add_peer("pidA", "studio", a6, None, Some([0xa; 32]), t.clone()).await;
+        l3.add_peer("pidB", "nas", b6, None, Some([0xb; 32]), t.clone()).await;
+        let exits_via = |installed: Vec<(IpAddr, Vec<(IpAddr, u8)>)>, who: IpAddr| -> Vec<String> {
+            super::exit_route::exit_defaults(&installed.into_iter().filter(|(o, _)| *o == who).flat_map(|(_, p)| p).collect::<Vec<_>>())
+        };
+        let full = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        l3.set_peer_subnets("pidA", &t, &full(&["0.0.0.0/0", "10.1.0.0/16"])).await;
+        assert_eq!(exits_via(l3.installed_routes().await, a6), vec!["0.0.0.0/0"], "one granted: in use");
+        assert_eq!(l3.exits().chosen.as_deref(), Some("studio"));
+        // The userspace overlay installs no kernel routes: chosen, and not
+        // in use (what `status` says as `inUse`).
+        assert_eq!(l3.exits().in_use, None, "chosen but not installed is not in use");
+        for order in [["pidB", "pidA"], ["pidA", "pidB"]] {
+            for pid in order {
+                let set = if pid == "pidA" { full(&["0.0.0.0/0", "10.1.0.0/16"]) } else { full(&["0.0.0.0/0", "::/0"]) };
+                l3.set_peer_subnets(pid, &t, &set).await;
+            }
+            let installed = l3.installed_routes().await;
+            assert!(exits_via(installed.clone(), a6).is_empty() && exits_via(installed.clone(), b6).is_empty(), "two granted, none named: none in use ({order:?})");
+            assert!(installed.iter().any(|(o, p)| *o == a6 && p.contains(&("10.1.0.0".parse().unwrap(), 16))), "the LAN route stays");
+            assert_eq!(l3.exits().allowed, vec!["nas".to_string(), "studio".to_string()]);
+            assert_eq!(l3.exits().chosen, None);
+        }
+        l3.set_exit_pref(ExitPref::Router("nas".into())).await;
+        let installed = l3.installed_routes().await;
+        assert_eq!(exits_via(installed.clone(), b6), vec!["0.0.0.0/0", "::/0"]);
+        assert!(exits_via(installed, a6).is_empty());
+        l3.set_exit_pref(ExitPref::Off).await;
+        let installed = l3.installed_routes().await;
+        assert!(exits_via(installed.clone(), a6).is_empty() && exits_via(installed, b6).is_empty(), "none is none");
+        l3.set_exit_pref(ExitPref::Granted).await;
+        l3.remove_by_pid("pidB").await;
+        assert_eq!(exits_via(l3.installed_routes().await, a6), vec!["0.0.0.0/0"], "back to one granted: in use");
+    }
+
+    /// A peer key and the two overlay addresses it derives.
+    fn keyed(seed: u64) -> ([u8; 32], IpAddr, IpAddr) {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&seed.to_le_bytes());
+        k[31] = 0x5a;
+        (k, IpAddr::V6(filament_overlay::addr_from_pubkey(&k)), IpAddr::V4(filament_overlay::addr_v4_from_pubkey(&k)))
+    }
+
+    /// Two keys whose v4 overlay addresses collide (a birthday search over
+    /// the 17-bit space: a few hundred keys).
+    fn colliding() -> (([u8; 32], IpAddr, IpAddr), ([u8; 32], IpAddr, IpAddr)) {
+        let mut seen: std::collections::HashMap<IpAddr, u64> = std::collections::HashMap::new();
+        for i in 0u64.. {
+            let (_, _, v4) = keyed(i);
+            if let Some(j) = seen.insert(v4, i) {
+                return (keyed(j), keyed(i));
+            }
+        }
+        unreachable!()
+    }
+
+    /// A key that derives another device's v4 address never takes it: the first verified key keeps the v4 route, the later
+    /// one is reached over v6 only, neither name answers `A`, and the later
+    /// key cannot send from the shared address.
+    #[tokio::test]
+    async fn a_later_key_on_a_held_v4_address_never_takes_its_route_or_name() {
+        let l3 = test_l3();
+        let ((one, v6a, v4), (two, v6b, v4b)) = colliding();
+        assert_eq!(v4, v4b);
+        let ta: Arc<dyn Transport> = Arc::new(DgramTransport);
+        let tb: Arc<dyn Transport> = Arc::new(DgramTransport);
+        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(one), ta.clone()).await;
+        assert_eq!(l3.routes.lock().await.pid_of_host(&v4).as_deref(), Some("pidA"));
+        assert_eq!(l3.addr_v4_of("mac").await, Some(match v4 { IpAddr::V4(a) => a, _ => unreachable!() }));
+        l3.add_peer("pidB", "laptop", v6b, Some(v4), Some(two), tb.clone()).await;
+        {
+            let map = l3.routes.lock().await;
+            let (t, pid) = map.lookup_with_pid(v4).expect("the holder keeps its v4 route");
+            assert_eq!(pid, "pidA");
+            assert!(Arc::ptr_eq(&t, &ta));
+            assert_eq!(map.pid_of_host(&v6b).as_deref(), Some("pidB"), "the later key keeps its v6 route");
+        }
+        assert_eq!(l3.addr_v4_of("mac").await, None, "a shared v4 address answers no A");
+        assert_eq!(l3.addr_v4_of("laptop").await, None);
+        assert_eq!(l3.addr_of("mac").await, Some(match v6a { IpAddr::V6(a) => a, _ => unreachable!() }));
+        let report = l3.gate.report();
+        let withheld = report["v4_withheld"].as_array().unwrap();
+        assert_eq!(withheld.len(), 1, "{report}");
+        assert_eq!(withheld[0]["key"], hex::encode(two));
+        assert_eq!(withheld[0]["held_by"], hex::encode(one));
+        // The same two keys seen in the other order: the one still holds.
+        let l3 = test_l3();
+        l3.add_peer("pidB", "laptop", v6b, Some(v4), Some(two), tb.clone()).await;
+        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(one), ta).await;
+        assert_eq!(l3.routes.lock().await.pid_of_host(&v4).as_deref(), Some("pidB"));
+    }
+
     #[tokio::test]
     async fn dual_stack_add_peer_routes_both_families_and_retracts() {
         use super::Transport;
         let l3 = test_l3();
-        let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
-        let v4: IpAddr = "198.18.5.6".parse().unwrap();
+        let (k, v6, v4) = keyed(1);
         let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
 
         // A verified dual-stack peer installs BOTH families, one pump for the link.
-        l3.add_peer("pidA", "alice", v6, Some(v4), None, t.clone()).await;
+        l3.add_peer("pidA", "alice", v6, Some(v4), Some(k), t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(map.contains_host(&v6), "v6 route installed");
@@ -3061,14 +3555,13 @@ mod tests {
 
         // Re-key: the same link now announces a different v6+v4; the old pair is
         // retracted and only the new pair remains, still one pump.
-        let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
-        let v4b: IpAddr = "198.18.9.9".parse().unwrap();
-        l3.add_peer("pidA", "alice", v6b, Some(v4b), None, t.clone()).await;
+        let (kb, v6b, v4b) = keyed(2);
+        l3.add_peer("pidA", "alice", v6b, Some(v4b), Some(kb), t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(!map.contains_host(&v6) && !map.contains_host(&v4), "stale pair retracted on re-key");
             assert!(map.contains_host(&v6b) && map.contains_host(&v4b), "new pair installed");
-            assert_eq!(map.len(), 2, "no leaked routes");
+            assert_eq!(map.len(), 1, "no leaked routes: one v6 host route, v4 rides it");
         }
         assert_eq!(l3.readers.lock().await.len(), 1, "still one pump after supersede");
 
@@ -3076,6 +3569,180 @@ mod tests {
         l3.remove_by_pid("pidA").await;
         assert!(l3.routes.lock().await.is_empty(), "all routes gone");
         assert!(l3.readers.lock().await.is_empty(), "pump aborted");
+    }
+
+    /// A datagram transport fed by a channel: what the far end sends on it is
+    /// read by whichever pump reads it; dropping the sender closes it.
+    struct ChanDgram {
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>>,
+        /// Told when the last holder lets the transport go.
+        let_go: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl ChanDgram {
+        fn pair() -> (Arc<dyn Transport>, tokio::sync::mpsc::UnboundedSender<bytes::Bytes>) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (Arc::new(ChanDgram { rx: tokio::sync::Mutex::new(rx), let_go: None }), tx)
+        }
+
+        /// [`ChanDgram::pair`], and a receiver that resolves the moment the
+        /// transport's last holder drops it.
+        fn watched() -> (
+            Arc<dyn Transport>,
+            tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (let_go, gone) = tokio::sync::oneshot::channel();
+            (Arc::new(ChanDgram { rx: tokio::sync::Mutex::new(rx), let_go: Some(let_go) }), tx, gone)
+        }
+    }
+    impl Drop for ChanDgram {
+        fn drop(&mut self) {
+            if let Some(let_go) = self.let_go.take() {
+                let _ = let_go.send(());
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl super::Transport for ChanDgram {
+        async fn send_control(&self, _m: &serde_json::Value) -> super::Result<()> {
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _p: &[u8]) -> super::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> super::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1200
+        }
+        fn supports_datagrams(&self) -> bool {
+            true
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn send_datagram(&self, _p: &[u8]) -> super::Result<()> {
+            Ok(())
+        }
+        async fn recv_datagram(&self) -> super::Result<bytes::Bytes> {
+            self.rx.lock().await.recv().await.ok_or_else(|| anyhow::anyhow!("link closed"))
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Datagrams read from link `pid`'s peer (device `key`), by the gate.
+    fn received_from(l3: &super::L3, key: &[u8; 32]) -> u64 {
+        l3.gate.report()["rx"][hex::encode(key)]["received"].as_u64().unwrap_or(0)
+    }
+
+    async fn until_received(l3: &super::L3, key: &[u8; 32], n: u64) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while received_from(l3, key) < n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A link that moves to a new transport (WebRTC or relay to direct QUIC,
+    /// on nearly every link) keeps reading the transport it left while that
+    /// transport lives. The far end moves its route to the new transport at its
+    /// own verdict, not at ours, and the replaced path stays open while it
+    /// drains (`Conn::retire_replaced_path`). The pump for the new transport
+    /// used to abort the old one at attach, so what the far end still sent on
+    /// the old path in that window was never read: a lost ping, a TCP stall.
+    #[tokio::test]
+    async fn datagrams_on_the_replaced_transport_reach_the_tun_while_it_lives() {
+        let l3 = test_l3();
+        let key = [7u8; 32];
+        let v6: IpAddr = "fdf1:1af7:c30d::93".parse().unwrap();
+        let (old, old_tx) = ChanDgram::pair();
+        let (new, new_tx) = ChanDgram::pair();
+        l3.attach_peer("pidU", "upgraded", v6, None, Some(key), old.clone()).await;
+        old_tx.send(bytes::Bytes::from_static(b"\x60one")).unwrap();
+        assert!(until_received(&l3, &key, 1).await, "fixture: the first pump never read");
+        // The link moves to the new transport; the far end has not moved yet.
+        l3.attach_peer("pidU", "upgraded", v6, None, Some(key), new.clone()).await;
+        assert!(l3.pumping("pidU", &new), "premise: the new transport is pumped");
+        old_tx.send(bytes::Bytes::from_static(b"\x60two")).unwrap();
+        assert!(
+            until_received(&l3, &key, 2).await,
+            "a datagram the far end sent on the replaced, still open transport was never read"
+        );
+        new_tx.send(bytes::Bytes::from_static(b"\x60three")).unwrap();
+        assert!(until_received(&l3, &key, 3).await, "the new transport is not read");
+        // The replaced transport closes: its pump ends and lets it go.
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        drop(old_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the replaced transport's pump outlived its transport");
+    }
+
+    /// A replaced transport nobody else holds is let go at the pump's next
+    /// look, open or not, within 5 s of its replacement: the draining pump is
+    /// never what keeps a connection alive (fix #2, ab224a86e). Re-attaching
+    /// the same transport keeps one pump on it. On the paused clock: the test
+    /// awaits the release itself, and reads when it came.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_transport_nobody_holds_is_let_go_by_its_pump() {
+        const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+        let l3 = test_l3();
+        let v6: IpAddr = "fdf1:1af7:c30d::94".parse().unwrap();
+        let (old, old_tx, let_go) = ChanDgram::watched();
+        let (new, _new_tx) = ChanDgram::pair();
+        l3.attach_peer("pidL", "left", v6, None, None, old.clone()).await;
+        l3.attach_peer("pidL", "left", v6, None, None, old.clone()).await;
+        assert!(l3.drains.lock().await.get("pidL").is_none_or(|d| d.is_empty()), "the same transport got a second pump");
+        l3.attach_peer("pidL", "left", v6, None, None, new.clone()).await;
+        let replaced = tokio::time::Instant::now();
+        drop(old);
+        // Still open (its sender lives), and only the pump holds it. A pump
+        // that kept it would look again and again: the wait ends at twice the
+        // bound, on the paused clock, as a failure rather than a hang.
+        let released = tokio::time::timeout(RELEASE_BOUND * 2, let_go).await;
+        assert!(
+            matches!(released, Ok(Ok(()))),
+            "the draining pump kept a transport nobody else holds"
+        );
+        let after = replaced.elapsed();
+        assert!(after <= RELEASE_BOUND, "the replaced transport was let go {after:?} after its replacement");
+        drop(old_tx);
+        // Forgetting the link ends every pump on it.
+        let (third, _t) = ChanDgram::pair();
+        l3.attach_peer("pidL", "left", v6, None, None, third).await;
+        l3.end_link_pump("pidL").await;
+        assert!(l3.readers.lock().await.get("pidL").is_none());
+        assert!(l3.drains.lock().await.get("pidL").is_none(), "end_link_pump left a draining pump");
+    }
+
+    /// Guard: when a pump stops reading is one decision
+    /// (`pump_keeps_reading`), asked by the pump; attaching a new transport
+    /// aborts only a pump on the same transport.
+    #[test]
+    fn a_pump_ends_by_one_decision_and_a_replaced_transport_drains() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("mod.rs"));
+        assert_eq!(src.matches("pump_keeps_reading(").count(), 2, "defined once and asked once");
+        assert!(src.contains("Some(old) if same_transport => old.abort()"), "attach aborts a different transport's pump");
+        assert!(!src.contains("old.abort(); // stop the superseded pump now"));
+        assert!(super::pump_keeps_reading(true, false, false, false));
+        assert!(!super::pump_keeps_reading(true, true, false, true), "a Down link's pump reads on");
+        assert!(super::pump_keeps_reading(false, true, false, true), "a draining pump ends at the new transport's verdict");
+        assert!(!super::pump_keeps_reading(false, false, true, true), "a dead replaced transport is read on");
+        assert!(!super::pump_keeps_reading(false, false, false, false), "a replaced transport nobody holds is kept alive");
     }
 
     /// A pump's link entry lives exactly as long as the link: when the pump
@@ -3126,13 +3793,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let l3 = test_l3();
-            let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
-            let v4: IpAddr = "198.18.5.6".parse().unwrap();
+            let (k, v6, v4) = keyed(1);
             let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidA", "alice", v6, Some(v4), None, t).await;
+            l3.add_peer("pidA", "alice", v6, Some(v4), Some(k), t).await;
             // addr_of returns v6; addr_v4_of returns v4
-            assert_eq!(l3.addr_of("alice").await, Some("fdf1:1af7:c30d::1".parse().unwrap()));
-            assert_eq!(l3.addr_v4_of("alice").await, Some("198.18.5.6".parse().unwrap()));
+            assert_eq!(l3.addr_of("alice").await.map(IpAddr::V6), Some(v6));
+            assert_eq!(l3.addr_v4_of("alice").await.map(IpAddr::V4), Some(v4));
             // v6-only peer: addr_v4_of returns None
             let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
             let t2: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
@@ -3145,13 +3811,12 @@ mod tests {
     #[tokio::test]
     async fn old_pid_cleanup_preserves_the_replacement_overlay_routes() {
         let l3 = test_l3();
-        let v6 = "fdf1:1af7:c30d::1".parse().unwrap();
-        let v4 = "198.18.5.6".parse().unwrap();
+        let (k, v6, v4) = keyed(1);
         let old: Arc<dyn Transport> = Arc::new(DgramTransport);
         let replacement: Arc<dyn Transport> = Arc::new(DgramTransport);
 
-        l3.add_peer("old", "peer", v6, Some(v4), None, old).await;
-        l3.add_peer("new", "peer", v6, Some(v4), None, replacement.clone()).await;
+        l3.add_peer("old", "peer", v6, Some(v4), Some(k), old).await;
+        l3.add_peer("new", "peer", v6, Some(v4), Some(k), replacement.clone()).await;
         l3.remove_by_pid("old").await;
 
         let table = l3.routes.lock().await;
@@ -3176,7 +3841,7 @@ mod tests {
                     started_worker.store(true, Ordering::Release);
                     std::thread::sleep(Duration::from_secs(5));
                 }
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(String::new()));
             }
         }));
 
@@ -3333,15 +3998,13 @@ mod tests {
         rt.block_on(async {
             let l3 = test_l3();
             // Two peers with the same petname "host1" but different addresses
-            let v6a: IpAddr = "fdf1:1af7:c30d::aa".parse().unwrap();
-            let v4a: IpAddr = "198.18.1.1".parse().unwrap();
-            let v6b: IpAddr = "fdf1:1af7:c30d::bb".parse().unwrap();
-            let v4b: IpAddr = "198.18.2.2".parse().unwrap();
+            let (ka, v6a, v4a) = keyed(1);
+            let (kb, v6b, v4b) = keyed(2);
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Both registered under same name, different pids
-            l3.add_peer("pidA", "host1", v6a, Some(v4a), None, ta).await;
-            l3.add_peer("pidB", "host1", v6b, Some(v4b), None, tb).await;
+            l3.add_peer("pidA", "host1", v6a, Some(v4a), Some(ka), ta).await;
+            l3.add_peer("pidB", "host1", v6b, Some(v4b), Some(kb), tb).await;
             // Both addresses are routable
             assert!(l3.has_route(v6a).await);
             assert!(l3.has_route(v6b).await);

@@ -236,7 +236,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
     let latches = DcLatches {
         dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         last_heard: Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
-        peer_keepalives: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        keepalive_heard: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let (l3_out_tx, _l3_out_rx) = mpsc::channel(1);
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
@@ -250,9 +250,9 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
         dead: latches.dead.clone(),
         last_activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_heard: latches.last_heard.clone(),
+        keepalive_heard: latches.keepalive_heard.clone(),
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         data_heard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        peer_keepalives: latches.peer_keepalives.clone(),
         answerer: false,
         write_gate: Arc::new(WriteGate::new(sealer)),
         l3_in: Mutex::new(l3_in_rx),
@@ -265,7 +265,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
 struct DcLatches {
     dead: Arc<std::sync::atomic::AtomicBool>,
     last_heard: Arc<std::sync::atomic::AtomicU64>,
-    peer_keepalives: Arc<std::sync::atomic::AtomicBool>,
+    keepalive_heard: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// REAL constructor regression: build an actual `webrtc-data` channel over
@@ -312,21 +312,26 @@ async fn a_latched_data_channel_is_dead_through_the_trait() {
     assert!(transport.send_control(&json!({ "type": "ping" })).await.is_err());
 }
 
-/// The half-open link, on the real transport: a CLI peer (it keepalives)
-/// reports how long it has been silent, a browser peer (no keepalive)
-/// reports nothing, and `sever` latches the channel dead through the trait.
+/// The half-open link, on the real transport. A peer's silence on the
+/// session channel counts only once it has spoken the keepalive on this link
+/// (a device's own, or a page's answer to ours): a page from before the
+/// answer (a cached tab, the CLI updated before the site) never has, and an
+/// idle web shell from it was cut after 20 s, again after every reconnect
+/// (review of merge/0910-roots, H1). Once latched, silence is reported;
+/// `sever` latches the channel dead through the trait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_silent_cli_peer_is_reported_and_severable() {
+async fn a_silent_peer_is_reported_and_severable() {
     use std::sync::atomic::Ordering::Relaxed;
     // `now_ms` counts from a process-wide monotonic epoch, so a test can
     // only make a peer older by moving `last_heard` back to that epoch.
     let (browser, _, b) = real_data_channel_transport().await;
     b.last_heard.store(0, Relaxed);
-    assert_eq!(browser.keepalive_silence_ms(), None, "a quiet browser peer was judged by its silence");
+    assert_eq!(browser.keepalive_silence_ms(), None, "a page that never answered a keepalive was judged by its silence");
     assert!(!browser.is_dead(), "silence alone latched a channel");
 
     let (cli, _, c) = real_data_channel_transport().await;
-    c.peer_keepalives.store(true, Relaxed);
+    assert_eq!(cli.keepalive_silence_ms(), None, "before its first keepalive");
+    c.keepalive_heard.store(true, Relaxed);
     let fresh = cli.keepalive_silence_ms().expect("a CLI peer reports its silence");
     assert!(!peer_silent(Some(fresh)), "a CLI peer heard just now reads silent: {fresh}ms");
     c.last_heard.store(0, Relaxed);
@@ -367,6 +372,23 @@ fn a_slow_association_with_a_live_peer_is_not_dead() {
     assert!(DC_ACK_CEILING > DC_WRITE_STALL && DC_ACK_CEILING > DC_PEER_SILENT);
 }
 
+/// A channel whose peer connection was marked closed drops every control and
+/// frame it reads, so what it reads is not the peer being heard: its silence
+/// grows and the link verdict gives the link up, instead of reading "heard"
+/// while every answer a session waits for is dropped.
+#[test]
+fn a_closed_peer_connection_hears_nothing() {
+    let closed = std::sync::atomic::AtomicBool::new(false);
+    assert!(heard_counts(&closed));
+    closed.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!heard_counts(&closed));
+    // The reader stamps `last_heard` only through this one question.
+    let src = tunlion_source_scan::source!("../net.rs");
+    let stamps = src.matches("last_heard.store(").count();
+    let gated = src.matches("if n > 0) && heard_counts(&closed)").count();
+    assert_eq!((stamps, gated), (1, 1), "a second place stamps the peer heard");
+}
+
 #[test]
 fn a_silent_keepalive_peer_is_half_open() {
     let bound = DC_PEER_SILENT.as_millis() as u64;
@@ -376,6 +398,7 @@ fn a_silent_keepalive_peer_is_half_open() {
     assert!(peer_silent(Some(bound)));
     assert!(peer_silent(Some(u64::MAX)));
     assert!(!peer_silent(None));
+    // What latches a peer's silence: its keepalive, or a page's answer.
     assert!(is_keepalive(&json!({ "type": "ping", "reason": "keepalive" })));
     assert!(!is_keepalive(&json!({ "type": "ping", "v": 1, "reason": "stall-probe" })));
     assert!(!is_keepalive(&json!({ "type": "state", "v": 1 })));
@@ -603,13 +626,11 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
         let b_kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
         let b_weak = Arc::downgrade(&b);
         let b_source = SourceId::next();
-        let b_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
         let b_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         b.on_data_channel(Box::new(move |dc| {
             let kex = b_kex.clone();
             let tx = b_tx.clone();
             let weak = b_weak.clone();
-            let signal = b_signal.clone();
             let closed = b_closed.clone();
             Box::pin(async move {
                 if dc.label() == dc_heartbeat::LABEL {
@@ -617,14 +638,13 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
                     assert!(lane.accept_incoming());
                     lane.wire(dc).await;
                 } else {
-                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, signal, weak, kex, None).await;
+                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, weak, kex, None).await;
                 }
             })
         }));
         let dc = a.create_data_channel("filament", None).await.unwrap();
-        let a_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
         wire_channel("b".into(), dc, a_tx.into(), Arc::new(std::sync::atomic::AtomicBool::new(false)), false,
-            SourceId::next(), a_signal, Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default())), None).await;
+            SourceId::next(), Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default())), None).await;
         let mut gather = a.gathering_complete_promise().await;
         a.set_local_description(a.create_offer(None).await.unwrap()).await.unwrap();
         gather.recv().await;
@@ -820,12 +840,6 @@ fn polite_role_rejects_non_ascii_uid() {
 fn polite_role_rejects_non_ascii_session_id() {
     assert!(polite_role("uid-a", "uid-b", "sid-😀", "sid-b").is_err());
     assert!(polite_role("uid-a", "uid-b", "sid-a", "sid-😀").is_err());
-}
-
-#[test]
-fn polite_role_legacy_rejects_non_ascii_session_id() {
-    assert!(polite_role_legacy("uid-a", None, "sid-😀", "sid-b", "test", false).is_err());
-    assert!(polite_role_legacy("uid-a", None, "sid-a", "sid-😀", "test", false).is_err());
 }
 
 /// Two ends of a real `webrtc-data` channel over an in-memory SCTP pair, the

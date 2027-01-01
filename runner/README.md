@@ -1,24 +1,22 @@
 # filament-native job runner
 
 A thin **compute-job orchestration layer** on top of tunlion's existing P2P
-transport (file channel). It offloads a *declared* compute job — e.g. an NVENC
-transcode or a headless render — to a remote filament-reachable box (an ephemeral
+transport (file channel). It offloads a *declared* compute job, e.g. an NVENC
+transcode or a headless render: to a remote filament-reachable box (an ephemeral
 Tesla T4 we cannot SSH into), runs it, pulls the artifacts back, and records a
 manifest.
 
 It deliberately replaces the ad-hoc "open a shell and run commands, copy files
 off" pattern with **"submit / await / fetch a named job"**: the host pushes a job
 *spec* plus a *fixed* box-side executor, then a box-side **watcher** runs that
-single executor — it never pipes arbitrary commands across a shell. This is the
-structural reframing argued in
-[`../docs/research/remote-accelerator-offload.md`](../docs/research/remote-accelerator-offload.md)
-(see §3 for the *why* and §4 for the contract).
+single executor: it never pipes arbitrary commands across a shell. This is the
+structural reframing of the earlier remote-accelerator offload research.
 
 > **Control plane: FILE-DRIVEN (default).** The v1 runner drove the box over a
 > long-lived interactive **PTY** (`ctl` channel); on the unstable Colab→dvps WAN
 > link that stream dropped every few seconds and the host hung forever in
-> `open_session()` (see [`../docs/runner/jobrunner-challenges.md`](../docs/runner/jobrunner-challenges.md)).
-> The runner now uses **only discrete file transfers** — which the diagnosis
+> `open_session()`.
+> The runner now uses **only discrete file transfers**: which the diagnosis
 > proved survive the drops (they retry/resume and the bytes land): the host
 > **pushes** the job spec + inputs, a box-side **`watcher.py`** runs the job and
 > **sends** the manifest + outputs back (manifest LAST = completion signal).
@@ -42,8 +40,8 @@ structural reframing argued in
 | `filament_runner.py` | host-side library. **`FileRunnerBox`** (DEFAULT): `submit` (`send --relay` job+inputs on din) / `await_results` (stand up a `up --dir --relay` sink on dout, poll for the manifest + verify each output's sha256) / `run()`. **`RunnerBox`** (DEPRECATED): the legacy PTY `submit`/`stream`/`fetch`. Stdlib only. |
 | `runner_cli.py` | host CLI to submit one job and fetch its artifacts (routes through `FileRunnerBox`; `--relay` default, `--no-relay` to opt out). |
 | `bringup_t4.sh` | **SSH-FREE** T4 bring-up: install ffmpeg(NVENC)/python3/(rclone), drop the static musl binary + `watcher.py`/`box_executor.py`, plant pairing secrets, start the **din acceptor + the watcher** (no PTY, no sshd), and tail their logs to keep the cell alive. |
-| `pair_host.sh` | host pairing helper: generates the secrets, plants host config, prints the env block to paste on the T4. (`ctl` is still planted but unused — din/dout are reused, so no re-pairing when moving off the PTY.) |
-| `run_local_test.sh` + `test_e2e.py` | the loopback acceptance test (boots an isolated topology — din acceptor + watcher — and runs a real job through the file-driven flow, `--no-relay`). |
+| `pair_host.sh` | host pairing helper: generates the secrets, plants host config, prints the env block to paste on the T4. (`ctl` is still planted but unused: din/dout are reused, so no re-pairing when moving off the PTY.) |
+| `run_local_test.sh` + `test_e2e.py` | the loopback acceptance test (boots an isolated topology, din acceptor + watcher, and runs a real job through the file-driven flow, `--no-relay`). |
 
 ---
 
@@ -65,11 +63,11 @@ A job is JSON:
 }
 ```
 
-- `inputs` — files pushed to the box (over the tunlion file channel) before the run.
-- `cmd` — argv executed **in the scratch dir** by the fixed executor (not by a shell the host pipes into).
-- `outputs` — declared artifacts; hashed (sha256), sized, and pulled back.
-- `timeout_s` — wall-clock kill (whole process group; enforced by a watchdog even for jobs that emit no output).
-- `rclone_dest` — **optional** durability target; no-op when unset or rclone absent.
+- `inputs`: files pushed to the box (over the tunlion file channel) before the run.
+- `cmd`: argv executed **in the scratch dir** by the fixed executor (not by a shell the host pipes into).
+- `outputs`: declared artifacts; hashed (sha256), sized, and pulled back.
+- `timeout_s`: wall-clock kill (whole process group; enforced by a watchdog even for jobs that emit no output).
+- `rclone_dest`: **optional** durability target; no-op when unset or rclone absent.
 
 The executor records a **manifest**:
 
@@ -89,7 +87,7 @@ The executor records a **manifest**:
 
 ---
 
-## API (file-driven — default)
+## API (file-driven: default)
 
 ```python
 from filament_runner import FileRunnerBox, Job
@@ -121,7 +119,7 @@ rb.run(job, "./in", "./out")
 There is **no PTY and no shell**. The host pushes a spec + inputs; a box-side
 `watcher.py` runs `box_executor.run_job(<scratch>)` (a fixed program that reads
 `cmd` from `job.json` and runs it) and sends the manifest + outputs back. That is
-the policy-clean property (§3): *submit a named job*, not *shell into a host* —
+the policy-clean property (§3): *submit a named job*, not *shell into a host*,
 now with no interactive stream to drop on a flaky link.
 
 ### CLI
@@ -155,7 +153,7 @@ drops (proven in the diagnosis). The box-side `dout` send runs under its own
 dout-only config dir so it never co-subscribes the din channel. Resends collide
 to `name.N` on each side; both ends normalise by basename. The box ships the
 manifest LAST and re-ships the result set a few times (background thread) so a
-send that lands in a host-side reconnect window is recovered — the host dedups by
+send that lands in a host-side reconnect window is recovered, the host dedups by
 `job_id`.
 
 The legacy three-channel **PTY** model (`ctl`=`up --shell`/`pty`) is **deprecated**
@@ -202,7 +200,7 @@ ships artifacts first (and re-ships to survive link drops).
 ### R2 durability (optional)
 
 Set `INSTALL_RCLONE=1` on the T4 and configure rclone creds (env / `rclone
-config` / `~/secret_keys` piped in — never on the command line). Then pass
+config` / `~/secret_keys` piped in, never on the command line). Then pass
 `rclone_dest="r2:bucket/path/"` in the job; the executor runs `rclone copy <out>
 <dest>` before the box dies. With no creds it stays a clean no-op.
 
@@ -215,7 +213,7 @@ runner/run_local_test.sh
 ```
 
 Boots a SEPARATE tunlion topology on this host (locally-built binary + isolated
-`TUNLION_CONFIG_DIR`s + a local signaling backend — never the live daemon or the
+`TUNLION_CONFIG_DIR`s + a local signaling backend: never the live daemon or the
 installed binary): a box **din acceptor + watcher**, paired over din/dout, and
 runs a **real** ffmpeg job through the file-driven `submit` → watcher → `await`
 flow. It asserts: the manifest comes back **over the file channel** with a
@@ -233,25 +231,25 @@ runner/sim/flaky_sim_test.sh        # FILJOB_KEEP=1 to keep the work dir + logs
 ```
 
 Reproduces the three failure modes that broke the runner over the real Colab→dvps
-WAN link and proves the resilience fixes recover from each — **all locally**. A
+WAN link and proves the resilience fixes recover from each, **all locally**. A
 stdlib TCP proxy (`runner/sim/flaky_proxy.py`) sits between every tunlion client
 and the local backend and severs the signaling link on command (plus a background
 randomised flapper); `flaky_e2e.py` drives a real job through it while inducing
 outages and asserts:
 
-- **(a) discovery race** — link DOWN at submit; the single-shot `send` fails, but
+- **(a) discovery race**: link DOWN at submit; the single-shot `send` fails, but
   **retry-until-peer** lands the push after the link heals.
-- **(b) truncation** — the link drops mid result-transfer; the host's **sha256
+- **(b) truncation**: the link drops mid result-transfer; the host's **sha256
   integrity gate** rejects the partial and keeps awaiting until a byte-correct copy
   lands (resume-to-completion). The host never accepts a truncated output.
-- **(c) lost manifest** — drops land in the manifest's arrival window; the box
+- **(c) lost manifest**: drops land in the manifest's arrival window; the box
   **re-ships until the host ACKs** (a tiny `ack-<job_id>` pushed back over din).
 
 The job still returns complete + byte-correct (sha256 == manifest). See
-`docs/runner/jobrunner-challenges.md` (Transport robustness pass) for the design.
+the transport resilience design (`docs/design/transport-resilience.md`).
 
 For a **deterministic** check of the same three guarantees in seconds (no transport,
-no WebRTC timing) — used as the regression gate:
+no WebRTC timing): used as the regression gate:
 
 ```bash
 runner/sim/test_resilience_unit.py
@@ -271,10 +269,10 @@ being enough or we want reproducibility, the identical `{id, inputs, cmd,
 outputs, timeout_s}` lifts onto a serverless-GPU backend without changing
 callers:
 
-- **Modal** — wrap the `cmd` in `@app.function(gpu="T4")`; inputs as args / from
+- **Modal**: wrap the `cmd` in `@app.function(gpu="T4")`; inputs as args / from
   R2; outputs returned or committed to a `modal.Volume`. ~$0.59/hr T4, scale to
   zero, reads as ML tooling.
-- **SkyPilot** — a `sky.yaml` with `file_mounts` for `inputs`, a `run:` block
+- **SkyPilot**: a `sky.yaml` with `file_mounts` for `inputs`, a `run:` block
   calling `cmd`, `--use-spot`, and an autostop hook that pushes artifacts to R2.
 
 The tunlion runner is the right tool for the *no-SSH gift box we have today*;

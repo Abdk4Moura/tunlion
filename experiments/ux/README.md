@@ -1,11 +1,11 @@
-# Tunlion CLI — visual UX test harness
+# Tunlion CLI: visual UX test harness
 
 > **New: the e2e TEST + live-record pipeline (`pipeline.sh`).** A flag-controlled,
 > async, GPU-aware pipeline that drives the **REAL built app** against **REAL
-> local tunlion peers** (no mock seams) — real PAKE pairing typed into the real
+> local tunlion peers** (no mock seams): real PAKE pairing typed into the real
 > pair box, real PTYs over the data channel, live Playwright video → mp4 reels. It
 > is a TEST first (nonzero exit on any failure). Entry point: `make e2e` (or
-> `./pipeline.sh --help`). See **[README.pipeline.md](README.pipeline.md)** for the
+> `./pipeline.sh --help`). See **the pipeline section below** for the
 > real-peer model, flags, quality tiers, async, and workflow integration. The
 > cli↔cli/cli↔web GIF harness below (`run.sh`) is the older recorder and still works.
 
@@ -33,25 +33,25 @@ The harness is **self-safe**: every `tunlion` call points at a throwaway
 UX_RECORD=1 ./run.sh     # verify AND record casts → GIFs, build the gallery
 SEQUENTIAL=1 ./run.sh    # one-at-a-time (debugging / the old behaviour)
 JOBS=3 ./run.sh          # cap concurrency (default 4)
-SPEED=fast ./run.sh      # render faster (SPEED knob — see below)
+SPEED=fast ./run.sh      # render faster (SPEED knob - see below)
 ```
 
 ### Parallelism
 
 `run.sh` runs scenarios **concurrently in isolated rigs**. Each scenario gets its
 own backend on its own **free port** (the runner skips 5000/5077/5180/5181/8061/
-8077/8095 — the user's daemon, the dev servers, the gallery server, and another
+8077/8095: the user's daemon, the dev servers, the gallery server, and another
 agent's rig), its own throwaway config root `/tmp/ux/<id>`, and its own scratch
 dir `.work/<id>`, so concurrent scenarios cannot interfere. A bounded job pool
 (`JOBS`, auto-capped at `nproc/2`, clamped 2–4) keeps load sane. Every backend
 the harness starts carries the marker `FIL_UX_RIG=1`; a per-scenario teardown
 kills **only that rig's own** backend + tracked children, and a single suite-wide
-marker sweep (matching `FIL_UX_RIG=1`) runs **once at the very end** — never while
+marker sweep (matching `FIL_UX_RIG=1`) runs **once at the very end**: never while
 sibling rigs are still live.
 
-The five **live cross-peer handshakes** — `03` (word-code CLI↔CLI), `06`
+The five **live cross-peer handshakes**:`03` (word-code CLI↔CLI), `06`
 (ssh-over-tunnel), `08` (CLI→browser WebRTC), `09` (browser→CLI WebRTC), `10`
-(CLI↔browser PAKE) — run as a sequential **solo tail** *after* the parallel batch
+(CLI↔browser PAKE): run as a sequential **solo tail** *after* the parallel batch
 drains, each on a quiet host: on a small box their ICE/data-channel/PAKE timing
 wedges if other heavy scenarios share the cores (documented contention below).
 `SOLO_IDS="03 06 08 09 10"` controls this set (shrink it on a bigger box). The
@@ -101,7 +101,7 @@ Open `gallery/index.html` to see every flow with its caption and PASS/FAIL badge
 | # | Flow | What it proves |
 |---|---|---|
 | 01 | cli↔cli | `add`: A mints a PAKE code (via `--word`), B claims it; each store lists the other, so the ceremony ran end-to-end (no key crosses the server) |
-| 02 | cli↔cli | real-paired `devices` list / rename / forget — **and** the regression guard: forgetting one device must not wipe another's granted `shell` cap |
+| 02 | cli↔cli | real-paired `devices` list / rename / forget: **and** the regression guard: forgetting one device must not wipe another's granted `shell` cap |
 | 03 | cli↔cli | `send --word` one-time code → `receive <full code>`; bytes sha256-verified end-to-end |
 | 04 | cli↔cli | `send --to` a known device: no code, auto-accepted, whole-file sha256 verified |
 | 05 | cli↔cli | always-on receiver `up` / `status` / `down`, with a paired send into it; bytes verified |
@@ -117,7 +117,7 @@ Open `gallery/index.html` to see every flow with its caption and PASS/FAIL badge
 Wall-clock per scenario (record + render), isolated local backends, on this
 **4-core** VM. The suite runs **parallel**: the six robust scenarios (local store
 ops + fast known-peer transfers) batch at `JOBS=2`; the five live cross-peer
-handshakes — 03/06/08/09/10 (single-host ICE / ssh / PAKE) — then run as a
+handshakes, 03/06/08/09/10 (single-host ICE / ssh / PAKE), then run as a
 sequential **solo tail** on a quiet host so their contention-sensitive timing
 doesn't wedge. Old fully-sequential best case was **~167 s** but flaky.
 
@@ -140,7 +140,7 @@ Parallel run (`JOBS=2` batch + sequential solo tail), 4-core VM (06 FAILS on the
 | | | | varies | parallel batch + sequential solo tail |
 
 The batch overlaps and finishes in ~25 s; the five live-handshake flows then run
-**one at a time** on a quiet host — that solo tail is the long pole and its total
+**one at a time** on a quiet host: that solo tail is the long pole and its total
 varies (~150–200 s) with how many scenarios need a retry attempt. This trades a
 little wall-clock for a **reliable, deterministic 10/10**: no contention-induced
 failures, no leftover-process starvation between runs. Raise `JOBS` / shrink
@@ -151,12 +151,12 @@ failures, no leftover-process starvation between runs. Raise `JOBS` / shrink
 >   procs accumulating and starving the single-host handshakes; with self-cleaning
 >   sshd + clean-slate isolated rigs it's ~10 s.
 > - Running >2 heavy scenarios at once (or any two recorder/WebRTC scenarios
->   together) saturates the cores and wedges single-host WebRTC/ssh/PAKE timing —
+>   together) saturates the cores and wedges single-host WebRTC/ssh/PAKE timing,
 >   *and* can starve an eventlet **backend boot**. Hence: `JOBS` auto-caps at
 >   `nproc/2`; the five live-handshake flows are a sequential solo tail;
 >   `backend_start` retries on a fresh port if a boot is starved; and a
 >   per-scenario `cleanup_all` only kills its **own** backend (a suite-wide marker
->   sweep runs once, at the very end — never while siblings are live).
+>   sweep runs once, at the very end: never while siblings are live).
 > - All `tunlion` invocations are `timeout -k 5`-boxed so a `receive`/`send` that
 >   ignores SIGTERM (rejoin-window linger) gets SIGKILLed and can't hang the suite.
 > - The decoupled scenarios' verdicts always come from their no-recorder verify
@@ -171,27 +171,27 @@ twice over (a no-recorder verify pass **and** a best-effort visual pass).
 
 ### Mitigation knobs
 
-- **Own local backend** on a free loopback port (per-scenario, base 8071+) — no
+- **Own local backend** on a free loopback port (per-scenario, base 8071+): no
   WAN/TURN latency; both peers on loopback share the same auto-room.
-- **Parallel isolated rigs** (default `JOBS=4`) — every scenario runs in its own
+- **Parallel isolated rigs** (default `JOBS=4`): every scenario runs in its own
   backend + config root + room, so the suite finishes near the slowest scenario
   (09's solo tail) rather than the sum. `SEQUENTIAL=1` falls back to one-at-a-time.
-- **Event waits, not blind sleeps** — scenarios now wait on deterministic signals
+- **Event waits, not blind sleeps**: scenarios now wait on deterministic signals
   (the `tunlion up —` ready banner, `receive`'s `● listening` line, the sender's
   `code <word>` line, the sshd port opening) via the `wait_for` / `wait_log`
   helpers in `rig/lib.sh`, instead of fixed `sleep 3/4`. Faster and less flaky.
-- **`TUNLION_REJOIN_SECS` low** (set to 2–3 in the scenarios) — a completed
+- **`TUNLION_REJOIN_SECS` low** (set to 2–3 in the scenarios): a completed
   `receive -y` otherwise lingers the full rejoin window after the sender drops.
 - **agg `--speed` / `--idle-time-limit`** and **ffmpeg `fps` + `scale` + palette**
-  + **gifsicle `--lossy`** — trim idle time and quantize so GIFs are a few MB,
+  + **gifsicle `--lossy`**: trim idle time and quantize so GIFs are a few MB,
   not tens of MB (08 went from ~13 MB, 09 from ~29 MB down to single-digit MB).
 - **mDNS-off chromium flags** (`--disable-features=WebRtcHideLocalIpsWithMdns
-  --force-fieldtrials=WebRTC-Mdns/Disabled/`) — required for single-host
+  --force-fieldtrials=WebRTC-Mdns/Disabled/`), required for single-host
   CLI↔browser ICE to complete at all (see blockers).
 
 ## Blocked / decoupled flows and their precise blockers
 
-### Scenario 09 (web → CLI) — decoupled verify + visual
+### Scenario 09 (web → CLI): decoupled verify + visual
 
 Single-host **browser → CLI** WebRTC is the most contention-sensitive flow in the
 suite. The transfer is GREEN standalone (sha256 matches, ~11 MB/s), but when a
@@ -220,15 +220,15 @@ single-host test accommodation.)
 
 Two single-host CLI↔CLI flows wedge under asciinema recorder load even though
 both are GREEN standalone:
-- **03** — the anonymous `send --word` ↔ `receive` path opens ICE between two fresh
+- **03**: the anonymous `send --word` ↔ `receive` path opens ICE between two fresh
   ephemeral peers; the first `connecting…` attempt can wedge.
-- **06** — the `ssh`-over-tunnel handshake can wedge after the data channel is up.
+- **06**: the `ssh`-over-tunnel handshake can wedge after the data channel is up.
 
 Both are **decoupled** the same way as 09: a no-recorder **verify pass** gives the
 authoritative verdict, and a short time-boxed (`timeout -k 5 22`) **best-effort
-cast** provides the GIF. (`--to`/`up` known-device transfers — 04/05 — don't show
+cast** provides the GIF. (`--to`/`up` known-device transfers, 04/05, don't show
 this.) Scenario 06 also now tears down its own throwaway `sshd` so stale daemons
-don't accumulate and starve later runs — that accumulation, not the product, was
+don't accumulate and starve later runs: that accumulation, not the product, was
 behind a 549 s outlier (see timings).
 
 ## Product UX findings (punch-list)
@@ -239,7 +239,7 @@ These are real product behaviors the harness surfaced (not harness bugs):
    file under the sender's `--name`). The harness still hash-verifies bytes
    regardless of filename so a future rename regression can't fake a pass.
 2. **`receive -y` lingers** the full rejoin window after a completed transfer when
-   the sender disconnects first — no prompt-exit on success. Slows demos; needs a
+   the sender disconnects first: no prompt-exit on success. Slows demos; needs a
    low `TUNLION_REJOIN_SECS` or an outer `timeout`.
 3. **`tunlion devices` does not surface granted capabilities.** You can't see
    which devices hold `shell` without reading `devices.json` by hand.
@@ -271,3 +271,118 @@ casts/             recorded asciicasts
 gallery/           the GIFs + index.html + results.json (the deliverable)
 .work/             logs, payloads, raw webm, timings.txt (scratch)
 ```
+
+## Tunlion e2e TEST + live-record pipeline (`pipeline.sh`)
+
+A flag-controlled, async, GPU-aware pipeline that **tests** the tunlion UX by
+driving the **REAL built app** against **REAL local tunlion peers**: and, when
+recording, captures each flow live to an mp4 reel. It is a TEST first: it exits
+**nonzero** if any selected case fails.
+
+### The core principle: no mocks
+
+There is **no `?preview=` mock seam** in the e2e path. Every case stands up
+genuine peers and drives the genuine UI:
+
+- **Real peers.** The locally-built binary `cli/target/release/tunlion` (built
+  on demand if missing), each with its own isolated `TUNLION_CONFIG_DIR` under
+  `/tmp/ux-pipeline`, all signaling through a **local backend** we start on a free
+  port. The CLI *is* a real peer (`tunlion up`, `tunlion up --shell`).
+- **Real pairing.** A CLI peer mints a PAKE code (`tunlion pair`); Playwright
+  **types it into the real pair box** ("pair with code" → `ENTER CODE` → `pair`),
+  the actual human gesture. Each case then asserts genuine DOM / `localStorage`
+  state (e.g. the device landing in `filament-known-devices`, a live `ready` link,
+  real PTY output rendered in xterm).
+- `?preview=` stays ONLY for the pure-visual component reels (style switcher,
+  annotator, mobile keys): never the e2e seam.
+
+### Run it
+
+```bash
+experiments/ux/pipeline.sh --help          # all flags
+make -C experiments/ux e2e                 # full suite (or: make ux-e2e from repo root)
+experiments/ux/pipeline.sh --suite web     # just the web e2e cases
+experiments/ux/pipeline.sh --only pair-device,web-shell --sync
+```
+
+#### Flags
+
+| flag | meaning |
+|------|---------|
+| `--record` / `--no-record` | record a live Playwright reel per web case (default: record) |
+| `--only <csv>` / `--skip <csv>` | select / deselect case ids |
+| `--suite cli\|web\|runner\|all` | which family (default: all) |
+| `--speed <x>` | gesture/playback speed hint |
+| `--parallel <n>` | max concurrent web cases (default 1: single-host ICE is contention-sensitive) |
+| `--quality auto\|high\|min` | encode tier (default auto) |
+| `--gpu-node <name>` | OPT-IN: offload the final encode to a tunlion GPU node (guarded) |
+| `--async` / `--sync` | background the heavy encode/gallery (default) / wait |
+| `--out <dir>` | reel output dir (default `gallery/`) |
+| `--update-gallery` / `--no-update-gallery` | rebuild `index.html` + `reels.html` |
+
+#### Cases
+
+- **web** (real app + real peers, real PAKE pairing):
+  `pair-device`, `web-shell`, `device-sheet-mobile`, `device-sheet-desktop`,
+  `sessions-dock`, `cmd-k`, `pwa-update`.
+- **cli**: `cli-01 … cli-07`, `cli-11`: the existing `scenarios.sh` cli↔cli
+  flows, forced onto the **locally-built** binary so the CLI peers are the same
+  code under test as the web flows.
+- **runner**: `runner-local`: the file-driven job runner over the **loopback**
+  topology (`runner/run_local_test.sh`); isolated built binary + local backend.
+  It never touches the live T4 or the live single-flight batch.
+
+### Async
+
+Recording/encoding is **async by default**: a case's heavy webm→mp4 transcode is
+kicked into the **background** so the test loop doesn't block. Background jobs are
+tracked (`.pipe/bg/<tag>.pid`) and **joined before the gallery is rebuilt**, so
+reels always land before `index.html`/`reels.html` are written and no processes
+leak. `--sync` runs the encode inline.
+
+### GPU-aware quality tiers (`--quality auto`)
+
+`lib/quality.sh` always transcodes the recorded VP8/webm (the cached chromium is
+the open-source build with no H.264) to a real **H.264 mp4**, choosing a tier:
+
+- **GPU present** (local `nvidia-smi` + `h264_nvenc` in ffmpeg) → **high** tier:
+  high res/bitrate via **NVENC**. NVENC uses the **CPU-decode** path (full-cuda
+  decode is broken on our T4): only the encode is on the GPU.
+- **`--gpu-node <name>`** (opt-in) → offload the final encode to a tunlion GPU
+  node by **submitting an NVENC ffmpeg job** to the box via `runner/runner_cli.py`
+  (the worked example from the runner docs) and fetching `out.mp4`. **Guarded**:
+  it refuses unless you provide the box config (`FILJOB_HOST_CFG`,
+  `FILJOB_HOST_DOUT_CFG`) AND the live-batch lock (`FILJOB_BATCH_LOCK`, default
+  `/tmp/filament-runner-batch.lock`) is **absent**; it uses a short
+  `--submit-deadline` so a busy box fails fast and falls back to CPU. It never
+  contends with the live single-flight batch.
+- **No GPU** → **min** tier: a functional CPU `libx264` encode (modest res/fps).
+- `--quality high|min` force a tier.
+
+Every produced mp4 is validated with **ffprobe** (H.264 stream, nonzero
+duration) before it's accepted as a reel.
+
+### What's robust vs environmental
+
+- `pair-device`, `cli-*`, `runner-local`, and the GPU/async machinery work fully.
+- `web-shell` / `sessions-dock` / `cmd-k` drive a **live browser↔`up --shell`
+  WebRTC data channel** for a real PTY. That single-host browser↔CLI path is
+  ICE/data-channel-timing-sensitive (the harness documents the same constraint for
+  scenario 09); the drivers wait for a real `ready` link and retry, and pass when
+  the channel stabilizes. On real cross-host hardware they are unconditional.
+
+### After a change
+
+Run `make -C experiments/ux e2e` (or `experiments/ux/pipeline.sh`). A nonzero exit
+means a real flow regressed. Reels for the changed flows are refreshed in
+`gallery/` and surfaced in `gallery/reels.html`.
+
+#### Optional pre-push / CI hook (documented, not installed)
+
+```bash
+# .git/hooks/pre-push (opt in by copying this in)
+#!/usr/bin/env bash
+exec experiments/ux/pipeline.sh --suite web --no-record --quality min || {
+  echo "e2e regressed - push blocked"; exit 1; }
+```
+A CI job would do the same on a runner with a GPU and `--quality high`.

@@ -11,6 +11,7 @@
     {
      "name": "dvps",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "direct",
      "caps": [],
@@ -30,6 +31,7 @@
     {
      "name": "media-pc",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "lan",
      "caps": [
@@ -51,6 +53,7 @@
     {
      "name": "nas",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "relay",
      "caps": [
@@ -72,6 +75,7 @@
     {
      "name": "old-laptop",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": false,
      "route": null,
      "caps": [],
@@ -91,6 +95,7 @@
     {
      "name": "studio",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "direct",
      "caps": [
@@ -113,6 +118,7 @@
     {
      "name": "jane",
      "tier": "PAIRED",
+     "details": [{"label": "Joined", "value": "Paired with a code"}],
      "online": true,
      "route": "direct",
      "caps": [],
@@ -131,7 +137,9 @@
     },
     {
      "name": "sam",
+     "key": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
      "tier": "PAIRED",
+     "details": [{"label": "Joined", "value": "Paired with a code"}],
      "online": true,
      "route": "relay",
      "caps": [
@@ -164,6 +172,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "device_key",
     "as_root": false,
     "asked_at": 1796394840,
     "asker_device": "studio",
@@ -193,6 +202,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "device_key",
     "as_root": false,
     "asked_at": 1796394780,
     "asker_device": "jane",
@@ -222,6 +232,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "owner_proof",
     "as_root": false,
     "asked_at": 1796394360,
     "asker_device": "dvps",
@@ -253,6 +264,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "owner_proof",
     "as_root": false,
     "asked_at": 1796394810,
     "asker_device": "studio",
@@ -284,6 +296,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": null,
     "as_root": false,
     "asked_at": 1796394870,
     "asker_device": "work-macbook-pro",
@@ -313,6 +326,7 @@
    {
     "accept": null,
     "answered_on": "nas",
+    "approve_with": null,
     "as_root": false,
     "asked_at": 1796394300,
     "asker_device": "work-macbook-pro",
@@ -342,6 +356,7 @@
    {
     "accept": null,
     "answered_on": "jane",
+    "approve_with": null,
     "as_root": false,
     "asked_at": 1796394000,
     "asker_device": "work-macbook-pro",
@@ -371,6 +386,7 @@
    {
     "accept": null,
     "answered_on": null,
+    "approve_with": "owner_proof",
     "as_root": false,
     "asked_at": 1796394780,
     "asker_device": "studio",
@@ -398,6 +414,37 @@
     "target_is_here": false,
     "target_lockdown": false,
     "wants": "1h"
+   },
+   {
+    "accept": "1h",
+    "answered_on": null,
+    "approve_with": "owner_proof_rank2",
+    "as_root": false,
+    "asked_at": 1796390000,
+    "asker_device": "pixel",
+    "asker_kind": "your_device",
+    "asker_name": "pixel",
+    "capability": "exit",
+    "expires_at": 1796476400,
+    "granted_until": null,
+    "holder_device": "work-macbook-pro",
+    "holder_is_mine": true,
+    "holder_online": null,
+    "holder_owner_name": null,
+    "holds_until": null,
+    "mine": false,
+    "network": "0.0.0.0/0",
+    "note": null,
+    "proof_unavailable": null,
+    "proofs": ["owner_key_touchid"],
+    "request_id": "5e1d0c7a2b9f0000000000000000000000000000000000000000000000000000",
+    "route": "primary",
+    "status": "pending",
+    "target": "studio",
+    "target_headless": null,
+    "target_is_here": false,
+    "target_lockdown": false,
+    "wants": "1h"
    }
   ],
   "devices": {
@@ -411,7 +458,9 @@
     "caps": [
      "transfer"
     ],
-    "ends": 1796398200
+    "ends": 1796398200,
+    "key": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "extends_to": 1796401800
    }
   ]
  },
@@ -423,6 +472,15 @@
    "version": "0.9.2"
   },
   "role": "owner",
+  "l3": {
+   "exits": {
+    "allowed": [
+     "studio",
+     "dvps"
+    ],
+    "inUse": "studio"
+   }
+  },
   "recent": [
    {
     "direction": "in",
@@ -571,15 +629,15 @@
   {
    "choices": [],
    "daemon": true,
-   "default": "",
+   "default": "granted",
    "group": "Network",
-   "help": "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
-   "key": "advertise-routes",
-   "kind": "list",
+   "help": "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",
+   "key": "exit-node",
+   "kind": "text",
    "origin": "default",
    "per_device": false,
    "scope": "global",
-   "value": ""
+   "value": "granted"
   },
   {
    "choices": [],
@@ -775,6 +833,32 @@
   {
    "choices": [],
    "daemon": false,
+   "default": "on",
+   "group": "This device",
+   "help": "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. On unless you turn it off.",
+   "key": "telemetry",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "stun:stun.l.google.com:19302",
+   "group": "Connections",
+   "help": "STUN servers that find direct paths; each sees this device's public IP. Add one: tunlion set stun +stun:host:port. Remove one: tunlion set stun -- -stun:host:port. None: tunlion set stun none (devices still connect through the relay).",
+   "key": "stun",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "stun:stun.l.google.com:19302"
+  },
+  {
+   "choices": [],
+   "daemon": false,
    "default": "2000",
    "group": "Shell",
    "help": "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",
@@ -809,6 +893,8 @@
  ],
  "owner": {
   "ok": true,
+  "touchid_offered": true,
+  "owner_key_here": true,
   "credentials": [
    {
     "kind": "device",
@@ -1140,6 +1226,7 @@
   },
   "kim": {
    "name": "kim",
+   "key": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
    "tier": "PAIRED",
    "online": true,
    "route": "direct",
@@ -1161,8 +1248,7 @@
    "invitationEnds": null,
    "status": "online"
   },
-  "code": "7-tiger-lamp",
-  "long_code": "tl1-9f2k-lm4q-x7cd-r2hw-b8ne",
+  "code": "brave-otter-ruby-314",
   "code_until": 1796395500,
   "grants_elsewhere": {
    "jane": {
@@ -1183,7 +1269,14 @@
      "state": "counts",
      "counts": true,
      "signed_by_this_device": true,
-     "signer": "device"
+     "signer": "device",
+     "verb": "files",
+     "access": {
+      "device": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "by": "grant",
+      "ends_by": "this device",
+      "extends_to": 1796401800
+     }
     },
     {
      "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
@@ -1192,7 +1285,9 @@
      "state": "counts",
      "counts": true,
      "signed_by_this_device": false,
-     "signer": "owner"
+     "signer": "owner",
+     "verb": "files",
+     "access": null
     }
    ]
   },

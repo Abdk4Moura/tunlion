@@ -471,6 +471,12 @@ impl Backend for super::L3 {
         self.endpoint_alive.store(true, Ordering::Relaxed);
         self.start_reader().await;
         self.kernel_subnets.lock().await.clear();
+        // Exit routes that belonged to the old endpoint's helper session went
+        // with it (macOS): the next pass reads that back; the last decision
+        // goes too, so their going is not reported as a correction.
+        if super::exit_route::Capture::here().ends_with_endpoint() {
+            *self.split_decided.lock().await = None;
+        }
         self.sync_kernel_subnets().await;
         let dev = self.endpoint.name();
         if let Err(e) = self.names_svc.repair_registration(&dev).await {

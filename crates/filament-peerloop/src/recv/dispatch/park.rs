@@ -19,6 +19,8 @@ pub enum ParkKind {
     /// A `sync-open`: transfer-class, so the durable-deny check below reads
     /// the transfer capability, not shell.
     Sync,
+    /// A `mount-open`: the folders verb.
+    Mount,
 }
 
 impl ParkKind {

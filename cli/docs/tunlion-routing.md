@@ -131,4 +131,4 @@ tunlion unset avoid --peer dvps            # clear dvps's override
 
 ## SEE ALSO
 
-`filament-set(1)`, `tunlion(1)`, `docs/env-vars.md`.
+`filament-set(1)`, `tunlion(1)`, `docs/user/env-vars.md`.

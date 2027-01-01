@@ -81,10 +81,8 @@ pub struct Mine {
     /// The receivers it was sent to, 64 hex each.
     pub receivers: Vec<String>,
     /// The receivers a push reached lately (the daemon's word), 64 hex each.
-    #[serde(default)]
     pub reached: Vec<String>,
     pub state: MineState,
-    #[serde(default)]
     pub replies: Vec<Reply>,
     /// The signed withdraw (hex), once withdrawn, so the daemon can tell the phones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,10 +112,8 @@ pub struct ToMe {
     pub asker: String,
     /// This device's clock when the ask first arrived.
     pub received: u64,
-    #[serde(default)]
     pub shown: bool,
     /// When the card was first on screen, UTC milliseconds.
-    #[serde(default)]
     pub shown_at_ms: u64,
     pub state: ToMeState,
     /// The reply frame still to deliver to the asker, until it acks or the
@@ -125,10 +121,8 @@ pub struct ToMe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox: Option<serde_json::Value>,
     /// The asker acknowledged the reply.
-    #[serde(default)]
     pub delivered: bool,
     /// The card's title, kept for the history row.
-    #[serde(default)]
     pub title: String,
 }
 
@@ -151,21 +145,14 @@ pub struct Flood {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
-    #[serde(default)]
     pub mine: Vec<Mine>,
-    #[serde(default)]
     pub to_me: Vec<ToMe>,
-    #[serde(default)]
     pub history: Vec<HistoryEntry>,
-    #[serde(default)]
     pub floods: Vec<Flood>,
     /// Moves on every change, for a cheap "anything new" poll.
-    #[serde(default)]
     pub generation: u64,
     /// The sibling devices the daemon had a link to (64 hex), and when.
-    #[serde(default)]
     pub linked: Vec<String>,
-    #[serde(default)]
     pub linked_at: u64,
     /// The phone's UTC offset as its app last asked for the cards: the card,
     /// its notification and its fingerprint prompt render with this one.
@@ -635,12 +622,11 @@ mod tests {
     }
 
     #[test]
-    fn the_book_round_trips_and_an_old_one_reads() {
+    fn the_book_round_trips() {
         let mut b = Book::default();
         b.start(&h(1), b"x", &[A], 100);
         b.receive(&h(2), b"y", &B, "Add x", 100);
         let s = serde_json::to_string(&b).unwrap();
         assert_eq!(serde_json::from_str::<Book>(&s).unwrap(), b);
-        assert_eq!(serde_json::from_str::<Book>("{}").unwrap(), Book::default());
     }
 }

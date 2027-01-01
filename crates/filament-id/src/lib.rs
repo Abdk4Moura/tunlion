@@ -415,19 +415,6 @@ pub fn possession_msg(
     v
 }
 
-/// Legacy helper for PAKE-only tests (domain + confirm_mac + device_pub) - kept for reference, not used in new layout.
-pub fn possession_msg_legacy(confirm_mac: &[u8], device_pub: &[u8; 32]) -> Vec<u8> {
-    fn lp(buf: &mut Vec<u8>, field: &[u8]) {
-        buf.extend_from_slice(&(field.len() as u32).to_le_bytes());
-        buf.extend_from_slice(field);
-    }
-    let mut v = Vec::new();
-    lp(&mut v, POSSESSION_TAG);
-    lp(&mut v, confirm_mac);
-    lp(&mut v, device_pub);
-    v
-}
-
 /// The `0x03` (link) possession binding: both DTLS fingerprints of the link the
 /// proof travels on, and the verifier's nonce. A proof made for one link (and
 /// one challenge) verifies on no other. Fingerprints are uppercased and sorted,

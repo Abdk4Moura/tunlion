@@ -1,7 +1,7 @@
 //! The PTY the shell server spawns into. Everywhere but Android this is
 //! portable-pty. Android goes without: the crate pulls in `serial`/`termios`,
-//! which do not build there, and a phone never serves shells
-//! (docs/android-app-spec.md). The Android stand-in has the same surface and
+//! which do not build there, and a phone never serves shells.
+//! The Android stand-in has the same surface and
 //! refuses at `openpty`, so the caller's existing failure path sends the reason.
 
 #[cfg(not(target_os = "android"))]
@@ -170,7 +170,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         // truecolor fine, so set this to get full-color output (verified: opencode
         // emits 38;2;R;G;B with this set, 38;5;N without).
         cmd.env("COLORTERM", "truecolor");
-        cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, filament_peerloop::served_procs::session_marker());
+        cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, filament_peerloop::served_procs::hand_out_marker());
         cmd.cwd(crate::platform::Paths::home_dir());
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
         // Lockdown ends this shell's whole tree from its recorded ids, for as

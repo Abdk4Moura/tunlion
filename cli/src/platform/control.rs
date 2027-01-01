@@ -65,9 +65,10 @@ pub(crate) fn control_sock_path_if_served() -> Option<PathBuf> {
 
 /// Prepare the directory a socket is about to be bound in: create it 0700 when
 /// missing, then insist it is a real directory owned by this user that nobody
-/// else can write. A directory of ours that is group- or world-writable (a
-/// config dir made under `umask 0000` by an older build) is tightened rather
-/// than refused; one owned by someone else is refused.
+/// else can write. A directory of ours that is group- or world-writable (one
+/// this build did not create, e.g. a `TUNLION_CONFIG_DIR` made under a loose
+/// umask) is tightened rather than refused; one owned by someone else is
+/// refused.
 pub fn prepare_socket_dir(sock: &Path) -> std::io::Result<()> {
     let Some(dir) = sock.parent() else {
         return Ok(());

@@ -42,7 +42,7 @@ WHAT IT DOES NOT COVER
   - No NAT, TURN, or asymmetric routing. Everything is loopback on one Linux box.
   - No Windows<->Linux run. The PTY portability layer has its own tests, but a
     real Windows peer over a real network is still a manual matrix (documented in
-    docs/testing/durability-soak.md).
+    docs/contributing/testing/durability-soak.md).
   - It is not a 24h soak. It is bounded and repeatable; `--runs N` repeats it.
 
 Stdlib only. Linux only (pty, process groups, signal semantics). Usage:
@@ -50,7 +50,7 @@ Stdlib only. Linux only (pty, process groups, signal semantics). Usage:
   TUNLION_BIN=/path/to/tunlion python3 cli/tests/durability_soak.py \
       --stable-secs 150 --runs 2
 
-See docs/testing/durability-soak.md for artifacts and the manual matrix.
+See docs/contributing/testing/durability-soak.md for artifacts and the manual matrix.
 """
 
 from __future__ import annotations

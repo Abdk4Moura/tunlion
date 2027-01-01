@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Kept from c54334b07 (unchanged below this note) as a CI gate on code that still ships:
 fleet::verify_hello and DeviceStore::sibling_admissible (roster v1, DeviceCert v1). It is deleted in the step 4 PR that deletes that code
-(docs/design-access.md section 17). The model of the replacement is
+(docs/design/access.md section 17). The model of the replacement is
 proofs/fleet_automesh_model.py.
 
-Exhaustive model check for fleet auto-mesh (docs/design-fleet-automesh.md).
+Exhaustive model check for fleet auto-mesh (docs/design/fleet-automesh.md).
 
 Same discipline as establishment_model.py: enumerate the ENTIRE reachable state
 space of a faithful model, then assert the properties over every state, not over
@@ -301,7 +301,7 @@ def run(label, n, max_rev, allow_offline, with_intruder=False, mutant=None, quie
 
 def main():
     only = sys.argv[1] if len(sys.argv) > 1 else None
-    print("Fleet auto-mesh model check (docs/design-fleet-automesh.md)")
+    print("Fleet auto-mesh model check (docs/design/fleet-automesh.md)")
     ok = True
 
     if only in (None, "0"):

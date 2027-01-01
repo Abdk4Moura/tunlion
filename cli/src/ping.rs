@@ -126,26 +126,32 @@ pub(crate) enum Reached {
 }
 
 /// [`Reached`] from what is known. `relay` forces a fresh relayed dial, so it
-/// never reads the daemon's link. Pure.
-pub(crate) fn reached_from(daemon_link: Option<Value>, relay: bool, paired: bool, member_only: bool) -> Reached {
-    match daemon_link.filter(|_| !relay) {
-        Some(v) => Reached::Daemon(v),
-        None if crate::l2::dials_cold(paired, member_only) => Reached::Cold,
-        None => Reached::MemberNoLink,
+/// never reads the daemon's link. A daemon that said it holds no link, or
+/// gave no answer, leaves the cold path when there is one; a member has none,
+/// and [`crate::l2::key_member_error_now`] then says which of the two it was.
+/// Pure.
+pub(crate) fn reached_from(daemon_link: crate::ctl::DaemonReply<Value>, relay: bool, dials_cold: bool) -> Reached {
+    match daemon_link {
+        crate::ctl::DaemonReply::Answered(v) if !relay => Reached::Daemon(v),
+        crate::ctl::DaemonReply::Answered(_) | crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => {
+            if dials_cold {
+                Reached::Cold
+            } else {
+                Reached::MemberNoLink
+            }
+        }
     }
 }
 
 /// [`Reached`] for `peer` now: the daemon's answer, then the cold-dial rule
-/// (`l2::dials_cold`, the gate every verb's own dial passes).
+/// (`l2::dials_cold_to`, the gate every verb's own dial passes).
 pub(crate) async fn how_reached(peer: &DeviceAddr, relay: bool) -> Reached {
-    let peer = peer.address_form();
-    let daemon_link = if relay { None } else { crate::ctl::try_ping(peer).await };
-    reached_from(
-        daemon_link,
-        relay,
-        crate::device_names::pairing_of(peer).is_some(),
-        crate::device_names::is_key_member_only(peer),
-    )
+    let daemon_link = if relay {
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotUsed)
+    } else {
+        crate::ctl::try_ping(peer.address_form()).await
+    };
+    reached_from(daemon_link, relay, crate::l2::dials_cold_to(peer))
 }
 
 /// `reach <device>`. Exit 0 when the peer answered (warm link, or a cold probe
@@ -226,39 +232,39 @@ pub async fn reach_sibling(peer: &DeviceAddr, json_out: bool, timeout: Option<u6
         crate::render::ping_header(peer, None);
     }
     let warm = loop {
-        // Portable: off Unix there is no control socket and this is `None`.
-        if let Some(v) = crate::ctl::try_ping(peer.address_form()).await {
-            break Some(v);
-        }
-        if std::time::Instant::now() >= deadline {
-            break None;
+        let reply = crate::ctl::try_ping(peer.address_form()).await;
+        if matches!(reply, crate::ctl::DaemonReply::Answered(_)) || std::time::Instant::now() >= deadline {
+            break reply;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     };
+    let shown = peer.shown();
     match warm {
-        Some(v) if json_out => {
+        crate::ctl::DaemonReply::Answered(v) if json_out => {
             ui::json_out(&reach_json_warm(v));
             Ok(())
         }
-        Some(v) => {
+        crate::ctl::DaemonReply::Answered(v) => {
             print_warm_line(&v);
             print_warm_verdict(peer, &v);
             Ok(())
         }
-        None => {
-            let running = crate::ctl::daemon_present().await;
-            let shown = peer.shown();
-            let why = if running {
-                format!(
+        not_linked => {
+            let why = match not_linked {
+                // The daemon answered: it holds no link to the sibling.
+                crate::ctl::DaemonReply::Answered(_) | crate::ctl::DaemonReply::Refused(_) => format!(
                     "'{shown}' is in your mesh, but this device has no connection to it right now. \
                      Sibling devices connect through the background service on both ends; check \
                      that `tunlion up` is running on '{shown}'."
-                )
-            } else {
-                format!(
+                ),
+                crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning | crate::ctl::NoAnswer::NotUsed) => format!(
                     "'{shown}' is in your mesh, and sibling devices connect through the background \
                      service. Start it here with `tunlion up`."
-                )
+                ),
+                crate::ctl::DaemonReply::NoAnswer(no) => format!(
+                    "'{shown}' is in your mesh, and sibling devices connect through the background \
+                     service here, which gave no answer: {no}"
+                ),
             };
             let e = exit_codes::err(exit_codes::ExitKind::Unreachable, why);
             if json_out {
@@ -307,8 +313,10 @@ pub async fn reach_until_direct(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let last = loop {
         let p = match crate::ctl::try_ping(peer.address_form()).await {
-            Some(v) => probe_from_warm(&v),
-            None => Probe::NoLink,
+            crate::ctl::DaemonReply::Answered(v) => probe_from_warm(&v),
+            crate::ctl::DaemonReply::Refused(_) => Probe::NoLink,
+            // The watch needs the daemon: a silent one ends it, said.
+            crate::ctl::DaemonReply::NoAnswer(why) => bail!("`--until-direct` watches this device's daemon, which gave no answer: {why}"),
         };
         emit_probe(&p, json_out);
         if p.is_direct() {
@@ -386,7 +394,7 @@ pub(crate) fn cold_failure_kind(error: Option<&str>) -> ExitKind {
 
 /// One probe, for whichever audience asked: the envelope on stdout under
 /// `--json`, the one-line shape otherwise. A route label is must-see output
-/// (docs/ui/OUTPUT.md), so it goes through `ui::critical`.
+/// (docs/contributing/output-rules.md), so it goes through `ui::critical`.
 fn emit_probe(p: &Probe, json_out: bool) {
     if json_out {
         crate::render::raw_out(&probe_envelope(p).to_string());
@@ -469,7 +477,8 @@ fn verified_mark(name: &str, given: &std::collections::HashMap<[u8; 32], String>
 fn print_warm_verdict(peer: &DeviceAddr, v: &Value) {
     let route = v["route"].as_str().unwrap_or("?");
     if is_relay(route) {
-        crate::render::ping_relay_warn();
+        let cause = serde_json::from_value::<filament_peerloop::relay_cause::RelayCause>(v["relay_cause"].clone()).ok();
+        crate::render::ping_relay_warn(peer, cause.as_ref());
     }
     crate::render::dim_indented(&warm_verdict_line(&peer.shown(), is_relay(route), Carrier::of(v)));
 }
@@ -815,17 +824,17 @@ mod tests {
         use super::{reached_from, Reached};
         let link = serde_json::json!({ "ok": true, "warm": true, "route": "direct-quic" });
         // A member the daemon holds a link to: that link, never a cold probe.
-        assert_eq!(reached_from(Some(link.clone()), false, false, true), Reached::Daemon(link.clone()));
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), false, crate::l2::dials_cold(crate::device_names::Reach::DaemonLink)), Reached::Daemon(link.clone()));
         // A paired device with a daemon link: the same link.
-        assert_eq!(reached_from(Some(link.clone()), false, true, false), Reached::Daemon(link.clone()));
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), false, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Daemon(link.clone()));
         // No daemon link: a pairing dials cold, a member has nothing to dial.
-        assert_eq!(reached_from(None, false, true, false), Reached::Cold);
-        assert_eq!(reached_from(None, false, true, true), Reached::Cold, "a member that is also paired dials its pairing");
-        assert_eq!(reached_from(None, false, false, true), Reached::MemberNoLink);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Cold);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Cold, "a member that is also paired dials its pairing");
+        assert_eq!(reached_from(crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning), false, crate::l2::dials_cold(crate::device_names::Reach::DaemonLink)), Reached::MemberNoLink);
         // --relay forces a fresh relayed dial: never the daemon's link, and a
         // member still has no cold path.
-        assert_eq!(reached_from(Some(link.clone()), true, true, false), Reached::Cold);
-        assert_eq!(reached_from(Some(link), true, false, true), Reached::MemberNoLink);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link.clone()), true, crate::l2::dials_cold(crate::device_names::Reach::Paired)), Reached::Cold);
+        assert_eq!(reached_from(crate::ctl::DaemonReply::Answered(link), true, crate::l2::dials_cold(crate::device_names::Reach::DaemonLink)), Reached::MemberNoLink);
     }
 
     /// The warm verdict names the device as shown, never its key.

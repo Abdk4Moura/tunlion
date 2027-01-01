@@ -35,6 +35,15 @@ const NOT_STATE: &[(&str, &str)] = &[
     ("cli/src/platform/service.rs", "the OS user-service directories (systemd units, LaunchAgents), not tunlion state"),
 ];
 
+/// (file, function) -> why a bare `create_dir_all` in that ONE function is
+/// not a state directory. Narrower than [`NOT_STATE`]: the rest of the file
+/// stays guarded.
+const NOT_STATE_FNS: &[(&str, &str, &str)] = &[(
+    "cli/src/platform/overlay_service.rs",
+    "install_elevated_blocking",
+    "the Windows overlay service's own folder under Program Files",
+)];
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -53,8 +62,16 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Production lines with a bare `create_dir_all(`, per file, `file:line`.
-fn bare_sites(root: &Path) -> Vec<(String, usize)> {
+/// The function a line sits in: the name after the last `fn ` seen. Pure.
+fn fn_name(line: &str) -> Option<String> {
+    let rest = line.split("fn ").nth(1)?;
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    (!name.is_empty() && rest[name.len()..].trim_start().starts_with(['(', '<'])).then_some(name)
+}
+
+/// Production lines with a bare `create_dir_all(`: file, line, and the
+/// function it is in.
+fn bare_sites(root: &Path) -> Vec<(String, usize, String)> {
     let mut files = Vec::new();
     walk(&root.join("cli/src"), &mut files);
     walk(&root.join("crates"), &mut files);
@@ -62,13 +79,17 @@ fn bare_sites(root: &Path) -> Vec<(String, usize)> {
     for f in files {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let text = tunlion_source_scan::production_keeping_lines(&tunlion_source_scan::read_to_string(&f).unwrap_or_default());
+        let mut in_fn = String::new();
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
             if t.starts_with("//") || t.contains("fn create_private_dir_all") {
                 continue;
             }
+            if let Some(name) = fn_name(t) {
+                in_fn = name;
+            }
             if t.contains("create_dir_all(") {
-                found.push((rel.clone(), i + 1));
+                found.push((rel.clone(), i + 1, in_fn.clone()));
             }
         }
     }
@@ -81,11 +102,25 @@ fn state_directories_are_made_only_by_the_private_creator() {
     let allowed: Vec<&str> = NOT_STATE.iter().map(|(f, _)| *f).collect();
     let bad: Vec<String> = bare_sites(root)
         .into_iter()
-        .filter(|(f, _)| !allowed.contains(&f.as_str()))
-        .map(|(f, l)| format!("{f}:{l}"))
+        .filter(|(f, _, _)| !allowed.contains(&f.as_str()))
+        .filter(|(f, _, func)| !NOT_STATE_FNS.iter().any(|(nf, nfun, _)| nf == f && nfun == func))
+        .map(|(f, l, func)| format!("{f}:{l} (in fn {func})"))
         .collect();
     assert!(
         bad.is_empty(),
         "bare create_dir_all makes a state directory 0777-minus-umask; use secret_write::create_private_dir_all: {bad:?}"
     );
+}
+
+/// The function scope is read from the source, so the overlay service's one
+/// exemption covers its install step and nothing else in that file.
+#[test]
+fn a_function_exemption_covers_only_that_function() {
+    assert_eq!(fn_name("fn install_elevated_blocking(o: &ServiceOptions) -> Result<()> {").as_deref(), Some("install_elevated_blocking"));
+    assert_eq!(fn_name("pub(crate) fn offer<T>(caps: T) {").as_deref(), Some("offer"));
+    assert_eq!(fn_name("let f = \"fn x\";"), None);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let sites: Vec<_> = bare_sites(root).into_iter().filter(|(f, _, _)| f == "cli/src/platform/overlay_service.rs").collect();
+    assert!(!sites.is_empty(), "the install step still makes its folder: this test no longer proves anything");
+    assert!(sites.iter().all(|(_, _, func)| func == "install_elevated_blocking"), "{sites:?}");
 }

@@ -21,6 +21,17 @@ mod overlay;
 pub(crate) use overlay::{prepare_overlay, reexec_after_overlay_grant, GRANT_ATTEMPTED_ENV};
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// The Windows overlay service: installing it, removing it, its SCM entry.
+#[cfg(windows)]
+mod overlay_service;
+
+/// Should this privileged step go ahead? Asked at a terminal; `--yes`
+/// answers it; a non-interactive run without `--yes` only reports. The one
+/// consent rule for the macOS network helper and the Windows overlay service.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn agreed(caps: &crate::UiCapability, action: &str) -> bool {
+    caps.yes || (caps.interactive && caps.confirm(action).is_ok())
+}
 /// Whether the macOS network helper an install loaded serves.
 #[cfg(any(target_os = "macos", test))]
 mod helper_serves;
@@ -44,16 +55,20 @@ pub use locks::{
 };
 pub use process::{
     Escalate, FORCED_STOP_NOTE, StopAsk, TreeSignal, ask_daemon_to_stop, boot_token,
-    contain_with_daemon, die_with_daemon, escalate, own_process_group, owner_only_mode,
+    contain_with_daemon, daemon_runtime_dir, die_with_daemon, escalate, own_process_group, owner_only_mode,
     process_exists, process_group_alive, process_is_detached, process_start_token, process_stopped,
     signal_process_group, spawn_recorded, stdio_is_file, stdout_reader_gone, stop_self,
 };
+pub(crate) use process::{config_digest, runtime_base, RuntimeBase};
 #[cfg(windows)]
 pub(crate) use process::listen_for_stop_request;
 #[cfg(any(windows, test))]
 pub(crate) use process::stop_event_names;
 pub use install_source::{Channel, DetectedBy, Detection, InstallSource, UpdateAction};
 pub use service::{ANDROID_NO_INSTALL, ServiceHost};
+pub(crate) use service::retire_stale_system_service;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use service::SystemTier;
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
 pub(crate) use service::{
@@ -199,41 +214,6 @@ impl Paths {
     /// Resolve a config-relative path (file or subdirectory).
     pub fn config_path(relative: impl AsRef<Path>) -> PathBuf {
         Self::config_dir().join(relative)
-    }
-
-    /// Repair permissions on sensitive state left by older releases. This is
-    /// intentionally separate from SecretFile::write: an unchanged legacy
-    /// file is otherwise never rewritten and never gets its mode repaired.
-    ///
-    /// #178: this is a MIGRATION, so it runs ONCE per version, stamped in the
-    /// config dir. SecretFile applies the owner-only ACL at write time, so
-    /// every file this version creates is correct when created; the sweep
-    /// exists solely to catch files written by older releases. Without the
-    /// stamp it would (on Windows) shell out to icacls for every sensitive
-    /// file on every command, adding 150-600ms to `--version`, `--help`, and
-    /// everything else. Steady state after the stamp: zero process spawns,
-    /// zero stat calls, no message. The stamp is a version number, not a
-    /// boolean, so a future migration can bump it and re-run.
-    pub fn repair_sensitive_permissions() -> std::io::Result<usize> {
-        const MIGRATION_VERSION: u32 = 1;
-        let dir = Self::config_dir();
-        let stamp = dir.join("permissions-migration");
-        let current = std::fs::read_to_string(&stamp)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        if current == Some(MIGRATION_VERSION) {
-            return Ok(0);
-        }
-        let repaired = repair_sensitive_permissions_in(&dir)?;
-        // A directory with nothing in it has nothing to repair and nothing to
-        // stamp: a read of a fresh directory leaves it empty.
-        if std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none()) {
-            return Ok(repaired);
-        }
-        // Best-effort stamp: a failure to write it just means the sweep runs
-        // once more next time, which is acceptable for a migration.
-        let _ = SecretFile::write_str(&stamp, &MIGRATION_VERSION.to_string());
-        Ok(repaired)
     }
 
     /// Platform-aware home directory for the current user.
@@ -558,37 +538,13 @@ pub(super) fn passwd_home() -> Option<PathBuf> {
     (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
-pub(super) fn repair_sensitive_permissions_in(dir: &Path) -> std::io::Result<usize> {
-    let mut repaired = 0;
-    for name in [
-        crate::state_files::CAPS_FILE,
-        filament_peerloop::recv::store::DEVICES_FILE,
-        "device.id",
-        "peerconf",
-        filament_peerloop::recv::store::OVERLAY_KEY_FILE,
-        "diag.jsonl",
-    ] {
-        let path = dir.join(name);
-        if !path.exists() {
-            continue;
-        }
-        if path.is_dir() {
-            repaired += repair_sensitive_dir(&path)?;
-        } else if repair_sensitive_file(&path)? {
-            repaired += 1;
-        }
-    }
-    Ok(repaired)
-}
-
 /// Tighten a directory we just created to owner-only, where the platform has
-/// POSIX modes. BOTH ARMS LIVE HERE, per docs/architecture/PLATFORM.md: on
+/// POSIX modes. BOTH ARMS LIVE HERE, per docs/design/platform-boundaries.md: on
 /// Windows a directory created under the user's profile inherits an ACL that is
 /// already owner-only, so there is nothing to set, and saying so in code is the
 /// difference between "portable" and "never tested on the other platform".
 /// Best effort: a config dir that exists with the wrong mode is not a reason to
-/// fail the command that created it, and `repair_sensitive_permissions()` is the
-/// path that reports on modes.
+/// fail the command that created it.
 pub fn tighten_new_dir(dir: &Path) {
     #[cfg(unix)]
     {
@@ -605,8 +561,7 @@ pub fn tighten_new_dir(dir: &Path) {
 // receiver's path bounds. Re-exported so every existing caller keeps its path.
 pub use filament_transfer::path_bounds::{create_content_dirs, create_inbox_dir};
 
-/// Keep the config dir owner-only on EVERY start, not just at the one-time
-/// migration: it holds keys, grants and the proxy token, and a dir someone
+/// Keep the config dir owner-only on EVERY start: it holds keys, grants and the proxy token, and a dir someone
 /// loosened (or a tool created 0755) would expose new files' NAMES and any file
 /// a writer forgot to restrict. Only a directory this user owns, that is not a
 /// symlink, and that is not a shared sticky dir (a TUNLION_CONFIG_DIR pointed
@@ -684,14 +639,6 @@ pub fn open_private_log(path: &Path, truncate: bool) -> std::io::Result<std::fs:
 /// its mode test keep resolving to the one implementation.
 pub use filament_peerloop::recv::create_new_private;
 
-/// Make an already-open file owner-only (0600 on unix) through its handle,
-/// never through a path that could have been swapped for a symlink. Used on a
-/// resumed partial that an older build created with a looser mode. Windows:
-/// nothing to set.
-pub fn restrict_open_file(file: &std::fs::File) -> std::io::Result<()> {
-    fs_at::set_mode_via_handle(file, 0o600)
-}
-
 /// The same received-file mode for something auto-extract just created at
 /// `path` (never a symlink: extraction skips links and never overwrites):
 /// 0644 under the umask, or 0755 for a directory or an executable. Windows:
@@ -727,52 +674,6 @@ pub fn file_mode(path: &Path) -> Option<u32> {
     {
         let _ = path;
         None
-    }
-}
-
-fn repair_sensitive_dir(dir: &Path) -> std::io::Result<usize> {
-    let mut repaired = 0;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            repaired += 1;
-        }
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file() && repair_sensitive_file(&path)? {
-            repaired += 1;
-        }
-    }
-    Ok(repaired)
-}
-
-fn repair_sensitive_file(path: &Path) -> std::io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path)?.permissions().mode() & 0o777 == 0o600 {
-            return Ok(false);
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        // Reassert the owner-only ACL on existing files. APPDATA is already
-        // user-scoped, but old files may predate the SecretFile writer. This
-        // arm of the sweep is only reached by the one-time migration stamp
-        // (repair_sensitive_permissions skips the sweep entirely once it has
-        // run for this version), so its cost is not on the command hot path.
-        SecretFile::restrict(path)?;
-        return Ok(true);
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Ok(false)
     }
 }
 
@@ -1558,7 +1459,7 @@ pub fn folder_download_supported() -> bool {
 /// Policy routing for exit nodes, kept behind the platform adapter so the rest
 /// of the tree stays free of `cfg(target_os)`.
 ///
-/// The exit-node design (docs/design-subnet-routes.md) is expressed in iproute2
+/// The exit-node design (docs/design/subnet-routes.md) is expressed in iproute2
 /// terms: a dedicated table, a rule, and carve-outs. That vocabulary is Linux's.
 /// macOS and Windows have policy routing, but neither speaks these commands, so
 /// the honest portable contract is "supported, or say so", not a silent no-op
@@ -1859,7 +1760,7 @@ pub fn pty_mode_test_argv(before: &str, after: &str) -> Option<Vec<String>> {
 
 /// Create a symlink, for tests that need a symlinked entry in a fixture.
 ///
-/// Both arms live here because platform differences belong in `platform/` (docs/architecture/PLATFORM.md):
+/// Both arms live here because platform differences belong in `platform/` (docs/design/platform-boundaries.md):
 /// the budget for platform-conditional blocks in every file outside this directory is 0, so moving the
 /// branch here is exactly what that budget asks for. The `Result` is the point: creating a symlink on
 /// Windows needs SeCreateSymbolicLinkPrivilege (or Developer Mode), so a caller checks the capability
@@ -1961,9 +1862,9 @@ mod stdin;
 pub(crate) use stdin::{read_stdin_timeout, spawn_stdin, RawStdin};
 
 /// Ask the running daemon for its live L3 state over the control socket.
-/// `None` when no daemon answered; the caller then reads the PID-checked
-/// `l3-state.json` record.
-pub async fn l3_state_over_control() -> Option<serde_json::Value> {
+/// Without an answer the caller reads the PID-checked `l3-state.json`
+/// record the daemon wrote.
+pub async fn l3_state_over_control() -> crate::ctl::DaemonReply<serde_json::Value> {
     crate::ctl::try_l3_state().await
 }
 
@@ -2161,89 +2062,114 @@ fn a_stop_request_is_pid_scoped_and_dies_with_the_daemon() {
     assert_eq!(ask_daemon_to_stop(pid).unwrap(), StopAsk::NoListener);
 }
 
-/// The macOS network helper's entry (`tunlion utun-helper ...`), checked
-/// before any other start-up. `None` when argv is not that, and everywhere
-/// but macOS.
+/// The privileged overlay helper's entry, checked before any other
+/// start-up: the macOS network helper (`tunlion utun-helper ...`) or the
+/// Windows overlay service (`tunlion overlay-service ...`). `None` when argv
+/// is not that, and on other systems.
 pub fn network_helper_entry() -> Option<std::process::ExitCode> {
     #[cfg(target_os = "macos")]
     if std::env::args().nth(1).as_deref() == Some("utun-helper") {
         return Some(utun_helper::main(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("overlay-service") {
+        return Some(overlay_service::main(&std::env::args().skip(2).collect::<Vec<_>>()));
+    }
     None
 }
 
-/// `up --install`: offer the macOS network helper (kernel overlay for a user
-/// daemon). Nothing to offer elsewhere.
+/// `up --install`: offer the privileged overlay helper (kernel overlay for a
+/// user daemon): the macOS network helper, the Windows overlay service.
+/// Nothing to offer elsewhere.
 pub fn network_helper_offer(caps: &crate::UiCapability) {
     #[cfg(target_os = "macos")]
     utun_helper::offer(caps);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    overlay_service::offer(caps);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = caps;
 }
 
-/// `tunlion uninstall`: remove the macOS network helper. Nothing elsewhere.
+/// `tunlion uninstall`: remove the macOS network helper or the Windows
+/// overlay service. Nothing elsewhere.
 pub fn network_helper_remove(caps: &crate::UiCapability) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     return utun_helper::remove(caps);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return overlay_service::remove(caps);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = caps;
         Ok(())
     }
 }
 
-/// A note when the installed macOS network helper is from another build
-/// than this binary (it is not updated with `tunlion update`). None
-/// elsewhere, or when it is current or absent.
+/// A note when the installed helper needs a refresh (another protocol than
+/// this binary, which `tunlion update` does not update; on macOS installed
+/// without exit nodes allowed; on Windows installed for another account).
+/// None elsewhere, or when it is current or absent.
 pub fn network_helper_note() -> Option<String> {
     #[cfg(target_os = "macos")]
     return utun_helper::stale_note();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return overlay_service::stale_note();
+    #[cfg(not(any(target_os = "macos", windows)))]
     None
 }
 
-/// After `tunlion update` replaced the binary: say how to refresh the macOS
-/// network helper, only when it speaks another protocol than this build.
+/// After `tunlion update` replaced the binary: say how to refresh the
+/// helper, only when it needs one ([`network_helper_note`]).
 pub fn network_helper_after_update() {
-    #[cfg(target_os = "macos")]
-    if let Some(note) = utun_helper::stale_note() {
+    if let Some(note) = network_helper_note() {
         crate::render::line(&note);
-    }
-}
-
-/// Is stdin a pipe? Only then does its end mean that the program reading
-/// our output went away (a script's /dev/null or a terminal never does).
-/// `add --via code --json` withdraws its code when that pipe closes.
-pub(crate) fn stdin_is_pipe() -> bool {
-    #[cfg(unix)]
-    {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: fstat on fd 0 into a zeroed stat buffer.
-        unsafe { libc::fstat(0, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO }
-    }
-    #[cfg(windows)]
-    {
-        // The desktop app's job object ends the command with the window on
-        // Windows; the pipe is not watched here.
-        false
     }
 }
 
 /// The helpers a release archive carries beside the CLI.
 pub const HELPER_NAMES: [&str; 2] = ["tunlion-touchid", "tunlion-fido"];
 
+/// Write a program to `path`, runnable once written: 0755 on unix, where a
+/// file is not a program until its mode says so; elsewhere the write is all.
+/// How `tunlion update` stages the new build (which it then runs, to ask it
+/// about this device's state, before the swap) and the helpers beside it.
+pub fn write_executable_blocking(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Put the staged build at `exe`, the path of the binary running now. Unix:
+/// rename over it (the kernel keeps the old inode alive for the running
+/// process). Windows: rename the running exe out of the way to `.old` first
+/// (MoveFile on the same volume succeeds on an in-use .exe), then the new
+/// build into place; the `.old` file is removed on the next update.
+pub fn swap_in_running_exe_blocking(staging: &Path, exe: &Path) -> Result<()> {
+    use anyhow::Context;
+    #[cfg(windows)]
+    {
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(exe, &old).with_context(|| format!("renaming {} -> {}", exe.display(), old.display()))?;
+        std::fs::rename(staging, exe).with_context(|| format!("installing new {}", exe.display()))?;
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(staging, exe).with_context(|| format!("replacing {}", exe.display()))?;
+    Ok(())
+}
+
 /// After `tunlion update` replaced the binary: install the helpers the same
 /// archive carried, beside the new CLI. Nothing elsewhere.
 pub fn install_updated_helpers(exe: &std::path::Path, helpers: Vec<(&'static str, Vec<u8>)>) {
     #[cfg(unix)]
     for (name, helper) in helpers {
-        use std::os::unix::fs::PermissionsExt;
         let what = if name == "tunlion-touchid" { "Touch ID" } else { "security key" };
         let dest = exe.with_file_name(name);
         let staging = dest.with_extension("update-staging");
-        let installed = std::fs::write(&staging, &helper)
-            .and_then(|_| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
-            .and_then(|_| std::fs::rename(&staging, &dest));
+        let installed = write_executable_blocking(&staging, &helper).and_then(|_| std::fs::rename(&staging, &dest));
         match installed {
             Ok(()) => crate::render::helper_installed(what, &dest),
             Err(e) => {

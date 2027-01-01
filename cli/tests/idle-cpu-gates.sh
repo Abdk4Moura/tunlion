@@ -22,6 +22,8 @@ CLI_DIR="$(dirname "$HERE")"
 source "$HERE/lib/backend.sh"
 # shellcheck source=cli/tests/lib/access.sh
 source "$HERE/lib/access.sh"
+# shellcheck source=cli/tests/lib/procs.sh
+source "$HERE/lib/procs.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8198
@@ -49,23 +51,28 @@ bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED|$1"; }
 
 a_pid= b_pid=
 # `up` leaves a daemon of its own behind the process this script started, so
-# the daemons are found by the config dir they run with, not by $!.
+# the daemons are found by the config dir they run with, not by $!
+# (lib/procs.sh: a daemon that exits while it is looked up is not ours).
 stop_daemons() {  # $@ config dirs
-  local p d
-  for p in $(pgrep -u "$(id -u)" -x tunlion 2>/dev/null) ${a_pid:-} ${b_pid:-}; do
-    for d in "$@"; do
-      grep -qxF "TUNLION_CONFIG_DIR=$d" <<<"$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null)" && kill "$p" 2>/dev/null
-    done
-  done
+  local p
+  for p in $(config_dir_pids "$BIN" "$@"); do kill "$p" 2>/dev/null; done
   return 0
 }
 cleanup() {
   stop_daemons "$WORK/A" "$WORK/B"
   backend_stop "${BACKEND_PID:-}"
 }
+# What the gate is doing, for a stop from outside: a gate stopped by its
+# runner's guard says where it was and how long it had run, instead of ending
+# with the gates it passed and nothing after them.
+phase="setup"
+stopped() {  # $1 signal, $2 exit code
+  echo "STOPPED: $1 during ${phase}, ${SECONDS}s into the gate"
+  exit "$2"
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'stopped INT 130' INT
+trap 'stopped TERM 143' TERM
 
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build)"; exit 2; }
 if ! [ -r /proc/self/stat ]; then
@@ -121,6 +128,8 @@ start_daemon "$WORK/A" boxa "$WORK/Adrop" "$WORK/upA.log"
 # line naming "fleet: unverified" is the same link, Up.
 wait_line "$WORK/upA.log" 'link verdict .* -> Up ' 60 && linked=1 || linked=0
 [ "$linked" = 1 ] || { echo "setup: A's link to boxb never came Up"; tail -20 "$WORK/upA.log"; exit 2; }
+echo "## setup (backend, pairing, link Up) took ${SECONDS}s"
+phase="I1 idle"
 interval "$SETTLE_SECS"
 
 hz=$(getconf CLK_TCK)
@@ -141,6 +150,7 @@ else
 fi
 
 # I2: a client polling the control socket, as the owner's tools do.
+phase="I2 polled"
 cat >"$WORK/poll.py" <<'PY'
 import socket, sys, threading, time
 sock_path, secs = sys.argv[1], float(sys.argv[2])
@@ -183,6 +193,7 @@ fi
 # reconnect by more than FD_SLACK, every socket of a direct link that ended is
 # freed by its own chain (close with a deadline, drain, transport let go,
 # free; RFC 9000 10.2 sets the drain), and A stays under the CPU budget.
+phase="I3 churn"
 CHURN=${CHURN:-8}
 FD_SLACK=6
 socks() { local n=0 f; for f in /proc/"$1"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in socket:*) n=$((n+1)) ;; esac; done; echo "$n"; }
@@ -321,6 +332,7 @@ else
   echo "$first_locals" | sed 's/^/  after first: /'; locals_of "$a_pid" | head -40 | sed 's/^/  after last:  /'
   bad "I3 churn: boxa holds ${s_last} sockets after ${CHURN} reconnects of boxb, ${s_first} after the first (slack ${FD_SLACK})"
 fi
+phase="I4 after churn"
 a0=$(read_daemon boxa "$a_pid" cpu_ticks); t0=$(date +%s.%N)
 interval "$WINDOW_SECS"
 a1=$(read_daemon boxa "$a_pid" cpu_ticks); t1=$(date +%s.%N)
@@ -338,6 +350,7 @@ fi
 # daemons ran with the read trace on for the whole gate, churn included: any
 # store read the loop made itself, a disk read or a path its facts did not
 # hold, is a line in its log with the frames that asked.
+phase="I5 loop reads"
 loop_reads=$(cat "$WORK/upA.log" "$WORK/upB.log" | grep -c 'STORE-READ-ON-LOOP' || true)
 if [ "$loop_reads" -eq 0 ]; then
   ok "I5 loop reads: neither daemon's loop read the store itself (idle, polled and through the churn)"
@@ -347,6 +360,6 @@ else
 fi
 
 echo
-echo "idle-cpu gates: $PASS passed, $FAIL failed${FAILED:+ - failed:$FAILED}"
+echo "idle-cpu gates: $PASS passed, $FAIL failed${FAILED:+ - failed:$FAILED} in ${SECONDS}s"
 echo "work: $WORK"
 [ "$FAIL" = "0" ]

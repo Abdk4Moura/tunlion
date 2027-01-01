@@ -3,7 +3,7 @@
 //!
 //! Request -> consent -> sign -> result, in one place:
 //!
-//! 1. [`Ceremony::begin`] decides how this run goes (a person at the prompt,
+//! 1. [`Ceremony::begin_owner_unlock`] (then [`Ceremony::reaching`]) decides how this run goes (a person at the prompt,
 //!    a passkey challenge, or no one: queue for `pending confirm`) from the
 //!    terminal and the flags, once.
 //! 2. [`Ceremony::ask`] shows the screen and takes the person's choices with
@@ -55,30 +55,73 @@ pub(crate) enum Outcome {
 
 pub(crate) struct Ceremony {
     mode: Mode,
-    /// The person already answered the consent question on the screen, so the
-    /// signer does not ask again. False only where the screen has no question
-    /// of its own and the signer's single prompt is the consent.
-    consent_given: bool,
+    /// The person's yes to the screen's consent question ([`Ceremony::ask`]),
+    /// which the signer takes so it does not ask again. Empty where the
+    /// screen has no question of its own and the signer's single prompt is
+    /// the consent.
+    consent: std::cell::RefCell<Option<crate::consent::Consent>>,
+    /// Queued because no unlock reached the owner, on a device that holds an
+    /// owner key: it is confirmed here, at this device's terminal
+    /// ([`confirm_here`]).
+    confirm_here: bool,
 }
 
+/// THE rule for where an owner action queued by an unattended run is
+/// confirmed: on this device, at its terminal (`tunlion pending confirm`),
+/// when this device holds an owner key that no unattended unlock can use (a
+/// file owner key: a Linux primary); on the owner's primary device
+/// otherwise. The window reads it from the CLI's answer and never decides it:
+/// on the primary itself it once said "Waiting for your primary device".
+/// Pure.
+pub(crate) fn confirm_here(unlock_reachable: bool, owner_key_here: bool) -> bool {
+    !unlock_reachable && owner_key_here
+}
+
+/// What `pending confirm` runs as, where [`confirm_here`] says it is done here.
+pub(crate) const CONFIRM_HERE_ARGV: [&str; 2] = ["pending", "confirm"];
+
 impl Ceremony {
-    /// How this run goes. Pure over the terminal and the flags
-    /// ([`owner_sign::mode_here`]).
-    pub(crate) fn begin(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
-        Ok(Ceremony { mode: owner_sign::mode_here(json, yes, auth)?, consent_given: true })
-    }
-
-    /// [`Ceremony::begin`] for `freeze` and `remove`: an unattended --json
-    /// run with no --yes and no named proof unlocks the owner key (phone,
-    /// then Touch ID / Windows Hello / the OS password) instead of queueing.
+    /// How this run goes, once, from the terminal and the flags
+    /// ([`owner_sign::mode_here_unlock`]): an unattended --json run with no
+    /// --yes and no named proof unlocks the owner key (phone, then Touch ID /
+    /// Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
-        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
+        // An owner action is never taken from a remote session: refused
+        // before anything is shown, asked or queued.
+        crate::consent::refuse_remote()?;
+        Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent: Default::default(), confirm_here: false })
     }
 
-    /// A run whose person already said yes to this exact change (a code join's
-    /// "Add it?"): the consent step is over, the signer will not ask again.
-    pub(crate) fn consented() -> Ceremony {
-        Ceremony { mode: Mode::Sign, consent_given: true }
+    /// [`Ceremony::begin_owner_unlock`] with the unlock settled for `objects`:
+    /// an unattended run reaches the owner (the phone, then Touch ID, Windows
+    /// Hello or the OS password) where this device can reach a proof for
+    /// every one of them, and queues where it cannot. The one ceremony every
+    /// owner action takes: the desktop runs them as `--json` with a person at
+    /// the window, and a queue there said "Waiting for your primary device"
+    /// on the primary device itself, with nothing to confirm it.
+    pub(crate) fn reaching(self, config_dir: &std::path::Path, ps: &PersistentAccessStore, me: &DeviceKey, objects: &[Object]) -> Ceremony {
+        if !self.unlocks() {
+            return self;
+        }
+        let reachable = !objects.is_empty() && objects.iter().all(|o| crate::owner_proof::unattended_unlock_reachable(config_dir, ps, me, o));
+        let here = !reachable && confirm_here(reachable, crate::owner_proof::owner_key_here(config_dir, ps));
+        Ceremony { confirm_here: here, ..self.queue_without_unlock(reachable) }
+    }
+
+    /// Where this run's queued change is confirmed ([`confirm_here`]).
+    pub(crate) fn confirms_here(&self) -> bool {
+        self.confirm_here && self.mode == Mode::Queue
+    }
+
+    /// [`Ceremony::begin_owner_unlock`]'s run, queued instead where the
+    /// unlock has nothing to use here ([`owner_sign::unlock_or_queue`]).
+    pub(crate) fn queue_without_unlock(self, unlock_reachable: bool) -> Ceremony {
+        Ceremony { mode: owner_sign::unlock_or_queue(self.mode, unlock_reachable), ..self }
+    }
+
+    /// Whether this run would sign through the unattended owner unlock.
+    pub(crate) fn unlocks(&self) -> bool {
+        self.mode == Mode::Unlock
     }
 
     /// A person is at the prompt: names may be asked for, the screen is shown.
@@ -107,8 +150,9 @@ impl Ceremony {
                 }
             }
         }
-        if !confirm_yes_no(&prompt_with_choice(&screen.question, screen.default_yes), screen.default_yes)? {
-            return Err(err(ExitKind::Usage, "cancelled"));
+        match crate::consent::at_terminal(&prompt_with_choice(&screen.question, screen.default_yes), screen.default_yes)? {
+            Some(consent) => *self.consent.borrow_mut() = Some(consent),
+            None => return Err(err(ExitKind::Usage, "cancelled")),
         }
         Ok(answers)
     }
@@ -133,7 +177,7 @@ impl Ceremony {
                 let (added, count, review) = owner_sign::queue(objects, me)?;
                 Ok(Outcome::Queued { added, count, review })
             }
-            Mode::Sign => Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, auth, allow_rank1, self.consent_given).await?)),
+            Mode::Sign => Ok(Outcome::Signed(owner_sign::sign_now(ps, objects, me, auth, allow_rank1, self.consent.borrow_mut().take()).await?)),
             Mode::Unlock => Ok(Outcome::Signed(owner_sign::sign_now_unattended(ps, objects, me, auth, crate::owner_proof::objects_allow_touchid(objects)).await?)),
         }
     }
@@ -159,10 +203,47 @@ pub(crate) fn prompt_with_choice(prompt: &str, default_yes: bool) -> String {
     format!("{prompt} [{}]: ", if default_yes { "Y/n" } else { "y/N" })
 }
 
+/// How `pending confirm` gets its owner proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmWay {
+    /// A person at the terminal confirms the screen, then the owner key
+    /// held here signs.
+    Attended,
+    /// No terminal (the desktop window's `--json`), no `--yes`, no proof
+    /// named: the owner unlock `freeze` and `remove` use, the phone, then
+    /// this device's Touch ID key. Rank 2 only: never the key in a file,
+    /// never the phrase.
+    Unlock,
+    /// `--yes`: the proof the flags name (the phrase on stdin, an
+    /// assertion); nothing held here is offered.
+    Named,
+}
+
+/// The way for this run. `can_prompt`: a terminal and no `--json`. Pure.
+/// The unlock is taken exactly where `freeze` and `remove` take it
+/// ([`owner_sign::mode_unlock`]).
+pub(crate) fn confirm_way(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<ConfirmWay> {
+    if owner_sign::mode_unlock(can_prompt, yes, auth).ok() == Some(Mode::Unlock) {
+        return Ok(ConfirmWay::Unlock);
+    }
+    if can_prompt && !yes {
+        return Ok(ConfirmWay::Attended);
+    }
+    if yes {
+        return Ok(ConfirmWay::Named);
+    }
+    Err(err(
+        ExitKind::Usage,
+        "confirming pending changes in non-interactive mode requires --yes, or --json alone for the owner unlock (phone, then Touch ID)",
+    ))
+}
+
 /// `pending confirm`: the queued changes are one batch the person confirms
 /// once, then the owner key signs it (behind the OS gate, no second question)
 /// and it is recorded and the queue emptied. With `--yes` and no person the
-/// queue is signed as it stands, with no key held here offered.
+/// queue is signed as it stands, with no key held here offered. With
+/// `--json` alone (the desktop window) the owner unlock signs it, rank 2
+/// only ([`ConfirmWay::Unlock`]).
 pub(crate) async fn confirm_queue(
     config_dir: &std::path::Path,
     plan: &crate::owner_proof::BatchPlan,
@@ -174,11 +255,10 @@ pub(crate) async fn confirm_queue(
 ) -> Result<Signed> {
     use crate::owner_proof as op;
     let mut ps = op::open_initialized_store(config_dir, verifier.clone())?;
-    if !yes && !interactive {
-        return Err(err(ExitKind::Usage, "confirming pending changes in non-interactive mode requires --yes"));
-    }
-    let attended = !yes && interactive;
-    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent_given: attended };
+    let way = confirm_way(interactive, yes, auth)?;
+    let attended = way == ConfirmWay::Attended;
+    crate::consent::refuse_remote()?;
+    let c = Ceremony { mode: if attended { Mode::Sign } else { Mode::Queue }, consent: Default::default(), confirm_here: false };
     if attended {
         ui::say(&format!("Pending changes ({}):", plan.items.len()));
         for line in op::pending_lines_here(&plan.items, &plan.queuers, &plan.notes, &self_dev) {
@@ -205,28 +285,44 @@ pub(crate) async fn confirm_queue(
         c.ask(&Screen { entries, question: question.into(), default_yes })?;
     }
     let creds = op::collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), filament_peerloop::access_store::now_utc_secs());
-    let touchid = op::pending_confirm_allows_touchid(&plan.items, &creds, interactive, yes);
-    let (signed, counter) = sign_blocking(
-        config_dir,
-        &ps,
-        plan.batch_object.clone(),
-        auth,
-        Proof { confirmed: attended, owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
-        verifier,
-    )?;
+    let (signed, counter) = match way {
+        // Rank 2 only: the phone, then this device's Touch ID key, each
+        // offered only when a rank-2 key may sign this batch.
+        ConfirmWay::Unlock => op::sign_with_owner_auth_unattended(
+            config_dir,
+            &ps,
+            Some(&self_dev),
+            plan.batch_object.clone(),
+            op::batch_allows_touchid(&plan.items, &creds),
+            verifier,
+        )?,
+        ConfirmWay::Named | ConfirmWay::Attended => {
+            let touchid = op::pending_confirm_allows_touchid(&plan.items, &creds, interactive, yes);
+            sign_blocking(
+                config_dir,
+                &ps,
+                plan.batch_object.clone(),
+                auth,
+                Proof { given: c.consent.borrow_mut().take(), owner_key: op::pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid, touchid },
+                verifier,
+            )?
+        }
+    };
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     op::persist_counter_update(config_dir, counter)?;
     // What was signed leaves the queue; what this plan left queued stays.
     op::save_pending_entries(config_dir, &plan.rest)?;
+    // A confirmed rename of this device is its name from now on: the name is
+    // asked of `device_name::this_device` each time, so nothing here keeps a copy.
     crate::membership_confirm::after_change().await;
     Ok(signed)
 }
 
 /// How a blocking signer is allowed to prove the owner.
-#[derive(Clone, Copy)]
 pub(crate) struct Proof {
-    /// The person already confirmed this exact change on a screen.
-    pub confirmed: bool,
+    /// The person already confirmed this exact change on a screen: their
+    /// consent, which the signer takes instead of asking again.
+    pub given: Option<crate::consent::Consent>,
     /// The owner-device key may sign.
     pub owner_key: bool,
     /// Touch ID may sign.
@@ -244,16 +340,48 @@ pub(crate) fn sign_blocking(
     proof: Proof,
     verifier: &tunlion_owner_proof::OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
-    if proof.confirmed {
-        crate::owner_proof::sign_with_owner_auth_confirmed(config_dir, ps, object, auth, proof.owner_key, proof.touchid, verifier)
-    } else {
-        crate::owner_proof::sign_with_owner_auth(config_dir, ps, object, auth, proof.owner_key, proof.touchid, verifier)
+    crate::owner_proof::sign_with_owner_auth(config_dir, ps, object, auth, proof.owner_key, proof.touchid, verifier, proof.given)
+}
+
+/// Sign `object` after a person said yes to it (`consent`: a code join's
+/// "Add it?", at the terminal or in a program's window such as the desktop):
+/// the owner-device key held here signs with that yes, asking nothing more.
+/// Without one, a yes in a program's window takes the unattended owner unlock
+/// (the phone, then Touch ID, Windows Hello or the OS password), never the
+/// phrase; a terminal's yes takes the signer's prompt with the yes given. The
+/// same signers, through the ceremony's one door.
+pub(crate) fn sign_after_yes(
+    config_dir: &std::path::Path,
+    ps: &PersistentAccessStore,
+    object: Object,
+    auth: &OwnerAuthArgs,
+    verifier: &tunlion_owner_proof::OwnerVerifier,
+    consent: crate::consent::Consent,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    if let Some(key) = crate::consent::file_key_here(config_dir, ps, me.as_ref()) {
+        return Ok((key.sign(object, &consent)?, None));
     }
+    if consent.way() == crate::consent::Way::Program {
+        return crate::owner_proof::sign_with_owner_auth_unattended(config_dir, ps, me.as_ref(), object, true, verifier);
+    }
+    sign_blocking(config_dir, ps, object, auth, Proof { given: Some(consent), owner_key: true, touchid: true }, verifier)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Linux primary (a file owner key, no OS prompt) confirms a queued
+    /// owner action itself, at its terminal; a device with no owner key
+    /// leaves it to the primary; a reachable unlock never queues at all.
+    #[test]
+    fn a_queued_owner_action_is_confirmed_where_the_owner_key_is() {
+        assert!(confirm_here(false, true), "the primary with a file owner key");
+        assert!(!confirm_here(false, false), "no owner key here: the primary confirms it");
+        assert!(!confirm_here(true, true), "an unlock reached the owner: nothing was queued");
+        assert_eq!(CONFIRM_HERE_ARGV, ["pending", "confirm"]);
+    }
 
     #[test]
     fn the_consent_prompt_shows_its_default() {
@@ -265,7 +393,7 @@ mod tests {
     /// in order.
     #[test]
     fn an_unattended_run_answers_the_defaults_and_asks_nothing() {
-        let c = Ceremony { mode: Mode::Queue, consent_given: true };
+        let c = Ceremony { mode: Mode::Queue, consent: Default::default(), confirm_here: false };
         let screen = Screen {
             entries: vec![
                 Entry::Say("Remove b".into()),
@@ -285,7 +413,7 @@ mod tests {
     fn a_confirmed_ceremony_signs_without_a_second_question() {
         let src = tunlion_source_scan::source!("owner_ceremony.rs");
         let finish = &src[src.find("pub(crate) async fn finish").unwrap()..src.find("pub(crate) fn queue_only").unwrap()];
-        assert!(finish.contains("self.consent_given"), "finish signs as confirmed exactly when the screen asked");
+        assert!(finish.contains("self.consent.borrow_mut().take()"), "finish signs with the consent the screen took, exactly when it asked");
     }
 
     /// No command signs an owner object, queues one or prints its challenge
@@ -350,6 +478,81 @@ mod tests {
         for n in ["sign_blocking(", "sign_with_owner_auth", "insert_signed(", "persist_counter_update("] {
             assert!(!outside.contains(n), "the code join must sign through pair_host::seal_enrol_grant, not call {n}");
         }
+    }
+
+    /// `pending confirm`'s way, over every input: a person at a terminal
+    /// confirms; `--json` with no `--yes` and no proof named takes the owner
+    /// unlock, exactly where `freeze` and `remove` do (`mode_unlock`);
+    /// `--yes` signs with the proof named; anything else is refused.
+    #[test]
+    fn pending_confirm_unlocks_where_freeze_does() {
+        for bits in 0u8..64 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            let (can_prompt, yes) = (b(0), b(1));
+            let auth = OwnerAuthArgs {
+                phrase_file: b(2).then(|| "-".to_string()),
+                assertion_file: b(3).then(|| std::path::PathBuf::from("a.json")),
+                owner_device: b(4),
+                challenge: b(5),
+                ..OwnerAuthArgs::default()
+            };
+            let at = format!("can_prompt={can_prompt} yes={yes} phrase={} assertion={} primary={} challenge={}", b(2), b(3), b(4), b(5));
+            let named = b(2) || b(3) || b(4);
+            let unlock_like_freeze = owner_sign::mode_unlock(can_prompt, yes, &auth).ok() == Some(Mode::Unlock);
+            let want = if can_prompt && !yes {
+                Some(ConfirmWay::Attended)
+            } else if !yes && !named && !b(5) {
+                Some(ConfirmWay::Unlock)
+            } else if yes {
+                Some(ConfirmWay::Named)
+            } else {
+                None
+            };
+            let got = confirm_way(can_prompt, yes, &auth).ok();
+            assert_eq!(got, want, "{at}");
+            assert_eq!(got == Some(ConfirmWay::Unlock), unlock_like_freeze, "not freeze's rule: {at}");
+        }
+    }
+
+    /// The unlock signs only with rank 2: the arm of `confirm_queue` that
+    /// takes it calls the no-terminal signer, which offers the phone and this
+    /// device's Touch ID key, and nothing there reaches the owner key in a
+    /// file or the phrase. A rank-1 key unlocked into a rank-2 confirmation
+    /// would be the escalation the rank rule forbids.
+    #[test]
+    fn the_unlock_never_reaches_the_file_key_or_the_phrase() {
+        let src = tunlion_source_scan::source!("owner_ceremony.rs");
+        let body = &src[src.find("pub(crate) async fn confirm_queue(").unwrap()..src.find("/// How a blocking signer is allowed").unwrap()];
+        let arm = &body[body.find("ConfirmWay::Unlock =>").expect("the unlock arm")..];
+        let arm = &arm[..arm.find("ConfirmWay::Named").expect("the arm after it")];
+        assert!(arm.contains("sign_with_owner_auth_unattended("), "{arm}");
+        for n in ["sign_blocking(", "owner_key", "allows_rank1", "phrase"] {
+            assert!(!arm.contains(n), "the unlock arm names {n}: {arm}");
+        }
+        let op = tunlion_source_scan::source!("owner_proof.rs");
+        // The signer picks its way through `unattended_way` (the one reading
+        // of what an unattended unlock can use, shared with the rename's
+        // queue-or-unlock choice): the way is read there, so the Touch ID key
+        // is offered there, and none of the three reaches a file key or the
+        // phrase.
+        let body_of = |f: &str| {
+            let from = op.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let end = from + op[from..].find("\n}\n").unwrap();
+            &op[from..end]
+        };
+        for (f, offers) in [
+            ("pub(crate) fn sign_with_owner_auth_unattended(", "unattended_way("),
+            ("pub(crate) fn unattended_way(", "offered_touchid_key("),
+            ("fn phone_first_unattended(", "offered_touchid_key("),
+        ] {
+            let signer = body_of(f);
+            for n in ["owner_device", "interactive_offer", "load_owner_device_key", "RecoveryPhrase", "phrase_file", "Ed25519KeyPair"] {
+                assert!(!signer.contains(n), "{f} reaches {n}");
+            }
+            assert!(signer.contains(offers), "{f} offers no Touch ID key (through {offers})");
+        }
+        let signer = body_of("pub(crate) fn sign_with_owner_auth_unattended(");
+        assert!(signer.contains("UnattendedWay::TouchId =>") && signer.contains("sign_object_named("), "the signer signs with the Touch ID key the way names");
     }
 
     /// `pending confirm` is the ceremony too: its command owns no consent

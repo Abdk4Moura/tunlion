@@ -20,7 +20,6 @@ pub struct MountEntry {
     pub remote: String,
     pub pid: u32,
     pub read_only: bool,
-    #[serde(default)]
     pub auto_restore: bool,
     pub created: String,
 }

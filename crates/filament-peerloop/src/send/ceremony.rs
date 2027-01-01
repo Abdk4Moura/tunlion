@@ -238,10 +238,6 @@ pub struct Ceremony {
     /// stalled forever after "authenticated". Only routing, not a secret: a
     /// server that strips it just keeps the transfer on WebRTC.
     peer_direct: bool,
-    /// The peer can move a live transfer to direct QUIC at a frame boundary
-    /// (`handoff`, the make-before-break promotion). An older CLI advertises
-    /// `direct` without this and still tears its WebRTC link down at confirm.
-    peer_handoff: bool,
     /// This side will send a pairing `identity-expose` (it holds a device
     /// certificate) and re-send it until it is acknowledged. Advertised as
     /// `exposes: true` next to `expose_ack: 1` on our PAKE payloads.
@@ -377,7 +373,6 @@ impl Ceremony {
             resend: Resend::default(),
             nameplate: nameplate.to_string(),
             peer_direct: false,
-            peer_handoff: false,
             exposes: false,
             peer_expose_ack: false,
             peer_exposes: false,
@@ -591,7 +586,6 @@ impl Ceremony {
             "ek": b64_encode(self.session.kem_key()),
             "np": self.nameplate,
             "direct": true,
-            "handoff": 1,
         })))
     }
 
@@ -692,7 +686,6 @@ impl Ceremony {
             "scope": self.scope,
             "np": self.nameplate,
             "direct": true,
-            "handoff": 1,
         });
         // The encapsulating side's ciphertext rides on its confirmation; the
         // decapsulating side cannot confirm before it has it.
@@ -725,13 +718,6 @@ impl Ceremony {
     /// browser: callers must then keep the WebRTC link instead of promoting.
     pub fn peer_supports_direct(&self) -> bool {
         self.peer_direct
-    }
-
-    /// Whether the peer runs the make-before-break promotion. Without it the
-    /// promotion must behave as the peer expects (tear down at confirm), or
-    /// the peer's teardown and our handoff would race on a dying link.
-    pub fn peer_supports_handoff(&self) -> bool {
-        self.peer_direct && self.peer_handoff
     }
 
     /// Scope byte (mandatory, no default).
@@ -798,9 +784,6 @@ impl Ceremony {
             && data["direct"].as_bool() == Some(true)
         {
             self.peer_direct = true;
-            if data["handoff"].as_u64() == Some(1) {
-                self.peer_handoff = true;
-            }
         }
         // Read from either payload: the confirmation is re-sent until it
         // verifies, so by the time a secret is agreed a copy carrying the
@@ -1697,7 +1680,7 @@ mod tests {
     }
 
     /// A `pake-msg` lost in the relay leaves the peer deriving K from our
-    /// confirmation's element. The direct/handoff advertisement must ride that
+    /// confirmation's element. The direct advertisement must ride that
     /// frame too, or the peer never races and the promotion is skipped.
     #[test]
     fn the_direct_advertisement_rides_the_confirmation_when_the_element_is_lost() {
@@ -1706,14 +1689,12 @@ mod tests {
         let am = a.take_msg_payload().unwrap();
         // `b`'s element never reaches `a`: the relay lost that frame.
         assert!(matches!(b.on_signal(&am, None), Inbound::Consumed));
-        assert!(!a.peer_supports_direct() && !a.peer_supports_handoff());
+        assert!(!a.peer_supports_direct());
         let bc = b.take_confirm_payload(B_FPS.0, B_FPS.1).unwrap();
         assert_eq!(bc["direct"], json!(true), "the confirmation carries the advertisement");
-        assert_eq!(bc["handoff"], json!(1));
         assert!(matches!(a.on_signal(&bc, Some(A_FPS)), Inbound::Consumed));
         assert!(a.secret().is_some(), "K came from the confirmation's element");
         assert!(a.peer_supports_direct(), "direct is known without the element frame");
-        assert!(a.peer_supports_handoff(), "handoff is known without the element frame");
     }
 
     // ---- C30: the ceremony over a relay that loses or repeats frames --------
@@ -1996,25 +1977,6 @@ mod tests {
         assert!(b.secret().is_none() && b.aborted().is_none());
         assert!(matches!(b.on_signal(&a_conf, Some(B_FPS)), Inbound::Consumed));
         assert!(b.secret().is_some());
-    }
-
-    /// Two current CLIs advertise the make-before-break handoff. A 0.9.1 CLI
-    /// sends `direct` but no `handoff` (its payload, byte for byte, minus the
-    /// new field): facing it, the promotion must behave the old way.
-    #[test]
-    fn only_a_peer_that_advertises_handoff_is_handed_off() {
-        let (a, b) = run_pair("brave-otter", "brave-otter", "314");
-        assert!(a.peer_supports_handoff() && b.peer_supports_handoff());
-
-        let scope = filament_id::IntroScope::Device.to_byte();
-        let mut new_cli = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let mut old_side = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let mut from_old = old_side.take_msg_payload().unwrap();
-        assert_eq!(from_old["handoff"], json!(1), "a current CLI must advertise it");
-        from_old.as_object_mut().unwrap().remove("handoff");
-        assert!(matches!(new_cli.on_signal(&from_old, None), Inbound::Consumed));
-        assert!(new_cli.peer_supports_direct(), "0.9.1 still goes direct");
-        assert!(!new_cli.peer_supports_handoff(), "0.9.1 cannot answer path-promote");
     }
 
     /// A current CLI advertises that it acknowledges identity-expose, and

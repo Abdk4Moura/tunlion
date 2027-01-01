@@ -90,8 +90,28 @@ fn unload_with(target: &str, launchctl: &mut dyn FnMut(&[&str]) -> Ran, pause: &
     Err(format!("launchd still has {target} {}s after `launchctl bootout`", GONE_WITHIN.as_secs()))
 }
 
+/// [`unload`] for a system-domain job from a process that is not root: every
+/// launchctl run (the bootout and each print) goes through `elevate`, a
+/// command prefix such as `["/usr/bin/sudo", "-n"]`.
+#[cfg(target_os = "macos")]
+pub(crate) fn unload_elevated(target: &str, elevate: &[&str]) -> Result<(), String> {
+    unload_with(target, &mut |args| run_launchctl_via(elevate, args), &mut || std::thread::sleep(PROBE_EVERY))
+}
+
 fn run_launchctl(args: &[&str]) -> Ran {
-    match crate::platform::command("/bin/launchctl").args(args).output() {
+    run_launchctl_via(&[], args)
+}
+
+fn run_launchctl_via(elevate: &[&str], args: &[&str]) -> Ran {
+    let mut cmd = match elevate.split_first() {
+        Some((program, flags)) => {
+            let mut c = crate::platform::command(program);
+            c.args(flags).arg("/bin/launchctl");
+            c
+        }
+        None => crate::platform::command("/bin/launchctl"),
+    };
+    match cmd.args(args).output() {
         Ok(out) => Ran { code: out.status.code(), stderr: String::from_utf8_lossy(&out.stderr).trim().to_string() },
         Err(e) => Ran { code: None, stderr: format!("could not run launchctl: {e}") },
     }

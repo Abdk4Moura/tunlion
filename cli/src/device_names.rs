@@ -12,9 +12,7 @@
 //! match after normalizing and ignoring dashes and case (`homebox`, `HomeBox` and
 //! `"home box"` all find `home-box`), but only when exactly ONE device matches. Two
 //! candidates is a question for the person, never a guess, so it is refused
-//! with the list and the unknown-device exit code. Stored names are never
-//! renamed: a record saved as `home box` before this rule still resolves, both
-//! exactly and by the forgiving match.
+//! with the list and the unknown-device exit code.
 
 use crate::cli_def::{Cmd, DevicesAction};
 use crate::ui;
@@ -86,19 +84,32 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
 /// What the owner's signed objects say `key` is to this mesh ([`Standing`]):
 /// the one membership answer every surface reads (the listing's `state`, the
 /// refusal an initiator prints before it dials). `Outside` when this device
-/// holds no access store: it has no opinion.
-pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
+/// holds no access store: it has no opinion. `None` when it holds one that
+/// did not open: no verdict, so a listing never reads it as outside
+/// (`device_listing::section_facts` lists nothing on it).
+pub(crate) fn standing_read_here(key: &[u8; 32]) -> Option<filament_peerloop::access_store::Standing> {
     use filament_peerloop::access_store::{standing_of, PersistentAccessStore, Standing};
     if let Some(view) = crate::daemon_view::get() {
-        return view.standing(key);
+        return Some(view.standing(key));
+    }
+    if !PersistentAccessStore::exists(&crate::settings::config_dir()) {
+        return Some(Standing::Outside);
     }
     let now = crate::identity::now_secs();
     let me = crate::overlay::existing_pubkey_bytes();
     let read = |ps: &PersistentAccessStore| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now);
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
-        return got.unwrap_or(Standing::Outside);
+        return got;
     }
-    crate::access_book::read_active(read).unwrap_or(Standing::Outside)
+    crate::access_book::read_active(read)
+}
+
+/// [`standing_read_here`] for a refusal or a state word: an access store
+/// that did not open says nothing (`Outside`), as the state gate refuses
+/// such a store before any command runs. A listing reads
+/// [`standing_read_here`], never this.
+pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
+    standing_read_here(key).unwrap_or(filament_peerloop::access_store::Standing::Outside)
 }
 
 /// Is the device `key` one of this device's own owner's devices: enrolled with
@@ -118,6 +129,21 @@ pub(crate) fn owner_device_here(key: &[u8; 32]) -> bool {
     crate::access_book::read_active(read).unwrap_or(false)
 }
 
+/// Is the device `key` one of the owner's devices for a LISTING: enrolled,
+/// or enrolled and frozen (`access_store::is_owner_device_listed`). The fact
+/// `device_view::record_section` files a device by. `false` when this device
+/// holds no access store.
+pub(crate) fn owner_device_listed_here(key: &[u8; 32]) -> bool {
+    use filament_peerloop::access_store::{is_owner_device_listed, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let me = crate::overlay::existing_pubkey_bytes();
+    let read = |ps: &PersistentAccessStore| is_owner_device_listed(ps.store(), me.as_ref(), ps.local_state(), key, now);
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or(false);
+    }
+    crate::access_book::read_active(read).unwrap_or(false)
+}
+
 /// The key of the device a person calls `name` (as the CLI resolves names: the
 /// paired name, the owner's given name, a key name).
 pub(crate) fn key_called(name: &str) -> Option<[u8; 32]> {
@@ -129,15 +155,13 @@ pub(crate) fn owner_device_named(name: &str) -> bool {
     key_called(name).is_some_and(|key| owner_device_here(&key))
 }
 
-/// How a picker labels a device: one of the owner's own (`MY DEVICE`, by the
-/// store), one that carries another owner's certificate (`EXTERNAL`), or one
-/// only paired with (`PAIRED`).
+/// How a picker labels a device: the word of the section `devices` files it
+/// under (`Section::picker_word`, by `device_view::record_section`), so the
+/// picker and the list never disagree. Empty for a device no list shows.
 pub(crate) fn device_relation(name: &str) -> &'static str {
-    match key_called(name) {
-        Some(key) if owner_device_here(&key) => "MY DEVICE",
-        Some(key) if crate::device_view::cert_for_key(&key).is_some() => "EXTERNAL",
-        _ => "PAIRED",
-    }
+    let records = crate::devices_store::store().devices_records();
+    let record = record_in(&records, &DeviceAddr::new(name));
+    crate::device_view::record_section(record.unwrap_or(&serde_json::Value::Null), key_called(name)).map_or("", |s| s.picker_word())
 }
 
 /// The refusal for a command aimed at a device the owner removed or froze, in
@@ -314,21 +338,57 @@ pub(crate) fn taken_names_here() -> std::collections::HashMap<[u8; 32], String> 
     };
     // A pairing record bound to a key holds its label for that key: a new
     // device (a reset one re-joining under its old name included) is named
-    // apart from it, or its record would collide with the old key's.
-    if let Ok(records) = crate::devices_store::store().devices_snapshot() {
-        add_record_names(&mut taken, &records);
+    // apart from it, or its record would collide with the old key's. A
+    // removed device's record holds none, as its signed name does not
+    // (`record_held_name`).
+    let store = crate::devices_store::store();
+    if let Ok(records) = store.devices_snapshot() {
+        let removed = store.removed_record_keys_where(now, |_| true);
+        add_record_names(&mut taken, &records, &removed);
     }
     taken
 }
 
-/// Add every record's label, under the key it is bound to, to `taken`; a
-/// key the access store already names keeps that name. Pure.
-pub(crate) fn add_record_names(taken: &mut std::collections::HashMap<[u8; 32], String>, records: &[serde_json::Value]) {
-    use filament_peerloop::recv::store::{record_key, record_label};
+/// Before a device is recorded under `name`: the leftover record of a
+/// removed device that still goes by it is dropped, as it holds no name
+/// ([`filament_peerloop::recv::store::record_held_name`]). The record is
+/// found by its address ([`record_in`]) and dropped by its key. Without this
+/// the new device's pair secret was written onto the removed device's record
+/// and binding its own key to it was refused.
+pub(crate) fn release_removed_name(name: &str) -> anyhow::Result<()> {
+    let store = crate::devices_store::store();
+    let records = store.devices_snapshot()?;
+    let Some(key) = record_in(&records, &DeviceAddr::new(name)).and_then(record_key) else { return Ok(()) };
+    store.devices_release_removed(&key, crate::identity::now_secs())?;
+    Ok(())
+}
+
+/// Add the name every record holds ([`filament_peerloop::recv::store::record_held_name`]),
+/// under the key it is bound to, to `taken`; a key the access store already
+/// names keeps that name, and a key in `removed` holds none. Pure.
+pub(crate) fn add_record_names(
+    taken: &mut std::collections::HashMap<[u8; 32], String>,
+    records: &[serde_json::Value],
+    removed: &std::collections::HashSet<[u8; 32]>,
+) {
     for r in records {
-        if let (Some(label), Some(key)) = (record_label(r), record_key(r)) {
+        if let Some((key, label)) = filament_peerloop::recv::store::record_held_name(r, removed) {
             taken.entry(key).or_insert_with(|| label.to_string());
         }
+    }
+}
+
+/// The name a device or person joining by code gets: the name given when
+/// the code was made (`add NAME`, `--name`, the window's field), else the
+/// name the joiner announces for itself (`set name`, `TUNLION_NAME`, else
+/// its host's). A name is optional when making a code. The bool is true for
+/// the joiner's own name, so the success line says how to rename it. The
+/// one name rule ([`enrol_named`]) then keeps it apart from a name another
+/// device holds. Pure.
+pub(crate) fn joiner_name(given: Option<&str>, announced: &str) -> (String, bool) {
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => (g.to_string(), false),
+        None => (announced.to_string(), true),
     }
 }
 
@@ -471,6 +531,13 @@ pub(crate) fn known_devices() -> Vec<Known> {
     with_given_names(known, &given)
 }
 
+/// This device's name in the one device list ([`known_devices`]): the name the
+/// owner signed for it, else the name it goes by here. What another of the
+/// owner's devices lists it under, so a command to run there names it so.
+pub(crate) fn this_device_name() -> String {
+    known_devices().into_iter().find(|k| k.is_self).map_or_else(crate::display_name, |k| k.name)
+}
+
 /// A device the owner named goes by that name everywhere, even where a pairing
 /// record still holds the name it had when it paired: the signed name is the
 /// name, and requests still go under the record's name (`addr`). Pure.
@@ -537,12 +604,18 @@ pub(crate) fn with_member_labels(mut known: Vec<Known>, labels: &std::collection
 
 /// Does this verb take a device by name? Only then is the daemon asked what its
 /// links call their devices.
-fn takes_device(cmd: &Cmd) -> bool {
+pub(crate) fn takes_device(cmd: &Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Shell { .. } | Cmd::Ssh { .. } | Cmd::Exec { .. } | Cmd::Reach { .. } | Cmd::Forward { .. } | Cmd::Nc { .. }
             | Cmd::Doctor { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } | Cmd::Addr { .. } | Cmd::Expose { .. }
             | Cmd::Devices { .. } | Cmd::Set { .. } | Cmd::Send { .. } | Cmd::Add { .. }
+            // The owner commands resolve a device through `access_target`,
+            // by the same labelled list (a join-key member by its link name).
+            | Cmd::Grant { .. } | Cmd::Grants { action: Some(_) } | Cmd::Never { .. } | Cmd::Freeze { .. } | Cmd::Unfreeze { .. } | Cmd::Remove { .. }
+            // The owner's views name each device as `devices` lists it (a
+            // join-key member by its link name, never its key).
+            | Cmd::Rules | Cmd::Grants { action: None } | Cmd::Requests { .. } | Cmd::History { .. }
     )
 }
 
@@ -552,7 +625,9 @@ pub(crate) async fn links_for(cmd: &Cmd) -> Option<serde_json::Value> {
     if !takes_device(cmd) {
         return None;
     }
-    let warm = crate::ctl::try_list_warm().await;
+    // Data only: what the daemon answered; with no answer the command
+    // resolves names from this device's own records.
+    let warm = crate::ctl::try_list_warm().await.answered().cloned();
     // The daemon's answers about this device's access store, so this command
     // reads none of it itself (daemon_view.rs).
     crate::daemon_view::install(warm.as_ref());
@@ -597,6 +672,30 @@ pub(crate) fn daemon_refusal_note(name: &str) -> String {
     refusal_note(name, crate::l2::refusal_of(warm, &DeviceAddr::new(name)).as_ref())
 }
 
+/// The name a printed command (`tunlion shell NAME`) calls the device that
+/// `address` (its key name, the address a request goes under) names: its
+/// listed `label` when that is one plain word and typing it resolves, exactly,
+/// to the same device; else `address`. This resolver decides, so a command a
+/// surface prints (`devices --json` `commandName`) resolves as printed. Pure.
+pub(crate) fn command_name_in(label: &str, address: &str, known: &[Known]) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let plain = !label.is_empty() && !label.starts_with('-') && label.chars().all(word);
+    match (resolve_known(label, known), resolve_known(address, known)) {
+        (Resolution::Exact(a), Resolution::Exact(b) | Resolution::Unique(b)) if plain && a == b => label.to_string(),
+        _ => address.to_string(),
+    }
+}
+
+/// [`command_name_in`] for every `devices --json` row, as `commandName`.
+pub(crate) fn set_command_names(rows: &mut [serde_json::Value], warm: Option<&serde_json::Value>) {
+    let known = known_labelled(warm);
+    for row in rows {
+        let Some(label) = row["name"].as_str().map(str::to_string) else { continue };
+        let address = row["keyName"].as_str().filter(|k| !k.is_empty()).unwrap_or(&label).to_string();
+        row["commandName"] = serde_json::json!(command_name_in(&label, &address, &known));
+    }
+}
+
 /// The one device list, labelled the way the listing labels it.
 fn known_labelled(warm: Option<&serde_json::Value>) -> Vec<Known> {
     with_member_labels(known_devices(), &crate::dispatch::devices_view::member_labels_here(warm))
@@ -625,6 +724,12 @@ pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
         Resolution::Exact(n) => return Resolution::Exact(addr_of(&n)),
         Resolution::Unique(n) => return Resolution::Unique(addr_of(&n)),
         r => return r,
+    }
+    // The address itself (a key name a verb already resolved, handed on to
+    // the `tunlion nc` an ssh ProxyCommand runs) is that device, exactly: it
+    // is not a key prefix that happened to match one.
+    if let Some(addr) = known.iter().filter_map(|k| k.addr.as_deref()).find(|a| filament_peerloop::device_name::name_matches(a, input.trim())) {
+        return Resolution::Exact(addr.to_string());
     }
     let mut hits: Vec<&Known> = Vec::new();
     for k in known {
@@ -709,7 +814,9 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
     match resolve_known(input, known) {
         Resolution::Exact(n) => Ok(n),
         Resolution::Unique(n) => {
-            ui::say(&ui::paint(ui::Tone::Dim, &format!("  {input} \u{2192} {n}")));
+            if let Some(note) = resolved_note(input, &n, known) {
+                ui::say(&ui::paint(ui::Tone::Dim, &note));
+            }
             Ok(n)
         }
         Resolution::Ambiguous(hits) => Err(crate::exit_codes::err(
@@ -718,6 +825,18 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
         )),
         Resolution::NoMatch => Ok(input.to_string()),
     }
+}
+
+/// The line that tells a person which device a partial name they typed
+/// resolved to (`  bui \u{2192} build-1`): THE one wording for it. The device is
+/// named as a person knows it ([`address_shown_in`]), never by the key name a
+/// request goes under; a name that already says exactly that gets no line.
+/// Pure.
+pub(crate) fn resolved_note(input: &str, address: &str, known: &[Known]) -> Option<String> {
+    let name = address_shown_in(address, known);
+    let typed = input.trim();
+    let said = |n: &str| filament_peerloop::device_name::name_matches(n, typed);
+    (!said(&name) && !said(address)).then(|| format!("  {typed} \u{2192} {name}"))
 }
 
 /// [`resolve_arg_in`] for a verb that acts on this device's own record of a
@@ -838,11 +957,60 @@ pub(crate) fn pairing_in(
     pending.iter().find(|(n, _)| filament_peerloop::device_name::name_matches(n, name)).cloned()
 }
 
-/// Does `name` reach a device here: a pairing of that name, or a member the
-/// owner made (reached over the daemon's link)? The one answer for every verb
-/// that checks its target before it dials. Pure over the stores.
+/// How this device reaches the device a name names: THE one answer to "may I
+/// dial this device by name, and how" that every verb reads (exec, shell,
+/// ssh, forward, the SOCKS proxy, send, mount, sync, ping), through
+/// [`reach_of`]. Two deciders used to answer it: forward and the proxy asked
+/// "a pairing or a key member", which missed an owner device a key member met
+/// (`exec studio` ran while `forward studio:11434` said "no known device",
+/// agent demo 2027-01-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// A pairing of that name: dialled with its pair secret.
+    Paired,
+    /// One of the owner's devices this device holds the fleet secret and an
+    /// indexed record for: dialled on the fleet rendezvous.
+    Fleet,
+    /// A member reached only over the link this device's daemon holds with
+    /// it: a join-key member (or any member this device knows by its signed
+    /// `Enrol` only), or an owner device this device met but holds no fleet
+    /// secret to dial cold.
+    DaemonLink,
+    /// No device by that name here.
+    Unknown,
+}
+
+/// [`Reach`] over its facts, in the order that decides: a pairing first, then
+/// a member known only by its key, then a cold fleet path, then an owner
+/// device met with no cold path. Pure.
+pub(crate) fn reach_in(paired: bool, key_member_only: bool, fleet_dialable: bool, unpaired_owner_device: bool) -> Reach {
+    if paired {
+        Reach::Paired
+    } else if key_member_only {
+        Reach::DaemonLink
+    } else if fleet_dialable {
+        Reach::Fleet
+    } else if unpaired_owner_device {
+        Reach::DaemonLink
+    } else {
+        Reach::Unknown
+    }
+}
+
+/// [`Reach`] for `name` (an address a verb resolved), over the stores now.
+pub(crate) fn reach_of(name: &str) -> Reach {
+    reach_in(
+        pairing_of(name).is_some(),
+        is_key_member_only(name),
+        crate::fleet_indexed_name(name) && crate::fleet::rv().is_some(),
+        is_unpaired_owner_device(name),
+    )
+}
+
+/// Does `name` reach a device here at all ([`reach_of`])? For a verb that
+/// checks its target before it binds or dials (forward, the proxy).
 pub(crate) fn is_reachable_name(name: &str) -> bool {
-    pairing_of(name).is_some() || is_key_member_only(name)
+    reach_of(name) != Reach::Unknown
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
@@ -1029,10 +1197,6 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
                     )?,
                     new: normalize_new_name(&new)?,
                 }),
-                Some(DevicesAction::Vouch { a, b }) => Some(DevicesAction::Vouch {
-                    a: resolve_arg_in(&a, &known())?,
-                    b: resolve_arg_in(&b, &known())?,
-                }),
                 None => None,
             };
             Cmd::Devices { action, json }
@@ -1080,11 +1244,14 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
                 if is_add_kind(&v) {
                     return Ok(v);
                 }
+                let known_list = known;
                 let known: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
                 match resolve(&v, &known) {
                     Resolution::Exact(n) => Ok(n),
                     Resolution::Unique(n) => {
-                        ui::say(&ui::paint(ui::Tone::Dim, &format!("  {v} \u{2192} {n}")));
+                        if let Some(note) = resolved_note(&v, &n, &known_list) {
+                            ui::say(&ui::paint(ui::Tone::Dim, &note));
+                        }
                         Ok(n)
                     }
                     Resolution::Ambiguous(hits) => Err(crate::exit_codes::err(
@@ -1112,6 +1279,20 @@ pub(crate) fn canonicalize_cmd_with(cmd: Cmd, warm: Option<serde_json::Value>) -
 
 #[cfg(test)]
 mod tests {
+    /// One reach decision for every verb: a pairing, then a member known
+    /// only by its key, then a cold fleet path, then an owner device met with
+    /// no cold path (the agent demo's `studio`, seen from a key member: `exec`
+    /// reached it, `forward` called it unknown), else no device.
+    #[test]
+    fn one_reach_decides_every_verb() {
+        use super::{reach_in, Reach};
+        assert_eq!(reach_in(true, true, true, true), Reach::Paired);
+        assert_eq!(reach_in(false, true, true, false), Reach::DaemonLink, "a join-key member");
+        assert_eq!(reach_in(false, false, false, true), Reach::DaemonLink, "an owner device a key member met");
+        assert_eq!(reach_in(false, false, true, true), Reach::Fleet, "a fleet-dialable owner device");
+        assert_eq!(reach_in(false, false, false, false), Reach::Unknown);
+    }
+
     /// A device that joined with a join key met the owner device dev-a (its
     /// record names it) and the store counts dev-a in the mesh: with dev-a
     /// offline, an exec is told dev-a is reached over the daemon's link,
@@ -1203,15 +1384,6 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_name_with_a_space_still_resolves() {
-        // Saved before the rule; never renamed behind the person's back.
-        let known = names(&["home box", "desk"]);
-        assert_eq!(resolve("home box", &known), Resolution::Exact("home box".into()));
-        assert_eq!(resolve("home-box", &known), Resolution::Unique("home box".into()));
-        assert_eq!(resolve("homebox", &known), Resolution::Unique("home box".into()));
-    }
-
-    #[test]
     fn device_prefixed_targets_keep_their_tail() {
         let known = vec![Known::named("home-box")];
         assert_eq!(resolve_prefixed("HomeBox:5432", &known, true).unwrap(), "home-box:5432");
@@ -1244,6 +1416,26 @@ mod tests {
         let revoked = crate::daemon_health::Held { refused: filament_peerloop::refusal::Refused::plain("device revoked"), claimed: false };
         let said = refusal_note("dovm", Some(&revoked));
         assert!(said.contains("refused this device: device revoked") && said.contains("join again"), "{said}");
+    }
+
+    /// The address a verb resolved (a key name) handed on to another
+    /// tunlion (the `tunlion nc` of an ssh ProxyCommand) is that device
+    /// exactly: no line. A partial name gets the one line, naming the device
+    /// by its name, never by its key name (`ssh build-1` printed
+    /// "dee14e84c0c69ce039d3 \u{2192} dee14e84c0c69ce039d3", 2027-01-01).
+    #[test]
+    fn an_address_resolves_exactly_and_the_note_names_the_device() {
+        use filament_peerloop::device_ref::DeviceRef;
+        let key = [0xde; 32];
+        let addr = DeviceRef::for_key(&key, None).key_name;
+        let known = vec![Known { name: "build-1".into(), key: Some(key), addr: Some(addr.clone()), is_self: false }];
+        assert_eq!(resolve_known(&addr, &known), Resolution::Exact(addr.clone()));
+        assert_eq!(resolve_known(&addr.to_ascii_uppercase(), &known), Resolution::Exact(addr.clone()));
+        assert_eq!(resolved_note(&addr, &addr, &known), None);
+        assert_eq!(resolved_note("build-1", &addr, &known), None);
+        assert_eq!(resolved_note("bui", &addr, &known).as_deref(), Some("  bui \u{2192} build-1"));
+        assert_eq!(resolve_known(&hex::encode(key), &known), Resolution::Unique(addr.clone()), "the full key is a key match");
+        assert_eq!(resolved_note(&hex::encode(key), &addr, &known).as_deref(), Some(format!("  {} \u{2192} build-1", hex::encode(key)).as_str()));
     }
 
     #[test]
@@ -1342,6 +1534,30 @@ mod tests {
         assert_eq!(named_for_display("nothing to change", &known), "nothing to change");
     }
 
+    /// B2: a printed command names a device by its label only when this
+    /// resolver takes the label, exactly, to that device; else by its key
+    /// name. Two devices drawn alike, a label with a space, or a label that
+    /// is another device's name all print the key name.
+    #[test]
+    fn a_printed_command_names_what_the_resolver_resolves() {
+        let (a, b, c) = ([0x41; 32], [0x42; 32], [0x43; 32]);
+        let kn = |k: &[u8; 32]| filament_peerloop::device_ref::DeviceRef::for_key(k, None).key_name;
+        let known = addressed_by_key(vec![
+            Known { name: "dovm".into(), key: Some(a), addr: None, is_self: false },
+            Known { name: "my mac".into(), key: Some(b), addr: None, is_self: false },
+            Known { name: "pixel".into(), key: Some(c), addr: None, is_self: false },
+        ]);
+        assert_eq!(command_name_in("dovm", &kn(&a), &known), "dovm");
+        assert_eq!(command_name_in("my mac", &kn(&b), &known), kn(&b), "not one word");
+        assert_eq!(command_name_in("pixel", &kn(&a), &known), kn(&a), "the label is another device's name");
+        assert_eq!(command_name_in("DOVM", &kn(&a), &known), kn(&a), "only an exact name");
+        let twice = addressed_by_key(vec![
+            Known { name: "dovm".into(), key: Some(a), addr: None, is_self: false },
+            Known { name: "dovm".into(), key: Some(c), addr: None, is_self: false },
+        ]);
+        assert_eq!(command_name_in("dovm", &kn(&a), &twice), kn(&a), "two devices go by it");
+    }
+
     #[test]
     fn a_record_holds_its_own_key() {
         let key = [0x33; 32];
@@ -1379,17 +1595,20 @@ mod tests {
     }
 }
 
-/// The overlay addresses `addr` shows for a device: derived from its key when
-/// the resolver knows one (an address is the hash of the key, so no pairing
-/// record is needed), else the record's stored ones. When it was last seen and
-/// how it is reached are not here: they are the `devices` row's. Pure.
-pub(crate) fn addr_facts(key: Option<[u8; 32]>, stored: Option<(Option<String>, Option<String>)>) -> (Option<String>, Option<String>) {
+/// The overlay addresses `addr` shows for a device: the v6 derived from its
+/// key when the resolver knows one (an address is the hash of the key, so no
+/// pairing record is needed), else the record's stored one; the v4 only when
+/// the key holds it as the daemon decides (`held`, `l3::v4_owner`), since a v4
+/// address can be shared and then routes to its holder. When it was last seen
+/// and how it is reached are not here: they are the `devices` row's. Pure.
+pub(crate) fn addr_facts(
+    key: Option<[u8; 32]>,
+    stored: Option<(Option<String>, Option<String>)>,
+    held: &filament_peerloop::l3::v4_owner::Held,
+) -> (Option<String>, Option<String>) {
     match key {
-        Some(k) => (
-            Some(filament_overlay::addr_from_pubkey(&k).to_string()),
-            Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
-        ),
-        None => stored.unwrap_or((None, None)),
+        Some(k) => (Some(filament_overlay::addr_from_pubkey(&k).to_string()), held.held_by(&k).map(|a| a.to_string())),
+        None => (stored.and_then(|(v6, _)| v6), None),
     }
 }
 
@@ -1483,12 +1702,26 @@ mod addr_tests {
 
     /// `addr` for a device with an owner Enrol and no pairing record used to
     /// say "no device named": the one resolver knows it by key.
+    fn held(claims: &[([u8; 32], u64)]) -> filament_peerloop::l3::v4_owner::Held {
+        use filament_peerloop::l3::v4_owner::{decide, Claim, Rank};
+        let cs: Vec<_> = claims
+            .iter()
+            .map(|(k, n)| (filament_overlay::addr_v4_from_pubkey(k), Claim { key: *k, rank: Rank::Outside, first: Some(*n) }))
+            .collect();
+        decide(&cs)
+    }
+
     #[test]
     fn a_device_known_only_by_key_has_an_address() {
         let key = [9u8; 32];
-        let (v6, v4) = addr_facts(Some(key), None);
+        let (v6, v4) = addr_facts(Some(key), None, &held(&[(key, 0)]));
         assert_eq!(v6.unwrap(), filament_overlay::addr_from_pubkey(&key).to_string());
         assert!(v4.is_some());
+        // A v4 address is shown only for the key that holds it: one nobody
+        // decided, or a stored one from a record, is never printed.
+        assert_eq!(addr_facts(Some(key), None, &held(&[])).1, None);
+        let stored = Some((Some("fdf1::9".to_string()), Some("198.18.0.9".to_string())));
+        assert_eq!(addr_facts(None, stored, &held(&[])), (Some("fdf1::9".to_string()), None));
         // And the name it is asked by resolves to that key: its signed name,
         // or the key name the listing prints.
         let known = vec![Known { name: "dovm".into(), key: Some(key), addr: None, is_self: false }];
@@ -1497,6 +1730,23 @@ mod addr_tests {
         for asked in ["dovm", key_name.as_str()] {
             assert_eq!(key_named(&known, &given, asked), Some(key), "{asked}");
         }
+    }
+
+    /// Two keys that derive one v4 address: `addr` prints it for the key
+    /// that holds it and for no other, as the daemon routes it.
+    #[test]
+    fn addr_shows_a_shared_v4_address_only_for_its_holder() {
+        let mut seen = std::collections::HashMap::new();
+        let (a, b) = (0u64..)
+            .find_map(|i| {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&i.to_le_bytes());
+                seen.insert(filament_overlay::addr_v4_from_pubkey(&k), k).map(|j| (j, k))
+            })
+            .unwrap();
+        let h = held(&[(a, 0), (b, 1)]);
+        assert!(addr_facts(Some(a), None, &h).1.is_some());
+        assert_eq!(addr_facts(Some(b), None, &h).1, None);
     }
 }
 
@@ -1755,7 +2005,7 @@ mod record_names_tests {
         let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
         let records = vec![json!({"label": "boxa", "secret": "s", "deviceKey": hex::encode(old)})];
         let mut taken = std::collections::HashMap::new();
-        add_record_names(&mut taken, &records);
+        add_record_names(&mut taken, &records, &Default::default());
         let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
         let obj = enrol_named_among(&mut among, new, None, "boxa");
         assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n != "boxa"), "{obj:?}");
@@ -1764,7 +2014,54 @@ mod record_names_tests {
         assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n == "boxa"), "{obj:?}");
         // An unbound record (no key yet) holds no name for anyone.
         let mut taken = std::collections::HashMap::new();
-        add_record_names(&mut taken, &[json!({"label": "boxc", "secret": "s"})]);
+        add_record_names(&mut taken, &[json!({"label": "boxc", "secret": "s"})], &Default::default());
         assert!(taken.is_empty());
+    }
+
+    /// ONE NAME RULE: a removed device holds no name, its leftover pairing
+    /// record included. A device joining under that name (no name given, so
+    /// the one it announces) is signed it as it is, with no suffix and no
+    /// line about a held name.
+    #[test]
+    fn a_removed_devices_record_holds_no_name() {
+        let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
+        let records = vec![json!({"label": "dev-c", "deviceKey": hex::encode(old)})];
+        let removed: std::collections::HashSet<[u8; 32]> = [old].into();
+        let mut taken = std::collections::HashMap::new();
+        add_record_names(&mut taken, &records, &removed);
+        assert!(taken.is_empty(), "{taken:?}");
+        let mut among: std::collections::BTreeMap<[u8; 32], String> = taken.into_iter().collect();
+        let (want, _) = super::joiner_name(None, "dev-c");
+        assert_eq!(held_name_line(&among, Some(&new), &want), None);
+        let obj = enrol_named_among(&mut among, new, None, &want);
+        assert!(matches!(&obj, tunlion_objects::Object::Enrol { name: Some(n), .. } if n == "dev-c"), "{obj:?}");
+    }
+}
+
+#[cfg(test)]
+mod joiner_name_tests {
+    use super::{enrol_named_among, joiner_name};
+
+    /// A code made without a name: the joiner gets the name it announced for
+    /// itself, said as a default (the success line names `devices rename`).
+    /// A name given when the code was made wins; a blank one is no name.
+    #[test]
+    fn a_joiner_without_a_given_name_takes_its_own() {
+        assert_eq!(joiner_name(None, "named-joiner"), ("named-joiner".to_string(), true));
+        assert_eq!(joiner_name(Some(""), "named-joiner"), ("named-joiner".to_string(), true));
+        assert_eq!(joiner_name(Some("  "), "named-joiner"), ("named-joiner".to_string(), true));
+        assert_eq!(joiner_name(Some(" phone "), "named-joiner"), ("phone".to_string(), false));
+    }
+
+    /// Two devices announcing the same name keep the one name rule: the
+    /// second is given the suffixed name, as a given name would be.
+    #[test]
+    fn an_announced_name_already_held_is_suffixed_like_a_given_one() {
+        let (old, new) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut taken: std::collections::BTreeMap<[u8; 32], String> = [(old, "laptop".to_string())].into();
+        let (want, _) = joiner_name(None, "laptop");
+        let obj = enrol_named_among(&mut taken, new, None, &want);
+        let tunlion_objects::Object::Enrol { name: Some(given), .. } = &obj else { panic!("{obj:?}") };
+        assert!(given.starts_with("laptop-") && given != "laptop", "{given}");
     }
 }

@@ -7,6 +7,7 @@
 //! `file-end` and the same source-failure mapping. `send_source`,
 //! `pake_ceremony` and `send_liveness` are shims over the same library modules.
 use crate::DEFAULT_SERVER;
+use filament_peerloop::link_manager::liveness::carries;
 use crate::MAX_ATTEMPTS;
 use crate::PakeInbound;
 use crate::SendOutcome;
@@ -81,12 +82,12 @@ pub(crate) use wording::{establish_timeout_hint, missing_input, no_peer_hint, re
 #[cfg(test)]
 pub(crate) use wording::offline_message;
 
-/// Offer the remember secret on EVERY live transport for the ceremony peer
-/// (primary plus parallel workers). A make-before-break promotion can have the
-/// receiver reading the new path while `conn.transport()` still names the old
-/// one; a single-transport send was lost exactly there, the sender stored its
-/// half, and neither side remembered the other. Repeats are safe because the
-/// receiver stores a repeated secret idempotently.
+/// Offer the remember secret on the ceremony peer's own link transport, not
+/// `conn.transport()`: a make-before-break promotion can have the receiver
+/// reading the new path while `conn.transport()` still names the old one; a
+/// send there was lost, the sender stored its half, and neither side
+/// remembered the other. Repeats are safe because the receiver stores a
+/// repeated secret idempotently.
 ///
 /// Only to the code's confirmed session on a link the ceremony covers
 /// (`Conn::holds_code_authority`): a rebuilt link is offered nothing.
@@ -94,24 +95,12 @@ async fn offer_pair_keep(conn: &Conn, pid: &str, secret: &str) -> bool {
     if !conn.holds_code_authority(pid).await {
         return false;
     }
-    let Some(link) = conn.link(pid) else {
+    let Some(t) = conn.link(pid).and_then(|l| l.transport.clone()) else {
         return false;
     };
-    let mut transports: Vec<Arc<dyn Transport>> = Vec::new();
-    if let Some(t) = &link.transport {
-        transports.push(t.clone());
-    }
-    transports.extend(link.workers.iter().cloned());
-    let mut handed = false;
-    for t in transports {
-        if t.send_control(&json!({ "type": "pair-keep", "secret": secret }))
-            .await
-            .is_ok()
-        {
-            handed = true;
-        }
-    }
-    handed
+    t.send_control(&json!({ "type": "pair-keep", "secret": secret }))
+        .await
+        .is_ok()
 }
 
 /// A sending `--remember` the receiver accepted, with the certificate it
@@ -714,16 +703,20 @@ pub(crate) async fn send_cmd(
     // the existing paths apply and nothing is lost.
     let brokered_target: Option<(DeviceAddr, String)> = match (to.as_ref().map(DeviceAddr::address_form), fleet::rv()) {
         (Some(t), Some(_)) if brokers_rendezvous(fleet_indexed_name(t), key_target.is_some()) => match ctl::try_fleet_rendezvous(t).await {
-            Some(sec) => {
+            ctl::DaemonReply::Answered(sec) => {
                 ui::debug(&format!(
                     "fleet: daemon brokered a private rendezvous with '{t}'"
                 ));
                 Some((DeviceAddr::new(t), sec))
             }
-            None => {
-                ui::debug(&format!(
-                    "fleet: no brokered rendezvous for '{t}'; falling back"
-                ));
+            // The daemon's no, or no daemon: the other paths below apply,
+            // and say their own words when none reaches the target.
+            ctl::DaemonReply::Refused(why) => {
+                ui::debug(&format!("fleet: the daemon brokered no rendezvous for '{t}' ({why}); falling back"));
+                None
+            }
+            ctl::DaemonReply::NoAnswer(why) => {
+                ui::debug(&format!("fleet: no brokered rendezvous for '{t}' ({why}); falling back"));
                 None
             }
         },
@@ -765,7 +758,7 @@ pub(crate) async fn send_cmd(
                 // feature should not be the default: without the opt-in,
                 // `send --to <sibling>` keeps the clear "not yet a send target"
                 // message rather than an error that reads like a security alarm.
-                // Set TUNLION_FLEET_SEND=1 to work on it. The former implementation audit is archived in docs/archive/handoffs/WORK-STATE-2026-09-03.md.
+                // Set TUNLION_FLEET_SEND=1 to work on it.
                 if std::env::var("TUNLION_FLEET_SEND").as_deref() != Ok("1") {
                     return None;
                 }
@@ -1279,7 +1272,7 @@ pub(crate) async fn send_cmd(
         if let Some(wp) = warm_pid.clone() {
             let gone = conn
                 .transport_of(&wp)
-                .is_none_or(|t| Conn::transport_severed(t.as_ref()));
+                .is_none_or(|t| !carries(&t));
             let stalled_out = warm_stall_since.is_some_and(|at| at.elapsed() >= WARM_STALL_GRACE);
             if gone || stalled_out {
                 let why = if stalled_out {
@@ -1868,26 +1861,12 @@ pub(crate) async fn send_cmd(
                     .await
                     .iter()
                     .any(|o| !o.done && !o.declined && !o.accepted_once);
-            // The half-open link: an offer is out, and a peer that keepalives
-            // has sent nothing for DC_PEER_SILENT. Its answer cannot reach us
-            // (its channel died, or it dropped the link and the close was
-            // lost), while our own writes still drain, so nothing else here
-            // sees it before the answer bound. Sever it so the watchdog below
-            // repairs it the way it repairs a channel that died mid-transfer.
-            if let Some(t) = conn.transport_of(&active) {
-                if offer_link_half_open(unanswered, receiver_asking, t.keepalive_silence_ms())
-                    && !Conn::transport_severed(t.as_ref())
-                {
-                    ui::debug(&format!(
-                        "  no word from the receiver for {}s while an offer waits: severing the link to re-dial",
-                        t.keepalive_silence_ms().unwrap_or_default() / 1000
-                    ));
-                    conn.sever_after_notice(&active).await;
-                }
-            }
+            // A half-open link (the receiver silent on the channel past
+            // DC_PEER_SILENT) is severed by the link registry's verdict
+            // (`Conn::observe_heartbeats`, above), and reads severed here.
             let severed = conn
                 .transport_of(&active)
-                .is_some_and(|t| Conn::transport_severed(t.as_ref()));
+                .is_some_and(|t| !carries(&t));
             let in_flight = {
                 let out = outgoing.lock().await;
                 let streaming = out.iter().any(|o| o.accepted_once && !o.sent);
@@ -2098,7 +2077,7 @@ pub(crate) async fn send_cmd(
                 let full = format!("{send_words}-{send_nameplate}");
                 // Under --json the code is data a script needs BEFORE the
                 // send ends: an event line on stdout now, the result object
-                // at the end (docs/ui/OUTPUT.md). It was on stderr only.
+                // at the end (docs/contributing/output-rules.md). It was on stderr only.
                 if exit_codes::json_mode() {
                     ui::json_event(&json!({
                         "event": "code",
@@ -2306,22 +2285,13 @@ pub(crate) async fn send_cmd(
                 // rung-1: a relayed transport-offer carries the peer's direct
                 // candidates, kick off the simultaneous-open + auth race.
                 if data["type"].as_str() == Some("transport-offer") {
-                    let cands: Vec<String> = data["addrs"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    // rung-2: optional server-reflexive candidate for hole-punch.
-                    let srflx = data["srflx"].as_str().map(String::from);
-                    // #237: the candidate the peer adopted on the server's say-so
-                    // alone (the one OUR race will dial and may have to name),
-                    // and the peer's protocol version (gates the observed-address
-                    // exchange; an offer without `proto` is an older build).
-                    let peer_server_public = data["server_public"].as_str().map(String::from);
-                    let peer_proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
+                    // The one reading of a wire offer (`Conn::wire_offer`): it
+                    // records the offer's nonce, which this end's race binds.
+                    // `srflx` is the optional server-reflexive candidate for
+                    // hole-punch (rung 2); `peer_server_public` (#237) the
+                    // candidate the peer adopted on the server's say-so alone
+                    // (the one OUR race will dial and may have to name).
+                    let (cands, srflx, peer_server_public, ch) = conn.wire_offer(&from, &data);
                     // P5 (GAP-6): a `probe:true` offer is a relay->direct UPGRADE
                     // probe from the other end. If we're serving this peer on relay
                     // and have no probe of our own yet, ARM one so the symmetric
@@ -2345,7 +2315,6 @@ pub(crate) async fn send_cmd(
                             cands,
                             srflx,
                             peer_server_public,
-                            peer_proto,
                         );
                     } else {
                         let known = conn.links.get(&from).and_then(|l| crate::device_names::pairing_of(&l.name));
@@ -2358,19 +2327,9 @@ pub(crate) async fn send_cmd(
                                 cands,
                                 srflx,
                                 peer_server_public,
-                                peer_proto,
                             );
                         } else {
-                            conn.buffer_offer(
-                                &from,
-                                (
-                                    cands,
-                                    srflx,
-                                    peer_server_public,
-                                    peer_proto,
-                                    data["ch"].as_str().map(String::from),
-                                ),
-                            );
+                            conn.buffer_offer(&from, (cands, srflx, peer_server_public, ch));
                         }
                     }
                     continue;
@@ -2442,7 +2401,6 @@ pub(crate) async fn send_cmd(
                                                 &from,
                                                 &sec,
                                                 crate::conn::PromoteRole::Lead,
-                                                cer.peer_supports_handoff(),
                                             )
                                             .await
                                         } else {
@@ -2523,12 +2481,8 @@ pub(crate) async fn send_cmd(
             // ChannelReady, the transfer logic rides the trait unchanged.
             Ev::DirectReady(pid, t, route) => {
                 let verdict = conn.adopt_direct(&pid, t.clone(), route);
-                let tkey = match verdict {
-                    crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,
-                    _ => continue,
-                };
-                if let Some(k) = tkey.filter(|_| route != filament_transport::lan::ROUTE_LAN) {
-                    conn.spawn_direct_workers(&pid, &t, k);
+                if !matches!(verdict, crate::conn::DirectAdoption::Adopted { .. }) {
+                    continue;
                 }
                 let _ = tx.send(Ev::sourced_channel_ready(pid, t));
             }
@@ -2551,12 +2505,6 @@ pub(crate) async fn send_cmd(
                 }
                 filament_transport::lan::LanEvent::PairingNearby { .. } => {}
             },
-            Ev::DirectWorkersReady(pid, workers, primary_source) => {
-                if conn.accept_workers_ready(&pid, workers, primary_source) {
-                    let count = conn.link(&pid).map(|l| l.workers.len()).unwrap_or(0);
-                    crate::ui::debug(&format!("worker transports ready: {pid} {count} workers"));
-                }
-            }
             // P5 (GAP-6): a relay->direct upgrade probe's direct standby connected
             // ALONGSIDE the live relay link. Do NOT adopt it (that would clobber the
             // serving relay link); stash it as a warm standby and enter VERIFY. The
@@ -3061,24 +3009,6 @@ pub(crate) async fn send_cmd(
                             "refusing to send to '{fleet_target_name}': its certificate did not verify ({e})",
                                 fleet_target_name = fleet_target_name.shown()
                         ),
-                    }
-                }
-                Some("worker-ports") => {
-                    let pid = v["for"].as_str().unwrap_or_default();
-                    ui::trace(&format!(
-                        "[T:SERVE] worker-ports handler: looking up key={pid}"
-                    ));
-                    if let Some(tx) = conn.worker_port_tx.remove(pid) {
-                        ui::trace(&format!("[T:SERVE] worker-ports handler: FOUND key={pid}"));
-                        let ports: Vec<u16> = v["ports"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|p| p.as_u64().map(|x| x as u16))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let _ = tx.send(ports);
                     }
                 }
                 // #30 GAP 1: a one-shot sender must ANSWER the receiver's
@@ -3610,18 +3540,6 @@ pub(crate) async fn send_cmd(
                         }
                     }
                     let Some(t) = conn.transport() else { continue };
-                    // Build transport list: primary + any parallel QUIC workers.
-                    let workers = conn
-                        .link(&pid)
-                        .map(|l| l.workers.clone())
-                        .unwrap_or_default();
-                    let mut transports = vec![t];
-                    // A receiver writing to a stream (`receive -o -`, a pipe)
-                    // asks for one in-order stream; splitting the file across
-                    // parallel links would make it hold the later ranges.
-                    if !crate::transfer_truth::accept_is_sequential(&v) {
-                        transports.extend(workers);
-                    }
                     let offset = v["offset"].as_u64().unwrap_or(0);
                     let id = v["id"].as_str().unwrap_or_default().to_string();
                     {
@@ -3637,7 +3555,7 @@ pub(crate) async fn send_cmd(
                     // path to tiny chunks. On QUIC max_payload() is far larger, so
                     // far fewer chunks pass through the receiver's single event-loop
                     // consumer (record_range + seek + write) per byte.
-                    let chunk = transports[0].max_payload();
+                    let chunk = t.max_payload();
                     let tx2 = tx.clone();
                     // #28 test hook: the active peer's sid, so the streamer can
                     // synthesize a peer-left for it mid-flight (see stream_one).
@@ -3650,7 +3568,7 @@ pub(crate) async fn send_cmd(
                         let replaced = stop.clone();
                         match filament_peerloop::send::stream::stream_one(
                             out,
-                            transports,
+                            t,
                             id.clone(),
                             offset,
                             chunk,
@@ -3945,7 +3863,7 @@ pub(crate) async fn send_cmd(
                         .active
                         .as_ref()
                         .and_then(|a| conn.transport_of(a))
-                        .is_none_or(|t| Conn::transport_severed(t.as_ref()));
+                        .is_none_or(|t| !carries(&t));
                     let successor = if active_dead {
                         conn.links
                             .iter()
@@ -3955,7 +3873,7 @@ pub(crate) async fn send_cmd(
                                     .as_ref()
                                     .is_some_and(|(_, s)| channel_of(s) == channel)
                                     && l.transport.as_ref().is_some_and(|t| {
-                                        !Conn::transport_severed(t.as_ref())
+                                        carries(t)
                                     })
                             })
                             .map(|(pid, l)| (pid.clone(), l.transport.clone()))
@@ -4511,7 +4429,7 @@ struct SendSpan(Option<crate::diag::Attempt>);
 impl Drop for SendSpan {
     fn drop(&mut self) {
         if let Some(a) = self.0.as_mut().filter(|a| !a.finished()) {
-            a.fail("send ended before a channel to the device opened");
+            a.fail(crate::diag::FailCode::SendEnded);
         }
     }
 }
@@ -4542,21 +4460,12 @@ fn daemon_link_name(to: &str, pairing: Option<(String, String)>, fleet_indexed: 
         .or_else(|| fleet_indexed(to).then(|| to.to_string()))
 }
 
-/// May this target be reached only over the daemon's link? A join-key member
-/// always; an owner device this device met only when there is no fleet secret
-/// and indexed record to dial it cold. Pure.
-fn daemon_link_only(key_member_only: bool, unpaired_owner_device: bool, fleet_dialable: bool) -> bool {
-    key_member_only || (unpaired_owner_device && !fleet_dialable)
-}
-
-/// [`daemon_link_only`] over the local stores for a target address. Pure over
-/// what the stores answer now.
+/// May this target be reached only over the daemon's link? The one reach
+/// decision ([`crate::device_names::reach_of`]): a join-key member always, an
+/// owner device this device met only when there is no fleet secret and
+/// indexed record to dial it cold.
 fn daemon_link_only_target(name: &str) -> bool {
-    daemon_link_only(
-        crate::device_names::is_key_member_only(name),
-        crate::device_names::is_unpaired_owner_device(name),
-        fleet_indexed_name(name) && fleet::rv().is_some(),
-    )
+    crate::device_names::reach_of(name) == crate::device_names::Reach::DaemonLink
 }
 
 /// Does a fleet-indexed target get refused here for want of a daemon? Only a
@@ -4788,7 +4697,7 @@ mod exit_drain_tests {
 
 #[cfg(test)]
 mod daemon_link_name_tests {
-    use super::{brokers_rendezvous, cold_fleet_refusal, daemon_link_name, daemon_link_only};
+    use super::{brokers_rendezvous, cold_fleet_refusal, daemon_link_name};
 
     /// A fleet sibling, which holds no pair secret, is a device the daemon
     /// may hold a link to, exactly like a paired one (#930). Before, a fleet
@@ -4800,18 +4709,6 @@ mod daemon_link_name_tests {
         assert_eq!(daemon_link_name("laptop", laptop.clone(), fleet).as_deref(), Some("Laptop"), "the stored name");
         assert_eq!(daemon_link_name("charlie", None, fleet).as_deref(), Some("charlie"));
         assert_eq!(daemon_link_name("stranger", None, fleet), None);
-    }
-
-    /// A member reached only over the daemon's link is the send's whole path:
-    /// a join-key member always, and an owner device this device met when it
-    /// has no fleet secret and indexed record to dial cold. A fleet-dialable
-    /// owner device keeps the fleet path.
-    #[test]
-    fn a_member_without_a_cold_route_is_reached_over_the_daemon_link() {
-        assert!(daemon_link_only(true, false, true), "a join-key member");
-        assert!(daemon_link_only(false, true, false), "an owner device with no fleet secret");
-        assert!(!daemon_link_only(false, true, true), "a fleet-dialable owner device");
-        assert!(!daemon_link_only(false, false, false));
     }
 
     /// A member that rides the daemon's held link is never refused as a fleet

@@ -307,20 +307,39 @@ pub fn retire_superseded_daemon_links(
 ///   deferred offers, unlisted hellos): the receive loop ends and forgets
 ///   them for every link in `Superseded::moved`.
 ///
-/// A supersession names the exact link: its transport and the replacement's.
-/// A new link or transport on either pid is a link of its own, and the mark
-/// ends with the link (`Conn::unlink`).
+/// A supersession names the exact superseded link: its transport. A new link
+/// or transport on that pid is a link of its own, and the mark ends with the
+/// link (`Conn::unlink`). The replacement is named by its pid alone
+/// ([`supersession_holds`]).
 pub fn supersede(conn: &mut Conn, old: &str, by: &str) -> bool {
-    let (Some(transport_id), Some(by_transport_id)) =
-        (conn.links.get(old).map(|l| l.transport_id), conn.links.get(by).map(|l| l.transport_id))
-    else {
+    if !conn.links.contains_key(by) {
+        return false;
+    }
+    let Some(transport_id) = conn.links.get(old).map(|l| l.transport_id) else {
         return false;
     };
-    conn.resil
-        .superseded
-        .insert(old.to_string(), crate::conn::Supersession { transport_id, by: by.to_string(), by_transport_id });
+    conn.resil.superseded.insert(old.to_string(), crate::conn::Supersession { transport_id, by: by.to_string() });
     conn.bump_link_epoch();
     true
+}
+
+/// THE decision whether a supersession still holds: the superseded link is
+/// still the one installed on its pid (`Conn::is_superseded`, its exact
+/// transport), and the replacement's pid still holds a link. Pure.
+///
+/// The replacement is its pid's link, whatever transport it carries. A pid is
+/// one far-end process (the restarted daemon), and a link moves to a better
+/// transport on the same pid on nearly every connection (WebRTC first, then a
+/// hole-punched or relayed QUIC path). The mark used to name the replacement's
+/// transport too, so that move ended it: the earlier daemon's link, kept for
+/// the exec riding it and still answering until its heartbeat ran out, was the
+/// device's link again, and while the replacement's new transport was still
+/// proving, `route_link` moved the overlay route back onto the dead daemon's
+/// link (macOS network helper, chaos-ping-by-name on 315cd20f9: the peer
+/// logged "L3 route to mac-utun moved from link 2Yqg.. to Lly43h.." at the
+/// replacement's move to hole-punched QUIC, and the one ping was lost).
+pub fn supersession_holds(superseded_installed: bool, replacement_linked: bool) -> bool {
+    superseded_installed && replacement_linked
 }
 
 /// Retire each superseded daemon link that no session rides, or that no
@@ -339,8 +358,7 @@ pub fn retire_quiet_superseded(conn: &mut Conn, ridden: &HashSet<String>) -> Vec
     let mut retired = Vec::new();
     for (old, s) in entries {
         let by = s.by.clone();
-        let replacement_here = conn.links.get(&by).is_some_and(|l| l.transport_id == s.by_transport_id);
-        if !conn.is_superseded(&old) || !replacement_here {
+        if !supersession_holds(conn.is_superseded(&old), conn.links.contains_key(&by)) {
             conn.resil.superseded.remove(&old);
             conn.bump_link_epoch();
             continue;

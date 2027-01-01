@@ -230,20 +230,19 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// macOS: a LaunchDaemon, elevating through the administrator prompt.
-/// Elsewhere there is no working system tier yet, so refuse before asking for
-/// elevation rather than after.
+/// No system tier off Linux: refused before asking for elevation. macOS needs
+/// none (a root LaunchDaemon would be a second identity, and the user service
+/// already has the kernel overlay through the network helper); elsewhere
+/// there is no working one yet. [`platform::ServiceHost::system_tier`] decides.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
+    let _ = argv;
     let host = platform::ServiceHost::detect();
-    if host != platform::ServiceHost::Launchd {
-        let hint = host.install_instructions();
-        bail!("--install --system is not supported on this platform. {hint}");
+    if host.system_tier() == platform::SystemTier::NotNeeded {
+        bail!("{}", crate::render::system_tier_not_needed());
     }
-    let exe = std::env::current_exe()?;
-    host.install_system(&exe, argv)?;
-    crate::render::service_macos_ok();
-    Ok(())
+    let hint = host.install_instructions();
+    bail!("--install --system is not supported on this platform. {hint}");
 }
 
 #[cfg(all(test, target_os = "linux"))]

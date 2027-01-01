@@ -17,6 +17,7 @@
 //! file keeps them and re-exports the items below, so every daemon call site
 //! still resolves under `crate::daemon_ctl::`.
 
+use crate::link_manager::liveness::{carries, writable};
 use crate::conn::{warm_link_for, Conn};
 use crate::control;
 use filament_transport::net;
@@ -96,7 +97,7 @@ pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
     };
     let peer = peer.clone();
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
-        req.reject("no warm link").await;
+        req.reject_miss("no warm link").await;
         return;
     };
     // WARM-HOLD: ping succeeded, mark peer as warm (note: we can't call
@@ -124,6 +125,9 @@ pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
         "rtt_ms": t.rtt_ms(),
         "verified": link.and_then(|l| l.verified_name.clone()),
         "path": Value::Null,
+        // Why the link rides the relay when the cause is known
+        // (`relay_cause::relay_cause`); `reach` says it for a relayed route.
+        "relay_cause": conn.direct.relay_causes.lock().unwrap_or_else(|p| p.into_inner()).get(&pid).copied(),
     });
     // The far end's answer is the registry's: `warm_link_for` placed this
     // request only on a link at the Up verdict (the peer daemon answered a
@@ -237,7 +241,7 @@ pub async fn link_route(route: RouteFacts) -> String {
         (Some(p), false) => p.route().await,
         _ => None,
     };
-    route_label(route.direct, &route.direct_route, ice)
+    route_label(route.direct, &route.direct_route, route.remote, ice)
 }
 
 /// What [`link_route`] needs from a link, owned, so it can be read in a task.
@@ -245,18 +249,41 @@ pub struct RouteFacts {
     pub direct: bool,
     pub direct_route: String,
     pub peer: Option<std::sync::Arc<net::Peer>>,
+    /// The direct transport's remote address, when it has one.
+    pub remote: Option<std::net::SocketAddr>,
 }
 
 impl RouteFacts {
     pub fn of(link: &crate::conn::Link) -> Self {
-        RouteFacts { direct: link.direct, direct_route: link.direct_route.clone(), peer: link.peer.clone() }
+        RouteFacts {
+            direct: link.direct,
+            direct_route: link.direct_route.clone(),
+            peer: link.peer.clone(),
+            remote: link.transport.as_ref().and_then(|t| t.remote_addr()),
+        }
+    }
+}
+
+/// The route label of a direct transport, by where its far end is. A link
+/// the LAN transport carries (`lan`: met by local discovery, or dialled at a
+/// remembered LAN address and port) is on the local network only when its
+/// far end is a local-network address (`net::is_private_addr`). Dialled at a
+/// public address, it crossed the internet: it is direct, not "local
+/// network" (a phone-tethered Mac reached from a public VPS through the LAN
+/// port read "lan" in `reach`, "local network" in the window and "online on
+/// the LAN" in `devices`). The transport keeps its own `direct_route` for
+/// the link logic; only the label follows the address. Pure.
+pub fn direct_label(direct_route: &str, remote: Option<std::net::SocketAddr>) -> &str {
+    match remote {
+        Some(r) if direct_route == filament_transport::lan::ROUTE_LAN && !net::is_private_addr(&r.ip().to_string()) => "direct-quic",
+        _ => direct_route,
     }
 }
 
 /// [`link_route`]'s decision. Pure.
-pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> String {
+pub fn route_label(direct: bool, direct_route: &str, remote: Option<std::net::SocketAddr>, ice: Option<String>) -> String {
     if direct {
-        direct_route.to_string()
+        direct_label(direct_route, remote).to_string()
     } else {
         ice.unwrap_or_else(|| net::ROUTE_UNKNOWN.to_string())
     }
@@ -297,6 +324,9 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req, view: Option<ListW
                 "fleet": link.fleet_admitted(),
                 "path": Value::Null,
                 "pid": pid,
+                // Why the link rides the relay when the cause is known
+                // (`relay_cause::relay_cause`); read only for a relayed route.
+                "relay_cause": conn.direct.relay_causes.lock().unwrap_or_else(|p| p.into_inner()).get(pid).copied(),
                 // Overwritten by the read below; kept if that read fails.
                 "route": net::ROUTE_UNKNOWN,
             }))
@@ -388,6 +418,7 @@ pub fn proven_peer(conn: &Conn, pid: &str, link: &crate::conn::Link) -> Option<c
         name,
         key: key.map(hex::encode),
         install: link.uid.as_deref().and_then(crate::conn::install_of_uid).map(str::to_string),
+        generation: Some(link.generation),
     })
 }
 
@@ -446,12 +477,12 @@ pub async fn handle_warm_bootstrap(
     req: control::Req,
 ) {
     let (peer, ssh_port, account) = match &req.kind {
-        control::ReqKind::Bootstrap { peer, ssh_port, account } => (peer.clone(), *ssh_port, account.clone()),
+        control::ReqKind::Bootstrap { peer, ssh_port, account, .. } => (peer.clone(), *ssh_port, account.clone()),
         _ => return,
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        crate::conn::hold_or_answer_miss(conn, req, "warm-bootstrap", "no warm link to that peer").await;
         return;
     };
     let mut frame = json!({ "type": "shell-bootstrap", "v": 1, "ssh_port": ssh_port });
@@ -462,7 +493,7 @@ pub async fn handle_warm_bootstrap(
     .await
     .is_err()
     {
-        req.reject("warm link send failed").await;
+        req.reject_miss("warm link send failed").await;
         return;
     }
     let deadline = filament_transport::clock::Instant::now() + Duration::from_secs(12);
@@ -480,17 +511,39 @@ pub async fn complete_warm_bootstrap(pending: &mut PendingBootstraps, pid: &str,
     }
 }
 
-/// Drop expired bootstrap waiters (peer never answered): closing the socket gives
-/// the client an EOF, which it reads as a miss and falls back to the cold path.
-pub fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
+/// The words a bootstrap waiter gets when its link never carried the peer's
+/// answer within the deadline.
+pub const BOOTSTRAP_LINK_SILENT: &str = "warm link unresponsive: the device did not answer the ssh bootstrap; establishing fresh";
+
+/// Answer expired bootstrap waiters (the peer never answered over the link):
+/// each gets the typed miss ([`control::miss_reply`]), so the client falls
+/// back to the cold path, and the silent link is dropped (`Ev::DropLink`,
+/// as a zombie warm open is), so the loop re-forms a healthy one. A bare
+/// close was read by the client as an unreadable answer, never a miss.
+pub fn reap_warm_bootstraps(pending: &mut PendingBootstraps, tx: &tokio::sync::mpsc::UnboundedSender<net::Ev>) {
     if pending.is_empty() {
         return;
     }
     let now = filament_transport::clock::Instant::now();
-    for waiters in pending.values_mut() {
-        waiters.retain(|(_, deadline)| *deadline > now);
+    let mut expired = Vec::new();
+    for (pid, waiters) in pending.iter_mut() {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(waiters).into_iter().partition(|(_, deadline)| *deadline <= now);
+        *waiters = kept;
+        if !gone.is_empty() {
+            let _ = tx.send(net::Ev::DropLink(pid.clone()));
+            expired.extend(gone.into_iter().map(|(sock, _)| sock));
+        }
     }
     pending.retain(|_, waiters| !waiters.is_empty());
+    if !expired.is_empty() {
+        // Off the loop: a slow client socket never holds it.
+        tokio::spawn(async move {
+            let reply = control::miss_reply(BOOTSTRAP_LINK_SILENT);
+            for mut sock in expired {
+                control::send_reply(&mut sock, &reply).await;
+            }
+        });
+    }
 }
 
 /// Warm PTY session -> (link pid, stream sid), so a later `pty-resize` can find
@@ -706,13 +759,13 @@ pub async fn handle_warm_open(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
     req: control::Req,
 ) {
-    let control::ReqKind::Open { peer, rport } = &req.kind else {
+    let control::ReqKind::Open { peer, rport, .. } = &req.kind else {
         return;
     };
     let (peer, rport) = (peer.clone(), *rport);
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        crate::conn::hold_or_answer_miss(conn, req, "warm-open", "no warm link to that peer").await;
         return;
     };
     log_warm_pick(conn, &peer, &pid);
@@ -762,13 +815,13 @@ pub async fn handle_warm_open(
                 log.debug(&format!(
                     "tunlion: warm open to '{peer}':{rport} not possible on this link ({why}); keeping the link"
                 ));
-                req.reject(&format!("no warm path: {why}")).await;
+                req.reject_miss(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmOpen::Dead(e) => {
                 log.debug(&format!(
                     "tunlion: warm link to '{peer}' is a zombie ({e}); dropping + establishing fresh"
                 ));
-                req.reject("warm link unresponsive; establishing fresh")
+                req.reject_miss("warm link unresponsive; establishing fresh")
                     .await;
             }
         }
@@ -784,13 +837,13 @@ pub async fn handle_warm_stream(
     tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>,
     req: control::Req,
 ) {
-    let control::ReqKind::Stream { peer, open } = &req.kind else {
+    let control::ReqKind::Stream { peer, open, .. } = &req.kind else {
         return;
     };
     let (peer, open) = (peer.clone(), open.clone());
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
-        req.reject("no warm link to that peer").await;
+        crate::conn::hold_or_answer_miss(conn, req, "warm-stream", "no warm link to that peer").await;
         return;
     };
     log_warm_pick(conn, &peer, &pid);
@@ -815,12 +868,12 @@ pub async fn handle_warm_stream(
                 req.reject_refused(&reason).await;
             }
             crate::l2::MemberOpen::Unavailable(why) => {
-                req.reject(&format!("no warm path: {why}")).await;
+                req.reject_miss(&format!("no warm path: {why}")).await;
             }
             crate::l2::MemberOpen::Dead(e) => {
                 log.debug(&format!("tunlion: warm link to '{peer}' did not deliver ({e}); dropping it"));
                 let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
-                req.reject("warm link unresponsive").await;
+                req.reject_miss("warm link unresponsive").await;
             }
         }
     });
@@ -939,7 +992,7 @@ pub async fn handle_warm_pty(
                             record_warm_pty_end(&watch_session, reason);
                             break;
                         }
-                        if watch_mux.transport().is_dead() {
+                        if !carries(&watch_mux.transport()) {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1008,7 +1061,7 @@ pub async fn handle_warm_pty(
                 // which on its own only detaches the session.
                 if !hung_up
                     && end.ended_here
-                    && ended.transport().is_alive()
+                    && writable(&ended.transport())
                     && probe.as_ref().is_some_and(|p| p.peer_hung_up())
                 {
                     hung_up = true;
@@ -1024,7 +1077,7 @@ pub async fn handle_warm_pty(
                 if let Some(reason) = reason.filter(|_| !hung_up) {
                     record_warm_pty_end(&session, reason);
                 }
-                if !hung_up && warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
+                if !hung_up && warm_pty_ended_by_exit(recorded, writable(&ended.transport())) {
                     record_warm_pty_exit(&session);
                 }
                 // The end is recorded: a client that saw its EOF and asked how
@@ -1054,7 +1107,7 @@ pub async fn handle_warm_pty(
                 log.debug(&format!(
                     "tunlion: warm pty to '{peer}' not possible on this link ({why}); keeping the link"
                 ));
-                req.reject(&format!("no warm path: {why}")).await;
+                req.reject_miss(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmPtyVerdict::LinkDead => {
                 // The link died under the open (or never answered). A
@@ -1074,7 +1127,7 @@ pub async fn handle_warm_pty(
                     log.debug(&format!(
                         "tunlion: warm pty link to '{peer}' died; hold ran out, establishing fresh"
                     ));
-                    req.reject("warm link unresponsive; establishing fresh")
+                    req.reject_miss("warm link unresponsive; establishing fresh")
                         .await;
                 }
             }
@@ -1240,13 +1293,25 @@ mod route_label_tests {
     /// #944: a WebRTC link whose selected pair is direct is not "relay".
     #[test]
     fn a_webrtc_link_is_named_by_its_selected_pair() {
-        assert_eq!(route_label(false, "direct-quic", Some("direct over eth0".into())), "direct over eth0");
-        assert_eq!(route_label(false, "direct-quic", Some("relay".into())), "relay");
+        assert_eq!(route_label(false, "direct-quic", None, Some("direct over eth0".into())), "direct over eth0");
+        assert_eq!(route_label(false, "direct-quic", None, Some("relay".into())), "relay");
         // Unreadable pair: not known, so not claimed either way.
-        assert_eq!(route_label(false, "direct-quic", None), "unknown");
+        assert_eq!(route_label(false, "direct-quic", None, None), "unknown");
         // A direct QUIC link keeps its own label; no ICE pair is consulted.
-        assert_eq!(route_label(true, "direct-quic", Some("relay".into())), "direct-quic");
-        assert_eq!(route_label(true, "lan", None), "lan");
+        assert_eq!(route_label(true, "direct-quic", None, Some("relay".into())), "direct-quic");
+        assert_eq!(route_label(true, "lan", None, None), "lan");
+        // The LAN transport at a local-network address is the local network;
+        // at a public address it crossed the internet, and is direct.
+        let at = |a: &str| Some(a.parse::<std::net::SocketAddr>().unwrap());
+        for local in ["192.168.1.20:47821", "10.0.0.5:47821", "[fe80::1]:47821", "[fd00::2]:47821", "100.101.102.103:47821"] {
+            assert_eq!(route_label(true, "lan", at(local), None), "lan", "{local}");
+        }
+        for public in ["102.89.84.102:41851", "[2a01:4f8::1]:47821"] {
+            let label = route_label(true, "lan", at(public), None);
+            assert_eq!(label, "direct-quic", "{public}");
+            assert_eq!(crate::route_kind::RouteKind::parse(&label), Some(crate::route_kind::RouteKind::Direct));
+            assert_eq!(crate::route_kind::RouteKind::reach_words(&label), "direct");
+        }
     }
 }
 
@@ -1345,7 +1410,7 @@ mod refused_tests {
             key: key.map(str::to_string),
             ..crate::conn::HeldRefusal::on(None, None, why.to_string(), at, code)
         };
-        let linked = |name: &str| [crate::conn::ProvenPeer { name: name.into(), key: None, install: None }];
+        let linked = |name: &str| [crate::conn::ProvenPeer { name: name.into(), key: None, install: None, generation: None }];
         refused.insert("old-laptop".to_string(), held("the other device did not run it", 7, None, None));
         refused.insert(
             "phone".to_string(),
@@ -1405,5 +1470,39 @@ mod listed_name_tests {
         assert_eq!(said_name(None, &json!({}), "runner"), json!("runner"));
         assert_eq!(said_name(None, &json!({"name": " "}), ""), serde_json::Value::Null);
         assert_eq!(said_name(Some("studio"), &json!({"name": "runner"}), "runner"), serde_json::Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod reap_bootstrap_tests {
+    use super::*;
+
+    /// A warm bootstrap whose peer never answered gets the typed miss, so
+    /// ssh falls back to a cold bootstrap, and its silent link is dropped.
+    /// Before, the reaper closed the socket with no reply, and the client
+    /// read that as an unreadable answer from "a different version".
+    #[tokio::test]
+    async fn an_unanswered_bootstrap_is_answered_with_the_miss_and_its_link_dropped() {
+        let (daemon_end, mut client_end) = control::ControlStream::pair().await.unwrap();
+        let (live_end, _live_client) = control::ControlStream::pair().await.unwrap();
+        let now = filament_transport::clock::Instant::now();
+        let mut pending: PendingBootstraps = HashMap::new();
+        pending.entry("silent".into()).or_default().push((daemon_end, now - Duration::from_secs(1)));
+        pending.entry("waiting".into()).or_default().push((live_end, now + Duration::from_secs(60)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        reap_warm_bootstraps(&mut pending, &tx);
+        let line = tokio::time::timeout(Duration::from_secs(5), tunlion_client::read_line(&mut client_end, 4096))
+            .await
+            .expect("the reaper answers, not only closes")
+            .expect("a reply line");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v, control::miss_reply(BOOTSTRAP_LINK_SILENT));
+        assert_eq!(v["miss"], true);
+        match rx.try_recv() {
+            Ok(net::Ev::DropLink(pid)) => assert_eq!(pid, "silent"),
+            _ => panic!("the silent link is dropped"),
+        }
+        assert!(rx.try_recv().is_err(), "a link still within its deadline is kept");
+        assert!(pending.contains_key("waiting") && !pending.contains_key("silent"));
     }
 }

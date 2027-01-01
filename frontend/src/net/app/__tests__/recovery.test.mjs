@@ -3,7 +3,7 @@
 // node frontend/src/net/app/__tests__/recovery.test.mjs
 // Pins the onStall escalation, onStuck retry/second-wind, and link-rebuild
 // predicate extracted 1:1 from useTunlion.js, so the rewire is behavior-faithful.
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, withBrowserStun, decideRoomSwitchLinks, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -150,5 +150,8 @@ eq('after death, first miss counts from zero', [...m.entries()], [['p', 1]])
 // Roster adoption is unchanged: only peers we do not already link.
 eq('adopts a new roster peer', digest({ peers: [{ id: 'new', name: 'n' }] }).adopt.map((p) => p.id), ['new'])
 eq('does not adopt an existing link', digest({ peers: [{ id: 'old', name: 'n' }], links: [{ id: 'old', live: true }] }).adopt, [])
+eq('a relay-only config gains the browser STUN', withBrowserStun([{ urls: ['turn:t:3478'], username: 'u', credential: 'c' }]).map((s) => s.urls), ['stun:stun.l.google.com:19302', ['turn:t:3478']])
+eq('a config with STUN is kept as is', withBrowserStun([{ urls: 'stun:x:1' }]), [{ urls: 'stun:x:1' }])
+eq('no config still gets STUN', withBrowserStun(undefined), [{ urls: 'stun:stun.l.google.com:19302' }])
 console.log(ok ? 'RECOVERY TESTS PASS' : 'RECOVERY TESTS FAIL')
 process.exit(ok ? 0 : 1)

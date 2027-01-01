@@ -19,6 +19,8 @@ class DemoCore : TunlionCore {
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
     private var running = true
+    private var exit: String? = "build-1"
+    override suspend fun setExitNode(choice: String): CoreResult { exit = choice.takeUnless { it == "none" }?.let { if (it == "granted") "build-1" else it }; return CoreResult.Success }
     private val demoAsks = DemoAsks()
     override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
     override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
@@ -27,7 +29,11 @@ class DemoCore : TunlionCore {
     override suspend fun ownerAskHistory(utcOffsetMinutes: Int) = demoAsks.history()
     override suspend fun ownerFreezeDevice(deviceKey: String): String? = demoAsks.freeze(deviceKey)
     override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, deviceName = "Pixel 6a",
-        fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices)
+        fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices,
+        vpnExitNode = exit, vpnExitNodes = listOf("build-1", "nas"),
+        vpnExitRows = listOf(CoreExitRow("granted", "Use the granted exit node"), CoreExitRow("build-1", "build-1"),
+            CoreExitRow("nas", "nas"), CoreExitRow("none", "Off")),
+        vpnExitPicked = if (exit == null) "none" else "granted")
     override suspend fun refresh() = status()
     private fun no() = CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "Demo mode: nothing is sent or changed.")
     override suspend fun prepareIdentity(): String = throw IllegalStateException("demo")
@@ -100,11 +106,20 @@ class DemoCore : TunlionCore {
         CoreOwnerGrant("a1", "Let laptop open a shell on nas, until revoked", keyOf("nas"), true),
         CoreOwnerGrant("a2", "Let build-1 send files to nas, until Fri 15 Jan", keyOf("nas"), true))
     override suspend fun ownerActionBegin(request: CoreOwnerActionRequest): CoreOwnerActionResult<CoreOwnerActionScreen> =
-        CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
+        if (request.kind == CoreOwnerActionKind.GRANT && request.verb?.startsWith("route:") == true)
+            net.grantScreen(devices.firstOrNull { it.deviceKey == request.granteeKey }?.name ?: "this device", request.verb)
+        else CoreOwnerActionResult.Ok(CoreOwnerActionScreen("Demo: ${request.kind.name.lowercase()} a device", listOf("Nothing is changed in the demo."),
             emptyList(), "Go on?", false))
     override suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         CoreOwnerActionResult.Ok(listOf("Demo: done."))
     override suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult = no()
+
+    private val net = DemoNet(::keyOf)
+    override suspend fun phoneRequests() = net.requests
+    override suspend fun answerPhoneRequest(id: String, approve: Boolean, length: String?) = net.answer(id, approve)
+    override suspend fun askNetwork(routerKey: String, cidr: String) = net.ask(routerKey, cidr)
+    override suspend fun phoneNetworks() = net.networks
+    override suspend fun routerPage(routerKey: String) = net.page(routerKey)
 
     private val access = DemoAccess()
     override suspend fun accessRules(): String = access.rules()

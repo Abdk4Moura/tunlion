@@ -11,7 +11,7 @@
 // punched std socket in a quinn Endpoint. The QUIC handshake + pair-secret MAC +
 // drain are rung-1's race (`direct::race_connect_legs`), run verbatim as a leg.
 //
-// THE LOAD-BEARING CONSTRAINT (see docs/design-rung2-holepunch.md): a srflx
+// THE LOAD-BEARING CONSTRAINT (see docs/design/holepunch.md): a srflx
 // candidate belongs to ONE specific UDP socket's NAT mapping, and quinn takes
 // OWNERSHIP of the std socket it is built on. So rung-2 uses its OWN second raw
 // socket, bound + STUN'd at offer time, kept raw until the punch, then handed to
@@ -267,7 +267,11 @@ fn resolve_host_port(hostport: &str) -> Option<SocketAddr> {
 /// Bind a fresh raw UDP punch socket on an ephemeral port. Kept raw (NOT
 /// connected) so STUN, the punch, and quinn all share one NAT mapping.
 pub fn bind_punch_socket() -> Result<UdpSocket> {
-    UdpSocket::bind("0.0.0.0:0").context("bind punch socket")
+    let s = UdpSocket::bind("0.0.0.0:0").context("bind punch socket")?;
+    // Marked (and, with an exit on, bound) for its STUN phase; the direct
+    // endpoint it becomes registers it for the rest of its life.
+    let _ = filament_transport::underlay::bind_underlay(&s);
+    Ok(s)
 }
 
 /// Simultaneous-open punch toward `peer_srflx` on `sock`. Retransmits our punch

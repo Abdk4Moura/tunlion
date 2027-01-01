@@ -3,7 +3,7 @@
 //! submenus only, so the same menu works on every Linux indicator host.
 //! Send opens a small window; Make a code opens the app's window on it. Pure, so it is tested here.
 
-use tunlion_desktop_common::DaemonStatus;
+use tunlion_desktop_common::{DaemonReply, DaemonStatus};
 use tunlion_desktop_common::api_types::RequestsReport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,9 +26,10 @@ pub enum Cmd {
     Open(View),
     /// Approve request `id` for `window` (a `--for` value).
     Accept { id: u64, capability: String, window: String },
-    /// Move the end of `device`'s `capability` here to `window` from now (a
-    /// `--for` value): the heads-up's Extend, through `grant --for`.
-    Extend { device: String, capability: String, window: String },
+    /// The heads-up's Extend: `grants extend KEY --cap CAP`, the CLI's
+    /// action. `key`: the device's key (hex) from `requests --json`, never
+    /// found by the name; `device` only names it in the notice.
+    Extend { device: String, key: String, capability: String },
     Decline(u64),
     ToggleAutostart,
     AddToPath,
@@ -87,10 +88,10 @@ pub enum PathState {
     Absent,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
-    /// None when `tunlion status --json` did not answer at all.
-    pub status: Option<DaemonStatus>,
+    /// What `tunlion status --json` said, or why it said nothing.
+    pub status: DaemonReply<DaemonStatus>,
     pub requests: Option<RequestsReport>,
     pub devices: Vec<Dev>,
     pub me: Option<String>,
@@ -101,6 +102,28 @@ pub struct Snapshot {
     /// #899: the attached daemon's binary commands run with (None: the
     /// app's own).
     pub cli: Option<std::path::PathBuf>,
+}
+
+impl Default for Snapshot {
+    /// Before the first read: no answer yet.
+    fn default() -> Self {
+        Snapshot {
+            status: DaemonReply::NoAnswer(tunlion_desktop_common::NoAnswer::TimedOut),
+            requests: None,
+            devices: Vec::new(),
+            me: None,
+            now: 0,
+            cli_skew: None,
+            cli: None,
+        }
+    }
+}
+
+impl Snapshot {
+    /// The daemon answered and is serving.
+    pub fn up(&self) -> bool {
+        matches!(&self.status, DaemonReply::Answered(s) if s.up())
+    }
 }
 
 pub struct Ctx<'a> {
@@ -148,6 +171,16 @@ fn route_word(shown: &Option<String>) -> String {
     }
 }
 
+/// The menu's line when `status` gave no answer: the reason, capitalized.
+pub fn no_answer_label(n: tunlion_desktop_common::NoAnswer) -> String {
+    let s = n.sentence();
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
 fn ends_word(now: u64, ends: u64) -> String {
     let d = ends.saturating_sub(now);
     if d < 86400 { format!("ends in {}h", (d / 3600).max(1)) } else { format!("ends in {}d", d / 86400) }
@@ -155,21 +188,31 @@ fn ends_word(now: u64, ends: u64) -> String {
 
 pub fn build(c: &Ctx) -> Vec<Item> {
     let mut m = Vec::new();
-    let up = c.snap.status.as_ref().is_some_and(|s| s.up());
-    if !up {
-        if c.starting {
-            m.push(Item::Label("Starting tunlion…".into()));
-        } else {
-            m.push(Item::Label("tunlion isn't running".into()));
+    let status = match &c.snap.status {
+        DaemonReply::Answered(s) if s.up() => s,
+        other => {
+            if c.starting {
+                m.push(Item::Label("Starting tunlion…".into()));
+            } else {
+                match other {
+                    // It answered: not running.
+                    DaemonReply::Answered(_) => {
+                        m.push(Item::Label("tunlion isn't running".into()));
+                        m.push(Item::Sep);
+                        m.push(Item::Action { label: "Start tunlion".into(), cmd: Cmd::StartDaemon });
+                    }
+                    // It said no, in its own words.
+                    DaemonReply::Refused(why) => m.push(Item::Label(why.clone())),
+                    // No answer: why, never "isn't running".
+                    DaemonReply::NoAnswer(n) => m.push(Item::Label(no_answer_label(*n))),
+                }
+            }
             m.push(Item::Sep);
-            m.push(Item::Action { label: "Start tunlion".into(), cmd: Cmd::StartDaemon });
+            m.push(Item::Action { label: "Open tunlion".into(), cmd: Cmd::Open(View::Window(String::new())) });
+            m.push(Item::Action { label: "Quit app".into(), cmd: Cmd::Quit });
+            return m;
         }
-        m.push(Item::Sep);
-        m.push(Item::Action { label: "Open tunlion".into(), cmd: Cmd::Open(View::Window(String::new())) });
-        m.push(Item::Action { label: "Quit app".into(), cmd: Cmd::Quit });
-        return m;
-    }
-    let status = c.snap.status.as_ref().unwrap();
+    };
     let who = c.snap.me.clone().unwrap_or_else(|| "this device".into());
     let line = match c.snap.requests.as_ref().map(|r| &r.devices) {
         Some(d) => {
@@ -215,7 +258,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         let cards: Vec<&tunlion_desktop_common::api_types::AccessRequest> = r
             .access_requests
             .iter()
-            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .filter(|q| q.card_here())
             .collect();
         if !r.asks.is_empty() || !cards.is_empty() {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards.len())));
@@ -246,7 +289,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
                     tunlion_desktop_common::request_ux::Verb::any_of(&q.capability)
                 };
                 m.push(Item::Action {
-                    label: tunlion_desktop_common::request_ux::title(&q.asker_name, verb),
+                    label: tunlion_desktop_common::request_ux::signed_title(&q.asker_name, verb, &q.target, q.network.as_deref()),
                     cmd: Cmd::Open(View::Window("asks".into())),
                 });
             }
@@ -336,10 +379,17 @@ pub use tunlion_desktop_common::length::{accept_window, window_secs, window_word
 pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon) -> Item {
     let mins = e.ends.saturating_sub(now).div_ceil(60).max(1);
     match &e.cap {
-        Some(cap) => Item::Action {
+        // Extend only where the CLI can move the end (`extends_to`, the one
+        // decision): a code pairing's or an enrolment's end is not offered.
+        // Only for a row the CLI names by key: a device is never found by
+        // its name.
+        Some(cap) if e.extends_to.is_some() && e.key.is_some() => Item::Action {
             label: format!("{}'s {cap} ends in {mins} min · Extend 1 hour", e.name),
-            // An hour past the current end, as minutes from now.
-            cmd: Cmd::Extend { device: e.name.clone(), capability: cap.clone(), window: format!("{}m", mins + 60) },
+            cmd: Cmd::Extend { device: e.name.clone(), key: e.key.clone().unwrap_or_default(), capability: cap.clone() },
+        },
+        Some(cap) => Item::Action {
+            label: format!("{}'s {cap} ends in {mins} min", e.name),
+            cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
         },
         None => Item::Action {
             label: format!("{}'s access ends in {mins} min", e.name),
@@ -370,7 +420,8 @@ mod tests {
 
     #[test]
     fn stopped_offers_start() {
-        let snap = Snapshot::default();
+        // `status` answered: not running.
+        let snap = Snapshot { status: DaemonReply::Answered(DaemonStatus::default()), ..Default::default() };
         let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false });
         assert_eq!(labels(&m)[..3], ["tunlion isn't running", "-", "Start tunlion"]);
     }
@@ -378,18 +429,18 @@ mod tests {
     #[test]
     fn running_menu_follows_the_design() {
         let snap = Snapshot {
-            status: Some(DaemonStatus { info: Some(tunlion_desktop_common::api_types::DaemonInfo {
+            status: DaemonReply::Answered(DaemonStatus { info: Some(tunlion_desktop_common::api_types::DaemonInfo {
                 api_version: tunlion_desktop_common::API_VERSION, installed_version: None, pid: 7, sha: "s".into(),
                 stale_binary: false, supervised: None, version: "0.9.5".into() }), ..up() }),
             requests: Some(RequestsReport {
                 access_requests: vec![],
                 api_version: 1,
                 asks: vec![
-                    Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
-                    Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
+                    Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None, asker_name: None, asker_kind: None },
+                    Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()), asker_name: None, asker_kind: None },
                 ],
                 devices: DeviceCounts::own(Some(1), 2),
-                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
+                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into(), key: None, extends_to: None }],
                 ok: true,
                 owner_asks: vec![],
                 phone_available: false,
@@ -419,7 +470,7 @@ mod tests {
     #[test]
     fn a_signed_card_counts_and_opens_the_requests_page() {
         use tunlion_desktop_common::api_types::AccessRequest;
-        let mut snap = Snapshot { status: Some(up()), me: Some("laptop".into()), now: 100, ..Default::default() };
+        let mut snap = Snapshot { status: DaemonReply::Answered(up()), me: Some("laptop".into()), now: 100, ..Default::default() };
         let mut q = AccessRequest {
             request_id: format!("{:0<64}", "dddd"),
             asker_name: "jane".into(),
@@ -430,6 +481,7 @@ mod tests {
             route: "primary".into(),
             holder_device: Some("laptop".into()),
             holder_is_mine: true,
+            approve_with: Some("owner_proof".into()),
             proofs: vec!["owner_key_file".into()],
             status: "pending".into(),
             ..Default::default()
@@ -469,7 +521,7 @@ mod tests {
         s.info = Some(tunlion_desktop_common::api_types::DaemonInfo {
             api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: false,
             supervised: Some("systemd".into()), version: "0.9.3".into() });
-        let snap = Snapshot { status: Some(s), ..Default::default() };
+        let snap = Snapshot { status: DaemonReply::Answered(s), ..Default::default() };
         let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false }));
         assert_eq!(l[1], "Running tunlion (0.9.3) is older than this app");
         assert_eq!(l[2], "Update the tunlion systemd runs");
@@ -486,7 +538,7 @@ mod tests {
             supervised: Some("launchd".into()), version: "0.9.3".into() });
         // Every optional line on at once: the skew line (#899) and the
         // notifications line (#903) too.
-        let snap = Snapshot { status: Some(s), cli_skew: Some(tunlion_desktop_common::which_cli::SKEW_LINE.into()), ..Default::default() };
+        let snap = Snapshot { status: DaemonReply::Answered(s), cli_skew: Some(tunlion_desktop_common::which_cli::SKEW_LINE.into()), ..Default::default() };
         let other = PathState::Other { path: "/Users/someone/.local/bin/tunlion".into(), from: Some("install.sh".into()) };
         for mode in ["app", "cli"] {
             let l = labels(&build(&Ctx { snap: &snap, mode, autostart: Some(true), path: &other, starting: false, updates: true, notifications_off: true }));
@@ -512,10 +564,10 @@ mod tests {
         };
         let ctx = |snap, off| labels(&build(&Ctx { snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: off }));
         let said = |l: &[String]| l.iter().any(|x| x == SKEW_LINE || x == NOTIFICATIONS_OFF || x == NOTIFICATIONS_TURN_ON);
-        let plain = Snapshot { status: Some(current.clone()), ..Default::default() };
+        let plain = Snapshot { status: DaemonReply::Answered(current.clone()), ..Default::default() };
         let l = ctx(&plain, false);
         assert!(!said(&l), "{l:?}");
-        let skewed = Snapshot { status: Some(current), cli_skew: Some(SKEW_LINE.into()), ..Default::default() };
+        let skewed = Snapshot { status: DaemonReply::Answered(current), cli_skew: Some(SKEW_LINE.into()), ..Default::default() };
         let l = ctx(&skewed, true);
         assert_eq!(l[1], "This app's tunlion is older than the running one");
         assert_eq!(l[2], "Notifications are off for tunlion");
@@ -539,15 +591,32 @@ mod tests {
         assert_eq!(ask_label("jane", "shell"), "jane asks to open a shell");
     }
 
+    /// A status that did not answer is said as that: never "tunlion isn't
+    /// running" with a Start button.
+    #[test]
+    fn a_status_with_no_answer_is_not_told_as_not_running() {
+        let snap = Snapshot { status: DaemonReply::NoAnswer(tunlion_desktop_common::NoAnswer::TimedOut), ..Default::default() };
+        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: None, path: &PathState::Ours, starting: false, updates: false, notifications_off: false });
+        let l = labels(&m);
+        assert!(l.contains(&"Tunlion did not answer in time".to_string()), "{l:?}");
+        assert!(!l.iter().any(|x| x.contains("isn't running") || x == "Start tunlion"), "{l:?}");
+        let refused = Snapshot { status: DaemonReply::Refused("no identity here".into()), ..Default::default() };
+        let l = labels(&build(&Ctx { snap: &refused, mode: "stopped", autostart: None, path: &PathState::Ours, starting: false, updates: false, notifications_off: false }));
+        assert!(l.contains(&"no identity here".to_string()), "{l:?}");
+        let stopped = Snapshot { status: DaemonReply::Answered(DaemonStatus::default()), ..Default::default() };
+        let l = labels(&build(&Ctx { snap: &stopped, mode: "stopped", autostart: None, path: &PathState::Ours, starting: false, updates: false, notifications_off: false }));
+        assert!(l.contains(&"tunlion isn't running".to_string()) && l.contains(&"Start tunlion".to_string()), "{l:?}");
+    }
+
     /// #881: an end within 15 minutes gets its own line with Extend, which
     /// runs `grant --for` an hour past that end; a later one does not.
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into() };
-        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into() };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: Some("d5".into()), extends_to: Some(now + 4200) };
+        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into(), key: None, extends_to: None };
         let snap = Snapshot {
-            status: Some(up()),
+            status: DaemonReply::Answered(up()),
             requests: Some(RequestsReport {
                 access_requests: vec![],
                 api_version: 1,
@@ -570,15 +639,29 @@ mod tests {
             heads_up_item(now, &soon),
             Item::Action {
                 label: "dvps's shell ends in 10 min · Extend 1 hour".into(),
-                cmd: Cmd::Extend { device: "dvps".into(), capability: "shell".into(), window: "70m".into() }
+                cmd: Cmd::Extend { device: "dvps".into(), key: "d5".into(), capability: "shell".into() }
             }
         );
+        let fixed = EndingSoon { extends_to: None, ..soon.clone() };
+        let unkeyed = EndingSoon { key: None, ..soon.clone() };
+        assert!(matches!(heads_up_item(now, &unkeyed), Item::Action { cmd: Cmd::Open(_), .. }), "no key, no Extend by name");
+        assert!(matches!(heads_up_item(now, &fixed), Item::Action { cmd: Cmd::Open(_), ref label } if !label.contains("Extend")), "no Extend for an end the CLI cannot move");
         let all = EndingSoon { cap: None, ..soon };
         use tunlion_desktop_common::grants::Outcome;
-        let bad = crate::notice::extend_result("dvps", "shell", &Outcome::Refused("no grant to extend here".into()));
+        let bad = crate::notice::extend_result("dvps", "shell", &Outcome::Refused("no grant to extend here".into()), None);
         assert!(bad.title.contains("Could not extend dvps's shell") && bad.body == "no grant to extend here", "the CLI's own words");
-        assert!(crate::notice::extend_result("dvps", "shell", &Outcome::Signed).title.contains("extended by 1 hour"));
-        let q = crate::notice::extend_result("dvps", "shell", &Outcome::Queued);
+        // A read or a run that did not answer says so: never "no grant to
+        // extend here", never "could not extend".
+        let silent = crate::notice::extend_result("dvps", "shell", &Outcome::NoAnswer(tunlion_desktop_common::NoAnswer::TimedOut), None);
+        assert_eq!(silent.title, "Couldn't confirm dvps's shell was extended");
+        assert_eq!(silent.body, "Couldn't confirm that dvps's shell was extended: tunlion did not answer in time. Check `tunlion grants`.");
+        // The real new end, which the CLI capped (an enrolment ending sooner
+        // than an hour): never "by 1 hour".
+        let done = crate::notice::extend_result("dvps", "shell", &Outcome::Signed, Some(now + 1200));
+        let at = crate::notifier::clock(now + 1200).unwrap();
+        assert_eq!(done.title, format!("dvps's shell extended to {at}"));
+        assert!(!done.title.contains("1 hour") && !done.body.contains("hour"), "{done:?}");
+        let q = crate::notice::extend_result("dvps", "shell", &Outcome::Queued, Some(now + 1200));
         assert!(q.title.contains("waits for you") && q.body.contains("Waiting for your primary device to confirm"), "queued is never reported as done");
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }
@@ -605,11 +688,11 @@ mod tests {
         assert_eq!(ask_label("jane", "mount"), "jane asks to open folders");
         // The menu then offers the popover instead of an Accept.
         let snap = Snapshot {
-            status: Some(up()),
+            status: DaemonReply::Answered(up()),
             requests: Some(RequestsReport {
                 access_requests: vec![],
                 api_version: 1,
-                asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
+                asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()), asker_name: None, asker_kind: None }],
                 devices: DeviceCounts::own(Some(1), 1),
                 ending_soon: vec![],
                 ok: true,

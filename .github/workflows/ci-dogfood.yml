@@ -2,7 +2,7 @@
 #
 # Dispatch only, from scripts/ci-dogfood.sh, which sends the payload once the
 # device shows up. The box joins with the TUNLION_CI_AUTH_KEY join key into the
-# group `ci` (docs/design-access.md section 9).
+# group `ci` (docs/design/access.md section 9).
 #
 # The box does NOT check out this repo and does NOT build tunlion. It downloads
 # the binary from the last green `publish-edge` run and verifies its sha256, so
@@ -76,13 +76,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${TUNLION_JOIN_KEY:-}" ]; then
-            echo "::error::TUNLION_CI_AUTH_KEY is not set (docs/design-access.md section 9)"
+            echo "::error::TUNLION_CI_AUTH_KEY is not set (docs/design/access.md section 9)"
             exit 2
           fi
           # One command: `up` joins the key's mesh under runner_name, then
           # serves.
           #
-          # `up` has no --json (docs/ci-ux.md), so start it and then read
+          # `up` has no --json (docs/contributing/testing/ci-dogfood.md), so start it and then read
           # `status --json`, which is the machine-readable "is it up".
           mkdir -p "$RUNNER_TEMP/lease-identity"
           "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive 2>&1 | tee "$RUNNER_TEMP/up.out"

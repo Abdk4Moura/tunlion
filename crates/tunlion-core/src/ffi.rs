@@ -195,6 +195,35 @@ impl CoreSession {
         crate::owner_ask::history(self.inner.config_dir(), utc_offset_minutes)
     }
 
+    /// Signed requests waiting for the owner (`tunlion requests`).
+    pub fn phone_requests(&self, utc_offset_minutes: i32) -> Result<Vec<crate::PhoneRequest>, CoreError> {
+        self.inner.phone_requests(utc_offset_minutes)
+    }
+
+    /// Approve or decline one; an approval signs `length`, or the one-touch length.
+    pub fn phone_answer_request(
+        &self,
+        utc_offset_minutes: i32,
+        id: String,
+        approve: bool,
+        length: Option<String>,
+    ) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        self.inner.phone_answer_request(utc_offset_minutes, &id, approve, length.as_deref(), signer.as_ref())
+    }
+
+    pub fn phone_ask_network(&self, router_key: String, cidr: String) -> Result<String, CoreError> {
+        self.inner.phone_ask_network(&router_key, &cidr)
+    }
+
+    pub fn phone_networks(&self) -> Result<Vec<crate::PhoneNetwork>, CoreError> {
+        self.inner.phone_networks()
+    }
+
+    pub fn phone_router_page(&self, router_key: String) -> Result<crate::PhoneRouterPage, CoreError> {
+        self.inner.phone_router_page(&router_key)
+    }
+
     /// The flood row's freeze: the chip key signs `Freeze { device_key }`
     /// after its prompt. Returns the result line to show.
     pub fn owner_freeze_device(&self, device_key: String) -> Result<String, CoreError> {
@@ -428,13 +457,17 @@ impl CoreSession {
         self.inner.create_invitation(request)
     }
 
-    /// Join with an invitation file's bytes. Blocking; call off the UI thread.
+    /// Join with an invitation file's bytes. `name` is what the person typed
+    /// (may be blank) and `hint` the platform's word for this device; the core
+    /// proposes [`crate::Core::proposed_name`]. Blocking; call off the UI thread.
     pub fn join_invitation(
         &self,
         bytes: Vec<u8>,
         name: String,
+        hint: String,
         timeout: Option<u64>,
     ) -> Result<crate::CoreJoinResult, CoreError> {
+        let name = self.inner.proposed_name(Some(name), hint);
         self.inner.join_invitation(bytes, name, timeout)
     }
 
@@ -443,13 +476,16 @@ impl CoreSession {
     /// not wiped, so the app should keep the key no longer than the call.
     /// Returns the same result as [`Self::join_invitation`], with `expires`
     /// the membership's end (0: none); a key join never carries an owner
-    /// question. Blocking; call off the UI thread.
+    /// question. `name` and `hint` as [`Self::join_invitation`] takes them.
+    /// Blocking; call off the UI thread.
     pub fn join_with_key(
         &self,
         key: Vec<u8>,
         name: String,
+        hint: String,
         timeout: Option<u64>,
     ) -> Result<crate::CoreJoinResult, CoreError> {
+        let name = self.inner.proposed_name(Some(name), hint);
         self.inner.join_with_key(key, name, timeout)
     }
 
@@ -479,8 +515,8 @@ impl CoreSession {
     /// Choose an exit node by device name, or clear it with `None`. Returns
     /// the new plan; selecting one adds `0.0.0.0/0` and `::/0`, clearing
     /// removes them.
-    pub fn vpn_set_exit_node(&self, name: Option<String>) -> Result<crate::VpnPlan, CoreError> {
-        self.inner.vpn_set_exit_node(name)
+    pub fn vpn_set_exit_node(&self, choice: String) -> Result<crate::VpnPlan, CoreError> {
+        self.inner.vpn_set_exit_node(choice)
     }
 
     /// Hand the core the descriptor a `VpnService` established plus the
@@ -500,9 +536,10 @@ impl CoreSession {
         self.inner.vpn_clear_tun()
     }
 
-    /// A servable name to start from, derived from the platform's word for this device. Editable.
-    pub fn suggest_device_name(&self, hint: String) -> String {
-        self.inner.suggest_device_name(hint)
+    /// The name field's start: this device's chosen name, else a servable
+    /// name from `hint`, the platform's word for it. Editable.
+    pub fn default_device_name(&self, hint: String) -> String {
+        self.inner.default_device_name(hint)
     }
 
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {
@@ -574,9 +611,10 @@ impl CoreSession {
         self.inner.end_owner_join(&id)
     }
 
-    /// Begin redeeming a spoken or linked join code. `name` is the name
-    /// the person chose for this device at join time: it is the proposed
-    /// name the inviter files this device under. Returns the redeem id
+    /// Begin redeeming a spoken or linked join code. `name` is what the
+    /// person typed for this device at join time (may be blank) and `hint`
+    /// the platform's word for it; the inviter files this device under
+    /// [`crate::Core::proposed_name`], never a key suffix. Returns the redeem id
     /// to poll with `redeem_status` / `wait_redeem` until it commits or
     /// fails typed. Blocking only to start; call it off the UI thread.
     pub fn redeem_join_code(
@@ -584,9 +622,11 @@ impl CoreSession {
         code: String,
         timeout: Option<u64>,
         name: Option<String>,
+        hint: String,
     ) -> Result<String, CoreError> {
+        let name = self.inner.proposed_name(name, hint);
         self.inner
-            .redeem_join_code_over(&code, timeout, None, name, None, None)
+            .redeem_join_code_over(&code, timeout, None, Some(name), None, None)
     }
 
     /// Where a redemption stands. Reads only.

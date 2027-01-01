@@ -170,14 +170,14 @@ pub fn shortfall_words(s: &Shortfall, peer: &str, peer_word: &str, own_word: &st
         },
         Shortfall::Unconfirmed => ShortfallWords {
             headline: format!("{peer} was certified here, but it did not confirm it stored the certificate"),
-            detail: Some("if `tunlion devices` on it does not list this device under your devices, add it again".into()),
-            steps: vec![format!("`tunlion add {peer_word}` here, then `tunlion join <code>` on {peer}")],
+            detail: Some(format!("if `tunlion devices` on {peer} does not list this device under your devices, send the certificate again")),
+            steps: vec![resend_certificate(peer)],
             exit: None,
         },
         Shortfall::RefusedByDevice(why) => ShortfallWords {
             headline: format!("{peer} was certified here, but {why}"),
             detail: Some("it is not one of your devices yet".into()),
-            steps: vec![format!("fix that on {peer}, then `tunlion add {peer_word}` here and `tunlion join <code>` on {peer}")],
+            steps: vec![format!("fix that on {peer}, then {}", resend_certificate(peer))],
             exit: None,
         },
         Shortfall::NoAnswer => ShortfallWords {
@@ -193,6 +193,15 @@ pub fn shortfall_words(s: &Shortfall, peer: &str, peer_word: &str, own_word: &st
             exit: Some(format!("{peer} sent a certificate this device could not accept")),
         },
     }
+}
+
+/// The step that delivers the certificate again to a device the owner already
+/// certified. Not `tunlion add <name>`: the name is taken by that very device,
+/// so it is refused. An own-device code with no name is not, and the device's
+/// signed Enrol is found and delivered without a new question or signature
+/// (`filament_peerloop::pair_host::enrol_offer_decision`, `already_enrolled`).
+fn resend_certificate(peer: &str) -> String {
+    format!("`tunlion add --for device` here, then `tunlion join <code>` on {peer}")
 }
 
 /// `up` with a join key made in another mesh than the one this device holds:
@@ -220,11 +229,14 @@ pub fn name_held(name: &str, holder: &str, given: Option<&str>) -> String {
     format!("{name} is held by another device of this mesh, so the new device is listed as {listed}; `tunlion remove {holder}` frees the name")
 }
 
-/// Said by a reset on a device that held an owner credential of its own: the
-/// credential stays listed in the mesh until another owner device removes this
-/// one, and the command to run there.
-pub fn reset_credential_stays_listed(own_name: &str) -> String {
-    format!("this device's owner credential stays listed until another owner device removes this device; run `tunlion remove {own_name}` there")
+/// Said by a reset on a device that held an owner credential of its own. The
+/// credential is listed only by the stores that hold its record, and this
+/// device cannot know whether its record reached any other (a credential
+/// added while cut off reached none, and the reset wiped the one store that
+/// held it): so the line says only what is true either way, the condition
+/// and the command that retires it, with the device's mesh name. Pure.
+pub fn reset_credential_stays_listed(mesh_name: &str) -> String {
+    format!("if another of your devices already has this device's owner credential, it stays listed there; remove it from one of them with `tunlion remove {mesh_name}`")
 }
 
 #[cfg(test)]
@@ -239,9 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_names_the_command_that_retires_the_credential_it_leaves_listed() {
-        let w = reset_credential_stays_listed("pop-os");
-        assert!(w.contains("`tunlion remove pop-os`") && w.contains("another owner device"), "{w}");
+    fn a_reset_says_the_credential_stays_listed_only_where_its_record_reached() {
+        let w = reset_credential_stays_listed("dev-a");
+        assert!(w.starts_with("if another of your devices already has this device's owner credential, it stays listed there"), "{w}");
+        assert!(w.ends_with("remove it from one of them with `tunlion remove dev-a`"), "{w}");
+        assert!(!w.contains("stays listed until"), "no unconditional claim about other stores: {w}");
     }
 
     #[test]
@@ -294,6 +308,18 @@ mod tests {
         assert!(shortfall_words(&Shortfall::NoAnswer, "pop", "pop", "me").exit.is_none());
         assert!(shortfall_words(&Shortfall::GrantRefused("x".into()), "pop", "pop", "me").exit.is_some());
         assert!(browser_paired("web").starts_with("web is paired"));
+    }
+
+    /// A device already certified here cannot be added again by its name
+    /// (`tunlion add pop` is refused: pop is already one of your devices), so
+    /// the steps for it never name it after `tunlion add`.
+    #[test]
+    fn a_certified_device_is_never_told_to_add_it_by_name_again() {
+        for sf in [Shortfall::Unconfirmed, Shortfall::RefusedByDevice("it could not store it".into())] {
+            let w = shortfall_words(&sf, "pop", "pop", "me");
+            assert!(w.steps.iter().all(|t| !t.contains("tunlion add pop")), "{sf:?}: {:?}", w.steps);
+            assert!(w.steps.iter().any(|t| t.contains("`tunlion add --for device` here, then `tunlion join <code>` on pop")), "{sf:?}: {:?}", w.steps);
+        }
     }
 
     #[test]

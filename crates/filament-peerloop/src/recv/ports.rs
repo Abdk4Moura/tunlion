@@ -287,13 +287,6 @@ pub trait RecvStore: Send + Sync {
     fn devices_set_remembered_cert(&self, name: &str, _secret: &str, _cert: &DeviceCert) -> anyhow::Result<()> {
         anyhow::bail!("this store cannot record a key for '{name}'")
     }
-    fn devices_store_new(
-        &self,
-        name: &str,
-        secret: &str,
-        introduced_by: Option<&str>,
-    ) -> anyhow::Result<String>;
-    fn device_was_introduced(&self, name: &str) -> bool;
     fn devices_sweep_lapsed(&self, now: u64) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn devices_upsert_atomic(
@@ -422,7 +415,7 @@ pub trait RecvDaemon: Send + Sync {
         req: crate::control::Req,
     );
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value);
-    fn reap_warm_bootstraps(&mut self);
+    fn reap_warm_bootstraps(&mut self, tx: &mpsc::UnboundedSender<Ev>);
     /// The store reads a revocation decision rests on, as a handle a
     /// StoreLane job can hold (the daemon loop reads them off the loop).
     fn revocation_reads(&self) -> Arc<dyn RevocationReads>;
@@ -468,7 +461,8 @@ pub trait RecvDaemon: Send + Sync {
         peer_wg_port: u16,
         psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> anyhow::Result<()>;
-    /// Enable/refresh subnet forwarding for the advertised prefixes.
+    /// Forward exactly these prefixes for peers, replacing what was forwarded
+    /// before; an empty list forwards none.
     fn subnet_enable(
         &mut self,
         ifname: &str,
@@ -716,12 +710,6 @@ pub mod test_support {
         fn devices_store(&self, _: &str, _: &str) -> anyhow::Result<String> {
             fail()
         }
-        fn devices_store_new(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<String> {
-            fail()
-        }
-        fn device_was_introduced(&self, _: &str) -> bool {
-            false
-        }
         fn devices_sweep_lapsed(&self, _: u64) -> usize {
             0
         }
@@ -836,7 +824,7 @@ pub mod test_support {
         ) {
         }
         async fn complete_warm_bootstrap(&mut self, _: &Conn, _: &str, _: &Value) {}
-        fn reap_warm_bootstraps(&mut self) {}
+        fn reap_warm_bootstraps(&mut self, _: &mpsc::UnboundedSender<Ev>) {}
         fn revocation_reads(&self) -> Arc<dyn super::RevocationReads> {
             Arc::new(super::NoRevocationReads)
         }

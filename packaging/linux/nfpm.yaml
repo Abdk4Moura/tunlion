@@ -3,7 +3,7 @@
 # from there (the src paths are relative to it) and exports the variables
 # used below. Run that script, not nfpm on this file directly.
 #
-# Ownership rule (docs/packaging-repos.md, "Package relationships"):
+# Ownership rule (docs/operations/packaging-repos.md, "Package relationships"):
 #   - this package, `tunlion`, owns /usr/bin/tunlion and
 #     /usr/share/tunlion/install.json, and provides the virtual `tunlion-cli`;
 #   - anything that needs the CLI depends on `tunlion-cli`, not `tunlion`;

@@ -111,15 +111,15 @@
  {
   "choices": [],
   "daemon": true,
-  "default": "",
+  "default": "granted",
   "group": "Network",
-  "help": "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
-  "key": "advertise-routes",
-  "kind": "list",
+  "help": "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",
+  "key": "exit-node",
+  "kind": "text",
   "origin": "default",
   "per_device": false,
   "scope": "global",
-  "value": ""
+  "value": "granted"
  },
  {
   "choices": [],
@@ -331,6 +331,45 @@
   "per_device": false,
   "scope": "global",
   "value": ""
+ },
+ {
+  "choices": [],
+  "daemon": false,
+  "default": "on",
+  "group": "This device",
+  "help": "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. On unless you turn it off.",
+  "key": "telemetry",
+  "kind": "bool",
+  "origin": "default",
+  "per_device": false,
+  "scope": "global",
+  "value": "on"
+ },
+ {
+  "choices": [],
+  "daemon": false,
+  "default": "stun:stun.l.google.com:19302",
+  "group": "Connections",
+  "help": "STUN servers that find direct paths; each sees this device's public IP. Add one: tunlion set stun +stun:host:port. Remove one: tunlion set stun -- -stun:host:port. None: tunlion set stun none (devices still connect through the relay).",
+  "key": "stun",
+  "kind": "list",
+  "origin": "default",
+  "per_device": false,
+  "scope": "global",
+  "value": "stun:stun.l.google.com:19302"
+ },
+ {
+  "choices": [],
+  "daemon": true,
+  "default": "auto",
+  "group": "Connections",
+  "help": "The UDP port direct connections use on this device: auto (47822) or a port from 1 to 65535. On a firewalled host, allow incoming UDP on it in the firewall. Takes effect when the daemon restarts; if another program holds it, the daemon uses a random port and doctor says so.",
+  "key": "direct-port",
+  "kind": "text",
+  "origin": "default",
+  "per_device": false,
+  "scope": "global",
+  "value": "auto"
  },
  {
   "choices": [],

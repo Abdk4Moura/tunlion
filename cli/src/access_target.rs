@@ -154,6 +154,14 @@ pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
 /// `resolve_device` for freeze, unfreeze and remove: a key prefix only when a
 /// person is at the prompt (`at_prompt`), who then sees the full key.
 pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> Result<DeviceKey> {
+    // The one resolver every verb that takes a device asks (exec, reach,
+    // devices), over the same labelled list: a device `devices` lists is
+    // found by the name it is listed by (a join-key member by the name its
+    // link says, a local record's name), never refused here while `exec`
+    // takes it.
+    if let Some(key) = crate::device_names::key_named(&crate::device_names::known_shown(), &crate::device_names::given_names_here(), input.trim()) {
+        return Ok(key);
+    }
     let mut names: Vec<(String, DeviceKey)> = crate::device_names::given_names_here()
         .into_iter()
         .map(|(key, name)| (name, key))
@@ -171,8 +179,18 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
     )
 }
 
-/// The name this device gave `dk`, else its short key.
+/// The name a rule, an ask or a grant sentence gives `dk`: the name the
+/// device list gives it ([`crate::device_names::shown`]: the owner's signed
+/// name, a record's name, a join-key member's link name, as `devices` lists
+/// it), else the name this device gave it, else its short key. 2027-01-01
+/// agent demo: `rules` said "0af3c3868855 may open a shell" of the device
+/// `devices` listed as "agent".
 pub(crate) fn label(dk: &DeviceKey) -> String {
+    let key_name = filament_peerloop::device_ref::DeviceRef::for_key(dk, None).key_name;
+    let listed = crate::device_names::shown(&key_name);
+    if listed != key_name {
+        return shown(&listed);
+    }
     petname_of(dk).unwrap_or_else(|| device_id(dk)[..12].to_string())
 }
 
@@ -232,9 +250,17 @@ impl Words {
             &filament_peerloop::access_store::LocalState::default(),
             filament_peerloop::access_store::now_utc_secs(),
         );
+        // A deleted group (nothing holds it) answers to no name: its name is
+        // free, and `group:<name>` makes a new group, never the old one again.
+        let held = filament_peerloop::rules_view::held_groups(
+            store,
+            None,
+            &filament_peerloop::access_store::LocalState::default(),
+            filament_peerloop::access_store::now_utc_secs(),
+        );
         let (mut device_groups, mut service_groups): (BTreeMap<String, Vec<GroupId>>, BTreeMap<String, Vec<GroupId>>) =
             Default::default();
-        for (g, (label, _)) in &book {
+        for (g, (label, _)) in book.iter().filter(|(g, _)| held.contains(*g)) {
             let names = match label {
                 GroupLabel::Named(n) => vec![n.clone()],
                 GroupLabel::Disputed(ns) => ns.clone(),
@@ -522,6 +548,46 @@ pub(crate) fn kind_refusal(verb: &tunlion_objects::GrantVerb, on: &Target) -> Op
     }
 }
 
+/// A never is on devices, not on a service: `None` when `on` may carry
+/// one, else the sentence. Pure.
+pub(crate) fn never_on_refusal(on: &Target) -> Option<String> {
+    matches!(on, Target::Service(..) | Target::ServiceGroup(_))
+        .then(|| "a never is on devices (a device, a group, @all, @default or a pattern), not on a service".to_string())
+}
+
+/// The kinds of `on` a rule form names, in the words `rules --json` gives a
+/// side's `type`, each with a target of that kind.
+fn on_kinds() -> Vec<(&'static str, Target)> {
+    vec![
+        ("device", Target::Device([0; 32])),
+        ("all", Target::All),
+        ("default", Target::Default),
+        ("group", Target::Group([0; 16])),
+        ("pattern", Target::Pattern("x*".into())),
+        ("service", Target::Service([0; 32], "s".into())),
+        ("service_group", Target::ServiceGroup([0; 16])),
+    ]
+}
+
+/// What a rule form may offer, from the same checks `grant` and `never`
+/// run, so a client never offers a sentence the CLI refuses: for a grant,
+/// each verb (`route` for any `route:CIDR`) with the kinds of `on` it takes
+/// ([`kind_refusal`]); for a never, the verbs it takes (`parse_use_verb`)
+/// and the kinds of `on` ([`never_on_refusal`]). For `rules --json`
+/// (`forms`). Pure.
+pub(crate) fn rule_forms() -> serde_json::Value {
+    let kinds = on_kinds();
+    let mut grant = serde_json::Map::new();
+    for (key, word) in [("shell", "shell"), ("files", "files"), ("folders", "folders"), ("connect", "connect"), ("route", "route:10.0.0.0/8")] {
+        let Ok(verb) = crate::owner_proof::parse_grant_verb(word) else { continue };
+        let on: Vec<&str> = kinds.iter().filter(|(_, t)| kind_refusal(&verb, t).is_none()).map(|(k, _)| *k).collect();
+        grant.insert(key.into(), serde_json::json!(on));
+    }
+    let never_verbs: Vec<&str> = ["shell", "files", "folders", "connect"].into_iter().filter(|v| crate::owner_proof::parse_use_verb(v).is_ok()).collect();
+    let never_on: Vec<&str> = kinds.iter().filter(|(_, t)| never_on_refusal(t).is_none()).map(|(k, _)| *k).collect();
+    serde_json::json!({ "grant": grant, "never": { "verbs": never_verbs, "on": never_on } })
+}
+
 /// Who a grant is from, as [`parse_who`] reads it.
 pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {
     parse_who(input, store, &Words::of(store))
@@ -577,6 +643,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// The form's choices are the CLI's own checks: every combination
+    /// `rule_forms` offers passes them, every other is refused.
+    #[test]
+    fn the_rule_form_offers_exactly_what_grant_and_never_accept() {
+        let f = rule_forms();
+        for (key, word) in [("shell", "shell"), ("files", "files"), ("folders", "folders"), ("connect", "connect"), ("route", "route:192.168.1.0/24")] {
+            let verb = crate::owner_proof::parse_grant_verb(word).unwrap();
+            for (kind, t) in on_kinds() {
+                let offered = f["grant"][key].as_array().unwrap().iter().any(|k| k == kind);
+                assert_eq!(offered, kind_refusal(&verb, &t).is_none(), "grant {word} on {kind}");
+            }
+        }
+        for v in ["shell", "files", "folders", "connect", "route:10.0.0.0/8"] {
+            let offered = f["never"]["verbs"].as_array().unwrap().iter().any(|x| x == v);
+            assert_eq!(offered, crate::owner_proof::parse_use_verb(v).is_ok(), "never {v}");
+        }
+        for (kind, t) in on_kinds() {
+            let offered = f["never"]["on"].as_array().unwrap().iter().any(|k| k == kind);
+            assert_eq!(offered, never_on_refusal(&t).is_none(), "never on {kind}");
+        }
+        // The two the form offered and the CLI refused (QA sweep).
+        assert!(!f["grant"]["connect"].as_array().unwrap().iter().any(|k| k == "all" || k == "default"));
+        assert!(!f["never"]["verbs"].as_array().unwrap().iter().any(|v| v == "connect"));
+    }
 
     /// One name means one device for every verb: what `exec` takes for a name
     /// (case and dashes forgiven), `freeze` and `remove` take too.

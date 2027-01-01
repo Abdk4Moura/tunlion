@@ -46,7 +46,6 @@ class Dev:
         self.key = None
         self.current_name = m.host_name(label)
         self.phrase = None
-        self.version = m.HEAD       # which build this device's commands and daemon run
         self.addr = None
         self.notes = []     # what the commands that start the device said
 
@@ -98,9 +97,6 @@ class LocalMesh:
 
     def __init__(self, tunlion, backend_python=None, backend_dir=None):
         self.bin = tunlion
-        # The previous build (the last release, or the parent commit): a device
-        # starts on it when the journey says so, and `upgrade` moves it to `bin`.
-        self.prev_bin = os.environ.get("RULEBOOK_PREVIOUS_BIN")
         self.py = backend_python or os.environ.get("RULEBOOK_BACKEND_PY")
         self.backend_dir = backend_dir or os.environ.get("RULEBOOK_BACKEND_DIR")
         self.port = None        # taken at each start: a backend of its own, never a port another one is closing
@@ -130,11 +126,7 @@ class LocalMesh:
         return []
 
     def bin_of(self, d):
-        """The binary this device runs now."""
-        if d.version == m.PREVIOUS:
-            if not self.prev_bin:
-                raise Unsupported("a device on the previous build needs RULEBOOK_PREVIOUS_BIN")
-            return self.prev_bin
+        """The binary this device runs."""
         return self.bin
 
     def up_flags(self, d):
@@ -204,13 +196,12 @@ class LocalMesh:
             s.bind(("0.0.0.0", 0))
             self.port = s.getsockname()[1]
 
-    def start(self, labels, previous=()):
+    def start(self, labels):
         self._take_port()
         self.root = tempfile.mkdtemp(prefix="rulebook.")
         os.makedirs(self.root + "/home")
         for i, l in enumerate(sorted(labels)):
             d = Dev(l, self.root, i)
-            d.version = m.PREVIOUS if l in previous else m.HEAD
             for p in (d.dir, d.inbox, d.web):
                 os.makedirs(p)
             with open(os.path.join(d.web, "index.html"), "w") as f:
@@ -434,26 +425,6 @@ class LocalMesh:
 
     do_code_join = lambda self, st, d: self._code_join(st, d)
 
-    def do_cross_join(self, st, d):
-        """The spoken-code ceremony with a joiner on another build than the
-        owner: no question is ever asked; the owner's `add` ends, and its
-        words are the outcome (`join`)."""
-        owner, j = self.owner_of(st), self.devs[d]
-        self.run(j, ["set", "name", m.host_name(d)])
-        pa, fa = self._pty(owner, ["add", "--for", "device", "--via", "code"])
-        got, buf = self._read_until(fa, r"press Enter for a generated pair", 20)
-        assert got, "add did not ask for words: " + buf[-300:]
-        self._answer(fa, "")
-        got, buf = self._read_until(fa, r"or open https://tunlion\.net/j#(\S+)", 20)
-        assert got, "add showed no code: " + buf[-300:]
-        time.sleep(HUMAN_SECS)
-        pj, fj = self._pty(j, ["join", got.group(1)])
-        ended, status, text = self._finish(pa, fa, 180)
-        self._finish(pj, fj, 20)
-        for fd in (fa, fj):
-            os.close(fd)
-        self.last.setdefault("join", {})[d] = self._classify(status if ended else 124, buf + text)
-
     def _key_join(self, st, label, extra):
         owner, j = self.owner_of(st), self.devs[label]
         rc, out = self.run(owner, ["join-key", "create", *extra, "--phrase-file", "-", "--json"], stdin=self._phrase(st))
@@ -488,29 +459,6 @@ class LocalMesh:
 
     def do_owned_join(self, st, d):
         self._key_join(st, d, ["--own-devices", "--name", m.host_name(d)])
-
-    def do_legacy_join(self, st, d):
-        """The legacy invitation file, by the PREVIOUS build's own flow: the
-        owner mints it (`add --for device --out FILE`), the joiner claims it
-        (`join FILE`). The record it leaves is the one the owner's fleet has."""
-        owner, j = self.owner_of(st), self.devs[d]
-        assert owner.version == m.PREVIOUS and j.version == m.PREVIOUS, "the invitation file is the previous build's flow"
-        self.run(j, ["set", "name", m.host_name(d)])
-        f = os.path.join(self.root, f"{d}-invite.txt")
-        rc, out = self.run(owner, ["add", "--for", "device", "--out", f, "--yes"], timeout=60)
-        assert rc == 0 and os.path.exists(f), "add --for device --out failed: " + out[-400:]
-        rc, out = self.run(j, ["join", f, "--yes"], timeout=120, daemon=True)
-        assert rc == 0, "join <invitation file> failed: " + out[-400:]
-        self._up(j)
-
-    def do_upgrade(self, st, d):
-        """Stop the daemon, run the build under test on the same config
-        directory, start it again. Nothing else is touched."""
-        dev = self.devs[d]
-        assert dev.version == m.PREVIOUS, f"{d} is already on the build under test"
-        self._kill(dev)
-        dev.version = m.HEAD
-        self._up(dev)
 
     def do_owner_add(self, st, d):
         dev = self.devs[d]
@@ -628,8 +576,10 @@ class LocalMesh:
         rc, out = self.run(dev, ["reset", "--yes"])
         left = [f for f in os.listdir(dev.dir)]
         # The device that held an owner credential says, on its own screen, that
-        # the credential stays listed until another owner device removes it.
-        self.last["reset_says"] = {d: "owner credential stays listed" in out}
+        # the credential stays listed wherever its record reached, and to
+        # remove it there by the name the mesh lists it under.
+        said = "if another of your devices already has this device's owner credential, it stays listed there"
+        self.last["reset_says"] = {d: said in out and f"`tunlion remove {dev.current_name}`" in out}
         dev.phrase = None
         dev.addr = None    # a reset device has a new key, so a new address
         self.last["reset_empty"] = {d: not left}
@@ -673,11 +623,6 @@ class LocalMesh:
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:
             return "not-member"
-        # A peer of another build, refused at the link handshake (the channel
-        # key exchange's or the direct protocol's version refusal).
-        if ("of the link key exchange" in o or "another version of the direct link protocol" in o
-                or "without the current pairing key exchange" in o):
-            return "version"
         # exit 6 is the product's own word for "unreachable"; the text varies by where the link died
         if "cannot reach" in o or "could not establish" in o or "offline" in o or rc in (6, 124):
             return "offline"
@@ -756,9 +701,7 @@ class LocalMesh:
         if os.environ.get("RULEBOOK_LOOKS") == "0":     # a run against a build older than the invariant
             return out
         for l in st.labels:
-            # The previous build's read verbs still write (fixed since): the
-            # invariant is about the build under test.
-            if self.devs[l].version == m.PREVIOUS or st.d(l).hist != m.FRESH or (os.path.isdir(self.devs[l].dir) and os.listdir(self.devs[l].dir)):
+            if st.d(l).hist != m.FRESH or (os.path.isdir(self.devs[l].dir) and os.listdir(self.devs[l].dir)):
                 continue
             scratch = tempfile.mkdtemp(prefix="look-", dir=os.path.dirname(self.devs[l].dir))
             env = dict(self.env(self.devs[l]), TUNLION_CONFIG_DIR=scratch)
@@ -774,7 +717,6 @@ class LocalMesh:
     def observe(self, st):
         obs = {"names": {}, "l3": {}, "dns": {}, "members": [], "exec": {}, "send": {}}
         obs["looks_empty"] = self._looks_leave_empty(st)
-        obs["join"] = dict(self.last.get("join", {}))
         up = [l for l in st.labels if st.d(l).online and st.d(l).hist != m.FRESH]
         key_label = {self._addr(l): l for l in up}
         deadline = time.time() + BOUND
@@ -829,12 +771,18 @@ class LocalMesh:
             # The listing is a claim the bound is about too: a joiner lists the
             # owner's devices once their Enrol has reached its store by gossip,
             # which can land after links and names agree (a group joiner has no
-            # link or name to wait on at all).
+            # link or name to wait on at all). So is a removed device's own empty
+            # listing: it is told by the refusal on the first link that comes
+            # back, which can land after the other devices agree (mesh-matrix
+            # userspace journey unrecorded_owner_credential: read at 6 s after
+            # the heal, told at 10 s).
             if time.time() > deadline or (oracle.settled(want, l3, names)
                                           and all(dns[k] == want["dns"][k] for k in dns if k in want["dns"])
                                           and all(want["creds"].get(v) == c for v, c in (obs.get("creds") or {}).items())
                                           and all(obs["listing"][k] == want["listing"][k]
-                                                  for k in obs["listing"] if k in want.get("listing", {}))):
+                                                  for k in obs["listing"] if k in want.get("listing", {}))
+                                          and all(obs["empty_listing"][v] == want["empty_listing"][v]
+                                                  for v in obs["empty_listing"] if v in want.get("empty_listing", {}))):
                 break
         if obs.get("settled_after", 0) > SLOW_SETTLE:
             self._explain_slow(obs)
@@ -990,7 +938,7 @@ class LocalMesh:
                 rc, out = self.run(da, ["reach", name, "--timeout", "10", "--json"], timeout=40)
                 outcome = self._probe_exec(a, b)
                 views[f"{a}>{b}"] = {"devices": self._row_online(row), "reach": rc == 0,
-                                     "exec": outcome not in ("offline", "version")}
+                                     "exec": outcome != "offline"}
         return views
 
     @staticmethod

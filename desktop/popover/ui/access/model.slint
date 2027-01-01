@@ -53,6 +53,48 @@ export struct OtherRow {
     rule: string,
 }
 
+// A prefix the device on show serves: "can reach 192.168.1.0/24", or an
+// exit node, and what its Share with… says to a screen reader.
+export struct RouteRow {
+    cidr: string,
+    words: string,
+    exit: bool,
+    spoken: string,
+    // Who may use it through this device, from the rules: "Shared with 2
+    // devices" and "Allowed: a, b", or "Not shared".
+    state: string,
+    sub: string,
+    shared: bool,
+}
+
+// One grant of the device on show as an exit node: the rule (Revoke takes
+// it), who, and the line.
+export struct ExitRow {
+    rule: string,
+    who: string,
+    sub: string,
+}
+
+// A network the device on show could use through another device that
+// forwards: one row per network it is on ("Use studio's network
+// 192.168.1.0/24 (eth0)"), and one for it as an exit node ("Use studio as
+// exit node"). The router and the prefix a grant names.
+export struct UseRow {
+    router: string,
+    cidr: string,
+    exit: bool,
+    words: string,
+    // "In use" (the core says so), "Granted", or "" (Use… is offered).
+    state: string,
+}
+
+// A group change waiting for owner proof: its key (what Confirm and
+// Discard name) and its words ("Create lab with build-1").
+export struct WaitRow {
+    key: string,
+    words: string,
+}
+
 export struct MemberRow {
     name: string,
     removable: bool,
@@ -74,6 +116,10 @@ export global Access {
     // The last action's outcome: 1 done, 2 not done, 3 plain.
     in property <int> said-kind;
     in property <string> said;
+    // The CLI queued the last change and said this device confirms it, at
+    // its terminal: the page offers Approve in a terminal.
+    in property <bool> confirm-here;
+    callback confirm-in-terminal();
 
     // The composer: a sentence of slots. `slot` is the open picker:
     // 0 who, 1 may or never, 2 verb, 3 on, 4 until; -1 none.
@@ -122,6 +168,9 @@ export global Access {
     in property <string> loses;
     // Save was refused: the CLI's message in full.
     in property <string> refusal;
+    // The sentence's verb is an exit route: what it gives, in words ("" for
+    // any other verb). Shown beside Confirm.
+    in property <string> exit-line;
     callback compose(bool);
     callback pick(int, int);
     callback pattern-edited(string);
@@ -129,8 +178,17 @@ export global Access {
     callback revoke(string);
     callback extend(string);
     callback end-now(string);
+    // Confirm and Discard a queued rule or a waiting group change, by key.
     callback confirm(string);
     callback discard(string);
+    // Revoke and End now ask first: the rule asked about (by key, "" none),
+    // the question, and the asked action's words. Cancel is the default.
+    in property <string> ask-key;
+    in property <string> ask-question;
+    in property <string> ask-action;
+    in property <string> ask-spoken;
+    callback ask-confirmed();
+    callback ask-cancel();
 
     // The Groups page: named groups, then @default and @all.
     in property <[Choice]> group-tabs;
@@ -144,12 +202,20 @@ export global Access {
     in property <[Choice]> add-choices;
     in-out property <bool> adding;
     callback pick-group(int);
+    // Group changes waiting for owner proof: creates (above the groups, or
+    // in Create a group when its name is the one typed), and those of the
+    // group on show.
+    in property <[WaitRow]> new-waits;
+    in property <[WaitRow]> form-waits;
+    in property <[WaitRow]> group-waits;
     callback add-member(int);
     callback remove-member(string);
 
     // Create a group (groups are made on first use: a name and a first
-    // device).
-    in-out property <bool> creating;
+    // device). The window's state says whether the form is open, so a
+    // redraw (a key typed, a poll) keeps it: `create` opens or closes it.
+    in property <bool> creating;
+    callback create(bool);
     in-out property <string> new-name;
     in property <string> new-problem;
     in property <[Choice]> new-choices;
@@ -160,11 +226,14 @@ export global Access {
     in-out property <bool> renaming;
     in property <string> rename-problem;
     callback rename-edited(string);
+    // Delete the group on show: asks the CLI what it removes (members and
+    // the rules that name it) and shows that before Save.
+    callback delete-group();
     callback new-device(int);
 
-    // A membership change waiting for Save: where it shows ("group",
-    // "device", "create"; "" none), its effect, and 1 working, 2 ready,
-    // 3 refused.
+    // A group change waiting for Save: where it shows ("group", "device",
+    // "create", "rename", "delete"; "" none), its effect, and 1 working,
+    // 2 ready, 3 refused.
     in property <string> change-at;
     // The group a waiting move names ("+ group (laptops)").
     in property <string> change-group;
@@ -182,6 +251,20 @@ export global Access {
     in property <[Choice]> join-choices;
     in-out property <bool> joining;
     in property <[OtherRow]> others;
+    // Moves of this device waiting for owner proof.
+    in property <[WaitRow]> dev-waits;
+    // The prefixes it serves, and the networks it could use through the
+    // other devices that forward. Each opens the composer, prefilled: Share with… a prefix
+    // (who left to pick), Use a router's network (who is this device).
+    in property <[RouteRow]> dev-routes;
+    in property <[UseRow]> dev-uses;
+    in property <[ExitRow]> dev-exits;
+    callback share-route(string);
+    // This device's own page, and it cannot give owner proof: a Use row
+    // asks the owner (a signed request) instead of opening the composer.
+    in property <bool> ask-owner;
+    // The router, and the prefix.
+    callback use-route(string, string);
     callback join(int);
     callback leave(string);
     // Show a rule on the Rules page, expanded.

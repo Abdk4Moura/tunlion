@@ -95,6 +95,52 @@ pub async fn open_forward(
     None
 }
 
+/// Mount admission and serving. A folders-gate refusal a proof can overturn
+/// (the link is proving its identity again) is held for that proof as every
+/// other open is (`park_on_deny`); any other refusal is answered at once.
+#[cfg(feature = "mount-server")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_mount(
+    ports: &RecvPorts,
+    host: &dyn HostServices,
+    conn: &mut crate::conn::Conn,
+    pid: &str,
+    v: &Value,
+    muxes: &mut HashMap<String, Arc<Mux>>,
+    share_root: &std::path::Path,
+    parked: &mut Vec<ParkedOpen>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    match crate::mount::handle_mount_open(conn, pid, v, muxes, share_root).await {
+        crate::mount::MountOpen::Served(task) => Some(task),
+        crate::mount::MountOpen::Denied(d) => {
+            let known = |p: &[u8; 32]| ports.store.devices_find_by_device_pub(p).is_some();
+            let revoked = |p: &[u8; 32]| ports.identity.device_cert_revoked(p);
+            let delegated = |p: &[u8; 32]| crate::recv::dispatch::park::delegated_expired(host, p);
+            let held = park_on_deny(
+                &known,
+                &revoked,
+                &delegated,
+                ports.identity.gate_settle_ms(),
+                parked,
+                conn,
+                pid,
+                ParkKind::Mount,
+                &d.transport,
+                d.sid,
+                v,
+                &d.reason(),
+                Some(d.verdict.reason),
+            )
+            .await;
+            if !held {
+                d.refuse(conn).await;
+            }
+            None
+        }
+        crate::mount::MountOpen::Closed => None,
+    }
+}
+
 /// The honest close for a reduced build that admitted the frame vocabulary
 /// but has no stateful sync receiver. Testable without a Conn.
 pub fn sync_unavailable_close(v: &Value) -> Option<(u32, Value)> {
@@ -319,3 +365,7 @@ pub async fn dispatch_open_sync(
         open_sync(|p| conn.transport_of(p), pid, v).await
     }
 }
+
+#[cfg(all(test, feature = "mount-server"))]
+#[path = "servers/mount_park_tests.rs"]
+mod mount_park_tests;

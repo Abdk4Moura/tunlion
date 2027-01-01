@@ -15,7 +15,6 @@ impl RecvLoop<'_> {
             ref mut loop_budget,
             fleet: FleetLinks {
                 ref mut fleet_unlisted_hellos,
-                ref fleet_verified,
                 ..
             },
             #[cfg(feature = "pty-server")]
@@ -48,7 +47,7 @@ impl RecvLoop<'_> {
                 .iter()
                 // Down, and retired by the one rule for that
                 // (`down_retires_link`): a silent peer on an open transport
-                // keeps its link.
+                // keeps its link while its carrier ends itself on silence.
                 .filter(|(pid, _)| {
                     matches!(
                         conn.link_liveness(pid),
@@ -61,17 +60,15 @@ impl RecvLoop<'_> {
                 log.debug(&format!(
                     "tunlion: link to '{pid}' died, dropping so it can re-connect"
                 ));
-                // A link that died while its fleet-hello was held as "not a
-                // member" belonged to a device the access store does not know.
-                // Its sid is retired, for much longer each time it comes back, so
-                // the re-announced contact is not redialled every sync tick.
-                let held = fleet_unlisted_hellos.remove(&pid).is_some();
-                let unadmitted = held || (conn.ended_unadmitted(&pid) && !fleet_verified.contains(&pid));
+                // A link that died while its device was not admitted is
+                // retired with its sid backed off (`Conn::retire_down_link`,
+                // the same retire the verdict's repair takes), so the
+                // re-announced contact is not redialled every sync tick. Its
+                // held hello goes with the link.
+                fleet_unlisted_hellos.remove(&pid);
                 // Drop first: its close releases a sync task parked in a write.
-                conn.retire_link(&pid, crate::conn::DropReason::VerdictDown);
-                if unadmitted {
-                    conn.retire_sid_unadmitted(&pid);
-                }
+                let back_off = conn.link_unadmitted(&pid);
+                conn.retire_down_link(&pid, back_off);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // Removing the mux is not ending its streams: every served
                 // session holds its own Arc, so a bare remove left a remote
@@ -539,7 +536,7 @@ impl RecvLoop<'_> {
                 peers.push((pid.clone(), dk));
                 // A presence uid that now carries a proved, uncut key is not
                 // the device that was turned away under it.
-                if !access_cache.is_peer_cut(&dk) {
+                if access_cache.peer_standing(&dk) == crate::access_store::PeerStanding::Admitted {
                     if let Some(uid) = l.uid.as_deref() {
                         mesh_backoff.remove(uid);
                     }
@@ -630,23 +627,7 @@ impl RecvLoop<'_> {
                         }
                     }
                 }
-                let cuts: std::collections::BTreeSet<[u8; 32]> =
-                    crate::access_store::all_cut_devices(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    )
-                    .into_iter()
-                    .collect();
-                let privs = crate::access_store::privileged_signers(
-                    ps.store(),
-                    self_key.as_ref(),
-                    ps.local_state(),
-                    now,
-                );
-                let held = crate::access_store::held_hashes_from_store(ps.store());
-                cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
+                cache.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key.as_ref(), now);
                 let msgs = if selected.is_empty() {
                     Vec::new()
                 } else {
@@ -674,16 +655,9 @@ impl RecvLoop<'_> {
                     &candidate_keys,
                     now,
                 );
-                Ok((cuts, privs, held, ps.revision(), now, msgs, ak_chans, mesh_ch, lapsed))
+                Ok((msgs, ak_chans, mesh_ch, lapsed))
             }) {
-                Ok((cuts, privs, held, rev, now, messages, authkey_channels, mesh_channel, lapsed_devices)) => {
-                    cache.set_snapshots_for_rev(
-                        crate::access_store::CutSnapshot::Active(cuts),
-                        privs,
-                        held,
-                        rev,
-                        now,
-                    );
+                Ok((messages, authkey_channels, mesh_channel, lapsed_devices)) => {
                     StoreDone::AccessTick {
                         messages,
                         authkey_channels,
@@ -692,7 +666,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 Err(_) => {
-                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                    cache.publish_unreadable();
                     StoreDone::AccessTick {
                         messages: Vec::new(),
                         authkey_channels: std::collections::BTreeSet::new(),
@@ -924,7 +898,7 @@ impl RecvLoop<'_> {
                 conn.direct_pending.contains_key(&pid),
                 conn.direct.buffered_offers.contains_key(&pid),
                 link_live,
-                conn.peer_is_cut(&pid),
+                conn.peer_standing_of(&pid).refuses(),
             ) {
                 OwedStep::Wait => {}
                 OwedStep::Drop => {
@@ -1099,9 +1073,10 @@ impl RecvLoop<'_> {
                 let _ = tx.send(ov.into_event(&p));
             }
         }
-        // Drop warm-bootstrap waiters whose peer never acked; the client's read
-        // hits EOF and falls back to the cold establish.
-        ports.daemon.reap_warm_bootstraps();
+        // Warm-bootstrap waiters whose peer never acked get the typed miss
+        // (the client falls back to the cold establish) and their silent
+        // link is dropped.
+        ports.daemon.reap_warm_bootstraps(tx);
     }
 
     /// Direct attempts that expired fall back to WebRTC (budget phase
@@ -1281,6 +1256,119 @@ impl RecvLoop<'_> {
         }
         #[cfg(feature = "mesh")]
         self.l3_rejudge().await;
+        #[cfg(feature = "mesh")]
+        self.l3_route_rejudge().await;
+        #[cfg(feature = "mesh")]
+        self.l3_serve_rejudge().await;
+    }
+
+    /// The router side: what this device serves follows the owner's grants
+    /// that name it the router and the networks it is on
+    /// ([`crate::mesh::route::served_prefixes`]), judged every few seconds
+    /// from the published store snapshot. A change is carried out at once:
+    /// forwarding for the new set (Linux), and a fresh announce on every
+    /// link, so receivers judge the new routes now rather than at the next
+    /// link. The announce also carries this device's networks and whether it
+    /// can forward, for the owner choosing a router (never authority).
+    #[cfg(feature = "mesh")]
+    async fn l3_serve_rejudge(&mut self) {
+        const EVERY: Duration = Duration::from_secs(3);
+        let Some(l3) = self.mesh.l3.clone() else { return };
+        if self.mesh.l3_serve.judged.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else { return };
+        let dir = self.host.config_dir();
+        let Some(snap) = self.reads.access_cache.decision_snapshot(&dir) else { return };
+        self.mesh.l3_serve.judged = Some(Instant::now());
+        let now = self.host.now_secs();
+        let granted = crate::access_gate::routes_on_in(&snap.store, &snap.local, &self_key, now);
+        let networks = tunlion_lan::iface::lan_networks(&filament_transport::lan::interfaces());
+        let on: Vec<tunlion_access::Prefix> =
+            networks.iter().filter_map(|(c, _)| crate::access_gate::parse_prefix(c)).collect();
+        let forwards = crate::mesh::route::can_forward(l3.is_userspace());
+        let routes = crate::mesh::route::served_prefixes(&granted, &on, forwards);
+        if !granted.is_empty() && !forwards && !self.mesh.l3_serve.said_cannot {
+            self.mesh.l3_serve.said_cannot = true;
+            self.log.say(&self.log.paint(
+                Tone::Warn,
+                "  a route grant names this device the router, but it cannot forward: that needs Linux with the kernel TUN (not the userspace overlay)",
+            ));
+        }
+        let facts = filament_overlay::Facts {
+            forwards,
+            networks: networks.into_iter().map(|(cidr, iface)| filament_overlay::Network { cidr, iface }).collect(),
+            cannot_forward: crate::mesh::route::forward_block(l3.is_userspace()).map(|b| b.code().to_string()),
+        };
+        if !l3.set_served(crate::mesh::route::Served { routes: routes.clone(), facts }) {
+            return;
+        }
+        if routes != self.mesh.l3_serve.routes {
+            let snat = self.host.settings_get_bool("route-snat");
+            match self.ports.daemon.subnet_enable(IFNAME, &routes, snat) {
+                Ok(()) if routes.is_empty() => self.log.say(&format!(
+                    "  {} no longer carrying {} for peers",
+                    self.log.paint(Tone::Ok, self.log.glyph_ok()),
+                    self.mesh.l3_serve.routes.join(", ")
+                )),
+                Ok(()) => self.log.say(&format!(
+                    "  {} carrying {} for peers{}",
+                    self.log.paint(Tone::Ok, self.log.glyph_ok()),
+                    routes.join(", "),
+                    if snat { " (masqueraded)" } else { "" }
+                )),
+                // Loud: a router that cannot forward must not look like one
+                // that can.
+                Err(e) => self.log.say(&self.log.paint(Tone::Err, &format!("  cannot carry {}: {e}", routes.join(", ")))),
+            }
+            self.mesh.l3_serve.routes = routes;
+        }
+        let bind_theirs = self.fleet.bind_theirs.clone();
+        let pids: Vec<String> = self.mesh.l3_verified.keys().cloned().collect();
+        for pid in pids {
+            let Some(t) = self.conn.transport_of(&pid) else { continue };
+            let fps = link_fingerprints(&self.conn, &pid).await;
+            if let Some(sign_cb) = signing_binding(&t, &pid, &bind_theirs, fps.as_ref()) {
+                if let Some(ann) = l3.make_announce(&sign_cb) {
+                    crate::recv::spawn_control_send(t.clone(), ann.to_json(), Some((&self.conn, &pid)));
+                }
+            }
+        }
+    }
+
+    /// Subnet routes follow the owner's grants and this device's own networks
+    /// while the router stays linked: a grant made, revoked or ended, or a
+    /// move onto a network a route overlaps, changes what is installed now,
+    /// not at the next announce (which a linked router never sends). Judged
+    /// from the published store snapshot only, so the loop never waits for
+    /// the store; with no snapshot it judges on a later tick. The decision is
+    /// [`crate::mesh::decide_route`]'s, the one an announce gets; a claim no
+    /// decision has seen (a replayed announce) is judged whatever the basis
+    /// ([`crate::mesh::route::RouteBook::judge`]).
+    #[cfg(feature = "mesh")]
+    async fn l3_route_rejudge(&mut self) {
+        let Some(l3) = self.mesh.l3.clone() else { return };
+        if self.mesh.l3_claims.is_empty() {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else { return };
+        let dir = self.host.config_dir();
+        let Some(snap) = self.reads.access_cache.decision_snapshot(&dir) else { return };
+        let now = self.host.now_secs();
+        let connected = crate::mesh::route::connected_prefixes();
+        let basis = crate::mesh::route::RouteBasis { revision: snap.revision, connected, epoch: now / 30 };
+        let verified = &self.mesh.l3_verified;
+        let changes = self.mesh.l3_claims.judge(
+            basis,
+            |pid| verified.contains_key(pid),
+            |via, cidr| crate::access_gate::route_rank_in(&snap.store, &snap.local, &self_key, via, cidr, now),
+        );
+        for ch in changes {
+            if let Some(set) = &ch.install {
+                l3.set_peer_subnets(&ch.pid, &ch.transport, set).await;
+            }
+            super::store_done::say_route_news(self.log.as_ref(), &ch.who, &ch.news);
+        }
     }
 
     /// An announce seen from a device that was no member then is judged again

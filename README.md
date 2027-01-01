@@ -100,7 +100,7 @@ Builds from main are in the `edge` suite: `Suites: edge` for apt, or
 install only `tunlion`, not `tl`. Upgrade with your package manager (`tunlion
 update` prints the command and leaves the file alone).
 
-Prebuilt binaries for `cli-v0.9.4` (`tunlion-x86_64-unknown-linux-musl.tar.gz`, `tunlion-aarch64-apple-darwin.tar.gz`, `tunlion-x86_64-apple-darwin.tar.gz`, `tunlion-x86_64-pc-windows-msvc.zip`) are published on [GitHub Releases](https://github.com/Abdk4Moura/tunlion/releases/tag/cli-v0.9.4) with `SHA256SUMS` and build-provenance attestations. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary.
+Prebuilt binaries for each CLI release (`tunlion-x86_64-unknown-linux-musl.tar.gz`, `tunlion-aarch64-apple-darwin.tar.gz`, `tunlion-x86_64-apple-darwin.tar.gz`, `tunlion-x86_64-pc-windows-msvc.zip`) are published on [GitHub Releases](https://github.com/Abdk4Moura/tunlion/releases) with `SHA256SUMS` and build-provenance attestations. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary.
 
 ## Common commands
 
@@ -120,6 +120,10 @@ tunlion mount my-box /srv/data ./data
 tunlion send video.mp4 --code       # speak the code aloud
 tunlion receive clever-lynx-63      # or open the browser app
 
+# Reach a home network, or use a device as an exit node (one grant, from any device)
+tunlion grant phone                           # pick "Use studio's network ..." or "Use studio as exit node"
+tunlion grant phone route:192.168.1.0/24 --on studio
+
 # Run as an always-on background service
 tunlion up --install
 tunlion restart                    # after replacing the binary: same mode, new pid and version
@@ -127,6 +131,8 @@ tunlion restart                    # after replacing the binary: same mode, new 
 # Guided local tour (nothing leaves your machine)
 tunlion demo
 ```
+
+Routes and exit nodes, with the rules that guard them, are in the [CLI guide](cli/README.md#reach-a-home-network).
 
 Every command that matters to a script supports `--json` and documented exit codes (`tunlion --help`). Install the bundled agent skill with `tunlion skill install`.
 
@@ -164,6 +170,13 @@ CLI ─────► direct QUIC ─────────► other CLI (fil
 
 The signaling relay only introduces peers; all traffic is end-to-end encrypted (DTLS in the browser, QUIC between terminals). Self-host everything with `docker compose` using [deploy/README.md](deploy/README.md). Check live hosted signaling and relay status at [status.tunlion.autumated.com](https://status.tunlion.autumated.com).
 
+### Checked, not only tested
+
+The two parts that are easiest to get subtly wrong have a reference model, run in CI on every push ([proof.yml](.github/workflows/proof.yml)):
+
+- **Access rules.** Every allow or deny comes from one engine, `tunlion-access`. [proofs/access_model.py](proofs/access_model.py) is the reference: seeded random scenarios and an exhaustive adversarial search check its invariants, and the Rust engine replays its decisions and reasons from [proofs/access_vectors.json](proofs/access_vectors.json).
+- **Link establishment.** [proofs/establishment_model.py](proofs/establishment_model.py) explores the entire reachable state space of the connection protocol for two and three peers, with and without network faults: no invalid state, no deadlock, and it heals to connected once faults stop. See [proofs/README.md](proofs/README.md).
+
 ## Layout
 
 ```
@@ -174,6 +187,7 @@ pake/           shared SPAKE2 pairing core (native rlib + wasm)
 deploy/         docker compose: api + redis + coturn + cloudflared
 scripts/        install.sh + install.ps1
 CONTRACT.md     shared REST + event + hook specification
+docs/           user, protocol, design, security, contributing and operations docs
 ```
 
 ## Run it yourself
@@ -186,13 +200,29 @@ cd backend && pip install -r requirements.txt && python app.py
 cd frontend && npm install && npm run dev
 ```
 
+## Documentation
+
+- [CLI guide](cli/README.md): every command, routes and exit nodes, temporary access.
+- [Fleet](docs/user/fleet.md) and [environment variables](docs/user/env-vars.md).
+- [Self-hosting](deploy/README.md) and the [desktop app](desktop/README.md).
+- [Protocol contract](CONTRACT.md) and the [protocol specs](docs/protocol/).
+- [Design documents](docs/design/) and [security reviews](docs/security/); [proofs](proofs/README.md) for the model checks CI runs.
+- [Contributing](CONTRIBUTING.md), [code map](docs/contributing/code-map.md), [dev loop](docs/contributing/dev-loop.md), [testing](docs/contributing/testing/).
+- [Privacy](PRIVACY.md), [security policy](SECURITY.md), [changelog](CHANGELOG.md).
+
+The full index is [docs/README.md](docs/README.md).
+
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for quick-start steps, how to run tests for only the crate or area you changed, DCO/CLA rules, and where to ask questions ([GitHub Discussions](https://github.com/Abdk4Moura/tunlion/discussions)). See [docs/CODE-MAP.md](docs/CODE-MAP.md) for a map of crates, directories, and entry points.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for quick-start steps, how to run tests for only the crate or area you changed, DCO/CLA rules, and where to ask questions ([GitHub Discussions](https://github.com/Abdk4Moura/tunlion/discussions)). See [docs/contributing/code-map.md](docs/contributing/code-map.md) for a map of crates, directories, and entry points.
 
-To work on the code, open the repo in GitHub Codespaces (badge above) or in a VS Code dev container: the Rust toolchain, mold, Node 22 and Python come preinstalled and the CLI's dependencies are prebuilt. See [docs/DEVCONTAINER.md](docs/DEVCONTAINER.md).
+To work on the code, open the repo in GitHub Codespaces (badge above) or in a VS Code dev container: the Rust toolchain, mold, Node 22 and Python come preinstalled and the CLI's dependencies are prebuilt. See [docs/contributing/devcontainer.md](docs/contributing/devcontainer.md).
 
 **How this is built:** The project owner designs the architecture, threat model, and specifications; code is written with AI agents under the owner's review, and the formal models (`proofs/`), unit tests, and two-machine integration gates (`cli/tests/`) are public in this repository.
+
+## Privacy
+
+There are no accounts. [PRIVACY.md](PRIVACY.md) says what the signaling server and relays see, what is kept and for how long, and how to run your own servers.
 
 ## License
 

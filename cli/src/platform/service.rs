@@ -87,6 +87,29 @@ pub enum InstallResult {
     System,
 }
 
+/// What `up --install --system` is on a service host. The one decision; every
+/// system-tier path asks [`ServiceHost::system_tier`], and no answer installs
+/// a daemon under another identity than the user's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemTier {
+    /// The same identity with more rights: Linux's unit runs with `User=` the
+    /// installer and ambient CAP_NET_ADMIN (`install_service`).
+    SameIdentity,
+    /// Refused, and anything an earlier release installed for it is retired:
+    /// a system service would run as root with root's config directory, a
+    /// second identity, and the user service already has the kernel overlay
+    /// (macOS: the network helper).
+    NotNeeded,
+    /// No working system tier (Windows: no service protocol yet), or no
+    /// service manager.
+    Unsupported,
+}
+
+/// Where `up --install --system` put the root LaunchDaemon up to 0.9.10,
+/// named after LAUNCHD_LABEL. Only ever removed now.
+#[allow(dead_code)] // macOS only
+const LAUNCH_DAEMON_PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.plist";
+
 /// On Android the app is the service manager: it runs `tunlion up --userspace`
 /// in its own foreground service, so there is nothing for `--install` to create.
 pub const ANDROID_NO_INSTALL: &str = "`up --install` is not available on Android: the Android app keeps the daemon running. Run `tunlion up --userspace` (the app does this for you).";
@@ -106,17 +129,32 @@ impl ServiceHost {
         { ServiceHost::None }
     }
 
+    /// Does this host have a system tier, and is it the same identity as the
+    /// user service? See [`SystemTier`].
+    pub(crate) fn system_tier(self) -> SystemTier {
+        match self {
+            ServiceHost::Systemd => SystemTier::SameIdentity,
+            ServiceHost::Launchd => SystemTier::NotNeeded,
+            ServiceHost::WindowsService | ServiceHost::None => SystemTier::Unsupported,
+        }
+    }
+
     pub fn supports_install(&self) -> bool {
         !matches!(self, ServiceHost::None)
     }
 
-    pub fn install_instructions(&self) -> &'static str {
+    pub fn install_instructions(&self) -> String {
         match self {
-            ServiceHost::Systemd => "",
-            ServiceHost::Launchd => "On macOS, create a LaunchAgent plist in ~/Library/LaunchAgents/ and load it with launchctl.",
-            ServiceHost::WindowsService => "On Windows, create a Scheduled Task (trigger: at logon) or register a Service with sc.exe.",
-            ServiceHost::None if cfg!(target_os = "android") => ANDROID_NO_INSTALL,
-            ServiceHost::None => "No service manager detected. Start tunlion with `tunlion up` in a terminal, or configure your init system manually.",
+            ServiceHost::Systemd => String::new(),
+            ServiceHost::Launchd => "On macOS, create a LaunchAgent plist in ~/Library/LaunchAgents/ and load it with launchctl.".into(),
+            // The daemon stays per user (#177); the overlay service gives the
+            // overlay and names. Say so, from the one hint.
+            ServiceHost::WindowsService => format!(
+                "On Windows the kernel overlay and device names come from {}.",
+                filament_peerloop::mesh::kernel_overlay_how(filament_peerloop::mesh::OverlayPlatform::Windows)
+            ),
+            ServiceHost::None if cfg!(target_os = "android") => ANDROID_NO_INSTALL.into(),
+            ServiceHost::None => "No service manager detected. Start tunlion with `tunlion up` in a terminal, or configure your init system manually.".into(),
         }
     }
 
@@ -129,6 +167,11 @@ impl ServiceHost {
     /// `install_service::install_system_service`, which writes a unit with
     /// `User=` and ambient CAP_NET_ADMIN instead of a bare root service.
     pub fn install_system(&self, exe: &Path, argv: &[String]) -> Result<InstallResult> {
+        // Refused before any elevation prompt (the hidden `--install-system`
+        // child comes through here too).
+        if self.system_tier() == SystemTier::NotNeeded {
+            return Err(anyhow::anyhow!(crate::render::system_tier_not_needed()));
+        }
         // If already elevated (root on unix, admin on Windows), do the actual
         // system install directly. Otherwise, try to elevate.
         if self.is_elevated() {
@@ -166,14 +209,6 @@ impl ServiceHost {
                      so the installed service could never start. The per-user autostart (the default) is \
                      already installed. See #177."
                 ))
-            }
-            #[cfg(target_os = "macos")]
-            ServiceHost::Launchd => {
-                // The plist file is named after LAUNCHD_LABEL.
-                let plist = std::path::Path::new("/Library/LaunchDaemons/autumated.tunlion.plist");
-                let log = daemon_log_for_service()?;
-                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv, &log))?;
-                launchctl_bootstrap("system", plist)
             }
             ServiceHost::Systemd => Err(anyhow::anyhow!(
                 "a system service on Linux is `tunlion up --install --system`"
@@ -355,28 +390,7 @@ impl ServiceHost {
             }
             anyhow::bail!("elevated install failed; the service was not created")
         }
-        #[cfg(target_os = "macos")]
-        {
-            // Each word is single-quoted for `sh` (do shell script runs sh), then
-            // the whole line is escaped for the AppleScript string around it.
-            let mut line = sh_quote(&exe.display().to_string());
-            for a in &elevated_argv {
-                line.push(' ');
-                line.push_str(&sh_quote(a));
-            }
-            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!(
-                "do shell script \"{}\" with administrator privileges",
-                esc(&line)
-            );
-            let ok = crate::platform::command("osascript")
-                .args(["-e", &script])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            return Ok(ok);
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(not(target_os = "windows"))]
         { Ok(false) }
     }
 
@@ -696,12 +710,6 @@ pub(crate) fn windows_command_line(exe: &Path, argv: &[String]) -> String {
     }
 }
 
-/// Single-quote one word for `sh`.
-#[allow(dead_code)] // macOS only (osascript elevation)
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// The argv an elevated child runs: the daemon argv with the hidden
 /// `--install-system` added to `up`, so the child installs and exits.
 fn elevated_install_argv(argv: &[String]) -> Vec<String> {
@@ -833,6 +841,54 @@ fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
     let log = daemon_log_for_service()?;
     std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv, &log))?;
     launchctl_bootstrap(&format!("gui/{}", unsafe { libc::getuid() }), &plist)
+}
+
+/// `up --install` and `uninstall`: retire what an earlier release installed
+/// for a system tier this host no longer has ([`SystemTier::NotNeeded`]), so
+/// no second daemon keeps running under root's identity. On macOS that is the
+/// LaunchDaemon at [`LAUNCH_DAEMON_PLIST`], booted out and removed through the
+/// one privileged runner (sudo). Declined or failed (a non-interactive run
+/// without `--yes` included): said, with exactly what to run, and the caller
+/// goes on, so neither the install nor the rest of `uninstall` is lost over
+/// it. Nothing to do elsewhere.
+pub(crate) fn retire_stale_system_service(caps: &crate::UiCapability) {
+    if ServiceHost::detect().system_tier() != SystemTier::NotNeeded {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = format!("system/{LAUNCHD_LABEL}");
+        match retire_launch_daemon_blocking(caps, &target) {
+            None => {}
+            Some(true) => crate::render::stale_system_service_removed(),
+            Some(false) => crate::render::stale_system_service_left(&target, LAUNCH_DAEMON_PLIST),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = caps;
+}
+
+/// None when no LaunchDaemon is installed; otherwise whether it is gone.
+/// Blocking: file IO, and launchctl through `launchd::unload*` (under sudo
+/// when not root).
+#[cfg(target_os = "macos")]
+fn retire_launch_daemon_blocking(caps: &crate::UiCapability, target: &str) -> Option<bool> {
+    if !Path::new(LAUNCH_DAEMON_PLIST).exists() {
+        return None;
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return Some(crate::platform::launchd::unload(target).is_ok() && std::fs::remove_file(LAUNCH_DAEMON_PLIST).is_ok());
+    }
+    crate::render::stale_system_service_removing(target, LAUNCH_DAEMON_PLIST);
+    if !super::agreed(caps, "remove the root system service") {
+        return Some(false);
+    }
+    if crate::platform::launchd::unload_elevated(target, super::utun_helper::sudo_prefix(caps)).is_err() {
+        return Some(false);
+    }
+    use std::ffi::OsStr;
+    let rm = [OsStr::new("/bin/rm"), OsStr::new("-f"), OsStr::new(LAUNCH_DAEMON_PLIST)];
+    Some(super::utun_helper::sudo_status(caps, &rm).is_ok_and(|s| s.success()))
 }
 
 #[cfg(test)]
@@ -1023,9 +1079,23 @@ mod service_argv_encoding {
         assert_eq!(elevated_install_argv(&[]), argv(&["up", "--install-system"]));
     }
 
+    /// Guard: macOS never maps to installing a root LaunchDaemon again. A
+    /// root launchd job reads root's config directory, a second identity that
+    /// knocked the owner's device off its mesh (2027-01-01), and the user
+    /// service already has the kernel overlay through the network helper.
     #[test]
-    fn sh_quote_survives_single_quotes() {
-        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    fn macos_has_no_separate_identity_system_tier() {
+        assert_eq!(ServiceHost::Launchd.system_tier(), SystemTier::NotNeeded);
+        assert_eq!(ServiceHost::Systemd.system_tier(), SystemTier::SameIdentity);
+        assert_eq!(ServiceHost::WindowsService.system_tier(), SystemTier::Unsupported);
+        assert_eq!(ServiceHost::None.system_tier(), SystemTier::Unsupported);
+        // Refused before elevation, with the one sentence from render.rs.
+        let e = ServiceHost::Launchd
+            .install_system(Path::new("/nonexistent/tunlion"), &argv(&["up"]))
+            .err()
+            .expect("the macOS system tier must refuse");
+        assert_eq!(e.to_string(), crate::render::system_tier_not_needed());
+        assert_eq!(LAUNCH_DAEMON_PLIST, format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist"));
     }
 }
 

@@ -413,6 +413,37 @@ pub(crate) fn route(add: bool, cidr: &str, dev: &str) -> Result<()> {
     Ok(())
 }
 
+/// One `exit` request (`utun_helper` protocol 5) for this daemon's overlay,
+/// from a thread that may block (the blocking pool). The split exit routes
+/// and their pins belong to the helper session that owns the utun, so it
+/// removes them when this daemon stops or dies; a root daemon has no such
+/// owner, so it refuses rather than leave routes that outlive it.
+pub fn exit_request(line: &str) -> Result<()> {
+    if is_root() {
+        bail!("an exit node on macOS goes through the network helper; this daemon runs as root");
+    }
+    utun_helper::client_request(line)
+}
+
+/// The index of the interface the system default route leaves by now (the
+/// physical one): what underlay sockets are bound to while an exit route is
+/// installed (`filament_transport::underlay`). Blocking.
+pub fn physical_interface_index() -> Option<u32> {
+    let out = crate::l3::command("/sbin/route").args(["-n", "get", "default"]).output().ok()?;
+    let name = utun_helper::parse_route_interface(&String::from_utf8_lossy(&out.stdout))?;
+    let c = std::ffi::CString::new(name).ok()?;
+    std::num::NonZeroU32::new(unsafe { libc::if_nametoindex(c.as_ptr()) }).map(|n| n.get())
+}
+
+/// `exit status` for this daemon's overlay: what the helper has installed,
+/// as the routing table holds it (`helper::ExitStatus`).
+pub fn exit_status() -> Result<super::helper::ExitStatus> {
+    if is_root() {
+        bail!("an exit node on macOS goes through the network helper; this daemon runs as root");
+    }
+    super::helper::parse_exit_status(&utun_helper::client_query("exit status")?).map_err(anyhow::Error::msg)
+}
+
 /// Assign an ADDITIONAL (alias) address `cidr` to `dev` (the node's v4 overlay
 /// address alongside the primary v6 ULA). Best-effort second family for the dual-
 /// stack overlay; an already-present alias is treated as success.

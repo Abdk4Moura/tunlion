@@ -37,6 +37,8 @@ class AvailabilityService : VpnService() {
     private lateinit var core: NativeTunlionCore
     private var receiver: Job? = null
     private var vpnEstablished = false
+    /** The routes on the interface now: what the core's plan said when it was established. */
+    @Volatile private var establishedRoutes: List<uniffi.tunlion_core.VpnPrefix>? = null
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -92,6 +94,17 @@ class AvailabilityService : VpnService() {
                 getSystemService(NotificationManager::class.java).notify(1001, notification("Available for inbox transfers"))
                 while (isActive) {
                     check(core.receiverState() == NativeEngineState.RUNNING)
+                    // The interface carries the routes the core plans now. An exit
+                    // node the core stops allowing (a revoke, its advertisement
+                    // withdrawn, its link gone) leaves the plan without default
+                    // routes, and the interface drops them on this pass.
+                    if (core.vpnPlanNative().routes != establishedRoutes) {
+                        try { establishVpn(replace = true) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) {
+                            EngineState.error = "The VPN could not apply the new route plan. Turn availability off and on again."
+                        }
+                    }
                     try { core.publishInbox() }
                     catch (_: java.io.IOException) { /* The adapter exposes the storage error without replacing engine state. */ }
                     // Asks reach the owner while the app is closed: the service's own notifications.
@@ -124,6 +137,7 @@ class AvailabilityService : VpnService() {
     }
 
     /** Build the VpnService interface from the core's plan and hand its fd to the core. */
+    @Synchronized
     private fun establishVpn(replace: Boolean) {
         val plan = core.vpnPlanNative()
         val builder = Builder()
@@ -151,6 +165,7 @@ class AvailabilityService : VpnService() {
                 if (vpnEstablished) core.replaceVpnTun(fd) else core.installVpnTun(fd, upstreamDns())
             }
             vpnEstablished = true
+            establishedRoutes = plan.routes
             VpnLifecycle.advanced()
         } catch (error: Exception) {
             runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
@@ -182,6 +197,7 @@ class AvailabilityService : VpnService() {
         core.stopReceiver()
         core.clearVpnTun()
         vpnEstablished = false
+        establishedRoutes = null
     }
 
     override fun onRevoke() {

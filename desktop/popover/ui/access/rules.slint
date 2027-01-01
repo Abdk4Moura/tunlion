@@ -2,7 +2,7 @@
 // live matches; a row opens to show exactly who and what it reaches.
 // Keyboard: Tab into the list, Up and Down (Home, End) move, Return or
 // Space opens and closes, Escape closes, N adds a rule.
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icon, Icons, SectionLabel, Words } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Icon, Icons, SectionLabel, Words, FocusVisible } from "@tunlion";
 import { Access } from "model.slint";
 import { RuleLine, SaidLine, Hairline } from "parts.slint";
 import { Composer } from "composer.slint";
@@ -230,6 +230,7 @@ export component RulesPage inherits VerticalLayout {
                 }
                 pressed => {
                     Access.focus-rule = r.key;
+                    FocusVisible.pointer();
                     rows.focus();
                 }
                 go(k) => {

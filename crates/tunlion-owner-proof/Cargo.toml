@@ -1,5 +1,5 @@
 # tunlion-owner-proof: the crypto and pure logic of owner proof
-# (docs/design-access.md section 4, CONTRACT.md A2, A3 and A11). WebAuthn
+# (docs/design/access.md section 4, CONTRACT.md A2, A3 and A11). WebAuthn
 # assertion verification (ES256) behind tunlion-objects' Verifier, the
 # pending-changes batch, and the recovery phrase with its Ed25519 signing key.
 # No I/O, no clock, no network: the daemon, the CLI and the app drive it with

@@ -38,6 +38,7 @@
 //! PLATFORM: the session handler needs the Unix control socket. The routing
 //! table is platform-neutral (it is empty where no session can start).
 
+use crate::link_manager::liveness::carries;
 use crate::link_end::End;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -450,7 +451,7 @@ mod imp {
             return;
         };
         let Some(link) = conn.link(&pid) else {
-            req.reject("no warm path: no live link to that peer").await;
+            req.reject_miss("no warm path: no live link to that peer").await;
             return;
         };
         // A device whose key proves itself (a browser) is sent to only on a
@@ -468,8 +469,8 @@ mod imp {
         // send's warm link died, though, the daemon's repaired link (often a
         // relay) is the one that reaches the device, and a second build from
         // the CLI only races the daemon's own: `any` takes it.
-        if (!link.direct && !any) || t.is_dead() || !t.is_alive() {
-            req.reject("no warm path: the held link is not a live direct link")
+        if (!link.direct && !any) || !carries(&t) {
+            req.reject_miss("no warm path: the held link is not a live direct link")
                 .await;
             return;
         }
@@ -636,7 +637,7 @@ mod imp {
                         }
                     }
                     _ = health.tick() => {
-                        let dead = t.is_dead() || !t.is_alive();
+                        let dead = !carries(&t);
                         let mut h = json!({ "alive": !dead });
                         if let Some(ms) = t.heard_ms() {
                             h["heard_ms"] = json!(ms);
@@ -671,7 +672,7 @@ mod imp {
         // refuse the resume from the client's own link as a duplicate.
         let unsettled = reg.unsettled();
         drop(reg);
-        if !unsettled.is_empty() && !t.is_dead() && t.is_alive() {
+        if !unsettled.is_empty() && carries(&t) {
             let _ = tokio::time::timeout(PARK_BUDGET, async {
                 for id in &unsettled {
                     if t.send_control(&park_msg(id)).await.is_err() {

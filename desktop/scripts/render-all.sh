@@ -18,7 +18,7 @@ while read -r state kind; do
     # The states drawn under a sheet's scrim get the sheet- prefix, which
     # check-renders reads. Keep this list in step with desktop-weight.yml.
     case "$state" in
-        C/sheet|C/shell|C/code|C/long|C/remote|C/rwait|C/rcode|C/make|C/making|C/mcode|C/mdone|C/cancelled|C/connect|C/key|C/keymaking|C/keyshow|C/keyshown|F/keyask|F/keydeclined|A/join|A/rename) name="sheet-$name" ;;
+        A/join|A/rename) name="sheet-$name" ;;
     esac
     if [ "$kind" = preview ]; then extra=(--preview); name="$name-preview"; fi
     for theme in light dark; do

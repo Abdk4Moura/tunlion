@@ -84,19 +84,16 @@ XDG="$WORK/deep/$(printf 'x%.0s' $(seq 1 120))/$(printf 'y%.0s' $(seq 1 40))"
 mkdir -p "$XDG"
 xdgc() { env -u TUNLION_CONFIG_DIR HOME="$HOMEA" XDG_CONFIG_HOME="$XDG" "$@"; }
 echo "## XDG_CONFIG_HOME is ${#XDG} bytes"
-# Any command runs the legacy migration; status is the read-only one.
+# status is the read-only command.
 xdgc timeout 20 "$BIN" status >"$WORK/xdg-status0.log" 2>&1; rcS0=$?
 # Leaked: any file of the default config that now also exists in the new one,
 # by name (access/owner-device.pkcs8, overlay.ed25519, proxy.token, devices.json, up.pid,
-# the logs...). The one exception is the permissions-migration stamp, which
-# every command writes into its OWN config dir (its content is a version
-# number, not state copied from anywhere).
+# the logs...).
 leaked=""
 for f in $(cd "$DEFCFG" && find . -type f | sed 's|^\./||'); do
-  [ "$f" = "permissions-migration" ] && continue
   [ -e "$XDG/tunlion/$f" ] && leaked="$leaked $f"
 done
-others=$(find "$XDG" -type f ! -name permissions-migration 2>/dev/null | sed "s|$XDG/||" | tr '\n' ' ')
+others=$(find "$XDG" -type f 2>/dev/null | sed "s|$XDG/||" | tr '\n' ' ')
 [ -n "$others" ] && leaked="$leaked [unexpected: $others]"
 xdgc "$BIN" setup --posture files --primary-device --name bravo --phrase-out "$WORK/bravo-rec.txt" --yes >"$WORK/xdg-init.log" 2>&1; rcI=$?
 NEWCFG="$XDG/tunlion"

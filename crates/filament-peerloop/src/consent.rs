@@ -28,9 +28,8 @@ pub struct PendingRequest {
     pub status: String,
     pub granted_at: Option<u64>,
     /// How long the asker asked for, in seconds, when it named a window
-    /// (`exec --request --for 1d`, the "Ask for 1 day" choice). Absent on
-    /// requests filed before asks carried one; a bare `requests approve`
-    /// then grants one hour (the CLI's `api_types::accept_window`, the one
+    /// (`exec --request --for 1d`, the "Ask for 1 day" choice). Absent when
+    /// the ask named none; a bare `requests approve` then grants one hour (the CLI's `api_types::accept_window`, the one
     /// rule every surface reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants_secs: Option<u64>,
@@ -384,6 +383,38 @@ pub fn approval_unchanged_line(peer: &str, cap: &str, end: Option<u64>) -> Strin
     }
 }
 
+/// When the access a grant gives really ends: the earliest end applies, so a
+/// grant never outlasts the grantee's own access here (an invitation's
+/// deadline, a temporary membership, the owner grant that backs it).
+/// `granted`: the grant's own end (None: no end). `held`: what the access
+/// engine answers for the device now ([`crate::access_gate::held_until_in`]),
+/// which already takes the earliest end; None when it was not read. None
+/// back: no end. Pure.
+pub fn effective_end(granted: Option<u64>, held: Option<Option<u64>>) -> Option<u64> {
+    match (granted, held) {
+        (g, Some(Some(t))) if g.is_none_or(|g| t < g) => Some(t),
+        (g, _) => g,
+    }
+}
+
+/// How long the access a grant gives lasts, as every confirmation says it
+/// (`requests approve`, `grant`, a signed request's approval): the end that
+/// applies ([`effective_end`]) first, then, only when the grant's own end is
+/// different, what that was. Starts at "until", ends with a full stop. Pure.
+pub fn access_end_words(granted: Option<u64>, held: Option<Option<u64>>) -> String {
+    match effective_end(granted, held) {
+        Some(t) if Some(t) != granted => {
+            let own = match granted {
+                Some(g) => format!("ends at {}", format_approval_expiry(g)),
+                None => "has no end".to_string(),
+            };
+            format!("until {}, when its own access here ends. Your grant itself {own}.", format_approval_expiry(t))
+        }
+        Some(t) => format!("until {}.", format_approval_expiry(t)),
+        None => "until you revoke it (NO END).".to_string(),
+    }
+}
+
 /// The absolute time an invitation or grant ends, as the CLI prints it. Pure.
 /// An end past the last representable time prints as that time: a plain cast
 /// wrapped a huge `u64` negative and printed a date in 1969.
@@ -395,52 +426,42 @@ pub fn format_approval_expiry(expires: u64) -> String {
         .unwrap_or_else(|| expires.to_string())
 }
 
-/// May the paired device `hub` introduce a new device into this store?
-///
-/// An introduction (`devices vouch`) stores a pairing secret this device never
-/// agreed to by itself. That is only this device's owner's decision to make,
-/// so it is accepted only from a device certified by THE SAME OWNER as this
-/// one (`owner` is this device's owner key, from its keystore or its own
-/// certificate). From anyone else (someone else's device, or a plain pairing)
-/// it is refused: the way in for them is a code this device's person types.
-/// Pure over the records.
-pub fn intro_hub_is_same_owner(records: &[serde_json::Value], hub: &str, owner: Option<[u8; 32]>) -> bool {
-    let Some(owner) = owner else { return false };
-    let want = hex::encode(owner);
-    records.iter().any(|r| {
-        crate::recv::store::record_label(&r) == Some(hub)
-            && crate::recv::store::record_user_key_hex(r).is_some_and(|u| u.eq_ignore_ascii_case(&want))
-            && !crate::recv::store::record_is_revoked(r)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    /// `devices vouch` cannot introduce a third party through someone else's
-    /// device or a plain pairing, only through the same owner's own device.
+    /// The end a confirmation leads with is the one the engine holds the
+    /// device to; the grant's own end follows only when it differs.
     #[test]
-    fn only_the_same_owners_device_may_introduce() {
-        let owner = [7u8; 32];
-        let cert = |u: [u8; 32]| json!({"userPub": hex::encode(u), "devicePub": hex::encode([1u8; 32])});
-        let records = vec![
-            json!({"label": "laptop", "deviceCert": cert(owner)}),
-            json!({"label": "carol", "deviceCert": cert([8u8; 32])}),
-            json!({"label": "plain"}),
-            json!({"label": "cut", "deviceCert": cert(owner), "certRevoked": true}),
-        ];
-        assert!(intro_hub_is_same_owner(&records, "laptop", Some(owner)));
-        assert!(!intro_hub_is_same_owner(&records, "carol", Some(owner)), "someone else's device");
-        assert!(!intro_hub_is_same_owner(&records, "plain", Some(owner)), "a plain pairing");
-        assert!(!intro_hub_is_same_owner(&records, "cut", Some(owner)), "a cut-off device");
-        assert!(!intro_hub_is_same_owner(&records, "nobody", Some(owner)));
-        // A durable device revoke (principalState) cuts it as surely as the
-        // certificate marker does: one reading of "revoked".
-        let durable = vec![json!({"name": "durable", "deviceCert": cert(owner), "principalState": crate::recv::store::PRINCIPAL_STATE_REVOKED})];
-        assert!(!intro_hub_is_same_owner(&durable, "durable", Some(owner)), "a device revoked by its principal state");
-        // A device with no identity of its own accepts introductions from nobody.
-        assert!(!intro_hub_is_same_owner(&records, "laptop", None));
+    fn a_confirmation_leads_with_the_end_that_applies() {
+        use super::{access_end_words, effective_end, format_approval_expiry as at};
+        let now = 1_796_032_800;
+        // A grant with no end, to a device whose own access here ends.
+        let standing = now + 3600;
+        assert_eq!(effective_end(None, Some(Some(standing))), Some(standing));
+        assert_eq!(
+            access_end_words(None, Some(Some(standing))),
+            format!("until {}, when its own access here ends. Your grant itself has no end.", at(standing))
+        );
+        // A timed grant shorter than the standing: its own end.
+        let g = now + 600;
+        assert_eq!(effective_end(Some(g), Some(Some(g))), Some(g));
+        assert_eq!(access_end_words(Some(g), Some(Some(g))), format!("until {}.", at(g)));
+        // Held longer by another grant: this grant still ends at its own end.
+        assert_eq!(access_end_words(Some(g), Some(Some(standing))), format!("until {}.", at(g)));
+        // A timed grant longer than the standing: the standing, then the grant.
+        let g = now + 7 * 86400;
+        assert_eq!(effective_end(Some(g), Some(Some(standing))), Some(standing));
+        assert_eq!(
+            access_end_words(Some(g), Some(Some(standing))),
+            format!("until {}, when its own access here ends. Your grant itself ends at {}.", at(standing), at(g))
+        );
+        // Both unbounded.
+        assert_eq!(effective_end(None, Some(None)), None);
+        assert_eq!(access_end_words(None, Some(None)), "until you revoke it (NO END).");
+        // Not read: the grant's own end, never a guess.
+        assert_eq!(access_end_words(Some(g), None), format!("until {}.", at(g)));
+        assert_eq!(access_end_words(None, None), "until you revoke it (NO END).");
     }
 
     use super::*;

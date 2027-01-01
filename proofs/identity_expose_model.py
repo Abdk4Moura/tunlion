@@ -12,7 +12,7 @@ it needs, over the authenticated channel:
          and hands it over (a mutual pairing is two independent instances,
          one per direction).
 
-docs/design-access.md sections 2 and 14 define the objects; section 17 retires
+docs/design/access.md sections 2 and 14 define the objects; section 17 retires
 the v1 device certificate this model used to deliver, and keeps the delivery.
 The object semantics (who may sign an Enrol, what a Pair names) are
 proofs/access_model.py's; this model checks only that the object arrives,

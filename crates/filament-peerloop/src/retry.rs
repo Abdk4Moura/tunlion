@@ -13,15 +13,6 @@ use std::time::Duration;
 use filament_transport::net::Ev;
 use tokio::sync::mpsc;
 
-/// Backoff before retry `attempts` of the stuck-link ladder: 1, 2, 4, 8s,
-/// capped at 10s.
-pub fn stuck_backoff(attempts: u32) -> Duration {
-    std::cmp::min(
-        Duration::from_secs(2u64.pow(attempts.saturating_sub(1).min(16))),
-        Duration::from_secs(10),
-    )
-}
-
 /// Arm the retry-ladder timer: after `backoff`, post `Ev::RetryLink(pid,
 /// generation)` to the event loop. Returns immediately; the wait happens on
 /// a spawned task, never on the loop.

@@ -120,8 +120,8 @@ async fn primary_datagram_reader_echoes_heartbeat_without_consuming_ip() {
     let ((a_conn, a_send, a_recv), (b_conn, b_send, b_recv)) = connected_pair().await;
     let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
     let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
-    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, true, None);
-    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, true, None);
+    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, None);
+    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, None);
     assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
     let ip = [0x45; 20];
     a.send_datagram(&ip).expect("send IP");
@@ -148,8 +148,8 @@ async fn a_wedged_receive_loop_stops_its_transport_acking_heartbeats() {
     let ((a_conn, a_send, a_recv), (b_conn, b_send, b_recv)) = connected_pair().await;
     let (a_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
     let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
-    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, true, None);
-    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, true, None);
+    let a = make_transport("b".into(), a_conn, a_send, a_recv, a_tx, false, None, None);
+    let b = make_transport("a".into(), b_conn, b_send, b_recv, b_tx, true, None, None);
     assert!(b.take_heartbeat_ack().is_none()); // start the shared receive lane
     // b's loop makes a pass: it answers.
     b.note_loop_progress();
@@ -179,7 +179,7 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
         // The peer side never reads `_recv_a`: alive, connected, not draining.
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
         let writer = ours.clone();
         let flood = tokio::spawn(async move {
             let chunk = vec![7u8; 60 * 1024];
@@ -224,12 +224,45 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
 /// lane still holds. (Slow-link gate, 1 Mbit/s: exec opens and their acks
 /// waited behind 2 MB of exec output on the one stream the link shared, and
 /// every warm exec placed during the output failed.)
+/// A control larger than any peer accepts is refused by the sender, in its
+/// own words, and the link lives: the peer's reader ends a link on one
+/// (`control-metadata-too-large`), the link came back and the same message
+/// ended it again, every few seconds (the owner's Mac and dovm, 2027-01-01).
+#[tokio::test]
+async fn a_control_no_peer_accepts_is_refused_before_it_is_written() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, mut recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
+        let big = "x".repeat(crate::control_limits::MAX_CONTROL_BYTES);
+        for msg in [
+            serde_json::json!({"type": "exec-open", "pad": big}),
+            serde_json::json!({"type": crate::lane::DECIDING_GOSSIP_TYPE, "pad": big}),
+            serde_json::json!({"type": "obj-gossip-objs", "pad": big}),
+        ] {
+            let e = ours.send_control(&msg).await.expect_err("an oversized control was written");
+            assert!(e.to_string().contains("larger than"), "{e}");
+            let e = ours.send_control_wait(&msg).await.expect_err("an oversized control was written");
+            assert!(e.to_string().contains("larger than"), "{e}");
+        }
+        assert!(!ours.is_dead(), "refusing a message ended the link");
+        ours.send_control(&serde_json::json!({"type": "exec-open"})).await.expect("a control that fits");
+        let mut hdr = [0u8; 5];
+        recv_a.read_exact(&mut hdr).await.expect("the fitting control arrives");
+        assert_eq!(hdr[0], KIND_CONTROL);
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        assert!(len < 64, "the refused message reached the wire first ({len} bytes)");
+    })
+    .await
+    .expect("the test did not finish");
+}
+
 #[tokio::test]
 async fn a_control_frame_is_not_queued_behind_data() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, mut recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
         ours.send_frame(0x8000_0001, 0, &vec![7u8; 60 * 1024]).await.expect("data frame");
         ours.send_control(&serde_json::json!({"type": "exec-open"})).await.expect("control frame");
         let mut hdr = [0u8; 5];
@@ -255,8 +288,8 @@ async fn a_keystroke_overtakes_a_file_transfer_and_a_gossip_burst() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         const FILE: u32 = 0x8000_0003;
         const SHELL: u32 = 0x8000_0005;
         // 2 MB of a file, then 1.6 MB of gossip, then one keystroke, written
@@ -311,8 +344,8 @@ async fn a_gossip_burst_holds_at_most_the_background_cap_per_round_trip() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         let objs = "x".repeat(1_000);
         let gossip = ours.clone();
         let burst = tokio::spawn(async move {
@@ -357,8 +390,8 @@ async fn a_removal_during_a_history_burst_is_not_paced() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         let history = "h".repeat(1_000);
         for n in 0..10 {
             ours.send_control(&serde_json::json!({"type": "obj-gossip-objs", "n": n, "objects": [history]})).await.expect("history");
@@ -392,8 +425,8 @@ async fn each_streams_end_follows_its_data_on_its_lane() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         let chunk = vec![7u8; 1024 * 1024];
         for i in 0..8u64 {
             ours.send_bulk_frame(0x8000_0003, i, &chunk).await.expect("file data");
@@ -423,6 +456,48 @@ async fn each_streams_end_follows_its_data_on_its_lane() {
     .expect("a stream's data or end never arrived");
 }
 
+/// The healed standby of the relay upgrade gate (`TUNLION_TEST_DIRECT_UNBLOCK_MS`)
+/// sends a file the way every link does: its end follows its data on the
+/// bulk lane. The hook used to write the standby's frames itself, the lane
+/// went unrecorded, and the end rode the interactive lane ahead of the
+/// file's last megabytes (relay upgrade gate U1 (c), Capability CI run
+/// 52166447196). The peer reads its data lanes slowly here, as a loaded
+/// receiver does, so an end on any other lane arrives first.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_healed_standbys_file_end_follows_its_data() {
+    super::TEST_UNBLOCK_AFTER_MS.with(|c| c.set(Some(0)));
+    super::TEST_DATA_LANE_DELAY_MS.with(|c| c.set(Some(20)));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
+        let chunk = vec![7u8; 1024 * 1024];
+        for i in 0..8u64 {
+            ours.send_bulk_frame(0x8000_0003, i, &chunk).await.expect("file data");
+        }
+        ours.send_control(&serde_json::json!({"type": "file-end", "sid": 0x8000_0003u32})).await.expect("file end");
+        let mut file = 0;
+        loop {
+            let Some(crate::net::Ev::Sourced { inner, .. }) = rx_a.recv().await else { continue };
+            match *inner {
+                crate::net::Ev::Chunk(_, 0x8000_0003, ..) => file += 1,
+                crate::net::Ev::Control(_, v) if v["type"] == "file-end" => {
+                    assert_eq!(file, 8, "the file's end arrived before its data");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the file's data or end never arrived");
+    super::TEST_UNBLOCK_AFTER_MS.with(|c| c.set(None));
+    super::TEST_DATA_LANE_DELAY_MS.with(|c| c.set(None));
+}
+
 /// `path-done` says this end sent everything it will on a replaced path, so
 /// the peer may close that path on it. It must not reach the peer before any
 /// data this end wrote on the path, on any lane: the lanes are separate
@@ -437,8 +512,8 @@ async fn a_path_done_reaches_the_peer_after_every_lanes_data() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         let chunk = vec![7u8; 1024 * 1024];
         for i in 0..8u64 {
             ours.send_bulk_frame(0x8000_0003, i, &chunk).await.expect("file data");
@@ -525,7 +600,7 @@ async fn silent_loss_on_a_completed_link(server: quinn::ServerConfig, client: qu
     let (conn_o, send_o, recv_o) = ours;
     let (_conn_t, _send_t, mut recv_t) = theirs;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, true, None);
+    let new = make_transport("peer".to_string(), conn_o, send_o, recv_o, tx, false, None, None);
     new.send_frame(0x8000_0001, 0, &[7u8; 100]).await.expect("data frame");
     new.send_control(&serde_json::json!({"type": "l2-close", "sid": 0x8000_0001u32})).await.expect("close");
     match tokio::time::timeout(std::time::Duration::from_secs(5), read_raw_frame(&mut recv_t)).await {
@@ -602,6 +677,8 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
         race_connect_legs(
             &ctx,
             ep,
+            None,
+            None,
             vec![addr.to_string()],
             "secret",
             "pid-old".to_string(),
@@ -611,7 +688,6 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
             "id-new".to_string(),
             tx,
             "direct-quic",
-            true,
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -622,7 +698,7 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
     .await
     .expect("the race ends at its budget");
     assert!(won.is_none(), "no link with a peer of another version");
-    assert_eq!(refused.lock().unwrap().as_deref(), Some(handshake::VERSION_REFUSAL_LINE));
+    assert_eq!(refused.lock().unwrap().as_deref(), Some(VERSION_REFUSAL_LINE));
     listening.abort();
 }
 
@@ -640,10 +716,10 @@ async fn a_direct_link_offers_and_accepts_one_protocol() {
 }
 
 /// Source guard: which lane a frame rides is decided by `lane::lane_of`
-/// alone, on `lanes`, the one value `lane::has_data_lane` decides; no write
-/// names a lane of its own but the ordered control writer's wait, and the
+/// alone, from the frame; every direct link has its lanes; no write names a
+/// lane of its own but the ordered control writer's wait, and the
 /// direct configs name one ALPN. A peer that reads fewer streams is refused
-/// at the handshake (`filament-direct/3`).
+/// at the handshake (`filament-direct/5`).
 #[test]
 fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
     let body = tunlion_source_scan::production(&tunlion_source_scan::source!("../direct.rs"));
@@ -652,7 +728,7 @@ fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
         if line.contains("fn control_lane_of") || line.contains("fn data_lane_of") || line.contains("self.control_lane_of(") || line.contains("self.data_lane_of(") {
             continue;
         }
-        assert!(line.contains("self.lanes"), "a lane is chosen on something other than `lanes`: {line}");
+        assert!(line.contains("lane_of(Frame::"), "a lane is chosen on something other than the frame: {line}");
     }
     for named in ["Lane::Interactive", "Lane::Background", "Lane::Bulk"] {
         for line in body.lines().filter(|l| l.contains(named) && !l.trim_start().starts_with("//")) {
@@ -662,9 +738,11 @@ fn the_lane_decision_is_made_once_and_the_protocol_is_one() {
         }
     }
     assert!(!body.contains("Lane::Control, KIND"), "a control write names its lane instead of asking `lane_of`");
-    assert_eq!(body.matches("has_data_lane(").count(), 1, "`lanes` is decided in one place");
-    assert!(body.contains("let lanes = has_data_lane(primary);"));
-    assert!(body.contains("if !lanes {\n                return;\n            }"), "the lanes are read only on a link that has them");
+    // A data frame goes out through the one write that records its lane for
+    // the end that follows it; a hook decides only whether it goes out.
+    assert_eq!(body.matches("KIND_DATA, payload").count(), 0, "a data frame is written without recording its lane");
+    assert_eq!(body.matches("self.write_data_frame(").count(), 1, "one data write, after `data_lane_of`");
+    assert!(!body.contains("lanes: bool"), "a direct link without lanes is back");
     assert!(body.contains("got = conn.accept_uni(), if accepting"), "every stream the peer opens is read");
     let hs = tunlion_source_scan::production(&tunlion_source_scan::source!("handshake.rs"));
     assert!(hs.contains("server_config_with_alpn(&[ALPN])") && hs.contains("client_config_with_alpn(&[ALPN])"),
@@ -680,8 +758,8 @@ async fn data_on_a_primary_link_reaches_the_peers_reader() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         for i in 0..3u64 {
             ours.send_frame(0x8000_0001, i, &[i as u8; 1000]).await.expect("data frame");
         }
@@ -713,8 +791,8 @@ async fn a_streams_close_arrives_after_its_data() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx_d, _rx_d) = tokio::sync::mpsc::unbounded_channel();
         let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, true, None);
-        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx_d, false, None, None);
+        let _theirs = make_transport("peer".to_string(), conn_a, send_a, recv_a, tx_a, true, None, None);
         let chunk = vec![7u8; 1024 * 1024];
         for i in 0..8u64 {
             ours.send_frame(0x8000_0001, i, &chunk).await.expect("data frame");
@@ -741,7 +819,7 @@ async fn a_streams_close_arrives_after_its_data() {
 /// the shared send lock with no timeout, so a peer that stops reading
 /// parked it forever (and every write queued behind the lock with it). It
 /// must now give up within the stall budget, mark the link dead and close
-/// it, exactly like `write_framed`.
+/// it, exactly like `write_framed_inner`.
 #[tokio::test]
 async fn a_peer_that_stops_reading_cannot_park_send_frame() {
     TEST_STALL_MS.with(|c| c.set(1000));
@@ -749,7 +827,7 @@ async fn a_peer_that_stops_reading_cannot_park_send_frame() {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
         // The peer side never reads `_recv_a`: alive, connected, not draining.
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
         let chunk = vec![7u8; 60 * 1024];
         let mut stalled = None;
         for i in 0..2000u64 {
@@ -795,7 +873,7 @@ async fn a_slow_but_progressing_reader_keeps_the_link() {
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let ((conn_d, send_d, recv_d), (conn_a, _send_a, _recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
         let total = FRAMES as usize * (5 + 4 + 8 + FRAME);
         let reader = tokio::spawn(async move {
             // Data rides the link's interactive lane (`lane::lane_of`).
@@ -872,7 +950,7 @@ async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
         let dt = ours
             .as_any()
             .downcast_ref::<DirectTransport>()
@@ -929,11 +1007,11 @@ async fn direct_ready_is_queued_before_a_frame_the_peer_already_sent() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
         let peer = make_transport(
-            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None,
+            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ours = make_transport_unread(
-            "peer".to_string(), conn_a, send_a, recv_a, tx.clone(), true, None, true, None,
+            "peer".to_string(), conn_a, send_a, recv_a, tx.clone(), true, None, None,
         );
         peer.send_control(&serde_json::json!({ "type": "identity-auth-key-enroll-request" }))
             .await
@@ -969,32 +1047,6 @@ async fn direct_ready_is_queued_before_a_frame_the_peer_already_sent() {
     .expect("announce-order test did not finish within 20s (a stall must FAIL here)");
 }
 
-#[tokio::test]
-async fn worker_ready_precedes_actual_sourced_chunk() {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
-        let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
-        let peer = make_transport("us".into(), conn_d, send_d, recv_d, peer_tx, false, None, false, None);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = make_transport_unread("peer".into(), conn_a, send_a, recv_a, tx.clone(), true, None, false, None);
-        let source = worker.transport().source_id().unwrap();
-        let primary = SourceId::next();
-        peer.send_frame(42, 17, b"payload").await.unwrap();
-        announce_workers(vec![worker], &tx, "peer".into(), primary);
-        assert!(matches!(rx.recv().await, Some(crate::net::Ev::DirectWorkersReady(ref pid, ref workers, s))
-            if pid == "peer" && s == primary && workers[0].source_id() == Some(source)));
-        match rx.recv().await.unwrap() {
-            crate::net::Ev::Sourced { pid, source: seen, inner } => {
-                assert_eq!(pid, "peer");
-                assert_eq!(seen, source);
-                assert!(matches!(*inner, crate::net::Ev::Chunk(ref p, 42, Some(17), ref data)
-                    if p == "peer" && data.as_ref() == b"payload"));
-            }
-            other => panic!("expected sourced chunk from actual worker reader, got {other:?}"),
-        }
-    }).await.expect("worker reader test timed out");
-}
-
 /// Dropping an unannounced link must still start its reader: a link that
 /// never reads would be a silent hang of its own.
 #[tokio::test]
@@ -1003,11 +1055,11 @@ async fn an_unannounced_link_still_reads_when_dropped() {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
         let peer = make_transport(
-            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None,
+            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ours = make_transport_unread(
-            "peer".to_string(), conn_a, send_a, recv_a, tx, true, None, true, None,
+            "peer".to_string(), conn_a, send_a, recv_a, tx, true, None, None,
         );
         let t = ours.transport().clone();
         let source = t.source_id().expect("source id");
@@ -1039,7 +1091,7 @@ async fn an_unannounced_link_still_reads_when_dropped() {
 #[tokio::test]
 async fn primary_link_reports_dead_when_the_peer_ends_its_send_half() {
     // EVERY await in a socket-touching test is bounded. The first version of
-    // this pair bounded the handshake but not the body, and the worker arm
+    // this test bounded the handshake but not the body, and its sibling arm
     // then hung the linux job to its 25-minute timeout while printing no
     // failing test name -- a hang is worse than a failure because it names
     // nothing and reports as infrastructure.
@@ -1055,7 +1107,6 @@ async fn primary_link_reports_dead_when_the_peer_ends_its_send_half() {
             tx,
             true,
             None,
-            true, // PRIMARY: its inbound path is the link's inbound path
             None,
         );
         assert!(!primary.is_dead(), "a fresh link is alive");
@@ -1069,45 +1120,6 @@ async fn primary_link_reports_dead_when_the_peer_ends_its_send_half() {
     })
     .await
     .expect("primary-link test did not finish within 20s (a stall must FAIL here)");
-}
-
-/// #312 T2, the other arm: the SAME event on a one-shot WORKER stream must
-/// NOT kill the transport. Workers end this way as a matter of course (the
-/// final file chunk), and their write half is still owed a delivery-ack.
-#[tokio::test]
-async fn worker_stream_is_not_killed_by_its_peers_send_half_ending() {
-    // Deliberately the SAME pair and the same event as the test above, with
-    // `primary=false`: that is what makes the two an A/B rather than two
-    // unrelated tests. The first version opened a second bi stream for the
-    // worker and awaited `open_bi`/`accept_bi` in sequence, which hung on a
-    // runner -- and an extra stream was never needed, because a worker is
-    // defined by the FLAG, not by how its stream was obtained.
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let ((conn_d, send_d, recv_d), (_conn_a, mut send_a, _recv_a)) =
-            connected_pair().await;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = make_transport(
-            "peer".to_string(),
-            conn_d,
-            send_d,
-            recv_d,
-            tx,
-            false,
-            None,
-            false, // WORKER: ending a one-shot stream is normal
-            None,
-        );
-        let _ = send_a.finish();
-        // Give the reader time to see the EOF, then require it NOT to be
-        // death: the worker still owes its delivery-ack write half.
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        assert!(
-            !worker.is_dead(),
-            "a worker stream ending must not be reported as link death"
-        );
-    })
-    .await
-    .expect("worker-arm test did not finish within 20s (a stall must FAIL here)");
 }
 
 #[test]
@@ -1577,7 +1589,7 @@ async fn a_kept_endpoint_closes_with_its_connection() {
             async { dial(&theirs).await.expect("second dial handshake") },
             async { ours.accept().await.expect("second accept").await.expect("second handshake") },
         );
-        keep_endpoint_alive(ours, &link_ours, "test", None);
+        keep_endpoint_alive(ours, &link_ours, "test", None, true);
         drop(link_ours);
         link_theirs.close(0u32.into(), b"dropped");
         let why = tokio::time::timeout(std::time::Duration::from_secs(5), other_ours.closed())
@@ -1656,7 +1668,7 @@ async fn the_far_end_of_a_dropped_path_reads_lost_before_its_reader_runs() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ours = make_transport_unread("peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, true, None);
+        let ours = make_transport_unread("peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, None);
         let t = ours.transport().clone();
         drop((send_d, recv_d));
         conn_d.close(TEST_PATH_DROP_CODE.into(), b"test path drop");
@@ -1720,11 +1732,11 @@ async fn a_dropped_path_reads_lost_in_either_order() {
             let ((_dial_ep, conn_d, send_d, recv_d), (acc_ep, conn_a, send_a, recv_a)) = connected_pair_eps().await;
             let lost_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             if watcher_first {
-                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()));
+                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()), true);
             }
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let ours = make_transport_unread_with(
-                "peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, true, None, lost_at.clone(),
+                "peer".into(), conn_a.clone(), send_a, recv_a, tx, true, None, None, lost_at.clone(),
             );
             let t = ours.transport().clone();
             drop((send_d, recv_d));
@@ -1742,11 +1754,69 @@ async fn a_dropped_path_reads_lost_in_either_order() {
             let life = t.path_life().expect("a direct link tracks its path");
             assert!(life.lost, "watcher_first={watcher_first}: a dropped path read as a chosen end");
             if !watcher_first {
-                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()));
+                keep_endpoint_alive(acc_ep.clone(), &conn_a, "test", Some(lost_at.clone()), true);
             }
             drop(ours);
         }
     })
     .await
     .expect("the test did not finish within 40s (a stall must FAIL here)");
+}
+
+/// Review finding 4: a claimed address counts as "never answered" only when
+/// it was dialed, heard nothing back, and ran long enough: at least a second,
+/// and three round trips of the path that won instead.
+#[test]
+fn no_answer_needs_a_dial_that_heard_nothing_for_long_enough() {
+    let s = std::time::Duration::from_secs;
+    let ms = std::time::Duration::from_millis;
+    let silent = AtomicBool::new(false);
+    let heard = AtomicBool::new(true);
+    assert!(!no_answer(None, s(10), None), "never dialed");
+    assert!(!no_answer(Some(&heard), s(10), None), "it answered (a handshake or a refusal)");
+    assert!(!no_answer(Some(&silent), ms(500), None), "cut short");
+    assert!(no_answer(Some(&silent), s(5), None), "the race ran to its budget in silence");
+    assert!(!no_answer(Some(&silent), s(2), Some(s(1))), "a relay at 1 s RTT won before three of its round trips");
+    assert!(no_answer(Some(&silent), ms(3100), Some(s(1))));
+    assert!(no_answer(Some(&silent), ms(1200), Some(ms(20))), "a fast relay: the one-second floor");
+}
+
+/// The race marks the claimed address unanswered only after dialing it and
+/// hearing nothing: a silent port does, a listening peer does not.
+#[tokio::test]
+async fn the_claimed_address_is_named_only_after_it_stayed_silent() {
+    let run = async {
+        let silent_port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent: SocketAddr = silent_port.local_addr().unwrap();
+        let (ep, _) = bind_endpoint().expect("our endpoint");
+        #[cfg(feature = "sim")]
+        let ep = BoundEndpoint::Real(ep);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let dialed = Arc::new(AtomicBool::new(false));
+        let won = race_connect_legs(
+            &crate::TransportContext::default(),
+            ep,
+            None,
+            None,
+            vec![silent.to_string()],
+            "secret",
+            "sid-peer".to_string(),
+            AttemptId::next(),
+            "uid-me".to_string(),
+            "uid-peer".to_string(),
+            "sid-me".to_string(),
+            tx,
+            "direct-quic",
+            Some(silent),
+            dialed.clone(),
+            Arc::new(AtomicBool::new(false)),
+            RefusalSlot::default(),
+            Vec::new(),
+        )
+        .await;
+        assert!(won.is_none());
+        assert!(dialed.load(Ordering::Relaxed), "a silent claimed address is named after the race");
+        drop(silent_port);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("the race ends at its budget");
 }

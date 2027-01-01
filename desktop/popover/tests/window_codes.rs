@@ -6,15 +6,15 @@
 //! - `join` and `devices rename` record their argv.
 //! The window must show the code it was given, say only what the result line
 //! says, end the command on Cancel code (no process left) and when the window
-//! goes, open Let someone in's code for a person only, and refuse what is not
-//! a pairing code before running anything.
+//! goes, make Let someone in's code for a person with the access and length
+//! picked, and refuse what is not a pairing code before running anything.
 //!
 //! One test in its own process: the testing platform is installed once.
 #![cfg(unix)]
 #[cfg(not(feature = "renders"))]
 compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tunlion_popover as pop;
@@ -144,9 +144,13 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     let ui = made(&fake, "unconfirmed", 0);
     assert_eq!(ui.get_make_tone(), 2, "an unconfirmed certificate is not done");
 
-    let ui = made(&fake, "paired", 1);
-    assert_eq!(fake.argv(), ["add --for person --name phone --via code --json"]);
-    assert!(ui.get_make_line().contains("phone is paired with this device"), "{}", ui.get_make_line());
+    // A person's code without the access and length picked is not made:
+    // Another person is the one way to a person's code.
+    fake.arm("paired");
+    let ui = window("A/this");
+    ui.invoke_make_code(1, "phone".into());
+    assert!(fake.argv().is_empty(), "{:?}", fake.argv());
+    assert_ne!(ui.get_sheet().as_str(), "making");
 
     // Exit 0 with no result line claims nothing.
     let ui = made(&fake, "silent", 0);
@@ -183,20 +187,71 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     // The window's state goes with its last handle (the callbacks hold it).
     until("the add to end", || !alive(&pid));
 
-    // Let someone in > Show code: a person, never one of my devices, and
-    // the note that its access and length are not applied.
+    // Let someone in > Another person: a code for a person with exactly
+    // the access and length on screen, the CLI's default length first; the
+    // sentence shown is whole, and the page says what they got.
+    fake.arm("paired");
     let ui = window("C/sheet");
-    ui.invoke_connect_device();
-    ui.set_make_kind(0);
+    assert_eq!((ui.get_sel().as_str(), ui.get_sheet().as_str()), ("letin", "sheet"));
+    assert_eq!((ui.get_invite_files(), ui.get_invite_folders(), ui.get_invite_shell(), ui.get_sheet_len()), (true, false, false, 2));
+    let shown = ui.invoke_invite_line(1, ui.get_sheet_len(), ui.get_this_lower());
+    assert!(shown.contains("use this Mac for files, for 1 day,") && !shown.contains("until"), "{shown}");
+    let lens: Vec<String> = (0..ui.get_sheet_lens().row_count()).map(|i| ui.get_sheet_lens().row_data(i).unwrap().label.to_string()).collect();
+    assert_eq!(lens, ["1 hour", "8 hours", "1 day", "1 week"]);
     ui.invoke_show_code();
-    assert_eq!(ui.get_sheet().as_str(), "make");
-    assert_eq!(ui.get_make_kind(), 1, "Let someone in opened a code for a device of mine");
-    assert!(ui.get_make_note().contains("not applied"), "{}", ui.get_make_note());
-    ui.invoke_long_code();
-    assert_eq!(ui.get_make_kind(), 1);
-    // Connect another device is the plain form again.
-    ui.invoke_connect_device();
-    assert_eq!((ui.get_make_kind(), ui.get_make_note().as_str()), (0, ""));
+    until("the result", || ui.get_sheet() == "mdone");
+    assert_eq!(fake.argv(), ["add --for person --allow transfer --expires 24h --via code --json"]);
+    assert_eq!(ui.get_make_kind(), 1, "Let someone in made a code for a device of mine");
+    assert_eq!(ui.get_make_line().as_str(), "They used the code. The other device is paired with this device. They can use this Mac for files, for 1 day.");
+    // Folders and a shell for 1 hour are folders and a shell for 1 hour;
+    // the code is in the open list while it works, and Cancel there ends it.
+    fake.arm("wait");
+    let ui = window("C/sheet");
+    ui.set_invite_files(false);
+    ui.set_invite_folders(true);
+    ui.set_invite_shell(true);
+    ui.set_sheet_len(0);
+    ui.invoke_show_code();
+    until("the code", || ui.get_sheet() == "mcode");
+    assert_eq!(fake.argv(), ["add --for person --allow mount,shell --expires 1h --via code --json"]);
+    assert_eq!(ui.get_make_gets().as_str(), "use this Mac for folders and a shell, for 1 hour");
+    let open: Vec<String> = (0..ui.get_open_items().row_count()).map(|i| ui.get_open_items().row_data(i).unwrap().key.to_string()).collect();
+    assert_eq!(open.first().map(String::as_str), Some("code"), "{open:?}");
+    // Another path waits while a code is out.
+    ui.invoke_pick_path(0);
+    assert_eq!(ui.get_sheet().as_str(), "mcode");
+    ui.invoke_open_act("code".into());
+    until("the cancel", || ui.get_sheet() == "mdone");
+    assert_eq!(ui.get_make_line().as_str(), "Code cancelled. Nobody can use it now.");
+    assert!((0..ui.get_open_items().row_count()).all(|i| ui.get_open_items().row_data(i).unwrap().key != "code"), "a cancelled code is not open");
+    // Nothing ticked: nothing runs.
+    fake.arm("member");
+    ui.invoke_pick_path(2);
+    ui.set_invite_files(false);
+    ui.set_invite_folders(false);
+    ui.set_invite_shell(false);
+    ui.invoke_show_code();
+    assert_eq!(ui.get_sheet().as_str(), "sheet");
+    assert!(fake.argv().is_empty(), "{:?}", fake.argv());
+    // My own new device is the plain code, and says nothing of an access
+    // it does not give.
+    ui.invoke_pick_path(0);
+    assert_eq!((ui.get_sheet().as_str(), ui.get_make_kind()), ("make", 0));
+    ui.invoke_make_code(0, "phone".into());
+    until("the result", || ui.get_sheet() == "mdone");
+    assert_eq!(fake.argv(), ["add --for device --name phone --via code --json"]);
+    assert_eq!(ui.get_make_line().as_str(), "They used the code. phone is one of your devices now.");
+
+    // An open invitation's Withdraw runs the CLI's own withdraw, by its id;
+    // an id that is not one runs nothing.
+    fake.arm("member");
+    let ui = window("C/letin");
+    ui.invoke_open_act("inv:a1b2c3d4e5f6".into());
+    until("the withdraw", || ui.get_status() != 0);
+    assert_eq!(fake.argv(), ["add --withdraw a1b2c3d4e5f6 --yes --json"]);
+    fake.arm("member");
+    ui.invoke_open_act("inv:-rf x".into());
+    assert!(fake.argv().is_empty(), "{:?}", fake.argv());
 
     // I have a code: only a pairing code runs, after `--`.
     fake.arm("member");

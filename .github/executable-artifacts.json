@@ -3,24 +3,25 @@
   "artifacts": [
     {
       "path": "cli/tests/loop-stall-gates.sh",
-      "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/456",
-      "owner": "appropriator",
-      "expires": "2026-12-31"
-    },
-    {
-      "path": "cli/tests/loop-stall-lifecycle-gates.sh",
-      "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/456",
-      "owner": "appropriator",
-      "expires": "2026-12-31"
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/loop-stall-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     },
     {
       "path": "cli/tests/loop-stall-hold-gates.sh",
-      "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/456",
-      "owner": "appropriator",
-      "expires": "2026-12-31"
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/loop-stall-hold-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     },
     {
       "path": "cli/tests/ack-loss-repro.sh",
@@ -155,19 +156,6 @@
       ]
     },
     {
-      "path": "cli/tests/gen-release-store-fixture.sh",
-      "disposition": "operational",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/gen-release-store-fixture.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ],
-      "activation": "manual",
-      "invoked_by": []
-    },
-    {
       "path": "cli/tests/fleet-direct-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/fuzz/tunlion bash cli/tests/fleet-direct-gates.sh",
@@ -188,6 +176,19 @@
           "topology": "local-fixture"
         }
       ]
+    },
+    {
+      "path": "cli/tests/ssh-reliability-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "env TUNLION_BIN=target/release/tunlion TUNLION_TEST_VENV=python3 VARIANT=direct bash cli/tests/ssh-reliability-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
     },
     {
       "path": "runner/sim/relay_upgrade_test.sh",
@@ -542,6 +543,17 @@
       ]
     },
     {
+      "path": "cli/tests/mixed-build-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN_A=builds/a/tunlion TUNLION_BIN_B=builds/b/tunlion bash cli/tests/mixed-build-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/forward-refusal-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/forward-refusal-gates.sh",
@@ -730,8 +742,7 @@
         "cli/tests/sibling-shell-refusal-gates.sh",
         "cli/tests/term-restore-gates.sh",
         "cli/tests/warm-hold-idle-gates.sh",
-        "cli/tests/fleet-direct-gates.sh",
-        "cli/tests/gen-release-store-fixture.sh"
+        "cli/tests/fleet-direct-gates.sh"
       ]
     },
     {
@@ -751,7 +762,8 @@
         "cli/tests/shell-gates.sh",
         "cli/tests/ssh-gates.sh",
         "cli/tests/state-ux-gates.sh",
-        "cli/tests/transport-gates.sh"
+        "cli/tests/transport-gates.sh",
+        "cli/tests/mixed-build-gates.sh"
       ]
     },
     {
@@ -767,8 +779,7 @@
       "invoked_by": [
         "cli/tests/overlay-chaos-gates.sh",
         "scripts/macos-utun-helper-acceptance.sh",
-        "cli/tests/fleet-direct-gates.sh",
-        "cli/tests/gen-release-store-fixture.sh"
+        "cli/tests/fleet-direct-gates.sh"
       ]
     },
     {
@@ -797,7 +808,8 @@
         "cli/tests/signaling-freeze-gates.sh",
         "cli/tests/ssh-gates.sh",
         "cli/tests/state-ux-gates.sh",
-        "cli/tests/transport-gates.sh"
+        "cli/tests/transport-gates.sh",
+        "cli/tests/mixed-build-gates.sh"
       ]
     },
     {
@@ -977,7 +989,7 @@
       "path": "cli/tests/reliability_test.sh",
       "disposition": "retired",
       "reason": "It targets a hard-coded live peer and exits zero after failed operations.",
-      "reference": "docs/executable-artifact-registry.md#retired-artifacts"
+      "reference": "docs/contributing/testing/artifact-registry.md#retired-artifacts"
     },
     {
       "path": "cli/tests/membership-gates.sh",
@@ -1647,6 +1659,14 @@
       "disposition": "support",
       "invoked_by": [
         "cli/tests/link-latency-gates.sh"
+      ]
+    },
+    {
+      "path": "cli/tests/lib/procs.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/hostile-env-gates.sh",
+        "cli/tests/idle-cpu-gates.sh"
       ]
     },
     {

@@ -276,8 +276,16 @@ last = None
 while True:
     pids = set(daemons)
     for d in os.listdir("/proc"):
-        if d.isdigit() and b"tunlion" in (read(f"/proc/{d}/comm").encode()):
+        if not d.isdigit():
+            continue
+        # A tunlion command, or a daemon's child (a served command, before
+        # and after its exec).
+        if b"tunlion" in (read(f"/proc/{d}/comm").encode()):
             pids.add(d)
+        else:
+            st = read(f"/proc/{d}/stat").rsplit(")", 1)[-1].split()
+            if len(st) > 1 and st[1] in daemons:
+                pids.add(d)
     blocked = []
     for pid in pids:
         try: tids = os.listdir(f"/proc/{pid}/task")

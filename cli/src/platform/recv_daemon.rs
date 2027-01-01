@@ -1,7 +1,7 @@
 //! Portable wrappers for the daemon control operations. Where a branch is
 //! left (a supervised reload, a mount record) it lives here; the receive
 //! adapter calls one function name on every target
-//! (docs/architecture/PLATFORM.md).
+//! (docs/design/platform-boundaries.md).
 
 use filament_peerloop::conn::Conn;
 use filament_peerloop::control::Req;
@@ -22,8 +22,8 @@ pub(crate) async fn complete_warm_bootstrap(
     crate::daemon_ctl::complete_warm_bootstrap(pending, pid, reply).await
 }
 
-pub(crate) fn reap_warm_bootstraps(pending: &mut PendingBootstraps) {
-    crate::daemon_ctl::reap_warm_bootstraps(pending)
+pub(crate) fn reap_warm_bootstraps(pending: &mut PendingBootstraps, tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {
+    crate::daemon_ctl::reap_warm_bootstraps(pending, tx)
 }
 
 pub(crate) async fn list_warm(conn: &Conn, req: Req) {
@@ -83,26 +83,6 @@ pub(crate) async fn mount_health(req: Req, mounts: &crate::DaemonMounts) {
         crate::host_impl::cli_log().as_ref(),
     )
     .await
-}
-
-#[cfg(feature = "mount-server")]
-pub(crate) async fn open_mount(
-    conn: &mut Conn,
-    pid: &str,
-    v: &serde_json::Value,
-    muxes: &mut std::collections::HashMap<String, std::sync::Arc<filament_peerloop::l2::Mux>>,
-    share_root: &std::path::Path,
-) {
-    let _ = crate::mount_recv::handle_mount_open(conn, pid, v, muxes, share_root).await;
-}
-#[cfg(not(feature = "mount-server"))]
-pub(crate) async fn open_mount(
-    _conn: &mut Conn,
-    _pid: &str,
-    _v: &serde_json::Value,
-    _muxes: &mut std::collections::HashMap<String, std::sync::Arc<filament_peerloop::l2::Mux>>,
-    _share_root: &std::path::Path,
-) {
 }
 
 #[cfg(all(feature = "mount-daemon", unix))]

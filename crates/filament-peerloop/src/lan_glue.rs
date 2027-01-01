@@ -58,8 +58,15 @@ impl Conn {
     /// Record that `pid` is a LAN link authenticated with `secret` for `name`.
     /// The reservation carries the exact attempt and device binding. It mints
     /// no worker key; adoption makes a live device binding the pair.
+    ///
+    /// A fleet link is filed under no device name, whichever end dialed: the
+    /// fleet secret proves membership, not which member answered, so the
+    /// name it was dialed for (`name`) is kept only in its reservation, where
+    /// it stands for the device until the link's hello names who answered
+    /// (`LanBinding::standing_for`). The answering end files it the same way.
     pub fn seed_lan(&mut self, pid: &str, name: &str, secret: &str, fleet: bool, attempt: AttemptId) {
-        self.roster.insert(pid.to_string(), json!({ "id": pid, "name": name, "via": lan::ROUTE_LAN }));
+        let filed = if fleet { crate::limits::FLEET_LINK_NAME } else { name };
+        self.roster.insert(pid.to_string(), json!({ "id": pid, "name": filed, "via": lan::ROUTE_LAN }));
         self.next_gen += 1;
         let auth = if fleet {
             DirectAuth::lan_fleet(self.next_gen)
@@ -69,6 +76,7 @@ impl Conn {
         self.direct_pending.insert(
             pid.to_string(),
             DirectPending {
+                offer_nonce: String::new(),
                 attempt,
                 auth,
                 race_task: None,
@@ -118,9 +126,8 @@ impl Conn {
             link.direct
                 && link.direct_route == lan::ROUTE_LAN
                 && link
-                    .lan_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
+                    .lan_reservation_name()
+                    .is_some_and(|reserved| reserved.eq_ignore_ascii_case(name))
                 && self.link_liveness(pid).answering()
         })
     }
@@ -361,6 +368,14 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
                     conn.retire_link(&oldest, crate::conn::DropReason::Refused);
                 }
             }
+        }
+        // Only a link this end dialed is paced; one the peer dialed answers
+        // its attempt. Closed before it is filed, so no end is counted.
+        let role = if dialer { crate::conn::BuildRole::Start } else { crate::conn::BuildRole::Answer };
+        if let crate::conn::Pace::NotBefore(at) = conn.may_build(&pid, role) {
+            conn.note_build_paced(&pid, "a LAN link", at);
+            transport.transport().force_close();
+            return;
         }
         log.debug(&format!(
             "lan: {} {name} at {remote} ({pid})",
@@ -621,9 +636,10 @@ mod tests {
         assert!(dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("cut")).is_empty());
     }
 
-    /// tunlion's own overlay is an interface like any other: the address of
-    /// laptop on it is dropped only when dialing laptop, and a third device's
-    /// overlay address stays a valid path.
+    /// The route-ownership guard by itself: an address carried by the link to
+    /// laptop is dropped only when dialing laptop. (Overlay addresses are not
+    /// local-network candidates at all; the dial guard in the adapter drops
+    /// them before any dial, see tunlion_lan::iface::lan_candidate.)
     #[test]
     fn ownership_guard_uses_stored_and_live_overlay_addresses() {
         let own = Ownership::build(

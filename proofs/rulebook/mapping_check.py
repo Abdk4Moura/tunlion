@@ -22,6 +22,19 @@ MAPPING = Path(__file__).with_name("MAPPING.json")
 DISCOVERY = Path(__file__).with_name("DISCOVERY.md")
 MODEL = Path(__file__).with_name("model.py")
 
+# DISCOVERY.md is public: an owner label names a surface or a branch, never an
+# agent session.
+AGENT_LABEL = re.compile(r"\b(claude|opencode|codex|gemini|agy)\b|-[0-9a-f]{8}\b", re.I)
+
+
+def owner_problems(owners: dict) -> list[str]:
+    return [
+        f"owner of {surface} names an agent session ({label}); name the surface or branch"
+        for surface, label in owners.items()
+        if AGENT_LABEL.search(label)
+    ]
+
+
 # Model functions that are plumbing, not decisions.
 PLUMBING = {"_need", "_joinable", "host_name"}
 
@@ -54,7 +67,7 @@ def _ref(ref: str):
 
 def check() -> list[str]:
     m = load()
-    problems: list[str] = []
+    problems: list[str] = owner_problems(m.get("owners", {}))
     model_defs = set(re.findall(r"^def (\w+)\(", MODEL.read_text(), re.M))
     claimed: set[str] = set()
     for name, e in m["decisions"].items():

@@ -1,11 +1,11 @@
 # filament-cap
 
 > SUPERSEDED: access decisions are the access engine's, over signed objects
-> ([docs/design-access.md](../../docs/design-access.md)). The mechanism this file describes was deleted; it
+> ([docs/design/access.md](../../docs/design/access.md)). The mechanism this file describes was deleted; it
 > is kept as history only.
 
 Edge-local capability tokens: signed grants, delegation ceilings, and fully
-offline authorization — no server, no CA, no callback.
+offline authorization: no server, no CA, no callback.
 
 A capability is an owner-signed statement that a principal may perform an action
 on a resource. Verification is a pure function of the token, the resource header,
@@ -18,17 +18,17 @@ extracted so it can be audited and reused on its own.
 
 ## What's inside
 
-- **Signed capability objects** — `CapHeader` (per-resource genesis/succession/ratchet)
+- **Signed capability objects**:`CapHeader` (per-resource genesis/succession/ratchet)
   and `CapOp` (typed `Grant` / `Revoke`), with injective canonical encodings so a
   signature commits to exactly what verification reads.
-- **Pure evaluation** — `evaluate(...)` and `evaluate_grants_only(...)` (the latter
+- **Pure evaluation**:`evaluate(...)` and `evaluate_grants_only(...)` (the latter
   never applies the owner shortcut, for gate sites that must treat a same-owner peer
   as an ordinary principal). Both share one grant-scan, so they cannot diverge.
-- **Delegation ceiling** — a delegated principal's action must fall within its auth
+- **Delegation ceiling**: a delegated principal's action must fall within its auth
   key's stated caps, enforced independently of the grant scan.
-- **Fleet trust** — `fleet_auto_trust(same_owner, binding, scoped_in_bounds)`, a
+- **Fleet trust**:`fleet_auto_trust(same_owner, binding, scoped_in_bounds)`, a
   Proven-gated scoped-default decision for a device that chains to your own user key.
-- **Ephemeral join keys** — the `ephemeral` module: owner-signed, single-use
+- **Ephemeral join keys**: the `ephemeral` module: owner-signed, single-use
   pre-authorization for device self-enrollment.
 
 ## Status

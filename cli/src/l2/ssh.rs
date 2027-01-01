@@ -26,13 +26,17 @@ use std::time::{Duration, Instant};
 /// instead of a clear "zero shell" denial).
 /// Result of the bootstrap (warm or cold path). `sshd` is
 /// the peer's report of whether an sshd is listening on the port `tunlion ssh`
-/// will dial: `Some(true)` reachable, `Some(false)` nothing there (so ssh would
-/// fail blindly - caller bails with a clear message), `None` when the peer is an
-/// older build that didn't report it (caller proceeds, status unknown).
+/// will dial: `true` reachable, `false` nothing there (so ssh would fail
+/// blindly - caller bails with a clear message).
 struct BootstrapInfo {
     hostkeys: Vec<String>,
     user: Option<String>,
-    sshd: Option<bool>,
+    sshd: bool,
+}
+
+/// The bootstrap answer's `sshd` report; an answer without it is refused.
+fn reported_sshd(v: &serde_json::Value) -> Result<bool> {
+    v["sshd"].as_bool().ok_or_else(|| anyhow!("the peer's shell bootstrap answer does not say whether sshd is listening"))
 }
 
 async fn shell_bootstrap(
@@ -138,26 +142,7 @@ async fn shell_bootstrap(
                     }
                     continue;
                 }
-                Some("shell-bootstrap-ack") => {
-                    let hostkeys: Vec<String> = v["hostkeys"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|k| k.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    // The acceptor reports the account it serves as,
-                    // authoritative for the ssh login (see ssh_cmd).
-                    let user = v["user"].as_str().map(String::from);
-                    // Older acceptors omit `sshd` -> None (unknown, proceed).
-                    let sshd = v["sshd"].as_bool();
-                    break Ok(BootstrapInfo {
-                        hostkeys,
-                        user,
-                        sshd,
-                    });
-                }
+                Some("shell-bootstrap-ack") => break bootstrap_info(&v),
                 Some("shell-bootstrap-deny") => break Err(bootstrap_denied(peer, &v)),
                 _ => continue,
             },
@@ -207,7 +192,7 @@ fn bootstrap_denied(peer: &crate::device_names::DeviceAddr, v: &serde_json::Valu
 
 /// What this device's daemon answered to a relayed `shell-bootstrap`: the host
 /// keys (granted), the acceptor's refusal (an error to show, never a miss), or
-/// nothing (a miss: no warm link, no answer, an older peer).
+/// nothing (a miss: no warm link, no answer).
 fn warm_bootstrap_answer(peer: &crate::device_names::DeviceAddr, v: &serde_json::Value) -> Option<Result<BootstrapInfo>> {
     if v["denied"].as_bool() == Some(true) {
         return Some(Err(bootstrap_denied(peer, v)));
@@ -215,18 +200,28 @@ fn warm_bootstrap_answer(peer: &crate::device_names::DeviceAddr, v: &serde_json:
     if v["ok"].as_bool() != Some(true) {
         return None;
     }
+    Some(bootstrap_info(v))
+}
+
+/// What a granted shell bootstrap says, read from the acceptor's
+/// `shell-bootstrap-ack` (cold) or the copy this device's daemon relays
+/// (warm): the ONE reading of that answer. The host keys (none when the
+/// device has no sshd host keys, as on a Mac with Remote Login off), the
+/// account the acceptor serves as (authoritative for the ssh login, see
+/// [`resolve_login`]) and whether an sshd listens. A granted answer is the
+/// answer on either path: the warm copy once threw away an ack with no host
+/// keys as a miss, and the fallback (a member has no cold dial) said "the
+/// daemon holds no link" about a device the daemon had just reached.
+fn bootstrap_info(v: &serde_json::Value) -> Result<BootstrapInfo> {
     let hostkeys: Vec<String> = v["hostkeys"]
         .as_array()
         .map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    if hostkeys.is_empty() {
-        return None;
-    }
-    Some(Ok(BootstrapInfo {
+    reported_sshd(v).map(|sshd| BootstrapInfo {
         hostkeys,
         user: v["user"].as_str().map(String::from),
-        sshd: v["sshd"].as_bool(),
-    }))
+        sshd,
+    })
 }
 
 /// Bootstrap `peer`, WARM-first: ask the local `up` daemon to run the
@@ -242,20 +237,64 @@ async fn bootstrap_key(
     ssh_port: u16,
 ) -> Result<BootstrapInfo> {
     if !relay {
-        if let Some(answer) = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref())
-            .await
-            .and_then(|v| warm_bootstrap_answer(peer, &v))
-        {
-            if answer.is_ok() {
-                crate::ui::trace(&format!(
-                    "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
-                    peer = peer.address_form()
+        let reply = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref()).await;
+        if let crate::ctl::DaemonReply::Answered(v) = &reply {
+            if let Some(answer) = warm_bootstrap_answer(peer, v) {
+                if answer.is_ok() {
+                    crate::ui::trace(&format!(
+                        "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
+                        peer = peer.address_form()
+                    ));
+                }
+                return answer;
+            }
+        }
+        match warm_bootstrap_next(&reply) {
+            // A member has no cold path: what the daemon said is the answer,
+            // as for exec. A paired device is dialed cold below, only on a miss.
+            BootstrapNext::Cold(said) | BootstrapNext::Stop(said, _) if !crate::l2::dials_cold_to(peer) => {
+                let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
+                return Err(crate::exit_codes::err(kind, text));
+            }
+            BootstrapNext::Cold(_) => {}
+            BootstrapNext::Stop(said, kind) => {
+                let said = said.unwrap_or_default();
+                return Err(crate::exit_codes::err(
+                    kind,
+                    format!("could not ask {} for its ssh host keys: this device's daemon said: {said}", peer.shown()),
                 ));
             }
-            return answer;
         }
     }
     shell_bootstrap(server, peer, relay, ssh_port).await
+}
+
+/// What a warm bootstrap that did not carry the peer's verdict leaves to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BootstrapNext {
+    /// The daemon holds no usable link (its typed miss) or none runs: a
+    /// paired device is dialed cold. The daemon's words, when it said any.
+    Cold(Option<String>),
+    /// Any other answer is final: the daemon's own no, a refusal, or a
+    /// daemon that runs and gave no answer. Its words and the exit kind.
+    Stop(Option<String>, crate::exit_codes::ExitKind),
+}
+
+/// [`BootstrapNext`] for `reply`, when it was not the peer's verdict. Only
+/// the daemon's miss, or no daemon at all, falls back cold: a cold dial
+/// after the daemon's own no asked again what it had answered. Pure.
+fn warm_bootstrap_next(reply: &crate::ctl::DaemonReply<serde_json::Value, crate::ctl::DaemonNo>) -> BootstrapNext {
+    use crate::ctl::{DaemonNo, DaemonReply, NoAnswer};
+    use crate::exit_codes::ExitKind;
+    match reply {
+        DaemonReply::Refused(DaemonNo::NoLink(words)) => BootstrapNext::Cold(Some(words.clone())),
+        DaemonReply::NoAnswer(NoAnswer::NotRunning | NoAnswer::NotUsed) => BootstrapNext::Cold(None),
+        // An answered reply here carried no verdict (neither ok nor denied).
+        DaemonReply::Answered(_) => BootstrapNext::Stop(Some("an answer with no verdict".into()), ExitKind::Unreachable),
+        DaemonReply::Refused(DaemonNo::Peer(said)) => BootstrapNext::Stop(Some(said.reason.clone()), ExitKind::Denied),
+        DaemonReply::Refused(DaemonNo::Daemon(words)) => BootstrapNext::Stop(Some(words.clone()), ExitKind::Unreachable),
+        DaemonReply::NoAnswer(why) => BootstrapNext::Stop(Some(why.sentence().to_string()), ExitKind::Unreachable),
+    }
 }
 
 /// The key the bootstrap cache keeps a peer's answer under: the peer, or
@@ -523,6 +562,11 @@ fn push_ssh_args(cmd: &mut std::process::Command, dest_token: &str, extra: &[Str
 #[cfg(target_os = "linux")]
 fn l3_mesh_addr(peer: &str, port: u16) -> Option<(String, std::net::SocketAddr)> {
     use std::net::ToSocketAddrs;
+    // No live kernel overlay here: nothing to resolve, and the system
+    // resolver would only wait on upstream DNS for a name it cannot know.
+    if !crate::l3_state::system_sockets_reach(&crate::l3_state::read_file_for(crate::daemon_alive())) {
+        return None;
+    }
     let name = crate::l3::device_host(&crate::l3::sanitize_host(peer), crate::l3::mesh_name().as_deref());
     let addr = (name.as_str(), port).to_socket_addrs().ok()?.find(|a| match a.ip() {
         std::net::IpAddr::V6(v6) => filament_overlay::prefix_contains_v6(&v6),
@@ -544,9 +588,11 @@ fn probe_sshd(addr: std::net::SocketAddr, to: std::time::Duration) -> bool {
 /// nudge. Bounded (ctl's open has no internal timeout).
 #[cfg(target_os = "linux")]
 async fn revive_l3(peer: &crate::device_names::DeviceAddr, rport: u16) {
+    // The open is the nudge; its answer changes nothing here, and the
+    // overlay wait that follows says what came of it.
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        crate::ctl::try_open(peer.address_form(), rport),
+        crate::ctl::try_open_reason(peer.address_form(), rport),
     )
     .await;
 }
@@ -792,16 +838,9 @@ fn ssh_failed_hint(peer: &crate::device_names::DeviceAddr, outcome: &SshOutcome)
 
 /// Confirm an sshd is reachable on `rport` before spawning ssh, so it fails fast
 /// with a clear message instead of hanging on a refused/black-holed connection.
-/// A beta.20+ peer already `reported` it in the bootstrap ack; for an older peer
-/// (`None`) fall back to a quick client-side probe over the warm link, which works
-/// regardless of the peer's version. Only a DEFINITE "no sshd" stops us; an
-/// inconclusive probe proceeds (never make ssh worse than before).
-async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reported: Option<bool>) -> anyhow::Result<()> {
-    let sshd = match reported {
-        Some(b) => Some(b),
-        None => probe_sshd_warm(peer, rport).await,
-    };
-    if sshd != Some(false) {
+/// The peer `reported` it in the bootstrap ack.
+async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reported: bool) -> anyhow::Result<()> {
+    if reported {
         return Ok(());
     }
     crate::ui::problem(
@@ -823,24 +862,6 @@ async fn ensure_sshd(peer: &crate::device_names::DeviceAddr, rport: u16, reporte
         ],
     );
     Err(crate::exit_codes::exit_with(1))
-}
-
-/// Client-side "is there an sshd on `peer:rport`" probe over the daemon's WARM
-/// link only (fast, never a cold establish, so it can't hang). Opens one L2
-/// stream and reads: an immediate EOF means the acceptor's local dial was refused
-/// (no listener); any bytes (the SSH banner) mean a listener is there. No warm
-/// link or no banner in time -> `None` (unknown, caller proceeds). Works against
-/// any peer version, since it relies only on the old l2-open/l2-close path.
-async fn probe_sshd_warm(peer: &crate::device_names::DeviceAddr, rport: u16) -> Option<bool> {
-    use tokio::io::AsyncReadExt;
-    let mut s = crate::ctl::try_open(peer.address_form(), rport).await?;
-    let mut buf = [0u8; 8];
-    match tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf)).await {
-        Ok(Ok(0)) => Some(false),  // refused: stream closed before any byte
-        Ok(Ok(_)) => Some(true),   // a listener answered (sshd banner)
-        Ok(Err(_)) => Some(false), // stream error: treat as unreachable
-        Err(_) => None,            // no banner in time: inconclusive, don't block
-    }
 }
 
 #[cfg(test)]
@@ -940,6 +961,43 @@ mod warm_bootstrap_answer_tests {
     use super::*;
     use serde_json::json;
 
+    /// Only the daemon's typed miss, or no daemon, sends ssh to a cold
+    /// bootstrap; the daemon's own no, a refusal and a silent daemon are the
+    /// answer. Before, any refusal or no-answer fell back cold.
+    #[test]
+    fn only_a_miss_falls_back_to_a_cold_bootstrap() {
+        use crate::ctl::{DaemonNo, DaemonReply, NoAnswer};
+        use crate::exit_codes::ExitKind;
+        let reply = |v: serde_json::Value| -> DaemonReply<serde_json::Value, DaemonNo> {
+            DaemonReply::Refused(tunlion_client::DaemonNo::NoLink(v["err"].as_str().unwrap().into()))
+        };
+        assert_eq!(
+            warm_bootstrap_next(&reply(json!({"err": "no warm link to that peer"}))),
+            BootstrapNext::Cold(Some("no warm link to that peer".into()))
+        );
+        assert_eq!(warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::NotRunning)), BootstrapNext::Cold(None));
+        // The daemon's reaper answers a link that never carried the peer's
+        // answer with the same typed miss (the client reads `miss` into NoLink).
+        let reaped = filament_peerloop::control::miss_reply(filament_peerloop::daemon_ctl::BOOTSTRAP_LINK_SILENT);
+        assert_eq!(reaped["miss"], true);
+        assert_eq!(
+            warm_bootstrap_next(&reply(reaped)),
+            BootstrapNext::Cold(Some(filament_peerloop::daemon_ctl::BOOTSTRAP_LINK_SILENT.into()))
+        );
+        assert_eq!(
+            warm_bootstrap_next(&DaemonReply::Refused(DaemonNo::Daemon("unknown peer".into()))),
+            BootstrapNext::Stop(Some("unknown peer".into()), ExitKind::Unreachable)
+        );
+        assert_eq!(
+            warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::TimedOut)),
+            BootstrapNext::Stop(Some(NoAnswer::TimedOut.sentence().into()), ExitKind::Unreachable)
+        );
+        assert_eq!(
+            warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::HeldTooLong)),
+            BootstrapNext::Stop(Some(NoAnswer::HeldTooLong.sentence().into()), ExitKind::Unreachable)
+        );
+    }
+
     /// The acceptor's refusal, relayed by this device's daemon, is the answer:
     /// it reads exactly as it does on the cold path and never falls back to a
     /// second attempt (a member has no cold dial, so the fallback only said
@@ -961,5 +1019,21 @@ mod warm_bootstrap_answer_tests {
         // A grant is the host keys.
         let ack = json!({ "ok": true, "hostkeys": ["ssh-ed25519 AAAA"], "user": "u", "sshd": true });
         assert!(warm_bootstrap_answer(&crate::device_names::DeviceAddr::new("boxb"), &ack).is_some_and(|r| r.is_ok()));
+    }
+
+    /// A device with no sshd and no host keys (a Mac with Remote Login off)
+    /// answers the bootstrap: that answer is what `tunlion ssh` says, on the
+    /// warm path as on the cold one. The warm copy once read it as a miss and
+    /// fell to a cold dial a member never has, so ssh said "the daemon holds
+    /// no link to it" while exec over the same link worked (2027-01-01).
+    #[test]
+    fn a_granted_answer_without_host_keys_is_the_answer_on_both_paths() {
+        let peer = crate::device_names::DeviceAddr::new("mac");
+        let relayed = json!({ "ok": true, "hostkeys": [], "user": "mac", "sshd": false });
+        let warm = warm_bootstrap_answer(&peer, &relayed).expect("a granted answer is never a miss").expect("granted");
+        let cold = bootstrap_info(&json!({ "type": "shell-bootstrap-ack", "hostkeys": [], "user": "mac", "sshd": false, "ssh_port": 22 })).expect("granted");
+        for info in [&warm, &cold] {
+            assert!(info.hostkeys.is_empty() && !info.sshd && info.user.as_deref() == Some("mac"));
+        }
     }
 }

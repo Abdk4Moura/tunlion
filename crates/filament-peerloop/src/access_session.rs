@@ -1,6 +1,7 @@
 //! Embedding adapter for an EXISTING purpose-authenticated Conn. This drives
 //! real control/data transport and the one AgreementEngine; it does not allocate
 //! codes, create contacts, or impersonate the still-unextracted signaling loop.
+use crate::link_manager::liveness::carries;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -376,7 +377,7 @@ impl AccessDispatch {
                     Some(AccessInbound::Disconnected)|None=>return Err(AccessError::Unavailable),
                 },
                 _=tick.tick()=>{
-                    if self.connection.transport.is_dead(){return Err(AccessError::Unavailable);}
+                    if !carries(&self.connection.transport){return Err(AccessError::Unavailable);}
                     if self.peer.is_some_and(|peer|self.host.delegated_access_for(&peer.public_key()).is_some()){return Err(AccessError::Unsupported);}
                     let abandoned:Vec<_>=self.pending_opens.iter().filter(|(_,open)|open.reply.is_closed()).map(|(sid,_)|*sid).collect();
                     for sid in abandoned{if let Some(open)=self.pending_opens.remove(&sid){self.mux.drop_stream_if(sid,open.generation).await;let _=self.send(json!({"type":"l2-close","sid":sid})).await;}}

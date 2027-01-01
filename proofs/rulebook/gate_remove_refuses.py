@@ -23,7 +23,7 @@ def main():
     a = p.parse_args()
     labels = ["a", "b", "c"]
     be = build(a.mesh, a.tunlion, a.backend_py, a.backend_dir, a.service)
-    be.start(labels, ())
+    be.start(labels)
     code = 1
     try:
         s = m.initial(labels)

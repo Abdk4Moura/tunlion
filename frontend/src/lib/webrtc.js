@@ -56,6 +56,7 @@ export { decideAckFallback }
 import { LivenessController } from '../net/resilience/livenessController.js'
 // RESILIENCE layer: the timer-owning in-flight stall controller (state + ladder).
 import { StallController } from '../net/resilience/stallController.js'
+import { keepaliveAnswer } from '../net/resilience/keepalive.js'
 // RESILIENCE layer: the timer-owning delivery-ack fallback (no-ack window + peer-acks memory).
 import { AckFallbackController } from '../net/resilience/ackFallback.js'
 // RESILIENCE layer: the timer-owning relay→direct upgrade prober.
@@ -250,7 +251,7 @@ let _tid = 0
 const nextTransferId = () =>
   TEST.fixedId ? `webtest-${++_tid}` : `t${++_tid}_${Math.random().toString(36).slice(2, 7)}`
 
-// Content identity for resume (docs/cli-resilience.md C7): sha256 over the
+// Content identity for resume (docs/design/resilience-cli.md C7): sha256 over the
 // first 256 KiB, carried in file-offer. Disk-based receivers (the CLI) use it
 // to reject a different file wearing the same name + size before offsetting
 // into it. Returns null where crypto.subtle is unavailable (insecure origins);
@@ -335,15 +336,6 @@ export function politeRole({ myUid, peerUid, myId, peerId }) {
   const cliMe = myUid.startsWith('cli-')
   if (cliMe !== peerUid.startsWith('cli-')) return cliMe
   return myUid > peerUid || (myUid === peerUid && myId > peerId)
-}
-
-// Phase-1 compatibility only. Mixed-version peers can still disagree here;
-// this path is measured and must be removed in phase 2.
-export function legacyPoliteRole({ myUid, peerUid, myId, peerId }) {
-  console.warn('politeRole: legacy path', { peerPresent: true, uidAvailable: peerUid != null, myId, peerId })
-  if (myUid && peerUid && myUid !== peerUid) return myUid > peerUid
-  if (myId && peerId) return myId > peerId
-  return true
 }
 
 // A browser has no direct-QUIC rung: the native clients race an authenticated
@@ -438,7 +430,7 @@ export class PeerLink {
     this.peerUid = peerUid || null
     this.stores = stores || { partials: new Map(), outgoing: new Map() }
 
-    // Perfect negotiation (docs/resilience.md RED-1): exactly one peer per pair
+    // Perfect negotiation (docs/design/resilience-browser.md RED-1): exactly one peer per pair
     // is "impolite" and owns the offer; the polite peer yields on a glare.
     this.polite = polite
     this._makingOffer = false
@@ -634,7 +626,7 @@ export class PeerLink {
   }
 
   // --------------------------------------------------------------- signaling
-  // Relayed signals are processed STRICTLY IN ORDER per peer (docs/resilience.md
+  // Relayed signals are processed STRICTLY IN ORDER per peer (docs/design/resilience-browser.md
   // RED-2): otherwise an offer and the candidates that follow it race, and a
   // candidate applied before the remote description is set gets dropped.
   enqueueSignal(data) {
@@ -1110,6 +1102,13 @@ export class PeerLink {
   }
 
   _onControl(msg) {
+    // The device's keepalive: answered here, as it arrives, so the device
+    // hears this page on the channel sessions ride (net/resilience/keepalive.js).
+    const answer = keepaliveAnswer(msg, performance.now(), this._keepaliveAnsweredAt ?? null)
+    if (answer) {
+      this._keepaliveAnsweredAt = performance.now()
+      this._control(answer)
+    }
     if (this.temporary && typeof msg?.type === 'string' && msg.type.startsWith('access-')) {
       this.temporary.onControl(msg)
       return

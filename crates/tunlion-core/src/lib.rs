@@ -16,7 +16,7 @@
 //! dispatch. It waits for the publish-once readiness edge before publishing
 //! `Running`; absent PTY/exec/sshd/mount/forward/sync/proxy/wireguard endpoints
 //! are named refusals. The optional fleet service is composed only with the
-//! `fleet` feature. See `docs/engine-driver.md` and `docs/android-ffi.md`.
+//! `fleet` feature. See `docs/design/engine-driver.md` and `docs/design/core-library.md`.
 
 mod host;
 mod devices;
@@ -33,6 +33,22 @@ mod owner_ask;
 pub mod owner_key;
 mod owner_action;
 mod access_rules;
+mod phone_let_in;
+mod phone_net;
+#[allow(dead_code)]
+#[path = "../../../cli/src/let_in.rs"]
+mod let_in;
+// The section and the Details rows of a listed device: the file the CLI
+// lists by, so the phone and the CLI cannot file a device apart.
+pub(crate) use filament_peerloop::device_section;
+// The command line's approval lengths, the one file the desktop reads too.
+#[path = "../../../cli/src/api_types.rs"]
+mod api_types;
+pub use phone_let_in::{let_in_lengths, let_in_plan, LetInAction, LetInForm, LetInPath, LetInPlan};
+pub use phone_net::{
+    PhoneLength, PhoneNetwork, PhoneNetworkState, PhoneRequest, PhoneRequestKind, PhoneButtons, PhoneGrantChoice, PhoneRouterNetwork, PhoneRouterPage,
+    PhoneRouterUser,
+};
 pub use owner_action::{
     OwnerActionDone, OwnerActionItem, OwnerGrant, OwnerActionKind, OwnerActionRequest, OwnerActionScreen,
 };
@@ -798,6 +814,9 @@ impl Core {
         let dir = config_dir.as_ref().to_path_buf();
         secret_write::create_private_dir_all(&dir).map_err(io_err)?;
         set_private_dir(&dir)?;
+        // The owner's authority here counts the chip key this phone signs with.
+        owner_key::register_chip_signer();
+        let vpn = Arc::new(vpn::VpnState::kept(&dir));
         Ok(Core {
             access_observer: Mutex::new(None),
             dir,
@@ -810,7 +829,7 @@ impl Core {
             redeems: join_codes::Redeems::default(),
             owner_joins: owner_join::OwnerJoins::default(),
             control: ControlSlot::default(),
-            vpn: Arc::new(vpn::VpnState::default()),
+            vpn,
         })
     }
 
@@ -1304,13 +1323,18 @@ impl Core {
         Ok((event_rx, generation))
     }
 
-    /// This device's name from the one maker: the configured name, else a name
-    /// derived from the device's key (the core has no host name to ask), never a
-    /// bare constant two devices would share.
+    /// This device's name, from its one owner (`device_name::this_device`):
+    /// the name the owner signed for it, else the proposed one, else a name
+    /// derived from the device's key (the core has no host name to ask), never
+    /// a bare constant two devices would share.
     pub(crate) fn own_device_name(dir: &std::path::Path) -> String {
-        let configured = CoreSettings::load(dir).ok().and_then(|s| s.get("name"));
-        let key = filament_peerloop::recv::store::OverlayKey::in_dir(dir).existing_public_key_bytes();
-        filament_peerloop::device_name::own_name(configured.as_deref(), "", key.as_ref())
+        Core::this_device(dir).name("")
+    }
+
+    /// What this device's name is made of: the signed name and the proposal
+    /// in this config directory's `config` file.
+    pub(crate) fn this_device(dir: &std::path::Path) -> filament_peerloop::device_name::ThisDevice {
+        filament_peerloop::device_name::this_device(dir, DeviceStore::open(dir).device_name())
     }
 
     /// The explicit-root host/identity/store/transport composition for one

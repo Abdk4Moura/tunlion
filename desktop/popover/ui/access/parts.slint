@@ -1,6 +1,6 @@
 // Small pieces the access pages share.
 import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Tag, Words, Mark, Icon, Icons } from "@tunlion";
-import { Access, RuleRow } from "model.slint";
+import { Access, RuleRow, WaitRow } from "model.slint";
 
 export component Hairline inherits Rectangle {
     height: 1px;
@@ -8,23 +8,40 @@ export component Hairline inherits Rectangle {
     accessible-role: none;
 }
 
-// The outcome of the last change, in its tone.
-export component SaidLine inherits Text {
+// The outcome of the last change, in its tone; when the CLI said this
+// device confirms it at its terminal, the way to do that.
+export component SaidLine inherits VerticalLayout {
     visible: Access.said != "";
     height: Access.said != "" ? self.preferred-height : 0px;
-    text: Access.said;
-    font-size: TypeSize.small;
-    font-weight: Access.said-kind == 1 ? 600 : 400;
-    color: Access.said-kind == 1 ? Theme.ok : Access.said-kind == 2 ? Theme.bad : Theme.sub;
-    wrap: word-wrap;
-    accessible-role: AccessibleRole.text;
-    accessible-label: Access.said;
+    spacing: Space.s8;
+    Text {
+        text: Access.said;
+        font-size: TypeSize.small;
+        font-weight: Access.said-kind == 1 ? 600 : 400;
+        color: Access.said-kind == 1 ? Theme.ok : Access.said-kind == 2 ? Theme.bad : Theme.sub;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-label: Access.said;
+    }
+    if Access.confirm-here: HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Approve in a terminal";
+            spoken: "Approve in a terminal";
+            enabled: !Access.busy;
+            clicked => {
+                Access.confirm-in-terminal();
+            }
+        }
+    }
 }
 
 // "Preview before saving": the effect a change would have, then Save with
 // the owner proof, or Cancel. Nothing changes before Save.
 export component ChangeBox inherits Rectangle {
     in property <string> title: "Preview before saving";
+    // The saving button's verb: "Save", or "Delete" for a delete.
+    in property <string> action: "Save";
     border-radius: Radius.card;
     border-width: 1px;
     border-color: Access.change-state == 3 ? Theme.bad : Theme.acc;
@@ -64,7 +81,7 @@ export component ChangeBox inherits Rectangle {
             spacing: Space.s8;
             alignment: start;
             Button {
-                text: "Save with " + Words.proof;
+                text: root.action + " with " + Words.proof;
                 kind: ButtonKind.primary;
                 icon: Icons.touch;
                 enabled: Access.change-state == 2 && !Access.busy;
@@ -76,6 +93,136 @@ export component ChangeBox inherits Rectangle {
                 text: "Cancel";
                 clicked => {
                     Access.cancel-change();
+                }
+            }
+        }
+    }
+}
+
+// A queued change's one line and its two actions: Discard, and Confirm with
+// the owner proof (the row's one primary action). A queued rule and a
+// waiting group change both carry it; `key` is what Confirm and Discard
+// name, `spoken` the change in words.
+export component QueuedActions inherits HorizontalLayout {
+    in property <string> key;
+    in property <string> spoken;
+    // What a screen reader calls it: "queued rule", "queued change".
+    in property <string> what: "queued rule";
+    spacing: Space.s12;
+    min-height: 26px;
+    Text {
+        text: "Queued until you confirm.";
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+        min-width: 64px;
+        font-size: TypeSize.small;
+        font-weight: 500;
+        color: Theme.acc;
+        vertical-alignment: center;
+        accessible-role: AccessibleRole.text;
+    }
+    Button {
+        kind: ButtonKind.quiet;
+        height: 26px;
+        text: "Discard";
+        spoken: "Discard " + root.what + ": " + root.spoken;
+        enabled: !Access.busy;
+        clicked => {
+            Access.discard(root.key);
+        }
+    }
+    Button {
+        text: "Confirm with " + Words.proof;
+        kind: ButtonKind.primary;
+        icon: Icons.touch;
+        height: 26px;
+        spoken: "Confirm with " + Words.proof + ": " + root.spoken;
+        enabled: !Access.busy;
+        clicked => {
+            Access.confirm(root.key);
+        }
+    }
+}
+
+// A group change waiting for owner proof, as a row: the change in words,
+// then the queued line with Discard and Confirm.
+export component WaitingLine inherits Rectangle {
+    in property <WaitRow> change;
+    min-height: 40px;
+    accessible-role: list-item;
+    accessible-label: root.change.words + ", queued, needs owner proof";
+    VerticalLayout {
+        padding-top: Space.s8;
+        padding-bottom: Space.s8;
+        spacing: Space.s4;
+        Text {
+            text: root.change.words;
+            font-weight: 600;
+            color: Theme.ink;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+        QueuedActions {
+            key: root.change.key;
+            spoken: root.change.words;
+            what: "queued change";
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+}
+
+// Asks before a change that takes access away (Revoke, End now): the
+// question with the rule in words, then Cancel, the default (Return and
+// Escape cancel too), and the action. It takes the keyboard when it opens.
+export component AskFirst inherits Rectangle {
+    border-width: 1px;
+    border-color: Theme.ink;
+    border-radius: Radius.card;
+    background: Theme.surf;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: Access.ask-question;
+    keys := FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape || e.text == "\n") {
+                Access.ask-cancel();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Space.s12;
+            spacing: 10px;
+            Text {
+                text: Access.ask-question;
+                font-weight: 600;
+                color: Theme.ink;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            HorizontalLayout {
+                spacing: Space.s8;
+                alignment: start;
+                Button {
+                    text: "Cancel";
+                    is-default: true;
+                    clicked => {
+                        Access.ask-cancel();
+                    }
+                }
+                Button {
+                    text: Access.ask-action;
+                    spoken: Access.ask-spoken;
+                    enabled: !Access.busy;
+                    clicked => {
+                        Access.ask-confirmed();
+                    }
                 }
             }
         }
@@ -94,7 +241,7 @@ component NameSide inherits HorizontalLayout {
     accessible-role: AccessibleRole.text;
     accessible-label: head + ", " + names.length + (names.length == 1 ? " device" : " devices");
     VerticalLayout {
-        width: 88px;
+        width: 112px;
         alignment: start;
         Text {
             height: 18px;
@@ -150,8 +297,9 @@ component NameSide inherits HorizontalLayout {
 // One rule as a sentence: who in bold, the verb, the target in bold, a
 // never as its own tag; on the right its live counts. Pressing it opens
 // exactly who and what it matches now. A rule with an end carries Extend
-// and End now on its row; a queued rule carries Confirm. In a group's view
-// (`compact`) it is the sentence and counts only.
+// and End now on its row; a queued rule carries Confirm. Revoke and End now
+// ask first, under the row. In a group's view (`compact`) it is the sentence
+// and counts only.
 export component RuleLine inherits Rectangle {
     in property <RuleRow> rule;
     in property <bool> open;
@@ -308,40 +456,13 @@ export component RuleLine inherits Rectangle {
                     Access.end-now(root.rule.key);
                 }
             }
-            if root.rule.queued: Text {
-                text: "Queued until you confirm.";
-                wrap: word-wrap;
+            if root.rule.queued: QueuedActions {
                 horizontal-stretch: 1;
-                min-width: 64px;
-                font-size: TypeSize.small;
-                font-weight: 500;
-                color: Theme.acc;
-                vertical-alignment: center;
-                accessible-role: AccessibleRole.text;
+                key: root.rule.key;
+                spoken: root.rule.spoken;
             }
-            Rectangle {
+            if !root.rule.queued: Rectangle {
                 horizontal-stretch: 1;
-            }
-            if root.rule.queued: Button {
-                kind: ButtonKind.quiet;
-                height: 26px;
-                text: "Discard";
-                spoken: "Discard queued rule: " + root.rule.spoken;
-                enabled: !Access.busy;
-                clicked => {
-                    Access.discard(root.rule.key);
-                }
-            }
-            if root.rule.queued: Button {
-                text: "Confirm with " + Words.proof;
-                kind: ButtonKind.primary;
-                icon: Icons.touch;
-                height: 26px;
-                spoken: "Confirm with " + Words.proof + ": " + root.rule.spoken;
-                enabled: !Access.busy;
-                clicked => {
-                    Access.confirm(root.rule.key);
-                }
             }
         }
         // Open: exactly who and what, now, then the rule's own record.
@@ -433,6 +554,7 @@ export component RuleLine inherits Rectangle {
                 }
             }
         }
+        if !root.compact && Access.ask-key == root.rule.key: AskFirst { }
     }
     Rectangle {
         y: parent.height - 1px;

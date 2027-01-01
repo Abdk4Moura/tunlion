@@ -295,17 +295,22 @@ dump_attempt() {
   done
 }
 
-# RUN U: re-seat only when the setup (freeze + fall-to-relay) didn't materialize —
-# the initial direct establishment under a persistent freeze on a multi-homed
-# loopback box is independently flaky (orthogonal to the upgrade under test).
+# RUN U: re-seat only when the setup (freeze + fall-to-relay + the upgrade it
+# sets up) didn't materialize: the initial direct establishment under a
+# persistent freeze on a multi-homed loopback box is independently flaky
+# (orthogonal to the upgrade under test). A file that is missing or corrupt
+# after all of that is the verdict, never a reason to re-seat: re-seating on it
+# ran ten 40 s attempts that all lost the file the same way (Capability CI run
+# 52166447196), and would have passed on the one attempt in ten that kept it.
 run_upgrade() {
   local tag="$1" try
   for try in $(seq 1 "$RETRIES"); do
     one_attempt "$tag" "0"
-    local GOT="$WORK/$tag-drop/big.bin"
-    if [ "$A_FROZE" = "1" ] && [ "$A_RELAYED" = "1" ] && [ "$A_UPGRADED" = "1" ] \
-       && [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ]; then
-      return 0
+    if [ "$A_FROZE" = "1" ] && [ "$A_RELAYED" = "1" ] && [ "$A_UPGRADED" = "1" ]; then
+      local GOT="$WORK/$tag-drop/big.bin"
+      [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ] && return 0
+      dump_attempt "$tag"
+      return 1
     fi
     echo "    (upgrade attempt $try: froze=$A_FROZE relayed=$A_RELAYED upgraded=$A_UPGRADED — re-seating)" >&2
   done
@@ -321,8 +326,11 @@ run_flaky() {
     # Need: fell to relay AND the verify guard fired (no-flap) AND it did NOT
     # upgrade AND the file still completed byte-exact on relay.
     if [ "$A_FROZE" = "1" ] && [ "$A_RELAYED" = "1" ] && [ "$A_NOFLAP" = "1" ] \
-       && [ "$A_UPGRADED" = "0" ] && [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ]; then
-      return 0
+       && [ "$A_UPGRADED" = "0" ]; then
+      # The setup held: the file is the verdict (as in RUN U).
+      [ -f "$GOT" ] && [ "$(hashof "$GOT")" = "$H_BIG" ] && return 0
+      dump_attempt "$tag"
+      return 1
     fi
     echo "    (flaky attempt $try: froze=$A_FROZE relayed=$A_RELAYED noflap=$A_NOFLAP upgraded=$A_UPGRADED — re-seating)" >&2
     [ "$try" -le 1 ] && dump_attempt "$tag"

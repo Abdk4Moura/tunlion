@@ -58,6 +58,7 @@ pub fn record_root(pid: u32) -> RootGuard {
         roots.remove(0);
     }
     roots.push(root);
+    persist_blocking(&roots);
     RootGuard(Some(root))
 }
 
@@ -67,9 +68,184 @@ pub struct RootGuard(Option<Root>);
 impl Drop for RootGuard {
     fn drop(&mut self) {
         if let Some(root) = self.0 {
-            ROOTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|r| *r != root);
+            let mut roots = ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+            roots.retain(|r| *r != root);
+            persist_blocking(&roots);
         }
     }
+}
+
+// ------------------------------------------------- the served-session record --
+
+/// The directory, in the config directory, where every process that serves
+/// sessions (the daemon; a foreground `pair` serving temporary access) keeps
+/// its served roots, one file named by its pid, for the CLI to read
+/// ([`in_served_session`]). The CLI that reads it resolves the same config
+/// directory, and so the same owner key, as the server that wrote it.
+pub const ROOTS_DIR: &str = "served";
+
+static ROOTS_AT: std::sync::OnceLock<fn() -> std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The program's one call at start: where [`ROOTS_DIR`] is, resolved when a
+/// root is recorded or forgotten (the config directory may be set later in
+/// start-up). Nothing is written until this process serves a session.
+pub fn record_roots_in(dir: fn() -> std::path::PathBuf) {
+    let _ = ROOTS_AT.set(dir);
+}
+
+/// The daemon that wrote a record: its pid (the value of the served-session
+/// marker it gives its children, [`session_marker`]) and its own process
+/// group and session, which are never matched by membership alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Daemon {
+    pub pid: i32,
+    pub pgid: i32,
+    pub sid: i32,
+}
+
+/// What the record says: its daemon and the roots it serves now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Record {
+    pub daemon: Option<Daemon>,
+    pub roots: Vec<Root>,
+}
+
+/// The record as text: `daemon <pid> <pgid> <sid>`, then one
+/// `root <pid> <pgid> <sid> <start>` line per root. Pure.
+pub fn render_record(daemon: Daemon, roots: &[Root]) -> String {
+    let mut s = format!("daemon {} {} {}\n", daemon.pid, daemon.pgid, daemon.sid);
+    for r in roots {
+        s.push_str(&format!("root {} {} {} {}\n", r.pid, r.pgid, r.sid, r.start));
+    }
+    s
+}
+
+/// [`render_record`]'s text read back; lines that do not parse are skipped.
+/// Pure.
+pub fn parse_record(text: &str) -> Record {
+    let mut out = Record::default();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f.as_slice() {
+            ["daemon", pid, pgid, sid] => {
+                if let (Ok(pid), Ok(pgid), Ok(sid)) = (pid.parse(), pgid.parse(), sid.parse()) {
+                    out.daemon = Some(Daemon { pid, pgid, sid });
+                }
+            }
+            ["root", pid, pgid, sid, start] => {
+                if let (Ok(pid), Ok(pgid), Ok(sid), Ok(start)) = (pid.parse(), pgid.parse(), sid.parse(), start.parse()) {
+                    out.roots.push(Root { pid, pgid, sid, start });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// This daemon as a record names it.
+fn this_daemon() -> Daemon {
+    #[cfg(unix)]
+    // SAFETY: getpgid(2)/getsid(2) on this process only read the table.
+    let (pgid, sid) = unsafe { (libc::getpgid(0), libc::getsid(0)) };
+    #[cfg(not(unix))]
+    let (pgid, sid) = (-1, -1);
+    Daemon { pid: std::process::id() as i32, pgid, sid }
+}
+
+/// Rewrite this process's record (a temporary file renamed over it, so a
+/// reader never sees half of it). It stays while this process lives, with
+/// no roots when none is served now: a served child's marker names this
+/// process whether or not a root was recorded (Windows records none). The
+/// first write removes the records of servers no longer running (Unix).
+/// Nothing before [`record_roots_in`]; a write that fails leaves the record
+/// as it was.
+fn persist_blocking(roots: &[Root]) {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    let Some(dir) = ROOTS_AT.get().map(|f| f()) else { return };
+    let _ = crate::recv::store::create_private_dir_all(&dir);
+    SWEPT.call_once(|| sweep_records_blocking(&dir));
+    let path = dir.join(std::process::id().to_string());
+    let tmp = dir.join(format!(".{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, render_record(this_daemon(), roots)).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Remove the records of servers that no longer run. Unix only: elsewhere a
+/// stale record names a pid only a served child's marker can carry.
+fn sweep_records_blocking(dir: &std::path::Path) {
+    #[cfg(unix)]
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: kill(2) with signal 0 only checks that the pid exists.
+        if pid > 1 && unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// THE rule for "this process runs in a session a tunlion daemon serves to
+/// another device" (a remote `exec`, `shell` or the web shell), for the
+/// server whose record this is:
+///
+/// - Where the process table is read (`tree`: Linux, macOS), `me` is in a
+///   served session while it is in a live recorded root's tree: the root
+///   still running as recorded, a process in its group or session, or a
+///   descendant of one ([`select`], with no marker column). The marker is
+///   not read there: a program started in a session that outlives it (tmux,
+///   screen, `nohup`) keeps the marker and is used later at the device's
+///   own keyboard, where it must not be refused.
+/// - Elsewhere (Windows) the served-session marker (`marker`, this
+///   process's [`REMOTE_SESSION_ENV`]) naming the record's server is the
+///   answer.
+///
+/// A marker naming another server (a test daemon under a CI lease's exec,
+/// with a config directory of its own) is not this record's.
+///
+/// An accident guard, not a boundary: it stops an owner action being taken,
+/// or an owner prompt being raised, from a session served to another device
+/// by mistake or by a casual peer. Code running as the account can get
+/// around it (remove the record, leave the tree with `setsid` and an orphan,
+/// start the command through `systemd-run`, `at`, cron or `tmux send-keys`,
+/// clear the marker on Windows), as it can read the owner key file. Pure.
+///
+/// [`REMOTE_SESSION_ENV`]: crate::shell::user_env::REMOTE_SESSION_ENV
+pub fn in_served_session(record: &Record, marker: Option<&str>, me: i32, tree: Option<&[Proc]>) -> bool {
+    let Some(daemon) = record.daemon else { return false };
+    match tree {
+        Some(table) => select(table, &record.roots, (daemon.pgid, daemon.sid), &[daemon.pid]).contains(&me),
+        None => marker.is_some_and(|m| m.trim() == daemon.pid.to_string()),
+    }
+}
+
+/// Whether this platform reads the process table for the served-session
+/// rule ([`in_served_session`]'s `tree`).
+pub const READS_THE_TREE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+/// [`in_served_session`] for this process, against every record in `dir`
+/// ([`ROOTS_DIR`] in the config directory this process uses).
+pub fn this_process_served_blocking(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let marker = std::env::var(crate::shell::user_env::REMOTE_SESSION_ENV).ok();
+    let me = std::process::id() as i32;
+    let records: Vec<Record> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.parse::<u32>().is_ok()))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .map(|text| parse_record(&text))
+        .collect();
+    if !READS_THE_TREE {
+        return records.iter().any(|r| in_served_session(r, marker.as_deref(), me, None));
+    }
+    // No root served now: nothing to be in, no table is read.
+    if records.iter().all(|r| r.roots.is_empty()) {
+        return false;
+    }
+    let table = process_table_marked(None);
+    records.iter().any(|r| in_served_session(r, marker.as_deref(), me, Some(&table)))
 }
 
 /// When `pid` started, in the platform's own units, or `None` where unknown.
@@ -106,7 +282,7 @@ pub struct Proc {
 /// one of its ancestors, or a member of its own process group or session by
 /// that membership alone.
 pub fn sweep_targets() -> Vec<i32> {
-    let table = process_table();
+    let table = process_table_marked(Some(&session_marker()));
     let roots = ROOTS.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let me = std::process::id() as i32;
     #[cfg(unix)]
@@ -120,12 +296,20 @@ pub fn sweep_targets() -> Vec<i32> {
 
 /// The process table, or empty where it cannot be read here.
 pub fn process_table() -> Vec<Proc> {
+    process_table_marked(Some(&session_marker()))
+}
+
+/// [`process_table`], its `marked` column testing for `marker` (the serving
+/// daemon's own marker at lockdown); `None` reads no environment and marks
+/// nothing (the CLI's served-session rule).
+pub fn process_table_marked(marker: Option<&str>) -> Vec<Proc> {
     #[cfg(target_os = "linux")]
     {
-        linux::table()
+        linux::table(marker)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = marker;
         macos::table()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -232,6 +416,16 @@ pub fn session_marker() -> String {
     std::process::id().to_string()
 }
 
+/// [`session_marker`] for a child about to be served: this server announces
+/// itself first (its record in [`ROOTS_DIR`]), so the marker the child
+/// carries names a recorded server. Every served spawn takes its marker
+/// here; a process that only reads the table never writes a record.
+pub fn hand_out_marker() -> String {
+    static RECORDED: std::sync::Once = std::sync::Once::new();
+    RECORDED.call_once(|| persist_blocking(&ROOTS.lock().unwrap_or_else(|p| p.into_inner())));
+    session_marker()
+}
+
 /// Whether a `/proc/<pid>/environ` block carries the served-session marker
 /// of this daemon.
 pub fn environ_marked(environ: &[u8]) -> bool {
@@ -302,6 +496,45 @@ mod tests {
         let table = [p(100, 1, 100, 100, false), p(106, 100, 100, 100, false), p(101, 100, 100, 100, false)];
         let roots = [Root { pid: 101, pgid: 100, sid: 100, start: 7 }];
         assert_eq!(select(&table, &roots, (100, 100), &[100]), vec![101]);
+    }
+
+    /// The served-session rule: a process in a recorded root's tree is
+    /// served with or without the marker; the marker alone counts when it
+    /// names the record's daemon; a marker naming another daemon, no record,
+    /// and a process outside every tree are not served.
+    #[test]
+    fn a_served_session_is_found_by_its_tree_or_its_daemons_marker() {
+        let table = [
+            p(100, 1, 100, 100, false),   // the daemon
+            p(101, 100, 101, 101, false), // a served shell
+            p(102, 101, 101, 101, false), // a CLI run in it, marker dropped
+            p(104, 101, 104, 104, false), // setsid'd, parent alive
+            p(105, 104, 104, 104, false), // a CLI under it
+            p(106, 100, 100, 100, false), // the daemon's own helper
+            p(300, 1, 300, 300, false),   // the owner's own terminal
+        ];
+        let daemon = Daemon { pid: 100, pgid: 100, sid: 100 };
+        let rec = Record { daemon: Some(daemon), roots: vec![Root { pid: 101, pgid: 101, sid: 101, start: 7 }] };
+        for me in [101, 102, 104, 105] {
+            assert!(in_served_session(&rec, None, me, Some(&table)), "{me} is in the served tree");
+        }
+        assert!(!in_served_session(&rec, None, 300, Some(&table)), "the owner's terminal");
+        assert!(!in_served_session(&rec, None, 106, Some(&table)), "the daemon's own group is never matched by membership");
+        assert!(in_served_session(&rec, Some("100"), 300, None), "the marker of this daemon, no table (Windows)");
+        assert!(!in_served_session(&rec, Some("99"), 300, None), "another daemon's marker");
+        assert!(!in_served_session(&Record::default(), Some("100"), 102, Some(&table)), "no record: no daemon serves this config");
+        // Where the table is read, the marker alone counts for nothing: a
+        // tmux or nohup app started in a session that has ended (its root
+        // gone) is used at the device's own keyboard.
+        assert!(!in_served_session(&rec, Some("100"), 300, Some(&table)), "a marker outside every live tree");
+        let ended = Record { daemon: Some(daemon), roots: vec![] };
+        assert!(!in_served_session(&ended, Some("100"), 102, Some(&table)), "the session ended");
+        // The marker is tested against each record's own server.
+        let other = Record { daemon: Some(Daemon { pid: 200, pgid: 200, sid: 200 }), roots: vec![] };
+        assert!(in_served_session(&other, Some("200"), 300, None) && !in_served_session(&rec, Some("200"), 300, None));
+        let text = render_record(daemon, &rec.roots);
+        assert_eq!(parse_record(&text), rec);
+        assert_eq!(parse_record("garbage\nroot x 1 2 3\n"), Record::default());
     }
 
     #[test]

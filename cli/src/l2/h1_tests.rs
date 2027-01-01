@@ -137,27 +137,12 @@ async fn losing_pc_state_does_not_shutdown_live_selected_mux() {
 fn stall_observation_reports_dead_transport_down() {
     let dead = MockTransport::new_with_alive(false);
     let (transport_up, _flowed, idle_ms) =
-        crate::Conn::stall_observation(Some(dead.as_ref()), &[]);
+        crate::Conn::stall_observation(Some(dead.as_ref()));
     assert!(!transport_up, "a dead transport must not be observed as up");
     assert_eq!(
         idle_ms,
         u64::MAX,
         "dead transport must not contribute activity"
-    );
-}
-
-#[test]
-fn stall_observation_uses_oldest_live_activity() {
-    let primary = MockTransport::new_with_state(true, 9_000);
-    let worker = MockTransport::new_with_state(true, 10);
-    let workers: Vec<Arc<dyn Transport>> = vec![worker];
-    let (transport_up, flowed, idle_ms) =
-        crate::Conn::stall_observation(Some(primary.as_ref()), &workers);
-    assert!(transport_up);
-    assert!(flowed);
-    assert_eq!(
-        idle_ms, 9_000,
-        "a recently active worker must not mask a stalled primary"
     );
 }
 
@@ -1180,6 +1165,63 @@ async fn cutting_a_device_ends_all_its_sessions_and_no_others() {
     assert!(sessions.get_live("charlie\u{1}d").await.is_some());
     survivor.end();
     assert!(survivor.wait_ended(Duration::from_secs(3)).await);
+}
+
+/// A live shell ends when its peer is cut (as revoked) and when this device
+/// could not read its access store just now (fail closed, as busy, in the
+/// words that say so, never "revoked"). Before, a store not read just now
+/// was the one place a live shell was kept: every other consumer refuses on
+/// it. Both ends are told why on the wire.
+#[tokio::test]
+async fn the_session_ticker_ends_a_shell_on_an_unread_store_without_calling_it_revoked() {
+    let _cfg = crate::tests::scratch_config_dir("h1-ticker-unknown");
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let unread = filament_peerloop::access_store::SharedAccessStore::new();
+    unread.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::FailClosed);
+    let cut = filament_peerloop::access_store::SharedAccessStore::new();
+    cut.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Active(std::iter::once([5u8; 32]).collect()));
+    let sessions = PtySessions::new();
+    let bound = crate::revoke_recheck_interval() + Duration::from_secs(3);
+    for (id, sid, store, code) in [
+        ("unread\u{1}s", L2_SID_BASE | 97, unread, "busy"),
+        ("cutdev\u{1}s", L2_SID_BASE | 98, cut, "revoked"),
+    ] {
+        let t = CapTransport::new();
+        let guard = PtyGuard::try_acquire().expect("slot");
+        let s = spawn_pty_session(
+            sessions.clone(),
+            id.to_string(),
+            t.clone(),
+            sid,
+            80,
+            24,
+            "xterm-256color",
+            vec!["/bin/cat".to_string()],
+            guard,
+            Some([5u8; 32]),
+            None,
+            Some(store),
+        )
+        .await
+        .expect("spawn");
+        assert!(s.wait_ended(bound).await, "{id}: the live shell was kept");
+        // The session task sends its close before it publishes `done`, so the
+        // close is already recorded once wait_ended returns.
+        let close = t.controls.lock().unwrap().iter().rev().find(|v| v["type"] == "l2-close").cloned();
+        let close = close.unwrap_or_else(|| panic!("{id}: no close was sent"));
+        assert_eq!(close["code"], code, "{id}: {close}");
+        let said = String::from_utf8_lossy(&t.bytes_for(sid)).to_string();
+        if code == "busy" {
+            let err = close["err"].as_str().unwrap_or_default();
+            assert!(err.contains(filament_peerloop::access_store::STANDING_UNKNOWN), "{id}: {close}");
+            assert!(!err.contains("revoked") && !said.contains("revoked"), "{id} was told it is revoked: {close} {said:?}");
+        }
+    }
 }
 
 /// #927 review S1: the session's own ticker reads the access store's cut set,

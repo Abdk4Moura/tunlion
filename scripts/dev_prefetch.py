@@ -18,7 +18,7 @@ BASE defaults to the merge base with origin/main. The plan:
      for the plan (what bacon and editors use, profile dev) and then
      `scripts/dev.sh build` for it (the fast-dev artefacts the edit loop runs).
 
-With sccache configured (RUSTC_WRAPPER=sccache, see docs/dev-fast-loop.md),
+With sccache configured (RUSTC_WRAPPER=sccache, see docs/contributing/dev-loop.md),
 third-party crates come from the shared R2 cache instead of being compiled.
 sccache does not cache workspace crates (they are incremental) or anything
 that links, so those are compiled locally; doing it before you ask is the

@@ -3,7 +3,7 @@
 //! correction ladder; `Conn::correct_stall` in `main.rs` owns the state + I/O
 //! (the repair/escalate side effects) and calls in here to classify each tick.
 //!
-//! Discipline (docs/archive/plans/consolidation-GOAL-2026-06-16.md §3): if it has a timer/retry/reconnect it is
+//! Discipline: if it has a timer/retry/reconnect it is
 //! RESILIENCE, but the *decision* of which rung to take is pure, so it lives here
 //! and is unit-tested directly. Mirrors `frontend/src/net/resilience/stall.js`
 //! (`nextStallRung`) + `net/app/recovery.js` (`decideStallEscalation`).
@@ -126,8 +126,7 @@ pub struct LiveObs {
     pub in_flight: bool,
     /// A transport (data channel / QUIC) exists for this link.
     pub transport_up: bool,
-    /// The link HAD a transport and every one of them (primary and workers)
-    /// is severed (`Conn::transport_severed`: latched dead or not alive). Not the same as `!transport_up`: no transport yet is
+    /// The link HAD a transport and it is severed (`link_manager::liveness::carries` is false). Not the same as `!transport_up`: no transport yet is
     /// an establishment, a dead one is a link that will never move another
     /// byte and that nothing but this watchdog repairs while its peer
     /// connection still reads connected.

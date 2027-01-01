@@ -16,7 +16,7 @@
 //! deliberately does not depend on. Those two share a static (PENDING_ENROLLS)
 //! and therefore stay together in the CLI.
 //!
-//! Design: docs/design-ephemeral-auth-keys.md
+//! Design: docs/design/access.md section 9 (join keys, ephemeral enrolment)
 
 use anyhow::{anyhow, bail, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
@@ -103,30 +103,20 @@ pub struct AuthKey {
     pub tag: String,
     /// Ed25519 signature by the owner's user key over the canonical bytes.
     pub sig: [u8; 64],
-    /// Wire version. 1 = legacy (max_offline absent from canonical bytes),
-    /// 2 = current. Drives which canonical bytes the signature must cover so
-    /// legacy keys still verify and new keys cannot be mistaken for them.
-    version: u8,
 }
 
 // PROTOCOL LITERAL: frozen, do not rename. Signature/derivation domains for
 // auth keys and enrollment; released builds sign and verify these exact bytes.
-const AUTH_KEY_V1_TAG: &[u8] = b"filament-auth-key-v1";
 const AUTH_KEY_V2_TAG: &[u8] = b"filament-auth-key-v2";
 const ENROLL_CHANNEL_DOMAIN: &[u8] = b"filament-enroll-v1";
 const ENROLL_POSSESSION_DOMAIN: &[u8] = b"filament-auth-key-enroll-v1";
 
 /// Canonical bytes that the signature covers — deterministic, no ambiguity.
 /// Uses u32 length prefixes to prevent truncation-based canonical collisions.
-/// v2 appends `max_offline` after the ephemeral byte and prefixes a v2 tag, so
-/// the v1 byte stream is byte-identical for legacy keys.
+/// `max_offline` follows the ephemeral byte; the v2 tag prefixes the stream.
 fn auth_key_canonical_bytes(k: &AuthKey) -> Vec<u8> {
     let mut b = Vec::new();
-    if k.version >= 2 {
-        b.extend_from_slice(AUTH_KEY_V2_TAG);
-    } else {
-        b.extend_from_slice(AUTH_KEY_V1_TAG);
-    }
+    b.extend_from_slice(AUTH_KEY_V2_TAG);
     b.extend_from_slice(&k.issuer);
     b.extend_from_slice(&k.enroll_pub);
     // caps (already normalized: sorted, deduped, lowercase)
@@ -148,9 +138,7 @@ fn auth_key_canonical_bytes(k: &AuthKey) -> Vec<u8> {
     b.extend_from_slice(&disc.to_le_bytes());
     b.extend_from_slice(&count.to_le_bytes());
     b.push(if k.ephemeral { 1 } else { 0 });
-    if k.version >= 2 {
-        b.extend_from_slice(&k.max_offline.to_le_bytes());
-    }
+    b.extend_from_slice(&k.max_offline.to_le_bytes());
     b.extend_from_slice(&(k.tag.len() as u32).to_le_bytes());
     b.extend_from_slice(k.tag.as_bytes());
     b
@@ -243,7 +231,6 @@ impl AuthKey {
             max_offline: max_offline.min(MAX_TTL_SECS),
             tag,
             sig: [0u8; 64],
-            version: 2,
         };
         let canonical = auth_key_canonical_bytes(&k);
         let sig = owner_uk.sign(&canonical);
@@ -293,7 +280,7 @@ impl AuthKey {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        let mut json = serde_json::json!({
+        serde_json::json!({
             "issuer": hex::encode(self.issuer),
             "enroll_pub": hex::encode(self.enroll_pub),
             "caps": self.caps,
@@ -302,16 +289,9 @@ impl AuthKey {
             "reuse": self.reuse,
             "ephemeral": self.ephemeral,
             "tag": self.tag,
+            "max_offline": self.max_offline,
             "sig": hex::encode(self.sig),
-        });
-        // v2 keys carry the signed max_offline ceiling; v1 keys serialize in
-        // their original shape so a legacy key round-trips as v1 and verifies.
-        if self.version >= 2 {
-            if let serde_json::Value::Object(map) = &mut json {
-                map.insert("max_offline".to_string(), serde_json::json!(self.max_offline));
-            }
-        }
-        json
+        })
     }
 
     /// SAFE deserialization: uses try_into() (no panics on wrong-length hex).
@@ -344,14 +324,10 @@ impl AuthKey {
             _ => return None,
         };
         let ephemeral = v.get("ephemeral")?.as_bool()?;
-        let max_offline = v.get("max_offline").and_then(|m| m.as_u64()).unwrap_or(MAX_TTL_SECS);
+        let max_offline = v.get("max_offline")?.as_u64()?;
         let tag = v.get("tag")?.as_str()?.to_string();
         let sig: [u8; 64] = hex::decode(v.get("sig")?.as_str()?).ok()?.try_into().ok()?;
-        // Legacy keys have no max_offline field: they were signed over the v1
-        // canonical bytes, so the version stays 1 and max_offline is not verified
-        // (it is an owner-side policy default, never a signed commitment).
-        let version = if v.get("max_offline").is_some() { 2 } else { 1 };
-        Some(AuthKey { issuer, enroll_pub, caps, audience, expires, reuse, ephemeral, max_offline, tag, sig, version })
+        Some(AuthKey { issuer, enroll_pub, caps, audience, expires, reuse, ephemeral, max_offline, tag, sig })
     }
 }
 
@@ -926,7 +902,6 @@ impl Invitation {
             max_offline: self.max_offline,
             tag: kind_tag.to_string(),
             sig: self.sig,
-            version: 2,
         }
     }
 }
@@ -949,10 +924,9 @@ pub fn parse_invitation(raw: &str) -> Result<Invitation> {
     }
     let encoded = token
         .strip_prefix(INVITE_PREFIX_V2)
-        .or_else(|| token.strip_prefix(INVITE_PREFIX))
         .ok_or_else(|| {
             anyhow!(
-                "invitation has an unknown format: an invitation starts with `{INVITE_PREFIX}`"
+                "invitation has an unknown format: an invitation starts with `{INVITE_PREFIX_V2}`"
             )
         })?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -992,22 +966,16 @@ impl<'de> serde::Deserialize<'de> for Reuse {
 // ---------------------------------------------------------------------------
 
 /// The enrollment payload carried over the wire. The machine generates its own
-/// device keypair and presents the auth key + device_pub + possession proofs.
+/// device keypair and presents the compact invitation + device_pub +
+/// possession proofs. The verifier checks the invitation's 8-byte owner
+/// fingerprint + compact signature, then reconstructs the full AuthKey under
+/// its own issuer.
 ///
 /// NONCE IS NOT ON THE WIRE. The verifier always knows the challenge it issued;
 /// keeping it on the wire enables replay attacks. The verifier passes its held
 /// nonce to verify() directly.
-pub enum EnrollmentPrincipal {
-    /// #186 compact-invitation join: the verifier checks the 8-byte owner
-    /// fingerprint + the compact signature, then reconstructs the full AuthKey
-    /// under its own issuer.
-    Compact(Invitation),
-    /// Legacy mint/enroll path (hidden): a full AuthKey with its own issuer.
-    Legacy(AuthKey),
-}
-
 pub struct EnrollmentPayload {
-    pub principal: EnrollmentPrincipal,
+    pub invitation: Invitation,
     pub device_pub: [u8; 32],
     /// Possession proof: sign(possession_msg(nonce, device_pub, verifier_pub))
     /// with enroll_priv (proves holder possesses auth key's private half).
@@ -1032,7 +1000,7 @@ impl EnrollmentPayload {
     /// Build payload: sign possession messages with both keys.
     /// verifier_pub binds this payload to a specific verifier.
     pub fn build(
-        principal: EnrollmentPrincipal,
+        invitation: Invitation,
         device_pub: [u8; 32],
         enroll_keypair: &Ed25519KeyPair,
         device_keypair: &Ed25519KeyPair,
@@ -1047,7 +1015,7 @@ impl EnrollmentPayload {
         let mut ds = [0u8; 64];
         ds.copy_from_slice(device_sig.as_ref());
         EnrollmentPayload {
-            principal,
+            invitation,
             device_pub,
             enroll_possession_sig: es,
             device_possession_sig: ds,
@@ -1064,28 +1032,17 @@ impl EnrollmentPayload {
         verifier_nonce: &[u8; 32],
         verifier_pub: &[u8; 32],
     ) -> Result<([u8; 32], [u8; 32], AuthKey)> {
-        // 1. Verify the principal under the trusted owner. Compact: the 8-byte
+        // 1. Verify the invitation under the trusted owner: the 8-byte
         //    fingerprint selects the owner, the Ed25519 signature binds.
-        //    Legacy: the auth key's signature + issuer equality.
-        let enroll_pub = match &self.principal {
-            EnrollmentPrincipal::Compact(inv) => {
-                if !inv.verify_against_owner(owner_pub) {
-                    bail!("invitation signature or fingerprint invalid");
-                }
-                if now_secs() >= inv.expires {
-                    bail!("invitation expired");
-                }
-                inv.enroll_pub
-            }
-            EnrollmentPrincipal::Legacy(ak) => {
-                ak.verify_against_owner(owner_pub, verifier_pub)?;
-                ak.enroll_pub
-            }
-        };
-        let ak = match &self.principal {
-            EnrollmentPrincipal::Compact(inv) => inv.to_auth_key(owner_pub),
-            EnrollmentPrincipal::Legacy(ak) => ak.clone(),
-        };
+        let inv = &self.invitation;
+        if !inv.verify_against_owner(owner_pub) {
+            bail!("invitation signature or fingerprint invalid");
+        }
+        if now_secs() >= inv.expires {
+            bail!("invitation expired");
+        }
+        let enroll_pub = inv.enroll_pub;
+        let ak = inv.to_auth_key(owner_pub);
 
         // 2. Build possession message from VERIFIER's held nonce, NOT payload bytes
         let msg = enrollment_possession_msg(verifier_nonce, &self.device_pub, verifier_pub);
@@ -1107,43 +1064,27 @@ impl EnrollmentPayload {
 
     pub fn to_json(&self) -> serde_json::Value {
         use base64::Engine;
-        match &self.principal {
-            EnrollmentPrincipal::Compact(inv) => serde_json::json!({
-                "inv_v2": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(inv.to_payload()),
-                "device_pub": hex::encode(self.device_pub),
-                "enroll_possession_sig": hex::encode(self.enroll_possession_sig),
-                "device_possession_sig": hex::encode(self.device_possession_sig),
-            }),
-            EnrollmentPrincipal::Legacy(ak) => serde_json::json!({
-                "auth_key": ak.to_json(),
-                "device_pub": hex::encode(self.device_pub),
-                "enroll_possession_sig": hex::encode(self.enroll_possession_sig),
-                "device_possession_sig": hex::encode(self.device_possession_sig),
-            }),
-        }
+        serde_json::json!({
+            "inv_v2": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.invitation.to_payload()),
+            "device_pub": hex::encode(self.device_pub),
+            "enroll_possession_sig": hex::encode(self.enroll_possession_sig),
+            "device_possession_sig": hex::encode(self.device_possession_sig),
+        })
     }
 
     /// SAFE deserialization: uses try_into() (no panics on wrong-length hex).
     /// Nonce is NOT in the JSON — the verifier supplies its own.
     pub fn from_json(v: &serde_json::Value) -> Option<Self> {
         use base64::Engine;
-        // ONE ACCEPTED SHAPE. This used to fall back to a Legacy principal read
-        // from an `auth_key` field. The producer of that shape was `ephemeral
-        // mint`, which no longer exists, so nothing could legitimately send it,
-        // and an enrolment parser that still accepts it is a second way to
-        // become a principal kept alive past its reason.
-        //
-        // Closing the request handler alone was NOT enough: the daemon reaches
-        // this function on the RESPONSE path, so the shape stayed reachable
-        // through a different door. Both are shut here.
+        // ONE ACCEPTED SHAPE: the compact invitation (`inv_v2`).
         let b64 = v.get("inv_v2").and_then(|x| x.as_str())?;
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64).ok()?;
-        let principal = EnrollmentPrincipal::Compact(Invitation::from_payload(&bytes)?);
+        let invitation = Invitation::from_payload(&bytes)?;
         let device_pub: [u8; 32] = hex::decode(v.get("device_pub")?.as_str()?).ok()?.try_into().ok()?;
         let enroll_possession_sig: [u8; 64] = hex::decode(v.get("enroll_possession_sig")?.as_str()?).ok()?.try_into().ok()?;
         let device_possession_sig: [u8; 64] = hex::decode(v.get("device_possession_sig")?.as_str()?).ok()?.try_into().ok()?;
         Some(EnrollmentPayload {
-            principal,
+            invitation,
             device_pub,
             enroll_possession_sig,
             device_possession_sig,
@@ -1514,6 +1455,17 @@ mod tests {
         .unwrap()
     }
 
+    /// A compact invitation whose enrolment key is `enroll_kp`, as the
+    /// joiner holds it.
+    fn mint_v2_from(owner: &Ed25519KeyPair, enroll_kp: &Ed25519KeyPair) -> Invitation {
+        let enroll_pub: [u8; 32] = enroll_kp.public_key().as_ref().try_into().unwrap();
+        let mut inv = mint_v2(owner);
+        inv.enroll_pub = enroll_pub;
+        let prefix = inv.signed_prefix();
+        inv.sig.copy_from_slice(owner.sign(&prefix).as_ref());
+        inv
+    }
+
     // ── #186 invitation v2: two-artifact property ───────────────────────
     // The token (owner -> joiner) carries the possession seed; the payload
     // (joiner -> verifier) carries only the public half. The verifier must
@@ -1617,7 +1569,6 @@ mod tests {
         let owner = gen_keypair();
         let enroll_kp = gen_keypair();
         let device_kp = gen_keypair();
-        let enroll_pub: [u8; 32] = enroll_kp.public_key().as_ref().try_into().unwrap();
         let device_pub: [u8; 32] = device_kp.public_key().as_ref().try_into().unwrap();
         let verifier_pub: [u8; 32] = [0xAB; 32];
         let rng = SystemRandom::new();
@@ -1626,8 +1577,8 @@ mod tests {
         let mut nonce2 = [0u8; 32];
         rng.fill(&mut nonce2).unwrap();
 
-        let ak = AuthKey::mint(&owner, enroll_pub, vec!["shell".into()], vec![], 3600, Reuse::Once, "test".into()).unwrap();
-        let payload = EnrollmentPayload::build(EnrollmentPrincipal::Legacy(ak), device_pub, &enroll_kp, &device_kp, nonce1, verifier_pub);
+        let inv = mint_v2_from(&owner, &enroll_kp);
+        let payload = EnrollmentPayload::build(inv, device_pub, &enroll_kp, &device_kp, nonce1, verifier_pub);
         let op = owner_pub(&owner);
 
         // Correct nonce passes
@@ -1644,7 +1595,6 @@ mod tests {
         let owner = gen_keypair();
         let enroll_kp = gen_keypair();
         let device_kp = gen_keypair();
-        let enroll_pub: [u8; 32] = enroll_kp.public_key().as_ref().try_into().unwrap();
         let device_pub: [u8; 32] = device_kp.public_key().as_ref().try_into().unwrap();
         let verifier_a: [u8; 32] = [0xAA; 32];
         let verifier_b: [u8; 32] = [0xBB; 32];
@@ -1652,8 +1602,8 @@ mod tests {
         let mut nonce = [0u8; 32];
         rng.fill(&mut nonce).unwrap();
 
-        let ak = AuthKey::mint(&owner, enroll_pub, vec!["shell".into()], vec![], 3600, Reuse::Once, "test".into()).unwrap();
-        let payload = EnrollmentPayload::build(EnrollmentPrincipal::Legacy(ak), device_pub, &enroll_kp, &device_kp, nonce, verifier_a);
+        let inv = mint_v2_from(&owner, &enroll_kp);
+        let payload = EnrollmentPayload::build(inv, device_pub, &enroll_kp, &device_kp, nonce, verifier_a);
         let op = owner_pub(&owner);
 
         assert!(payload.verify(&op, &nonce, &verifier_a).is_ok());
@@ -1690,6 +1640,7 @@ mod tests {
             "expires": now_secs() + 3600,
             "reuse": "Once",
             "ephemeral": true,
+            "max_offline": 3600,
             "tag": "test",
             "sig": hex::encode([0u8; 64])
         });
@@ -1747,6 +1698,7 @@ mod tests {
             "expires": now_secs() + 3600,
             "reuse": "Once",
             "ephemeral": true,
+            "max_offline": 3600,
             "tag": "test",
             "sig": hex::encode([0u8; 64])
         });
@@ -1761,6 +1713,7 @@ mod tests {
             "expires": now_secs() + 3600,
             "reuse": "Once",
             "ephemeral": true,
+            "max_offline": 3600,
             "tag": "test",
             "sig": "aa"
         });
@@ -1775,6 +1728,7 @@ mod tests {
             "expires": now_secs() + 3600,
             "reuse": "Once",
             "ephemeral": true,
+            "max_offline": 3600,
             "tag": "test",
             "sig": hex::encode([0u8; 64])
         });
@@ -1831,7 +1785,7 @@ mod tests {
                 issuer: [0u8; 32], enroll_pub: [0u8; 32],
                 caps: long_cap, audience: vec![],
                 expires: 0, reuse: Reuse::Once, ephemeral: true,
-                max_offline: 0, tag: String::new(), sig: [0u8; 64], version: 1,
+                max_offline: 0, tag: String::new(), sig: [0u8; 64],
             };
             auth_key_canonical_bytes(&ak)
         };
@@ -1840,7 +1794,7 @@ mod tests {
                 issuer: [0u8; 32], enroll_pub: [0u8; 32],
                 caps: short_cap, audience: vec![],
                 expires: 0, reuse: Reuse::Once, ephemeral: true,
-                max_offline: 0, tag: String::new(), sig: [0u8; 64], version: 1,
+                max_offline: 0, tag: String::new(), sig: [0u8; 64],
             };
             auth_key_canonical_bytes(&ak)
         };
@@ -1872,7 +1826,7 @@ mod tests {
                 caps: vec!["shell".into()],
                 audience: vec![],
                 expires: 0, reuse: Reuse::Once, ephemeral: true,
-                max_offline: 0, tag: String::new(), sig: [0u8; 64], version: 1,
+                max_offline: 0, tag: String::new(), sig: [0u8; 64],
             };
             auth_key_canonical_bytes(&ak)
         };
@@ -1886,7 +1840,7 @@ mod tests {
                 caps: vec![],
                 audience: vec![],
                 expires: 0, reuse: Reuse::Once, ephemeral: true,
-                max_offline: 0, tag: String::new(), sig: [0u8; 64], version: 1,
+                max_offline: 0, tag: String::new(), sig: [0u8; 64],
             };
             auth_key_canonical_bytes(&ak)
         };
@@ -1916,7 +1870,6 @@ mod tests {
                 max_offline: 0,
                 tag: "test".into(),
                 sig: [0u8; 64],
-                version: 1,
             };
             let canonical = auth_key_canonical_bytes(&ak);
             let sig = owner.sign(&canonical);
@@ -1950,7 +1903,6 @@ mod tests {
             reuse: Reuse::Once, ephemeral: true,
             max_offline: 0,
             tag: "test".into(), sig: [0u8; 64],
-            version: 1,
         };
         let verifier_pub: [u8; 32] = [0xAB; 32];
         let err = ak.verify_against_owner(&[0u8; 32], &verifier_pub).unwrap_err().to_string();
@@ -2054,7 +2006,6 @@ mod tests {
             expires: now_secs() + 3600, reuse: Reuse::Once, ephemeral: true,
             max_offline: 0,
             tag: "test".into(), sig: [0u8; 64],
-            version: 1,
         };
         assert!(ak.audience_allows(&[1u8; 32]));
     }
@@ -2067,7 +2018,6 @@ mod tests {
             expires: now_secs() + 3600, reuse: Reuse::Once, ephemeral: true,
             max_offline: 0,
             tag: "test".into(), sig: [0u8; 64],
-            version: 1,
         };
         assert!(ak.audience_allows(&peer));
         assert!(!ak.audience_allows(&[0xBB; 32]));
@@ -2085,8 +2035,8 @@ mod tests {
         let mut nonce = [0u8; 32];
         rng.fill(&mut nonce).unwrap();
 
-        let ak = AuthKey::mint(&owner, enroll_pub, vec!["shell".into()], vec![], 3600, Reuse::Once, "test".into()).unwrap();
-        let payload = EnrollmentPayload::build(EnrollmentPrincipal::Legacy(ak), device_pub, &enroll_kp, &device_kp, nonce, verifier_pub);
+        let inv = mint_v2_from(&owner, &enroll_kp);
+        let payload = EnrollmentPayload::build(inv, device_pub, &enroll_kp, &device_kp, nonce, verifier_pub);
         let op = owner_pub(&owner);
         let (ep, dp, _ak) = payload.verify(&op, &nonce, &verifier_pub).unwrap();
         assert_eq!(ep, enroll_pub);
@@ -2099,15 +2049,14 @@ mod tests {
         let enroll_kp = gen_keypair();
         let wrong_kp = gen_keypair();
         let device_kp = gen_keypair();
-        let enroll_pub: [u8; 32] = enroll_kp.public_key().as_ref().try_into().unwrap();
         let device_pub: [u8; 32] = device_kp.public_key().as_ref().try_into().unwrap();
         let verifier_pub: [u8; 32] = [0xAB; 32];
         let rng = SystemRandom::new();
         let mut nonce = [0u8; 32];
         rng.fill(&mut nonce).unwrap();
 
-        let ak = AuthKey::mint(&owner, enroll_pub, vec!["shell".into()], vec![], 3600, Reuse::Once, "test".into()).unwrap();
-        let payload = EnrollmentPayload::build(EnrollmentPrincipal::Legacy(ak), device_pub, &wrong_kp, &device_kp, nonce, verifier_pub);
+        let inv = mint_v2_from(&owner, &enroll_kp);
+        let payload = EnrollmentPayload::build(inv, device_pub, &wrong_kp, &device_kp, nonce, verifier_pub);
         let op = owner_pub(&owner);
         assert!(payload.verify(&op, &nonce, &verifier_pub).is_err());
     }
@@ -2185,36 +2134,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v1_key_without_max_offline_still_verifies() {
-        // A key signed over the v1 canonical bytes (no max_offline) must parse,
-        // verify against the v1 canonical, and default its ceiling to the 30d cap.
-        let owner = gen_keypair();
-        let enroll_kp = gen_keypair();
-        let enroll_pub: [u8; 32] = enroll_kp.public_key().as_ref().try_into().unwrap();
-        let now = now_secs();
-        let mut k = AuthKey {
-            issuer: owner.public_key().as_ref().try_into().unwrap(),
-            enroll_pub,
-            caps: vec!["transfer".into()],
-            audience: vec![],
-            expires: now + 3600,
-            reuse: Reuse::Once,
-            ephemeral: true,
-            max_offline: MAX_TTL_SECS,
-            tag: "old".into(),
-            sig: [0u8; 64],
-            version: 1,
-        };
-        let canonical = auth_key_canonical_bytes(&k);
-        k.sig = owner.sign(&canonical).as_ref().try_into().unwrap();
-        let json = k.to_json();
-        assert!(json.get("max_offline").is_none(), "v1 keys serialize without max_offline");
-        let legacy = AuthKey::from_json(&json).expect("legacy key without max_offline must parse");
-        assert_eq!(legacy.max_offline, MAX_TTL_SECS, "legacy key defaults its ceiling to the 30d cap");
-        assert!(legacy.verify_sig_and_expiry().is_ok(), "legacy v1 key must verify against v1 canonical bytes");
-    }
-
-    #[test]
     fn enroll_channel_deterministic() {
         let owner = [0xAA; 32];
         let c1 = enroll_channel(&owner);
@@ -2235,13 +2154,9 @@ mod tests {
         let mut nonce = [0u8; 32];
         rng.fill(&mut nonce).unwrap();
 
-        // Round-trips the SURVIVING shape. It used to build a Legacy principal,
-        // and from_json now refuses that: nothing produces it since `ephemeral
-        // mint` was collapsed into `add --for runner`, and an enrolment parser
-        // that still accepted it was a second way to become a principal.
         let _ = enroll_pub;
         let inv = mint_v2(&owner);
-        let payload = EnrollmentPayload::build(EnrollmentPrincipal::Compact(inv), device_pub, &enroll_kp, &device_kp, nonce, verifier_pub);
+        let payload = EnrollmentPayload::build(inv, device_pub, &enroll_kp, &device_kp, nonce, verifier_pub);
         let json = payload.to_json();
         let round = EnrollmentPayload::from_json(&json)
             .expect("the one accepted shape must round-trip through JSON");
@@ -2404,8 +2319,6 @@ mod frozen_protocol_literals {
     fn enrollment_domains_are_frozen() {
         use sha2::{Digest, Sha256};
         for (name, bytes, digest) in [
-            ("AUTH_KEY_V1_TAG", super::AUTH_KEY_V1_TAG,
-             "751479aa8dc89611ac8db0db03223d335a85492a650525bf6a8b2b1801a08935"),
             ("AUTH_KEY_V2_TAG", super::AUTH_KEY_V2_TAG,
              "61302bc8801d0f43c3b5aafc09758f81c6e8fc1a14846d807b5b28063ff92ac9"),
             ("ENROLL_CHANNEL_DOMAIN", super::ENROLL_CHANNEL_DOMAIN,
@@ -2512,11 +2425,7 @@ mod owned_enrollment_state_tests {
         let owner = gen_keypair();
         let inv = mint_v2(&owner);
         let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(inv.to_token());
-        for text in [
-            format!("{INVITE_PREFIX_V2}{body}"),
-            format!("{INVITE_PREFIX}{body}"),
-            format!("  {INVITE_PREFIX_V2}{body}\n"),
-        ] {
+        for text in [format!("{INVITE_PREFIX_V2}{body}"), format!("  {INVITE_PREFIX_V2}{body}\n")] {
             let parsed = parse_invitation(&text).expect("released prefix parses");
             assert_eq!(parsed.enroll_pub, inv.enroll_pub);
             assert_eq!(parsed.issuer_fp, inv.issuer_fp);

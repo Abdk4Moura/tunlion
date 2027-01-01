@@ -18,7 +18,6 @@ fn service() -> filament_peerloop::recv::fleet_rv::FleetService {
         ),
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),
-        crate::l3::advertised_prefixes(),
     )
 }
 

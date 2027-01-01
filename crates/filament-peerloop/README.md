@@ -12,7 +12,7 @@ Carved out of the [tunlion](https://github.com/Abdk4Moura/tunlion) CLI.
 what every command's event loop manipulates. This crate is the half of that
 which is *not* about this machine: it has no opinion about how a peer was found,
 authenticated or named, where files live, or how anything is rendered to a
-terminal. That is the rule `docs/design-libfilament.md` sets for what may leave
+terminal. That is the rule `docs/design/libtunlion.md` sets for what may leave
 the CLI, and the reason the state can be a crate while the command surface stays
 behind is the first proof that the split is real.
 

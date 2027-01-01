@@ -40,21 +40,9 @@ pub struct Verdict {
     pub ended: bool,
 }
 
-/// Device tier (fleet / external / needs-review / paired / ephemeral).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceTier {
-    Fleet,
-    External,
-    NeedsReview,
-    /// This device has no identity of its own (it paired by code and never
-    /// joined anyone), so "other people" and "needs review" mean nothing here:
-    /// the honest word is paired.
-    Paired,
-    /// Enrolled with a runner invitation (a CI lease, a borrowed box): listed
-    /// while it exists and removed when its lease or offline budget ends or it
-    /// departs. Never a fleet member, so it is kept out of FLEET.
-    Ephemeral,
-}
+/// A listed device's section: the one decision (`crate::device_section`),
+/// under the name this list has always used for it.
+pub use crate::device_section::Section as DeviceTier;
 
 /// `render_devices_for` on the owner device.
 #[cfg(test)]
@@ -135,7 +123,7 @@ pub fn render_devices_for(
         lines.push(String::new());
     };
 
-    section(&mut lines, "FLEET", "your devices", tier(DeviceTier::Fleet).collect());
+    section(&mut lines, DeviceTier::Fleet.word(), DeviceTier::Fleet.about(), tier(DeviceTier::Fleet).collect());
     // A device the owner enrolled without a name goes by its key name: say how
     // to name it (the one resolver reads the key name back).
     let unnamed: Vec<(String, String)> = tier(DeviceTier::Fleet)
@@ -164,7 +152,7 @@ pub fn render_devices_for(
     let (ended, live): (Vec<&DeviceEntry>, Vec<&DeviceEntry>) = tier(DeviceTier::Ephemeral)
         .partition(|d| d.verdict.is_some_and(|v| v.ended) && d.online != Some(true));
     if !live.is_empty() || !ended.is_empty() {
-        lines.push(heading("EPHEMERAL", "CI and borrowed boxes, removed when they end"));
+        lines.push(heading(DeviceTier::Ephemeral.word(), DeviceTier::Ephemeral.about()));
         lines.extend(live.iter().map(|d| render_device_row(d, w)));
         if !ended.is_empty() {
             let n = ended.len();
@@ -178,15 +166,15 @@ pub fn render_devices_for(
         lines.push(String::new());
     }
 
-    section(&mut lines, "EXTERNAL", "other people, time-boxed, deny-by-default", tier(DeviceTier::External).collect());
-
-    section(&mut lines, "PAIRED", "you can send each other files", tier(DeviceTier::Paired).collect());
+    for t in [DeviceTier::External, DeviceTier::Paired] {
+        section(&mut lines, t.word(), t.about(), tier(t).collect());
+    }
 
     // One fix line for the section, under the detail column, as `doctor`
     // writes its fixes.
     let review: Vec<_> = tier(DeviceTier::NeedsReview).collect();
     if !review.is_empty() {
-        section(&mut lines, "NEEDS REVIEW", "paired by code, no certificate (an old browser pairing is one)", review);
+        section(&mut lines, DeviceTier::NeedsReview.word(), DeviceTier::NeedsReview.about(), review);
         // Under the detail column, unless that would run past 80 columns.
         let hint = review_hint(owner_here);
         let indent = (4 + w + 1 + 9).min(80 - hint.chars().count());

@@ -47,10 +47,17 @@ const INIT: &str = r#"
 #[tauri::command]
 async fn devices() -> Value {
     tauri::async_runtime::spawn_blocking(|| {
-        common::run_json(&["devices", "--json"], std::time::Duration::from_secs(10)).unwrap_or(Value::Null)
+        // The list, or why there is none, in the CLI's failure shape: a
+        // read that did not answer is never shown as "no devices".
+        let failed = |why: &str| serde_json::json!({ "ok": false, "error": { "message": why } });
+        match common::run_json(&["devices", "--json"], std::time::Duration::from_secs(10)) {
+            common::DaemonReply::Answered(v) => v,
+            common::DaemonReply::Refused(why) => failed(&why),
+            common::DaemonReply::NoAnswer(n) => failed(n.sentence()),
+        }
     })
     .await
-    .unwrap_or(Value::Null)
+    .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": { "message": common::NoAnswer::Mismatch.sentence() } }))
 }
 
 #[tauri::command]
@@ -131,6 +138,12 @@ fn build(app: &AppHandle, file: Option<&str>) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// macOS: the Dock policy for this process (common::shows_in_dock).
+#[cfg(target_os = "macos")]
+fn dock_policy(role: common::Role) -> tauri::ActivationPolicy {
+    if common::shows_in_dock(role) { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory }
 }
 
 fn pct(s: &str) -> String {
@@ -226,11 +239,15 @@ fn check_update(manual: bool) {
     p.last_update_check = common::now_secs();
     common::save_prefs(&p);
     let ctx = tauri::generate_context!();
-    let app = tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .build(ctx)
         .expect("tauri");
+    // No window, so no Dock tile.
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(dock_policy(common::Role::Updater));
     let h = app.handle().clone();
     tauri::async_runtime::spawn(async move {
         use tauri_plugin_notification::NotificationExt;
@@ -403,7 +420,8 @@ fn main() {
     if let Some(f) = &ui_lock {
         let _ = f.try_lock();
     }
-    let app = tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
             // A second launch hands its file to this process, built from the
             // event loop rather than inside the plugin's own handler.
@@ -422,6 +440,8 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("tauri");
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(dock_policy(common::Role::Send));
     app.run(move |app, e| match e {
         RunEvent::ExitRequested { code, api, .. } => {
             let switching = *app.state::<St>().switching.lock().unwrap();

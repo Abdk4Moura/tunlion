@@ -59,7 +59,7 @@ internal fun linkWord(p: CoreProbe.Link): String = when {
     else -> "connected"
 }
 
-/** Route, latency, last seen and kind: the answers to "how is it doing", in one calm panel. */
+/** Route, latency, last seen and system: the answers to "how is it doing", in one calm panel. */
 @Composable
 internal fun GlancePanel(device: CoreDevice, facts: CoreDeviceFacts?, lastProbe: CoreProbe.Link?) {
     val route = when {
@@ -78,21 +78,13 @@ internal fun GlancePanel(device: CoreDevice, facts: CoreDeviceFacts?, lastProbe:
         lastProbe?.rttMs?.let { "Latency" to "$it ms" },
         lastSeen?.let { "Last seen" to it },
         facts?.os?.let { "System" to it },
-        "Kind" to deviceKindLabel(device),
     )
-    Column(Modifier.fillMaxWidth().soft()) {
+    if (rows.isNotEmpty()) Column(Modifier.fillMaxWidth().soft()) {
         rows.forEachIndexed { i, (label, value) ->
             if (i > 0) Hairline()
             SettingRow(label, value)
         }
     }
-}
-
-private fun deviceKindLabel(device: CoreDevice) = when (device.relationship) {
-    CoreRelationship.FLEET -> "Your device"
-    CoreRelationship.PAIRED -> "Paired, files only"
-    CoreRelationship.TEMPORARY -> "Temporary"
-    CoreRelationship.UNKNOWN -> "Not known yet"
 }
 
 /** Addresses and keys, copyable; folded under one row so the page stays calm. */
@@ -170,7 +162,7 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(device.name, style = TlType.title, color = tl.ink,
                     modifier = Modifier.semantics { heading() })
-                Text(listOfNotNull(linkText(device.link), relationshipWord(device.relationship)).joinToString(" · "),
+                Text(linkText(device.link),
                     style = TlType.small, color = tl.sub)
             }
             // The path: this phone at the left, the device at the right.

@@ -7,7 +7,8 @@
 #
 # Prints the rendered files into packaging/out/ and, if `gh` is authenticated:
 #   - pushes the formula to Abdk4Moura/homebrew-tap
-#   - prepares (and with --pr, opens) the winget-pkgs PR branch
+#   - with --pr, updates the open winget-pkgs PR to this version, or opens one
+#     (packaging/winget-pr.sh)
 set -euo pipefail
 TAG="${1:?usage: release-followup.sh cli-vX.Y.Z [--pr]}"
 OPEN_PR="${2:-}"
@@ -99,22 +100,8 @@ render "$HERE/winget/Abdk4Moura.Tunlion.locale.en-US.yaml.tmpl" > "$WD/Abdk4Mour
 echo "rendered winget manifests under $WD"
 
 if [ "$OPEN_PR" = "--pr" ] && gh auth status >/dev/null 2>&1; then
-  WPDIR=$(mktemp -d)
-  echo "forking + cloning microsoft/winget-pkgs (shallow) ..."
-  gh repo fork microsoft/winget-pkgs --clone=false >/dev/null 2>&1 || true
-  ME=$(gh api user --jq .login)
-  git clone -q --depth 1 "https://github.com/$ME/winget-pkgs" "$WPDIR"
-  BR="tunlion-$VERSION"
-  git -C "$WPDIR" checkout -q -b "$BR"
-  DEST="$WPDIR/manifests/a/Abdk4Moura/Tunlion/$VERSION"
-  mkdir -p "$DEST"
-  cp "$WD"/*.yaml "$DEST/"
-  git -C "$WPDIR" add manifests
-  git -C "$WPDIR" commit -q -m "New package: Abdk4Moura.Tunlion version $VERSION"
-  git -C "$WPDIR" push -q -u origin "$BR"
-  gh pr create --repo microsoft/winget-pkgs --head "$ME:$BR" \
-    --title "New package: Abdk4Moura.Tunlion version $VERSION" \
-    --body "Adds Abdk4Moura.Tunlion $VERSION (portable zip, x64). P2P file transfer CLI; binaries built and attested by GitHub Actions in https://github.com/$REPO. Validated against manifest schema 1.28.0."
-  rm -rf "$WPDIR"
+  # One open winget-pkgs submission at a time: winget-pr.sh replaces the
+  # version in the open PR, or opens one when none is open.
+  "$HERE/winget-pr.sh" "$VERSION" "$WD"
 fi
 echo "done."

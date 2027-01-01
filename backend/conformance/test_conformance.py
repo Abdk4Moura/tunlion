@@ -58,8 +58,9 @@ class Rest(unittest.TestCase):
         self.assertIsNone(c["firebase"])
         self.assertEqual(c["chunkSize"], 60 * 1024)
         self.assertIsInstance(c["iceServers"], list)
-        self.assertIn({"urls": "stun:stun.l.google.com:19302"}, c["iceServers"])
-        for s in c["iceServers"][1:]:
+        # Relays only: the server never chooses which STUN server sees a
+        # device (each client's own list does), so every url is TURN.
+        for s in c["iceServers"]:
             urls = s["urls"] if isinstance(s["urls"], list) else [s["urls"]]
             for u in urls:
                 self.assertRegex(u, r"^turns?:")

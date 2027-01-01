@@ -54,6 +54,8 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref l3_verified,
+                #[cfg(feature = "mesh")]
+                ref l3_claims,
                 ref mut l3_status_json,
                 ..
             },
@@ -132,6 +134,8 @@ impl RecvLoop<'_> {
                     // The CLI wrote the config in its own process: the loop's
                     // facts are rebuilt (off the loop) before the key is
                     // applied and the request answered (`ReconfigureSynced`).
+                    // Its write is a change now (the watcher may not know yet).
+                    crate::state_watch::changed_all();
                     let facts = loop_facts.clone();
                     priority_lane.write("reconfigure sync", move || {
                         facts.refresh();
@@ -150,7 +154,7 @@ impl RecvLoop<'_> {
                     let host_now = host.now_secs();
                     let mut connected: Vec<(String, [u8; 32])> = Vec::new();
                     for (pid, l) in &conn.links {
-                        if !conn.link_liveness(pid).answering() {
+                        if !crate::conn::access_sync_carries(conn.link_liveness(pid)) {
                             continue;
                         }
                         let dk = crate::access_gate::peer_device_key(l);
@@ -167,7 +171,7 @@ impl RecvLoop<'_> {
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {
-                            cache.set_cut_snapshot(crate::access_store::CutSnapshot::Inactive);
+                            cache.publish_no_store();
                             return StoreDone::AccessSynced {
                                 req,
                                 newly_cut_devices: Vec::new(),
@@ -179,20 +183,8 @@ impl RecvLoop<'_> {
                         }
                         match cache.with_store(&config_dir, |ps| {
                             let now = host_now;
-                            let newly_cut_devices = crate::access_store::all_cut_devices(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            );
-                            let privs = crate::access_store::privileged_signers(
-                                ps.store(),
-                                self_key.as_ref(),
-                                ps.local_state(),
-                                now,
-                            );
-                            let held = crate::access_store::held_hashes_from_store(ps.store());
-                            cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
+                            let newly_cut_devices =
+                                cache.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key.as_ref(), now);
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -228,10 +220,6 @@ impl RecvLoop<'_> {
                             );
                             Ok((
                                 newly_cut_devices,
-                                privs,
-                                held,
-                                ps.revision(),
-                                now,
                                 gossip_messages,
                                 ak_chans,
                                 mesh_ch,
@@ -240,24 +228,11 @@ impl RecvLoop<'_> {
                         }) {
                             Ok((
                                 newly_cut_devices,
-                                privs,
-                                held,
-                                rev,
-                                now,
                                 gossip_messages,
                                 authkey_channels,
                                 mesh_channel,
                                 lapsed_devices,
                             )) => {
-                                cache.set_snapshots_for_rev(
-                                    crate::access_store::CutSnapshot::Active(
-                                        newly_cut_devices.iter().copied().collect(),
-                                    ),
-                                    privs,
-                                    held,
-                                    rev,
-                                    now,
-                                );
                                 StoreDone::AccessSynced {
                                     req,
                                     newly_cut_devices,
@@ -268,7 +243,7 @@ impl RecvLoop<'_> {
                                 }
                             }
                             Err(_) => {
-                                cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                                cache.publish_unreadable();
                                 StoreDone::AccessSynced {
                                     req,
                                     newly_cut_devices: Vec::new(),
@@ -357,6 +332,55 @@ impl RecvLoop<'_> {
                     if let (Some(o), Some(m)) = (state.as_object_mut(), l3.as_ref()) {
                         o.insert("access".into(), m.access_report());
                         o.insert("datagrams".into(), m.datagram_report());
+                    }
+                    // What each verified peer advertises (its signed
+                    // announce) and what of it is installed here: the
+                    // devices view shows a router's networks from this.
+                    #[cfg(feature = "mesh")]
+                    if let Some(o) = state.as_object_mut() {
+                        let routes: Vec<Value> = l3_claims
+                            .claims()
+                            .map(|c| {
+                                json!({
+                                    "key": hex::encode(c.via),
+                                    "advertised": c.advertised,
+                                    "installed": c.last.accepted,
+                                    // Each network with the core's exit rule
+                                    // on it: clients read `exit`, never the text.
+                                    "networks": c.facts.networks.iter().map(|n| json!({
+                                        "cidr": n.cidr, "iface": n.iface, "exit": crate::access_gate::is_exit_cidr(&n.cidr),
+                                    })).collect::<Vec<_>>(),
+                                    "forwards": c.facts.forwards,
+                                })
+                            })
+                            .collect();
+                        o.insert("routes".into(), Value::Array(routes));
+                        // The exit node: the routers whose exit route is
+                        // accepted, and the one in use: only while its routes
+                        // are installed (`Exits::in_use`), never the choice.
+                        if let Some(m) = l3.as_ref() {
+                            let exits = m.exits();
+                            // And the routers an exit grant names for this
+                            // device that cannot carry it, with the router's
+                            // own reason (`mesh::route::unusable_exits`).
+                            let snap = access_cache.decision_snapshot(&host.config_dir());
+                            let me = host.device_pubkey_bytes();
+                            let now = host.now_secs();
+                            let rank = |via: &[u8; 32]| match (&snap, &me) {
+                                (Some(s), Some(me)) => ["0.0.0.0/0", "::/0"]
+                                    .iter()
+                                    .map(|d| crate::access_gate::route_rank_in(&s.store, &s.local, me, via, d, now))
+                                    .max()
+                                    .unwrap_or(0),
+                                _ => 0,
+                            };
+                            let unusable = crate::mesh::route::unusable_exits(l3_claims.claims().map(|c| {
+                                let advertises = c.advertised.iter().any(|a| crate::access_gate::is_exit_cidr(a));
+                                (c.who.as_str(), rank(&c.via), advertises, &c.facts)
+                            }));
+                            let unusable: Vec<Value> = unusable.iter().map(|u| json!({ "router": u.router, "why": u.why })).collect();
+                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use, "unusable": unusable }));
+                        }
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;
                 } else if matches!(&req.kind, ReqKind::ReloadExpose) {
@@ -479,6 +503,9 @@ impl RecvLoop<'_> {
                         // healthy one. The host reports it; null means it has
                         // no signaling link to describe.
                         "signaling": host.signaling_snapshot(),
+                        // The UDP port direct connections use, asked for and
+                        // held (`direct::port`); `doctor` names it.
+                        "direct_port": filament_transport::direct::port::report(&conn.transport_context),
                         // The read lane (held_reads.rs): a read that
                         // has not come back, or keeps failing, stalls
                         // held events, warm-link requests and the
@@ -685,6 +712,10 @@ impl RecvLoop<'_> {
             let _view = conn.scope_store_view(Some(view));
             if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
                 broker_fleet_rendezvous(&conn, &fleet_verified, log.as_ref(), name, req).await;
+            } else if matches!(&req.kind, ReqKind::Bootstrap { .. }) {
+                // A bootstrap held for its link: served by the handler a new
+                // one meets (it defers its reply to the peer's ack).
+                ports.daemon.warm_bootstrap(&conn, &tx, req).await;
             } else {
                 ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
             }

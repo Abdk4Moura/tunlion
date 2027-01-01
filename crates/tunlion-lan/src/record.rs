@@ -160,6 +160,18 @@ impl Record {
         }
     }
 
+    /// Drop every remembered address, and the path, that `candidate` refuses
+    /// (the adapter's [`crate::iface::lan_candidate`] over its interfaces).
+    /// Returns whether anything was dropped.
+    pub fn retain_candidates(&mut self, candidate: impl Fn(IpAddr) -> bool) -> bool {
+        let before = (self.addrs.len(), self.path.is_some());
+        self.addrs.retain(|a| candidate(a.ip));
+        if self.path.is_some_and(|(ip, _)| !candidate(ip)) {
+            self.path = None;
+        }
+        before != (self.addrs.len(), self.path.is_some())
+    }
+
     fn rank(&mut self) {
         self.addrs.sort_by(|a, b| b.ok.cmp(&a.ok).then(b.seen.cmp(&a.seen)).then(a.ip.cmp(&b.ip)));
     }

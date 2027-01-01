@@ -12,7 +12,7 @@ macro_rules! dlog {
 // a QUIC transport for CLI<->CLI bulk speed slots in later without touching
 // the transfer logic.
 //
-// Resilience parity with the browser (docs/cli-resilience.md):
+// Resilience parity with the browser (docs/design/resilience-cli.md):
 //   C3 establishment watchdog  -> Peer::connect spawns a 15s timer -> Ev::Stuck
 //   C4 transient 'disconnected'-> surfaced as PcState; main loop graces + retries
 //   C8a backpressure           -> event-driven via on_buffered_amount_low
@@ -21,7 +21,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::FutureExt;
-use quinn::{Connection, RecvStream, SendStream};
 use filament_pair::channel::{self as kex, Kind, Sealer};
 use filament_signal::Client;
 use serde_json::{json, Value};
@@ -101,8 +100,9 @@ pub const DC_ACK_CEILING: std::time::Duration = std::time::Duration::from_secs(6
 
 /// Whether a write or flush that has seen no acknowledgement for `no_ack`
 /// must declare the channel dead. `silence_ms` is how long the peer has been
-/// silent when it is known to send the keepalive (`keepalive_silence_ms`),
-/// None when its silence says nothing (a browser end).
+/// silent on the channel (`keepalive_silence_ms`; every data-channel peer
+/// speaks on it every keepalive period), None for a transport that does not
+/// track it.
 ///
 /// Progress, never throughput, as before: an acknowledged byte restarts
 /// `no_ack`. What changed is the evidence for "the peer is gone": past
@@ -132,25 +132,40 @@ pub fn ack_stall_is_dead(no_ack: std::time::Duration, silence_ms: Option<u64>) -
 /// never arrived. Waited out, only the transfer's minute-long bounds ended it.
 ///
 /// Four keepalive periods, past `DC_WRITE_STALL`: the peer's own write-stall
-/// latch fires first. Not applied to an idle link: a channel under heavy loss
-/// can go this long between deliveries (SCTP's retransmit backoff) and still
-/// recover, so only a caller that is waiting on the peer acts on it
-/// (`Transport::keepalive_silence_ms`, `Transport::sever`).
+/// latch fires first. The transport never latches itself dead on it: a caller
+/// waiting on the peer acts on it (`Transport::keepalive_silence_ms`,
+/// `Transport::sever`), and the daemon's link verdict reads it to stop calling
+/// a link Up whose heartbeat lane answers while this channel, the one sessions
+/// ride, carries nothing (`session_channel_silent`).
 pub const DC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(20);
 /// The keepalive period (see the keepalive task in `wire_data_channel`).
 const DC_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a peer last heard `heard_ms` ago has gone silent past
-/// `DC_PEER_SILENT`. `None` (a transport whose peer sends no keepalive, so its
-/// silence says nothing) is never silent. Pure.
+/// `DC_PEER_SILENT`. `None` (a transport that tracks no silence: direct QUIC,
+/// whose own keepalive ends the connection) is never silent. Pure.
 pub fn peer_silent(keepalive_silence_ms: Option<u64>) -> bool {
     keepalive_silence_ms.is_some_and(|ms| ms >= DC_PEER_SILENT.as_millis() as u64)
 }
 
-/// Whether a decoded control is the peer's periodic keepalive. Pure.
+/// Whether a message read off a data channel counts as hearing the peer
+/// (`Transport::heard_ms`). Not once its peer connection is marked closed:
+/// from then on the reader hands nothing it reads to the daemon (controls and
+/// frames are dropped), so the peer is heard by nobody, and a channel that
+/// went on reading "heard" kept its link's session channel looking live while
+/// every shell and exec on it waited for answers that were dropped. Silence
+/// is what the liveness verdict reads (`session_channel_silent` in the
+/// daemon's link registry).
+fn heard_counts(closed: &std::sync::atomic::AtomicBool) -> bool {
+    !closed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a decoded control is the peer's keepalive (a device's own, or a
+/// page's answer to ours): what latches its silence as meaningful. Pure.
 fn is_keepalive(v: &Value) -> bool {
     v["type"] == "ping" && v["reason"] == "keepalive"
 }
+
 /// The label `Peer::route` gives a path through a TURN relay. Callers that
 /// must react to a relayed path (the relay-honesty banner) compare against
 /// THIS, not a literal of their own: the CLI compared against "relayed" while
@@ -222,30 +237,15 @@ pub fn establish_grace_ms() -> u64 {
         .max(stall_ms())
 }
 
-/// Multi-streaming concurrency for the direct-QUIC transport: how many parallel
-/// worker connections to dial (or accept) for a single file transfer.  The
-/// sender stripes each file into K equal-size ranges and fans them out over K
-/// authenticated QUIC connections, each writing to its own file region on disk
-/// at the receiver.  Defaults to `min(max(1, available_parallelism - 1), 4)` —
-/// i.e. one less than the CPU count, at least 1, capped at 4 (diminishing
-/// returns beyond 4 for a single flow over the same bottleneck).  Overridable
-/// via `TUNLION_DIRECT_STREAMS`; setting it to 1 gives today's single-stream
-/// behaviour.
-/// Default K=1 (single-stream) — K>1 is disabled by default until the
-/// cross-machine primary-death bug is fixed. Set TUNLION_DIRECT_STREAMS=n
-/// to override. Once fixed, this reverts to 0 (auto-calc = min(cpus-1,4)).
-pub const DIRECT_STREAMS_DEFAULT: usize = 1; // K=1 single-stream (safe default, no striping risk)
-
-/// Read the configured number of direct-QUIC worker streams
-/// (`TUNLION_DIRECT_STREAMS`). Defaults to 1 (single-stream safe default).
-/// Set `TUNLION_DIRECT_STREAMS=n` to enable K>1 mesh streaming.
-pub fn direct_streams() -> usize {
-    std::env::var("TUNLION_DIRECT_STREAMS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DIRECT_STREAMS_DEFAULT)
-}
+// A file streams over one direct connection. Striping it over K parallel
+// QUIC connections to the same peer (`TUNLION_DIRECT_STREAMS`, removed
+// 2026-12) bought nothing: every worker crossed the same bottleneck as the
+// primary, and on two same-region VMs over a 2 Gbps link K=4 moved 235.7 MB/s
+// against K=1's 233.3 MB/s (about 1%) once the UDP socket buffers were sized.
+// It had been off by default since v0.4.1 and carried its own defects: a
+// file's end rode the primary while its last range rode a worker, so nothing
+// ordered the end after that range, and a primary-death bug that was never
+// confirmed fixed. See docs/design/adaptive-transport.md.
 
 /// P2 (GAP-2): how long a long-lived acceptor's signaling link may go SILENT
 /// (no inbound socket.io event AND no successful `sync` ack) before the outer
@@ -542,11 +542,6 @@ pub enum Ev {
     /// data. Distinct event so the normal `adopt_direct` path is never reached for
     /// a probe.
     DirectUpgradeReady(String, Arc<dyn Transport>, &'static str),
-    /// Async completion: K-1 worker transports connected and ready for
-    /// multi-stream striping. Carries (peer sid, workers, originating primary
-    /// source) so a stale ready from a replaced primary cannot authorize old
-    /// worker sources on the new link.
-    DirectWorkersReady(String, Vec<Arc<dyn Transport>>, SourceId),
     /// Loop-owned token to drain one buffered event after source adoption.
     ReplaySource(SourceId),
     /// Loop-owned, source-bound room departure deferred behind replay.
@@ -570,7 +565,7 @@ pub enum Ev {
     /// `Chunk(peer_id, stream_sid, abs_offset, payload)`.
     /// `abs_offset` is `None` for transports without offset info (DataChannel).
     /// `Some(pos)` for direct-QUIC which embeds the absolute byte offset in
-    /// every data frame, enabling out-of-order multi-stream writes.
+    /// every data frame, so each chunk is written at its own offset.
     Chunk(String, u32, Option<u64>, Bytes),
     PcState(String, String),
     /// A local outgoing stream finished (sent by the streaming task so the
@@ -666,7 +661,6 @@ impl Ev {
             Ev::ChannelReady(..) => "ChannelReady",
             Ev::DirectReady(..) => "DirectReady",
             Ev::DirectUpgradeReady(..) => "DirectUpgradeReady",
-            Ev::DirectWorkersReady(..) => "DirectWorkersReady",
             Ev::ReplaySource(..) => "ReplaySource",
             Ev::ReplayDeparture(..) => "ReplayDeparture",
             Ev::Control(..) => "Control",
@@ -895,13 +889,6 @@ pub trait Transport: Send + Sync {
     /// so the peer can clean up its link. Called before drop_link purges the
     /// corpse, preventing the keepalive from leaking a zombie connection.
     fn force_close(&self) {}
-    /// If the transport rides an existing QUIC connection, open a new
-    /// bidirectional stream on it (mesh reuse) and return the streams plus
-    /// a clone of the underlying connection handle. Returns None when the
-    /// transport doesn't support stream-opening or the connection is dead.
-    async fn open_stream(&self) -> Option<(SendStream, RecvStream, quinn::Connection)> {
-        None
-    }
     /// Send one IP packet as an unreliable datagram (non-blocking). Default errors
     /// for transports without datagram support.
     fn send_datagram(&self, _packet: &[u8]) -> Result<()> {
@@ -1076,20 +1063,7 @@ impl WriteGate {
     }
 }
 
-/// Refuse a control message no peer would accept, before it is sealed: a
-/// receiver drops one larger than `MAX_CONTROL_BYTES` unread. Smaller ones are
-/// sent; the data channel itself refuses one above the size the peer
-/// advertised, with its own error. A sender of a larger reply splits it
-/// (`authkey_access::split_redeem_ack`).
-fn control_fits(len: usize) -> Result<()> {
-    if len > crate::control_limits::MAX_CONTROL_BYTES {
-        bail!(
-            "control message of {len} bytes is larger than the {} bytes a peer accepts; split it",
-            crate::control_limits::MAX_CONTROL_BYTES
-        );
-    }
-    Ok(())
-}
+use crate::control_limits::control_fits;
 
 /// Write one already sealed message to the channel.
 async fn write_raw(raw: &RawDataChannel, message: Bytes) -> Result<()> {
@@ -1138,16 +1112,15 @@ pub struct DataChannelTransport {
     // Monotonic ms-stamp of the last message the PEER sent, of any kind (see
     // `Transport::heard_ms`). Never stamped by our own writes.
     last_heard: Arc<std::sync::atomic::AtomicU64>,
+    // Latched the first time the peer speaks the keepalive on this channel:
+    // only then does its silence mean anything (`keepalive_silence_ms`).
+    keepalive_heard: Arc<std::sync::atomic::AtomicBool>,
     // Flips true the first time a DATA frame moves in either direction. Backs the
     // before-first-byte establishment grace (a link awaiting its first chunk over
     // a high-RTT relay is establishing, not stalled).
     first_data: Arc<std::sync::atomic::AtomicBool>,
     /// When the peer last delivered a data frame (`data_received_at_ms`), 0 never.
     data_heard: Arc<std::sync::atomic::AtomicU64>,
-    // Whether the peer sends the 5 s keepalive, so its silence past
-    // `DC_PEER_SILENT` while it owes us an answer means the link is half-open
-    // (`Transport::keepalive_silence_ms`).
-    peer_keepalives: Arc<std::sync::atomic::AtomicBool>,
     // The `polite` role for this link (opposite on the two ends). Selects which
     // half of the L2 sid space this end allocates from, so the two ends never
     // collide (Transport::sid_answerer).
@@ -1175,11 +1148,11 @@ impl DataChannelTransport {
         self.dead.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The peer's keepalive silence for the ack-stall verdict: None when the
-    /// peer sends no keepalive. Read before the channel is latched, so it is
-    /// never the `u64::MAX` a dead channel reports.
+    /// The peer's silence on this channel for the ack-stall verdict. Read
+    /// before the channel is latched, so it is never the `u64::MAX` a dead
+    /// channel reports.
     fn keepalive_silence_ms_live(&self) -> Option<u64> {
-        self.peer_keepalives
+        self.keepalive_heard
             .load(std::sync::atomic::Ordering::Relaxed)
             .then(|| now_ms().saturating_sub(self.last_heard.load(std::sync::atomic::Ordering::Relaxed)))
     }
@@ -1483,8 +1456,16 @@ impl Transport for DataChannelTransport {
         DataChannelTransport::is_dead(self)
     }
 
+    /// A peer that speaks the keepalive on this channel speaks it at least
+    /// every keepalive period ([`DC_KEEPALIVE`]): a CLI end sends its own, a
+    /// page of this build answers ours (frontend `PeerLink._onControl`). Once
+    /// it has on this link, its silence counts, and a session channel that
+    /// stops delivering is not kept Up by the heartbeat lane alone. A peer
+    /// that never has (a page from before the answer: a cached tab, or the
+    /// CLI updated before the site) reports nothing, so an idle shell from it
+    /// is never cut for silence it was never going to break.
     fn keepalive_silence_ms(&self) -> Option<u64> {
-        if !self.peer_keepalives.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.keepalive_heard.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         self.heard_ms()
@@ -1528,7 +1509,10 @@ mod resolve;
 pub use resolve::{SIGNALING_DNS_CACHE_FILE, signaling_dns_cache_path};
 mod signaling;
 use resolve::{host_port_from_url, resolve_warm};
-pub use resolve::{fetch_auto_room, fetch_config, http_get_json, is_stun_only, ServerConfig};
+pub use resolve::{
+    context_ice, fetch_auto_room, fetch_config, http_get_json, ice_with_stun, is_stun_only, stun_list, stun_only_config,
+    ServerConfig, DEFAULT_STUN, STUN_NONE,
+};
 pub use signaling::{
     connect_signaling, connect_signaling_owned, heartbeat, reconnect_signaling, reconnect_signaling_owned,
     subscribe_with_ack, Signaling,
@@ -1563,25 +1547,6 @@ pub fn ensure_ascii_uid(uid: &str) -> Result<()> {
 
 pub fn ensure_ascii_session_id(id: &str) -> Result<()> {
     if id.is_ascii() { Ok(()) } else { bail!("session ID must be ASCII") }
-}
-
-/// Phase-1 compatibility path. It remains knowingly non-antisymmetric until
-/// phase 2 removes old-client skew; every use is attributed for measurement.
-pub fn polite_role_legacy(my_uid: &str, peer_uid: Option<&str>, my_id: &str, peer_id: &str, source: &str, peer_present: bool) -> Result<bool> {
-    ensure_ascii_uid(my_uid)?;
-    if let Some(peer_uid) = peer_uid {
-        ensure_ascii_uid(peer_uid)?;
-    }
-    ensure_ascii_session_id(my_id)?;
-    ensure_ascii_session_id(peer_id)?;
-    // Debug builds only: at the default verbosity this printed one line per
-    // decision into a user's `receive` (five of them before a failure message).
-    let _ = (source, peer_present);
-    dlog!("polite-role: legacy path source={source} peer_present={peer_present} uid_available={} my_id={my_id:?} peer_id={peer_id:?}", peer_uid.is_some());
-    Ok(match peer_uid {
-        Some(p) if p != my_uid => my_uid > p,
-        _ => my_id > peer_id,
-    })
 }
 
 
@@ -2165,7 +2130,7 @@ impl Peer {
         if !polite {
             let dc = pc.create_data_channel("filament", None).await?;
             wire_channel(
-                peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone(),
+                peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source,
                 Arc::downgrade(&pc), kex.clone(), Some(ops.clone()),
             )
             .await;
@@ -2192,7 +2157,6 @@ impl Peer {
             let tx = tx.clone();
             let closed = closed.clone();
             let pid = peer_id.clone();
-            let state = state.clone();
             let weak_pc = Arc::downgrade(&pc);
             let kex = kex.clone();
             let ops = ops.clone();
@@ -2200,7 +2164,6 @@ impl Peer {
                 let tx = tx.clone();
                 let closed = closed.clone();
                 let pid = pid.clone();
-                let state = state.clone();
                 let weak_pc = weak_pc.clone();
                 let kex = kex.clone();
                 let ops = ops.clone();
@@ -2214,7 +2177,7 @@ impl Peer {
                         }
                         return;
                     }
-                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex, Some(ops)).await;
+                    wire_channel(pid, dc, tx, closed, polite, source, weak_pc, kex, Some(ops)).await;
                 })
             }));
         }
@@ -3412,7 +3375,6 @@ async fn wire_channel(
     closed: Arc<std::sync::atomic::AtomicBool>,
     polite: bool,
     source: SourceId,
-    signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
     ops: Option<mpsc::UnboundedSender<PcOp>>,
@@ -3431,7 +3393,6 @@ async fn wire_channel(
         let dc2 = dc2.clone();
         let tx = tx.clone();
         let closed = closed.clone();
-        let signal = signal.clone();
         let pc = pc.clone();
         let kex_state = kex_state.clone();
         let peer_id = peer_id.clone();
@@ -3446,7 +3407,7 @@ async fn wire_channel(
             };
             // The link carries nothing but the key exchange until it is keyed,
             // and no ChannelReady exists before then, so no caller can write.
-            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state, ops));
+            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, pc, kex_state, ops));
         })
     }));
 }
@@ -3461,7 +3422,6 @@ async fn open_keyed(
     closed: Arc<std::sync::atomic::AtomicBool>,
     polite: bool,
     source: SourceId,
-    signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
     ops: Option<mpsc::UnboundedSender<PcOp>>,
@@ -3515,17 +3475,9 @@ async fn open_keyed(
             let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
             // Seeded at open too: a link that just came up has just heard its peer.
             let last_heard = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
+            let keepalive_heard = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let first_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            // Whether this peer sends the keepalive, so its silence means
-            // something (see `DC_PEER_SILENT`). Known at open when its
-            // description carried a `pc` tag: every CLI end tags and
-            // keepalives, a browser does neither. A keepalive that arrives
-            // also sets it. Knowing it up front matters: a channel whose
-            // reverse direction never worked hears NOTHING, and that is the
-            // half-open link this exists for.
-            let peer_cli = signal.lock().await.remote_pc.is_some();
-            let keepalives_heard = Arc::new(std::sync::atomic::AtomicBool::new(peer_cli));
             // L3-over-relay queues, created BEFORE the read loop so the reader
             // owns the inbound sender and the transport owns the receiver.
             let (l3_in_tx, l3_in_rx) = tokio::sync::mpsc::channel::<Bytes>(L3_QUEUE);
@@ -3557,9 +3509,9 @@ async fn open_keyed(
                 let drained = drained.clone();
                 let last_activity = last_activity.clone();
                 let last_heard = last_heard.clone();
+                let keepalive_heard = keepalive_heard.clone();
                 let first_data = first_data.clone();
                 let data_heard = data_heard.clone();
-                let keepalives_heard = keepalives_heard.clone();
                 let peer_id = peer_id.clone();
                 let kex_state = kex_state.clone();
                 let heartbeat = heartbeat.clone();
@@ -3568,7 +3520,7 @@ async fn open_keyed(
                 async move {
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
-                        if matches!(read, Ok((n, _)) if n > 0) {
+                        if matches!(read, Ok((n, _)) if n > 0) && heard_counts(&closed) {
                             // Anything the peer sent, its keepalive included,
                             // proves it is there (Transport::heard_ms).
                             last_heard.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
@@ -3642,7 +3594,7 @@ async fn open_keyed(
                                             continue;
                                         }
                                         if is_keepalive(&v) {
-                                            keepalives_heard.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            keepalive_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         let _ = tx.send(Ev::Sourced {
                                             pid: peer_id.clone(),
@@ -3784,8 +3736,8 @@ async fn open_keyed(
                     Arc::new(DataChannelTransport {
                         binding: link_binding,
                         heartbeat: Some(heartbeat),
-                        raw, source, drained, dead, last_activity, last_heard, first_data, data_heard,
-                        peer_keepalives: keepalives_heard, pc: pc.clone(), answerer: polite,
+                        raw, source, drained, dead, last_activity, last_heard, keepalive_heard, first_data, data_heard,
+                        pc: pc.clone(), answerer: polite,
                         write_gate,
                         l3_in: tokio::sync::Mutex::new(l3_in_rx),
                         l3_out: l3_out_tx,
