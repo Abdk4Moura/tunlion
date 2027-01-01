@@ -181,6 +181,14 @@ release build failed and nothing was published under it.
   there, with the reason. Exit route carve-outs fall through to the
   main table, so a granted LAN route and the device's own networks still
   win, and a device with no default gateway gets its exit route.
+- A Mac can use an exit node: all internet traffic goes to it (IPv6 too
+  when the exit serves it), while tunlion's own connections, your LAN and
+  the private ranges keep the ordinary path. A lost or revoked exit falls
+  back to the ordinary route. Refresh the network helper once for it:
+  `tunlion up --install`.
+- `status` says an exit node is in use only while its routes are
+  installed, on every platform (it used to name the chosen one even where
+  the route was ignored).
 
 ### Asking for a route or an exit node
 - A device that cannot give owner proof asks the owner instead of failing:

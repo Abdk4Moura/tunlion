@@ -153,7 +153,7 @@ mod tests {
         for (slot, v) in upstream.iter_mut().zip(verdicts) {
             *slot = *v;
         }
-        let host = Host { addrs: &[], subnets: &[], routes: &[], own: &[], own_pins: &[], own_if: Some("utun4"), allow: &[], resolver_domains: &[], upstream };
+        let host = Host { addrs: &[], subnets: &[], routes: &[], own: &[], own_pins: &[], own_if: Some("utun4"), allow: &[], allow_exit: true, resolver_domains: &[], upstream };
         validate(&parse(line).expect("parses"), true, &host)
     }
 
