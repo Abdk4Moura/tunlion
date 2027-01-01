@@ -698,6 +698,19 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 6
 
+      # The loop keeps its heartbeat and answers its control socket while three
+      # siblings' WebRTC establishes are held for 12 s each (every direct race
+      # loses): one fallback per turn, never the whole expired batch drained in
+      # one turn. TUNLION_TEST_EXPIRED_DIRECT_BATCH=1 EXPECT=stall reproduces the
+      # old drain with the same script.
+      - name: Loop-stall latency gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash cli/tests/loop-stall-gates.sh
+        env:
+          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+        timeout-minutes: 6
+
       # The launch line, end to end: `tunlion add --allow shell --expires ...`
       # on a host in a pty, the real web app in Chromium redeems the code and
       # runs a command in the shell; the time limit ends it; a port-only code

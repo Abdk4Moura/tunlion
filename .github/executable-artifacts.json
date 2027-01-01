@@ -3,24 +3,28 @@
   "artifacts": [
     {
       "path": "cli/tests/loop-stall-gates.sh",
-      "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/456",
-      "owner": "appropriator",
-      "expires": "2026-12-31"
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/loop-stall-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
     },
     {
       "path": "cli/tests/loop-stall-lifecycle-gates.sh",
       "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/456",
+      "issue": "https://github.com/Abdk4Moura/tunlion/issues/1383",
       "owner": "appropriator",
-      "expires": "2026-12-31"
+      "expires": "2027-03-31"
     },
     {
       "path": "cli/tests/loop-stall-hold-gates.sh",
       "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/456",
+      "issue": "https://github.com/Abdk4Moura/tunlion/issues/1383",
       "owner": "appropriator",
-      "expires": "2026-12-31"
+      "expires": "2027-03-31"
     },
     {
       "path": "cli/tests/ack-loss-repro.sh",
@@ -542,6 +546,17 @@
       ]
     },
     {
+      "path": "cli/tests/mixed-build-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN_A=builds/a/tunlion TUNLION_BIN_B=builds/b/tunlion bash cli/tests/mixed-build-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/forward-refusal-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/forward-refusal-gates.sh",
@@ -750,7 +765,8 @@
         "cli/tests/shell-gates.sh",
         "cli/tests/ssh-gates.sh",
         "cli/tests/state-ux-gates.sh",
-        "cli/tests/transport-gates.sh"
+        "cli/tests/transport-gates.sh",
+        "cli/tests/mixed-build-gates.sh"
       ]
     },
     {
@@ -795,7 +811,8 @@
         "cli/tests/signaling-freeze-gates.sh",
         "cli/tests/ssh-gates.sh",
         "cli/tests/state-ux-gates.sh",
-        "cli/tests/transport-gates.sh"
+        "cli/tests/transport-gates.sh",
+        "cli/tests/mixed-build-gates.sh"
       ]
     },
     {
