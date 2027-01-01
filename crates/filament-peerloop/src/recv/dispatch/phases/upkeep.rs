@@ -1383,13 +1383,16 @@ impl RecvLoop<'_> {
     #[cfg(feature = "mesh")]
     async fn l3_rejudge(&mut self) {
         let access = &self.reads.access_cache;
-        let (conn, rv) = (&self.conn, self.ports.identity.fleet_rv());
+        // The pairings are read only when a verified peer lost admission
+        // (the store's pairing list is the one answer to "paired").
+        let lost = self.mesh.l3_verified.values().any(|k| access.overlay_admission_now(k) != crate::access_gate::OverlayAdmission::Route);
+        let (conn, pairings) = (&self.conn, if lost { self.host.pairings() } else { Vec::new() });
         let judged = l3_admission_judgement(
             &self.mesh.l3_seen,
             &self.mesh.l3_verified,
             &self.mesh.l3_rejudged,
             |k| access.overlay_admission_now(k),
-            |pid| crate::recv::fleet::pair_link(conn, pid, rv.as_deref()),
+            |pid| crate::recv::fleet::secret_is_pairing(&pairings, conn.link(pid).and_then(|l| l.pair_secret())),
         );
         for pid in judged.detach {
             self.mesh.l3_verified.remove(&pid);
