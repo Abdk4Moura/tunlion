@@ -56,8 +56,8 @@ O set l3-mode kernel >>"$EV/run.log" 2>&1 || die "set l3-mode"
 for _ in $(seq 1 60); do ready O && break; sleep 2; done
 ready O || die "owner kernel L3 never became ready"
 
-O add --for peer --expires 1h --out "$WORK/peer.key" --yes >>"$EV/run.log" 2>&1 || die "invitation"
-sudo chmod 644 "$WORK/peer.key"
+# One of the owner's own devices: a member of the mesh, holding its store.
+O add --for device --expires 1h --out "$WORK/peer.key" --yes >>"$EV/run.log" 2>&1 || die "invitation"
 P set server "$URL" >>"$EV/run.log" 2>&1 || die "peer set server"
 P join --invite-file "$WORK/peer.key" --name peer --yes >>"$EV/run.log" 2>&1 || die "peer join"
 P set l3-mode kernel >>"$EV/run.log" 2>&1 || die "peer l3-mode"
