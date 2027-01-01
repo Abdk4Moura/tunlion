@@ -329,7 +329,15 @@ pub(crate) fn exit_node_line(l3: &Value) -> Option<String> {
     }
     let allowed: Vec<&str> = l3["exits"]["allowed"].as_array()?.iter().filter_map(Value::as_str).collect();
     if allowed.is_empty() {
-        return None;
+        // Granted, but no router can carry it: say so, with the router's
+        // reason, in the words every client shows.
+        let unusable: Vec<String> = l3["exits"]["unusable"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| Some(crate::api_types::exit_unusable_words(u["router"].as_str()?, u["why"].as_str()?)))
+            .collect();
+        return (!unusable.is_empty()).then(|| format!("exit node: none. {}", unusable.join(" ")));
     }
     Some(format!("exit node: none (granted: {}; `tunlion set exit-node` picks one)", allowed.join(", ")))
 }
@@ -766,6 +774,17 @@ mod status_exit_node_tests {
             Some("exit node: none (granted: nas, studio; `tunlion set exit-node` picks one)")
         );
         assert_eq!(line(json!({"exits": {"allowed": [], "inUse": null}})), None, "nothing granted, nothing said");
+        assert_eq!(
+            line(json!({"exits": {"allowed": [], "inUse": null, "unusable": [{"router": "dovm", "why": "userspace"}]}})).as_deref(),
+            Some("exit node: none. Granted, but dovm cannot carry it: it runs without the kernel overlay."),
+            "granted, but the router cannot forward: said with its reason"
+        );
+        // Every reason a router can give has its own words.
+        let fallback = crate::api_types::exit_unusable_words("r", filament_peerloop::mesh::route::NOT_SERVING);
+        for b in filament_peerloop::mesh::route::ForwardBlock::ALL {
+            let w = crate::api_types::exit_unusable_words("r", b.code());
+            assert!(w != fallback && !w.contains('\u{2014}'), "{b:?}: {w}");
+        }
         assert_eq!(line(json!({"mode": "kernel"})), None);
     }
 }

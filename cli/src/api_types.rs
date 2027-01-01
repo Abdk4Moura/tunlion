@@ -574,6 +574,20 @@ pub fn route_offer_words(router: &str, o: &RouteOffer) -> String {
     }
 }
 
+/// Why an exit node granted to this device cannot carry its traffic, in the
+/// words every client shows (the desktop's Settings line, `status`): `why`
+/// is the router's own reason code from `status --json`'s
+/// `l3.exits.unusable` (`mesh::route::ForwardBlock::code`, or
+/// `not-serving`). Pure.
+pub fn exit_unusable_words(router: &str, why: &str) -> String {
+    let reason = match why {
+        "userspace" => "it runs without the kernel overlay",
+        "platform" => "only Linux devices can be exit nodes",
+        _ => "it has not taken the grant up yet",
+    };
+    format!("Granted, but {router} cannot carry it: {reason}.")
+}
+
 /// The exit node picker: (value `set exit-node` stores, label) per row, and
 /// the row the setting points at.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -15,6 +15,9 @@
 //!   platform: `l3::exit_route::exit_plan`
 //! - whether the exit node is in use (status `inUse`): `l3::exit_in_use`,
 //!   from the installed routes, never from the choice
+//! - why a device cannot forward: `mesh::route::forward_block`; which granted
+//!   exits cannot be used here: `mesh::route::unusable_exits`; their words:
+//!   `api_types::exit_unusable_words` (the CLI and the window both)
 //!
 //! A second definition anywhere fails here, and so does a client site that
 //! stops calling its decision.
@@ -33,6 +36,9 @@ const HOMES: &[(&str, &str)] = &[
     ("fn exit_grants_replaced<", "crates/filament-peerloop/src/owner_plan.rs"),
     ("fn exit_plan(", "crates/filament-peerloop/src/l3/exit_route.rs"),
     ("fn exit_in_use<", "crates/filament-peerloop/src/l3/mod.rs"),
+    ("fn forward_block(", "crates/filament-peerloop/src/mesh/route.rs"),
+    ("fn unusable_exits<", "crates/filament-peerloop/src/mesh/route.rs"),
+    ("fn exit_unusable_words(", "cli/src/api_types.rs"),
 ];
 
 /// (a site, the call it must make)
@@ -53,6 +59,10 @@ const CALLERS: &[(&str, &str)] = &[
     ("desktop/popover/src/window_model.rs", "exit_choices("),
     ("crates/filament-peerloop/src/l3/mod.rs", "exit_route::exit_plan("),
     ("crates/filament-peerloop/src/l3/mod.rs", "exit_in_use("),
+    ("crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", "forward_block("),
+    ("crates/filament-peerloop/src/recv/dispatch/phases/ctl.rs", "unusable_exits("),
+    ("cli/src/status_cmd.rs", "exit_unusable_words("),
+    ("desktop/popover/src/window_model.rs", "exit_unusable_words("),
     ("crates/filament-peerloop/src/recv/dispatch/phases/ctl.rs", "\"inUse\": exits.in_use"),
 ];
 
