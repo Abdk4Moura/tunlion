@@ -103,6 +103,8 @@ pub mod l2;
 /// Device names: the pure responder and its rules (used by the access store
 /// without the `l3` feature).
 pub mod dns;
+/// Whether device names resolve system-wide here: the one verdict.
+pub mod names_reach;
 #[cfg(feature = "l3")]
 pub mod l3;
 pub mod lan_glue;

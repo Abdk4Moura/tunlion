@@ -3,20 +3,9 @@
 //! and whether the running daemon's registration is in place now (read from
 //! the OS, never assumed). Both arms of every platform branch are here.
 
-/// What decides whether device names resolve system-wide here.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Resolver {
-    /// Linux: systemd-resolved runs. Elsewhere true.
-    pub resolved: bool,
-    /// Linux: the host's lookups go through it with its search list:
-    /// /etc/resolv.conf IS resolved's stub file (a static copy that merely
-    /// lists 127.0.0.53 keeps a stale search list, so bare names never reach
-    /// us), or nsswitch asks resolved. Elsewhere true.
-    pub in_path: bool,
-    /// The OS holds our registration now: the responder on tunlion0 (Linux),
-    /// our NRPT rule (Windows), a resolver at the responder (macOS).
-    pub registered: bool,
-}
+/// What decides whether device names resolve system-wide here: the facts
+/// the one verdict ([`filament_peerloop::names_reach::reach`]) reads.
+pub(crate) type Resolver = filament_peerloop::names_reach::HostResolver;
 
 /// The responder's address as the OS tools print it.
 #[cfg(target_os = "macos")]
@@ -41,19 +30,10 @@ pub(crate) async fn resolver() -> Resolver {
     #[cfg(target_os = "linux")]
     {
         // The resolver's files read on a blocking thread, never this worker.
-        let (resolved, stub, nss) = tokio::task::spawn_blocking(|| {
-            let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
-            let stub_file = std::fs::read_to_string("/run/systemd/resolve/stub-resolv.conf").unwrap_or_default();
-            let stub = !stub_file.is_empty() && std::fs::read_to_string("/etc/resolv.conf").ok().as_deref() == Some(stub_file.as_str());
-            let nss = std::fs::read_to_string("/etc/nsswitch.conf")
-                .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
-                .unwrap_or(false);
-            (resolved, stub, nss)
-        })
-        .await
-        .unwrap_or((false, false, false));
+        let (resolved, in_path) =
+            tokio::task::spawn_blocking(filament_peerloop::names_reach::linux_lookup_path).await.unwrap_or((false, false));
         let registered = filament_peerloop::l3::resolve1::has_dns(filament_peerloop::mesh::IFNAME, filament_peerloop::dns::RESPONDER_V6).await;
-        Resolver { resolved, in_path: stub || nss, registered }
+        Resolver { resolved, in_path, registered }
     }
     #[cfg(windows)]
     {

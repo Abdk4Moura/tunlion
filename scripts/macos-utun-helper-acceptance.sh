@@ -269,10 +269,21 @@ chaos_start() {
     "$BIN" up --dir "$WORK/drop" >>"$CFG/daemon.log" 2>&1 </dev/null &
   CHAOS_DPID=$!
 }
+# Names reach this host's lookups: tunlion's own verdict (`status --json`
+# names.system_wide, the one decision doctor and the daemon also read), never
+# the wording of a log line.
+names_wide_within() { # secs
+  local i
+  for i in $(seq 1 $(( $1 * 2 ))); do
+    [ "$(T status --json 2>/dev/null | json '(d.get("names") or {}).get("system_wide")' 2>/dev/null)" = True ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
 chaos_ready() { # from-line
   wait_log "$CFG/daemon.log" "$1" 'L3 overlay .* on tunlion0' 60 \
     && wait_log "$CFG/daemon.log" "$1" 'L3 route to' 60 \
-    && wait_log "$CFG/daemon.log" "$1" "device names: .*${MESH}.*resolve on this host" 60 \
+    && names_wide_within 60 \
     && wait_log "$CFG/daemon.log" "$1" "names: '${PEER_NAME}' served on this host" 60
 }
 chaos_route_live() { # [max seconds]: one HTTP GET by overlay IP, same validated token
