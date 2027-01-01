@@ -261,12 +261,12 @@ mod tests {
         let mut v = serde_json::to_value(L3Status::ready("kernel")).unwrap();
         assert!(native_notes(&v).is_empty());
         v["access"] = json!({ "v4_withheld": [{
-            "addr": "198.18.3.7", "key": "ab".repeat(32), "device": "evil",
+            "addr": "198.18.3.7", "key": "ab".repeat(32), "device": "laptop",
             "held_by": "cd".repeat(32), "held_by_device": "mac"
         }]});
         let notes = native_notes(&v);
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("evil") && notes[0].contains("198.18.3.7") && notes[0].contains("mac"), "{}", notes[0]);
+        assert!(notes[0].contains("laptop") && notes[0].contains("198.18.3.7") && notes[0].contains("mac"), "{}", notes[0]);
         assert!(!notes[0].contains('\n'));
     }
 

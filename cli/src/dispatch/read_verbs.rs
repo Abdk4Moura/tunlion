@@ -171,11 +171,22 @@ async fn addr_with(device: Option<&str>, warm: Option<&Value>) -> Result<Value> 
     let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.to_string());
     // The effective caps (expiry and revocation folded in).
     let caps = crate::device_access::effective_device_caps(name);
-    let (stored_v6, stored_v4) =
-        crate::device_names::addr_facts(key, crate::device_names::device_record(&crate::device_names::DeviceAddr::new(name)).map(|r| {
+    // Which v4 address the device holds is the daemon's decision, read
+    // from the same ledger and store (`l3::v4_owner`).
+    let held = tokio::task::spawn_blocking(|| {
+        let me = crate::overlay::load_identity().ok().map(|id| id.pubkey());
+        filament_peerloop::l3::v4_held_blocking(&crate::l3::names_cache_path(), me, &crate::l3::access_inputs())
+    })
+    .await
+    .unwrap_or_default();
+    let (stored_v6, stored_v4) = crate::device_names::addr_facts(
+        key,
+        crate::device_names::device_record(&crate::device_names::DeviceAddr::new(name)).map(|r| {
             let facts = filament_peerloop::recv::store::record_facts(&r);
             (facts.v6, facts.v4)
-        }));
+        }),
+        &held,
+    );
     // How it is reached and when it was last seen are what its `devices` row
     // says (the held link's route, the record's last contact), read from that
     // row by key: not a pair secret's hash (a fleet sibling has none) and not

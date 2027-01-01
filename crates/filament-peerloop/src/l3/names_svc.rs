@@ -165,7 +165,7 @@ const KNOWN_MAX: usize = 1024;
 /// always wins: a remembered entry is dropped when a live one holds its v6
 /// or its name (a stale same-name entry would make the live name
 /// ambiguous). A shared v4 address drops nothing: it only loses its `A`
-/// record ([`a_records`]), so a key that grinds another device's v4 address
+/// record ([`a_records`]), so a key that derives another device's v4 address
 /// cannot take that device's name off the zone. A
 /// device that left the mesh, was removed or is cut is never served from
 /// memory. Pure.
@@ -1683,25 +1683,25 @@ mod tests {
     #[test]
     fn a_shared_v4_address_answers_aaaa_only_and_drops_no_name() {
         use super::super::v4_owner::{decide, Claim, Rank};
-        let (victim, grinder, lone) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let (one, two, lone) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let shared = std::net::Ipv4Addr::new(198, 18, 0, 1);
         let alone = std::net::Ipv4Addr::new(198, 18, 0, 2);
         let e = |name: &str, k: &[u8; 32], a| Entry { name: name.into(), v6: filament_overlay::addr_from_pubkey(k), v4: Some(a) };
         let held = decide(&[
-            (shared, Claim { key: victim, rank: Rank::Outside, first: Some(0) }),
-            (shared, Claim { key: grinder, rank: Rank::Outside, first: Some(1) }),
+            (shared, Claim { key: one, rank: Rank::Outside, first: Some(0) }),
+            (shared, Claim { key: two, rank: Rank::Outside, first: Some(1) }),
             (alone, Claim { key: lone, rank: Rank::Outside, first: Some(2) }),
         ]);
-        let out = a_records(vec![e("mac", &victim, shared), e("evil", &grinder, shared), e("pi", &lone, alone)], &held);
-        assert_eq!(out.iter().map(|e| (e.name.as_str(), e.v4)).collect::<Vec<_>>(), vec![("mac", None), ("evil", None), ("pi", Some(alone))]);
+        let out = a_records(vec![e("mac", &one, shared), e("laptop", &two, shared), e("pi", &lone, alone)], &held);
+        assert_eq!(out.iter().map(|e| (e.name.as_str(), e.v4)).collect::<Vec<_>>(), vec![("mac", None), ("laptop", None), ("pi", Some(alone))]);
         // An address a key never claimed here answers no A either.
         assert_eq!(a_records(vec![e("pi", &lone, shared)], &held)[0].v4, None);
-        // The remembered victim is still served beside the live grinder.
+        // The remembered device is still served beside the live one.
         let mut known = BTreeMap::new();
-        known.insert(victim, e("mac", &victim, shared));
-        let members: BTreeSet<[u8; 32]> = [victim].into_iter().collect();
-        let served = merge_known(&[e("evil", &grinder, shared)], &known, &members);
-        assert!(served.iter().any(|x| x.name == "mac"), "the victim's name stays: {served:?}");
+        known.insert(one, e("mac", &one, shared));
+        let members: BTreeSet<[u8; 32]> = [one].into_iter().collect();
+        let served = merge_known(&[e("laptop", &two, shared)], &known, &members);
+        assert!(served.iter().any(|x| x.name == "mac"), "the remembered name stays: {served:?}");
     }
 
     /// The Rust functions agree with proofs/names_model.py on every case it

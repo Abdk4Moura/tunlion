@@ -1011,8 +1011,54 @@ mod tests {
         assert_eq!(r["drops"]["laptop"]["malformed"], 1);
     }
 
+    /// A device admitted here only for a while (a pair with an end) claims
+    /// its v4 address only while that lasts. When the pair ends, a shared
+    /// address is the owner device's alone again (it answers `A`), the
+    /// status line goes, and the ledger forgets the key: a key that is no
+    /// longer admitted neither keeps a claim nor holds a ledger slot.
+    #[test]
+    fn an_ended_admission_stops_claiming_a_v4_address_and_leaves_the_ledger() {
+        use super::super::v4_owner::Ledger;
+        let mut m = Mesh::new();
+        let mut seen = std::collections::HashMap::new();
+        let (dev, guest) = (0u64..)
+            .find_map(|i| {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&i.to_le_bytes());
+                k[31] = 0x77;
+                seen.insert(filament_overlay::addr_v4_from_pubkey(&k), k).map(|j| (j, k))
+            })
+            .unwrap();
+        m.owner(OObject::Enrol { device: dev, until: None, name: None });
+        m.here(OObject::Pair { subject: guest, until: Some(3000), introduced_by: None });
+        let host = |now_utc| HostAccess {
+            self_key: Some(m.me),
+            store: Some(Arc::new(m.store.clone())),
+            local: LocalState { last_heard: 2000, ..Default::default() },
+            now_utc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = std::sync::Mutex::new(Ledger::load_blocking(Some(dir.path().join("v4-held.json"))));
+        ledger.lock().unwrap().saw_blocking(&guest);
+        ledger.lock().unwrap().saw_blocking(&dev);
+        let v4 = filament_overlay::addr_v4_from_pubkey(&dev);
+        let v6 = filament_overlay::addr_from_pubkey(&dev);
+        let held = super::super::held_now_blocking(&ledger, Some(m.me), &host(2900));
+        assert!(held.holds(v4, &dev), "the owner device outranks the guest");
+        assert!(!held.answers_a(v4, v6), "shared while the guest is admitted");
+        assert_eq!(held.withheld().len(), 1);
+        assert!(ledger.lock().unwrap().first(&guest).is_some());
+        let held = super::super::held_now_blocking(&ledger, Some(m.me), &host(3100));
+        assert!(held.answers_a(v4, v6), "the ended guest claims nothing: the owner device answers A");
+        assert!(held.withheld().is_empty(), "no status line for an ended guest");
+        assert_eq!(ledger.lock().unwrap().first(&guest), None, "the ended guest left the ledger");
+        let reread = Ledger::load_blocking(Some(dir.path().join("v4-held.json")));
+        assert_eq!(reread.first(&guest), None, "and the file says so");
+        assert!(reread.first(&dev).is_some());
+    }
+
     /// A link whose key derives a v4 address another key holds cannot send
-    /// from it: a flow it opens from that address is refused as a spoofed
+    /// from it: a flow it opens from that address is refused at the source
     /// source once the holder is known, and counted so.
     #[test]
     fn a_key_sharing_another_devices_v4_cannot_send_as_it() {

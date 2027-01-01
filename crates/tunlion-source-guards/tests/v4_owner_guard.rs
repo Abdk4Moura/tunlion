@@ -9,6 +9,10 @@ const L3: &str = "crates/filament-peerloop/src/l3/mod.rs";
 const OWNER: &str = "crates/filament-peerloop/src/l3/v4_owner.rs";
 const GATE: &str = "crates/filament-peerloop/src/l3/gate.rs";
 const NAMES: &str = "crates/filament-peerloop/src/l3/names_svc.rs";
+const ADDR: &str = "cli/src/device_names.rs";
+/// The one place outside the decider that derives a v4 address: this
+/// device's own, which it always holds.
+const OWN_V4: &str = "crates/tunlion-core/src/vpn.rs";
 
 fn prod(rel: &str) -> String {
     tunlion_source_scan::production(&tunlion_source_scan::workspace_read(rel))
@@ -19,7 +23,7 @@ fn code_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 #[test]
-fn only_decide_picks_a_holder_and_only_held_now_calls_it() {
+fn only_decide_picks_a_holder_and_only_held_from_calls_it() {
     let owner = prod(OWNER);
     let decide = tunlion_source_scan::body_of(&owner, "pub fn decide(", "}");
     assert!(decide.contains("holder(&"), "decide no longer asks holder");
@@ -31,14 +35,24 @@ fn only_decide_picks_a_holder_and_only_held_now_calls_it() {
             if line.contains(concat!("v4_owner::", "decide(")) {
                 assert_eq!(rel, L3, "{rel}:{}: a second caller of v4_owner::decide", n + 1);
             }
-            if line.contains(concat!("addr_v4_from_", "pubkey(")) && rel.starts_with("crates/filament-peerloop/src/l3") {
-                assert_eq!(rel, OWNER, "{rel}:{}: a v4 address derived outside v4_owner; read its holder from Held", n + 1);
+            if line.contains(concat!("addr_v4_from_", "pubkey(")) && rel != OWN_V4 {
+                assert!(
+                    rel == OWNER || !(rel.starts_with("crates/filament-peerloop/src/l3") || rel.starts_with("cli/src") || rel.starts_with("crates/tunlion-core")),
+                    "{rel}:{}: a v4 address derived outside v4_owner; read its holder from Held",
+                    n + 1
+                );
             }
         }
     }
     let l3 = prod(L3);
-    let held_now = tunlion_source_scan::body_of(&l3, "fn held_now(", "}");
-    assert!(held_now.contains(concat!("v4_owner::", "decide(")), "held_now no longer decides");
+    let held_from = tunlion_source_scan::body_of(&l3, "fn held_from(", "}");
+    assert!(held_from.contains(concat!("v4_owner::", "decide(")), "held_from no longer decides");
+    let decides = code_lines(&l3).filter(|l| l.contains(concat!("v4_owner::", "decide("))).count();
+    assert_eq!(decides, 1, "{L3}: v4_owner::decide called outside held_from");
+    // `tunlion addr` shows the v4 address the daemon's decision gives.
+    let addr = prod(ADDR);
+    let facts = tunlion_source_scan::body_of(&addr, "pub(crate) fn addr_facts(", "}");
+    assert!(facts.contains("held.held_by("), "addr_facts no longer asks the holder");
 }
 
 #[test]

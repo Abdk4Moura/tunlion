@@ -1599,17 +1599,20 @@ mod tests {
     }
 }
 
-/// The overlay addresses `addr` shows for a device: derived from its key when
-/// the resolver knows one (an address is the hash of the key, so no pairing
-/// record is needed), else the record's stored ones. When it was last seen and
-/// how it is reached are not here: they are the `devices` row's. Pure.
-pub(crate) fn addr_facts(key: Option<[u8; 32]>, stored: Option<(Option<String>, Option<String>)>) -> (Option<String>, Option<String>) {
+/// The overlay addresses `addr` shows for a device: the v6 derived from its
+/// key when the resolver knows one (an address is the hash of the key, so no
+/// pairing record is needed), else the record's stored one; the v4 only when
+/// the key holds it as the daemon decides (`held`, `l3::v4_owner`), since a v4
+/// address can be shared and then routes to its holder. When it was last seen
+/// and how it is reached are not here: they are the `devices` row's. Pure.
+pub(crate) fn addr_facts(
+    key: Option<[u8; 32]>,
+    stored: Option<(Option<String>, Option<String>)>,
+    held: &filament_peerloop::l3::v4_owner::Held,
+) -> (Option<String>, Option<String>) {
     match key {
-        Some(k) => (
-            Some(filament_overlay::addr_from_pubkey(&k).to_string()),
-            Some(filament_overlay::addr_v4_from_pubkey(&k).to_string()),
-        ),
-        None => stored.unwrap_or((None, None)),
+        Some(k) => (Some(filament_overlay::addr_from_pubkey(&k).to_string()), held.held_by(&k).map(|a| a.to_string())),
+        None => (stored.and_then(|(v6, _)| v6), None),
     }
 }
 
@@ -1703,12 +1706,26 @@ mod addr_tests {
 
     /// `addr` for a device with an owner Enrol and no pairing record used to
     /// say "no device named": the one resolver knows it by key.
+    fn held(claims: &[([u8; 32], u64)]) -> filament_peerloop::l3::v4_owner::Held {
+        use filament_peerloop::l3::v4_owner::{decide, Claim, Rank};
+        let cs: Vec<_> = claims
+            .iter()
+            .map(|(k, n)| (filament_overlay::addr_v4_from_pubkey(k), Claim { key: *k, rank: Rank::Outside, first: Some(*n) }))
+            .collect();
+        decide(&cs)
+    }
+
     #[test]
     fn a_device_known_only_by_key_has_an_address() {
         let key = [9u8; 32];
-        let (v6, v4) = addr_facts(Some(key), None);
+        let (v6, v4) = addr_facts(Some(key), None, &held(&[(key, 0)]));
         assert_eq!(v6.unwrap(), filament_overlay::addr_from_pubkey(&key).to_string());
         assert!(v4.is_some());
+        // A v4 address is shown only for the key that holds it: one nobody
+        // decided, or a stored one from a record, is never printed.
+        assert_eq!(addr_facts(Some(key), None, &held(&[])).1, None);
+        let stored = Some((Some("fdf1::9".to_string()), Some("198.18.0.9".to_string())));
+        assert_eq!(addr_facts(None, stored, &held(&[])), (Some("fdf1::9".to_string()), None));
         // And the name it is asked by resolves to that key: its signed name,
         // or the key name the listing prints.
         let known = vec![Known { name: "dovm".into(), key: Some(key), addr: None, is_self: false }];
@@ -1717,6 +1734,23 @@ mod addr_tests {
         for asked in ["dovm", key_name.as_str()] {
             assert_eq!(key_named(&known, &given, asked), Some(key), "{asked}");
         }
+    }
+
+    /// Two keys that derive one v4 address: `addr` prints it for the key
+    /// that holds it and for no other, as the daemon routes it.
+    #[test]
+    fn addr_shows_a_shared_v4_address_only_for_its_holder() {
+        let mut seen = std::collections::HashMap::new();
+        let (a, b) = (0u64..)
+            .find_map(|i| {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&i.to_le_bytes());
+                seen.insert(filament_overlay::addr_v4_from_pubkey(&k), k).map(|j| (j, k))
+            })
+            .unwrap();
+        let h = held(&[(a, 0), (b, 1)]);
+        assert!(addr_facts(Some(a), None, &h).1.is_some());
+        assert_eq!(addr_facts(Some(b), None, &h).1, None);
     }
 }
 

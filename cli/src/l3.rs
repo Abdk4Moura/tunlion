@@ -104,6 +104,11 @@ pub(crate) fn access_inputs_for(
     HostAccess { self_key, now_utc, ..HostAccess::default() }
 }
 
+/// Where the daemon's name checks persist (and, beside them, the v4 ledger).
+pub(crate) fn names_cache_path() -> std::path::PathBuf {
+    crate::settings::config_dir().join("names-checked.json")
+}
+
 /// The inbound gate's inputs from this host: its verified access store, its
 /// device key and the time. Read every few seconds by the daemon, so a change
 /// applies without a restart.

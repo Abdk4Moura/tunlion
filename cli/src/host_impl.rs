@@ -251,7 +251,7 @@ impl HostServices for CliHost {
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
             access: Arc::new(crate::l3::access_inputs),
-            names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
+            names_cache: Some(crate::l3::names_cache_path()),
             upstream_dns: Vec::new(),
         };
         Box::pin(async move {
