@@ -40,9 +40,11 @@
 //! raising an owner prompt; code running as the account can get around it
 //! (`served_procs::in_served_session` lists how), as it can read the owner
 //! key file. A `tunlion ssh` login reaches the device's own sshd with the
-//! account's own credentials and is not a served session; a tunlion-served
-//! ssh server would record its roots (`served_procs::record_root`) and set
-//! the marker (`served_procs::hand_out_marker`) like exec and shell.
+//! account's own credentials and is not a served session. The built-in ssh
+//! server (`ssh_server`) spawns through the exec and PTY paths, so what it
+//! starts records its root (`served_procs::record_root`) and carries the
+//! marker (`served_procs::hand_out_marker`) like exec and shell
+//! (`ssh_host::tests`).
 
 use std::path::{Path, PathBuf};
 

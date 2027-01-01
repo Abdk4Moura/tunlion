@@ -873,15 +873,10 @@ async fn run_exec(
     early: Vec<u8>,
     early_eof: bool,
 ) {
-    let process = who.served.ssh.exec_process();
-    let drop = login.drop_to();
-    let log = who.served.log.clone();
-    let spawned = crate::sim_rt::run_blocking(move || {
-        crate::shell::exec_server::prepare_exec(process.as_ref(), &argv, &[], None, false, drop.as_deref(), log.as_ref())
-            .map_err(|r| r.err)
-    })
-    .await
-    .unwrap_or_else(|e| Err(e.to_string()));
+    let (ssh, drop, log) = (who.served.ssh.clone(), login.drop_to(), who.served.log.clone());
+    let spawned = crate::sim_rt::run_blocking(move || spawn_command_blocking(ssh.as_ref(), &argv, drop.as_deref(), log.as_ref()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
     let mut child: Box<dyn ExecChild> = match spawned {
         Ok(c) => c,
         Err(why) => {
@@ -951,6 +946,25 @@ async fn run_exec(
     finish(&tx, status.map(|c| c as u32).unwrap_or(255)).await;
 }
 
+/// The one spawn of a command on pipes the server makes (exec requests, a
+/// shell with no terminal, the sftp subsystem): the native exec path, so the
+/// child carries this daemon's served-session marker and its group is a
+/// recorded root that lockdown ends (`served_procs`). Blocking.
+pub fn spawn_command_blocking(ssh: &dyn SshHost, argv: &[String], drop: Option<&str>, log: &dyn LogSink) -> Result<Box<dyn ExecChild>, String> {
+    let process = ssh.exec_process();
+    crate::shell::exec_server::prepare_exec(process.as_ref(), argv, &[], None, false, drop, log).map_err(|r| r.err)
+}
+
+/// The one terminal the server opens (a login shell, or `cmd` when there is
+/// one): the host's PTY spawn, the one `tunlion shell` uses, so the shell
+/// carries the served-session marker and is a recorded root. Reads the
+/// settings (the shell policy): blocking.
+pub fn open_terminal_blocking(ssh: &dyn SshHost, drop: &Option<String>, cmd: &str, (term, cols, rows): (&str, u16, u16)) -> Result<Terminal, String> {
+    let shell = ShellHost::new(&ssh.shell_argv(drop));
+    let argv = if cmd.is_empty() { shell.interactive_args() } else { shell.exec_cmd_args(cmd) };
+    ssh.open_terminal(&argv, cols, rows, term)
+}
+
 /// Copy one of a command's outputs to the channel until it ends.
 fn pump(from: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>, mut to: impl AsyncWrite + Unpin + Send + 'static) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -975,12 +989,7 @@ async fn run_terminal(
 ) {
     let ssh = who.served.ssh.clone();
     let (drop, cmd) = (login.drop_to(), cmd.to_string());
-    let opened = crate::sim_rt::run_blocking(move || {
-        // The terminal's shell policy reads the settings: here, off the workers.
-        let shell = ShellHost::new(&ssh.shell_argv(&drop));
-        let argv = if cmd.is_empty() { shell.interactive_args() } else { shell.exec_cmd_args(&cmd) };
-        ssh.open_terminal(&argv, cols, rows, &term)
-    })
+    let opened = crate::sim_rt::run_blocking(move || open_terminal_blocking(ssh.as_ref(), &drop, &cmd, (&term, cols, rows)))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
     let Terminal { mut output, mut input, mut control } = match opened {

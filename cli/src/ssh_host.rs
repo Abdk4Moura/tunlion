@@ -78,4 +78,105 @@ mod tests {
         let _config = crate::tests::scratch_config_dir("ssh-host-wiring");
         assert!(crate::recv_ports::CliRecv::default().ssh_host().is_some());
     }
+
+    /// Everything the ssh server starts is a served session, as `tunlion
+    /// shell` and exec sessions are: a command on pipes and a terminal each
+    /// carry the marker this daemon hands out (`hand_out_marker`: its pid),
+    /// are a recorded root in this daemon's served record (so an owner
+    /// action run inside one is refused: `in_served_session`), and are in
+    /// what lockdown's sweep ends. Through the same spawns the server makes
+    /// (`spawn_command_blocking`, `open_terminal_blocking`).
+    #[test]
+    fn what_the_ssh_server_starts_carries_the_marker_and_lockdown_ends_it() {
+        use filament_peerloop::served_procs;
+        use filament_peerloop::ssh_server::{open_terminal_blocking, spawn_command_blocking};
+        use std::io::Read;
+        use tokio::io::AsyncReadExt;
+        // Where the process table is read (Linux, macOS): the served-session
+        // rule and lockdown's sweep both read it.
+        if !served_procs::READS_THE_TREE {
+            return;
+        }
+        let _config = crate::tests::scratch_config_dir("ssh-host-served");
+        // Where the daemon records its served roots (main does this at start).
+        served_procs::record_roots_in(crate::consent::served_dir);
+        let recorded = |pid: i32| -> bool {
+            let path = crate::consent::served_dir().join(std::process::id().to_string());
+            let record = std::fs::read_to_string(path).map(|t| served_procs::parse_record(&t)).unwrap_or_default();
+            served_procs::in_served_session(&record, None, pid, Some(&served_procs::process_table()))
+        };
+        let ssh = super::CliSsh { exec: std::sync::Arc::new(crate::exec_recv::CliExecProcess) };
+        let probe = "echo \"served $$ ${TUNLION_REMOTE_SESSION:-none}\"; exec sleep 30";
+        let daemon = std::process::id().to_string();
+        let parse = |text: &str| -> Option<(i32, String)> {
+            let line = text.lines().find_map(|l| l.trim().strip_prefix("served "))?;
+            let (pid, marker) = line.split_once(' ')?;
+            Some((pid.parse().ok()?, marker.trim().to_string()))
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // A command on pipes (exec, a shell with no terminal, sftp).
+        rt.block_on(async {
+            let argv = vec!["/bin/sh".to_string(), "-c".to_string(), probe.to_string()];
+            let mut child = spawn_command_blocking(&ssh, &argv, None, &filament_peerloop::host::NoLog).expect("the command starts");
+            let mut out = child.take_stdout().expect("its stdout");
+            let mut seen = String::new();
+            let mut buf = [0u8; 256];
+            let got = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let n = out.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return None;
+                    }
+                    seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if let Some(p) = parse(&seen) {
+                        return Some(p);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            let swept = served_procs::sweep_targets();
+            let served = got.as_ref().is_some_and(|(pid, _)| recorded(*pid));
+            child.signal_group(filament_peerloop::l2::mux::TreeSignal::Kill);
+            let _ = child.wait().await;
+            let (pid, marker) = got.unwrap_or_else(|| panic!("the command said nothing: {seen:?}"));
+            assert_eq!(marker, daemon, "a command carries this daemon's marker");
+            assert!(served, "the command {pid} is a recorded served session");
+            assert!(swept.contains(&pid), "lockdown ends the command {pid}: {swept:?}");
+        });
+        // A terminal (a login shell, or a command on a pseudoterminal).
+        let mut term = open_terminal_blocking(&ssh, &None, probe, ("xterm", 80, 24)).expect("the terminal opens");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut output = term.output;
+        std::thread::spawn(move || {
+            let mut seen = String::new();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = output.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let _ = tx.send(seen.clone());
+            }
+        });
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let got = loop {
+            if let Some(p) = parse(&seen) {
+                break Some(p);
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(s) => seen = s,
+                Err(_) => break None,
+            }
+        };
+        let swept = served_procs::sweep_targets();
+        let served = got.as_ref().is_some_and(|(pid, _)| recorded(*pid));
+        term.control.end();
+        let (pid, marker) = got.unwrap_or_else(|| panic!("the terminal said nothing: {seen:?}"));
+        assert_eq!(marker, daemon, "a terminal carries this daemon's marker");
+        assert!(served, "the terminal {pid} is a recorded served session");
+        assert!(swept.contains(&pid), "lockdown ends the terminal {pid}: {swept:?}");
+    }
 }
