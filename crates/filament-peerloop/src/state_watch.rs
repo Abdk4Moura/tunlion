@@ -292,6 +292,7 @@ mod poll_tests {
     /// process ever changed it.
     #[test]
     fn a_read_file_is_polled() {
+        enable();
         let f = std::env::temp_dir().join(format!("sw-poll-{}/config", std::process::id()));
         watch(&f);
         assert!(with(|w| w.files.contains(&f)));
