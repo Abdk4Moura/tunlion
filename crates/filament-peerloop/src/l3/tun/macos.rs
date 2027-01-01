@@ -413,6 +413,18 @@ pub(crate) fn route(add: bool, cidr: &str, dev: &str) -> Result<()> {
     Ok(())
 }
 
+/// One `exit` request (`utun_helper` protocol 5) for this daemon's overlay,
+/// from a thread that may block (the blocking pool). The split exit routes
+/// and their pins belong to the helper session that owns the utun, so it
+/// removes them when this daemon stops or dies; a root daemon has no such
+/// owner, so it refuses rather than leave routes that outlive it.
+pub fn exit_request(line: &str) -> Result<()> {
+    if is_root() {
+        bail!("an exit node on macOS goes through the network helper; this daemon runs as root");
+    }
+    utun_helper::client_request(line)
+}
+
 /// Assign an ADDITIONAL (alias) address `cidr` to `dev` (the node's v4 overlay
 /// address alongside the primary v6 ULA). Best-effort second family for the dual-
 /// stack overlay; an already-present alias is treated as success.

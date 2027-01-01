@@ -346,10 +346,25 @@ pub async fn fetch_config(context: &crate::TransportContext, server: &str) -> Re
         }
     }
     let chunk_size = body["chunkSize"].as_u64().unwrap_or(64 * 1024) as usize;
+    record_relays(&ice_servers);
     Ok(ServerConfig {
         ice_servers: context_ice(context, ice_servers),
         chunk_size: chunk_size.min(MAX_DC_PAYLOAD),
     })
+}
+
+/// The TURN servers the signaling server last handed out, as URLs.
+static RELAYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record_relays(ice: &[RTCIceServer]) {
+    let urls: Vec<String> = ice.iter().flat_map(|s| s.urls.iter()).filter(|u| !is_stun_url(u)).cloned().collect();
+    *RELAYS.lock().unwrap_or_else(|e| e.into_inner()) = urls;
+}
+
+/// The TURN server URLs of the last config [`fetch_config`] read (none
+/// before one): what an exit route keeps on the ordinary path.
+pub fn relay_urls() -> Vec<String> {
+    RELAYS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub async fn fetch_auto_room(context: &crate::TransportContext, server: &str) -> Result<String> {

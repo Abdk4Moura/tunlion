@@ -383,10 +383,11 @@ impl RecvLoop<'_> {
                             .collect();
                         o.insert("routes".into(), Value::Array(routes));
                         // The exit node: the routers whose exit route is
-                        // installed, and the one in use (`exit-node`).
+                        // accepted, and the one in use: only while its routes
+                        // are installed (`Exits::in_use`), never the choice.
                         if let Some(m) = l3.as_ref() {
                             let exits = m.exits();
-                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.chosen }));
+                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use }));
                         }
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;
