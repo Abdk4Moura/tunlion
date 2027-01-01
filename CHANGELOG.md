@@ -217,6 +217,11 @@ release build failed and nothing was published under it.
   from the wrong place; code running as your account can get around it, as
   it can read the owner key file. A program started in such a session and
   used later at the device itself (tmux, screen) is not refused.
+- A change queued on the primary device itself, where no unattended
+  unlock reaches its owner key (a Linux primary), is confirmed there: the
+  CLI says to run `tunlion pending confirm`, `--json` carries it as
+  `confirm_here`, and the desktop window offers Approve in a terminal
+  instead of waiting for the primary.
 
 ### Fixes
 - macOS: `tunlion up --install --system` no longer installs a root
@@ -242,6 +247,8 @@ release build failed and nothing was published under it.
   both ends could stay silent.
 - `remove` no longer lists a linked device among those that get the change
   later.
+- A removal plan and `grants restore` read revocations the same way as the
+  access engine does.
 - A refused stranger is backed off instead of redialled on every refusal.
 - Local discovery offers and dials only addresses on shared networks, never
   a docker, veth, VM or overlay address that repeats across hosts.
