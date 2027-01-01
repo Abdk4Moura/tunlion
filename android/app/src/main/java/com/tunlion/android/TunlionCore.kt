@@ -237,7 +237,12 @@ data class CoreDeviceFacts(
     val lastSeen: Long?,
     val deviceKeyShort: String?,
     val deviceKeyFull: String?,
+    /** The device's named services, in the core's words. */
+    val services: List<CoreService> = emptyList(),
 )
+
+/** One named service: open it as http://[name], no port. [said] is the core's words for where it is and who may use it. */
+data class CoreService(val name: String, val said: String, val port: Int, val usable: Boolean)
 
 data class CoreVpnPrefix(val address: String, val prefix: Int)
 data class CoreVpnPlan(

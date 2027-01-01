@@ -87,6 +87,37 @@ internal fun GlancePanel(device: CoreDevice, facts: CoreDeviceFacts?, lastProbe:
     }
 }
 
+/** The address a named service opens at: its name, no port (the device's front door implies it). */
+internal fun serviceUrl(name: String): String = "http://$name/"
+
+/**
+ * The device's named services, as the core lists them: the name, the core's
+ * words for where it is and who may use it, and Open in the browser for one
+ * this phone may use. Nothing here decides; the rows are the core's.
+ */
+@Composable
+internal fun ServicesPanel(services: List<CoreService>, onOpen: (String) -> Unit) {
+    val tl = LocalTl.current
+    if (services.isEmpty()) return
+    Column(Modifier.fillMaxWidth().soft()) {
+        Text("Services", style = TlType.small.copy(fontWeight = FontWeight.Medium), color = tl.sub,
+            modifier = Modifier.padding(start = Sp.s16, top = Sp.s12, end = Sp.s16).semantics { heading() })
+        services.forEachIndexed { i, s ->
+            if (i > 0) Hairline()
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = Sp.s16, vertical = 8.dp)
+                .semantics(mergeDescendants = true) { contentDescription = "${s.name}, ${s.said}" },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s12)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(s.name, style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink)
+                    Text(s.said, style = TlType.small, color = tl.sub)
+                }
+                if (s.usable) TextButton(onClick = { onOpen(serviceUrl(s.name)) },
+                    modifier = Modifier.semantics { contentDescription = "Open ${s.name} in the browser" }) { Text("Open") }
+            }
+        }
+    }
+}
+
 /** Addresses and keys, copyable; folded under one row so the page stays calm. */
 @Composable
 internal fun AddressesPanel(facts: CoreDeviceFacts) {

@@ -259,6 +259,18 @@ for n in "$PEER_NAME.$LABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
   check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
+# Named services: the peer shares its probe port as `probe`. The system
+# resolves the service name (bare, and under its device) to the peer, and
+# http://probe/ with no port reaches the shared port through the peer's
+# front door, byte-exact.
+for n in probe "probe.$PEER_NAME.$LABEL"; do
+  check "names-service-$n" "the system resolves the service name $n to the peer's overlay address" \
+    bash -c "for _ in \$(seq 1 30); do dscacheutil -q host -a name '$n' | tee -a '$EV/names-service.txt' | grep -q 'ipv6_address: $PEER_V6' && exit 0; sleep 2; done; exit 1"
+done
+check names-service-port-implied "http://probe/ reaches the peer's shared port with no port given" \
+  bash -c "[ \"\$(env -u http_proxy -u https_proxy -u all_proxy curl -fsS --max-time 20 http://probe/token.txt | shasum -a 256 | cut -d' ' -f1)\" = \"\$(cat '$INV/token.sha256')\" ]"
+check names-service-unknown "a name the peer does not share is answered in one sentence, never hung" \
+  bash -c "env -u http_proxy -u https_proxy -u all_proxy curl -sS --max-time 20 -g 'http://[$PEER_V6]/' -H 'Host: nothing-here' | tee -a '$EV/names-service.txt' | grep -q 'is not a service this device shares with you'"
 
 # ---- chaos: SIGKILL with a live remote exec child, and a second address owner --
 # wait_log (cli/tests/lib/wait_log.sh) follows the daemon log over a private

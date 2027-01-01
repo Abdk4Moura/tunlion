@@ -205,7 +205,9 @@ curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe 
 mkdir -p "$WORK/www" && cp "$WORK/token.txt" "$WORK/www/token.txt"
 ( cd "$WORK/www" && nohup python3 -m http.server 8766 --bind "$V4" >"$EV/http-v4.log" 2>&1 </dev/null & )
 # The owner is explicit-only by default: share the port, as a person would.
-T expose 8766 --to 127.0.0.1:9766 --peer mine >>"$EV/peer.log" 2>&1 || die "expose 8766"
+# Shared under a name: the Mac opens it as http://probe/, no port (the named
+# services front door on this device's overlay port 80).
+T expose 8766 probe --to 127.0.0.1:9766 --peer mine >>"$EV/peer.log" 2>&1 || die "expose 8766"
 
 # The non-owner: a namespace with NAT to the internet (signaling, STUN), its
 # own kernel L3, joined to the owner's mesh with a single-use group key (no
