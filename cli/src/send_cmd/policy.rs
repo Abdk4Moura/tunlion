@@ -81,41 +81,9 @@ pub(super) fn stall_watch_in_flight(streaming: bool, offer_unanswered: bool, sev
     streaming || (offer_unanswered && severed)
 }
 
-/// Whether the link an offer waits on is half-open: the offer is unanswered,
-/// no person is deciding (a `file-pending` receiver is alive and says so), and
-/// a peer that sends a keepalive has been silent past `DC_PEER_SILENT`.
-/// `keepalive_silence_ms` is `None` for a peer whose silence means nothing (a
-/// browser, or a transport with its own keepalive verdict). Pure.
-pub(super) fn offer_link_half_open(
-    offer_unanswered: bool,
-    receiver_asking: bool,
-    keepalive_silence_ms: Option<u64>,
-) -> bool {
-    offer_unanswered && !receiver_asking && net::peer_silent(keepalive_silence_ms)
-}
-
 #[cfg(test)]
 mod stall_watch_tests {
-    use super::{offer_link_half_open, stall_watch_in_flight};
-    use filament_transport::net::DC_PEER_SILENT;
-
-    /// The chaos replay's half-open link: the receiver's channel died before
-    /// its file-accept reached us, and the send waited out its 60 s answer
-    /// bound on a link that read alive because our own writes still drained.
-    #[test]
-    fn a_silent_receiver_with_an_offer_out_is_half_open() {
-        let silent = Some(DC_PEER_SILENT.as_millis() as u64);
-        let heard = Some(DC_PEER_SILENT.as_millis() as u64 - 1);
-        assert!(offer_link_half_open(true, false, silent));
-        // Heard within the bound: still waiting on a live receiver.
-        assert!(!offer_link_half_open(true, false, heard));
-        // A person is deciding: the receiver said so, it is not gone.
-        assert!(!offer_link_half_open(true, true, silent));
-        // Nothing owed: an idle link's silence is not ours to act on.
-        assert!(!offer_link_half_open(false, false, silent));
-        // A peer that sends no keepalive (a browser) is never judged by it.
-        assert!(!offer_link_half_open(true, false, None));
-    }
+    use super::stall_watch_in_flight;
 
     #[test]
     fn an_unanswered_offer_on_a_dead_channel_is_in_flight() {

@@ -22,6 +22,7 @@
 //! `dg_relay` in its announce: an older peer discards the reserved sid silently,
 //! and a route that black-holes is worse than no route.
 
+use crate::link_manager::liveness::carries;
 use std::collections::HashMap;
 use filament_proto::link_liveness::Liveness;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1472,7 +1473,7 @@ impl L3 {
                         // replaced path, a route, the transport's own tasks).
                         // The registry's clone counts only while current.
                         let held_elsewhere = Arc::strong_count(&t_reader) > 1;
-                        if !pump_keeps_reading(current, link_lost(&pump_verdicts, &pump_pid), t_reader.is_dead(), held_elsewhere) {
+                        if !pump_keeps_reading(current, link_lost(&pump_verdicts, &pump_pid), !carries(&t_reader), held_elsewhere) {
                             break;
                         }
                     }

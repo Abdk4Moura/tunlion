@@ -1,5 +1,6 @@
 //! Link-level control messages: local discovery, path moves, reachability, presence.
 
+use crate::link_manager::liveness::writable;
 use super::*;
 
 impl RecvLoop<'_> {
@@ -167,7 +168,7 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) fn connected_device_peers(&self) -> Vec<(String, [u8; 32])> {
         let mut out = Vec::new();
         for (pid, l) in &self.conn.links {
-            if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+            if !l.transport.as_ref().is_some_and(|t| writable(t)) {
                 continue;
             }
             if let Some(dk) = self.gossip_peer_key(pid) {

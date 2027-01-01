@@ -21,6 +21,7 @@
 //! EOF goes out as one empty frame and then we stop reading stdin but keep
 //! draining both outputs until the close arrives.
 
+use filament_peerloop::link_manager::liveness::carries;
 use crate::identity_lifecycle::respond_to_identity_challenge;
 use crate::l2;
 use crate::platform::TreeSignal;
@@ -577,7 +578,7 @@ async fn exec_once(
                         // The STRICT question, asked here because only this caller wants it: for the exec select,
                         // a peer that can never send again means waiting is pointless, even though the
                         // connection is otherwise usable.
-                        if mux.transport().is_dead() {
+                        if !carries(&mux.transport()) {
                             return Err(crate::identity_flow::link_died_error(&peer, "during exec (the output stream ended and the connection is closed)", ends_at));
                         }
                         // TERMINAL AND NAMED, with no timeout involved: the session's stream ended
@@ -694,7 +695,7 @@ async fn exec_once(
                     // The STRICT question, asked here because only this caller wants it: for the exec select,
                     // a peer that can never send again means waiting is pointless, even though the
                     // connection is otherwise usable.
-                    if mux.transport().is_dead() {
+                    if !carries(&mux.transport()) {
                         return Err(crate::identity_flow::link_died_error(&peer, "during exec (the connection is closed)", ends_at));
                     }
                 }

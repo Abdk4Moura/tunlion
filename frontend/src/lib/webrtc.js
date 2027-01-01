@@ -56,6 +56,7 @@ export { decideAckFallback }
 import { LivenessController } from '../net/resilience/livenessController.js'
 // RESILIENCE layer: the timer-owning in-flight stall controller (state + ladder).
 import { StallController } from '../net/resilience/stallController.js'
+import { keepaliveAnswer } from '../net/resilience/keepalive.js'
 // RESILIENCE layer: the timer-owning delivery-ack fallback (no-ack window + peer-acks memory).
 import { AckFallbackController } from '../net/resilience/ackFallback.js'
 // RESILIENCE layer: the timer-owning relay→direct upgrade prober.
@@ -1101,6 +1102,13 @@ export class PeerLink {
   }
 
   _onControl(msg) {
+    // The device's keepalive: answered here, as it arrives, so the device
+    // hears this page on the channel sessions ride (net/resilience/keepalive.js).
+    const answer = keepaliveAnswer(msg, performance.now(), this._keepaliveAnsweredAt ?? null)
+    if (answer) {
+      this._keepaliveAnsweredAt = performance.now()
+      this._control(answer)
+    }
     if (this.temporary && typeof msg?.type === 'string' && msg.type.startsWith('access-')) {
       this.temporary.onControl(msg)
       return

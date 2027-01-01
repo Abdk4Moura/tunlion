@@ -1,5 +1,6 @@
 //! Signaling-server events: presence, pairing, the roster, relayed signals.
 
+use crate::link_manager::liveness::carries;
 use super::*;
 
 impl RecvLoop<'_> {
@@ -639,7 +640,7 @@ impl RecvLoop<'_> {
                 .links
                 .get(&pid)
                 .and_then(|l| l.transport.as_ref())
-                .map(|t| t.is_dead())
+                .map(|t| !carries(t))
                 .unwrap_or(false);
             if fresh || link_dead {
                 log.say_folded(&format!("known device '{n}' appeared, connecting"));

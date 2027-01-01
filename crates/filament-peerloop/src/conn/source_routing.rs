@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::carries;
 use super::builds::{MAX_BUILD_EVENTS, MAX_BUILD_EVENT_BYTES, MAX_PENDING_BUILDS};
 use super::Conn;
 use crate::sim_rt::SimHashMap;
@@ -65,7 +66,7 @@ impl Conn {
             nonce: nonce.clone(),
             reason: reason.wire().to_string(),
             candidate: true,
-            transport_dead: t.is_dead(),
+            transport_dead: !carries(t),
             age_ms: 0,
         });
         let (ack, signal) = oneshot::channel();
@@ -87,8 +88,12 @@ impl Conn {
     /// through the one notified close. No ack is awaited: a half-open link
     /// is one whose answers do not reach this end. The latch follows the
     /// write, so the refusal is never written on a transport already dead.
-    pub async fn sever_after_notice(&self, pid: &str) {
-        let Some(t) = self.transport_of(pid) else { return };
+    /// The one place a link is severed: the link registry's silent edge
+    /// (`Conn::observe_heartbeats`). Runs on its own task, so the loop that
+    /// decided it never waits on the write; the handle is for a caller that
+    /// does.
+    pub fn sever_after_notice(&self, pid: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let t = self.transport_of(pid)?;
         let nonce = super::refusal_nonce();
         #[cfg(feature = "sim")]
         crate::sim::link_trace::record(crate::sim::LinkEvent::CloseSent {
@@ -98,7 +103,7 @@ impl Conn {
             nonce: nonce.clone(),
             reason: PathRefusal::HalfOpen.wire().to_string(),
             candidate: false,
-            transport_dead: t.is_dead(),
+            transport_dead: !carries(t),
             age_ms: self.links.get(pid).and_then(|l| l.established_at).map_or(0, |t| t.elapsed().as_millis() as u64),
         });
         let notified = super::NotifiedClose {
@@ -110,8 +115,11 @@ impl Conn {
             closing: Vec::new(),
             peer: None,
         };
-        notified.run(self.log.clone()).await;
-        t.sever();
+        let log = self.log.clone();
+        Some(tokio::spawn(async move {
+            notified.run(log).await;
+            t.sever();
+        }))
     }
 }
 
@@ -243,7 +251,7 @@ pub async fn deliver_refusal(
                 watch.stream = None;
                 // The reader ended. With the transport dead too, nothing can
                 // answer on any path any more: stop now, not at the deadline.
-                if t.is_dead() {
+                if !carries(t) {
                     return RefusalOutcome::Unconfirmed;
                 }
             }

@@ -149,24 +149,26 @@ pub fn is_held(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v.get("held").is_some())
 }
 
-/// How long a client waits for the daemon's answer once the daemon said it
-/// holds the request for a link in flight (`held`, [`read_past_held`]). The
-/// daemon's own bound is the in-flight link's, at most its proof window
-/// (20 s, `filament_peerloop::conn::PROOF_IN_FLIGHT`); this ceiling is that
-/// plus a margin, so a daemon that never answers cannot hang a verb.
-pub const HELD_ANSWER_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long past the deadline a held answer states (`answer_within_ms`) a
+/// client still waits: the daemon's own bound on one pass of its loop
+/// (`filament_transport::heartbeat::LOOP_ANSWER_BOUND_MS`, checked equal in
+/// peerloop's tests). The daemon answers a held request on the first pass
+/// after its deadline; a daemon that made no pass within this is wedged by
+/// its own rule, and the verb says so instead of waiting on it.
+pub const HELD_ANSWER_SLACK: std::time::Duration = std::time::Duration::from_millis(4_000);
 
-/// What a verb says when the daemon held its request and no answer came
-/// within [`HELD_ANSWER_CEILING`].
+/// What a verb says when the daemon held its request and gave no answer by
+/// the deadline it stated.
 pub const HELD_NO_ANSWER: &str =
-    "the daemon waited for its link to that device and no link came up within 30 s";
+    "the daemon held the request for a link to that device and gave no answer by the time it said it would";
 
 /// How reading past `held` lines ended without an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldEnd {
     /// The socket closed or carried something unreadable.
     Closed,
-    /// No answer within [`HELD_ANSWER_CEILING`] ([`HELD_NO_ANSWER`]).
+    /// No answer by the stated deadline and [`HELD_ANSWER_SLACK`]
+    /// ([`HELD_NO_ANSWER`]).
     NoAnswer,
 }
 
@@ -213,22 +215,34 @@ mod imp {
 
     /// The daemon's answer, reading past any `held` lines (the daemon waits on
     /// a link in flight): `line` is the first line read. THE one wait on a
-    /// held request, bounded by [`crate::HELD_ANSWER_CEILING`] from the first
-    /// `held`, for every warm verb.
+    /// held request, for every warm verb. It waits on the deadline the
+    /// daemon stated in the held line (`answer_within_ms`) plus
+    /// [`crate::HELD_ANSWER_SLACK`], never a clock of its own; a hold on the
+    /// peer's own link build states none, and the build's end answers it.
     pub async fn read_past_held<R: tokio::io::AsyncRead + Unpin>(
         s: &mut R,
         mut line: String,
         max: usize,
     ) -> std::result::Result<String, crate::HeldEnd> {
-        let until = tokio::time::Instant::now() + crate::HELD_ANSWER_CEILING;
         while crate::is_held(&line) {
-            line = match tokio::time::timeout_at(until, read_line(s, max)).await {
-                Ok(Ok(next)) => next,
-                Ok(Err(_)) => return Err(crate::HeldEnd::Closed),
-                Err(_) => return Err(crate::HeldEnd::NoAnswer),
+            let next = read_line(s, max);
+            line = match held_answer_within(&line) {
+                Some(within) => {
+                    let until = tokio::time::Instant::now() + within + crate::HELD_ANSWER_SLACK;
+                    match tokio::time::timeout_at(until, next).await {
+                        Ok(read) => read.map_err(|_| crate::HeldEnd::Closed)?,
+                        Err(_) => return Err(crate::HeldEnd::NoAnswer),
+                    }
+                }
+                None => next.await.map_err(|_| crate::HeldEnd::Closed)?,
             };
         }
         Ok(line)
+    }
+
+    /// The deadline a `held` line states, from when it was read. Pure.
+    fn held_answer_within(line: &str) -> Option<std::time::Duration> {
+        serde_json::from_str::<Value>(line).ok()?["answer_within_ms"].as_u64().map(std::time::Duration::from_millis)
     }
 
     /// The daemon's "no" for a request it held and never answered
@@ -1090,21 +1104,26 @@ mod imp {
 mod tests {
     use super::*;
 
-    /// A daemon that said `held` and then never answers cannot hang a verb:
-    /// the wait past `held` ends at the ceiling with the plain sentence, and
-    /// an answer that does come is read. Time is paused, so the 30 s pass at
-    /// once.
+    /// A held line states its answer's deadline, and the client waits on that
+    /// plus the daemon's loop slack, not on a clock of its own: a daemon that
+    /// stated 20 s and never answers ends the wait then, with the plain
+    /// sentence; an answer that does come is read; a closed socket is said.
+    /// Time is paused, so the seconds pass at once.
     #[tokio::test(start_paused = true)]
-    async fn a_held_request_with_no_answer_ends_at_the_ceiling() {
+    async fn a_held_request_waits_on_the_deadline_the_daemon_stated() {
         use tokio::io::AsyncWriteExt;
         let (mut daemon, mut client) = tokio::io::duplex(1024);
         let started = tokio::time::Instant::now();
-        let got = read_past_held(&mut client, r#"{"held":"its link is in flight"}"#.to_string(), 4096).await;
+        let got = read_past_held(&mut client, r#"{"held":"its link is in flight","answer_within_ms":20000}"#.to_string(), 4096).await;
         assert_eq!(got, Err(HeldEnd::NoAnswer));
-        assert!(started.elapsed() >= HELD_ANSWER_CEILING, "waited the ceiling, not less");
-        assert!(HELD_NO_ANSWER.contains("30 s") && HELD_ANSWER_CEILING == std::time::Duration::from_secs(30));
-        daemon.write_all(b"{\"held\":\"again\"}\n{\"ok\":true}\n").await.unwrap();
-        let got = read_past_held(&mut client, r#"{"held":"x"}"#.to_string(), 4096).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_secs(20) + HELD_ANSWER_SLACK && waited < std::time::Duration::from_secs(25),
+            "waited the stated deadline and the slack, no more: {waited:?}"
+        );
+        assert!(!HELD_NO_ANSWER.chars().any(|c| c.is_ascii_digit()), "the sentence names no number of its own");
+        daemon.write_all(b"{\"held\":\"again\",\"answer_within_ms\":5}\n{\"ok\":true}\n").await.unwrap();
+        let got = read_past_held(&mut client, r#"{"held":"x","answer_within_ms":1000}"#.to_string(), 4096).await;
         assert_eq!(got.as_deref(), Ok(r#"{"ok":true}"#), "the answer after held lines is read");
         drop(daemon);
         assert_eq!(read_past_held(&mut client, r#"{"held":"x"}"#.to_string(), 4096).await, Err(HeldEnd::Closed));

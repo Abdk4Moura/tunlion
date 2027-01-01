@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::carries;
 use super::builds::{MAX_BUILD_SIGNALS, MAX_BUILD_SIGNAL_BYTES};
 use super::{
     Conn, DROP_CLOSE_GRACE, DirectIntent, DropReason, LanBinding, Link, MAX_LINKS, Presence,
@@ -1774,7 +1775,7 @@ impl Conn {
                 let peer_live = l.peer.as_ref().map(|p| p.is_live()).unwrap_or(false);
                 link_dead_for(
                     peer_live,
-                    l.transport.as_ref().map(|t| t.is_dead()).unwrap_or(true),
+                    l.transport.as_ref().map(|t| !carries(t)).unwrap_or(true),
                 )
             })
             .unwrap_or(false);
@@ -2388,7 +2389,7 @@ impl Conn {
             let joinable = self.upgrade_eligible()
                 && self.links.get(pid).is_some_and(|l| {
                     !l.direct
-                        && l.transport.as_ref().is_some_and(|t| !t.is_dead())
+                        && l.transport.as_ref().is_some_and(|t| carries(t))
                         && ((pairing.is_some() && l.verified_name.is_some()) || fleet_dial.is_some())
                 });
             if !joinable {
@@ -2578,7 +2579,7 @@ impl Conn {
                 && existing
                     .transport
                     .as_ref()
-                    .is_some_and(|live| !live.is_dead())
+                    .is_some_and(|live| carries(live))
         });
         let supersedes_live_primary = live_different_attempt_primary
             && self.links.get(pid).is_some_and(|existing| {

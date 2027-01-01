@@ -27,6 +27,7 @@ mod pty_session;
 mod ssh;
 mod terminal;
 
+use filament_peerloop::link_manager::liveness::{carries, writable};
 use crate::net::{self, Ev, Peer, Transport};
 use anyhow::{Result, anyhow, bail};
 #[cfg(feature = "forward-server")]
@@ -362,7 +363,7 @@ async fn verify_fleet_identity_inner(
     t.send_control(&hello).await?;
     let source = t.source_id();
     loop {
-        if t.is_dead() {
+        if !carries(t) {
             bail!("link closed before '{expected}' presented a certificate");
         }
         let ev = match rx.recv().await {
@@ -1756,7 +1757,7 @@ async fn pump_initiator(mut rx: mpsc::UnboundedReceiver<Ev>, mux: Arc<Mux>) {
                 // report state through the same event channel. A losing
                 // candidate's state is not evidence that this mux's selected
                 // transport died. Only its own liveness can retire the mux.
-                if !mux.transport().is_alive() {
+                if !writable(&mux.transport()) {
                     crate::ui::debug(&format!(
                         "tunlion: tunnel {s} for {pid}, closing streams"
                     ));

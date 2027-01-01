@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::{carries, writable};
 use super::direct::DirectReadyCheck;
 use super::{Conn, DirectAdoption, DirectAuth, DropReason, Link, MAX_ATTEMPTS, PendingSource, Presence};
 use crate::host::Tone;
@@ -403,18 +404,8 @@ impl Conn {
     /// Build the detector's transport observation without treating presence or
     /// an idle sentinel as proof of liveness. A dead transport is excluded from
     /// the activity sample.
-    /// Whether a transport can never carry another byte: latched dead, or
-    /// reporting itself not alive. A WebRTC data channel answers both the same
-    /// way (its `is_dead` is the latch `is_alive` reads). Both are still asked
-    /// because a direct QUIC link disagrees for a moment: quinn has closed the
-    /// connection (`is_alive() == false`) before the reader latched `dead`, and
-    /// a link in that window is just as gone.
-    pub fn transport_severed(t: &dyn Transport) -> bool {
-        t.is_dead() || !t.is_alive()
-    }
-
     pub fn stall_observation(transport: Option<&dyn Transport>) -> (bool, bool, u64) {
-        match transport.filter(|t| t.is_alive()) {
+        match transport.filter(|t| writable(t)) {
             None => (false, false, u64::MAX),
             Some(t) => match t.idle_ms_tracked() {
                 Some(idle) => (true, true, idle),
@@ -458,7 +449,7 @@ impl Conn {
         // A severed transport: the link had a transport and lost it. The send loop already routes a dead
         // transport to the ladder (`transport_dead || link_alive`); without
         // this the classifier read it as an establishment and never got there.
-        let transport_dead = dead_is_stall && transport.is_some_and(|t| Self::transport_severed(t.as_ref()));
+        let transport_dead = dead_is_stall && transport.is_some_and(|t| !carries(t));
         // The stall clock starts when THIS transfer did. A link's idle time
         // counts from when it opened (or last moved bytes), so a link that sat
         // idle before a transfer was offered on it read as stalled the moment
@@ -611,7 +602,7 @@ impl Conn {
         // the first ladder tick, collapsing a wasted stall cycle.
         let dead_on_entry = self
             .transport_of(pid)
-            .is_some_and(|t| Self::transport_severed(t.as_ref()));
+            .is_some_and(|t| !carries(&t));
         let st = self.resil.stall_repairs.entry(pid.to_string()).or_default();
         st.pending = true;
         if dead_on_entry && st.attempts == 0 {
@@ -756,7 +747,7 @@ impl Conn {
         // a channel that already latched dead (a write or flush the association
         // never acknowledged). That transport stays dead whatever ICE does, so
         // a dead WebRTC link is rebuilt the way a wedged direct one is.
-        let dead = l.transport.as_ref().is_some_and(|t| Self::transport_severed(t.as_ref()));
+        let dead = l.transport.as_ref().is_some_and(|t| !carries(t));
         if l.direct || dead {
             // Fresh QUIC dial of the known device. Pull the (name,secret) the
             // link was born with so the re-dial re-authenticates to the SAME pair
@@ -1401,7 +1392,7 @@ impl Conn {
                 ));
                 self.log.debug(&format!(
                     "tunlion: UPGRADE-DISCARD peer={pid} beat_ok={beat_ok} idle_ms={idle} dead={}",
-                    standby.is_dead()
+                    !carries(&standby)
                 ));
                 self.take_direct_pending(pid);
                 self.mark_probe_failed(pid);
@@ -1467,11 +1458,11 @@ async fn release_retiring_when_quiet(
 ) {
     if let Some(t) = retiring.transport.clone() {
         let until = Instant::now() + Self::RELEASE_BOUND;
-        while Instant::now() < until && !t.is_dead() && Self::retiring_path_ridden(pid, &t).await {
+        while Instant::now() < until && carries(&t) && Self::retiring_path_ridden(pid, &t).await {
             // allowance: time (a poll of session state; RELEASE_BOUND is the stated bound)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if !t.is_dead() {
+        if carries(&t) {
             let done = crate::handoff::message(crate::handoff::PATH_DONE);
             let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&done)).await;
         }
@@ -1480,7 +1471,7 @@ async fn release_retiring_when_quiet(
             peer_done.load(std::sync::atomic::Ordering::Relaxed)
                 && done_acked.load(std::sync::atomic::Ordering::Relaxed)
         };
-        while Instant::now() < until && !t.is_dead() && !both() {
+        while Instant::now() < until && carries(&t) && !both() {
             // allowance: time (a poll of the peer's word; RELEASE_BOUND is the stated bound)
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1909,7 +1900,7 @@ pub(super) fn retire_replaced_path(
         let direct_t = link.transport.clone();
         let direct_dead = direct_t
             .as_ref()
-            .is_none_or(|t| t.is_dead() || !t.is_alive());
+            .is_none_or(|t| !carries(t));
         let verdict_down = matches!(
             self.link_liveness(pid),
             crate::link_manager::liveness::Liveness::Down

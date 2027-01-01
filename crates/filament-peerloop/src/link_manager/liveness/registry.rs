@@ -112,10 +112,10 @@ impl Registry {
             entry.carrying_since = Some(now_ms);
         }
         let carrying_since = *entry.carrying_since.get_or_insert(now_ms);
-        if !entry.silent && !transport.is_dead() && session_channel_silent(transport, now_ms, carrying_since) {
+        if !entry.silent && carries(transport) && session_channel_silent(transport, now_ms, carrying_since) {
             entry.silent = true;
         }
-        if transport.is_dead() || !transport.is_alive() || entry.silent {
+        if !carries(transport) || entry.silent {
             entry.state.transport_closed();
             // The transport ending is this generation's retire edge, at once
             // and once: nothing can cross the link again, so the redial
@@ -221,6 +221,65 @@ impl Registry {
             .map_or(Liveness::Proving, |entry| {
                 entry.state.verdict_at(entry.effective_now())
             })
+    }
+}
+
+/// Can `transport` carry bytes both ways now, as the transport itself reads
+/// it: THE one reading of a transport's own flags (`is_alive`, `is_dead`).
+/// Every other reader asks here, or asks the link's verdict
+/// (`Conn::link_liveness`) where it holds a link
+/// (`crates/tunlion-source-guards/tests/liveness_owner_guard.rs`). A
+/// transport the registry gave up while it still read carrying (its session
+/// channel silent) is severed at that edge (`Conn::observe_heartbeats`), so
+/// this and the verdict agree on it.
+pub fn carries(transport: &(impl TransportRef + ?Sized)) -> bool {
+    let t = transport.transport_ref();
+    t.is_alive() && !t.is_dead()
+}
+
+/// Can writes still leave through `transport`: it carries, or it is a direct
+/// link whose peer ended only its send half (`DirectTransport::is_alive`, a
+/// half-closed primary whose write half works). For the callers that keep
+/// using such a link for what they send; every other question is
+/// [`carries`].
+pub fn writable(transport: &(impl TransportRef + ?Sized)) -> bool {
+    transport.transport_ref().is_alive()
+}
+
+/// How a transport that no longer carries ended, in the words the verdict
+/// line says it with; None while it carries.
+pub fn ended_how(transport: &(impl TransportRef + ?Sized)) -> Option<&'static str> {
+    let t = transport.transport_ref();
+    if t.is_dead() {
+        Some("transport dead")
+    } else if !t.is_alive() {
+        Some("transport closed")
+    } else {
+        None
+    }
+}
+
+/// A transport, however a caller holds it (`&dyn Transport`, an `Arc` of
+/// one, a concrete transport): what [`carries`] and [`writable`] read.
+pub trait TransportRef {
+    fn transport_ref(&self) -> &dyn Transport;
+}
+
+impl<'a> TransportRef for dyn Transport + 'a {
+    fn transport_ref(&self) -> &dyn Transport {
+        self
+    }
+}
+
+impl<T: TransportRef + ?Sized> TransportRef for std::sync::Arc<T> {
+    fn transport_ref(&self) -> &dyn Transport {
+        (**self).transport_ref()
+    }
+}
+
+impl<T: TransportRef + ?Sized> TransportRef for &T {
+    fn transport_ref(&self) -> &dyn Transport {
+        (**self).transport_ref()
     }
 }
 

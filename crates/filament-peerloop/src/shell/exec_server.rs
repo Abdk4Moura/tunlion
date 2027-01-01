@@ -27,6 +27,7 @@
 //! adapter: the library never reads a settings path, an environment variable,
 //! a process id or a clock for those facts.
 
+use crate::link_manager::liveness::carries;
 use crate::conn::Conn;
 use crate::host::{HostServices, LogSink};
 use crate::l2;
@@ -652,7 +653,7 @@ pub async fn serve_exec(
             },
             _ = liveness.tick() => {
                 let silent = heartbeat_deadline.is_some_and(|d| last_heard.elapsed() >= d);
-                let link_gone = t.is_dead() || !t.is_alive();
+                let link_gone = !carries(&t);
                 if silent || link_gone {
                     let why = if link_gone {
                         "the link to the initiator died"

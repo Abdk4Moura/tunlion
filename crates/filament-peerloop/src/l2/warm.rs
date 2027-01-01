@@ -6,6 +6,7 @@
 //! port/session and a duration in, a verdict out. The daemon handlers that
 //! decide what to do with the verdict live in [`crate::daemon_ctl`].
 
+use crate::link_manager::liveness::writable;
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::sync::Arc;
@@ -415,7 +416,7 @@ pub async fn open_pty_stream_verified(
             let _ = mux.take_open_ack(sid).await;
             if let Some(reason) = mux.take_close_err(sid).await {
                 pty_refused(mux, sid, reason).await
-            } else if !mux.transport().is_alive() {
+            } else if !writable(&mux.transport()) {
                 WarmPtyVerdict::LinkDead
             } else {
                 WarmPtyVerdict::Silent

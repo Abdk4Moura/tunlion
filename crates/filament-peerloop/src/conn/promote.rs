@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::carries;
 use super::direct::DirectReadyCheck;
 use super::{
     Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason,
@@ -227,7 +228,7 @@ impl Conn {
             .links
             .get(pid)
             .and_then(|l| l.transport.as_ref())
-            .is_some_and(|tr| !tr.is_dead());
+            .is_some_and(|tr| carries(tr));
         if !serving || !self.promote.entries.contains_key(pid) {
             self.promote_adopt_now(pid, t, route);
             return;
@@ -617,7 +618,7 @@ impl Conn {
                 .links
                 .get(&pid)
                 .and_then(|l| l.transport.as_ref())
-                .is_some_and(|t| !t.is_dead());
+                .is_some_and(|t| carries(t));
             let Some(st) = self.promote.entries.get(&pid) else {
                 continue;
             };

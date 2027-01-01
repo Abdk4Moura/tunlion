@@ -100,8 +100,9 @@ pub const DC_ACK_CEILING: std::time::Duration = std::time::Duration::from_secs(6
 
 /// Whether a write or flush that has seen no acknowledgement for `no_ack`
 /// must declare the channel dead. `silence_ms` is how long the peer has been
-/// silent when it is known to send the keepalive (`keepalive_silence_ms`),
-/// None when its silence says nothing (a browser end).
+/// silent on the channel (`keepalive_silence_ms`; every data-channel peer
+/// speaks on it every keepalive period), None for a transport that does not
+/// track it.
 ///
 /// Progress, never throughput, as before: an acknowledged byte restarts
 /// `no_ack`. What changed is the evidence for "the peer is gone": past
@@ -141,8 +142,8 @@ pub const DC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(2
 const DC_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a peer last heard `heard_ms` ago has gone silent past
-/// `DC_PEER_SILENT`. `None` (a transport whose peer sends no keepalive, so its
-/// silence says nothing) is never silent. Pure.
+/// `DC_PEER_SILENT`. `None` (a transport that tracks no silence: direct QUIC,
+/// whose own keepalive ends the connection) is never silent. Pure.
 pub fn peer_silent(keepalive_silence_ms: Option<u64>) -> bool {
     keepalive_silence_ms.is_some_and(|ms| ms >= DC_PEER_SILENT.as_millis() as u64)
 }
@@ -159,10 +160,6 @@ fn heard_counts(closed: &std::sync::atomic::AtomicBool) -> bool {
     !closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether a decoded control is the peer's periodic keepalive. Pure.
-fn is_keepalive(v: &Value) -> bool {
-    v["type"] == "ping" && v["reason"] == "keepalive"
-}
 /// The label `Peer::route` gives a path through a TURN relay. Callers that
 /// must react to a relayed path (the relay-honesty banner) compare against
 /// THIS, not a literal of their own: the CLI compared against "relayed" while
@@ -1115,10 +1112,6 @@ pub struct DataChannelTransport {
     first_data: Arc<std::sync::atomic::AtomicBool>,
     /// When the peer last delivered a data frame (`data_received_at_ms`), 0 never.
     data_heard: Arc<std::sync::atomic::AtomicU64>,
-    // Whether the peer sends the 5 s keepalive, so its silence past
-    // `DC_PEER_SILENT` while it owes us an answer means the link is half-open
-    // (`Transport::keepalive_silence_ms`).
-    peer_keepalives: Arc<std::sync::atomic::AtomicBool>,
     // The `polite` role for this link (opposite on the two ends). Selects which
     // half of the L2 sid space this end allocates from, so the two ends never
     // collide (Transport::sid_answerer).
@@ -1146,13 +1139,11 @@ impl DataChannelTransport {
         self.dead.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The peer's keepalive silence for the ack-stall verdict: None when the
-    /// peer sends no keepalive. Read before the channel is latched, so it is
-    /// never the `u64::MAX` a dead channel reports.
+    /// The peer's silence on this channel for the ack-stall verdict. Read
+    /// before the channel is latched, so it is never the `u64::MAX` a dead
+    /// channel reports.
     fn keepalive_silence_ms_live(&self) -> Option<u64> {
-        self.peer_keepalives
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| now_ms().saturating_sub(self.last_heard.load(std::sync::atomic::Ordering::Relaxed)))
+        Some(now_ms().saturating_sub(self.last_heard.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Mark the channel dead and wake every sender parked on it.
@@ -1454,10 +1445,12 @@ impl Transport for DataChannelTransport {
         DataChannelTransport::is_dead(self)
     }
 
+    /// Every peer on a data channel speaks on it at least every keepalive
+    /// period ([`DC_KEEPALIVE`]): a CLI end sends its own keepalive, a browser
+    /// answers ours (frontend `PeerLink._onControl`). So the channel's silence
+    /// always counts, and a peer whose session channel delivers nothing is not
+    /// kept Up by its heartbeat lane alone.
     fn keepalive_silence_ms(&self) -> Option<u64> {
-        if !self.peer_keepalives.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
         self.heard_ms()
     }
 
@@ -2120,7 +2113,7 @@ impl Peer {
         if !polite {
             let dc = pc.create_data_channel("filament", None).await?;
             wire_channel(
-                peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone(),
+                peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source,
                 Arc::downgrade(&pc), kex.clone(), Some(ops.clone()),
             )
             .await;
@@ -2147,7 +2140,6 @@ impl Peer {
             let tx = tx.clone();
             let closed = closed.clone();
             let pid = peer_id.clone();
-            let state = state.clone();
             let weak_pc = Arc::downgrade(&pc);
             let kex = kex.clone();
             let ops = ops.clone();
@@ -2155,7 +2147,6 @@ impl Peer {
                 let tx = tx.clone();
                 let closed = closed.clone();
                 let pid = pid.clone();
-                let state = state.clone();
                 let weak_pc = weak_pc.clone();
                 let kex = kex.clone();
                 let ops = ops.clone();
@@ -2169,7 +2160,7 @@ impl Peer {
                         }
                         return;
                     }
-                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex, Some(ops)).await;
+                    wire_channel(pid, dc, tx, closed, polite, source, weak_pc, kex, Some(ops)).await;
                 })
             }));
         }
@@ -3367,7 +3358,6 @@ async fn wire_channel(
     closed: Arc<std::sync::atomic::AtomicBool>,
     polite: bool,
     source: SourceId,
-    signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
     ops: Option<mpsc::UnboundedSender<PcOp>>,
@@ -3386,7 +3376,6 @@ async fn wire_channel(
         let dc2 = dc2.clone();
         let tx = tx.clone();
         let closed = closed.clone();
-        let signal = signal.clone();
         let pc = pc.clone();
         let kex_state = kex_state.clone();
         let peer_id = peer_id.clone();
@@ -3401,7 +3390,7 @@ async fn wire_channel(
             };
             // The link carries nothing but the key exchange until it is keyed,
             // and no ChannelReady exists before then, so no caller can write.
-            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state, ops));
+            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, pc, kex_state, ops));
         })
     }));
 }
@@ -3416,7 +3405,6 @@ async fn open_keyed(
     closed: Arc<std::sync::atomic::AtomicBool>,
     polite: bool,
     source: SourceId,
-    signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
     ops: Option<mpsc::UnboundedSender<PcOp>>,
@@ -3472,15 +3460,6 @@ async fn open_keyed(
             let last_heard = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
             let first_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let data_heard = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            // Whether this peer sends the keepalive, so its silence means
-            // something (see `DC_PEER_SILENT`). Known at open when its
-            // description carried a `pc` tag: every CLI end tags and
-            // keepalives, a browser does neither. A keepalive that arrives
-            // also sets it. Knowing it up front matters: a channel whose
-            // reverse direction never worked hears NOTHING, and that is the
-            // half-open link this exists for.
-            let peer_cli = signal.lock().await.remote_pc.is_some();
-            let keepalives_heard = Arc::new(std::sync::atomic::AtomicBool::new(peer_cli));
             // L3-over-relay queues, created BEFORE the read loop so the reader
             // owns the inbound sender and the transport owns the receiver.
             let (l3_in_tx, l3_in_rx) = tokio::sync::mpsc::channel::<Bytes>(L3_QUEUE);
@@ -3514,7 +3493,6 @@ async fn open_keyed(
                 let last_heard = last_heard.clone();
                 let first_data = first_data.clone();
                 let data_heard = data_heard.clone();
-                let keepalives_heard = keepalives_heard.clone();
                 let peer_id = peer_id.clone();
                 let kex_state = kex_state.clone();
                 let heartbeat = heartbeat.clone();
@@ -3595,9 +3573,6 @@ async fn open_keyed(
                                                 }
                                             }
                                             continue;
-                                        }
-                                        if is_keepalive(&v) {
-                                            keepalives_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         let _ = tx.send(Ev::Sourced {
                                             pid: peer_id.clone(),
@@ -3740,7 +3715,7 @@ async fn open_keyed(
                         binding: link_binding,
                         heartbeat: Some(heartbeat),
                         raw, source, drained, dead, last_activity, last_heard, first_data, data_heard,
-                        peer_keepalives: keepalives_heard, pc: pc.clone(), answerer: polite,
+                        pc: pc.clone(), answerer: polite,
                         write_gate,
                         l3_in: tokio::sync::Mutex::new(l3_in_rx),
                         l3_out: l3_out_tx,

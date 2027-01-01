@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::{carries, writable};
 use super::Conn;
 use crate::host::Tone;
 use crate::link_manager::liveness::Liveness;
@@ -225,7 +226,7 @@ impl Conn {
                         // deferral whatever its flow/dead flags say, until
                         // gathering ends (then dead/idle discharges apply).
                         !t.is_gathering()
-                            && (t.is_dead()
+                            && (!carries(&t)
                                 || self.link_liveness(sid) == Liveness::Down
                                 || !self.link_flowing(sid))
                     })
@@ -336,7 +337,7 @@ impl Conn {
         // `is_alive()` that says whether the shell can still be served. Without
         // this, a closed-but-not-yet-dead QUIC link would sit out the 30 s grace.
         if self.links.get(pid).is_some_and(|l| {
-            l.direct && l.transport.as_ref().is_some_and(|t| !t.is_alive())
+            l.direct && l.transport.as_ref().is_some_and(|t| !writable(t))
         }) {
             self.digest.digest_deferred.remove(pid);
             return true;
@@ -347,7 +348,7 @@ impl Conn {
         // heartbeat lanes). Retirement waits for the transport itself to
         // report closed, handled above.
         if self.links.get(pid).is_some_and(|l| {
-            l.direct && l.transport.as_ref().is_some_and(|t| t.is_alive())
+            l.direct && l.transport.as_ref().is_some_and(|t| writable(t))
         }) {
             self.digest.digest_deferred.insert(pid.to_string(), now);
             return false;

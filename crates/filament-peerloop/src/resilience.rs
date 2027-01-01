@@ -126,7 +126,7 @@ pub struct LiveObs {
     pub in_flight: bool,
     /// A transport (data channel / QUIC) exists for this link.
     pub transport_up: bool,
-    /// The link HAD a transport and it is severed (`Conn::transport_severed`: latched dead or not alive). Not the same as `!transport_up`: no transport yet is
+    /// The link HAD a transport and it is severed (`link_manager::liveness::carries` is false). Not the same as `!transport_up`: no transport yet is
     /// an establishment, a dead one is a link that will never move another
     /// byte and that nothing but this watchdog repairs while its peer
     /// connection still reads connected.

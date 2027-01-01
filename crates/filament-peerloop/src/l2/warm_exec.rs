@@ -29,6 +29,7 @@
 //! PLATFORM: Unix control socket only. Windows has no control socket yet; the
 //! CLI's warm client returns `NoPath` there and every exec uses the cold path.
 
+use crate::link_manager::liveness::carries;
 use crate::conn::{warm_link_for, Conn};
 use crate::control;
 use crate::exec_frame::{
@@ -493,7 +494,7 @@ async fn run_warm_exec(
                 None => err_open = false,
             },
             _ = ticker.tick() => {
-                if let Some(end) = link_ended_for_exec(&board, &pid, t.is_dead()) {
+                if let Some(end) = link_ended_for_exec(&board, &pid, !carries(&t)) {
                     terminal = Some(end.frame());
                     break;
                 }
@@ -598,7 +599,7 @@ async fn run_warm_exec(
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     // A stream that ended must not leave a half-live remote tree behind.
-    if t.is_dead() {
+    if !carries(&t) {
         let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
     }
 }
@@ -736,7 +737,7 @@ async fn await_ack(
                 if let Some(v) = mux.link_revoked() {
                     return Ack::Refused(v);
                 }
-                if t.is_dead() {
+                if !carries(t) {
                     return Ack::Failed(crate::link_end::warm_link_died("before the peer answered", None));
                 }
             }
