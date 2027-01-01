@@ -591,12 +591,15 @@ pub(crate) fn with_member_labels(mut known: Vec<Known>, labels: &std::collection
 
 /// Does this verb take a device by name? Only then is the daemon asked what its
 /// links call their devices.
-fn takes_device(cmd: &Cmd) -> bool {
+pub(crate) fn takes_device(cmd: &Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Shell { .. } | Cmd::Ssh { .. } | Cmd::Exec { .. } | Cmd::Reach { .. } | Cmd::Forward { .. } | Cmd::Nc { .. }
             | Cmd::Doctor { .. } | Cmd::Backup { .. } | Cmd::Sync { .. } | Cmd::Addr { .. } | Cmd::Expose { .. }
             | Cmd::Devices { .. } | Cmd::Set { .. } | Cmd::Send { .. } | Cmd::Add { .. }
+            // The owner commands resolve a device through `access_target`,
+            // by the same labelled list (a join-key member by its link name).
+            | Cmd::Grant { .. } | Cmd::Grants { action: Some(_) } | Cmd::Never { .. } | Cmd::Freeze { .. } | Cmd::Unfreeze { .. } | Cmd::Remove { .. }
     )
 }
 

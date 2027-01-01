@@ -840,26 +840,33 @@ fn require_known_device_names_the_known_devices() {
 /// accept it, by key name here and by the name its link says once the daemon
 /// has one. The fresh-mesh run found `reach`/`exec` answering "no device named
 /// ..., you have not paired any devices yet" for a device `devices` listed.
-/// A join-key member this device has a record of, listed by that record's
-/// name (`dev-c`): `grant dev-c ...` takes it by that name, as `exec dev-c`
-/// does; the owner commands resolve a device through the same resolver.
+/// A join-key member listed by the name its link says (`dev-c`): `grant
+/// dev-c ...` takes it by that name, as `exec dev-c` does. The owner commands
+/// ask the daemon's links before resolving, and resolve over the same
+/// labelled list; a local record's name resolves too.
 #[test]
 fn a_listed_join_key_member_is_granted_by_its_listed_name() {
-    use filament_peerloop::access_store::PersistentAccessStore;
+    use crate::cli_def::{Cmd, GrantsAction};
+    let key = [0x6c; 32];
+    let labels: std::collections::HashMap<[u8; 32], String> = [(key, "dev-c".to_string())].into();
+    let known = crate::device_names::with_member_labels(crate::device_names::known_from(&[], &[], &[key]), &labels);
+    assert_eq!(crate::device_names::key_named(&known, &Default::default(), "dev-c"), Some(key), "the listed name names the member");
+    let grant = Cmd::Grant { from: Some("dev-c".into()), verb: Some("shell".into()), more: vec![], on: None, until: None, preview: false, auth: Default::default() };
+    assert!(crate::device_names::takes_device(&grant), "grant resolves its device over the daemon's links, as exec");
+    assert!(crate::device_names::takes_device(&Cmd::Grants { action: Some(GrantsAction::End { device: "dev-c".into() }) }));
+
     let _guard = lock_test_config();
     let dir = std::env::temp_dir().join(format!("fil-listed-member-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
-    let key = [0x6c; 32];
     filament_peerloop::recv::store::write_devices_json(
         dir.join(filament_peerloop::recv::store::DEVICES_FILE).parent().unwrap(),
-        serde_json::to_string(&json!([{"label": "dev-c", "deviceKey": hex::encode(key), "secret": "d".repeat(64)}])).unwrap(),
+        serde_json::to_string(&json!([{"label": "dev-d", "deviceKey": hex::encode([0x6d; 32]), "secret": "d".repeat(64)}])).unwrap(),
     )
     .unwrap();
-    assert!(require_known_device("dev-c").is_ok(), "exec takes it by its listed name");
-    let store = PersistentAccessStore::open(&dir).unwrap();
-    assert_eq!(crate::access_target::resolve_device("dev-c", store.store()).unwrap(), key, "grant takes it by the same name");
+    let store = filament_peerloop::access_store::PersistentAccessStore::open(&dir).unwrap();
+    assert_eq!(crate::access_target::resolve_device("dev-d", store.store()).unwrap(), [0x6d; 32], "a local record's name");
     unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
     let _ = std::fs::remove_dir_all(&dir);
 }

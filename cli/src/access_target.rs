@@ -155,10 +155,11 @@ pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
 /// person is at the prompt (`at_prompt`), who then sees the full key.
 pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> Result<DeviceKey> {
     // The one resolver every verb that takes a device asks (exec, reach,
-    // devices): a device `devices` lists is found by the name it is listed
-    // by, a join-key member's local record name included, never refused
-    // here while `exec` takes it.
-    if let Some(key) = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), input.trim()) {
+    // devices), over the same labelled list: a device `devices` lists is
+    // found by the name it is listed by (a join-key member by the name its
+    // link says, a local record's name), never refused here while `exec`
+    // takes it.
+    if let Some(key) = crate::device_names::key_named(&crate::device_names::known_shown(), &crate::device_names::given_names_here(), input.trim()) {
         return Ok(key);
     }
     let mut names: Vec<(String, DeviceKey)> = crate::device_names::given_names_here()
