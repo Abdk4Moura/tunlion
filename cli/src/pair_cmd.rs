@@ -179,9 +179,19 @@ fn ask_channel_here() -> AskChannel {
 }
 
 /// Ask the program's person: the `confirm` event on stdout, then the first
-/// answer line on stdin given after it. A stdin that ends first is a no.
-fn ask_program(name: &str, key: &[u8; 32]) -> bool {
-    crate::program_stdin::heard().ask(|| ui::json_event(&confirm_event(name, key)))
+/// answer line on stdin given after it. A stdin that ends first is a no. A
+/// yes is their consent to the enrolment ([`crate::consent::ask_program`]).
+fn ask_program(name: &str, key: &[u8; 32]) -> Option<crate::consent::Consent> {
+    answer_or_say(crate::consent::ask_program(|| ui::json_event(&confirm_event(name, key))))
+}
+
+/// A question's answer; a refusal to ask (a remote session) is said and is
+/// a no.
+fn answer_or_say(asked: anyhow::Result<Option<crate::consent::Consent>>) -> Option<crate::consent::Consent> {
+    asked.unwrap_or_else(|e| {
+        ui::say(&format!("  {e:#}"));
+        None
+    })
 }
 
 /// The `--json` result word for how a code pairing ended, for the program
@@ -713,28 +723,21 @@ fn seal_mesh_enrol_grant(
     k: &[u8],
     dpub: [u8; 32],
     enrol_ttl: Option<u64>,
-    already_confirmed: bool,
+    // The person's yes to this device (at the terminal or the program), the
+    // consent the new Enrol is signed with. None for a device a person
+    // already enrolled: the mesh and a certificate are delivered and nothing
+    // new is signed.
+    consent: Option<crate::consent::Consent>,
     // The name the owner confirmed for the device: it goes into the signed Enrol.
     name: Option<&str>,
-    // False for a device a person already enrolled: the mesh and a certificate
-    // are delivered and nothing new is signed.
-    sign: bool,
 ) -> anyhow::Result<Value> {
+    let sign = consent.is_some();
     let config_dir = crate::settings::config_dir();
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, verifier.clone())?;
     let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
-    let mut auth = crate::cli_def::OwnerAuthArgs::default();
-    if matches!(
-        filament_peerloop::owner_authority::owner_authority(&config_dir),
-        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice
-    ) {
-        auth.owner_device = true;
-    }
-    // A yes given in a program's window (the desktop) proves the owner the
-    // way a program can; a terminal's yes, the terminal's way.
-    let by_program = ask_channel_here() == AskChannel::Program;
-    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, by_program, verifier };
+    let auth = crate::cli_def::OwnerAuthArgs::default();
+    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, consent: std::sync::Mutex::new(consent), verifier };
     let enrol_obj = match sign {
         true => {
             let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
@@ -766,9 +769,8 @@ fn seal_mesh_enrol_grant(
 struct TerminalEnrolSigner<'a> {
     config_dir: &'a std::path::Path,
     auth: crate::cli_def::OwnerAuthArgs,
-    confirmed: bool,
-    /// The person said yes in a program's window (`AskChannel::Program`).
-    by_program: bool,
+    /// The person's yes, taken by the one signature it consents to.
+    consent: std::sync::Mutex<Option<crate::consent::Consent>>,
     verifier: tunlion_owner_proof::OwnerVerifier,
 }
 
@@ -778,17 +780,17 @@ impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
         ps: &mut filament_peerloop::access_store::PersistentAccessStore,
         enrol: tunlion_objects::Object,
     ) -> anyhow::Result<()> {
-        let (signed, counter_update) = if self.by_program && self.confirmed {
-            crate::owner_ceremony::sign_after_program_yes(self.config_dir, ps, enrol, &self.auth, &self.verifier)?
-        } else {
-            crate::owner_ceremony::sign_blocking(
+        let given = self.consent.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let (signed, counter_update) = match given {
+            Some(c) => crate::owner_ceremony::sign_after_yes(self.config_dir, ps, enrol, &self.auth, &self.verifier, c)?,
+            None => crate::owner_ceremony::sign_blocking(
                 self.config_dir,
                 ps,
                 enrol,
                 &self.auth,
-                crate::owner_ceremony::Proof { confirmed: self.confirmed, owner_key: true, touchid: true },
+                crate::owner_ceremony::Proof { given: None, owner_key: true, touchid: true },
                 &self.verifier,
-            )?
+            )?,
         };
         crate::owner_proof::persist_counter_update(self.config_dir, counter_update)?;
         ps.insert_signed(&signed)?;
@@ -889,12 +891,15 @@ pub(crate) fn ending_done_line(peer: &crate::device_names::DeviceAddr, this_devi
 
 /// Ask at the owner device whether to add the peer: its name and full key, then
 /// `Add it? [y/N]`. Enter alone, Esc and Ctrl-C mean No.
-fn ask_is_own_device(name: &str, key: &[u8; 32]) -> bool {
+fn ask_is_own_device(name: &str, key: &[u8; 32]) -> Option<crate::consent::Consent> {
+    if let Err(e) = crate::consent::refuse_remote() {
+        return answer_or_say(Err(e));
+    }
     ui::say("");
     for (i, line) in own_device_question(name, key).iter().enumerate() {
         ui::say(&if i == 0 { format!("  {}", ui::paint(ui::Tone::Bold, line)) } else { format!("  {}", ui::paint(ui::Tone::Dim, line)) });
     }
-    crate::owner_proof::confirm_yes_no("  Add it? [y/N]: ", false).unwrap_or(false)
+    crate::consent::at_terminal("  Add it? [y/N]: ", false).unwrap_or(None)
 }
 
 pub(crate) fn invitation_not_a_code_msg() -> String {
@@ -1590,7 +1595,7 @@ async fn pair_with_purpose(
     let mut enrol_deadline: Option<Instant> = None;
     // OWNER SIDE of "Is <device> one of your devices?": the question in flight
     // (off the event loop), and the offer it is about (peer sid, device key).
-    let mut own_prompt: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut own_prompt: Option<tokio::task::JoinHandle<Option<crate::consent::Consent>>> = None;
     let mut host = filament_peerloop::pair_host::OwnDeviceHost::default();
     // After a "yes": the device must say it stored the certificate before our
     // record says it is ours.
@@ -1772,7 +1777,8 @@ async fn pair_with_purpose(
         }
         // The owner answered the question (owner side, see `enrol-offer`).
         if own_prompt.as_ref().is_some_and(|h| h.is_finished()) {
-            let yes = own_prompt.take().expect("checked").await.unwrap_or(false);
+            let consent = own_prompt.take().expect("checked").await.unwrap_or(None);
+            let yes = consent.is_some();
             match host.on_answer(yes, owner_authority_here()) {
                 AnswerStep::Sign(job) => {
                     let k_vec = cer.k().map(|k| k.to_vec()).expect("a confirmed ceremony holds its session key");
@@ -1780,7 +1786,7 @@ async fn pair_with_purpose(
                     crate::render::own_device_waiting(&shown);
                     enrolling_name = Some(shown);
                     mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                        let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, job.asked, job.name.as_deref(), job.asked);
+                        let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, consent.filter(|_| job.asked), job.name.as_deref());
                         (job.to, job.device, default_device_ceiling(), job.wait_ack, res)
                     }));
                 }
@@ -2757,7 +2763,10 @@ async fn pair_with_purpose(
                             let caps: Vec<String> =
                                 if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                             mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                                let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, job.asked, job.name.as_deref(), job.asked);
+                                // Nobody was asked here (a device already
+                                // enrolled): nothing new is signed.
+                                debug_assert!(!job.asked);
+                                let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, None, job.name.as_deref());
                                 (job.to, job.device, caps, job.wait_ack, res)
                             }));
                         }
@@ -2765,6 +2774,12 @@ async fn pair_with_purpose(
                             // No person here: sign nothing. The Enrol, with the
                             // name the device gave itself, waits for `pending
                             // confirm`; the device joins when it is confirmed.
+                            // From a remote session nothing is queued either, as
+                            // the ceremony refuses there: the device is told no.
+                            if let Err(e) = crate::consent::refuse_remote() {
+                                sio.emit("signal", json!({ "to": from, "data": frame })).await.ok();
+                                return Err(e);
+                            }
                             let me = crate::overlay::overlay_pubkey_bytes()?;
                             // The end the operator gave (`--expires`) is part of
                             // what is queued: confirmed later, the device is still
@@ -2797,7 +2812,7 @@ async fn pair_with_purpose(
                             own_prompt = Some(tokio::task::spawn_blocking(move || match channel {
                                 AskChannel::Terminal => ask_is_own_device(&who, &dpub),
                                 AskChannel::Program => ask_program(&who, &dpub),
-                                AskChannel::AppScreen | AskChannel::Nobody => false,
+                                AskChannel::AppScreen | AskChannel::Nobody => None,
                             }));
                         }
                         // Refused, or not ours to decide. ALWAYS answer an offer,

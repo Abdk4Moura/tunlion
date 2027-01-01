@@ -433,7 +433,7 @@ pub(crate) async fn add_cmd(
     if !json_output {
         crate::render::roaming_ready_for_phrase(kind_word);
     }
-    let signed = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { confirmed: false, owner_key: false, touchid: false }, verifier)
+    let signed = crate::owner_ceremony::sign_blocking(config_dir, ps, obj, auth, crate::owner_ceremony::Proof { given: None, owner_key: false, touchid: false }, verifier)
         .and_then(|(signed, _)| crate::owner_proof::require_phrase_signed(ps.store(), &signed).map(|()| signed))
         .map_err(|e| {
             err(
@@ -468,7 +468,9 @@ pub(crate) fn sign_offered(
     object: &Object,
     verifier: &OwnerVerifier,
     stored_counter: &dyn Fn(&str) -> u32,
+    consent: &crate::consent::Consent,
 ) -> Result<Option<(Signed, Option<(String, u32)>)>> {
+    consent.require(crate::consent::Way::OsUnlock)?;
     let Some(first) = keys.first() else { return Ok(None) };
     if !available() {
         return Ok(None);

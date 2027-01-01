@@ -205,6 +205,9 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 /// sentence); a device holding only a passkey, or no owner authority, is told
 /// what it holds instead. A command that only looks never calls this.
 pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
+    // A device certificate or invitation signed by the owner key is an owner
+    // action: never from a remote session.
+    crate::consent::refuse_remote()?;
     let dir = settings::config_dir();
     match filament_peerloop::owner_authority::owner_authority(&dir) {
         filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice => {

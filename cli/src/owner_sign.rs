@@ -17,7 +17,7 @@ use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
 use crate::owner_proof::{
     build_batch_plan, build_pending_entry, load_pending_entries, objects_allow_touchid,
-    persist_counter_update, save_pending_entries, sign_with_owner_auth, sign_with_owner_auth_confirmed, verifier_from_args,
+    persist_counter_update, save_pending_entries, sign_with_owner_auth, verifier_from_args,
 };
 use crate::policy::interactive_allowed;
 
@@ -118,9 +118,9 @@ pub(crate) async fn sign_now(
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
-    confirmed: bool,
+    given: Option<crate::consent::Consent>,
 ) -> Result<Signed> {
-    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, confirmed, |_| Ok(())).await
+    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, given, |_| Ok(())).await
 }
 
 /// [`sign_now`], with `still_valid` run on the store read again after the
@@ -133,33 +133,14 @@ pub(crate) async fn sign_now_checked(
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
-    confirmed: bool,
+    given: Option<crate::consent::Consent>,
     still_valid: impl Fn(&PersistentAccessStore) -> Result<()>,
 ) -> Result<Signed> {
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
-    let (signed, counter) = if confirmed {
-        sign_with_owner_auth_confirmed(
-            &config_dir,
-            &*ps,
-            object,
-            auth,
-            allow_rank1,
-            objects_allow_touchid(objects),
-            &verifier,
-        )?
-    } else {
-        sign_with_owner_auth(
-            &config_dir,
-            &*ps,
-            object,
-            auth,
-            allow_rank1,
-            objects_allow_touchid(objects),
-            &verifier,
-        )?
-    };
+    let (signed, counter) =
+        sign_with_owner_auth(&config_dir, &*ps, object, auth, allow_rank1, objects_allow_touchid(objects), &verifier, given)?;
     record_signed(&config_dir, ps, signed, counter, still_valid).await
 }
 

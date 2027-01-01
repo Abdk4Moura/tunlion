@@ -774,11 +774,6 @@ fn lockdown_outside_note(key: &str, value: &str, color: bool) {
     }
 }
 
-/// Whether this process runs in a shell or exec served to another device.
-fn in_remote_session() -> bool {
-    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
-}
-
 pub fn get_str(key: &str, peer: Option<&str>) -> Option<String> {
     get_str_at(&config_dir(), key, peer)
 }
@@ -1181,7 +1176,7 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
     }
     let value = &full_value(s, peer, value)?;
     let new = canonicalize(s, value)?;
-    if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
+    if let Some(no) = lockdown_off_refusal(s.key, new == "off", crate::consent::remote_session()) {
         bail!("{no}");
     }
     if s.key == "lockdown" && new == "on" {
@@ -1222,7 +1217,7 @@ pub fn unset(key: &str, peer: Option<&str>) -> Result<Change> {
     if peer.is_some() && s.scope == ScopeKind::GlobalOnly {
         bail!("'{}' is global-only; drop --peer", s.key);
     }
-    if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+    if let Some(no) = lockdown_off_refusal(s.key, true, crate::consent::remote_session()) {
         bail!("{no}");
     }
     let before = resolve(s, peer).0;
@@ -1349,7 +1344,7 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
         }
     }
     if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
-        if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+        if let Some(no) = lockdown_off_refusal(s.key, true, crate::consent::remote_session()) {
             bail!("{no}");
         }
         return crate::lockdown_off::run(false).await;
@@ -1490,7 +1485,7 @@ pub async fn run_set(
             let new = canonicalize(s, &full_value(s, peers.first().map(String::as_str), v)?)?;
             // Lockdown off takes the owner's approval at this device.
             if s.key == "lockdown" && new == "off" && !dry_run && lockdown_on() {
-                if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+                if let Some(no) = lockdown_off_refusal(s.key, true, crate::consent::remote_session()) {
                     bail!("{no}");
                 }
                 return crate::lockdown_off::run(json_out).await;
@@ -1581,7 +1576,7 @@ pub async fn run_set(
 fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     let color = ui::stdout_color();
     // A reset turns lockdown off too: the same refusal from a remote session.
-    if let Some(no) = lockdown_off_refusal("lockdown", lockdown_on(), in_remote_session()) {
+    if let Some(no) = lockdown_off_refusal("lockdown", lockdown_on(), crate::consent::remote_session()) {
         bail!("{no}");
     }
     // Gather what would change so dry-run and the prompt are honest.

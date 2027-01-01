@@ -204,6 +204,18 @@ release build failed and nothing was published under it.
   its rank, the recovery phrase only at the start. `pending confirm --json`
   without `--yes` asks for the phone, then Touch ID, and signs at rank 2
   only.
+- An owner action is signed only after a person confirms it in that run:
+  at the terminal, with `--primary-device`, in the desktop window's join
+  question, with the recovery phrase, at an OS or security key prompt, or
+  on the phone.
+- Inside a remote exec, shell or web shell served by tunlion, owner actions
+  are refused, also with a terminal, `--yes`, `--primary-device` or the
+  phrase. Each command says so in one sentence; most say "Owner actions are
+  not taken from a remote session; approve on one of your devices.", and
+  join keys and lockdown off keep their own. This guards against approving
+  from the wrong place; code running as your account can get around it, as
+  it can read the owner key file. A program started in such a session and
+  used later at the device itself (tmux, screen) is not refused.
 
 ### Fixes
 - macOS: `tunlion up --install --system` no longer installs a root

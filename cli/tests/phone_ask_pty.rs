@@ -412,6 +412,21 @@ fn t8_a_served_session_never_asks_the_phone() {
     let s = o.script(serde_json::json!([[{"at_poll": 1, "kind": "accepted"}]]));
     let mut args = KC.to_vec();
     args.push("--json");
+    // A served session: the server's record (served_procs::ROOTS_DIR) lists
+    // this test as a session root, so every tunlion it starts is inside it.
+    // (Windows reads no table: the marker naming the server is the answer.)
+    #[cfg(unix)]
+    let root = {
+        let me = std::process::id() as i32;
+        // SAFETY: getpgid(2)/getsid(2) only read the process table.
+        let (pgid, sid) = unsafe { (libc::getpgid(0), libc::getsid(0)) };
+        let start = filament_peerloop::served_procs::start_time(me).expect("start time");
+        format!("root {me} {pgid} {sid} {start}\n")
+    };
+    #[cfg(not(unix))]
+    let root = String::new();
+    std::fs::create_dir_all(o.cfg().join("served")).unwrap();
+    std::fs::write(o.cfg().join("served").join("1"), format!("daemon 1 -1 -1\n{root}")).unwrap();
     let out = o.command(&args, &s).env("TUNLION_REMOTE_SESSION", "1").stdin(Stdio::null()).output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());
