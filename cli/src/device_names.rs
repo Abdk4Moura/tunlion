@@ -146,13 +146,9 @@ pub(crate) fn owner_device_named(name: &str) -> bool {
 /// under (`Section::picker_word`, by `device_view::record_section`), so the
 /// picker and the list never disagree. Empty for a device no list shows.
 pub(crate) fn device_relation(name: &str) -> &'static str {
-    let key = key_called(name);
     let records = crate::devices_store::store().devices_records();
-    let record = records
-        .iter()
-        .find(|r| key.is_some() && filament_peerloop::recv::store::record_key(r) == key)
-        .or_else(|| records.iter().find(|r| filament_peerloop::recv::store::record_label(r) == Some(name)));
-    crate::device_view::record_section(record.unwrap_or(&serde_json::Value::Null), key).map_or("", |s| s.picker_word())
+    let record = record_in(&records, &DeviceAddr::new(name));
+    crate::device_view::record_section(record.unwrap_or(&serde_json::Value::Null), key_called(name)).map_or("", |s| s.picker_word())
 }
 
 /// The refusal for a command aimed at a device the owner removed or froze, in
