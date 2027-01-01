@@ -155,7 +155,7 @@ impl PeerOffer {
     /// (`direct::protocol`): its offer stated another version. An offer
     /// with no version is from a build older than every numbered one.
     pub fn other_protocol(&self) -> bool {
-        self.version != Some(u64::from(direct::LINK_PROTOCOL))
+        !direct::protocol::version_is_ours(self.version)
     }
 
     /// Put these facts back on a rebuilt offer (a buffered offer's replay),

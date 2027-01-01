@@ -45,7 +45,7 @@ pub const VERSION_REFUSAL_LINE: &str = concat!(
 /// when its offer stated none, a build from before the number). Pure.
 pub fn version_refusal_line(device: &str, theirs: Option<u64>) -> String {
     let ours = LINK_PROTOCOL;
-    let theirs = match theirs {
+    let theirs = match theirs.filter(|v| *v >= u64::from(FIRST_NUMBERED)) {
         Some(v) => format!("direct link protocol {v} (filament-direct/{v})"),
         None => "a direct link protocol from before the versions were numbered".to_string(),
     };
@@ -67,11 +67,16 @@ pub fn offer(addrs: Vec<String>) -> serde_json::Value {
     serde_json::json!({ "type": "transport-offer", "v": LINK_PROTOCOL, "addrs": addrs })
 }
 
-/// Whether an offer's `v` is this build's protocol. An offer that states
-/// another (or none) is from a build this one cannot link directly with.
-/// Pure.
-pub fn offer_speaks_ours(offer: &serde_json::Value) -> bool {
-    offer["v"].as_u64() == Some(u64::from(LINK_PROTOCOL))
+/// The first numbered protocol. 0.9.10 pre-releases stated `"v": 1` in
+/// their offers under `filament-direct/4` (and earlier): a number below this
+/// one names no protocol, it is a build from before the numbering.
+pub const FIRST_NUMBERED: u32 = 5;
+
+/// THE check of an offer's stated version (`"v"`, as read where offers are
+/// read, `Conn::wire_offer`): whether it is this build's protocol. Another
+/// number, or none, is a build this one cannot link directly with. Pure.
+pub fn version_is_ours(stated: Option<u64>) -> bool {
+    stated == Some(u64::from(LINK_PROTOCOL))
 }
 
 #[cfg(test)]
@@ -133,7 +138,7 @@ mod tests {
         assert!(VERSION_REFUSAL_LINE.contains(&format!("filament-direct/{LINK_PROTOCOL})")));
         let o = offer(vec!["1.2.3.4:5".into()]);
         assert_eq!(o["v"], LINK_PROTOCOL);
-        assert!(offer_speaks_ours(&o));
+        assert!(version_is_ours(o["v"].as_u64()));
         for k in o.as_object().unwrap().keys() {
             assert!(OFFER_FIELDS.contains(&k.as_str()), "{k} is not an offer field");
         }
@@ -142,12 +147,20 @@ mod tests {
     /// A version refusal names the device and both versions.
     #[test]
     fn a_version_refusal_names_the_device_and_both_versions() {
-        let line = version_refusal_line("studio-mac", Some(4));
+        // A numbered protocol other than this build's (a later one).
+        let other = u64::from(LINK_PROTOCOL) + 1;
+        let line = version_refusal_line("studio-mac", Some(other));
         assert!(line.contains("'studio-mac'"), "{line}");
-        assert!(line.contains("protocol 4 (filament-direct/4)"), "{line}");
+        assert!(line.contains(&format!("protocol {other} (filament-direct/{other})")), "{line}");
         assert!(line.contains(&format!("protocol {LINK_PROTOCOL} (filament-direct/{LINK_PROTOCOL})")), "{line}");
         let unnumbered = version_refusal_line("old-box", None);
         assert!(unnumbered.contains("'old-box'") && unnumbered.contains("before the versions were numbered"), "{unnumbered}");
+        // A 0.9.10 pre-release stated "v": 1 under filament-direct/4: it is
+        // named as unnumbered, never as "protocol 1 (filament-direct/1)".
+        for below in 0..u64::from(FIRST_NUMBERED) {
+            let l = version_refusal_line("pre-box", Some(below));
+            assert!(l.contains("before the versions were numbered") && !l.contains("filament-direct/1)"), "{l}");
+        }
         for l in [line, unnumbered] {
             assert!(!l.contains('\u{2014}'), "{l}");
         }
@@ -155,8 +168,8 @@ mod tests {
 
     #[test]
     fn an_offer_of_another_version_is_not_ours() {
-        assert!(!offer_speaks_ours(&serde_json::json!({"type": "transport-offer", "v": 1})));
-        assert!(!offer_speaks_ours(&serde_json::json!({"type": "transport-offer"})));
-        assert!(!offer_speaks_ours(&serde_json::json!({"type": "transport-offer", "v": LINK_PROTOCOL + 1})));
+        assert!(!version_is_ours(Some(1)));
+        assert!(!version_is_ours(None));
+        assert!(!version_is_ours(Some(u64::from(LINK_PROTOCOL) + 1)));
     }
 }

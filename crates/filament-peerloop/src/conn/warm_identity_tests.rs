@@ -14441,7 +14441,7 @@ async fn an_offer_of_another_protocol_is_refused_by_version() {
     let _ = conn.expired_direct();
     let held = conn.refused.get(&dialed).expect("the version refusal is held as the peer's refusal");
     assert_eq!(held.why, filament_transport::direct::version_refusal_line(&dialed, Some(1)));
-    assert!(held.why.contains("protocol 1 (filament-direct/1)") && held.why.contains(&format!("'{dialed}'")), "{}", held.why);
+    assert!(held.why.contains("before the versions were numbered") && held.why.contains(&format!("'{dialed}'")), "{}", held.why);
     // This build's own offer is raced.
     let pid2 = "sid-same-build";
     conn.roster.insert(pid2.into(), json!({ "id": pid2, "uid": "uid-same-build" }));

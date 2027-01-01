@@ -7,11 +7,13 @@
 # Device A runs build A, device B runs build B, every command on each side
 # through that side's own binary (a dispatcher on PATH picks it by the config
 # dir). Pairing, then exec and a file send, each must either WORK or be
-# REFUSED BY VERSION, in the sentence that says so:
-#   - the direct link: "runs another version of the direct link protocol"
-#   - the WebRTC channel: "runs version N of the link key exchange"
+# REFUSED BY VERSION in its own output, in the sentence that says so:
 #   - pairing: "tunlion version without the current pairing key exchange"
+#   - the WebRTC channel: "runs version N of the link key exchange"
 #   - state: "written by a newer tunlion" / "written by an older release"
+# The direct link's version refusal never passes a step: two builds of
+# different link protocols refuse the direct path and link over WebRTC, so
+# exec and send must still work.
 # Anything else (a failure with another message, or a step that never ends)
 # fails the gate: a silent hang between builds is the bug this exists for.
 # Every step is bounded; a bound that runs out is a failure named "hang".
@@ -73,28 +75,39 @@ pids+=("$BACKEND_PID")
 for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "SETUP: no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
-# The sentences a build says when the other is of another version.
-REFUSED_BY_VERSION='runs another version of the direct link protocol|of the link key exchange|tunlion version without the current pairing key exchange|written by a newer tunlion|written by an older release'
+# The version refusals a step may end in, by what the step needs. The direct
+# link's refusal is never one: two builds of different link protocols still
+# link over WebRTC (the CHANGELOG says so), so exec and send must work
+# unless the WebRTC channel itself refuses by version.
+REFUSED_PAIRING='tunlion version without the current pairing key exchange|of the link key exchange|written by a newer tunlion|written by an older release'
+REFUSED_LINK='of the link key exchange'
 
-# $1 step, $2 rc, $3.. logs: PASS when rc is 0, or when any log says the
-# version refusal; FAIL otherwise (rc 124/137: the step's bound ran out).
+# verdict STEP RC ALLOWED OWN_LOG... [-- CONTEXT_LOG...]: PASS when rc is 0,
+# or when the step's OWN output says a refusal ALLOWED for it; FAIL
+# otherwise (rc 124/137: the step's bound ran out). The daemons' logs are
+# context, shown on a failure, never read for the verdict: they say the
+# direct link's refusal on every mixed run, whatever the step did.
 verdict() {
-  local step=$1 rc=$2; shift 2
+  local step=$1 rc=$2 allowed=$3; shift 3
+  local own=() ctx=() f
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do own+=("$1"); shift; done
+  [ "${1:-}" = "--" ] && shift
+  ctx=("$@")
   if [ "$rc" = 0 ]; then ok "$step"; return 0; fi
   local said
-  said=$(cat "$@" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
-  if grep -qiE "$REFUSED_BY_VERSION" <<<"$said"; then
-    ok "$step (refused by version: $(grep -oiE "$REFUSED_BY_VERSION" <<<"$said" | head -1))"
+  said=$(cat "${own[@]}" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
+  if grep -qiE "$allowed" <<<"$said"; then
+    ok "$step (refused by version: $(grep -oiE "$allowed" <<<"$said" | head -1))"
     return 1
   fi
-  case "$rc" in 124|137) bad "$step: hang (no answer within its bound)" ;; *) bad "$step: failed (rc $rc) with no version refusal" ;; esac
-  for f in "$@"; do [ -f "$f" ] && { echo "-- $f --"; tail -n 15 "$f"; }; done
+  case "$rc" in 124|137) bad "$step: hang (no answer within its bound)" ;; *) bad "$step: failed (rc $rc) with no version refusal of its own" ;; esac
+  for f in "${own[@]}" "${ctx[@]}"; do [ -f "$f" ] && { echo "-- $f --"; tail -n 15 "$f"; }; done
   return 1
 }
 
 say "pairing (A offers, B joins)"
 access_pair "$DA" boxa "$DB" boxb >"$WORK/pair.log" 2>&1
-verdict "pairing" $? "$WORK/pair.log" "$DA/pair-add.log" "$DB/pair-join.log" || {
+verdict "pairing" $? "$REFUSED_PAIRING" "$WORK/pair.log" "$DA/pair-add.log" "$DB/pair-join.log" || {
   echo; echo "== mixed-build gates: $PASS passed, $FAIL failed (later steps need the pairing) =="
   [ "$FAIL" = 0 ]; exit
 }
@@ -102,7 +115,7 @@ verdict "pairing" $? "$WORK/pair.log" "$DA/pair-add.log" "$DB/pair-join.log" || 
 say "A becomes one of B's devices, granted shell (exec) and files"
 timeout 300 bash -c "$(declare -f); $(declare -p BIN SERVER WORK 2>/dev/null); access_allow '$DB' '$DA' shell files" >"$WORK/allow.log" 2>&1
 ALLOW=$?
-verdict "enrol and grant" $ALLOW "$WORK/allow.log" "$WORK"/member-*.log || {
+verdict "enrol and grant" $ALLOW "$REFUSED_PAIRING" "$WORK/allow.log" "$WORK"/member-*.log || {
   echo; echo "== mixed-build gates: $PASS passed, $FAIL failed (exec and send need the grant) =="
   [ "$FAIL" = 0 ]; exit
 }
@@ -116,7 +129,7 @@ env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" exec boxb -- 
   >"$WORK/exec.out" 2>"$WORK/exec.err" </dev/null
 rc=$?
 if [ "$rc" = 0 ] && ! grep -q mixed-exec-ok "$WORK/exec.out"; then rc=1; echo "exec exited 0 without the output" >>"$WORK/exec.err"; fi
-verdict "exec" $rc "$WORK/exec.out" "$WORK/exec.err" "$WORK/upA.log" "$WORK/upB.log"
+verdict "exec" $rc "$REFUSED_LINK" "$WORK/exec.out" "$WORK/exec.err" -- "$WORK/upA.log" "$WORK/upB.log"
 
 say "file send A -> B"
 head -c $((256 * 1024)) /dev/urandom >"$WORK/mixed.bin"
@@ -127,7 +140,7 @@ if [ "$rc" = 0 ]; then
   got=$(find "$DB.drop" -name 'mixed.bin*' -type f 2>/dev/null | head -1)
   if [ -z "$got" ] || ! cmp -s "$got" "$WORK/mixed.bin"; then rc=1; echo "send exited 0 but the file did not land whole in $DB.drop" >>"$WORK/send.log"; fi
 fi
-verdict "send" $rc "$WORK/send.log" "$WORK/upA.log" "$WORK/upB.log"
+verdict "send" $rc "$REFUSED_LINK" "$WORK/send.log" -- "$WORK/upA.log" "$WORK/upB.log"
 
 echo
 echo "== mixed-build gates: $PASS passed, $FAIL failed${FAILED:+ ($FAILED )} =="
