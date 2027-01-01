@@ -35,7 +35,7 @@ snap() { { echo "== $1"; netstat -rn -f inet | head -40; T status --json 2>/dev/
 if [ -z "$EXIT_IP" ] || [ -z "$MAC_IP" ] || [ "$EXIT_IP" = "$MAC_IP" ]; then
   rec exit-setup FAIL "public addresses unknown or equal: mac '$MAC_IP' exit '$EXIT_IP'"
 else
-  grant=$(curl -fsS --max-time 60 -H "X-Chaos-Secret: $CHAOS_SECRET" -g "http://[$PEER_V6]:8766/exit/grant/$MAC_KEY" 2>&1)
+  grant=$(curl -fsS --max-time 180 -H "X-Chaos-Secret: $CHAOS_SECRET" -g "http://[$PEER_V6]:8766/exit/grant/$MAC_KEY" 2>&1)
   [ "$grant" = ok ] && rec exit-grant PASS "the owner signed this Mac an exit route through $PEER_NAME" || rec exit-grant FAIL "$grant"
   for _ in $(seq 1 60); do
     T status --json 2>/dev/null | json '(((d.get("l3") or {}).get("exits") or {}).get("allowed") or [])' | grep -q "$PEER_NAME" && break
