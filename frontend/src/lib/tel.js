@@ -17,27 +17,34 @@ import { api } from './api.js'
 // 2027-01-01, like the Google STUN server; the same default as the CLI's
 // `tunlion set telemetry`). The choice lives in localStorage under this key:
 // only the exact string '0' means off, and never set means on. Storage that
-// cannot be read means off, since a choice to turn them off could not be
-// kept.
+// cannot be read means on too (owner decision 2027-01-01); turning them off
+// there still holds for the rest of the page's life.
 export const TELEMETRY_KEY = 'tunlion.telemetry'
+
+// A choice that storage could not keep, for this page only.
+let offThisPage = false
 
 /// The one decision: may this browser send connection diagnostics?
 export function telemetryEnabled() {
+  if (offThisPage) return false
   try {
     const store = globalThis.localStorage
-    return !!store && store.getItem(TELEMETRY_KEY) !== '0'
+    return !store || store.getItem(TELEMETRY_KEY) !== '0'
   } catch {
-    return false
+    return true
   }
 }
 
 /// Record the user's choice. Turning it off also drops anything queued.
-/// Returns the effective state after the write (off if storage failed).
+/// Returns the effective state after the write.
 export function setTelemetryEnabled(on) {
   try {
     if (on) globalThis.localStorage.removeItem(TELEMETRY_KEY)
     else globalThis.localStorage.setItem(TELEMETRY_KEY, '0')
-  } catch {}
+    offThisPage = false
+  } catch {
+    offThisPage = !on
+  }
   if (!telemetryEnabled()) Q.length = 0
   return telemetryEnabled()
 }

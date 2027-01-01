@@ -4,7 +4,7 @@
 // turning it off stops stopping every request to /api/telemetry (by beacon
 // or by fetch), or if a second file in frontend/src reads the stored choice
 // (telemetryEnabled() in tel.js is the one decision). Storage that cannot be
-// read means off: a choice to turn it off could not be kept.
+// read means on; turning it off there holds for the rest of the page.
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
@@ -59,13 +59,18 @@ flush()
 assert.equal(sent.length, 2)
 assert.deepEqual(JSON.parse(sent[1].body).map((e) => e.ev), ['visible'], 'events from the off period leaked')
 
-// Storage that throws means off, even though it was on before.
+// Storage that throws means on (owner decision 2027-01-01), and turning
+// them off there still holds for the rest of the page.
 storageThrows = true
-assert.equal(telemetryEnabled(), false)
+assert.equal(telemetryEnabled(), true)
 tel('pagehide', {})
 flush()
-assert.equal(sent.length, 2, 'telemetry sent while storage is unavailable')
-assert.equal(setTelemetryEnabled(true), false)
+assert.equal(sent.length, 3, 'telemetry not sent while storage is unavailable')
+assert.equal(setTelemetryEnabled(false), false)
+tel('pagehide', {})
+flush()
+assert.equal(sent.length, 3, 'telemetry sent after it was turned off on a page without storage')
+assert.equal(setTelemetryEnabled(true), true)
 storageThrows = false
 
 // One decision: no other source file reads or writes the stored choice.
