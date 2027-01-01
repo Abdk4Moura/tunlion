@@ -265,7 +265,7 @@ async fn end_session_tree(
 
 /// Stop remaining group members without aborting output readers. A signalled
 /// leader can exit before its descendants, which still hold the output pipes.
-async fn stop_session_tree(
+pub(crate) async fn stop_session_tree(
     child: &mut dyn ExecChild,
     first: TreeSignal,
     first_already_sent: bool,

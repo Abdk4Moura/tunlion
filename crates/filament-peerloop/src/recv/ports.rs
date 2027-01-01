@@ -368,6 +368,12 @@ pub trait RecvServers: Send + Sync {
     async fn reconcile_expose(&mut self, tunnel: &Arc<dyn MeshTunnel>) -> usize;
     /// A live `reload-expose` request.
     async fn reload_expose(&mut self) -> usize;
+    /// The host half of the built-in ssh server (process effects only), when
+    /// this build serves one.
+    #[cfg(feature = "ssh-server")]
+    fn ssh_host(&self) -> Option<Arc<dyn crate::ssh_server::SshHost>> {
+        None
+    }
 }
 
 /// The store reads behind forget and revoke: the store as raw text (the

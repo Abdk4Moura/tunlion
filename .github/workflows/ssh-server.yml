@@ -1,0 +1,116 @@
+# The built-in ssh server (crates/filament-peerloop/src/ssh_server.rs), on the
+# three server platforms.
+#
+#   linux    the OpenSSH end-to-end tests (two overlays in one process, a real
+#            ssh/scp/sftp/rsync client), then cli/tests/ssh-server-gates.sh:
+#            two real daemons with kernel overlays (root, a network namespace)
+#            and the latency of ssh against the native shell path.
+#   macos    the same OpenSSH end-to-end tests with macOS's client and
+#            sftp-server, and the account switch macOS has (su, no runuser)
+#            run for real as root: a login shell and an argv-exact command.
+#   windows  the server builds and its unit tests pass; the ConPTY relay's
+#            exit code is the shell's.
+name: ssh server
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "crates/filament-peerloop/src/ssh_server*.rs"
+      - "crates/filament-peerloop/src/l3/**"
+      - "crates/tunlion-access/src/filter.rs"
+      - "crates/filament-peerloop/src/shell/**"
+      - "crates/filament-peerloop/src/login_account.rs"
+      - "cli/src/ssh_host.rs"
+      - "cli/src/l2/ssh.rs"
+      - "cli/src/platform/**"
+      - "cli/tests/ssh-server-gates.sh"
+      - ".github/workflows/ssh-server.yml"
+  push:
+    branches: ["ci/ssh-server*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: OpenSSH client, sftp-server, rsync
+        run: sudo apt-get install -y --no-install-recommends openssh-client openssh-sftp-server rsync
+      - name: OpenSSH end to end (in process)
+        run: cargo test --locked -p tunlion-peerloop --features ssh-server --lib ssh_server
+      - name: Account switch and terminal exit code (CLI)
+        run: cargo test --locked -p tunlion --bin tunlion -- account_switch_tests a_terminal_gives_its_programs_exit_code
+      - name: Build the CLI (debug)
+        run: cargo build --locked -p tunlion --bin tunlion
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - name: Put systemd-resolved in the name-service path
+        run: |
+          sudo systemctl start systemd-resolved
+          if ! grep -Eq '^hosts:.*[[:space:]]resolve([[:space:]]|$)' /etc/nsswitch.conf; then
+            sudo sed -i -E 's/^hosts:[[:space:]]*/hosts: resolve [!UNAVAIL=return] /' /etc/nsswitch.conf
+          fi
+          sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+      - name: Two real daemons, kernel overlays, a plain OpenSSH client
+        run: sudo env "PATH=$PATH" "TUNLION_TEST_VENV=$(command -v python3)" bash cli/tests/ssh-server-gates.sh "$PWD/target/debug/tunlion" "$PWD/backend" "$PWD/ssh-server-evidence"
+      - name: Evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-server-linux-${{ github.run_id }}
+          path: ssh-server-evidence
+          if-no-files-found: warn
+          retention-days: 14
+
+  macos:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: OpenSSH end to end (in process, macOS client and sftp-server)
+        run: cargo test --locked -p tunlion-peerloop --features ssh-server --lib ssh_server
+      - name: Account switch and terminal exit code (CLI)
+        run: cargo test --locked -p tunlion --bin tunlion -- account_switch_tests a_terminal_gives_its_programs_exit_code shell_host
+      - name: The macOS account switch, for real (root, no runuser)
+        run: |
+          set -euo pipefail
+          user=tlsshci
+          sudo sysadminctl -addUser "$user" -shell /bin/zsh -password "$(openssl rand -hex 16)" >/dev/null 2>&1
+          # The terminal form `login_drop_argv` builds: a login shell of the account.
+          got=$(sudo su -l "$user" -c 'id -un')
+          [ "$got" = "$user" ] || { echo "::error::su -l ran as '$got'"; exit 1; }
+          # The argv-exact form `command_drop_argv` builds: every word one word.
+          got=$(sudo su -m "$user" -c 'exec "$0" "$@"' /usr/bin/printf '[%s]' 'a b' '$HOME' ";x")
+          [ "$got" = '[a b][$HOME][;x]' ] || { echo "::error::su -m argv came out as '$got'"; exit 1; }
+          got=$(sudo su -m "$user" -c 'exec "$0" "$@"' /usr/bin/id -un)
+          [ "$got" = "$user" ] || { echo "::error::su -m ran as '$got'"; exit 1; }
+          which runuser && { echo "::error::macOS has runuser now; revisit login_drop_argv"; exit 1; } || true
+          echo "su -l and su -m switch to $user as the platform adapter expects"
+
+  windows:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The CLI with the ssh server builds
+        run: cargo build --locked -p tunlion --bin tunlion
+      - name: The server's unit tests
+        run: cargo test --locked -p tunlion-peerloop --features ssh-server --lib ssh_server

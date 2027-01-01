@@ -681,6 +681,16 @@
         }
       ]
     },
+    "ssh_login": {
+      "says": "Who may log in over the built-in ssh server (tunlion's own server on the overlay address, port 22) and as which account: the device its overlay source address proves (Gate::device_at), asked the engine's shell question for that key (shell_gate_for_key) and the account for the login name (ssh_login_for over login_account::resolve; a name this machine does not lend asks for the default). Every session, command, subsystem and forward asks it, and a live connection is asked again on the revocation ticker and at lockdown; the auth callbacks decide nothing.",
+      "model": null,
+      "model_gap": "the model's shell probe is the same engine question; the ssh wire (auth none, channels) is not modelled",
+      "code": [
+        "crates/filament-peerloop/src/ssh_server.rs::admit"
+      ],
+      "guard": "crates/filament-peerloop/src/ssh_server.rs::one_function_decides_an_ssh_login",
+      "second_sources": []
+    },
     "overlay_capture": {
       "says": "Which packets to this device's overlay address go to a server the daemon runs itself instead of the host (the ssh server's 22, the named services' 80/443): TCP to an overlay address on a port registered with Gate::capture, from the peer's own overlay source. The filter lets them pass without the port rule (Own::daemon_served) because that server decides every connection and refuses in words.",
       "model": null,

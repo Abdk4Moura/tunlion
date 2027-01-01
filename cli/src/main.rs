@@ -335,6 +335,8 @@ mod l3_state;
 mod wg;
 mod shutdown;
 mod sshkeys;
+#[cfg(feature = "ssh-server")]
+mod ssh_host;
 #[cfg(test)]
 mod no_system_ssh_tests;
 mod local;

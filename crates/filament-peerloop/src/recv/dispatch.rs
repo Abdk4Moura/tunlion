@@ -1572,6 +1572,22 @@ async fn recv_run(
         }));
     }
 
+    // The built-in ssh server on the overlay's port 22: wherever this daemon
+    // serves shells by grants (no switch of its own), after the ready edge
+    // like any optional work, owned by this invocation.
+    #[cfg(feature = "ssh-server")]
+    if let (true, Some(m), Some(ssh)) = (l2_enabled && daemon, l3.as_ref(), ports.servers.ssh_host()) {
+        crate::ssh_server::set_lend(&shell_user);
+        let served = Arc::new(crate::ssh_server::Served { host: host.clone(), cache: access_cache.clone(), ssh, log: log.clone() });
+        let tunnel = m.clone();
+        let log = log.clone();
+        cleanup.tasks.push(tokio::spawn(async move {
+            if let Err(why) = crate::ssh_server::serve(tunnel, served).await {
+                log.say(&log.paint(Tone::Warn, &format!("  ssh on the overlay is off: {why}")));
+            }
+        }));
+    }
+
     // The deadline starts when the loop starts, not when the process did: the
     // caller asked "wait N seconds for a sender", not "be ready in N seconds".
     let receive_started = Instant::now();

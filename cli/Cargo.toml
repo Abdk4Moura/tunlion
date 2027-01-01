@@ -24,6 +24,7 @@ default = [
     "exec-server",
     "pty-server",
     "ssh-bootstrap",
+    "ssh-server",
     "dispatch",
     "fleet",
 ]
@@ -44,6 +45,10 @@ pty-server = ["filament-peerloop/pty-server", "dispatch"]
 # Inbound shell-bootstrap (report this device's ssh host keys to a peer that
 # runs `tunlion ssh`; nothing is written). Off: the peer receives an explicit deny.
 ssh-bootstrap = ["filament-peerloop/ssh-bootstrap", "dispatch"]
+# The built-in ssh server on the overlay address (port 22, captured in the
+# packet path): plain `ssh`, scp, sftp, rsync and VS Code reach the same shell
+# decision as `tunlion shell`. Needs the overlay, exec and PTY serving.
+ssh-server = ["filament-peerloop/ssh-server", "mesh", "exec-server", "pty-server"]
 # Daemon mount control plane (sshfs spawn/store). The wire/admission feature is
 # separate; reduced profiles keep `mount-server` off or omit this.
 mount-daemon = ["filament-peerloop/mount-daemon", "dispatch"]

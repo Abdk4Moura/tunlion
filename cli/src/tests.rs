@@ -134,7 +134,7 @@ fn path_within_bounds_the_share_root() {
     let root = tmp.join("tunlion-share");
     let docs = root.join("docs");
     let secrets = tmp.join("secrets");
-    let ssh_dir = tmp.join(".ssh");
+    let ssh_dir = tmp.join(".hidden");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::create_dir_all(&secrets).unwrap();
     std::fs::create_dir_all(&ssh_dir).unwrap();

@@ -279,13 +279,44 @@ pub(crate) fn login_for(
     shell_user: &Option<String>,
     who: &str,
 ) -> Result<Login, Refusal> {
+    with_lend(daemon, shell_user, |lend| {
+        login_account::resolve(lend, &gate.cover, requested).map_err(|r| Refusal::account(&r, who, gate.device.clone()))
+    })
+}
+
+/// [`login_for`] for an ssh login name ([`login_account::ssh_request`]).
+/// Pure.
+pub fn ssh_login_for(
+    daemon: &(String, bool),
+    user: &str,
+    gate: &crate::shell_gate::ShellGate,
+    shell_user: &Option<String>,
+    who: &str,
+) -> Result<Login, Refusal> {
+    let requested = with_lend(daemon, shell_user, |lend| login_account::ssh_request(lend, user));
+    login_for(daemon, requested, gate, shell_user, who)
+}
+
+/// The account an ssh login name is about, for the words of a refusal: the
+/// name when it is a request ([`login_account::ssh_request`]), else the
+/// default account; and whether it was named. Pure.
+pub fn ssh_account_asked(daemon: &(String, bool), user: &str, shell_user: &Option<String>) -> (String, bool) {
+    with_lend(daemon, shell_user, |lend| match login_account::ssh_request(lend, user) {
+        Some(u) => (u.to_string(), true),
+        None => (login_account::default_account(lend).unwrap_or_else(|| user.to_string()), false),
+    })
+}
+
+/// The machine's lend set: the daemon's account and the `shell-user`
+/// setting (comma separated).
+fn with_lend<T>(daemon: &(String, bool), shell_user: &Option<String>, f: impl FnOnce(&Lend) -> T) -> T {
     let (daemon, daemon_is_root) = (&daemon.0, daemon.1);
     let lent: Vec<String> = shell_user
         .as_deref()
         .map(|s| s.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
         .unwrap_or_default();
     let lend = Lend { daemon, daemon_is_root, accounts: &lent };
-    login_account::resolve(&lend, &gate.cover, requested).map_err(|r| Refusal::account(&r, who, gate.device.clone()))
+    f(&lend)
 }
 
 /// Admit one `exec-open` frame.

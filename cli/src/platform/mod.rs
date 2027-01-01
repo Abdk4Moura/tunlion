@@ -280,7 +280,7 @@ impl Paths {
         #[cfg(unix)]
         {
             let argv = match shell_user {
-                Some(user) => vec!["runuser".into(), "-l".into(), "--".into(), user.into()],
+                Some(user) => login_drop_argv(user),
                 None => parts,
             };
             (argv, true)
@@ -321,15 +321,7 @@ impl Paths {
         };
         #[cfg(unix)]
         {
-            let mut argv: Vec<String> = vec![
-                "runuser".into(),
-                "-p".into(),
-                "-u".into(),
-                user.into(),
-                "--".into(),
-            ];
-            argv.extend(direct);
-            Ok(argv)
+            Ok(command_drop_argv(user, direct))
         }
         #[cfg(not(unix))]
         {
@@ -2210,6 +2202,74 @@ fn audit_unlocked_config_read() {
             let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("CFG-AUDIT-UNLOCKED {name}\n").as_bytes());
         } else {
             panic!("test {name} reads the config dir without holding the config lock; take crate::tests::scratch_config_dir(..)");
+        }
+    }
+}
+
+/// The account switch for a login shell on a pseudoterminal, as this
+/// platform has it (root only; the account name passed
+/// `tunlion_objects::account_name_ok`, so it is never an option). Linux:
+/// util-linux `runuser -l`. macOS has no runuser: `su -l`, which root runs
+/// without a password. A one-shot command is added by
+/// `filament_peerloop::shell::ShellHost::exec_cmd_args`, which knows both forms.
+#[cfg(unix)]
+pub fn login_drop_argv(user: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec!["su".into(), "-l".into(), user.into()]
+    } else {
+        vec!["runuser".into(), "-l".into(), "--".into(), user.into()]
+    }
+}
+
+/// Is `argv` the [`login_drop_argv`] switch (a terminal for another
+/// account)? Pure.
+#[cfg(unix)]
+pub fn is_login_drop(argv: &[String]) -> bool {
+    let switch = login_drop_argv("x");
+    argv.first().and_then(|a| std::path::Path::new(a).file_name()) == Some(std::ffi::OsStr::new(&switch[0]))
+}
+
+/// The account switch for one command run argv-exact with the environment
+/// the exec path already built (`-p`/`-m`: nothing rewritten). Linux:
+/// `runuser -p -u <user> -- <argv>`. macOS: `su -m <user>` runs root's shell
+/// as the account with the environment kept; `exec "$0" "$@"` hands it the
+/// argv word for word, never re-parsed.
+#[cfg(unix)]
+pub fn command_drop_argv(user: &str, direct: Vec<String>) -> Vec<String> {
+    let mut argv: Vec<String> = if cfg!(target_os = "macos") {
+        vec!["su".into(), "-m".into(), user.into(), "-c".into(), r#"exec "$0" "$@""#.into()]
+    } else {
+        vec!["runuser".into(), "-p".into(), "-u".into(), user.into(), "--".into()]
+    };
+    argv.extend(direct);
+    argv
+}
+
+#[cfg(all(test, unix))]
+mod account_switch_tests {
+    use super::*;
+
+    /// The argv-exact form really is exact: each word arrives as one word,
+    /// whatever it holds. Run with this host's /bin/sh standing in for the
+    /// switch (the part after `-c` is what the account's shell is given).
+    #[test]
+    fn the_command_switch_passes_every_word_unparsed() {
+        let words = vec!["printf".to_string(), "[%s]".to_string(), "a b".to_string(), "$HOME".to_string(), "'q'".to_string(), ";x".to_string()];
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"exec "$0" "$@""#)
+            .args(&words)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[a b][$HOME]['q'][;x]");
+        let argv = command_drop_argv("alice", words.clone());
+        assert!(argv.ends_with(&words), "the command's words follow the switch unchanged");
+        if cfg!(target_os = "macos") {
+            assert_eq!(&argv[..5], ["su", "-m", "alice", "-c", r#"exec "$0" "$@""#]);
+            assert_eq!(login_drop_argv("alice"), ["su", "-l", "alice"]);
+        } else {
+            assert_eq!(&argv[..5], ["runuser", "-p", "-u", "alice", "--"]);
+            assert_eq!(login_drop_argv("alice"), ["runuser", "-l", "--", "alice"]);
         }
     }
 }

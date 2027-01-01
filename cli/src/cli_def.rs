@@ -1211,10 +1211,13 @@ pub(crate) enum Cmd {
     },
     /// Run your own ssh client to a device over tunlion.
     ///
-    /// Runs ssh with tunlion as its ProxyCommand, with your keys, agent and
-    /// ~/.ssh/config. tunlion installs nothing on the device (no key, no sshd
-    /// change), so your key must already be authorized there. Host keys are
-    /// fetched over tunlion and pinned in tunlion's own known_hosts.
+    /// Connects to the device's own ssh server on its overlay address (port
+    /// 22): no key, no password, the same grants as `tunlion shell`, and its
+    /// host key pinned from the device's key in tunlion's own known_hosts.
+    /// Plain `ssh <device>`, scp, sftp, rsync and VS Code reach the same
+    /// server. A device on an older tunlion gets ssh with tunlion as its
+    /// ProxyCommand to its own sshd, with your keys, agent and ssh config;
+    /// tunlion installs nothing on any device.
     Ssh {
         /// Known device (petname) to connect to
         peer: String,

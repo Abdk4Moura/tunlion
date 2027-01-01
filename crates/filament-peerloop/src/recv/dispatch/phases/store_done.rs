@@ -1256,6 +1256,9 @@ impl RecvLoop<'_> {
                             .servers
                             .apply_reconfigure(&key, &mut *dir, &mut *shell_user, &mut *sess, &sio)
                             .await;
+                        // The ssh server reads the lend set at every login.
+                        #[cfg(feature = "ssh-server")]
+                        crate::ssh_server::set_lend(shell_user);
                         // The exit node in use follows the setting at once.
                         #[cfg(feature = "mesh")]
                         if let (true, Some(m)) = (key == "exit-node", l3.as_ref()) {

@@ -86,6 +86,7 @@ mod android {
 pub struct ShellControl {
     resize: Box<dyn FnMut(u16, u16) + Send>,
     end: Box<dyn FnMut() + Send>,
+    wait: Box<dyn FnMut() -> Option<u32> + Send>,
 }
 
 impl ShellControl {
@@ -100,6 +101,22 @@ impl ShellControl {
     pub fn end(&mut self) {
         (self.end)()
     }
+
+    /// Wait for the shell to end (its terminal's output has ended) and give
+    /// its exit code. Blocking.
+    pub fn wait(&mut self) -> Option<u32> {
+        (self.wait)()
+    }
+}
+
+/// A reaped child's exit code.
+#[cfg(not(target_os = "android"))]
+fn exit_code(status: std::io::Result<portable_pty::ExitStatus>) -> Option<u32> {
+    status.ok().map(|s| s.exit_code())
+}
+#[cfg(target_os = "android")]
+fn exit_code(_status: std::io::Result<()>) -> Option<u32> {
+    None
 }
 
 /// A shell's pseudoterminal: output reader, input writer, and its control.
@@ -135,12 +152,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         // target's identity is runuser's job (it resets HOME/USER/LOGNAME/
         // SHELL/PATH), but the daemon's TUNLION_CONFIG_DIR must not follow it
         // there (#602 is same-account only).
-        let dropped = argv.first().is_some_and(|a| {
-            std::path::Path::new(a)
-                .file_name()
-                .and_then(|n| n.to_str())
-                == Some("runuser")
-        });
+        let dropped = crate::platform::is_login_drop(argv);
         let daemon: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
@@ -172,10 +184,14 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         cmd.env("COLORTERM", "truecolor");
         cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, filament_peerloop::served_procs::session_marker());
         cmd.cwd(crate::platform::Paths::home_dir());
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
+        let child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
         // Lockdown ends this shell's whole tree from its recorded ids, for as
         // long as the session lives (the guard goes with `end` below).
         let mut root = child.process_id().map(filament_peerloop::served_procs::record_root);
+        // One child, reaped by whichever comes first: its natural end
+        // (`wait`, after its output ended) or the session's (`end`).
+        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        let waited = child.clone();
         drop(pair.slave); // close our copy so the shell owns the only slave
         let master = pair.master;
         let reader = master.try_clone_reader().map_err(|e| format!("pty: {e}"))?;
@@ -185,10 +201,12 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
                 let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
             }),
             end: Box::new(move || {
+                let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = child.kill();
                 let _ = child.wait();
                 drop(root.take());
             }),
+            wait: Box::new(move || exit_code(waited.lock().unwrap_or_else(|p| p.into_inner()).wait())),
         };
         Ok((reader, writer, control))
     }
@@ -217,7 +235,8 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
                 }
             }
         });
-        let mut child = pty.child;
+        let child = std::sync::Arc::new(std::sync::Mutex::new(pty.child));
+        let waited = child.clone();
         let control = ShellControl {
             // Unbounded send, so this never blocks the session loop. A failed
             // send means the relay's resize pipe is gone; the reader thread hits
@@ -226,9 +245,12 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
                 let _ = tx.send((cols, rows));
             }),
             end: Box::new(move || {
+                let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = child.kill();
                 let _ = child.wait();
             }),
+            // The relay exits with the shell's code (`win_pty::relay`).
+            wait: Box::new(move || waited.lock().unwrap_or_else(|p| p.into_inner()).exit_code()),
         };
         Ok((pty.reader, pty.writer, control))
     }
@@ -276,6 +298,20 @@ mod tests {
         }
         control.end();
         String::from_utf8_lossy(&text).trim().to_string()
+    }
+
+    /// The shell's own exit code comes back once its output ends.
+    #[test]
+    fn a_terminal_gives_its_programs_exit_code() {
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "echo bye; exit 7".to_string()];
+        let (mut out, _input, mut control) = spawn_shell(&argv, 80, 24, "xterm").unwrap();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(control.wait(), Some(7));
     }
 
     /// A client that cannot tell its terminal's size sends 0x0. That is an
