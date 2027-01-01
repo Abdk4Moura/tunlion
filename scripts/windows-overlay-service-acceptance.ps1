@@ -163,7 +163,7 @@ $ips = Get-NetIPAddress -InterfaceAlias $Adapter -ErrorAction SilentlyContinue
 $null = Check 'adapter-has-overlay-addresses' (($ips.IPAddress -contains $v4) -and ($ips.IPAddress -contains $v6)) ($ips | Select-Object IPAddress, PrefixLength)
 $routes = Get-NetRoute -InterfaceAlias $Adapter -ErrorAction SilentlyContinue
 $null = Check 'adapter-has-overlay-routes' (@($routes | Where-Object { $_.DestinationPrefix -like '198.18.*' -or $_.DestinationPrefix -like 'fd*' }).Count -ge 2) ($routes | Select-Object DestinationPrefix, NextHop)
-$nrpt = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'tunlion' }
+$nrpt = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq "tunlion:$Adapter" }
 $null = Check 'device-name-rules-registered' (@($nrpt).Count -ge 1) ($nrpt | Select-Object Namespace, NameServers)
 $resolved = $null
 $deadline = (Get-Date).AddSeconds(60)
@@ -187,7 +187,7 @@ do {
   if (-not $gone) { Start-Sleep -Seconds 1 }
 } while (-not $gone -and (Get-Date) -lt $deadline)
 $null = Check 'down-removes-the-adapter' $gone $down.out
-$left = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'tunlion' }
+$left = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq "tunlion:$Adapter" }
 $null = Check 'down-removes-the-name-rules' (@($left).Count -eq 0) ($left | Select-Object Namespace)
 Unregister-ScheduledTask -TaskName 'tlsvc-daemon' -Confirm:$false -ErrorAction SilentlyContinue
 Get-Content -Raw $daemonOut -ErrorAction SilentlyContinue | Set-Content (Join-Path $Ev 'daemon.txt')

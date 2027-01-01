@@ -6,7 +6,6 @@
 use super::*;
 use crate::l3::tun::helper::{one_line, parse, validate, Host, Refused, Request};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::net::IpAddr;
 use std::os::windows::io::AsRawHandle;
@@ -24,9 +23,6 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 /// How long a connection may sit before `open`; after it the session is the
 /// daemon's for as long as the overlay is up.
 const OPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
-/// How long a second connection waits for the first session to end (a
-/// daemon reopening its overlay closes the old session just before).
-const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Packets queued per direction before the sender waits.
 const PACKET_QUEUE: usize = 1024;
 /// Control lines queued per direction: a client that does not read its
@@ -383,7 +379,10 @@ async fn session(
         let _ = wr.flush().await;
         return;
     }
-    let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, slot.acquire_owned()).await else {
+    // A daemon reopening its overlay ends its old session first; that
+    // session's teardown (the name rules, the adapter) takes seconds, and
+    // the new one queues behind it within its own open deadline.
+    let Ok(Ok(_permit)) = tokio::time::timeout_at(deadline, slot.acquire_owned()).await else {
         note("refused a second session");
         let _ = put_frame(&mut wr, FRAME_CONTROL, b"err busy: another session holds the overlay service").await;
         return;
@@ -648,7 +647,10 @@ fn routing_table() -> Result<Vec<(Prefix, String)>> {
 struct Conn {
     ctrl: mpsc::Sender<Vec<u8>>,
     /// Replies owed, oldest first: the service answers in order.
-    replies: Mutex<VecDeque<oneshot::Sender<String>>>,
+    replies: Owed<oneshot::Sender<String>>,
+    /// Sent to end this connection's tasks, which hold the pipe's halves.
+    stop: tokio::sync::watch::Sender<bool>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 static CURRENT: Mutex<Option<Arc<Conn>>> = Mutex::new(None);
@@ -663,16 +665,30 @@ pub fn attached() -> bool {
 }
 
 impl Conn {
-    /// Queue `line`; the reply arrives on the returned receiver.
+    /// Queue `line`; the reply arrives on the returned receiver. A line the
+    /// queue refuses is owed nothing ([`Owed::ask`]).
     fn ask(&self, line: &str) -> Result<oneshot::Receiver<String>> {
         let (tx, rx) = oneshot::channel();
-        let mut q = self.replies.lock().unwrap_or_else(|p| p.into_inner());
-        q.push_back(tx);
-        self.ctrl.try_send(line.as_bytes().to_vec()).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => anyhow!("{CONTROL_QUEUE} overlay service requests are already waiting"),
-            mpsc::error::TrySendError::Closed(_) => anyhow!("the overlay service session ended"),
+        self.replies.ask(tx, || {
+            self.ctrl.try_send(line.as_bytes().to_vec()).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => anyhow!("{CONTROL_QUEUE} overlay service requests are already waiting"),
+                mpsc::error::TrySendError::Closed(_) => anyhow!("the overlay service session ended"),
+            })
         })?;
         Ok(rx)
+    }
+
+    /// End this connection and wait until its pipe is closed, so the
+    /// service starts tearing the session down now. From a blocking-pool
+    /// thread.
+    fn end_blocking(&self) {
+        let _ = self.stop.send(true);
+        let tasks: Vec<_> = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|p| p.into_inner()));
+        tokio::runtime::Handle::current().block_on(async {
+            for t in tasks {
+                let _ = t.await;
+            }
+        });
     }
 }
 
@@ -762,30 +778,44 @@ fn connect_blocking() -> Result<tokio::net::windows::named_pipe::NamedPipeClient
 /// Open a session for `cidr` (`<overlay v6>/128`) with `mtu`: the adapter
 /// the service created, and the packet side. From a blocking-pool thread.
 pub fn attach(cidr: &str, mtu: u32) -> Result<(Attached, String)> {
-    // The service serves one session: end ours before asking for another.
-    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    // The service serves one session: end ours, and wait until its pipe is
+    // closed, before asking for another (the service queues the new one
+    // behind the old one's teardown).
+    let old = CURRENT.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(old) = old {
+        old.end_blocking();
+    }
     let pipe = connect_blocking()?;
     let (mut rd, wr) = tokio::io::split(pipe);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(PACKET_QUEUE);
-    let conn = Arc::new(Conn { ctrl: ctrl_tx, replies: Mutex::new(VecDeque::new()) });
+    let (stop, _) = tokio::sync::watch::channel(false);
+    let conn = Arc::new(Conn { ctrl: ctrl_tx, replies: Owed::new(), stop, tasks: Mutex::new(Vec::new()) });
     // Owed before anything can arrive: a refusal comes at once.
     let line = format!("open {cidr} {mtu}");
     let rx = conn.ask(&line)?;
-    tokio::spawn(write_frames(wr, ctrl_rx, out_rx));
+    let mut stop_w = conn.stop.subscribe();
+    let writer = tokio::spawn(async move {
+        tokio::select! {
+            _ = stop_w.changed() => {}
+            () = write_frames(wr, ctrl_rx, out_rx) => {}
+        }
+    });
     let reader = conn.clone();
-    tokio::spawn(async move {
+    let mut stop_r = conn.stop.subscribe();
+    let reading = tokio::spawn(async move {
         loop {
-            // The device dropped its receiver: end the session (the pipe
-            // closes once both halves are gone).
+            // The device dropped its receiver, or the connection was ended:
+            // end the session (the pipe closes once both halves are gone).
             let frame = tokio::select! {
                 () = in_tx.closed() => break,
+                _ = stop_r.changed() => break,
                 f = read_frame(&mut rd) => f,
             };
             match frame {
                 Ok((FRAME_CONTROL, body)) => {
-                    let owed = reader.replies.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                    let owed = reader.replies.answered();
                     match owed {
                         Some(tx) => {
                             let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
@@ -802,8 +832,9 @@ pub fn attach(cidr: &str, mtu: u32) -> Result<(Attached, String)> {
             }
         }
         // Every owed reply fails; the device's recv ends.
-        reader.replies.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        reader.replies.fail_all();
     });
+    conn.tasks.lock().unwrap_or_else(|p| p.into_inner()).extend([writer, reading]);
     let name = answer(&line, rx.blocking_recv())?;
     if !crate::l3::tun::overlay_svc::adapter_name_ok(&name) {
         bail!("the overlay service named its adapter `{name}`");

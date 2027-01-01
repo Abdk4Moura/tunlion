@@ -146,7 +146,7 @@ mod health;
 mod names_svc;
 pub mod resolve1;
 pub use crate::access_store::mesh_label_of;
-pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
+pub use names_svc::{host_domains_now, nrpt_comment, nrpt_comment_is_ours, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
 pub mod too_big;
