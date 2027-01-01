@@ -273,15 +273,21 @@ class DeviceAuthorityUiTest {
             actions = listOf(CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, "Remote receiver authorization is not observed")))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("Stored laptop").performClick()
-        // The core gave no Details rows here: no fold, and nothing says unknown.
-        compose.onNodeWithText("Details").assertDoesNotExist()
-        compose.onNodeWithText("UNKNOWN").assertDoesNotExist()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
-        compose.onNodeWithText("Not reached yet").assertExists()
+        // The link state is said in the page's header, in the core's words
+        // (`linkText`); the Details fold no longer repeats it.
+        compose.onAllNodesWithText("not reached yet", substring = true).onFirst().assertExists()
         // The app makes no send decision of its own: with the core's answer "unknown" there is no
         // button at all, not even a "try" one, and the core's reason is what the page says.
         compose.onNodeWithText("Try sending a file").assertDoesNotExist()
         compose.onAllNodesWithText("Remote receiver authorization is not observed").onFirst().assertExists()
+        // The core's one Details row for a paired peer is how it joined
+        // (`SnapshotCore` answers `policyOf`, as the core does); the fold shows
+        // it and nothing that says unknown. Checked last: opening the fold
+        // scrolls the top of the page out of the list.
+        compose.onNodeWithText("Details").performScrollTo().performClick()
+        compose.onNodeWithText("Paired with a code").performScrollTo().assertExists()
+        compose.onNodeWithText("UNKNOWN").assertDoesNotExist()
     }
 
     @Test fun detailsNeverShowTheFullDeviceKey() {
