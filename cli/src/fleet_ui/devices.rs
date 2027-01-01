@@ -123,9 +123,7 @@ pub fn render_devices_for(
         lines.push(String::new());
     };
 
-    let sec = |t: DeviceTier| (t.word(), t.about());
-    let (w, a) = sec(DeviceTier::Fleet);
-    section(&mut lines, w, a, tier(DeviceTier::Fleet).collect());
+    section(&mut lines, DeviceTier::Fleet.word(), DeviceTier::Fleet.about(), tier(DeviceTier::Fleet).collect());
     // A device the owner enrolled without a name goes by its key name: say how
     // to name it (the one resolver reads the key name back).
     let unnamed: Vec<(String, String)> = tier(DeviceTier::Fleet)
@@ -169,16 +167,14 @@ pub fn render_devices_for(
     }
 
     for t in [DeviceTier::External, DeviceTier::Paired] {
-        let (w, a) = sec(t);
-        section(&mut lines, w, a, tier(t).collect());
+        section(&mut lines, t.word(), t.about(), tier(t).collect());
     }
 
     // One fix line for the section, under the detail column, as `doctor`
     // writes its fixes.
     let review: Vec<_> = tier(DeviceTier::NeedsReview).collect();
     if !review.is_empty() {
-        let (w, a) = sec(DeviceTier::NeedsReview);
-        section(&mut lines, w, a, review);
+        section(&mut lines, DeviceTier::NeedsReview.word(), DeviceTier::NeedsReview.about(), review);
         // Under the detail column, unless that would run past 80 columns.
         let hint = review_hint(owner_here);
         let indent = (4 + w + 1 + 9).min(80 - hint.chars().count());
