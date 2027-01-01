@@ -1119,6 +1119,11 @@ fn signer_for(pk: &PublicKey, kind: Kind, creds: &BTreeSet<PublicKey>) -> Option
     }
 }
 
+/// A time that may be unsaid, as the engine's `0` for "not said".
+fn to_time_or_zero(t: Option<Time>) -> i64 {
+    t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(0)
+}
+
 fn to_time(t: Option<Time>) -> i64 {
     t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(FOREVER)
 }
@@ -1277,6 +1282,14 @@ fn resolve_never(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option
     Some(AccessObject::Never { who: convert_grantee(who), verb: convert_verb(*verb), on: convert_target(on), signer })
 }
 
+fn resolve_publish(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<AccessObject> {
+    let (object, signer_pk) = store.named(h)?;
+    let Object::Publish { service, port, at } = object else { return None };
+    let dev = signer_pk.device_key()?;
+    let signer = signer_for(signer_pk, Kind::Publish, creds)?;
+    Some(AccessObject::Publish { device: device_id(&dev), service: service.clone(), port: *port, at: to_time_or_zero(*at), signer })
+}
+
 /// A redeem's proof under one auth key's public key: an Ed25519 check,
 /// made once per process for the same bytes. The answer is a fact about
 /// immutable inputs (the key, the signed message, the proof), and every
@@ -1385,12 +1398,13 @@ fn convert_object(
         Object::Pair { subject, until, introduced_by } => {
             Some(AccessObject::Pair(pair_of(signer_pk, subject, *until, introduced_by, signer)?))
         }
-        Object::Publish { service, port } => {
+        Object::Publish { service, port, at } => {
             let dev = signer_pk.device_key()?;
             Some(AccessObject::Publish {
                 device: device_id(&dev),
                 service: service.clone(),
                 port: *port,
+                at: to_time_or_zero(*at),
                 signer,
             })
         }
@@ -1400,7 +1414,10 @@ fn convert_object(
                 Some(g) => Revoked::Grant(g),
                 None => match resolve_allowance(store, grant, creds) {
                     Some(a) => Revoked::Allowance(a),
-                    None => Revoked::Never(Box::new(resolve_never(store, grant, creds)?)),
+                    None => match resolve_never(store, grant, creds) {
+                        Some(n) => Revoked::Never(Box::new(n)),
+                        None => Revoked::Publish(Box::new(resolve_publish(store, grant, creds)?)),
+                    },
                 },
             },
             signer,
@@ -3465,11 +3482,26 @@ fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bo
         },
         Object::Revoke { grant } => store.get(grant).is_some_and(|gs| match &gs.object {
             Object::Grant(g) | Object::Answer { scope: Some(g), .. } => grant_involves_peer(g, peer),
+            Object::Publish { .. } => publish_visible_to_outsider(store, gs, peer),
             _ => false,
         }),
+        Object::Publish { .. } => publish_visible_to_outsider(store, s, peer),
         Object::Freeze { device } | Object::Remove { device } => device == peer,
         _ => false,
     }
+}
+
+/// An outsider learns a service only when a grant on it names the outsider:
+/// then it can resolve the name it may use (`jellyfin.<its name for us>`),
+/// and nothing else this device serves.
+fn publish_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+    let (Object::Publish { service, .. }, Some(dev)) = (&s.object, s.signer.device_key()) else { return false };
+    store.of_kind(Kind::Grant).any(|(_, gs)| match &gs.object {
+        Object::Grant(g) => {
+            matches!(&g.target, Target::Service(d, n) if *d == dev && n == service) && grant_involves_peer(g, peer)
+        }
+        _ => false,
+    })
 }
 
 fn history_within_retention(store: &Store, now: u64) -> BTreeSet<Hash> {
@@ -8825,7 +8857,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "jellyfin".into(), port: 8096 },
+                Object::Publish { service: "jellyfin".into(), port: 8096, at: None },
             ))
             .unwrap();
         pstore
@@ -8871,7 +8903,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "metrics".into(), port: 9100 },
+                Object::Publish { service: "metrics".into(), port: 9100, at: None },
             ))
             .unwrap();
         pstore
@@ -9298,7 +9330,7 @@ mod tests {
             let grant = Grant { accounts: None, intro: None, from: Grantee::Device(other), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(dev(i)), until: None };
             vec![
                 sign_ed(&kps[i].0, Object::History { seq: 0, at: 100, subject: other, verb: "shell".into(), outcome: "denied".into(), prev: [0; 32] }),
-                sign_ed(&kps[i].0, Object::Publish { service: format!("p{i}"), port: 9000 + i as u16 }),
+                sign_ed(&kps[i].0, Object::Publish { service: format!("p{i}"), port: 9000 + i as u16, at: None }),
                 sign_ed(&kps[i].0, Object::Grant(grant.clone())),
                 sign_ed(&kps[i].0, Object::Request { grant, at: 100, note: None }),
             ]
@@ -9415,7 +9447,7 @@ mod tests {
         // The member's own device-layer objects, made while it was offline.
         let mut member_only: Vec<Signed> = Vec::new();
         for port in [39555u16, 39557, 39777, 39998, 40001, 40002] {
-            member_only.push(sign_ed(&b_kp, Object::Publish { service: format!("p{port}"), port }));
+            member_only.push(sign_ed(&b_kp, Object::Publish { service: format!("p{port}"), port, at: None }));
             member_only.push(sign_ed(&b_kp, grant(a_dev, Target::Service(b_dev, format!("p{port}")))));
         }
         let open = |tag: &str, objs: &[&Signed]| {
@@ -12535,7 +12567,7 @@ mod tests {
             .map(|p| {
                 sign_ed(
                     &out_kp,
-                    Object::Publish { service: format!("svc-{p}"), port: 8000 + p as u16 },
+                    Object::Publish { service: format!("svc-{p}"), port: 8000 + p as u16, at: None },
                 )
                 .encode()
             })
@@ -12874,7 +12906,7 @@ mod tests {
             .map(|i| {
                 sign_ed(
                     &runner_kp,
-                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16 },
+                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16, at: None },
                 )
                 .encode()
             })
@@ -13393,6 +13425,7 @@ mod tests {
                     Object::Publish {
                         service: format!("svc-{i}"),
                         port: 9100 + i,
+                        at: None,
                     },
                 ))
                 .unwrap();

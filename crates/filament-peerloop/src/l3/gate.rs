@@ -789,7 +789,7 @@ mod tests {
             signed.hash()
         }
         fn publish(&mut self, port: u16) {
-            self.here(OObject::Publish { service: "web".into(), port });
+            self.here(OObject::Publish { service: "web".into(), port, at: None });
         }
         /// A connect grant made under the pair `intro`.
         fn connect(&mut self, to: OGrantee, intro: [u8; 32]) {
@@ -1456,7 +1456,7 @@ mod tests {
 
         // Publish 8096 and grant connect to ci group and outsider.
         store
-            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), port: 8096 }), &v)
+            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), port: 8096, at: None }), &v)
             .unwrap();
         store
             .insert(

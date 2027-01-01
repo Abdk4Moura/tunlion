@@ -143,6 +143,9 @@ pub enum Revoked {
     Allowance(Allowance),
     /// A never (an [`Object::Never`]): revoked only with owner proof.
     Never(Box<Object>),
+    /// A publish (an [`Object::Publish`]): revoked by the device that
+    /// published it, or with owner proof. Stops or renames a service.
+    Publish(Box<Object>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -179,7 +182,9 @@ pub enum Object {
     /// Our `device` is itself enrolled in the linked mesh `mesh`.
     LinkEnrol { device: Id, mesh: Id },
     Pair(Pair),
-    Publish { device: Id, service: Id, port: u16, signer: Signer },
+    /// `at`: when its device published it (0: not said); the newest on a
+    /// port or of a name holds.
+    Publish { device: Id, service: Id, port: u16, at: Time, signer: Signer },
     Grant(Grant),
     /// Names the grant or the allowance it revokes.
     Revoke { of: Revoked, signer: Signer },

@@ -1145,6 +1145,17 @@ impl L3 {
         {
             apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
         }
+        // A publish, rename or stop (here or arriving by gossip) changes the
+        // names served: rebuild the zone now rather than at its next tick.
+        let names = self.names_svc.clone();
+        if let Ok(true) = tokio::task::spawn_blocking({
+            let names = names.clone();
+            move || names.services_changed()
+        })
+        .await
+        {
+            names.rebuild_soon();
+        }
     }
 
     /// This node's overlay address (crypto mode only).
@@ -4270,7 +4281,7 @@ mod peerlink_tests {
             owner(Object::Mesh { window: 3600, until: None }),
             owner(Object::Enrol { device: me, until: None, name: None }),
             pair,
-            here(Object::Publish { service: "web".into(), port }),
+            here(Object::Publish { service: "web".into(), port, at: None }),
             here(Object::Grant(Grant { accounts: None,
                 intro: Some(pair_hash),
                 from: Grantee::Device(a),

@@ -679,6 +679,21 @@ pub fn engine_now(clock_now: u64, store: &Store, self_key: Option<&DeviceKey>, l
     (now != 0).then_some(now)
 }
 
+/// Every live service in a verified store: `(device, name, port)`, as the
+/// engine decides it ([`Engine::services`]). The names zone, the front door
+/// and every listing read this; none picks publishes itself. Pure. Empty
+/// with no trusted time (nothing time-bound can be judged).
+pub fn services_in(store: &Store, local: &LocalState, self_key: &DeviceKey, clock_now: u64) -> Vec<(DeviceKey, String, u16)> {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return Vec::new() };
+    let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), overlay_prefixes(), now);
+    let engine = b.engine(now);
+    engine
+        .services()
+        .iter()
+        .filter_map(|(d, n, p)| Some((access_store::parse_device_id(d)?, n.clone(), *p)))
+        .collect()
+}
+
 /// Decide from a verified store snapshot, knowing no address of this host:
 /// a Route ask is refused. Pure: no I/O, no clock read.
 pub fn decide_in(
