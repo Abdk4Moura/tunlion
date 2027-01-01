@@ -62,9 +62,10 @@ pub(crate) struct Ceremony {
 }
 
 impl Ceremony {
-    /// [`Ceremony::begin`] for `freeze`, `remove` and `rename`: an unattended --json
-    /// run with no --yes and no named proof unlocks the owner key (phone,
-    /// then Touch ID / Windows Hello / the OS password) instead of queueing.
+    /// How this run goes, once, from the terminal and the flags
+    /// ([`owner_sign::mode_here_unlock`]): an unattended --json run with no
+    /// --yes and no named proof unlocks the owner key (phone, then Touch ID /
+    /// Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
         Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
     }
