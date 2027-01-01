@@ -415,9 +415,8 @@ release build failed and nothing was published under it.
   last release and the previous commit) through pairing, exec and a send.
 
 ### Known issues
-- Pairing a phone from the desktop window can fail to show the phone; pair
-  from the phone's code screen or the CLI (`tunlion add`) until the next
-  release.
+- A phone you just paired from the desktop window is listed under "Show N
+  offline" until you turn tunlion on in the phone app.
 - A device that joined with a group join key may not be offered as an exit
   node; devices added as your own devices work.
 
