@@ -1147,16 +1147,33 @@ def step_exit_node(run):
     # The desktop's Settings picker offers it (the words the owner sees).
     d = run.desktop
     d.click("Settings.*", "page tab")
-    d.wait_has(rf"({re.escape(ROUTER_NAME)}|{re.escape(rkey[:8])})", 60,
+    # The picker's rows are in the tree only while it is open: open it, read
+    # them, close it.
+    d.click(r"Exit node", "combo box")
+    d.wait_has(rf"\] ({re.escape(ROUTER_NAME)}|{re.escape(rkey[:8])})", 60,
                f"the desktop's Settings never offered {ROUTER_NAME} as an exit node")
     d.shot("settings-exit-node")
+    run.sh(["xdotool", "key", "Escape"], env=run.xenv, timeout=10)
     pick = ROUTER_NAME if any(ROUTER_NAME in a for a in exits(desk).get("allowed", [])) else rkey
     desk.cli("set", "exit-node", pick, timeout=30)
-    run.wait_for(f"the desktop never put {ROUTER_NAME} in use", lambda: exits(desk).get("inUse") in (pick, ROUTER_NAME,
-                                                                                                    rkey), 60, 2)
+    # Only a kernel TUN can capture this device's traffic: a desktop on the
+    # userspace overlay (no CAP_NET_ADMIN, as the AppImage's own daemon runs
+    # here) lists and picks an exit it can never put in use.
+    st = desk.json("status")
+    mode = ((st.get("data", st) or {}).get("l3") or {}).get("mode")
+    if mode == "kernel":
+        run.wait_for(f"the desktop never put {ROUTER_NAME} in use",
+                     lambda: exits(desk).get("inUse") in (pick, ROUTER_NAME, rkey), 60, 2)
     desk.cli("set", "exit-node", "none", timeout=30)
     run.wait_for("the desktop's exit node stayed in use after None", lambda: not exits(desk).get("inUse"), 60, 2)
-    said = f"{ROUTER_NAME} (kernel TUN, own namespace) listed, selected and turned off on the desktop"
+    if mode == "kernel":
+        said = f"{ROUTER_NAME} (kernel TUN, own namespace) listed, offered, put in use and turned off on the desktop"
+    else:
+        run.verdict("NOTE", "exit-node-desktop-userspace",
+                    f"the desktop's overlay is {mode}: it lists and picks {ROUTER_NAME} but cannot put it in use, "
+                    f"and its status says no reason (inUse stays null)")
+        said = (f"{ROUTER_NAME} (kernel TUN, own namespace) listed, offered and picked on the desktop; "
+                f"in use not checked there (its overlay is {mode})")
     if "phone" not in " ".join(receivers):
         return said + "; the phone's egress is not checked (the phone is not paired)"
     return said + "; " + phone_exit_egress(run, ROUTER_NAME)
