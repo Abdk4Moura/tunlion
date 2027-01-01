@@ -1707,6 +1707,33 @@
           "topology": "local-fixture"
         }
       ]
+    },
+    {
+      "path": "scripts/owner-rehearsal.sh",
+      "disposition": "operational",
+      "entrypoint": "bash scripts/owner-rehearsal.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "scripts/owner-rehearsal/rehearsal.py",
+      "disposition": "support",
+      "invoked_by": [
+        "scripts/owner-rehearsal.sh"
+      ]
+    },
+    {
+      "path": "scripts/owner-rehearsal/lib/bus.py",
+      "disposition": "support",
+      "invoked_by": [
+        "scripts/owner-rehearsal/rehearsal.py"
+      ]
     }
   ],
   "verdict_debt": [

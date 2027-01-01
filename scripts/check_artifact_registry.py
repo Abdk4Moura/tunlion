@@ -25,6 +25,8 @@ SCAN_ROOTS = (
     "scripts/macos-utun-helper-acceptance.sh",
     "scripts/macos-utun-helper-linux-peer.sh",
     "scripts/demo/",
+    "scripts/owner-rehearsal.sh",
+    "scripts/owner-rehearsal/",
 )
 DISPOSITIONS = {"required", "diagnostic", "retired", "operational", "support"}
 PLATFORMS = {"linux", "macos", "windows", "portable"}
