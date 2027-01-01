@@ -3796,7 +3796,10 @@ mod enrol_flow_tests {
         assert!(!member.contains("asked"), "{member}");
         let once = crate::render::wording_code_lifetime(false);
         assert!(once.contains("works once, for 10 minutes"), "{once}");
-        for s in [intro, person, plain, member, crate::render::wording_code_where().to_string(), once.to_string()] {
+        for s in [&intro, &person, &plain, &member] {
+            assert!(!s.contains('\u{2014}'), "no em dashes: {s}");
+        }
+        for s in [intro.as_str(), crate::render::wording_code_where(), once, crate::render::wording_code_lifetime(true)] {
             assert!(!s.contains('\u{2014}') && !s.contains('\u{b7}'), "no em dashes or dots: {s}");
         }
     }

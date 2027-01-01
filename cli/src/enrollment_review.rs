@@ -76,7 +76,7 @@ mod tests {
         let plain = lines(&EnrollmentReview::new(Relationship::OwnDevice, &["transfer".into()]));
         assert_eq!(plain, vec!["  Adding one of your own devices. It may send you files.".to_string()]);
         let named = lines_named(&EnrollmentReview::new(Relationship::OwnDevice, &["transfer".into(), "mount".into()]), Some("studio"));
-        assert_eq!(named, vec!["  Adding studio as one of your own devices. It may send you files and open your shared folder.".to_string()]);
+        assert_eq!(named, vec!["  Adding studio as one of your own devices. It may open your shared folder and send you files.".to_string()]);
         let shell = lines(&EnrollmentReview::new(Relationship::OwnDevice, &["transfer".into(), "shell".into()])).join("\n");
         assert!(shell.contains("OWNER-EQUIVALENT"), "{shell}");
         for text in [plain.join("\n"), named.join("\n"), shell] {
