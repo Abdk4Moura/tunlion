@@ -75,7 +75,7 @@ impl AskCore for Core {
 /// (cli/tests/phone_ask_pty.rs).
 pub(crate) fn core(dir: &Path) -> Box<dyn AskCore> {
     #[cfg(feature = "test-hooks")]
-    if let Some(s) = scripted::Scripted::from_env() {
+    if let Some(s) = scripted::Scripted::from_env_blocking() {
         return Box::new(s);
     }
     Box::new(Core(dir.to_path_buf()))
@@ -1134,7 +1134,7 @@ pub(crate) mod scripted {
         }
 
         #[cfg(feature = "test-hooks")]
-        pub(crate) fn from_env() -> Option<Scripted> {
+        pub(crate) fn from_env_blocking() -> Option<Scripted> {
             let path = std::env::var_os("TUNLION_TEST_PHONE_ASK")?;
             let raw = std::fs::read(path).ok()?;
             serde_json::from_slice(&raw).ok().map(Scripted::new)
@@ -1146,7 +1146,7 @@ pub(crate) mod scripted {
             self.state.lock().map(|s| s.log.clone()).unwrap_or_default()
         }
 
-        fn note(&self, st: &mut State, line: String) {
+        fn note_blocking(&self, st: &mut State, line: String) {
             if let Some(p) = &self.script.log {
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -1210,7 +1210,7 @@ pub(crate) mod scripted {
             let ask_id = Signed::sign(object, PublicKey::ed25519([0; 32]), |_| Vec::new()).hash();
             let number = tunlion_access::owner_ask::number(&ask_id);
             st.open = Some((ask_id, n.min(self.script.asks.len() - 1), ask, false));
-            self.note(&mut st, format!("start {number:02}"));
+            self.note_blocking(&mut st, format!("start {number:02}"));
             Ok(AskStarted { ask_id, number, receivers: self.rx(), expires_at: now + tunlion_access::owner_ask::ASK_TTL as u64 })
         }
         fn poll(&self, ask_id: &Hash, _now: u64) -> AskEvent {
@@ -1240,20 +1240,20 @@ pub(crate) mod scripted {
             if let Some(open) = st.open.as_mut().filter(|o| o.0 == *ask_id) {
                 open.3 = true;
             }
-            self.note(&mut st, "withdraw".into());
+            self.note_blocking(&mut st, "withdraw".into());
             Ok(())
         }
         fn published(&self, ask_id: &Hash) -> Result<(), AskError> {
             let mut st = self.state.lock().map_err(|_| AskError::Io("poisoned".into()))?;
             let open = st.open.as_ref().is_some_and(|o| o.0 == *ask_id && !o.3);
             if !open || st.refuse_claim {
-                self.note(&mut st, "claim refused".into());
+                self.note_blocking(&mut st, "claim refused".into());
                 return Err(AskError::NotOpen);
             }
             if let Some(o) = st.open.as_mut() {
                 o.3 = true;
             }
-            self.note(&mut st, "published".into());
+            self.note_blocking(&mut st, "published".into());
             Ok(())
         }
     }
