@@ -1734,6 +1734,13 @@
       "invoked_by": [
         "scripts/owner-rehearsal/rehearsal.py"
       ]
+    },
+    {
+      "path": "scripts/owner-rehearsal/exit-router.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "scripts/owner-rehearsal/rehearsal.py"
+      ]
     }
   ],
   "verdict_debt": [

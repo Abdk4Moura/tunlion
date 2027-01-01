@@ -29,15 +29,51 @@ and is `SKIP` with the reason). Only exit 0 clears a release for the owner. The 
 | `pair-cli` | Let someone in > My own device, nobody at it. On Linux the window cannot make a join key without the owner's phone, and says to use a terminal; the run then does what the window says (`join-key create --phrase-file -` on the desktop's own `tunlion`). A second Linux device runs `TUNLION_JOIN_KEY=... tunlion up` | the desktop lists it (tier `KEY`, folded under the key's sidebar row) and it lists the desktop |
 | `send` | 3 MB each way between the desktop and the second device | byte-identical on arrival |
 | `exec` | The owner grants the desktop `shell` on the key's group (queued, then `pending confirm` with the phrase), then `exec` desktop to device, warm and right after the device's daemon restarts | the command's output comes back |
+| `ssh` | The owner's own `ssh` (through `tunlion ssh`, key in the desktop's isolated HOME) to a private `sshd` on a spare port on the second device's side (`TUNLION_SSH_PORT`; its host key is pinned beside the box's `/etc/ssh` keys that tunlion pins, which are root-only): warm, and right after its daemon restarts | the command's output comes back |
 | `grant` | A 2 hour `shell` grant to the device on the desktop; Extend 1 hour and End now pressed on the desktop's Rules page | exec from the device works under the grant, `grants` changes on Extend, the rule leaves the page on End now and exec stops |
 | `rename` | More for the phone > Rename… on the desktop | the new name on the desktop, in the second device's `devices --json` and on the phone |
 | `group` | Groups > Create a group with the phone as first device, then Delete group | `groups --json` lists it, then not |
-| `exit-node` | Needs a Linux router with the kernel TUN (root): not run on build-1 yet, reported `SKIP` with the reason | |
+| `exit-node` | A router in its own network namespace (the root helper below), joined by the join key, kernel TUN, `route-snat` on. The owner grants the desktop (and the phone, when paired) `route:0.0.0.0/0` on it, confirmed with the phrase (rank 3: an exit route needs rank 2, and a file owner key is rank 1). With the phone, the Android VPN gate's probe APK fetches a page from 198.51.100.99, which only the router reaches | the desktop's `status` lists it in `l3.exits.allowed`, its Settings offers it, `set exit-node` puts it in use and `none` takes it out; the phone's probe reaches the exit-only address while it is on and not after it is off |
 | `remove` | Remove… on the phone's page on the desktop | gone from the desktop, the second device and the phone |
+
+Besides the steps, some lines report one finding inside a step:
+`desktop-first-read` (the window names this computer on its first start,
+with no restart; a FAIL restarts the app so the later steps can run),
+`grant-by-name` (the CLI takes the name `devices` shows) and the NOTE
+`join-key-needs-phone` (on Linux the window makes no join key without the
+owner's phone).
 
 A step that needs a failed one is reported `SKIP`. Each step has a hard time
 limit (see `limits` in `rehearsal.py`); a step over its limit fails with a
 line that says so.
+
+## The root helper (exit node only)
+
+An exit router on Linux needs the kernel TUN (CAP_NET_ADMIN), and build-1
+forbids unprivileged user namespaces, so the rehearsal cannot make the
+router's namespace itself. `scripts/owner-rehearsal/exit-router.sh` does,
+as root: `up ID` makes `orh-ID-r` (the router, a veth to the host at
+10.231.N.1/30) and `orh-ID-t` (198.51.100.99, reachable only through the
+router), `run ID router|target -- ARGV` runs ARGV there as the run user with
+CAP_NET_ADMIN and CAP_NET_RAW only, `down ID` kills it all and removes
+every namespace, veth and firewall rule, and `sweep` removes leftovers. The
+CLI has no setting for its adapter name; the router's `tunlion0` is in its
+own namespace, so the host's `tunlion0` and its service are never touched.
+
+The rehearsal calls it through `REHEARSAL_ROOT_HELPER` (a command prefix).
+Without it the step is `SKIP`, and the run is not a pass. Installing it
+gives the run user a root-run helper, so it waits for the owner's approval:
+
+```sh
+# on build-1, as root (once): install the helper and let one key run only it
+bash scripts/owner-rehearsal/exit-router.sh install /path/to/helper_key.pub builder
+# then, for the rehearsal (as builder)
+export REHEARSAL_ROOT_HELPER="ssh -i /path/to/helper_key -o IdentitiesOnly=yes root@127.0.0.1"
+```
+
+`install` adds one `authorized_keys` line for root with a forced command
+(this helper only), `from="127.0.0.1,::1"` and no pty or forwarding; it
+refuses to run over ssh and refuses root as the run user.
 
 ## Evidence
 
@@ -109,9 +145,19 @@ APK). What it found:
 - `grant` FAIL: End now pressed on the row Extend 1 hour has just updated
   revokes the superseded grant, not the live extended one, so the device
   keeps its shell.
-- `desktop-first-read` FAIL (some runs): on the app's first start, before
-  its daemon answers, the window can stay on "This computer, this device"
-  with no Fleet and never read again.
-- `exit-node` is not run on build-1: an exit router needs the kernel TUN;
-  an unprivileged router logs "a route grant names this device the router,
-  but it cannot forward", and the other device is offered no exit node.
+- `desktop-first-read` FAIL (3 of 5 runs): the window stays on "This
+  computer, this device" with no Fleet, although every `set name --json` it
+  runs answers `rehearsal-desk` within milliseconds (`desktop-calls.log`
+  times each call). The tray opens the window with `--me` only once it
+  knows the name, and the window's one read of it (`Want { me: true }`) is
+  dropped whole when a newer load has begun (`apply` returns early when the
+  read is not `fresh`). A restart of the app usually recovers.
+- `grant-by-name` FAIL: `grant rehearsal-cli shell` is refused ("no device
+  or group 'rehearsal-cli' here") while `devices` lists that name and `exec`
+  takes it; the key name works.
+- NOTE `join-key-needs-phone`: on Linux the window makes no join key
+  without the owner's phone.
+- `exit-node`: an unprivileged router logs "a route grant names this device
+  the router, but it cannot forward", and the other device's Settings says
+  "No exit node is granted to this device" although a grant exists. The
+  step runs once the root helper is installed.

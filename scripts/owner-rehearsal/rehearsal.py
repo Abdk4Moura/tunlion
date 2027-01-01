@@ -477,9 +477,17 @@ def step_desktop_launch(run):
     # A code's or a join key's output is also kept (the outcome line, the key
     # the window shows masked), for the checks and the evidence.
     run.desk_out = run.out / "logs" / "desktop-cli-out.log"
-    wrapper.write_text(f'#!/bin/bash\necho "$(date +%H:%M:%S) $*" >> {calls}\n'
-                       f'case "$1" in add|join-key) {run.app_cli} "$@" | tee -a {run.desk_out}; '
-                       f'exit ${{PIPESTATUS[0]}};; esac\nexec {run.app_cli} "$@"\n')
+    # `up` is exec'd (the tray owns that pid); every other call is timed.
+    wrapper.write_text(f"""#!/bin/bash
+t0=$(date +%s%N)
+case "$1" in
+  up) echo "$(date +%H:%M:%S.%3N) $*" >> {calls}; exec {run.app_cli} "$@";;
+  add|join-key) {run.app_cli} "$@" | tee -a {run.desk_out}; rc=${{PIPESTATUS[0]}};;
+  *) {run.app_cli} "$@"; rc=$?;;
+esac
+echo "$(date -d @$((t0 / 1000000000)) +%H:%M:%S) $* -> $rc in $(( ($(date +%s%N) - t0) / 1000000 )) ms" >> {calls}
+exit $rc
+""")
     wrapper.chmod(0o755)
     state = desk.root / "desktop-state"
     state.mkdir(exist_ok=True)
@@ -506,6 +514,8 @@ def step_desktop_launch(run):
     named = rf"\[page tab\] This computer, {DESK_NAME}"
     try:
         d.wait_has(named, 60, "")
+        run.extra_verdict("PASS", "desktop-first-read", f"on its first start the window named this computer "
+                          f"{DESK_NAME} without a restart")
     except StepFailed:
         (run.out / "logs" / "desktop-tree-first-read.txt").write_text(d.tree())
         d.shot("first-read-stale")
@@ -758,6 +768,8 @@ def step_pair_cli(run):
         # desktop's own tunlion, with the phrase (no Touch ID on Linux).
         note = "; the window could not make it (" + refused.group(0).strip()[:160] + "), so the key came from " \
                "`join-key create` in the desktop's terminal as the window says"
+        run.extra_verdict("NOTE", "join-key-needs-phone", "on Linux the window makes no join key without the "
+                          "owner's phone: " + refused.group(0).strip()[:200])
         r = desk.cli("join-key", "create", "--group", "servers", "--expires", "1d", "--phrase-file", "-", "--json",
                      input=(desk.root / "phrase.txt").read_text(), timeout=90, check=False)
         try:
@@ -771,6 +783,7 @@ def step_pair_cli(run):
         token = last_result(run, "join-key").get("token")
     if not token:
         raise StepFailed("no join key was made" + note)
+    run.join_token = token
     cli2 = Device(run, "cli2", run.cli)
     run.cli2 = cli2
     (cli2.root / "drop").mkdir(exist_ok=True)
@@ -865,18 +878,28 @@ def step_grant(run):
     """A timed shell grant to the cli device on the desktop; Extend and End
     now pressed in the desktop's Rules page; exec follows each."""
     d, desk, cli2 = run.desktop, run.desk, run.cli2
-    # The CLI takes the join key device by its key name, not the name it gave itself.
-    desk.cli("grant", run.cli2_key, "shell", "--until", "2h", "--json", timeout=60)
+    # The owner names the device as every list shows it. If the CLI refuses
+    # that name, the refusal is its own line, and the key name is used.
+    r = desk.cli("grant", CLI_NAME, "shell", "--until", "2h", "--json", timeout=60, check=False)
+    if r.returncode != 0:
+        run.extra_verdict("FAIL", "grant-by-name", f"`grant {CLI_NAME} shell` is refused although `devices` lists "
+                          f"{CLI_NAME} ({(r.stderr or r.stdout).strip().splitlines()[-1][:200]}); granted by key name")
+        desk.cli("grant", run.cli2_key, "shell", "--until", "2h", "--json", timeout=60)
+    else:
+        run.extra_verdict("PASS", "grant-by-name", f"`grant {CLI_NAME} shell` takes the name `devices` lists")
     exec_ok(run, cli2, DESK_NAME, "cli to desktop under the grant")
     d.click("Rules.*", "page tab")
     rule = d.wait_has(r"Extend by 1 hour: ([^\n]*may open a shell[^\n]*)", 30, "the Rules page shows no Extend for the timed grant")
     d.shot("rules-timed-grant")
     before = json.dumps(desk.json("grants"))
-    d.click(r"Extend by 1 hour: .*", "push button")
+    this = rule.group(1).split(",")[0]  # "<who> may open a shell on <device>"
+    d.click(rf"Extend by 1 hour: {re.escape(this)}.*", "push button")
     d.wait_has(r"\] Extended by 1 hour", 30, "Extend 1 hour said nothing")
     run.wait_for("Extend 1 hour changed nothing in `grants`", lambda: json.dumps(desk.json("grants")) != before, 30, 2)
-    time.sleep(1)
-    this = rule.group(1).split(",")[0]  # "<who> may open a shell on <device>"
+    # A person presses End now on the row as it reads after the extension.
+    was = rule.group(1)
+    run.wait_for("the Rules page never showed the extended end", lambda: (
+        lambda m: m and m.group(1) != was)(d.has(rf"End now: ({re.escape(this)}[^\n]*)")), 30, every=1)
     d.click(rf"End now: {re.escape(this)}.*", "push button")
     d.shot("rules-end-now")
     run.wait_for(f"End now did not stop {CLI_NAME}'s exec on the desktop", lambda: "rehearsal-exec-ok" not in cli2.cli(
@@ -961,19 +984,172 @@ def step_remove(run):
     return f"{name} removed from the desktop; gone from the desktop, {CLI_NAME} and the phone"
 
 
+def step_ssh(run):
+    """The owner's own ssh client to the cli device over tunlion, to a private
+    sshd on a spare port (the box's sshd and HOME are never used): warm, and
+    right after the device's daemon restarts."""
+    desk, cli2 = run.desk, run.cli2
+    sd = cli2.root / "sshd"
+    sd.mkdir(exist_ok=True)
+    key = desk.home / ".ssh" / "id_ed25519"
+    key.parent.mkdir(mode=0o700, exist_ok=True)
+    if not key.exists():
+        run.sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
+    run.sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", sd / "host_key"]) if not (sd / "host_key").exists() \
+        else None
+    shutil.copy2(key.with_suffix(".pub"), sd / "authorized_keys")
+    port = free_port()
+    (sd / "sshd_config").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {sd}/host_key\nPidFile {sd}/sshd.pid\n"
+        f"AuthorizedKeysFile {sd}/authorized_keys\nStrictModes no\nUsePAM no\nPasswordAuthentication no\n"
+        f"KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n")
+    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    run.spawn([sshd, "-D", "-e", "-f", sd / "sshd_config"], run.out / "logs" / "cli2-sshd.log")
+    run.wait_for("the private sshd did not listen", lambda: subprocess.run(
+        ["ss", "-ltn", f"sport = :{port}"], capture_output=True, text=True).stdout.count("LISTEN") > 0, 15, 0.3)
+
+    def ssh_once():
+        # ssh finds ~/.ssh from the passwd entry, not $HOME: name the key.
+        # The device's ssh port is TUNLION_SSH_PORT (ssh's own -p is not the far port).
+        r = run.sh([desk.exe, "ssh", CLI_NAME, "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                    "echo", "rehearsal-ssh-ok"], timeout=60, check=False, env=desk.env(TUNLION_SSH_PORT=str(port)))
+        return "rehearsal-ssh-ok" in r.stdout, r
+    ok, r = ssh_once()
+    if not ok:
+        # tunlion pins the device's /etc/ssh host keys (sshkeys.rs); the
+        # private sshd has its own key, which the box's sshd keys (root-only)
+        # cannot replace. Pin it beside them, as the device's own sshd would
+        # be, and try again.
+        kh = desk.cfg / "ssh" / "known_hosts"
+        alias = kh.read_text().split()[0] if kh.exists() and kh.read_text().strip() else None
+        if alias:
+            pub = (sd / "host_key.pub").read_text().split()
+            with open(kh, "a") as f:
+                f.write(f"{alias} {pub[0]} {pub[1]}\n")
+            ok, r = ssh_once()
+    if not ok:
+        raise StepFailed(f"ssh to {CLI_NAME} (warm) did not run (exit {r.returncode}): "
+                         f"{(r.stderr or r.stdout).strip()[-240:]}")
+    cli2.stop()
+    run.wait_for(f"{CLI_NAME}'s daemon did not end on `down`", lambda: cli2.proc.poll() is not None, 60, every=1)
+    cli2.proc = run.spawn([run.cli, "up", "--name-as", CLI_NAME, "--dir", cli2.root / "drop"],
+                          run.out / "logs" / "cli2-up.log", env=cli2.env())
+    t = time.time()
+    run.wait_for(f"ssh to {CLI_NAME} right after its restart", lambda: ssh_once()[0], 90, every=1)
+    return f"ssh to {CLI_NAME} (private sshd on :{port}): warm, and {time.time() - t:.1f} s after a daemon restart"
+
+
+ROUTER_NAME = "rehearsal-router"
+# The root helper the exit node step calls through REHEARSAL_ROOT_HELPER,
+# installed by its own `install` (docs/owner-rehearsal.md).
+ROOT_HELPER = HERE / "exit-router.sh"
+
+
 def step_exit_node(run):
-    """Exit node: one Linux device serves exit for the phone. A Linux router
-    forwards only with the kernel TUN (root or CAP_NET_ADMIN): a userspace
-    overlay logs "a route grant names this device the router, but it cannot
-    forward", and the phone is offered no exit node. build-1 runs the
-    rehearsal unprivileged, so this step needs REHEARSAL_EXIT_ROUTER_SUDO."""
-    if not os.environ.get("REHEARSAL_EXIT_ROUTER_SUDO"):
-        raise StepSkipped("needs a Linux router with the kernel TUN (root); this box runs the rehearsal "
-                          "unprivileged (set REHEARSAL_EXIT_ROUTER_SUDO to run it)")
-    raise StepFailed("not built yet")
+    """Exit node. A Linux router forwards only with the kernel TUN, so the
+    router runs in a network namespace of its own, built by the root helper
+    (exit-router.sh) and run as the rehearsal's user with CAP_NET_ADMIN only;
+    its tunlion0 is in that namespace, never the host's. The owner grants the
+    exit route with the recovery phrase (rank 3; a file owner key is rank 1
+    and an exit route needs 2). The desktop (and the phone, when paired) must
+    list it, select it, send traffic out through it (the phone: to an address
+    only the router reaches) and stop when it is turned off."""
+    helper = os.environ.get("REHEARSAL_ROOT_HELPER", "").split()
+    if not helper:
+        raise StepSkipped(f"needs the root helper for the router's network namespace ({ROOT_HELPER.name} "
+                          f"through REHEARSAL_ROOT_HELPER, docs/owner-rehearsal.md); not installed on this box")
+    desk = run.desk
+    rid = os.urandom(2).hex()
+
+    def root(*a, timeout=60, check=True):
+        return run.sh([*helper, *a], timeout=timeout, check=check)
+    up = root("up", rid).stdout
+    run.on_cleanup(lambda: root("down", rid, check=False))
+    m = re.search(r"host (\S+)", up)
+    if not m:
+        raise StepFailed(f"the root helper made no namespace: {up!r}")
+    host_ip = m.group(1)
+    router = Device(run, "router", run.cli)
+    renv = router.env(TUNLION_SERVER=f"http://{host_ip}:{run.port}", TUNLION_JOIN_KEY=run.join_token)
+    run.sh([run.cli, "set", "route-snat", "true"], env=renv)
+    envargs = [f"{k}={v}" for k, v in renv.items() if k.startswith(("TUNLION_", "HOME", "XDG_", "NO_COLOR"))]
+    run.spawn([*helper, "run", rid, "router", "--", "env", *envargs, run.cli, "up", "--name-as", ROUTER_NAME],
+              run.out / "logs" / "router-up.log")
+    www = run.tmp / "www-exit"
+    www.mkdir(exist_ok=True)
+    (www / "index.html").write_text("TUNLION_EXIT_OK\n")
+    run.spawn([*helper, "run", rid, "target", "--", "python3", "-m", "http.server", "18082", "--bind",
+               "198.51.100.99", "--directory", www], run.out / "logs" / "exit-target.log")
+    row = run.wait_for(f"the desktop never listed {ROUTER_NAME} online", lambda: desk.online(ROUTER_NAME), 90, 2)
+    rkey = row.get("keyName") or ROUTER_NAME
+    st = router.json("status")
+    l3 = (st.get("data", st) or {}).get("l3") or {}
+    if l3.get("mode") != "kernel":
+        raise StepFailed(f"the router's overlay is {l3.get('mode')!r}, not the kernel TUN: {json.dumps(l3)[:200]}")
+    # The owner grants the exit route to the desktop (and the phone), on the router, with the phrase.
+    receivers = [DESK_NAME] + ([PHONE_NAME_NOW] if run.results.get("pair-phone") == "PASS" else [])
+    for who in receivers:
+        r = desk.cli("grant", who, "route:0.0.0.0/0", "--on", rkey, "--json", timeout=60, check=False)
+        if r.returncode not in (0, 17):
+            raise StepFailed(f"the owner could not grant {who} the exit route on {ROUTER_NAME} (exit {r.returncode}): "
+                             f"{(r.stderr or r.stdout).strip()[-200:]}")
+    desk.cli("pending", "confirm", "--phrase-file", "-", "--yes", input=(desk.root / "phrase.txt").read_text(),
+             timeout=90)
+
+    def exits(dev):
+        s2 = dev.json("status")
+        return ((s2.get("data", s2) or {}).get("l3") or {}).get("exits") or {}
+    run.wait_for(f"the desktop's status never listed {ROUTER_NAME} as an exit node it may use", lambda: any(
+        rkey in a or ROUTER_NAME in a for a in exits(desk).get("allowed", [])), 90, every=3)
+    # The desktop's Settings picker offers it (the words the owner sees).
+    d = run.desktop
+    d.click("Settings.*", "page tab")
+    d.wait_has(rf"({re.escape(ROUTER_NAME)}|{re.escape(rkey[:8])})", 60,
+               f"the desktop's Settings never offered {ROUTER_NAME} as an exit node")
+    d.shot("settings-exit-node")
+    pick = ROUTER_NAME if any(ROUTER_NAME in a for a in exits(desk).get("allowed", [])) else rkey
+    desk.cli("set", "exit-node", pick, timeout=30)
+    run.wait_for(f"the desktop never put {ROUTER_NAME} in use", lambda: exits(desk).get("inUse") in (pick, ROUTER_NAME,
+                                                                                                    rkey), 60, 2)
+    desk.cli("set", "exit-node", "none", timeout=30)
+    run.wait_for("the desktop's exit node stayed in use after None", lambda: not exits(desk).get("inUse"), 60, 2)
+    said = f"{ROUTER_NAME} (kernel TUN, own namespace) listed, selected and turned off on the desktop"
+    if "phone" not in " ".join(receivers):
+        return said + "; the phone's egress is not checked (the phone is not paired)"
+    return said + "; " + phone_exit_egress(run, ROUTER_NAME)
 
 
-# =========================================================================
+def phone_exit_egress(run, router):
+    """The phone's traffic to an address only the router reaches: through the
+    exit node while it is on, not at all once it is off (the probe APK, as the
+    Android VPN gate does)."""
+    phone = run.phone
+    for name in ("tunlion-probe-debug", "tunlion-probe-acceptance"):
+        d = run.work / "cache" / run.sha / name
+        if not list(d.glob("**/*.apk")) and gh_artifact(run, name, d) is None:
+            raise StepFailed(f"no {name} APK built from {run.sha[:9]} (the Android workflow's artifact)")
+        phone.sh("install", "-r", "-g", list(d.glob("**/*.apk"))[0], timeout=240)
+    phone.sh("shell", "appops", "set", ANDROID_PKG, "ACTIVATE_VPN", "allow")
+    phone.sh("shell", "am", "start", "-n", f"{ANDROID_PKG}/.MainActivity")
+    phone.tap("This phone", timeout=30)
+    phone.tap(r"Exit node.*", timeout=30)
+    phone.tap(rf"{re.escape(router)}.*", timeout=30)
+    phone.shot("exit-node-on")
+
+    def probe():
+        r = phone.sh("shell", "am", "instrument", "-w", "-e", "class",
+                     "com.tunlion.probe.OverlayProbeTest#exitTrafficReachesTheExitNodeOnlyAddress",
+                     "-e", "address", "198.51.100.99", "-e", "port", "18082", "-e", "expect", "TUNLION_EXIT_OK",
+                     "com.tunlion.probe.test/androidx.test.runner.AndroidJUnitRunner", timeout=120, check=False)
+        return "OK (1 test)" in r.stdout
+    run.wait_for("the phone's traffic never left through the exit node", probe, 90, every=3)
+    phone.tap(r"Exit node.*", timeout=30)
+    phone.tap(r"None|Off", timeout=30)
+    phone.shot("exit-node-off")
+    run.wait_for("the exit-only address stayed reachable after the exit node was turned off",
+                 lambda: not probe(), 60, every=3)
+    return "the phone's traffic left through it, and stopped when turned off"
+
 
 # The steps in order: (name, function, hard limit in seconds, steps it needs).
 STEPS = [
@@ -986,10 +1162,11 @@ STEPS = [
     ("pair-cli", step_pair_cli, 240, ["desktop-launch"]),
     ("send", step_send, 240, ["pair-cli"]),
     ("exec", step_exec, 300, ["pair-cli"]),
+    ("ssh", step_ssh, 240, ["exec"]),
     ("grant", step_grant, 240, ["pair-cli"]),
     ("rename", step_rename, 240, ["pair-phone", "pair-cli"]),
     ("group", step_group, 180, ["rename"]),
-    ("exit-node", step_exit_node, 300, ["pair-cli", "pair-phone"]),
+    ("exit-node", step_exit_node, 420, ["pair-cli"]),
     ("remove", step_remove, 240, ["pair-phone", "pair-cli"]),
 ]
 PHONE_STEPS = {"phone-install", "pair-phone"}
