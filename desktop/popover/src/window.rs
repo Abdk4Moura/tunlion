@@ -830,7 +830,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // The plain lines, and a person's access with End now and Extend.
     let mut lines: Vec<PlainRow> = vec![];
     let mut grant_line = -1;
-    let mut extendable = false;
+    let extendable;
     let remote = s.preview.as_ref().and_then(|p| p.pointer(&format!("/grants_elsewhere/{}", d.name))).cloned();
     if let Some(g) = &remote {
         let until = g["until"].as_u64().unwrap_or(0);
