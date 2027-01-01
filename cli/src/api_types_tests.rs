@@ -43,7 +43,7 @@ fn requests_report() {
             api_version: API_VERSION,
             asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
             devices: DeviceCounts::own(Some(1), 3),
-            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into(), key: None }],
+            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into(), key: None, extends_to: None }],
             ok: true,
             owner_asks: vec![],
             phone_available: false,

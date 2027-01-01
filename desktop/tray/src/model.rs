@@ -389,7 +389,7 @@ mod tests {
                     Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
                 ],
                 devices: DeviceCounts::own(Some(1), 2),
-                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into(), key: None }],
+                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into(), key: None, extends_to: None }],
                 ok: true,
                 owner_asks: vec![],
                 phone_available: false,
@@ -545,8 +545,8 @@ mod tests {
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: None };
-        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into(), key: None };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: None, extends_to: None };
+        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into(), key: None, extends_to: None };
         let snap = Snapshot {
             status: Some(up()),
             requests: Some(RequestsReport {

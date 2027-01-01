@@ -127,6 +127,7 @@ pub(crate) fn report(
                 ends: until,
                 name: name.to_string(),
                 key: d["key"].as_str().map(str::to_string),
+                extends_to: None,
             })
         })
         .collect();
@@ -166,6 +167,8 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
         (perms, requests)
     });
     let mut r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
+    // Where Extend takes each end: the one decision, over the grants.
+    crate::grant_cmd::fill_extends_to(&mut r.ending_soon, now);
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();

@@ -719,6 +719,8 @@ pub(crate) const EXTEND_SECS: u64 = 3600;
 pub(crate) struct AccessHere {
     /// The device whose own access on this device the grant is.
     pub(crate) device: DeviceKey,
+    /// What it lets that device do here.
+    pub(crate) verb: Verb,
     /// Made under a code pairing (an introduction), else a grant that rests on
     /// membership of the mesh.
     pub(crate) by_pairing: bool,
@@ -752,7 +754,7 @@ pub(crate) fn access_here(
     if !row.counts() {
         return None;
     }
-    let (device, _) = one_device_here(&row.grant, me)?;
+    let (device, verb) = one_device_here(&row.grant, me)?;
     let extends_to = row.grant.until.and_then(|until| {
         let ceiling = match rests_on(store, local, *me, device, queued_enrols, now) {
             RestsOn::Member => None,
@@ -763,7 +765,38 @@ pub(crate) fn access_here(
         let to = ceiling.map_or(to, |c| to.min(c));
         (to > until).then_some(to)
     });
-    Some(AccessHere { device, by_pairing: row.grant.intro.is_some(), ends_here: revoke_is_device_layer(row, me), extends_to })
+    Some(AccessHere { device, verb, by_pairing: row.grant.intro.is_some(), ends_here: revoke_is_device_layer(row, me), extends_to })
+}
+
+/// Where "Extend 1 hour" takes an end `requests --json` lists as ending
+/// soon: the earliest [`access_here`] `extends_to` among the grants that
+/// are that device's own access here for the capability that ends (or for
+/// each of its capabilities, when all its access ends together). None when
+/// none can be moved, when the row names no key, or when there is no access
+/// store to read.
+pub(crate) fn extends_to_of(rows: &[GrantRow], store: &tunlion_objects::Store, local: &filament_peerloop::access_store::LocalState, me: &DeviceKey, queued: &[DeviceKey], e: &crate::api_types::EndingSoon, now: u64) -> Option<u64> {
+    let key: DeviceKey = hex::decode(e.key.as_deref()?).ok()?.try_into().ok()?;
+    let caps: Vec<&str> = e.cap.as_deref().map(|c| vec![c]).unwrap_or_else(|| e.caps.iter().map(String::as_str).collect());
+    let verbs: Vec<_> = caps.iter().filter_map(|c| filament_peerloop::access_gate::verb_of_request(c)).collect();
+    rows.iter()
+        .filter_map(|r| access_here(r, store, local, me, queued, now))
+        .filter(|a| a.device == key && verbs.contains(&filament_peerloop::access_store::convert_verb(a.verb)))
+        .filter_map(|a| a.extends_to)
+        .min()
+}
+
+/// [`extends_to_of`] for every row of `ending`, from one read of the store.
+pub(crate) fn fill_extends_to(ending: &mut [crate::api_types::EndingSoon], now: u64) {
+    if ending.is_empty() {
+        return;
+    }
+    let config_dir = crate::settings::config_dir();
+    let (Ok(me), Ok(ps)) = (self_dev(), open_initialized_store(&config_dir, OwnerVerifier::tunlion())) else { return };
+    let queued = queued_enrolments(&config_dir).unwrap_or_default();
+    let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now);
+    for e in ending.iter_mut() {
+        e.extends_to = extends_to_of(&rows, ps.store(), ps.local_state(), &me, &queued, e, now);
+    }
 }
 
 /// The owner-proof path every fleet-layer grant, revoke and never takes: ONE
@@ -1634,17 +1667,27 @@ mod tests {
 
         assert_eq!(
             of(coded_grants[0].1),
-            Some(AccessHere { device: coded, by_pairing: true, ends_here: true, extends_to: None }),
+            Some(AccessHere { device: coded, verb: Verb::Files, by_pairing: true, ends_here: true, extends_to: None }),
             "a code pairing's grant ends here and cannot outlast the pairing"
         );
         assert_eq!(
             of_device(short),
-            vec![AccessHere { device: short, by_pairing: true, ends_here: true, extends_to: Some(now + 600 + EXTEND_SECS) }],
+            vec![AccessHere { device: short, verb: Verb::Files, by_pairing: true, ends_here: true, extends_to: Some(now + 600 + EXTEND_SECS) }],
             "a shorter grant under a pairing extends by the hour, inside the pairing"
         );
-        assert_eq!(of(member_grant.hash()), Some(AccessHere { device: member, by_pairing: false, ends_here: true, extends_to: Some(now + 600 + EXTEND_SECS) }));
-        assert_eq!(of(owner_grant.hash()), Some(AccessHere { device: owned, by_pairing: false, ends_here: true, extends_to: None }), "owner proof's grant on this device ends here; no end to move");
+        assert_eq!(of(member_grant.hash()), Some(AccessHere { device: member, verb: Verb::Files, by_pairing: false, ends_here: true, extends_to: Some(now + 600 + EXTEND_SECS) }));
+        assert_eq!(of(owner_grant.hash()), Some(AccessHere { device: owned, verb: Verb::Shell, by_pairing: false, ends_here: true, extends_to: None }), "owner proof's grant on this device ends here; no end to move");
         assert_eq!(of(everyone.hash()), None, "a rule for everyone is no one device's own access");
+
+        // `requests --json` Ending soon carries the same decision.
+        let ending = |key: &DeviceKey, cap: &str| crate::api_types::EndingSoon {
+            cap: Some(cap.into()), caps: vec![cap.into()], ends: now + 600, name: "x".into(), key: Some(hex::encode(key)), extends_to: None,
+        };
+        let ext = |e: &crate::api_types::EndingSoon| extends_to_of(&rows, ps.store(), ps.local_state(), &me, &[], e, now);
+        assert_eq!(ext(&ending(&coded, "transfer")), None, "Ending soon offers no Extend for a code pairing's end");
+        assert_eq!(ext(&ending(&short, "transfer")), Some(now + 600 + EXTEND_SECS));
+        assert_eq!(ext(&ending(&short, "shell")), None, "another capability's grant is not this end's");
+        assert_eq!(ext(&crate::api_types::EndingSoon { key: None, ..ending(&short, "transfer") }), None, "no key, no guess by name");
 
         // The grant 'Extend 1 hour' asks for, under the same pairing cap:
         // it reaches exactly `extends_to`, never past the pairing.

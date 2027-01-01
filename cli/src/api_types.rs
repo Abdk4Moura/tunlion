@@ -335,6 +335,12 @@ pub struct EndingSoon {
     /// matching names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The end "Extend 1 hour" gives it (`grant_cmd::access_here`, the
+    /// one decision); absent when Extend cannot move it (no end, or it
+    /// already ends with the code pairing it rests on). A client draws
+    /// Extend only when it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extends_to: Option<u64>,
 }
 
 /// How long before an end the owner gets a heads-up (the tray's "ends in 10

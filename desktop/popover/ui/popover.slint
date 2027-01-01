@@ -15,6 +15,9 @@ export struct EndRow {
     title: string,
     sub: string,
     done: string,
+    // The CLI can move this end (`requests --json` `extends_to`): a code
+    // pairing's access cannot outlast its code, so no Extend is drawn.
+    extend: bool,
 }
 
 // One device in the popover's "Your devices": the window's sidebar row
@@ -354,7 +357,7 @@ export component Popover inherits Window {
                                         root.let-end(e.key);
                                     }
                                 }
-                                Button {
+                                if e.extend: Button {
                                     text: "Extend 1 hour";
                                     spoken: "Extend 1 hour: " + e.title;
                                     clicked => {

@@ -466,6 +466,9 @@ pub fn ending_row(i: usize, e: &tunlion_desktop_common::api_types::EndingSoon, d
         title: format!("{} can use {} for: {what}", e.name, lower_first(window_model::this_word())).into(),
         sub: format!("{}{}", window_model::until_word(e.ends, now), if window_model::ending_soon(e.ends, now) { " · ending soon" } else { "" }).into(),
         done: done.get(&ending_key(e)).cloned().unwrap_or_default().into(),
+        // The CLI's one decision (`grant_cmd::access_here`): drawn only where
+        // it can move the end; the tray's refusal is the backstop.
+        extend: e.extends_to.is_some(),
     }
 }
 
