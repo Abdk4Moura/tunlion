@@ -63,6 +63,9 @@ pub enum WintunFailure {
     /// The DLL is present, but adapter creation/session start was denied
     /// because the process is not elevated.
     NotElevated,
+    /// Refused before loading Wintun: the daemon runs as Administrator from a
+    /// folder this user can change ([`user_writable_refusal`]).
+    UserWritable,
     /// Wintun failed for some other reason. Its own error text is the whole
     /// story and must be kept verbatim.
     Other,
@@ -78,6 +81,38 @@ pub const WINTUN_DLL_ABSENT: &str = "wintun.dll not found next to tunlion.exe or
 /// Marker in the adapter error: Windows refused because the process is not
 /// elevated. Matched case-insensitively by [`classify_wintun_failure`].
 pub const WINTUN_NOT_ELEVATED: &str = "process is not elevated";
+/// Marker in the refusal [`user_writable_refusal`] builds.
+pub const WINTUN_USER_WRITABLE: &str = "is in a folder this Windows user can change";
+
+/// One Windows path, for comparing: lowercase, `\\` separators, no `\\?\`
+/// prefix, no trailing separator. Pure.
+fn win_path_key(p: &str) -> String {
+    let p = p.replace('/', "\\").to_lowercase();
+    let p = p.strip_prefix("\\\\?\\unc\\").map(|r| format!("\\\\{r}")).unwrap_or(p);
+    let p = p.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(p);
+    p.trim_end_matches('\\').to_string()
+}
+
+/// Is `dir` the user's profile folder or inside it? Everything under the
+/// profile (AppData\Local, where the desktop and the CLI installers put
+/// tunlion, AppData\Roaming, the default TEMP, %USERPROFILE%\bin) is writable by
+/// every program the user runs without elevation. Pure.
+pub fn inside_user_profile(dir: &str, profile: &str) -> bool {
+    let (d, p) = (win_path_key(dir), win_path_key(profile));
+    !p.is_empty() && (d == p || d.starts_with(&format!("{p}\\")))
+}
+
+/// Why an elevated daemon refuses the kernel overlay when its tunlion.exe
+/// (and the wintun.dll beside it) live in `dir`, a folder the user can change:
+/// any program the user runs could replace either file and so run as
+/// Administrator. The one sentence; `kernel_overlay_how` says what is safe.
+pub fn user_writable_refusal(dir: &str) -> String {
+    format!(
+        "tunlion.exe {WINTUN_USER_WRITABLE} ({dir}); run as Administrator from there, any program \
+         you run could replace it or wintun.dll and act as Administrator, so the kernel overlay \
+         is refused"
+    )
+}
 
 impl WintunFailure {
     /// What went wrong, without advice.
@@ -89,6 +124,10 @@ impl WintunFailure {
             Self::NotElevated => {
                 "wintun.dll is present, but Windows refused to create the adapter because the \
                  process is not elevated"
+            }
+            Self::UserWritable => {
+                "tunlion.exe runs as Administrator from a folder this user can change, so it does \
+                 not load wintun.dll"
             }
             Self::Other => "Wintun could not create the adapter",
         }
@@ -103,7 +142,7 @@ impl WintunFailure {
                  official release: {}",
                 self.command().unwrap_or("")
             ),
-            Self::NotElevated => format!(
+            Self::NotElevated | Self::UserWritable => format!(
                 "The kernel overlay on Windows needs {}",
                 kernel_overlay_how(OverlayPlatform::Windows)
             ),
@@ -116,7 +155,7 @@ impl WintunFailure {
     pub fn command(self) -> Option<&'static str> {
         match self {
             Self::DllAbsent => Some("irm https://tunlion.autumated.com/install.ps1 | iex"),
-            Self::NotElevated | Self::Other => None,
+            Self::NotElevated | Self::UserWritable | Self::Other => None,
         }
     }
 }
@@ -131,6 +170,8 @@ pub fn classify_wintun_failure(err: &str) -> Option<WintunFailure> {
     }
     if e.contains(&WINTUN_DLL_ABSENT.to_ascii_lowercase()) {
         Some(WintunFailure::DllAbsent)
+    } else if e.contains(&WINTUN_USER_WRITABLE.to_ascii_lowercase()) {
+        Some(WintunFailure::UserWritable)
     } else if e.contains(&WINTUN_NOT_ELEVATED.to_ascii_lowercase()) {
         Some(WintunFailure::NotElevated)
     } else {
@@ -186,6 +227,37 @@ mod tests {
         assert_eq!(w, WintunFailure::Other);
         assert_eq!(w.command(), None);
         assert_eq!(w.advice(), "");
+    }
+
+    /// An elevated daemon in the user's profile (the desktop's per-user
+    /// install, the CLI installers) is refused; Program Files is not.
+    #[test]
+    fn an_install_inside_the_user_profile_is_user_writable() {
+        let profile = r"C:\Users\Ann";
+        for dir in [
+            r"C:\Users\Ann\AppData\Local\tunlion",
+            r"\\?\C:\Users\ann\AppData\Local\Programs\bin",
+            r"c:/users/ANN/bin/",
+            r"C:\Users\Ann",
+        ] {
+            assert!(inside_user_profile(dir, profile), "{dir}");
+        }
+        for dir in [r"C:\Program Files\tunlion", r"C:\Users\Anne\bin", r"C:\Users", r"D:\a\_temp\bin"] {
+            assert!(!inside_user_profile(dir, profile), "{dir}");
+        }
+        assert!(!inside_user_profile(r"C:\Users\Ann\x", ""), "no profile known: nothing matches");
+    }
+
+    /// The refusal classifies as its own case, names the folder, and its
+    /// advice is the one Windows hint (which names Program Files).
+    #[test]
+    fn a_user_writable_refusal_says_why_and_what_is_safe() {
+        let raw = user_writable_refusal(r"C:\Users\Ann\AppData\Local\tunlion");
+        let w = classify_wintun_failure(&raw).expect("a wintun error");
+        assert_eq!(w, WintunFailure::UserWritable);
+        assert!(raw.contains(r"C:\Users\Ann\AppData\Local\tunlion") && raw.contains("replace it or wintun.dll"), "{raw}");
+        assert!(w.advice().contains(kernel_overlay_how(OverlayPlatform::Windows)), "{}", w.advice());
+        assert!(kernel_overlay_how(OverlayPlatform::Windows).contains("Program Files"));
     }
 
     /// The classifier is also called from the non-Windows diagnosis path, so a

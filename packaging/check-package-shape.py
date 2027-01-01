@@ -180,6 +180,7 @@ def main() -> int:
     # dpkg/rpm never clash with another owner's tl).
     rel = "desktop/src-tauri/tauri.windows.conf.json"
     require(rel, read(rel), '"../../packaging/windows/tl.cmd": "tl.cmd"')
+    require(rel, read(rel), '"../packaging/user-path.ps1": "user-path.ps1"')
     rel = "desktop/src-tauri/tauri.conf.json"
     conf = json.loads(read(rel))
     for fmt in ("deb", "rpm"):
@@ -193,8 +194,15 @@ def main() -> int:
     require(rel, read(rel), "command -v tl")
     rel = "desktop/packaging/nsis-hooks.nsh"
     nsh = read(rel)
-    for needle in ('"/NOPATH"', "IfSilent tl_add_path", "/SD IDYES"):
+    for needle in ('"/NOPATH"', "IfSilent tl_add_path", "/SD IDYES", 'user-path.ps1" add "$INSTDIR"', 'user-path.ps1" remove "$INSTDIR"'):
         require(rel, nsh, needle)
+    # PATH is edited only through user-path.ps1 (no spliced -Command script).
+    if "SetEnvironmentVariable('Path'" in nsh:
+        errors.append(f"{rel}: edit PATH through user-path.ps1, not an inline script")
+    rel = "desktop/packaging/user-path.ps1"
+    up = read(rel)
+    for needle in ("DoNotExpandEnvironmentNames", "RegistryValueKind]::ExpandString", "TrimEnd('\\')"):
+        require(rel, up, needle)
     require("desktop/tray/src/cmdline.rs", read("desktop/tray/src/cmdline.rs"), 'pub const NAMES: [&str; 2] = ["tunlion", "tl"];')
 
     # ------------------------------------------------------- installer text
@@ -212,6 +220,7 @@ def main() -> int:
         "desktop/packaging/linux-tl-postinst.sh",
         "desktop/packaging/linux-tl-prerm.sh",
         "desktop/packaging/nsis-hooks.nsh",
+        "desktop/packaging/user-path.ps1",
     ):
         for n, line in enumerate(read(rel).splitlines(), 1):
             if "\u2014" in line:

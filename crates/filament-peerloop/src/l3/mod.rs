@@ -813,7 +813,19 @@ impl L3 {
             Ok((ns.clone() as Arc<dyn TunDevice>, Some(ns)))
         };
         let (tun, netstack): (Option<Arc<dyn TunDevice>>, Option<Arc<NetstackTun>>) = match mode {
-            L3Mode::Userspace => open_netstack().map(|(t, ns)| (Some(t), ns))?,
+            L3Mode::Userspace => {
+                // Windows: an elevated daemon in a folder the user can change
+                // is userspace by decision (`kernel_rights`); say why once.
+                #[cfg(windows)]
+                if let Some(why) = tun::l3_blocker() {
+                    log.say(&format!(
+                        "  {} no kernel TUN: {}",
+                        log.paint(Tone::Brand, "●"),
+                        diagnose_tun_failure(&why, false)
+                    ));
+                }
+                open_netstack().map(|(t, ns)| (Some(t), ns))?
+            }
             L3Mode::Kernel => match open_kernel(cidr, mtu, crypto, my_v4, true, log.as_ref()).await {
                 Ok(t) => (Some(t), None),
                 Err(e) if kernel_open_failure_is_final(tun::device_from_helper()) => return Err(e),

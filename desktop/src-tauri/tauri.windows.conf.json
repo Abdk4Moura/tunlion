@@ -3,7 +3,8 @@
   "bundle": {
     "resources": {
       "binaries/wintun.dll": "wintun.dll",
-      "../../packaging/windows/tl.cmd": "tl.cmd"
+      "../../packaging/windows/tl.cmd": "tl.cmd",
+      "../packaging/user-path.ps1": "user-path.ps1"
     }
   }
 }
