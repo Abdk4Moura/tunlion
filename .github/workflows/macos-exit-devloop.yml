@@ -9,6 +9,9 @@
 name: macos-exit-devloop
 
 on:
+  push:
+    branches: ["ci/mac-exit-lease*"]
+    paths: [".github/workflows/macos-exit-devloop.yml", "scripts/macos-exit-devloop.sh"]
   workflow_dispatch:
     inputs:
       minutes:
@@ -92,6 +95,6 @@ jobs:
       - name: Lease
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LEASE_MINUTES: ${{ inputs.minutes }}
+          LEASE_MINUTES: ${{ inputs.minutes || '90' }}
           LEASE_BRANCH: ${{ github.ref_name }}
         run: bash scripts/macos-exit-devloop.sh "$RUNNER_TEMP/mac" "$RUNNER_TEMP/invite"
