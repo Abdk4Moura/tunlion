@@ -883,6 +883,58 @@ async fn a_starting_daemon_holds_a_request_until_presence_settles() {
     assert!(link_in_flight(&conn, &kn, late).is_none(), "the window ran out: settled");
 }
 
+/// A paired device is never held on a starting daemon's presence: its verb
+/// has a cold dial of its own, and waited out the 20 s window first.
+#[tokio::test]
+async fn presence_never_holds_a_request_for_a_paired_device() {
+    let host = TestHost { devices: vec![("desk".to_string(), "sec-desk".to_string())], ..TestHost::default() };
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
+    let now = Instant::now();
+    conn.await_first_presence(now);
+    let desk_kn = crate::device_ref::DeviceRef::for_key(&key_of("desk"), None).key_name;
+    assert!(link_in_flight(&conn, "desk", now).is_none(), "the pairing by its label: not held");
+    assert!(link_in_flight(&conn, &desk_kn, now).is_none(), "the pairing by its key name: not held");
+    let member = crate::device_ref::DeviceRef::for_key(&[0x6c; 32], None).key_name;
+    assert!(link_in_flight(&conn, &member, now).is_some(), "a member is still held on presence");
+}
+
+/// A link being built that has proved no key may be any device, so it holds
+/// a request by key only as a guess: until the proof window from the first
+/// hold, never as long as that build lasts (device C redialling must not
+/// hang `tunlion ssh B` while B is offline).
+#[tokio::test]
+async fn an_unkeyed_build_holds_a_request_by_key_for_the_proof_window_only() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let mut redial = direct_link("sid-c", "c", "c", FakeQuic::flowing());
+    redial.transport = None; // Dialing
+    redial.verified_name = None;
+    redial.expected_secret = None;
+    redial.trusted = false;
+    conn.links.insert("sid-c".to_string(), redial);
+    let now = Instant::now();
+    let b = crate::device_ref::DeviceRef::for_key(&[0x7d; 32], None).key_name;
+    assert_eq!(link_in_flight(&conn, &b, now), Some(InFlight::Unkeyed));
+    assert_eq!(InFlight::Unkeyed.deadline(None, now), Some(now + PROOF_IN_FLIGHT), "first held: the proof window from now");
+    let first = now + Duration::from_secs(3);
+    assert_eq!(InFlight::Unkeyed.deadline(Some(first), now + Duration::from_secs(9)), Some(first), "later looks keep the first deadline");
+    assert_eq!(InFlight::Build.deadline(Some(first), now), None, "a build of the peer itself ends the hold");
+    assert!(tunlion_client::HELD_ANSWER_CEILING > PROOF_IN_FLIGHT, "a client outwaits every hold the daemon makes");
+
+    let dir = std::env::temp_dir().join(format!("hu-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let _client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let sock = listener.accept().await.unwrap();
+    let req = Req { kind: ReqKind::Open { peer: b, rport: 22, hold_until: None }, sock };
+    conn.hold_request(req);
+    let late = Instant::now() + PROOF_IN_FLIGHT + Duration::from_secs(1);
+    assert_eq!(conn.take_ready_held(late).len(), 1, "past the window it is answered, though C still dials");
+    assert_eq!(conn.links.get("sid-c").map(|_| conn.link_liveness("sid-c")), Some(crate::link_manager::liveness::Liveness::Dialing));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The daemon, handed a warm exec while its link to the peer is in flight
 /// (key proven, caps not here), neither answers nor drops it: it holds it. The
 /// client sees nothing yet; the link's caps arriving (a link event, no timer)

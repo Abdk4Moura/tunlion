@@ -1606,18 +1606,26 @@ pub const PROOF_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(
 /// request's. `Build`: a link for the peer is being built or proving; the
 /// build ends it (Up, or the link leaves), and each of those moves the link
 /// epoch, so a held request is looked at again then.
+/// `Unkeyed`: the only link being built that could be the peer is one that
+/// has proved no key yet (it may be any device): a guess, so it is bounded
+/// by the proof window from when the request was first held, never by that
+/// build (another device's redial must not hold a request for an offline
+/// one as long as it lasts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InFlight {
     Build,
     Until(Instant),
+    Unkeyed,
 }
 
 impl InFlight {
-    /// The hold deadline a request takes from it (`None`: the build's end).
-    pub fn deadline(self) -> Option<Instant> {
+    /// The hold deadline a request takes from it (`None`: the build's end),
+    /// given the deadline it already holds (`held`, None when first held).
+    pub fn deadline(self, held: Option<Instant>, now: Instant) -> Option<Instant> {
         match self {
             InFlight::Build => None,
             InFlight::Until(at) => Some(at),
+            InFlight::Unkeyed => Some(held.unwrap_or(now + PROOF_IN_FLIGHT)),
         }
     }
 }
@@ -1662,7 +1670,8 @@ impl Conn {
     pub fn hold_request(&self, mut req: crate::control::Req) {
         let now = Instant::now();
         if let Some((peer, hold_until)) = req.kind.holdable() {
-            *hold_until = link_in_flight(self, peer, now).and_then(InFlight::deadline);
+            let held = *hold_until;
+            *hold_until = link_in_flight(self, peer, now).and_then(|f| f.deadline(held, now));
         }
         let mut held = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
         held.held.push(req);
@@ -1705,6 +1714,14 @@ impl Conn {
             return None;
         }
         Some(p.until)
+    }
+
+    /// Does this device's store hold a pairing for `peer` (its label, or the
+    /// key name a request goes under)? Read only while presence is pending.
+    fn paired_here(&self, peer: &str) -> bool {
+        self.host.pairings().iter().any(|p| {
+            crate::device_name::name_matches(&p.label, peer) || crate::device_ref::DeviceRef::matches_key(peer, &p.key())
+        })
     }
 
     /// Is a starting daemon still waiting on presence? Held requests are
@@ -1761,7 +1778,7 @@ impl Conn {
                             // What it waits on now sets its deadline (a
                             // build that became a proving link, say).
                             Some(f) => {
-                                *hold_until = f.deadline();
+                                *hold_until = f.deadline(*hold_until, now);
                                 false
                             }
                             None => true,
@@ -1838,9 +1855,10 @@ pub fn replacement_connecting(conn: &Conn, peer: &str, now: Instant) -> bool {
 ///     proof window ends.
 ///   - The daemon is starting and has not heard who is online yet
 ///     ([`Conn::await_first_presence`]): until it has, within the proof
-///     window.
-/// A link being built, or live and fresh, with no proven key counts for a
-/// request by key.
+///     window; never for a paired device, which has a cold dial.
+/// A link being built with no proven key counts for a request by key only
+/// as a guess (`InFlight::Unkeyed`: the proof window from the first hold),
+/// and a live fresh one within its own proof window.
 /// The latest deadline wins; `None` is nothing in flight.
 pub fn link_in_flight(conn: &Conn, peer: &str, now: Instant) -> Option<InFlight> {
     use crate::link_manager::liveness::Liveness;
@@ -1848,16 +1866,23 @@ pub fn link_in_flight(conn: &Conn, peer: &str, now: Instant) -> Option<InFlight>
     // request names by its key (a member's link is dialed from the channel
     // roster, under no name of it): a hint for waiting only.
     let unkeyed_may_be = |l: &Link| crate::device_ref::DeviceRef::is_key_name(peer) && crate::access_gate::peer_device_key(l).is_none();
-    // Asked first, on every look, so presence settles the moment it can.
-    let presence = conn.presence_in_flight(now);
-    let building = conn.links.iter().any(|(pid, l)| {
-        (link_mentions_peer(l, peer) || unkeyed_may_be(l))
-            && !conn.is_away(pid)
-            && !conn.builds.departed.contains(pid)
-            && matches!(conn.link_liveness(pid), Liveness::Dialing | Liveness::Proving)
-    });
-    if building {
+    // Asked first, on every look, so presence settles the moment it can. A
+    // paired device is not waited for: its verb has a cold dial of its own
+    // and must not sit out a starting daemon's presence window first.
+    let presence = conn.presence_in_flight(now).filter(|_| !conn.paired_here(peer));
+    let building = |may_be: &dyn Fn(&Link) -> bool| {
+        conn.links.iter().any(|(pid, l)| {
+            may_be(l)
+                && !conn.is_away(pid)
+                && !conn.builds.departed.contains(pid)
+                && matches!(conn.link_liveness(pid), Liveness::Dialing | Liveness::Proving)
+        })
+    };
+    if building(&|l| link_mentions_peer(l, peer)) {
         return Some(InFlight::Build);
+    }
+    if building(&unkeyed_may_be) {
+        return Some(InFlight::Unkeyed);
     }
     let window = |at: Instant| (now.saturating_duration_since(at) < PROOF_IN_FLIGHT).then(|| at + PROOF_IN_FLIGHT);
     let alive = |l: &Link| l.transport.as_ref().is_some_and(|t| t.is_alive());
@@ -1917,6 +1942,7 @@ pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what
             // run to run, so a simulated world logging one never replays.
             let held_for = match f {
                 InFlight::Build => "until its build ends".to_string(),
+                InFlight::Unkeyed => "while a link with no proven key is built, within the proof window".to_string(),
                 InFlight::Until(at) => format!("for {} ms", at.saturating_duration_since(now).as_millis()),
             };
             conn.log.debug(&format!("{what}: '{peer}' held, its link is in flight ({held_for})"));

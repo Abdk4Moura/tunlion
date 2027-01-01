@@ -142,3 +142,19 @@ fn ssh_reads_the_bootstrap_answer_in_one_place() {
     let warm = tunlion_source_scan::body_of(ssh, "fn warm_bootstrap_answer(", "}");
     assert!(warm.contains("Some(bootstrap_info(v))"), "the relayed ack goes through `bootstrap_info`");
 }
+
+/// A request the daemon holds is waited on in one place, with the one
+/// ceiling: `tunlion_client::read_past_held`. A loop of its own over `held`
+/// lines had no bound, and a daemon that never answered hung the verb.
+#[test]
+fn a_held_request_is_waited_on_in_one_place() {
+    let files = shipped(&["cli/src", "crates/tunlion-client/src", "crates/tunlion-core/src", "desktop"]);
+    let loops = hits(&files, "is_held(");
+    assert!(
+        loops.iter().all(|h| h.starts_with("crates/tunlion-client/src/lib.rs:")) && loops.len() == 2,
+        "`is_held` is defined and read once, by `read_past_held`: {loops:?}"
+    );
+    let client = file(&files, "crates/tunlion-client/src/lib.rs");
+    let wait = tunlion_source_scan::body_of(client, "pub async fn read_past_held<", "    }");
+    assert!(wait.contains("timeout_at(until") && wait.contains("HELD_ANSWER_CEILING"), "the wait past `held` is bounded by the ceiling");
+}

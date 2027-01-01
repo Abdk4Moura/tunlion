@@ -237,10 +237,8 @@ async fn bootstrap_key(
     ssh_port: u16,
 ) -> Result<BootstrapInfo> {
     if !relay {
-        if let Some(answer) = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref())
-            .await
-            .and_then(|v| warm_bootstrap_answer(peer, &v))
-        {
+        let reply = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref()).await;
+        if let Some(answer) = reply.as_ref().and_then(|v| warm_bootstrap_answer(peer, v)) {
             if answer.is_ok() {
                 crate::ui::trace(&format!(
                     "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
@@ -248,6 +246,13 @@ async fn bootstrap_key(
                 ));
             }
             return answer;
+        }
+        // A member has no cold path: what the daemon said is the answer, as
+        // for exec.
+        if !crate::l2::dials_cold_to(peer) {
+            let said = reply.as_ref().and_then(|v| v["err"].as_str());
+            let (kind, text) = crate::l2::key_member_error(peer, said).await;
+            return Err(crate::exit_codes::err(kind, text));
         }
     }
     shell_bootstrap(server, peer, relay, ssh_port).await

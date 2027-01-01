@@ -139,7 +139,7 @@ pub use socket_path::{tell_daemon_access_changed, Confirm};
 pub mod transport;
 pub use transport::{Access, ControlListener, ControlStream, HangupProbe, Peer};
 
-pub use imp::{read_line, try_list_warm_at, try_open_at};
+pub use imp::{read_line, read_past_held, try_list_warm_at, try_open_at};
 
 /// Is this reply line the daemon's word that it holds a warm request for a
 /// link still in flight (`{"held": ...}`)? The answer follows when what it
@@ -147,6 +147,27 @@ pub use imp::{read_line, try_list_warm_at, try_open_at};
 /// client bounds only its wait for the first line and then reads on.
 pub fn is_held(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v.get("held").is_some())
+}
+
+/// How long a client waits for the daemon's answer once the daemon said it
+/// holds the request for a link in flight (`held`, [`read_past_held`]). The
+/// daemon's own bound is the in-flight link's, at most its proof window
+/// (20 s, `filament_peerloop::conn::PROOF_IN_FLIGHT`); this ceiling is that
+/// plus a margin, so a daemon that never answers cannot hang a verb.
+pub const HELD_ANSWER_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a verb says when the daemon held its request and no answer came
+/// within [`HELD_ANSWER_CEILING`].
+pub const HELD_NO_ANSWER: &str =
+    "the daemon waited for its link to that device and no link came up within 30 s";
+
+/// How reading past `held` lines ended without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldEnd {
+    /// The socket closed or carried something unreadable.
+    Closed,
+    /// No answer within [`HELD_ANSWER_CEILING`] ([`HELD_NO_ANSWER`]).
+    NoAnswer,
 }
 
 /// How [`Client::try_stream`] ended.
@@ -171,7 +192,7 @@ mod imp {
     /// Read a single newline-terminated line, byte at a time, so we never consume
     /// the raw stream bytes that follow the JSON line. Lines are tiny, so cheap.
     /// The daemon's server (in the CLI) reads requests with this too.
-    pub async fn read_line(s: &mut ControlStream, max: usize) -> Result<String> {
+    pub async fn read_line<R: tokio::io::AsyncRead + Unpin>(s: &mut R, max: usize) -> Result<String> {
         let mut buf = Vec::with_capacity(64);
         let mut byte = [0u8; 1];
         loop {
@@ -188,6 +209,32 @@ mod imp {
             }
         }
         Ok(String::from_utf8(buf)?)
+    }
+
+    /// The daemon's answer, reading past any `held` lines (the daemon waits on
+    /// a link in flight): `line` is the first line read. THE one wait on a
+    /// held request, bounded by [`crate::HELD_ANSWER_CEILING`] from the first
+    /// `held`, for every warm verb.
+    pub async fn read_past_held<R: tokio::io::AsyncRead + Unpin>(
+        s: &mut R,
+        mut line: String,
+        max: usize,
+    ) -> std::result::Result<String, crate::HeldEnd> {
+        let until = tokio::time::Instant::now() + crate::HELD_ANSWER_CEILING;
+        while crate::is_held(&line) {
+            line = match tokio::time::timeout_at(until, read_line(s, max)).await {
+                Ok(Ok(next)) => next,
+                Ok(Err(_)) => return Err(crate::HeldEnd::Closed),
+                Err(_) => return Err(crate::HeldEnd::NoAnswer),
+            };
+        }
+        Ok(line)
+    }
+
+    /// The daemon's "no" for a request it held and never answered
+    /// ([`read_past_held`]): a plain sentence, or None when the socket closed.
+    fn held_no(end: crate::HeldEnd) -> Option<DaemonNo> {
+        (end == crate::HeldEnd::NoAnswer).then(|| DaemonNo::Daemon(crate::HELD_NO_ANSWER.to_string()))
     }
 
     /// The reply line of a request whose reply is the LAST thing on the
@@ -299,10 +346,8 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.map_err(|_| None)?;
             s.flush().await.map_err(|_| None)?;
-            let mut reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
-            while crate::is_held(&reply) {
-                reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
-            }
+            let first = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            let reply = read_past_held(&mut s, first, 4096).await.map_err(held_no)?;
             let v: Value = serde_json::from_str(&reply).map_err(|_| None)?;
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
@@ -338,10 +383,8 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.map_err(|_| None)?;
             s.flush().await.map_err(|_| None)?;
-            let mut reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
-            while crate::is_held(&reply) {
-                reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
-            }
+            let first = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            let reply = read_past_held(&mut s, first, 4096).await.map_err(held_no)?;
             let v: Value = serde_json::from_str(&reply).map_err(|_| None)?;
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
@@ -408,10 +451,8 @@ mod imp {
             line.push(b'\n');
             s.write_all(&line).await.map_err(|_| None)?;
             s.flush().await.map_err(|_| None)?;
-            let mut reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
-            while crate::is_held(&reply) {
-                reply = read_line(&mut s, 4096).await.map_err(|_| None)?;
-            }
+            let first = read_line(&mut s, 4096).await.map_err(|_| None)?;
+            let reply = read_past_held(&mut s, first, 4096).await.map_err(held_no)?;
             let v: Value = serde_json::from_str(&reply).map_err(|_| None)?;
             if v["ok"].as_bool() == Some(true) {
                 return Ok(s);
@@ -507,17 +548,16 @@ mod imp {
             if s.write_all(&line).await.is_err() || s.flush().await.is_err() {
                 return StreamOpen::NoPath("the daemon closed the socket".into());
             }
-            let mut reply = match tokio::time::timeout(std::time::Duration::from_secs(25), read_line(&mut s, 64 * 1024)).await {
+            let first = match tokio::time::timeout(std::time::Duration::from_secs(25), read_line(&mut s, 64 * 1024)).await {
                 Ok(Ok(r)) => r,
                 _ => return StreamOpen::NoPath("the daemon did not answer".into()),
             };
             // Held for a link in flight: the answer follows within its bound.
-            while crate::is_held(&reply) {
-                reply = match read_line(&mut s, 64 * 1024).await {
-                    Ok(r) => r,
-                    Err(_) => return StreamOpen::NoPath("the daemon did not answer".into()),
-                };
-            }
+            let reply = match read_past_held(&mut s, first, 64 * 1024).await {
+                Ok(r) => r,
+                Err(crate::HeldEnd::NoAnswer) => return StreamOpen::NoPath(crate::HELD_NO_ANSWER.into()),
+                Err(crate::HeldEnd::Closed) => return StreamOpen::NoPath("the daemon did not answer".into()),
+            };
             let Ok(v) = serde_json::from_str::<Value>(&reply) else {
                 return StreamOpen::NoPath("the daemon's answer was not understood".into());
             };
@@ -534,10 +574,12 @@ mod imp {
         /// Run the ssh `shell-bootstrap` THROUGH a local daemon's warm link: the
         /// daemon asks `peer` for its ssh host keys over its existing link (no cold
         /// establish) and relays the peer's verdict. Returns the ack JSON
-        /// (`{"ok":true,"hostkeys":[...],"user":...}`) on success, or `None` (no
-        /// daemon / no warm link / deny / timeout / protocol error) so the caller
-        /// falls back to the cold `shell_bootstrap`. The reply is deferred on the
-        /// daemon side (it awaits the peer), so we bound our own wait too.
+        /// (`{"ok":true,"hostkeys":[...],"user":...}`) on success, the peer's
+        /// relayed refusal (`denied`), the daemon's own no (`{"ok":false,"err":..}`,
+        /// [`crate::HELD_NO_ANSWER`] when it held the request and never
+        /// answered), or `None` (no daemon, a closed socket, a protocol error).
+        /// The reply is deferred on the daemon side (it awaits the peer), so we
+        /// bound our own wait too.
         pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16, account: Option<&str>) -> Option<Value> {
             if reuse_disabled() {
                 return None;
@@ -555,16 +597,21 @@ mod imp {
             // but a hung/denying peer must not stall ssh. On timeout, fall back to cold.
             // A `held` line means the daemon waits on a link in flight; its
             // answer follows within that link's bound (as for exec).
-            let mut reply = tokio::time::timeout(std::time::Duration::from_secs(15), read_line(&mut s, 8192))
+            let first = tokio::time::timeout(std::time::Duration::from_secs(15), read_line(&mut s, 8192))
                 .await
                 .ok()?
                 .ok()?;
-            while crate::is_held(&reply) {
-                reply = read_line(&mut s, 8192).await.ok()?;
-            }
+            let reply = match read_past_held(&mut s, first, 8192).await {
+                Ok(r) => r,
+                // The daemon said nothing after holding it: its answer is
+                // that sentence (a member has no other path to ask).
+                Err(crate::HeldEnd::NoAnswer) => return Some(json!({ "ok": false, "err": crate::HELD_NO_ANSWER })),
+                Err(crate::HeldEnd::Closed) => return None,
+            };
             let v: Value = serde_json::from_str(&reply).ok()?;
-            // A grant, or the acceptor's refusal relayed whole: both are answers.
-            (v["ok"].as_bool() == Some(true) || v["denied"].as_bool() == Some(true)).then_some(v)
+            // A grant, the acceptor's refusal relayed whole, or the daemon's
+            // own "no" (`err`, a miss the caller reads): the daemon's answer.
+            (v["ok"].as_bool() == Some(true) || v["denied"].as_bool() == Some(true) || v["err"].is_string()).then_some(v)
         }
 
         /// Ask a local daemon what its warm link to `peer` looks like (for
@@ -1042,6 +1089,26 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that said `held` and then never answers cannot hang a verb:
+    /// the wait past `held` ends at the ceiling with the plain sentence, and
+    /// an answer that does come is read. Time is paused, so the 30 s pass at
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_request_with_no_answer_ends_at_the_ceiling() {
+        use tokio::io::AsyncWriteExt;
+        let (mut daemon, mut client) = tokio::io::duplex(1024);
+        let started = tokio::time::Instant::now();
+        let got = read_past_held(&mut client, r#"{"held":"its link is in flight"}"#.to_string(), 4096).await;
+        assert_eq!(got, Err(HeldEnd::NoAnswer));
+        assert!(started.elapsed() >= HELD_ANSWER_CEILING, "waited the ceiling, not less");
+        assert!(HELD_NO_ANSWER.contains("30 s") && HELD_ANSWER_CEILING == std::time::Duration::from_secs(30));
+        daemon.write_all(b"{\"held\":\"again\"}\n{\"ok\":true}\n").await.unwrap();
+        let got = read_past_held(&mut client, r#"{"held":"x"}"#.to_string(), 4096).await;
+        assert_eq!(got.as_deref(), Ok(r#"{"ok":true}"#), "the answer after held lines is read");
+        drop(daemon);
+        assert_eq!(read_past_held(&mut client, r#"{"held":"x"}"#.to_string(), 4096).await, Err(HeldEnd::Closed));
+    }
 
     /// A reply that is the last thing on the socket is read in a couple of
     /// reads, not one read (one system call) per byte: `list-warm` answers
