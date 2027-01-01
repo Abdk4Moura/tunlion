@@ -17,7 +17,7 @@ Set-Content -Path pub.txt -Value $pub -NoNewline; git add pub.txt
 git -c user.name=wintest -c user.email=wintest@local commit -q -m "wintest public key" 2>&1 | Out-Null
 git push -f origin ci/wintest-pub2 2>&1 | Out-Null; Pop-Location
 # Wait for the encrypted join key and the installer's run id on the branch.
-$deadline = (Get-Date).AddMinutes(60)
+$deadline = (Get-Date).AddMinutes(200)
 while ((Get-Date) -lt $deadline) {
   git fetch --depth=1 origin $env:DEVPUSH_BRANCH 2>&1 | Out-Null
   git reset --hard FETCH_HEAD 2>&1 | Out-Null
