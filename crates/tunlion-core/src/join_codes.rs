@@ -926,6 +926,17 @@ fn drop_identity_expose() -> bool {
     false
 }
 
+/// The name a redeeming device proposes: the caller's (the name the person
+/// gave, or the phone's suggestion), else this config's own name, which on a
+/// device with no configured name and no host is `device-<4 hex of its key>`.
+/// A phone always passes its name, so it is never filed under the key suffix.
+fn redeem_display_name(dir: &std::path::Path, over: Option<&str>) -> String {
+    match over {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => crate::Core::own_device_name(dir),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_redeem(
     dir: PathBuf,
@@ -959,10 +970,7 @@ async fn run_redeem(
         Some(s) => s.trim().to_string(),
         None => crate::resolve_server(&settings)?,
     };
-    let display_name = match display_name_over {
-        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-        _ => crate::Core::own_device_name(&dir),
-    };
+    let display_name = redeem_display_name(&dir, display_name_over);
     let normalized = filament_pair::norm_code(code);
     let (my_nameplate, my_words) = filament_pair::split_code(&normalized);
     if my_nameplate.is_empty() || my_words.is_empty() {
@@ -1501,6 +1509,30 @@ async fn run_redeem(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A phone redeeming a code introduces itself by the name it was handed
+    /// (Android's suggestion, from the owner-set device name), not by the
+    /// key suffix a nameless, hostless config falls back to (`device-557a`).
+    #[test]
+    fn a_redeem_proposes_the_name_it_was_given_not_a_key_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("cfg")).unwrap();
+        let suggested = core.suggest_device_name("Ada's Pixel".into());
+        assert!(suggested.starts_with("ada") && suggested.contains("pixel"), "{suggested}");
+        // What the code path sends once the phone passes its suggestion.
+        assert_eq!(redeem_display_name(&core.dir, Some(&suggested)), suggested);
+        assert_eq!(redeem_display_name(&core.dir, Some("  pixel-6a ")), "pixel-6a");
+        // What produced device-557a: no name handed in, on a device with no host.
+        filament_peerloop::recv::store::OverlayKey::new(
+            filament_peerloop::recv::store::OverlayKey::in_dir(&core.dir).into_path(),
+        )
+        .public_key_bytes()
+        .unwrap();
+        for blank in [None, Some(""), Some("  ")] {
+            let fallback = redeem_display_name(&core.dir, blank);
+            assert!(fallback.starts_with("device-"), "{blank:?}: {fallback}");
+        }
+    }
 
     fn req() -> JoinCodeRequest {
         JoinCodeRequest { length_secs: None, name: None, capabilities: Vec::new(), confirm_remote_authority: false, reuse: None }
