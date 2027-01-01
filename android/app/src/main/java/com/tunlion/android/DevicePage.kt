@@ -111,8 +111,9 @@ internal fun ServicesPanel(services: List<CoreService>, onOpen: (String) -> Unit
                     Text(s.name, style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink)
                     Text(s.said, style = TlType.small, color = tl.sub)
                 }
-                if (s.usable) TextButton(onClick = { onOpen(serviceUrl(s.name)) },
-                    modifier = Modifier.semantics { contentDescription = "Open ${s.name} in the browser" }) { Text("Open") }
+                if (s.usable) QuietLink("Open", modifier = Modifier.semantics { contentDescription = "Open ${s.name} in the browser" }) {
+                    onOpen(serviceUrl(s.name))
+                }
             }
         }
     }

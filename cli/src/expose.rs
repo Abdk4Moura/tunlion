@@ -220,7 +220,7 @@ pub(crate) fn service_target(host: &str, port: u16) -> Option<(String, u16)> {
         crate::device_names::known_devices().into_iter().filter_map(|k| Some((k.key?, k.name))).collect();
     let zone = filament_peerloop::services_view::zone(ps.store(), ps.local_state(), &me, &names, crate::identity::now_secs());
     match zone.lookup(host) {
-        Lookup::Service(e, s) if e.v6 != filament_overlay::addr_from_pubkey(&me) => {
+        Lookup::Service(e, s) if zone.own().is_none_or(|own| own.v6 != e.v6) => {
             Some((e.name.clone(), filament_peerloop::services_view::implied_port(port, s)))
         }
         _ => None,
