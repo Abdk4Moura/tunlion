@@ -3,9 +3,9 @@
 # later over tunlion, never through this log.
 $ErrorActionPreference = "Stop"
 $dir = Join-Path $env:RUNNER_TEMP "wintest"
-if (Test-Path (Join-Path $dir "started")) { Write-Host "WINTEST already set up"; exit 0 }
+if (Test-Path (Join-Path $dir "started2")) { Write-Host "WINTEST already set up"; exit 0 }
 New-Item -ItemType Directory -Force $dir | Out-Null
-New-Item -ItemType File (Join-Path $dir "started") | Out-Null
+New-Item -ItemType File (Join-Path $dir "started2") | Out-Null
 $rsa = [System.Security.Cryptography.RSA]::Create(3072)
 $pub = [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
 Write-Host "WINTEST-PUBKEY $pub"
@@ -13,7 +13,7 @@ Write-Host "WINTEST-PUBKEY $pub"
 $tmp = Join-Path $env:RUNNER_TEMP "wintest-pub"
 git clone --depth=1 "https://x-access-token:$env:GITHUB_TOKEN@github.com/$env:GITHUB_REPOSITORY" $tmp 2>&1 | Out-Null
 Push-Location $tmp; git checkout -B ci/wintest-pub 2>&1 | Out-Null
-Set-Content -NoNewline pub.txt $pub; git add pub.txt
+Set-Content -Path pub.txt -Value $pub -NoNewline; git add pub.txt
 git -c user.name=wintest -c user.email=wintest@local commit -q -m "wintest public key" 2>&1 | Out-Null
 git push -f origin ci/wintest-pub 2>&1 | Out-Null; Pop-Location
 # Wait for the encrypted join key and the installer's run id on the branch.
@@ -26,7 +26,7 @@ while ((Get-Date) -lt $deadline) {
 }
 $enc = [Convert]::FromBase64String((Get-Content -Raw .devloop/jk.enc).Trim())
 $jk = [Text.Encoding]::UTF8.GetString($rsa.Decrypt($enc, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
-$jkf = Join-Path $dir "jk"; Set-Content -NoNewline $jkf $jk; $jk = $null
+$jkf = Join-Path $dir "jk"; Set-Content -Path $jkf -Value $jk -NoNewline; $jk = $null
 Write-Host "WINTEST join key received"
 $run = (Get-Content .devloop/installer-run.txt -TotalCount 1).Trim()
 gh run download $run -R $env:GITHUB_REPOSITORY -p "tunlion-desktop-Windows-*" -D (Join-Path $dir "art")
