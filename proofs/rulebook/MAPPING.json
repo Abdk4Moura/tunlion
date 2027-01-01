@@ -746,6 +746,17 @@
         }
       ]
     },
+    "overlay_capture": {
+      "says": "Which packets to this device's overlay address go to a server the daemon runs itself instead of the host (the ssh server's 22, the named services' 80/443): TCP to an overlay address on a port registered with Gate::capture, from the peer's own overlay source. The filter lets them pass without the port rule (Own::daemon_served) because that server decides every connection and refuses in words.",
+      "model": null,
+      "model_gap": "the model has no packet plane",
+      "code": [
+        "crates/tunlion-access/src/filter.rs::daemon_served",
+        "crates/filament-peerloop/src/l3/gate.rs::served_packet"
+      ],
+      "guard": "crates/tunlion-access/src/filter.rs::a_port_the_daemon_serves_on_the_overlay_reaches_its_server_without_the_port_decision",
+      "second_sources": []
+    },
     "target_name": {
       "says": "Which device a name a verb was handed addresses: ONE resolver (device_names::key_named over known_devices and the owner's given names); a verb checks 'is it a pairing, or a member the owner made' through device_names::is_reachable_name / member_only_in, never by matching the name against the pairing list itself.",
       "model": null,
