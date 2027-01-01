@@ -2,7 +2,8 @@
 //! Rules page, the composer, the Groups page and a device's groups. It reads
 //! `rules --json` and `groups --json`, asks `--preview --json` before every
 //! change, and runs one CLI verb per change: `grant`/`never` (Save),
-//! `revoke`, `pending confirm|discard NAME`, `group NAME add|remove DEVICE`.
+//! `revoke`, `pending confirm|discard NAME`, `group NAME add|remove DEVICE`,
+//! `group ID rename NEW` and `group ID delete`.
 //! It reads `pending list --json` too: a group change queued for owner proof
 //! shows where it applies, with the queued rule's Confirm and Discard.
 //! The words and argv come from tunlion_desktop_common::access; nothing here
@@ -17,7 +18,8 @@ use std::time::Duration;
 use tunlion_desktop_common as common;
 use tunlion_desktop_common::access as ax;
 
-/// A membership change waiting for Save: where it shows, and what it is.
+/// A group change waiting for Save: where it shows ("group", "device",
+/// "create", "rename", "delete"), and what it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Move {
     pub at: &'static str,
@@ -625,7 +627,13 @@ fn ask_effect(c: &Ctx) {
 
 /// Work out the effect of a membership change, before Save.
 fn change_args(m: &Move, preview: bool) -> Vec<String> {
-    if m.rename.is_empty() { ax::group_args(&m.group_ref, m.add, &m.device, preview) } else { ax::rename_args(&m.group_ref, &m.rename, preview) }
+    if m.at == "delete" {
+        ax::delete_args(&m.group_ref, preview)
+    } else if m.rename.is_empty() {
+        ax::group_args(&m.group_ref, m.add, &m.device, preview)
+    } else {
+        ax::rename_args(&m.group_ref, &m.rename, preview)
+    }
 }
 
 fn ask_change(c: &Ctx, m: Move) {
@@ -655,7 +663,14 @@ fn ask_change(c: &Ctx, m: Move) {
             let current = ax::groups_of(s.access.groups.as_deref().unwrap_or_default(), &rules_name(&s, &m.device));
             match v.flatten().map(|v| ax::preview(&v)) {
                 Some(Ok(p)) => {
-                    s.access.change_effect = (2, if m.rename.is_empty() { ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now) } else { ax::rename_effect(&p, &m.group, &m.rename) });
+                    let words = if m.at == "delete" {
+                        ax::delete_effect(&p)
+                    } else if m.rename.is_empty() {
+                        ax::group_effect(&p, &m.group, m.add, &m.device, &current, &rules, now)
+                    } else {
+                        ax::rename_effect(&p, &m.group, &m.rename)
+                    };
+                    s.access.change_effect = (2, words);
                     s.access.change_for = Some(change_args(&m, false));
                 }
                 Some(Err(why)) => s.access.change_effect = (3, why),
@@ -955,6 +970,20 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
     }
     {
         let c = c.clone();
+        // Delete group: the CLI's sentence of what it removes (members and
+        // rules) and its effect first, then Save with the owner proof.
+        g.on_delete_group(move || {
+            let Some((group, group_ref)) = c.st.borrow().access.shown_group().filter(|g| !g.computed).map(|g| (g.name.clone(), ax::group_ref(g))) else { return };
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<Access>().set_adding(false);
+                ui.global::<Access>().set_renaming(false);
+            }
+            c.st.borrow_mut().access.rename_problem.clear();
+            ask_change(&c, Move { rename: String::new(), at: "delete", group, group_ref, device: String::new(), add: false });
+        });
+    }
+    {
+        let c = c.clone();
         g.on_new_edited(move |t| {
             {
                 let mut s = c.st.borrow_mut();
@@ -1019,7 +1048,10 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 return;
             }
             run_steps(&c, vec![argv], move |c, o| {
-                let done = if !m.rename.is_empty() {
+                let deleted = m.at == "delete" && o == common::grants::Outcome::Signed;
+                let done = if m.at == "delete" {
+                    format!("Deleted {}.", m.group)
+                } else if !m.rename.is_empty() {
                     format!("{} is now {}.", m.group, m.rename)
                 } else if m.add {
                     format!("{} joined {}.", m.device, m.group)
@@ -1030,6 +1062,10 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                     let mut s = c.st.borrow_mut();
                     s.access.change = None;
                     s.access.change_for = None;
+                    // Gone from the groups just read: the page shows the first.
+                    if deleted {
+                        s.access.group.clear();
+                    }
                     if m.at == "rename" {
                         s.access.group = m.rename.clone();
                         if let Some(ui) = c.ui.upgrade() {

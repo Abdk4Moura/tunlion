@@ -250,6 +250,10 @@ pub fn group_rows(
     let mut ids: BTreeSet<GroupId> =
         engine.membership().group_names().iter().filter_map(|g| crate::access_store::parse_group_id(g)).collect();
     ids.extend(labels.keys().copied());
+    // A group of devices is listed while something holds it (`holds`): one
+    // every member left, with no open key and no rule, is gone.
+    let rules = rule_rows(store, me, local, clock_now);
+    let open_keys = open_key_groups(store, me, local, clock_now);
     let mut rows: Vec<GroupRow> = ids
         .into_iter()
         .filter(|g| !service_ids.contains(g))
@@ -260,6 +264,7 @@ pub fn group_rows(
             kind: "devices",
             services: BTreeSet::new(),
         })
+        .filter(|row| !holds(&row.id, row.members.clone(), &rules, &open_keys).is_empty())
         .collect();
     for g in service_ids {
         rows.push(GroupRow {
@@ -494,6 +499,76 @@ pub fn group_book(
     crate::access_store::group_labels(store, &|pk| {
         engine.cred_ok(&tunlion_access::Signer::Credential(crate::access_store::cred_id(pk)))
     })
+}
+
+/// Whether a rule names group `g` by its id (as who, or as where). A
+/// pattern names no group: it matches names, whatever group has them.
+pub fn names_group(who: &Grantee, on: &Target, g: &GroupId) -> bool {
+    matches!(who, Grantee::Group(n) if n == g) || matches!(on, Target::Group(n) | Target::ServiceGroup(n) if n == g)
+}
+
+/// What holds a group of devices in being now. A group is made by its first
+/// member and is there while something holds it: a member, a join key still
+/// open that admits devices into it, or a rule (not revoked) that names it
+/// by its id. A group nothing holds is gone: [`group_rows`] leaves it out,
+/// and deleting a group ends everything here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupHolds {
+    pub members: BTreeSet<DeviceKey>,
+    /// The open join keys that admit into it, by key id.
+    pub keys: Vec<String>,
+    /// The rules that name it, grants then nevers.
+    pub rules: Vec<RuleRow>,
+}
+
+impl GroupHolds {
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.keys.is_empty() && self.rules.is_empty()
+    }
+}
+
+/// THE function that says what holds group `g`, from its members now, the
+/// rules (`rule_rows`) and the open join keys' groups (`open_key_groups`).
+pub fn holds(g: &GroupId, members: BTreeSet<DeviceKey>, rules: &[RuleRow], keys: &BTreeMap<GroupId, Vec<String>>) -> GroupHolds {
+    GroupHolds {
+        members,
+        keys: keys.get(g).cloned().unwrap_or_default(),
+        rules: rules.iter().filter(|r| r.state != "revoked" && names_group(&r.who, &r.on, g)).cloned().collect(),
+    }
+}
+
+/// [`holds`] for one group, as this device's store has it now.
+pub fn group_holds(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64, g: &GroupId) -> GroupHolds {
+    let members = bridge_with(store, me, local, clock_now, &[])
+        .map(|(b, now)| keys(&b.engine(now).members(Selector::Group(&crate::access_store::group_id(g)))))
+        .unwrap_or_default();
+    let rules = rule_rows(store, me, local, clock_now);
+    holds(g, members, &rules, &open_key_groups(store, me, local, clock_now))
+}
+
+/// The groups the join keys still open for joins admit into, each with the
+/// keys' ids.
+pub fn open_key_groups(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64) -> BTreeMap<GroupId, Vec<String>> {
+    let open: BTreeSet<String> = crate::authkey_access::list_auth_keys(store, me, local, clock_now)
+        .into_iter()
+        .filter(|k| k.owned.is_none() && k.open_for_joins())
+        .map(|k| k.key_id)
+        .collect();
+    let mut out: BTreeMap<GroupId, Vec<String>> = BTreeMap::new();
+    for (_, o) in store.items_of_kind(tunlion_objects::Kind::AuthKey) {
+        let Object::AuthKey { key_id, groups, .. } = o else { continue };
+        let kid = crate::access_store::key_id_str(key_id);
+        if open.contains(&kid) {
+            for g in groups {
+                out.entry(*g).or_default().push(kid.clone());
+            }
+        }
+    }
+    for ks in out.values_mut() {
+        ks.sort();
+        ks.dedup();
+    }
+    out
 }
 
 /// One allowance ("allow it anyway"): it opens `verb` on `device` to

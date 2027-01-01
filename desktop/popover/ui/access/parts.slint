@@ -25,6 +25,8 @@ export component SaidLine inherits Text {
 // the owner proof, or Cancel. Nothing changes before Save.
 export component ChangeBox inherits Rectangle {
     in property <string> title: "Preview before saving";
+    // The saving button's verb: "Save", or "Delete" for a delete.
+    in property <string> action: "Save";
     border-radius: Radius.card;
     border-width: 1px;
     border-color: Access.change-state == 3 ? Theme.bad : Theme.acc;
@@ -64,7 +66,7 @@ export component ChangeBox inherits Rectangle {
             spacing: Space.s8;
             alignment: start;
             Button {
-                text: "Save with " + Words.proof;
+                text: root.action + " with " + Words.proof;
                 kind: ButtonKind.primary;
                 icon: Icons.touch;
                 enabled: Access.change-state == 2 && !Access.busy;

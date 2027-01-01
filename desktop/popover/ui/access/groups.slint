@@ -1,5 +1,5 @@
 // Groups (brief 7.4): members, the rules that name the group, Add and
-// Remove; @default and @all read-only, with how they are computed. And
+// Remove, Rename and Delete group; @default and @all read-only, with how they are computed. And
 // Create a group: a name and its first device. Group changes waiting for
 // owner proof show where they apply, each with Discard and Confirm: a create
 // above the groups (in the form when its name is typed again), the others in
@@ -310,8 +310,11 @@ export component GroupsPage inherits VerticalLayout {
         }
         // Rename: a name you make, by the group's id; a disputed name
         // ("alpha / beta") is settled by the same rename.
+        // Delete group: what it removes (its members, and each rule that
+        // names it, revoked) is shown first, then saved with owner proof.
         if !Access.group-fixed && !Access.renaming: HorizontalLayout {
             alignment: start;
+            spacing: Space.s8;
             Button {
                 text: "Rename";
                 kind: ButtonKind.quiet;
@@ -320,6 +323,20 @@ export component GroupsPage inherits VerticalLayout {
                     Access.renaming = true;
                 }
             }
+            Button {
+                text: "Delete group";
+                kind: ButtonKind.quiet;
+                spoken: "Delete " + Access.group-name;
+                enabled: !Access.busy && Access.change-at != "delete";
+                clicked => {
+                    Access.adding = false;
+                    Access.delete-group();
+                }
+            }
+        }
+        if !Access.group-fixed && Access.change-at == "delete": ChangeBox {
+            title: "Delete " + Access.change-group + "?";
+            action: "Delete";
         }
         if !Access.group-fixed && Access.renaming: VerticalLayout {
             spacing: Space.s4;

@@ -222,11 +222,14 @@ export global Access {
     in-out property <bool> renaming;
     in property <string> rename-problem;
     callback rename-edited(string);
+    // Delete the group on show: asks the CLI what it removes (members and
+    // the rules that name it) and shows that before Save.
+    callback delete-group();
     callback new-device(int);
 
-    // A membership change waiting for Save: where it shows ("group",
-    // "device", "create"; "" none), its effect, and 1 working, 2 ready,
-    // 3 refused.
+    // A group change waiting for Save: where it shows ("group", "device",
+    // "create", "rename", "delete"; "" none), its effect, and 1 working,
+    // 2 ready, 3 refused.
     in property <string> change-at;
     // The group a waiting move names ("+ group (laptops)").
     in property <string> change-group;
