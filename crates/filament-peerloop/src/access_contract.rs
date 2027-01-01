@@ -400,12 +400,7 @@ pub fn plan_members(
                 return Err(format!("{} is not in {name}", (l.device)(k)));
             }
             let (tags, key) = rules_view::because(store, me, local, now, k, &group);
-            for n in tags {
-                objects.push(Object::Untag { device: *k, group, of: Ends::Tag(n) });
-            }
-            if key {
-                objects.push(Object::Untag { device: *k, group, of: Ends::Key });
-            }
+            objects.extend(untags(*k, group, &tags, key));
         }
         keys.push(*k);
     }
@@ -417,6 +412,16 @@ pub fn plan_members(
         (false, _) => "leave",
     };
     Ok((objects, crate::owner_words::shown(&format!("{} {verb} {name}", who.join(", ")))))
+}
+
+/// The records that take `device` out of `group`: an `Untag` of each tag
+/// that holds it there (by nonce), and of its join key's membership.
+fn untags(device: DeviceKey, group: GroupId, tags: &[[u8; 16]], key: bool) -> Vec<Object> {
+    let mut out: Vec<Object> = tags.iter().map(|n| Object::Untag { device, group, of: Ends::Tag(*n) }).collect();
+    if key {
+        out.push(Object::Untag { device, group, of: Ends::Key });
+    }
+    out
 }
 
 /// The rename of `group` to `new`: one `GroupRename` replacing every record
@@ -432,8 +437,12 @@ pub fn plan_rename(
     l: &Labels,
 ) -> Result<(Vec<Object>, String), String> {
     let book = rules_view::group_book(store, me, local, now);
+    // A deleted group (nothing holds it) keeps its name record, but not the
+    // name: it is free to take.
+    let held = rules_view::held_groups(store, me, local, now);
     let taken = book.iter().any(|(g, (label, _))| {
         *g != group
+            && held.contains(g)
             && match label {
                 GroupLabel::Named(n) => n == new,
                 GroupLabel::Disputed(ns) => ns.iter().any(|n| n == new),
@@ -462,8 +471,10 @@ pub fn delete_refusal(word: &str) -> Option<&'static str> {
     )
 }
 
-/// The deletion of `group`, named `name`: one change that takes every member
-/// out (as `plan_members` takes one out) and revokes every rule that names
+/// The deletion of `group`, named `name`: one change that takes every device
+/// a record still puts in it out (a member now, and one whose membership
+/// ended but whose tag stands, so enrolling it again does not bring the
+/// group back), and revokes every rule that names
 /// the group by its id, so nothing holds it after (`rules_view::holds`) and
 /// no rule is left naming a group that is gone. The rules are revoked, not
 /// kept: the owner sees each one in the sentence and its effect in the
@@ -494,12 +505,7 @@ pub fn plan_delete(
     if h.is_empty() {
         return Err(format!("{name} has no members and no rule names it: there is nothing to delete"));
     }
-    let members: Vec<DeviceKey> = h.members.iter().copied().collect();
-    let mut objects = if members.is_empty() {
-        Vec::new()
-    } else {
-        plan_members(store, me, local, now, group, name, None, false, &members, &mut || [0; 16], l)?.0
-    };
+    let mut objects: Vec<Object> = h.members.iter().flat_map(|(d, s)| untags(*d, group, &s.tags, s.key)).collect();
     objects.extend(h.rules.iter().map(|r| Object::Revoke { grant: r.name }));
     Ok((objects, delete_sentence(name, &h, l)))
 }
@@ -509,7 +515,13 @@ pub fn plan_delete(
 /// cut: the owner confirms every member and every rule it names.
 fn delete_sentence(name: &str, h: &rules_view::GroupHolds, l: &Labels) -> String {
     use crate::owner_words::shown;
-    let who: Vec<String> = names(&h.members, l).iter().map(|n| shown(n)).collect();
+    // Members now first, then the devices whose membership ended, each by name.
+    let mut now_in: Vec<String> = h.members.iter().filter(|(_, s)| s.member).map(|(d, _)| shown(&(l.device)(d))).collect();
+    let mut ended: Vec<String> =
+        h.members.iter().filter(|(_, s)| !s.member).map(|(d, _)| format!("{} (membership ended)", shown(&(l.device)(d)))).collect();
+    now_in.sort();
+    ended.sort();
+    let who: Vec<String> = now_in.into_iter().chain(ended).collect();
     let members = match who.len() {
         0 => "no device is in it".to_string(),
         1 => format!("{} leaves it", who[0]),

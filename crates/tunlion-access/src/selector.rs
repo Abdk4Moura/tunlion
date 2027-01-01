@@ -158,6 +158,26 @@ impl Membership {
         self.because.get(&(d.to_string(), g.to_string())).cloned().unwrap_or_default()
     }
 
+    /// Every device a record still puts in `g`, member now or not: a tag
+    /// that no untag ends (a device whose membership ended keeps its tag,
+    /// and is back in the group if it is enrolled again), and a live
+    /// key-joined device's key group. What deleting the group must end.
+    pub fn standing(&self, g: &str) -> BTreeMap<Id, Because> {
+        let ended = |d: &Id, of: Option<&Id>| self.facts.untags.iter().any(|u| u.device == *d && u.group == g && u.of.as_ref() == of);
+        let mut out: BTreeMap<Id, Because> = BTreeMap::new();
+        for t in self.facts.tags.iter().filter(|t| t.group == g) {
+            if !ended(&t.device, Some(&t.nonce)) {
+                out.entry(t.device.clone()).or_default().tags.insert(t.nonce.clone());
+            }
+        }
+        for (d, gs) in &self.facts.key_groups {
+            if gs.contains(g) && !ended(d, None) {
+                out.entry(d.clone()).or_default().key = true;
+            }
+        }
+        out
+    }
+
     /// Every group of devices a record names.
     pub fn group_names(&self) -> BTreeSet<Id> {
         let mut out: BTreeSet<Id> = self.groups.values().flatten().cloned().collect();

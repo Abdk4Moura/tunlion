@@ -325,6 +325,15 @@ pub(crate) async fn group_cmd(
         return print_preview(&ps, &me, &objects, &sentence, json_out);
     }
     let action_word = format!("group {action}");
+    let mut say = vec![format!("{sentence}?")];
+    // A delete can also give: a pattern never that matched the group's
+    // name stops matching its members. Said before the owner signs.
+    if action == "delete" {
+        if let Some((gains, _)) = rules_view::preview(ps.store(), Some(&me), ps.local_state(), now, &objects) {
+            say.extend(gains.iter().map(|c| format!("  {} gains {} on {}", label(&c.device), c.verb, label(&c.on))));
+        }
+    }
+    say.push("  A group change is a mesh change, so it needs owner proof.".into());
     if let Some(signed) = crate::grant_cmd::through_the_ceremony(
         &mut ps,
         objects,
@@ -334,7 +343,7 @@ pub(crate) async fn group_cmd(
         yes,
         &action_word,
         &sentence,
-        vec![format!("{sentence}?"), "  A group change is a mesh change, so it needs owner proof.".into()],
+        say,
         "  Sign it now?",
     )
     .await?
@@ -901,13 +910,59 @@ mod tests {
         crate::access_target::set_group_labels(m.ps.store());
         let words = crate::access_target::Words::of(m.ps.store());
         let again = delete_plan(&m.ps, &m.dev["mac"], &words, "servers", &[], NOW).unwrap_err().to_string();
-        assert_eq!(again, "servers has no members and no rule names it: there is nothing to delete");
-        // Made again by its first member: the same group, with no old rule.
-        let (objs, _) = member_plan(&m.ps, &m.dev["mac"], &words, "servers", true, &[device_id(&m.dev["dovm"])], NOW).unwrap();
+        assert_eq!(again, "no group named servers here (`tunlion groups` lists them)", "a deleted group answers to no name");
+        let by_id = filament_peerloop::access_contract::plan_delete(m.ps.store(), None, m.ps.local_state(), NOW, gid("servers"), "servers", &labels());
+        assert_eq!(by_id.unwrap_err(), "servers has no members and no rule names it: there is nothing to delete");
+        // Its name is free: another group may take it, and naming it makes a
+        // new group, never the deleted one again.
+        let (objs, sentence) = rename_plan(&m.ps, &m.dev["mac"], &words, "laptops", &["servers".into()], NOW).unwrap();
+        assert_eq!(sentence, "laptops is renamed servers");
+        assert!(matches!(&objs[..], [Object::GroupRename { group, .. }] if *group == gid("laptops")));
+        let fresh = words.group_or_new("servers").unwrap();
+        assert_ne!(fresh, gid("servers"), "a new group");
+        assert!(matches!(&words.makes.borrow()[..], [Object::GroupMake { name, .. }] if name == "servers"), "made with the rule that names it");
+        let (objs, _) = member_plan(&m.ps, &m.dev["mac"], &crate::access_target::Words::of(m.ps.store()), "servers", true, &[device_id(&m.dev["dovm"])], NOW).unwrap();
+        assert!(objs.iter().all(|o| !matches!(o, Object::Tag { group, .. } if *group == gid("servers"))), "never the deleted group's id: {objs:?}");
         for o in objs {
             m.add(o);
         }
         assert!(!m.may("mac", AVerb::Shell, "dovm"), "a deleted group's rules stay revoked");
+    }
+
+    /// A device whose enrolment ended keeps its tag: deleting the group ends
+    /// that tag too and names the device, so enrolling it again does not
+    /// bring back the group without the never that held it back.
+    #[test]
+    fn a_delete_ends_the_tags_of_devices_whose_membership_ended() {
+        let _cfg = crate::tests::scratch_config_dir("rules-delete-ended");
+        let mut m = mesh("delete-ended");
+        let laptop = key(41);
+        m.add(Object::Enrol { device: laptop, until: Some(NOW - 60), name: Some("laptop".into()) });
+        m.add(Object::GroupMake { group: gid("contractors"), name: "contractors".into() });
+        m.add(Object::Tag { device: laptop, group: gid("contractors"), nonce: nonce("laptop", "contractors") });
+        let never = m.add(Object::Never { who: Grantee::Group(gid("contractors")), verb: Verb::Shell, on: Target::Group(gid("servers")) });
+        crate::access_target::set_group_labels(m.ps.store());
+        let words = crate::access_target::Words::of(m.ps.store());
+        let (objs, sentence) = delete_plan(&m.ps, &m.dev["mac"], &words, "contractors", &[], NOW).unwrap();
+        assert_eq!(
+            sentence,
+            format!("Delete contractors: {} (membership ended) leaves it; the rule \"contractors never open a shell on servers\" is revoked", label(&laptop))
+        );
+        assert_eq!(
+            objs,
+            vec![
+                Object::Untag { device: laptop, group: gid("contractors"), of: tunlion_objects::Ends::Tag(nonce("laptop", "contractors")) },
+                Object::Revoke { grant: never },
+            ]
+        );
+        for o in objs {
+            m.add(o);
+        }
+        // The owner renews the laptop: it is in no group, and no group is back.
+        m.add(Object::Enrol { device: laptop, until: None, name: Some("laptop".into()) });
+        let groups = rules_view::device_groups(m.ps.store(), None, m.ps.local_state(), NOW);
+        assert!(groups.get(&laptop).is_some_and(|g| g.is_empty()), "{groups:?}");
+        assert!(rules_view::group_rows(m.ps.store(), None, m.ps.local_state(), NOW).0.iter().all(|g| g.id != gid("contractors")));
     }
 
     /// A group is there while something holds it: a group every member left,
@@ -962,30 +1017,17 @@ mod tests {
 
     /// One function decides what a delete removes: the CLI and the phone's
     /// core both call `access_contract::plan_delete`, and no other source
-    /// builds a delete of its own.
+    /// builds a delete of its own (production code only, tests left out).
     #[test]
     fn one_function_decides_what_a_delete_removes() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let mut callers = Vec::new();
-        let mut defs = Vec::new();
-        let mut stack = vec![root.join("cli/src"), root.join("crates"), root.join("desktop")];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    if !p.ends_with("target") {
-                        stack.push(p);
-                    }
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-                    if text.contains(concat!("fn plan", "_delete(")) {
-                        defs.push(rel.clone());
-                    }
-                    if text.contains(concat!("access_contract::plan", "_delete(")) || text.contains(concat!("contract::plan", "_delete(")) {
-                        callers.push(rel);
-                    }
-                }
+        let (mut defs, mut callers) = (Vec::new(), Vec::new());
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src", "crates", "desktop"]) {
+            let text = tunlion_source_scan::production(&text);
+            if text.contains("fn plan_delete(") {
+                defs.push(rel.clone());
+            }
+            if text.contains("contract::plan_delete(") {
+                callers.push(rel);
             }
         }
         callers.sort();
