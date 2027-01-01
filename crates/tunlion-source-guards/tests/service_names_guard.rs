@@ -45,7 +45,9 @@ fn one_writer_signs_a_publish() {
         .collect();
     assert_eq!(makers, vec!["cli/src/owner_proof.rs".to_string()], "a second writer of a publish");
     let home = production(&workspace_read("cli/src/owner_proof.rs"));
-    assert_eq!(home.matches("Object::Publish {").count(), 2, "owner_proof.rs signs a publish outside share_in_store");
+    // The one signing, in share_in_store; which publishes are live it reads
+    // from the engine (access_store::publish_rows), never the objects.
+    assert_eq!(home.matches("Object::Publish {").count(), 1, "owner_proof.rs signs or reads a publish outside share_in_store");
 }
 
 #[test]
