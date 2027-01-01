@@ -366,6 +366,7 @@ impl TurnClient {
         .parse()
         .expect("literal");
         let sock = UdpSocket::bind(bind).await.map_err(io)?;
+        crate::underlay::bind_underlay(&sock);
         sock.connect(server).await.map_err(io)?;
         Ok(TurnClient {
             sock,

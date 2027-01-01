@@ -476,6 +476,7 @@ impl Backend for super::L3 {
         // afresh rather than believing the old ones still stand.
         if super::exit_route::Capture::here().ends_with_endpoint() {
             *self.exit_route_state.lock().await = None;
+            *self.split_decided.lock().await = None;
         }
         self.sync_kernel_subnets().await;
         let dev = self.endpoint.name();

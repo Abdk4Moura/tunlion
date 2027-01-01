@@ -458,6 +458,7 @@ pub(crate) fn bind_endpoint_on(port: u16) -> Result<(Endpoint, u16)> {
 /// and the endpoint dials with the direct client config.
 pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
     socket.set_nonblocking(true).context("set nonblocking")?;
+    crate::underlay::bind_underlay(&socket);
     let port = socket.local_addr().context("socket local addr")?.port();
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
     let counted = Arc::new(CountedSocket {

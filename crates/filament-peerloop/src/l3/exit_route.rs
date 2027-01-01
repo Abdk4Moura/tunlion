@@ -57,6 +57,10 @@ pub const EXIT_TABLE: &str = "51820";
 /// Rule priority. Below the main-table rule's 32766, and in Linux policy routing
 /// a lower number is consulted first.
 pub const EXIT_RULE_PRIORITY: &str = "5182";
+/// The underlay rule, consulted just before the exit rule: a socket marked
+/// as underlay (`filament_transport::underlay::MARK`) looks up main, so no
+/// exit route can capture tunlion's own traffic whatever its address.
+pub const UNDERLAY_RULE_PRIORITY: &str = "5181";
 
 /// Is this prefix a default route, the thing that cannot go in the main table?
 /// The core's exit rule ([`tunlion_access::Prefix::is_exit`]) on the
@@ -164,6 +168,18 @@ pub fn install_plan(dev: &str, routes: &ExitRoutes) -> Vec<Vec<String>> {
             EXIT_TABLE.into(),
         ]);
     }
+    // The underlay rule before the exit rule: tunlion's own marked sockets
+    // never meet the exit table.
+    plan.push(vec![
+        "rule".into(),
+        "add".into(),
+        "fwmark".into(),
+        format!("{:#x}", filament_transport::underlay::MARK),
+        "lookup".into(),
+        "main".into(),
+        "priority".into(),
+        UNDERLAY_RULE_PRIORITY.into(),
+    ]);
     plan.push(vec![
         "rule".into(),
         "add".into(),
@@ -194,6 +210,7 @@ pub fn teardown_plan() -> Vec<Vec<String>> {
             "table".into(),
             EXIT_TABLE.into(),
         ],
+        vec!["rule".into(), "del".into(), "priority".into(), UNDERLAY_RULE_PRIORITY.into()],
     ]
 }
 
@@ -410,18 +427,167 @@ pub const HELPER_OFF: &str = "exit off";
 /// changed (sleep and wake, a new network).
 pub const HELPER_CHECK: &str = "exit check";
 
-/// Move installed split routes from `old` to `new` without a gap, when only
-/// the bypass changed (a peer's endpoint moved): the new pins first, then the
-/// stale ones go. `None` when the capture changed, which needs the full
-/// teardown and install. Pure.
-pub fn helper_amend(old: &ExitRoutes, new: &ExitRoutes) -> Option<Vec<String>> {
-    if old.capture != new.capture {
-        return None;
+/// Why the network helper did not do an `exit` request. Typed, never read
+/// from the helper's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperFault {
+    /// The helper does not know the request form (an older protocol):
+    /// nothing of this kind was installed by it.
+    Predates,
+    /// It refused, or could not be asked; its reason.
+    Refused(String),
+}
+
+impl std::fmt::Display for HelperFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HelperFault::Predates => f.write_str("the network helper predates exit nodes; refresh it: tunlion up --install"),
+            HelperFault::Refused(r) => f.write_str(r),
+        }
     }
-    let mut lines: Vec<String> =
-        new.bypass.iter().filter(|b| !old.bypass.contains(b)).map(|b| format!("exit pin {b}")).collect();
-    lines.extend(old.bypass.iter().filter(|b| !new.bypass.contains(b)).map(|b| format!("exit unpin {b}")));
-    Some(lines)
+}
+
+/// The network helper, as the split exit reconcile sees it: the one owner
+/// of what is installed. The macOS daemon's is its helper session; the
+/// model test's is a fake helper over an in-memory routing table.
+pub trait SplitHost {
+    /// One `exit` request.
+    fn request(&mut self, line: &str) -> Result<(), HelperFault>;
+    /// `exit status`: what the helper has installed, as the routing table
+    /// holds it now.
+    fn status(&mut self) -> Result<crate::l3::tun::utun_helper::ExitStatus, HelperFault>;
+}
+
+/// The split exit routes wanted for one exit node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitInstalled {
+    pub exit: String,
+    pub routes: ExitRoutes,
+}
+
+/// What one [`split_pass`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitPass {
+    /// The exit whose split routes the helper reports installed after the
+    /// pass: what `status` says is in use. `None` exactly when it reports
+    /// no half.
+    pub in_use: Option<String>,
+    /// The helper's report did not match what the previous pass decided
+    /// (something outside the reconcile changed the routes): what, one
+    /// sentence. Corrected in this pass.
+    pub corrected: Option<String>,
+    /// Why the routes are not the decision after the pass.
+    pub error: Option<String>,
+}
+
+/// Does the helper's report hold exactly `want`: its halves and every
+/// wanted pin (extra pins of ours are taken down by the pass)? Pure.
+fn holds(st: &crate::l3::tun::utun_helper::ExitStatus, want: Option<&SplitInstalled>) -> bool {
+    match want {
+        None => st.halves.is_empty(),
+        Some(w) => st.halves == w.routes.capture && w.routes.bypass.iter().all(|b| st.pins.contains(b)),
+    }
+}
+
+/// ONE reconcile pass of split exit routes, against the helper's report of
+/// what is installed rather than a memory of it: read (`exit status`),
+/// compare with `want` (the decision, [`exit_plan`]), correct, read again.
+/// `decided` is only what the previous pass decided, so a difference the
+/// helper reports from it is said as a correction. Afterwards the helper
+/// holds exactly `want` (no half when it is none, every wanted pin, none of
+/// ours extra), or, when it refused, no half without every wanted pin; and
+/// `in_use` is read from its report, never from the choice.
+pub fn split_pass(host: &mut impl SplitHost, decided: &mut Option<SplitInstalled>, want: Option<SplitInstalled>) -> SplitPass {
+    let mut pass = SplitPass::default();
+    let name = |w: Option<&SplitInstalled>, d: &Option<SplitInstalled>| {
+        w.or(d.as_ref()).map_or_else(|| "an exit node".to_string(), |x| x.exit.clone())
+    };
+    let st = match host.status() {
+        Ok(st) => st,
+        // An older helper installed none: there is nothing to undo, and an
+        // exit cannot be used until it is refreshed.
+        Err(HelperFault::Predates) => {
+            *decided = want.clone();
+            if want.is_some() {
+                pass.error = Some(HelperFault::Predates.to_string());
+            }
+            return pass;
+        }
+        Err(HelperFault::Refused(e)) => {
+            pass.error = Some(format!("the network helper could not say what is installed: {e}"));
+            pass.in_use = decided.as_ref().map(|d| d.exit.clone());
+            return pass;
+        }
+    };
+    if !holds(&st, decided.as_ref()) {
+        pass.corrected = Some(match decided.as_ref() {
+            Some(d) => format!("the exit routes to {} were not all installed", d.exit),
+            None => "exit routes were installed with none wanted".to_string(),
+        });
+    }
+    let mut failed: Option<HelperFault> = None;
+    match &want {
+        None => {
+            if !st.halves.is_empty() || !st.pins.is_empty() {
+                failed = host.request(HELPER_OFF).err();
+            }
+        }
+        Some(w) if st.halves == w.routes.capture => {
+            // The halves stand: every missing pin first, then the ones no
+            // longer wanted go, then the pins follow the gateway.
+            for m in w.routes.bypass.iter().filter(|b| !st.pins.contains(b)) {
+                if let Err(e) = host.request(&format!("exit pin {m}")) {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            if failed.is_none() {
+                for extra in st.pins.iter().filter(|p| !w.routes.bypass.contains(p)) {
+                    let _ = host.request(&format!("exit unpin {extra}"));
+                }
+                failed = host.request(HELPER_CHECK).err();
+            }
+        }
+        Some(w) => {
+            // Start clean, then pins before halves (`helper_lines`).
+            if !st.halves.is_empty() || !st.pins.is_empty() {
+                failed = host.request(HELPER_OFF).err();
+            }
+            if failed.is_none() {
+                for line in helper_lines(&w.routes) {
+                    if let Err(e) = host.request(&line) {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut after = host.status();
+    // Never a half that is not exactly the decision with every wanted pin:
+    // it would carry the tunnel's own traffic into the tunnel. Take it down.
+    if let Ok(a) = &after {
+        if !a.halves.is_empty() && !holds(a, want.as_ref()) {
+            let _ = host.request(HELPER_OFF);
+            after = host.status();
+        }
+    }
+    *decided = want.clone();
+    match after {
+        Err(e) => {
+            pass.error = Some(format!("the network helper could not say what is installed: {e}"));
+            pass.in_use = want.as_ref().map(|w| w.exit.clone());
+        }
+        Ok(a) => {
+            if !a.halves.is_empty() {
+                pass.in_use = Some(name(want.as_ref(), decided));
+            }
+            if !holds(&a, want.as_ref()) {
+                pass.error = Some(failed.map_or_else(|| "the exit routes are not as decided".to_string(), |f| f.to_string()));
+            }
+        }
+    }
+    pass
 }
 
 /// The host of one ICE server URL (`stun:`, `stuns:`, `turn:`, `turns:`),
@@ -607,9 +773,13 @@ mod tests {
         assert!(defaults[0].contains(&"table".to_string()));
         assert!(defaults[0].contains(&EXIT_TABLE.to_string()));
         assert!(
-            !plan.iter().any(|c| c.contains(&"main".to_string())),
-            "nothing in this plan may touch the main table"
+            !plan.iter().any(|c| c[0] == "route" && c.contains(&"main".to_string())),
+            "no route in this plan may touch the main table"
         );
+        let underlay = plan.iter().position(|c| c.contains(&UNDERLAY_RULE_PRIORITY.to_string())).expect("the underlay rule");
+        let exit = plan.iter().position(|c| c.contains(&EXIT_RULE_PRIORITY.to_string())).expect("the exit rule");
+        assert!(underlay < exit && UNDERLAY_RULE_PRIORITY < EXIT_RULE_PRIORITY, "marked sockets look up main first");
+        assert!(plan[underlay].contains(&format!("{:#x}", filament_transport::underlay::MARK)));
     }
 
     /// A half-applied plan must fail safe: the escape hatch before the trap.
@@ -756,7 +926,7 @@ mod tests {
         };
         let mut all = helper_lines(&r);
         all.extend([HELPER_OFF.to_string(), HELPER_CHECK.to_string()]);
-        all.extend(helper_amend(&r, &ExitRoutes { capture: r.capture.clone(), bypass: vec!["104.16.0.1/32".into()] }).unwrap());
+        all.push("exit unpin 104.16.0.1/32".to_string());
         for line in &all {
             assert!(
                 matches!(crate::l3::tun::utun_helper::parse(line), Ok(crate::l3::tun::utun_helper::Request::Exit(_))),
@@ -766,17 +936,6 @@ mod tests {
         assert!(all.contains(&"exit on 46".to_string()));
     }
 
-    /// A moved endpoint changes the pins without taking the exit down; a
-    /// changed capture needs the full teardown.
-    #[test]
-    fn an_amend_moves_pins_new_first() {
-        let old = ExitRoutes { capture: split_halves(true, false), bypass: vec!["1.1.1.1/32".into(), "2.2.2.2/32".into()] };
-        let new = ExitRoutes { capture: old.capture.clone(), bypass: vec!["2.2.2.2/32".into(), "3.3.3.3/32".into()] };
-        assert_eq!(helper_amend(&old, &new).unwrap(), vec!["exit pin 3.3.3.3/32", "exit unpin 1.1.1.1/32"]);
-        assert_eq!(helper_amend(&old, &old).unwrap(), Vec::<String>::new());
-        let wider = ExitRoutes { capture: split_halves(true, true), ..new };
-        assert_eq!(helper_amend(&old, &wider), None);
-    }
 
     #[test]
     fn only_public_unicast_is_pinned() {
@@ -824,5 +983,323 @@ mod tests {
             exit_plan(Capture::PolicyTable, &ExitInputs { defaults: &v4, exit_underlay: Some(&[ip("100.100.7.1")]), underlay: &[] }),
             ExitPlan::Install(_)
         ));
+    }
+
+    /// A WebRTC link's path is pinned from its selected ICE pair: the remote
+    /// candidate, and our relayed candidate (the TURN server we send to) when
+    /// the local side is a relay.
+    #[test]
+    fn a_webrtc_or_turn_link_is_pinned_from_its_ice_pair() {
+        use crate::mesh::route::pair_underlay;
+        assert_eq!(pair_underlay("192.168.0.150", "host", "48.217.228.128"), vec![ip("48.217.228.128")]);
+        assert_eq!(pair_underlay("141.101.90.7", "relay", "48.217.228.128"), vec![ip("48.217.228.128"), ip("141.101.90.7")]);
+        assert_eq!(pair_underlay("10.0.0.2", "srflx", "abcd.local"), Vec::<IpAddr>::new(), "an mDNS name is not an address");
+        let links = pair_underlay("141.101.90.7", "relay", "20.1.2.3");
+        let defaults = [(ip("0.0.0.0"), 0)];
+        let ExitPlan::Install(r) = exit_plan(
+            Capture::SplitDefault,
+            &ExitInputs { defaults: &defaults, exit_underlay: Some(&[ip("162.35.114.254")]), underlay: &links },
+        ) else {
+            panic!("installed")
+        };
+        for a in ["141.101.90.7/32", "20.1.2.3/32", "162.35.114.254/32"] {
+            assert!(r.bypass.contains(&a.to_string()), "{a}: {:?}", r.bypass);
+        }
+    }
+
+    use crate::l3::tun::utun_helper::{exit_pin_allowed, parse, ExitRequest, Request};
+    use tunlion_access::Prefix;
+
+    /// The network helper and the routing table, in memory: what the real
+    /// helper does with each `exit` request, plus what the system does
+    /// around it (a network change drops routes, a killed helper leaves its
+    /// pins until its next start).
+    struct FakeMac {
+        table: Vec<(Prefix, String)>,
+        dev: String,
+        owned_pins: Vec<Prefix>,
+        owned_halves: Vec<Prefix>,
+        covered: Vec<Prefix>,
+        recorded: Vec<Prefix>,
+        refuse: u32,
+        predates: bool,
+    }
+
+    impl FakeMac {
+        fn new() -> Self {
+            let table = [("127.0.0.0/8", "lo0"), ("192.168.0.0/24", "en0"), ("198.18.0.0/15", "utun6")]
+                .iter()
+                .map(|(p, d)| (p.parse().unwrap(), d.to_string()))
+                .collect();
+            FakeMac { table, dev: "utun6".into(), owned_pins: vec![], owned_halves: vec![], covered: vec![], recorded: vec![], refuse: 0, predates: false }
+        }
+        /// The halves on the utun, read from the table itself (not from
+        /// the helper's report the pass reads).
+        fn halves(&self) -> Vec<String> {
+            split_halves(true, true)
+                .into_iter()
+                .filter(|h| {
+                    let p: Prefix = h.parse().unwrap();
+                    self.table.iter().any(|(r, d)| *r == p && *d == self.dev)
+                })
+                .collect()
+        }
+        fn has_off_dev(&self, p: &str) -> bool {
+            let p: Prefix = p.parse().unwrap();
+            self.table.iter().any(|(r, d)| *r == p && *d != self.dev)
+        }
+        /// The session ends cleanly (daemon stop or restart, helper SIGTERM):
+        /// the helper removes what the session owns.
+        fn session_ends(&mut self) {
+            let gone: Vec<Prefix> = self.owned_pins.drain(..).chain(self.owned_halves.drain(..)).collect();
+            self.table.retain(|(r, _)| !gone.contains(r));
+            self.recorded.clear();
+            self.covered.clear();
+        }
+        /// The helper is killed outright: nothing is cleaned up. The daemon
+        /// sees the session end and reopens: the old utun goes with its
+        /// routes, and the new session's open clears the recorded pins.
+        fn helper_killed_and_reopened(&mut self) {
+            let dev = self.dev.clone();
+            self.table.retain(|(_, d)| *d != dev);
+            self.table.push(("198.18.0.0/15".parse().unwrap(), dev));
+            self.owned_halves.clear();
+            self.covered.clear();
+            let rec: Vec<Prefix> = self.recorded.drain(..).collect();
+            self.table.retain(|(r, _)| !rec.contains(r));
+            self.owned_pins.clear();
+        }
+        /// A new network: the routes through the old gateway go.
+        fn network_change(&mut self) {
+            let dev = self.dev.clone();
+            self.table.retain(|(r, d)| *d == dev || *d == "lo0" || (*d == "en0" && r.len < 32 && !PRIVATE_V4.contains(&r.to_string().as_str())));
+        }
+    }
+
+    impl SplitHost for FakeMac {
+        fn request(&mut self, line: &str) -> Result<(), HelperFault> {
+            if self.predates {
+                return Err(HelperFault::Predates);
+            }
+            if self.refuse > 0 {
+                self.refuse -= 1;
+                return Err(HelperFault::Refused("busy".into()));
+            }
+            let Ok(Request::Exit(x)) = parse(line) else { return Err(HelperFault::Refused(format!("not an exit request: {line}"))) };
+            match x {
+                ExitRequest::Pin(net) => {
+                    if !exit_pin_allowed(net) {
+                        return Err(HelperFault::Refused(format!("{net} may not be pinned")));
+                    }
+                    if !self.table.iter().any(|(r, d)| *r == net && *d != self.dev) {
+                        self.table.push((net, "en0".into()));
+                        self.owned_pins.push(net);
+                        self.recorded.push(net);
+                    } else if !self.owned_pins.contains(&net) && !self.covered.contains(&net) {
+                        self.covered.push(net);
+                    }
+                }
+                ExitRequest::Unpin(net) => {
+                    self.covered.retain(|c| *c != net);
+                    if let Some(i) = self.owned_pins.iter().position(|p| *p == net) {
+                        self.owned_pins.remove(i);
+                        self.table.retain(|(r, d)| !(*r == net && d == "en0"));
+                    }
+                }
+                ExitRequest::On { v4, v6 } => {
+                    for h in split_halves(v4, v6) {
+                        let h: Prefix = h.parse().unwrap();
+                        if !self.table.iter().any(|(r, d)| *r == h && *d == self.dev) {
+                            self.table.push((h, self.dev.clone()));
+                        }
+                        if !self.owned_halves.contains(&h) {
+                            self.owned_halves.push(h);
+                        }
+                    }
+                }
+                ExitRequest::Off => {
+                    let gone: Vec<Prefix> = self.owned_halves.drain(..).chain(self.owned_pins.drain(..)).collect();
+                    self.table.retain(|(r, _)| !gone.contains(r));
+                    self.recorded.clear();
+                    self.covered.clear();
+                }
+                ExitRequest::Status => {}
+                ExitRequest::Check => {
+                    for p in self.owned_pins.clone() {
+                        if !self.table.iter().any(|(r, d)| *r == p && *d != self.dev) {
+                            self.table.push((p, "en0".into()));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn status(&mut self) -> Result<crate::l3::tun::utun_helper::ExitStatus, HelperFault> {
+            if self.predates {
+                return Err(HelperFault::Predates);
+            }
+            let lease = crate::l3::tun::utun_helper::Lease {
+                conn: 1,
+                name: self.dev.clone(),
+                addrs: vec![],
+                routes: self.owned_halves.clone(),
+                pins: self
+                    .owned_pins
+                    .iter()
+                    .map(|p| crate::l3::tun::utun_helper::Pin { net: *p, gw: crate::l3::tun::utun_helper::Gateway::Interface("en0".into()) })
+                    .collect(),
+                covered: self.covered.clone(),
+            };
+            Ok(crate::l3::tun::utun_helper::exit_status_of(&lease, &self.table))
+        }
+    }
+
+    /// xorshift64*: seeded, so a failing sequence is reproducible by its seed.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Pref {
+        Dovm,
+        Granted,
+        Off,
+    }
+
+    /// The world the decision reads.
+    #[derive(Clone, Debug)]
+    struct World {
+        pref: Pref,
+        granted: bool,
+        up: bool,
+        v6: bool,
+        exit_addr: IpAddr,
+        links: Vec<IpAddr>,
+    }
+
+    impl World {
+        fn want(&self) -> Option<SplitInstalled> {
+            if self.pref == Pref::Off || !self.granted || !self.up {
+                return None;
+            }
+            let mut defaults = vec![(ip("0.0.0.0"), 0)];
+            if self.v6 {
+                defaults.push((ip("::"), 0));
+            }
+            match exit_plan(Capture::SplitDefault, &ExitInputs { defaults: &defaults, exit_underlay: Some(&[self.exit_addr]), underlay: &self.links }) {
+                ExitPlan::Install(routes) => Some(SplitInstalled { exit: "dovm".into(), routes }),
+                _ => None,
+            }
+        }
+    }
+
+    /// THE invariant, model-based: random sequences of what happens to a Mac
+    /// using an exit node (the setting moved among dovm, granted and none,
+    /// the grant revoked and given back, the exit's link down and up, its
+    /// address and the links' addresses (direct, ICE, TURN) moving, IPv6
+    /// served or not, a new network, the helper restarted or killed, the
+    /// daemon restarted, the helper refusing requests, an older helper),
+    /// each followed by one reconcile pass against a fake helper over an
+    /// in-memory routing table. After every pass, `in_use` exactly when split
+    /// routes stand; and whenever the helper answered, the table holds
+    /// exactly the decision (no split route when it is none) and every
+    /// address tunlion's own links use is pinned under a split route.
+    /// Seeded; a failure names its seed and step.
+    #[test]
+    fn split_exit_routes_always_equal_the_decision() {
+        let pool: Vec<IpAddr> = ["48.217.228.128", "46.62.187.220", "141.101.90.1", "74.125.250.129", "192.168.0.44", "100.101.1.2", "2606:4700::6810:1", "2001:db8::77"]
+            .iter()
+            .map(|s| ip(s))
+            .collect();
+        let exits = [ip("162.35.114.254"), ip("162.35.114.200")];
+        let mut steps = 0;
+        for seed in 1..=3000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut mac = FakeMac::new();
+            let mut last: Option<SplitInstalled> = None;
+            let mut w = World { pref: Pref::Granted, granted: true, up: true, v6: false, exit_addr: exits[0], links: vec![pool[0]] };
+            for step in 0..40 {
+                let event = rng.below(14);
+                match event {
+                    0 => w.pref = Pref::Dovm,
+                    1 => w.pref = Pref::Off,
+                    2 => w.pref = Pref::Granted,
+                    3 => w.granted = !w.granted,
+                    4 => w.up = !w.up,
+                    5 => w.exit_addr = exits[rng.below(2) as usize],
+                    6 => {
+                        let a = pool[rng.below(pool.len() as u64) as usize];
+                        if let Some(i) = w.links.iter().position(|x| *x == a) {
+                            w.links.remove(i);
+                        } else {
+                            w.links.push(a);
+                        }
+                    }
+                    7 => w.v6 = !w.v6,
+                    8 => mac.network_change(),
+                    9 => {
+                        mac.session_ends();
+                        last = None;
+                    }
+                    10 => {
+                        mac.helper_killed_and_reopened();
+                        last = None;
+                    }
+                    11 => mac.refuse = 1 + rng.below(3) as u32,
+                    12 => {
+                        // Another helper replaces this one: the session ends.
+                        mac.session_ends();
+                        last = None;
+                        mac.predates = rng.below(8) == 0;
+                    }
+                    _ => {}
+                }
+                let answered = mac.refuse == 0 && !mac.predates;
+                let want = w.want();
+                let pass = split_pass(&mut mac, &mut last, want.clone());
+                let halves = mac.halves();
+                let at = format!("seed {seed} step {step} event {event}: {w:?} want {want:?} pass {pass:?} table {:?}", mac.table);
+                assert_eq!(pass.in_use.is_some(), !halves.is_empty(), "in use exactly while split routes stand: {at}");
+                if !halves.is_empty() && want.is_none() {
+                    assert!(!answered, "a split route with the decision none: {at}");
+                }
+                // Whenever the helper answers: every address tunlion's own
+                // links use is pinned under a split route. (A helper refusing
+                // both a pin and the take-down cannot be helped; the next
+                // pass, answered, restores this.)
+                if let (true, false, Some(wanted)) = (answered, halves.is_empty(), want.as_ref()) {
+                    for b in &wanted.routes.bypass {
+                        assert!(mac.has_off_dev(b), "{b} not pinned under a split route: {at}");
+                    }
+                    for a in w.links.iter().chain([&w.exit_addr]) {
+                        let fam = if a.is_ipv4() { halves.iter().any(|h| !h.contains(':')) } else { halves.iter().any(|h| h.contains(':')) };
+                        if pinnable(*a) && fam {
+                            assert!(mac.has_off_dev(&format!("{a}/{}", if a.is_ipv4() { 32 } else { 128 })), "link address {a} captured: {at}");
+                        }
+                    }
+                }
+                if answered {
+                    match &want {
+                        None => assert!(halves.is_empty(), "{at}"),
+                        Some(wanted) => {
+                            assert_eq!(halves, wanted.routes.capture, "{at}");
+                            assert_eq!(pass.in_use.as_deref(), Some("dovm"), "{at}");
+                            assert!(pass.error.is_none(), "{at}");
+                        }
+                    }
+                }
+                steps += 1;
+            }
+        }
+        assert_eq!(steps, 3000 * 40);
     }
 }

@@ -298,7 +298,7 @@ pub mod utun_helper;
 #[cfg(unix)]
 pub mod label_record;
 #[cfg(target_os = "macos")]
-pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, exit_request, kernel_rights, l3_blocker, l3_grant_pending, set_mesh_dns, set_mesh_dns_async, KernelTun};
+pub use macos::{add_addr, add_addr_async, add_route, add_route_async, del_route, del_route_async, ensure_net_admin_for_l3, exit_request, exit_status, kernel_rights, physical_interface_index, l3_blocker, l3_grant_pending, set_mesh_dns, set_mesh_dns_async, KernelTun};
 
 #[cfg(target_os = "macos")]
 pub async fn open_kernel_tun_async(requested: &str, cidr: &str, mtu: u32) -> anyhow::Result<KernelTun> {

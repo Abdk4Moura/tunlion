@@ -267,7 +267,9 @@ fn resolve_host_port(hostport: &str) -> Option<SocketAddr> {
 /// Bind a fresh raw UDP punch socket on an ephemeral port. Kept raw (NOT
 /// connected) so STUN, the punch, and quinn all share one NAT mapping.
 pub fn bind_punch_socket() -> Result<UdpSocket> {
-    UdpSocket::bind("0.0.0.0:0").context("bind punch socket")
+    let s = UdpSocket::bind("0.0.0.0:0").context("bind punch socket")?;
+    filament_transport::underlay::bind_underlay(&s);
+    Ok(s)
 }
 
 /// Simultaneous-open punch toward `peer_srflx` on `sock`. Retransmits our punch

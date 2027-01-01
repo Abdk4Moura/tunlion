@@ -1473,6 +1473,7 @@ async fn recv_run(
     // episode, not every sweep).
     let last_renewal_check = Instant::now();
     let last_route_reconcile = Instant::now();
+    let last_link_underlay = Instant::now();
     let last_wg_check = Instant::now();
     // Owner-only roster push: mint + push the mesh roster on membership change,
     // validity refresh, or a newly-established link.
@@ -1793,6 +1794,7 @@ async fn recv_run(
             lan_beacon_planning,
             last_renewal_check,
             last_route_reconcile,
+            last_link_underlay,
             last_wg_check,
             last_gossip,
             gossip_cursor,

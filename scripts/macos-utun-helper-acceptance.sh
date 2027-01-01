@@ -38,6 +38,10 @@
 #               name, a domain another resolver handles and one the host
 #               searches; the mesh domain is the LAST search domain; the key
 #               goes when the connection does
+#   exit        the Linux owner is a real exit node: on and off three times,
+#               the daemon and the helper SIGKILLed with it on; the routing
+#               table, `status` and the public address agree after every
+#               step (scripts/macos-utun-helper-exit.sh)
 #   teardown    `down` removes the utun and its routes; `uninstall --yes`
 #               removes the helper and its log; the next daemon falls back
 #
@@ -451,6 +455,10 @@ if [ -n "${HOLDER_PID:-}" ]; then
   wait "$HOLDER_PID" 2>/dev/null || true
   HOLDER_PID=""
 fi
+
+# ---- exit: this Mac uses the Linux owner as its exit node -------------------------
+# shellcheck source=scripts/macos-utun-helper-exit.sh
+source "$(cd "$(dirname "$0")" && pwd)/macos-utun-helper-exit.sh"
 
 # ---- security: the helper's socket check and request validation -----------------
 cat > "$WORK/hclient.py" <<'PY'

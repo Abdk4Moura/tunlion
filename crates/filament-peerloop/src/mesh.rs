@@ -361,6 +361,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn exits(&self) -> route::Exits {
         route::Exits::default()
     }
+    /// The addresses this device's links use now, read from the live
+    /// transports: kept off an exit route (`L3::set_link_underlay`).
+    async fn set_link_underlay(&self, _addrs: Vec<std::net::IpAddr>) {}
     /// Correct a peer's recorded name after its certificate names it.
     async fn rename_peer(&self, pid: &str, name: &str) -> bool;
     /// Every peer on the overlay with the transport its packets ride.
