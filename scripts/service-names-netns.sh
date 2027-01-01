@@ -58,7 +58,7 @@ ready O || die "owner kernel L3 never became ready"
 
 # A member of the owner's mesh, holding its store: joined with a join key
 # (the owner's own device joins with a code and a yes on a screen).
-TOKEN=$(O join-key create --group servers --expires 1d --phrase-file - --json <"$WORK/phrase.txt" 2>>"$EV/run.log" \
+TOKEN=$(sudo cat "$WORK/phrase.txt" | O join-key create --group servers --expires 1d --phrase-file - --json 2>>"$EV/run.log" \
   | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1]).get("token",""))')
 [ -n "$TOKEN" ] || die "join key"
 P set server "$URL" >>"$EV/run.log" 2>&1 || die "peer set server"
