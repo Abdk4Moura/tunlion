@@ -211,3 +211,63 @@ fn a_route_grant_relates_the_router_and_its_user_both_ways() {
     revoked.push(Object::Revoke { of: Revoked::Grant(g), signer: cred("phrase") });
     assert!(!relates(&revoked, "phone", "studio"), "a revoked grant");
 }
+
+/// A route grant pairs two devices only BY NAME, as `grant_relates` does for
+/// gossip: `everyone`, `@default` and patterns relate nobody, so a broad
+/// grant the owner signed before key-joined members could be admitted does
+/// not admit them now. Owner-enrolled pairs keep their overlay route through
+/// the owner-device rule, not through this one.
+#[test]
+fn a_route_grant_relates_only_devices_it_names() {
+    let relates = |objs: &[Object], a: &str, b: &str| {
+        let (w, local) = (world(), locals());
+        Engine::new(objs, &local, &w, 100).route_relates(a, b)
+    };
+    for from in [Grantee::All, Grantee::Default, Grantee::Pattern("ph*".into())] {
+        let mut g = route("0.0.0.0/0", cred("passkey"));
+        g.from = from.clone();
+        assert!(!relates(&with(&[g]), "phone", "studio"), "{from:?} names nobody");
+    }
+    let mut on_all = route("0.0.0.0/0", cred("passkey"));
+    on_all.target = Target::All;
+    assert!(!relates(&with(&[on_all]), "phone", "studio"), "a grant on every device names no router");
+}
+
+/// The pair is related only at the rank its route installs at: a rank-1
+/// owner key signs a subnet route (it installs) but not an exit (it never
+/// installs), so a rank-1 exit grant admits nobody to anybody's overlay.
+#[test]
+fn a_route_grant_relates_at_the_rank_its_route_installs() {
+    let relates = |objs: &[Object]| {
+        let (w, local) = (world(), locals());
+        Engine::new(objs, &local, &w, 100).route_relates("phone", "studio")
+    };
+    assert!(!relates(&with(&[route("0.0.0.0/0", cred("okmac"))])), "a rank-1 exit");
+    assert!(relates(&with(&[route("0.0.0.0/0", cred("passkey"))])), "a rank-2 exit");
+    assert!(relates(&with(&[route("192.168.1.0/24", cred("okmac"))])), "a rank-1 subnet route");
+}
+
+/// At the router, an exit grant carries the internet, not the router's own
+/// networks or any private range: those are reached only through a subnet
+/// grant that names them. Decided where the packet arrives, because the
+/// client's own carve-out is only its own choice.
+#[test]
+fn an_exit_grant_does_not_carry_private_ranges_or_the_routers_own_networks() {
+    let mut w = world();
+    w.interfaces.insert(
+        "studio".into(),
+        tunlion_access::Interfaces { addrs: vec!["203.0.113.2".parse().unwrap()], subnets: vec!["203.0.113.0/24".parse().unwrap()] },
+    );
+    let local: BTreeMap<String, Local> =
+        ["mac", "studio", "phone"].iter().map(|d| (d.to_string(), Local { last_heard: 100, ..Local::default() })).collect();
+    let may = |objs: &[Object], a: &str| Engine::new(objs, &local, &w, 100).decide("studio", "phone", &Ask::Route(a.parse().unwrap())).0;
+    let exit = with(&[route("0.0.0.0/0", cred("passkey")), route("::/0", cred("passkey"))]);
+    assert!(may(&exit, "8.8.8.8"), "the internet");
+    assert!(may(&exit, "2001:4860:4860::8888"), "the internet, IPv6");
+    for a in ["192.168.1.5", "10.9.9.9", "172.16.0.1", "203.0.113.9", "fd00::1", "fe80::1", "169.254.1.1"] {
+        assert!(!may(&exit, a), "{a} is not the internet");
+    }
+    let lan = with(&[route("0.0.0.0/0", cred("passkey")), route("192.168.1.0/24", cred("okmac"))]);
+    assert!(may(&lan, "192.168.1.5"), "a subnet grant that names it");
+    assert!(!may(&lan, "192.168.2.5"), "only what it names");
+}

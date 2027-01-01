@@ -164,3 +164,46 @@ fn no_address_list_keeps_traffic_off_an_exit_route() {
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
+
+/// The body of `fn <name>(` in `text`: from its signature to the next
+/// `    pub fn ` or `    fn ` at the same indent.
+fn fn_body<'a>(text: &'a str, name: &str) -> &'a str {
+    let start = text.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no fn {name}"));
+    let rest = &text[start + 3..];
+    let end = ["\n    pub fn ", "\n    fn "].iter().filter_map(|n| rest.find(n)).min().unwrap_or(rest.len());
+    &text[start..start + 3 + end]
+}
+
+/// "Which live owner route grants join t and s" is one iterator,
+/// `Engine::live_route_grants_between`, which holds the precondition (both
+/// in good standing, one mesh); "at what rank a route installs" is one rule,
+/// `net::min_route_rank`. The install rank (`route_prefix_rank`) and the
+/// overlay admission a grant gives (`route_relates`) read them and decide
+/// nothing of their own, so the two can never disagree on which grants count.
+#[test]
+fn route_rank_and_route_admission_read_one_iterator_and_one_rank_rule() {
+    let engine = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("crates/tunlion-access/src/engine.rs"));
+    assert_eq!(engine.matches("fn live_route_grants_between").count(), 1);
+    for name in ["route_prefix_rank", "route_relates"] {
+        let body = fn_body(&engine, name);
+        assert!(body.contains("live_route_grants_between("), "{name} reads the one iterator:\n{body}");
+        for own in ["device_ok(", "shares_mesh(", "live_route_grant(", "self.objs", "EXIT_MIN_RANK", "is_exit()"] {
+            assert!(!body.contains(own), "{name} decides `{own}` itself:\n{body}");
+        }
+    }
+    assert!(fn_body(&engine, "route_relates").contains("min_route_rank("), "admission asks the install rank rule");
+    let route = tunlion_source_scan::production(&tunlion_source_scan::workspace_read("crates/filament-peerloop/src/mesh/route.rs"));
+    assert!(fn_body(&route, "decide_route").contains("min_route_rank("), "the route decision asks the one rank rule");
+    let net = tunlion_source_scan::workspace_read("crates/tunlion-access/src/net.rs");
+    assert_eq!(net.matches("pub fn min_route_rank(").count(), 1);
+    // The private list an exit never carries is one, in tunlion_access::net:
+    // the client's carve-out re-exports it.
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src", "desktop"]) {
+        if rel == "crates/tunlion-access/src/net.rs" || rel.contains("/tests/") || rel.contains("/target/") {
+            continue;
+        }
+        let body = tunlion_source_scan::production(&text);
+        assert!(!body.contains("\"192.168.0.0/16\"]"), "{rel}: a second private list; read tunlion_access::net::PRIVATE_V4");
+        assert!(!body.contains("const PRIVATE_V4"), "{rel}: a second PRIVATE_V4");
+    }
+}
