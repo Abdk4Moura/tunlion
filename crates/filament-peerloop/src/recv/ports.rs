@@ -422,7 +422,7 @@ pub trait RecvDaemon: Send + Sync {
         req: crate::control::Req,
     );
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value);
-    fn reap_warm_bootstraps(&mut self);
+    fn reap_warm_bootstraps(&mut self, tx: &mpsc::UnboundedSender<Ev>);
     /// The store reads a revocation decision rests on, as a handle a
     /// StoreLane job can hold (the daemon loop reads them off the loop).
     fn revocation_reads(&self) -> Arc<dyn RevocationReads>;
@@ -837,7 +837,7 @@ pub mod test_support {
         ) {
         }
         async fn complete_warm_bootstrap(&mut self, _: &Conn, _: &str, _: &Value) {}
-        fn reap_warm_bootstraps(&mut self) {}
+        fn reap_warm_bootstraps(&mut self, _: &mpsc::UnboundedSender<Ev>) {}
         fn revocation_reads(&self) -> Arc<dyn super::RevocationReads> {
             Arc::new(super::NoRevocationReads)
         }

@@ -669,8 +669,8 @@ impl RecvDaemon for CliRecv {
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, pid: &str, reply: &Value) {
         crate::platform::complete_warm_bootstrap(&mut self.pending_bootstrap, pid, reply).await
     }
-    fn reap_warm_bootstraps(&mut self) {
-        crate::platform::reap_warm_bootstraps(&mut self.pending_bootstrap)
+    fn reap_warm_bootstraps(&mut self, tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {
+        crate::platform::reap_warm_bootstraps(&mut self.pending_bootstrap, tx)
     }
     fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
         Arc::new(crate::revocation_live::LiveRevocationReads)

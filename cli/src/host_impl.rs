@@ -243,17 +243,15 @@ impl HostServices for CliHost {
         >,
     > {
         // Host facts travel in, rather than the library reading CLI settings:
-        // the named underlay (signaling, STUN, TURN) to keep off an
-        // exit route, the terminal sink, and the PERSISTED announce sequence.
+        // the terminal sink and the PERSISTED announce sequence.
         // The sequence is opened here, before the receive loop starts, so an
         // announce signed in the loop takes its number from memory.
         let seq = crate::overlay::announce_seq();
         let opts = filament_peerloop::l3::L3Options {
-            underlay_addrs: Arc::new(crate::exit_route::underlay_addrs),
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
             access: Arc::new(crate::l3::access_inputs),
-            names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
+            names_cache: Some(crate::l3::names_cache_path()),
             upstream_dns: Vec::new(),
         };
         Box::pin(async move {

@@ -1,19 +1,19 @@
 //! Which key holds a v4 overlay address: ONE decision ([`decide`]).
 //!
 //! The v4 overlay address is 17 bits of a key hash, so two keys can derive
-//! the same one: by chance at a few hundred devices, or on purpose, since a
-//! member can generate keys until one lands on another device's address. The
-//! v6 address carries 80 bits of the key hash and stays the identity; v4 is
-//! a convenience alias that exactly one key may hold here at a time.
+//! the same one. The v6 address carries 80 bits of the key hash and stays
+//! the identity; v4 is a convenience alias that exactly one key may hold
+//! here at a time.
 //!
-//! The holder of an address is, among the keys that derive it and are not cut
-//! by the owner:
+//! The holder of an address is, among the keys that derive it and are
+//! admitted here now (an owner device, a mesh member, or a device this
+//! device's own live pair introduces; a key whose admission ended or that the
+//! owner cut claims nothing, and is dropped from the [`Ledger`]):
 //!
 //! 1. this device, for its own address;
 //! 2. else a device the owner enrolled (signed `Enrol`, or an owned key's
-//!    redemption) over any other. An owner signature cannot be ground, and
-//!    every device reads the same signed store, so every device agrees on
-//!    this step;
+//!    redemption) over any other. Every device reads the same signed store,
+//!    so every device agrees on this step;
 //! 3. else, within the same rank, the key this device verified first
 //!    ([`Ledger`], persisted, so a restart keeps the holder). A later key
 //!    never replaces it;
@@ -83,6 +83,13 @@ impl Held {
     pub fn answers_a(&self, addr: Ipv4Addr, v6: Ipv6Addr) -> bool {
         !self.shared.contains_key(&addr)
             && self.by.get(&addr).is_some_and(|k| filament_overlay::addr_from_pubkey(k) == v6)
+    }
+
+    /// The v4 address `key` holds, if it holds the one it derives: what a
+    /// command shows for a device (`tunlion addr`).
+    pub fn held_by(&self, key: &[u8; 32]) -> Option<Ipv4Addr> {
+        let a = filament_overlay::addr_v4_from_pubkey(key);
+        self.holds(a, key).then_some(a)
     }
 
     /// Each held address and its holder's v6: what the route table aliases.
@@ -172,13 +179,33 @@ impl Ledger {
         }
         let next = self.first.values().max().map_or(0, |n| n + 1);
         self.first.insert(*key, next);
-        if let Some(p) = &self.path {
-            let v: BTreeMap<String, u64> = self.first.iter().map(|(k, n)| (hex::encode(k), *n)).collect();
-            if let Ok(bytes) = serde_json::to_vec(&v) {
-                let _ = super::names_svc::write_owner_only(p, &bytes);
-            }
-        }
+        self.save_blocking();
         true
+    }
+
+    /// Forget `keys` (their admission here ended, or the owner cut them): a
+    /// key that comes back is a new arrival. True when any was held. Writes
+    /// the file: call it off the runtime workers.
+    pub fn forget_blocking(&mut self, keys: &[[u8; 32]]) -> bool {
+        let before = self.first.len();
+        self.first.retain(|k, _| !keys.contains(k));
+        let changed = self.first.len() != before;
+        if changed {
+            self.save_blocking();
+        }
+        changed
+    }
+
+    /// Write the ledger whole or not at all: a temporary file beside it,
+    /// then a rename over it, so a crash mid-write leaves the old ledger.
+    fn save_blocking(&self) {
+        let Some(p) = &self.path else { return };
+        let v: BTreeMap<String, u64> = self.first.iter().map(|(k, n)| (hex::encode(k), *n)).collect();
+        let Ok(bytes) = serde_json::to_vec(&v) else { return };
+        let tmp = p.with_extension("json.tmp");
+        if super::names_svc::write_owner_only(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub fn first(&self, key: &[u8; 32]) -> Option<u64> {
@@ -192,7 +219,7 @@ impl Ledger {
 
 /// The claims to decide over: this device, every key verified here, and
 /// every owner device the store lists, each ranked by `standing` (`None`:
-/// cut by the owner, so it claims nothing). Pure.
+/// not admitted here now, so it claims nothing). Pure.
 pub fn claims(
     me: Option<[u8; 32]>,
     ledger: &Ledger,
@@ -217,13 +244,16 @@ pub fn claims(
     out
 }
 
-/// A claimant's rank from the store's standing: cut claims nothing.
-pub fn rank_of(s: crate::access_store::Standing) -> Option<Rank> {
-    use crate::access_store::Standing;
-    if s.is_cut() {
-        return None;
-    }
-    Some(if s == Standing::InMesh { Rank::Enrolled } else { Rank::Outside })
+/// A claimant's rank from its admission here: none claims nothing.
+pub fn rank_of(a: Option<crate::access_store::Admission>) -> Option<Rank> {
+    use crate::access_store::Admission;
+    a.map(|a| if a == Admission::Owner { Rank::Enrolled } else { Rank::Outside })
+}
+
+/// The ledger's keys that claim nothing now (their admission here ended, or
+/// the owner cut them): what the daemon forgets. Pure.
+pub fn unclaimed(ledger: &Ledger, claims: &[(Ipv4Addr, Claim)]) -> Vec<[u8; 32]> {
+    ledger.keys().filter(|k| !claims.iter().any(|(_, c)| c.key == **k)).copied().collect()
 }
 
 #[cfg(test)]
@@ -377,6 +407,29 @@ mod tests {
         assert!(!l.saw_blocking(&[7; 32]));
         let l = Ledger::load_blocking(Some(p));
         assert!(l.first(&[7; 32]) < l.first(&[1; 32]));
+    }
+
+    /// The ledger is written whole: a temporary file renamed over it, never
+    /// the file itself truncated and rewritten, so a reader or a crash sees
+    /// the old ledger or the new one.
+    #[test]
+    fn the_ledger_is_replaced_by_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v4-held.json");
+        let mut l = Ledger::load_blocking(Some(p.clone()));
+        l.saw_blocking(&[1; 32]);
+        let before = std::fs::metadata(&p).unwrap();
+        // A hard link to the old file keeps its contents if it is replaced,
+        // and changes with it if it is rewritten in place.
+        let old = dir.path().join("old.json");
+        std::fs::hard_link(&p, &old).unwrap();
+        l.saw_blocking(&[2; 32]);
+        assert_eq!(std::fs::read(&old).unwrap().len() as u64, before.len(), "the old file was rewritten in place");
+        assert!(Ledger::load_blocking(Some(p.clone())).first(&[2; 32]).is_some());
+        assert!(!dir.path().join("v4-held.json.tmp").exists());
+        assert!(l.forget_blocking(&[[1; 32]]));
+        assert!(!l.forget_blocking(&[[1; 32]]), "nothing left to forget");
+        assert_eq!(Ledger::load_blocking(Some(p)).first(&[1; 32]), None);
     }
 
     #[test]

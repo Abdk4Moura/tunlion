@@ -188,13 +188,18 @@ opt-level = "z"
 # the browser had moved to its server-reflexive pair.
 # A seventh, in webrtc-util: an optional census hook, a token each UDP socket
 # Net binds holds for its life (filament-transport live::IceSocketToken).
+# A ninth (branch tunlion/socket-setup), in webrtc-util: a setup hook called
+# with each socket Net binds before it is used, its token held for the
+# socket's life and dropped before it closes: every ICE, STUN and TURN socket
+# is marked as tunlion's underlay there (filament-signal underlay), so an
+# exit route never captures WebRTC.
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
-webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "0619f522089d1ddcd5bad1a2256d7031662e978c" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a861a189e89ef483d6e81edece43ae45b13698e6" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a861a189e89ef483d6e81edece43ae45b13698e6" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a861a189e89ef483d6e81edece43ae45b13698e6" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a861a189e89ef483d6e81edece43ae45b13698e6" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a861a189e89ef483d6e81edece43ae45b13698e6" }
+webrtc = { git = "https://github.com/Abdk4Moura/webrtc", rev = "a861a189e89ef483d6e81edece43ae45b13698e6" }

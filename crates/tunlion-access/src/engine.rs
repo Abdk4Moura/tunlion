@@ -1615,6 +1615,39 @@ impl<'a> Engine<'a> {
         ended
     }
 
+    /// Does a live grant relate `a` and `b`: one the engine counts for access
+    /// (a grant or an accepted request's answer whose signer may grant on
+    /// its target, `signer_may`: a live owner credential, `CredRm` and rank
+    /// cuts included, or the target's own key deciding about itself;
+    /// unrevoked; its own end, with every cap, still ahead; its
+    /// introduction held) that names one of them as the grantee and the
+    /// other as the target, by device or by a group it is in. `everyone`,
+    /// `@default` and patterns relate nobody by name. THE answer gossip
+    /// reads to show two join-key members of different groups to each other
+    /// (`access_store::key_record_visible`); it changes no decision.
+    pub fn grant_relates(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return false;
+        }
+        let names_from = |g: &Grantee, d: &str| matches!(g, Grantee::Device(_) | Grantee::Group(_)) && self.grantee_matches(g, d);
+        let names_to = |t: &Target, d: &str| match t {
+            Target::Device(x) | Target::Service(x, _) => x == d,
+            Target::Group(_) => self.to_matches(t, d, None),
+            _ => false,
+        };
+        self.objs.iter().any(|o| match o {
+            Object::Grant(g) => [(a, b), (b, a)].into_iter().any(|(s, t)| {
+                names_from(&g.from, s)
+                    && names_to(&g.target, t)
+                    && self.signer_may(&g.signer, t)
+                    && !self.is_revoked(g)
+                    && self.grant_end(g, t, s) > self.now
+                    && self.intro_held(g)
+            }),
+            _ => false,
+        })
+    }
+
     /// How long `t` and `s` stay as they are to each other: both members of
     /// the mesh, a linked mesh (no end), or `t`'s own introduction of `s`.
     fn inside_until(&self, t: &str, s: &str) -> Time {

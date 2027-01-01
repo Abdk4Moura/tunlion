@@ -108,7 +108,8 @@ impl Channels {
 
 /// See the module docs.
 pub struct RelaySocket {
-    io: Arc<UdpSocket>,
+    /// The TURN client's underlay socket with its token (`underlay`).
+    io: Arc<crate::underlay::Marked<UdpSocket>>,
     /// Where the reader task delivers each peer's packets (see [`RelayView`]).
     views: Mutex<Views>,
     /// Ends the reader task when the socket is dropped.
@@ -414,7 +415,7 @@ struct Views {
 /// The socket's only reader: ChannelData and Data indications go to the view
 /// of their peer (an indication also starts a binding back), STUN answers to
 /// the control transaction waiting for them. Ends when the socket is dropped.
-async fn reader(io: Arc<UdpSocket>, sock: Weak<RelaySocket>, mut stop: oneshot::Receiver<()>) {
+async fn reader(io: Arc<crate::underlay::Marked<UdpSocket>>, sock: Weak<RelaySocket>, mut stop: oneshot::Receiver<()>) {
     let mut buf = vec![0u8; 65_536];
     loop {
         let n = tokio::select! {

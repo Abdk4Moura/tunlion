@@ -300,7 +300,6 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) async fn route_reconcile(&mut self) {
         let RecvLoop {
             ref mut loop_budget,
-            ref conn,
             run: RunArgs {
                 daemon,
                 ..
@@ -311,7 +310,6 @@ impl RecvLoop<'_> {
             },
             ticks: Ticks {
                 ref mut last_route_reconcile,
-                ref mut last_link_underlay,
                 ..
             },
             ..
@@ -323,16 +321,6 @@ impl RecvLoop<'_> {
         // exit node that gap is the difference between a stale entry and a
         // machine holding a default route into a tunnel nobody is carrying.
         loop_budget.enter("route-reconcile");
-        // What this device's links use now (ICE pairs, direct endpoints,
-        // TURN allocations), read from the live transports while an exit
-        // node is chosen: an exit route must not capture them, and they move.
-        #[cfg(feature = "mesh")]
-        if let (true, Some(l3)) = (daemon, l3.as_ref()) {
-            if l3.exits().chosen.is_some() && last_link_underlay.elapsed() >= Duration::from_secs(3) {
-                *last_link_underlay = Instant::now();
-                l3.set_link_underlay(link_underlay(conn).await).await;
-            }
-        }
         if daemon && last_route_reconcile.elapsed() >= Duration::from_secs(15) {
             *last_route_reconcile = Instant::now();
             if let Some(l3) = l3.as_ref() {
@@ -1085,9 +1073,10 @@ impl RecvLoop<'_> {
                 let _ = tx.send(ov.into_event(&p));
             }
         }
-        // Drop warm-bootstrap waiters whose peer never acked; the client's read
-        // hits EOF and falls back to the cold establish.
-        ports.daemon.reap_warm_bootstraps();
+        // Warm-bootstrap waiters whose peer never acked get the typed miss
+        // (the client falls back to the cold establish) and their silent
+        // link is dropped.
+        ports.daemon.reap_warm_bootstraps(tx);
     }
 
     /// Direct attempts that expired fall back to WebRTC (budget phase
@@ -1732,25 +1721,4 @@ mod link_sync_tests {
         assert!(sent.is_empty());
         assert_eq!(links_due_hello(&[link("p", 2, true, Some(7))], 1, &mut sent).len(), 1, "back again");
     }
-}
-
-/// The addresses every link of `conn` sends to outside the overlay now: a
-/// direct link's endpoint and its TURN allocation, a WebRTC link's selected
-/// ICE pair (`mesh::route::pair_underlay`). Each ICE read is bounded
-/// (`PC_OP_INLINE_BUDGET`).
-#[cfg(feature = "mesh")]
-async fn link_underlay(conn: &Conn) -> Vec<std::net::IpAddr> {
-    let mut out = Vec::new();
-    for link in conn.links.values() {
-        if let Some(peer) = &link.peer {
-            if let Some(p) = peer.path_detail().await {
-                out.extend(crate::mesh::route::pair_underlay(&p.local_ip, &p.local_typ, &p.remote_ip));
-            }
-        }
-        if let Some(t) = &link.transport {
-            out.extend(t.remote_addr().map(|a| a.ip().to_canonical()));
-            out.extend(t.relay_allocation().map(|a| a.ip().to_canonical()));
-        }
-    }
-    out
 }

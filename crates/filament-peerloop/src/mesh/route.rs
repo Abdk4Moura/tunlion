@@ -228,18 +228,6 @@ pub struct Served {
     pub facts: filament_overlay::Facts,
 }
 
-/// The addresses one WebRTC link's packets go to outside the overlay, from
-/// its selected ICE pair: the remote candidate always, and our own relayed
-/// candidate (an allocation on the TURN server we send to) when the local
-/// side is a relay. Unparseable addresses (mDNS names) give nothing. Pure.
-pub fn pair_underlay(local_ip: &str, local_typ: &str, remote_ip: &str) -> Vec<std::net::IpAddr> {
-    let mut out: Vec<std::net::IpAddr> = remote_ip.parse().ok().into_iter().collect();
-    if local_typ == "relay" {
-        out.extend(local_ip.parse::<std::net::IpAddr>().ok());
-    }
-    out.into_iter().map(|a| a.to_canonical()).collect()
-}
-
 /// The routers whose exit route is accepted on this device, the one chosen
 /// ([`exit_choice`]), and the one in use: the chosen one only while its
 /// routes are installed in the routing table (`l3::exit_in_use`).

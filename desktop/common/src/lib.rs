@@ -853,19 +853,52 @@ pub fn claim_window(route: &str) -> Option<WindowLock> {
 }
 
 fn claim_window_in(dir: &Path, route: &str) -> Option<WindowLock> {
+    settle_claim(dir, route, try_window_lock(dir))
+}
+
+/// What trying the window lock found.
+enum WindowLockTry {
+    /// This process holds it: no window runs.
+    Ours(std::fs::File),
+    /// Another process holds it: a window runs.
+    Taken,
+    /// The lock could not be tried (a filesystem without locks, a lock
+    /// file that cannot be opened): nothing is known about other windows.
+    Unavailable(String),
+}
+
+fn try_window_lock(dir: &Path) -> WindowLockTry {
     let _ = std::fs::create_dir_all(dir);
-    match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(WINDOW_LOCK)) {
-        Ok(f) if f.try_lock().is_ok() => {
+    let f = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(WINDOW_LOCK)) {
+        Ok(f) => f,
+        Err(e) => return WindowLockTry::Unavailable(format!("could not open {WINDOW_LOCK}: {e}")),
+    };
+    match f.try_lock() {
+        Ok(()) => WindowLockTry::Ours(f),
+        Err(std::fs::TryLockError::WouldBlock) => WindowLockTry::Taken,
+        Err(std::fs::TryLockError::Error(e)) => WindowLockTry::Unavailable(format!("could not lock {WINDOW_LOCK}: {e}")),
+    }
+}
+
+/// The one decision on a window start, from what the lock found: hold the
+/// window, hand the route to the one running, or, when locking itself
+/// failed, open anyway and say so (a window that never opens is worse than
+/// a second one).
+fn settle_claim(dir: &Path, route: &str, found: WindowLockTry) -> Option<WindowLock> {
+    match found {
+        WindowLockTry::Ours(f) => {
             // A link left for a window that has gone is not this one's.
             let _ = std::fs::remove_file(dir.join(WINDOW_ROUTE_REQUEST));
             Some(WindowLock(Some(f)))
         }
-        Ok(_) => {
+        WindowLockTry::Taken => {
             let _ = hand_route_in(dir, route);
             None
         }
-        // Nowhere to hold it: this is the window, as it would be alone.
-        Err(_) => Some(WindowLock(None)),
+        WindowLockTry::Unavailable(why) => {
+            log_in(dir, "window.log", &format!("one-window lock unavailable ({why}); this window opens without it"));
+            Some(WindowLock(None))
+        }
     }
 }
 
@@ -982,12 +1015,16 @@ pub fn icon_where() -> &'static str {
 /// Append one line to a log file in the state dir (`tray.log`,
 /// `updater.log`). Never given a link or a secret.
 pub fn log_to(file: &str, line: &str) {
+    log_in(&state_dir(), file, line);
+}
+
+fn log_in(dir: &Path, file: &str, line: &str) {
     use std::io::Write as _;
-    let p = state_file(file);
+    let p = dir.join(file);
     if std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
         let _ = std::fs::rename(&p, p.with_extension("log.1"));
     }
-    let _ = std::fs::create_dir_all(state_dir());
+    let _ = std::fs::create_dir_all(dir);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{} {line}", now_secs());
     }
@@ -1083,6 +1120,34 @@ mod tests {
         let again = claim_window_in(&d, "device=nas").expect("the window closed: the next start is the window");
         assert!(!req.exists());
         drop(again);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Locking that fails (a filesystem without locks, a lock file that
+    /// cannot be opened) is not a running window: this start becomes the
+    /// window, hands nothing over and says why once in window.log. Only a
+    /// lock held by another process hands the link over.
+    #[test]
+    fn a_window_whose_lock_fails_opens_and_says_so() {
+        let d = std::env::temp_dir().join(format!("tl-no-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let req = d.join(WINDOW_ROUTE_REQUEST);
+        let log = || std::fs::read_to_string(d.join("window.log")).unwrap_or_default();
+        // Locking unsupported: the window opens without the lock.
+        let unsupported = std::io::Error::new(std::io::ErrorKind::Unsupported, "no locks here");
+        assert!(settle_claim(&d, "device=studio", WindowLockTry::Unavailable(unsupported.to_string())).is_some(), "no lock: this start is the window");
+        assert!(!req.exists(), "nothing is handed to a window that may not exist");
+        assert_eq!(log().lines().count(), 1, "said once: {}", log());
+        assert!(log().contains("no locks here"), "{}", log());
+        // A lock file that cannot be opened (its folder is a file): the same.
+        let blocked = d.join("a-file");
+        std::fs::write(&blocked, b"x").unwrap();
+        assert!(matches!(try_window_lock(&blocked), WindowLockTry::Unavailable(_)));
+        // Held elsewhere: the link is handed over and no window opens.
+        assert!(settle_claim(&d, "device=nas", WindowLockTry::Taken).is_none());
+        assert_eq!(std::fs::read_to_string(&req).unwrap(), "device=nas");
+        assert_eq!(log().lines().count(), 1, "a running window is not a lock failure");
         let _ = std::fs::remove_dir_all(&d);
     }
 

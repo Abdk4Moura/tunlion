@@ -393,7 +393,6 @@ impl HostServices for CoreHost {
         Box::pin(async move {
             let access_root = root.clone();
             let opts = filament_peerloop::l3::L3Options {
-                underlay_addrs: std::sync::Arc::new(Vec::new),
                 log: log.clone(),
                 next_seq: Arc::new(move || seq.next()),
                 access: Arc::new(move || core_access_inputs(&access_root, self_key)),
@@ -976,7 +975,7 @@ impl RecvDaemon for CoreDaemon {
         Self::reject(req, "warm bootstrap");
     }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
-    fn reap_warm_bootstraps(&mut self) {}
+    fn reap_warm_bootstraps(&mut self, _tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {}
     fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
         Arc::new(CoreRevocationReads(self.store.clone()))
     }

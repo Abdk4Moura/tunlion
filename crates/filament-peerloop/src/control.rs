@@ -341,7 +341,7 @@ impl Req {
     /// `"miss": true`, so a client that has another way (a cold dial) takes
     /// it on this answer alone and never on any other no.
     pub async fn reject_miss(self, err: &str) {
-        self.reject_with(serde_json::json!({ "ok": false, "err": err, "miss": true })).await;
+        self.reject_with(miss_reply(err)).await;
     }
 
     /// Decline with the peer's refusal: its words (`refused: <words>`) and the
@@ -365,6 +365,13 @@ impl Req {
     pub async fn reply(mut self, v: &Value) {
         send_reply(&mut self.sock, v).await;
     }
+}
+
+/// THE shape of a miss: this daemon holds no usable link for the request
+/// (`"miss": true`). Sent by [`Req::reject_miss`] and to a deferred-reply
+/// socket whose link never answered (`daemon_ctl::reap_warm_bootstraps`).
+pub fn miss_reply(err: &str) -> Value {
+    serde_json::json!({ "ok": false, "err": err, "miss": true })
 }
 
 /// Write one JSON reply line to a DEFERRED-reply socket (a `Bootstrap` request
