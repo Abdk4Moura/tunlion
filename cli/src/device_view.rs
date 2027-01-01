@@ -267,6 +267,8 @@ pub(crate) fn own_access_expired_label(expired_at: u64) -> String {
 pub(crate) struct RowFacts {
     pub revoked: bool,
     pub removed_by_owner: bool,
+    /// The owner froze it: cut until an unfreeze.
+    pub frozen_by_owner: bool,
     /// This device's own access under that owner ended, at this time.
     pub own_access_ended: Option<u64>,
     /// The gate's state word for ended access: "expired" or "lapsed".
@@ -295,6 +297,10 @@ pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::
     }
     if f.removed_by_owner {
         let word = filament_peerloop::access_store::Standing::Removed.word().expect("a removed device has a word");
+        return (v(word, ui::Tone::Err, true), "by your owner".to_string());
+    }
+    if f.frozen_by_owner {
+        let word = filament_peerloop::access_store::Standing::Frozen.word().expect("a frozen device has a word");
         return (v(word, ui::Tone::Err, true), "by your owner".to_string());
     }
     if let Some(at) = f.own_access_ended {
@@ -385,7 +391,8 @@ pub(crate) struct TierFacts<'a> {
     /// This device holds an identity of its own (an owner key, or the owner
     /// it joined under): `same_owner_key()` is some.
     pub holds_identity: bool,
-    /// The access store enrols it as one of the owner's devices.
+    /// The access store enrols it as one of the owner's devices, frozen or
+    /// not (`access_store::is_owner_device_listed`).
     pub owner_enrolled: bool,
     pub invited_as_person: bool,
     /// Its record is a runner's (a CI lease, a borrowed box).
@@ -398,6 +405,10 @@ pub(crate) struct TierFacts<'a> {
 /// (`tier`), and so the desktop's sidebar, which renders that word. The one
 /// place a device's tier is decided; a guard test keeps it so
 /// (`the_section_is_decided_in_one_place`).
+///
+/// A device the owner froze is still one of the owner's: FLEET, its row
+/// marked frozen (`row_verdict`), never EXTERNAL or PAIRED (`owner_enrolled`
+/// counts a frozen owner device).
 ///
 /// A device the owner removed is REMOVED, whatever is left of it here: its
 /// record (a certificate, a fleet index entry, an old pairing) used to file
@@ -524,7 +535,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .or_else(|| key_of.get(&name).copied());
             let owner_enrolled = device_key.is_some_and(|k| {
                 access_store.as_ref().is_some_and(|ps| {
-                    filament_peerloop::access_store::is_owner_enrolled(
+                    // A frozen owner device is still the owner's: it lists
+                    // under FLEET, marked frozen (`is_owner_device_listed`).
+                    filament_peerloop::access_store::is_owner_device_listed(
                         ps.store(),
                         self_dev.as_ref(),
                         ps.local_state(),
@@ -597,6 +610,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let facts = RowFacts {
                 revoked,
                 removed_by_owner: tier == fleet_ui::devices::DeviceTier::Removed,
+                frozen_by_owner: standing.is_cut() && !standing.listed_apart(),
                 own_access_ended: own_ended_here.map(|own| own.expires),
                 access_ended: ended.as_deref().map(|st| if st == "lapsed" { "lapsed" } else { "expired" }),
                 uncertified: tier == fleet_ui::devices::DeviceTier::NeedsReview,
@@ -798,10 +812,25 @@ mod removed_tier_tests {
             assert!(!["owner", "pair", "key"].contains(&membership_by(tier)), "{was}: JSON calls it a member");
             assert!(forget_applies(tier, true), "{was}: no Forget for its leftover record");
             assert!(!forget_applies(tier, false), "{was}: Forget with no record to drop");
-            // Frozen is not removed: it keeps its section.
+            // Frozen is not removed.
             let frozen = TierFacts { standing: Standing::Frozen, ..facts };
             assert_ne!(row_tier(&frozen), DeviceTier::Removed, "{was}: frozen listed as removed");
         }
+        // Frozen, one of the owner's own (via a code or a join key, read on the
+        // owner's device or on another member): the listing fact counts it as
+        // the owner's (`is_owner_device_listed`), and it files under FLEET,
+        // marked frozen, never EXTERNAL or PAIRED.
+        for (was, facts) in kinds(&cert).into_iter().take(3) {
+            for holds_identity in [true, false] {
+                let frozen = TierFacts { standing: Standing::Frozen, holds_identity, ..facts };
+                assert_eq!(row_tier(&frozen), DeviceTier::Fleet, "{was} frozen, holds_identity {holds_identity}");
+                assert!(!forget_applies(row_tier(&frozen), true), "{was}: frozen yours is offered Forget");
+            }
+        }
+        let frozen_row = super::RowFacts { frozen_by_owner: true, fleet: true, ..Default::default() };
+        let (verdict, detail) = super::row_verdict(&frozen_row, 100);
+        assert_eq!(verdict.map(|v| v.word), Standing::Frozen.word());
+        assert_eq!(detail, "by your owner");
         // One of the owner's devices in good standing is never offered Forget:
         // forgetting it would be removing it.
         assert!(!forget_applies(DeviceTier::Fleet, true));

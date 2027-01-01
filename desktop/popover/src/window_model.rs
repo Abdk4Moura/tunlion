@@ -386,6 +386,13 @@ pub fn is_mine(d: &Device) -> bool {
     matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL" | "KEY")
 }
 
+/// One of your devices the owner froze: the CLI lists it under FLEET with
+/// `state` "frozen" (`device_view::row_tier`, `device_access_json`). Its
+/// row says so in place of its route.
+pub fn is_frozen(d: &Device) -> bool {
+    d.state == "frozen"
+}
+
 /// A device the owner removed for good, as the CLI files it (`tier`
 /// REMOVED, `device_view::row_tier`): neither yours nor a person's. It is
 /// listed apart, reaches nothing, and only Forget is offered for it.
@@ -445,6 +452,10 @@ pub fn status_line(d: &Device, now: u64) -> String {
 /// The sidebar row's one quiet word on the right: "locked down" first,
 /// then the route, or when it was last seen.
 pub fn short_status(d: &Device, now: u64) -> String {
+    // The owner froze it: the CLI's state word, in place of any route.
+    if is_frozen(d) {
+        return d.state.clone();
+    }
     if d.lockdown == Some(true) {
         return "locked down".into();
     }
@@ -648,7 +659,7 @@ pub fn side_row(d: &Device, now: u64) -> SideRow {
         spoken: format!("{}, {status}, {line}", d.shown()),
         line: d.mark.clone().unwrap_or(line),
         right: short_status(d, now),
-        warn: d.lockdown == Some(true),
+        warn: d.lockdown == Some(true) || is_frozen(d),
         chip: end_chip(d, now),
     }
 }
@@ -2652,7 +2663,8 @@ mod tests {
         let devs = devices(&serde_json::json!({"data": {"devices": [
             {"name": "win-test", "tier": "REMOVED", "online": false, "state": "removed", "canForget": true, "membership": {"by": "removed"}},
             {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "canForget": true},
-            {"name": "studio", "tier": "FLEET", "online": true}
+            {"name": "studio", "tier": "FLEET", "online": true},
+            {"name": "pi", "tier": "FLEET", "online": false, "state": "frozen", "lastSeen": 4000}
         ]}}));
         let sb = sidebar(&devs, "", 4600);
         let names = |r: &[SideRow]| r.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
@@ -2664,6 +2676,9 @@ mod tests {
         assert!(is_removed(by("win-test")) && !is_mine(by("win-test")));
         assert!(by("win-test").can_forget && !by("studio").can_forget);
         assert_eq!(sb.order(false, false), ["studio", "jane-laptop", "win-test"]);
+        // A frozen device of yours stays among yours, its row saying frozen.
+        assert_eq!(names(&sb.own_off), ["pi"]);
+        assert_eq!((sb.own_off[0].kind, sb.own_off[0].right.as_str(), sb.own_off[0].warn), (0, "frozen", true));
         assert_eq!(forget_argv("win-test"), ["devices", "forget", "-y", "--", "win-test"]);
         let line = forget_confirm_line("win-test");
         assert!(line.contains("drops its record") && line.contains("Nothing is revoked or removed anywhere else"), "{line}");

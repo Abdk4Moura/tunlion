@@ -45,7 +45,8 @@ fn row(name: &str, tier: &str, online: bool, can_forget: bool, state: &str) -> s
 }
 
 fn devices(with_removed: bool) -> serde_json::Value {
-    let mut list = vec![row("studio", "FLEET", true, false, "active")];
+    // pi: one of yours the owner froze; the CLI keeps it under FLEET.
+    let mut list = vec![row("studio", "FLEET", true, false, "active"), row("pi", "FLEET", false, false, "frozen")];
     if with_removed {
         list.push(row("win-test", "REMOVED", false, true, "removed"));
     }
@@ -116,7 +117,8 @@ fn a_removed_device_is_listed_apart_and_forget_drops_it() {
     WORKERS.with(|w| *w.borrow_mut() = Some(rx));
     let dir = fake();
     let ui = pop::AppWindow::new().unwrap();
-    pop::window::live(&ui, "device=win-test", "").unwrap();
+    // "off": the offline ones of yours unfolded, so pi is a row.
+    pop::window::live(&ui, "device=win-test", "off").unwrap();
     ui.window().set_size(slint::LogicalSize::new(pop::window::WIDTH, 1400.0));
     ui.show().unwrap();
     until("the devices read", || ui.get_side().iter().any(|i| i.device.key.as_str() == "win-test"));
@@ -129,6 +131,13 @@ fn a_removed_device_is_listed_apart_and_forget_drops_it() {
     let at = items.iter().position(|(k, t)| *k == 2 && t == "win-test").unwrap();
     let head = items[..at].iter().rev().find(|(k, _)| *k == 0).map(|(_, t)| t.clone());
     assert_eq!(head.as_deref(), Some("Removed"), "{items:?}");
+    // A frozen device of yours stays among yours, marked frozen.
+    let pi = ui.get_side().iter().map(|i| i.device).find(|d| d.key.as_str() == "pi").expect("pi in the sidebar");
+    assert!(!pi.person && pi.kind == 0, "a frozen device of yours left your devices");
+    assert_eq!(pi.right.as_str(), "frozen");
+    let at_pi = items.iter().position(|(k, t)| *k == 2 && t == "pi").unwrap();
+    let head = items[..at_pi].iter().rev().find(|(k, _)| *k == 0).map(|(_, t)| t.clone());
+    assert_eq!(head.as_deref(), Some("Your devices"), "{items:?}");
     let win = ui.get_side().iter().map(|i| i.device).find(|d| d.key.as_str() == "win-test").unwrap();
     assert!(!win.person, "a removed device carries the person mark");
     assert_eq!(win.kind, 3);

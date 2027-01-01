@@ -1642,6 +1642,29 @@ pub fn mesh_vouches(
     mesh_members(store, local_device, local_state, clock_now).contains(peer)
 }
 
+/// Whether `peer` is one of the owner's devices for a LISTING: enrolled and
+/// not cut ([`is_owner_enrolled`]), or enrolled and frozen. A frozen device
+/// is still the owner's (a freeze is lifted by an unfreeze), so every device
+/// list files it among the owner's devices, marked frozen
+/// (`Standing::Frozen`), never as a person's or a paired device. A removed
+/// one is not ([`Standing::listed_apart`]; frozen wins where both hold, as in
+/// [`standing_of`]). Never an access answer: the
+/// gates read the standing and refuse a frozen device. Both lists (the CLI's
+/// `device_view::row_tier`, the core's `relationship_of`) read this.
+pub fn is_owner_device_listed(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> bool {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let id = device_id(peer);
+    engine.owner_enrolled(&id) || (engine.is_frozen(&id) && engine.owner_device_even_if_cut(&id))
+}
+
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
 pub fn is_owner_enrolled(
     store: &Store,
@@ -10846,6 +10869,62 @@ mod tests {
         assert_eq!(at(&ps, &a), Standing::Frozen);
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: b })).unwrap();
         assert_eq!(at(&ps, &b), Standing::Removed);
+    }
+
+    /// A frozen device is still the owner's for a listing
+    /// (`is_owner_device_listed`), whether it joined by a code (its own
+    /// Enrol) or by a join key (an owned key's admission), read on the
+    /// owner's device or on another member; it is never enrolled for access.
+    /// A removed device, and a frozen key the owner never enrolled, are not.
+    #[test]
+    fn a_frozen_owner_device_is_still_listed_as_the_owners() {
+        let dir = TempDir::new("frozen-listed");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, member) = gen_ed25519();
+        let (_, by_code) = gen_ed25519();
+        let (_, by_key) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x46; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: Some("owner".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: member, until: None, name: Some("member".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: by_code, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: gone, until: None, name: Some("old".into()) }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id, public: ak_pub, name: "win".into(), expires: 10_000 }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &by_key, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: by_key, nonce: 1, at: 50, proof })).unwrap();
+        for viewer in [rec, member] {
+            let listed = |ps: &PersistentAccessStore, d: &DeviceKey| is_owner_device_listed(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            assert!(listed(&ps, &by_code) && listed(&ps, &by_key), "in good standing, both are the owner's");
+        }
+        for d in [by_code, by_key, stranger] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: d })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: gone })).unwrap();
+        for viewer in [rec, member] {
+            let listed = |d: &DeviceKey| is_owner_device_listed(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            let enrolled = |d: &DeviceKey| is_owner_enrolled(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            for (how, d) in [("a code", by_code), ("a join key", by_key)] {
+                assert_eq!(standing_of(ps.store(), Some(&viewer), ps.local_state(), &d, 100), Standing::Frozen);
+                assert!(listed(&d), "a frozen device joined by {how} left the owner's devices");
+                assert!(!enrolled(&d), "a frozen device joined by {how} is enrolled for access");
+            }
+            assert!(!listed(&gone), "a removed device is listed as the owner's");
+            assert!(!listed(&stranger), "a frozen key the owner never enrolled is listed as the owner's");
+        }
     }
 
     /// A sibling is admitted by the access store alone, by the key it proves:

@@ -821,11 +821,13 @@ fn engine_access(
             filament_id::now_secs(),
         )
     };
+    // One of the owner's devices for the list: enrolled, or enrolled and
+    // frozen (still the owner's; `is_owner_device_listed`).
     let enrolled = move |subject: &[u8; 32]| {
         let Some(ps) = opened.as_ref().as_ref() else {
             return false;
         };
-        filament_peerloop::access_store::is_owner_enrolled(
+        filament_peerloop::access_store::is_owner_device_listed(
             ps.store(),
             self_key.as_ref(),
             ps.local_state(),

@@ -727,6 +727,18 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
+    /// Whether `d` is one of the owner's devices by its enrolment (an `Enrol`
+    /// with owner proof, or an owned key's admission) within the mesh's time,
+    /// whether or not a cut holds it now: a frozen device is still the
+    /// owner's, only frozen. Access is never read from this; a listing is.
+    pub fn owner_device_even_if_cut(&self, d: &str) -> bool {
+        let mut e = self.enrolments(d);
+        if self.owned_key_admits().contains_key(d) {
+            e.push(FOREVER);
+        }
+        e.into_iter().max().is_some_and(|e| e.min(self.mesh_until) > self.now)
+    }
+
     /// When `d`'s `Enrol`, signed with owner proof, ends; 0 if it has none or
     /// is cut. The only enrolment that lets a device WITNESS a redemption: a
     /// device an owned key admitted is an owner device everywhere else, but
