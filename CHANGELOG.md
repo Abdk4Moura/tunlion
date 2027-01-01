@@ -273,6 +273,10 @@ release build failed and nothing was published under it.
 - `tunlion update` refuses a release that cannot read the state this build
   reads, before it replaces anything, so the daemon it restarts does not
   refuse to start.
+- A .deb or .rpm upgrade asks the same question after it installs (a
+  package cannot refuse before): when the new version cannot read the state
+  a running daemon reads, it says not to restart that daemon, which keeps
+  running the previous binary.
 - A daemon that cannot read its access store while it runs still refuses
   every link and joiner, but no longer tells a peer it was revoked, refuses
   a joiner as "frozen or removed", or ends a live shell as revoked, on any

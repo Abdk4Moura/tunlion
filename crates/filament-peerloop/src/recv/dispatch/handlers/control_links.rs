@@ -451,30 +451,7 @@ impl RecvLoop<'_> {
                 let covers = step.peer_covers;
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
-                    let cuts = crate::access_store::all_cut_devices(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    );
-                    let privs = crate::access_store::privileged_signers(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    );
-                    let held = crate::access_store::held_hashes_from_store(ps.store());
-                    cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
-                    cache.set_snapshots_for_rev(
-                        crate::access_store::CutSnapshot::Active(
-                            cuts.iter().copied().collect(),
-                        ),
-                        privs,
-                        held,
-                        ps.revision(),
-                        now,
-                    );
-                    cuts
+                    cache.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key.as_ref(), now)
                 } else {
                     Vec::new()
                 };
@@ -516,7 +493,7 @@ impl RecvLoop<'_> {
             match res {
                 Ok(done) => done,
                 Err(e) => {
-                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                    cache.publish_unreadable();
                     log.debug(&format!("access gossip failed: {e}"));
                     StoreDone::GossipOutbound { messages: Vec::new() }
                 }
@@ -650,18 +627,9 @@ impl RecvLoop<'_> {
                     for dk in crate::authkey_access::enrol_owned_devices_here(&config_dir, ps, Some(&self_key), now) {
                         log.say(&crate::authkey_access::owned_enrol_line(&dk));
                     }
-                    let cuts = crate::access_store::all_cut_devices(
-                        ps.store(),
-                        Some(&self_key),
-                        ps.local_state(),
-                        now,
-                    );
-                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
-                        cuts.iter().copied().collect(),
-                    ));
                     // The member just admitted is vouched for at once.
-                    cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
-                    newly_cut_devices = cuts;
+                    newly_cut_devices =
+                        cache.publish_read(ps.store(), ps.local_state(), ps.revision(), Some(&self_key), now);
                     let live: Vec<(String, [u8; 32])> = connected
                         .into_iter()
                         .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -763,18 +731,9 @@ impl RecvLoop<'_> {
                     &crate::access_store::device_id(&device)[..16],
                     &crate::access_store::device_id(&self_key)[..16],
                 ));
-                let cuts = crate::access_store::all_cut_devices(
-                    ps.store(),
-                    Some(&self_key),
-                    ps.local_state(),
-                    now,
-                );
-                cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
-                    cuts.iter().copied().collect(),
-                ));
                 // The departed device is no longer vouched for.
-                cache.publish_mesh(ps.store(), Some(&self_key), ps.local_state(), now);
-                newly_cut_devices = cuts;
+                newly_cut_devices =
+                    cache.publish_read(ps.store(), ps.local_state(), ps.revision(), Some(&self_key), now);
                 let live: Vec<(String, [u8; 32])> = connected
                     .into_iter()
                     .filter(|(_, k)| !newly_cut_devices.contains(k) && *k != device)

@@ -627,23 +627,7 @@ impl RecvLoop<'_> {
                         }
                     }
                 }
-                let cuts: std::collections::BTreeSet<[u8; 32]> =
-                    crate::access_store::all_cut_devices(
-                        ps.store(),
-                        self_key.as_ref(),
-                        ps.local_state(),
-                        now,
-                    )
-                    .into_iter()
-                    .collect();
-                let privs = crate::access_store::privileged_signers(
-                    ps.store(),
-                    self_key.as_ref(),
-                    ps.local_state(),
-                    now,
-                );
-                let held = crate::access_store::held_hashes_from_store(ps.store());
-                cache.publish_mesh(ps.store(), self_key.as_ref(), ps.local_state(), now);
+                cache.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key.as_ref(), now);
                 let msgs = if selected.is_empty() {
                     Vec::new()
                 } else {
@@ -671,16 +655,9 @@ impl RecvLoop<'_> {
                     &candidate_keys,
                     now,
                 );
-                Ok((cuts, privs, held, ps.revision(), now, msgs, ak_chans, mesh_ch, lapsed))
+                Ok((msgs, ak_chans, mesh_ch, lapsed))
             }) {
-                Ok((cuts, privs, held, rev, now, messages, authkey_channels, mesh_channel, lapsed_devices)) => {
-                    cache.set_snapshots_for_rev(
-                        crate::access_store::CutSnapshot::Active(cuts),
-                        privs,
-                        held,
-                        rev,
-                        now,
-                    );
+                Ok((messages, authkey_channels, mesh_channel, lapsed_devices)) => {
                     StoreDone::AccessTick {
                         messages,
                         authkey_channels,
@@ -689,7 +666,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 Err(_) => {
-                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                    cache.publish_unreadable();
                     StoreDone::AccessTick {
                         messages: Vec::new(),
                         authkey_channels: std::collections::BTreeSet::new(),

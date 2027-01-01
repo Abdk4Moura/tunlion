@@ -4696,6 +4696,8 @@ fn gossip_fingerprints(
 /// Check whether `peer` is admitted (not frozen/removed) by the persisted
 /// access store at `config_dir`. Returns `None` when no access store exists,
 /// `Some(true)` if admitted, and `Some(false)` if cut or the store is unreadable.
+/// The snapshot it reads is the one [`SharedAccessStore::refresh_cut_snapshot`]
+/// publishes.
 pub fn check_peer_admitted(
     cache: &SharedAccessStore,
     config_dir: &Path,
@@ -4703,30 +4705,9 @@ pub fn check_peer_admitted(
     peer: &DeviceKey,
     now: u64,
 ) -> Option<bool> {
-    if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
-        cache.set_cut_snapshot(CutSnapshot::Inactive);
-        return None;
-    }
-    match cache.with_store(config_dir, |ps| {
-        let cuts: BTreeSet<DeviceKey> =
-            all_cut_devices(ps.store(), self_key, ps.local_state(), now)
-                .into_iter()
-                .collect();
-        let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
-        let held = held_hashes_from_store(ps.store());
-        cache.publish_mesh(ps.store(), self_key, ps.local_state(), now);
-        let admitted = !cuts.contains(peer);
-        Ok((CutSnapshot::Active(cuts), privs, held, ps.revision(), admitted))
-    }) {
-        Ok((snap, privs, held, rev, admitted)) => {
-            cache.set_snapshots_for_rev(snap, privs, held, rev, now);
-            Some(admitted)
-        }
-        Err(_) => {
-            cache.set_cut_snapshot(CutSnapshot::FailClosed);
-            Some(false)
-        }
-    }
+    cache
+        .refresh_cut_snapshot(config_dir, self_key, now)
+        .map(|snap| snap.standing(peer) == PeerStanding::Admitted)
 }
 
 /// The signed objects that cut `device`, encoded for a gossip `objs` message:
@@ -5234,7 +5215,15 @@ impl SharedAccessStore {
             .clone()
     }
 
+    /// Tests only: put `snap` as if a publisher had. Production publishes
+    /// through [`Self::publish_read`], [`Self::publish_unreadable`] and
+    /// [`Self::publish_no_store`] (guard `the_cut_snapshot_has_one_publisher`).
+    #[doc(hidden)]
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
+        self.put_snapshot(snap)
+    }
+
+    fn put_snapshot(&self, snap: CutSnapshot) {
         if !matches!(snap, CutSnapshot::Active(_)) {
             self.set_mesh_members(None);
             self.self_member
@@ -5262,7 +5251,7 @@ impl SharedAccessStore {
         *guard = snap;
     }
 
-    pub fn set_snapshots(
+    fn set_snapshots(
         &self,
         snap: CutSnapshot,
         privileged: BTreeSet<PublicKey>,
@@ -5294,7 +5283,7 @@ impl SharedAccessStore {
         *guard = snap;
     }
 
-    pub fn set_snapshots_for_rev(
+    fn set_snapshots_for_rev(
         &self,
         snap: CutSnapshot,
         privileged: BTreeSet<PublicKey>,
@@ -5321,36 +5310,63 @@ impl SharedAccessStore {
         meta.0 == rev && meta.0 != 0 && now.saturating_sub(meta.1) < max_age_secs
     }
 
-    /// Refresh and publish the cut and privileged-signer snapshots off the event loop.
+    /// Read the store at `config_dir` and publish what it says
+    /// ([`Self::publish_read`], [`Self::publish_unreadable`],
+    /// [`Self::publish_no_store`]): the snapshot published, or `None` when
+    /// there is no store.
     pub fn refresh_cut_snapshot(
         &self,
         config_dir: &Path,
         self_key: Option<&DeviceKey>,
         now: u64,
-    ) -> CutSnapshot {
+    ) -> Option<CutSnapshot> {
         if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
-            self.set_cut_snapshot(CutSnapshot::Inactive);
-            return CutSnapshot::Inactive;
+            self.publish_no_store();
+            return None;
         }
         match self.with_store(config_dir, |ps| {
-            let cuts: BTreeSet<DeviceKey> =
-                all_cut_devices(ps.store(), self_key, ps.local_state(), now)
-                    .into_iter()
-                    .collect();
-            let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
-            let held = held_hashes_from_store(ps.store());
-            self.publish_mesh(ps.store(), self_key, ps.local_state(), now);
-            Ok((CutSnapshot::Active(cuts), privs, held, ps.revision()))
+            self.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key, now);
+            Ok(())
         }) {
-            Ok((snap, privs, held, rev)) => {
-                self.set_snapshots_for_rev(snap.clone(), privs, held, rev, now);
-                snap
-            }
-            Err(_) => {
-                self.set_cut_snapshot(CutSnapshot::FailClosed);
-                CutSnapshot::FailClosed
-            }
+            Ok(()) => {}
+            Err(_) => self.publish_unreadable(),
         }
+        Some(self.cut_snapshot())
+    }
+
+    /// THE one publisher of the cut snapshot from a store that was read: the
+    /// devices it cuts, its privileged signers, the objects it holds and the
+    /// mesh it vouches for, all of one read at `rev`. Returns the cut devices.
+    /// Every store reader that changes or rereads the store publishes
+    /// through this (or, when it could not read the store, through
+    /// [`Self::publish_unreadable`]; with no store, [`Self::publish_no_store`]):
+    /// one owner, so no reader publishes a snapshot that says something the
+    /// others' do not (guard `the_cut_snapshot_has_one_publisher`).
+    pub fn publish_read(
+        &self,
+        store: &Store,
+        local: &LocalState,
+        rev: u64,
+        self_key: Option<&DeviceKey>,
+        now: u64,
+    ) -> Vec<DeviceKey> {
+        let cuts = all_cut_devices(store, self_key, local, now);
+        let privs = privileged_signers(store, self_key, local, now);
+        let held = held_hashes_from_store(store);
+        self.publish_mesh(store, self_key, local, now);
+        self.set_snapshots_for_rev(CutSnapshot::Active(cuts.iter().copied().collect()), privs, held, rev, now);
+        cuts
+    }
+
+    /// Publish that the store is there and could not be read just now (busy
+    /// or failed): every standing is `Unknown` ([`PeerStanding`]).
+    pub fn publish_unreadable(&self) {
+        self.put_snapshot(CutSnapshot::FailClosed);
+    }
+
+    /// Publish that there is no access store: nobody is cut.
+    pub fn publish_no_store(&self) {
+        self.put_snapshot(CutSnapshot::Inactive);
     }
 
     pub fn with_store<R>(
@@ -7792,6 +7808,43 @@ mod tests {
         }
     }
 
+    /// The cut snapshot has one publisher: `SharedAccessStore::publish_read`
+    /// for a store that was read, `publish_unreadable` for one that was not,
+    /// `publish_no_store` for none. No production code outside this file
+    /// builds a snapshot or puts one (`set_cut_snapshot` is for tests), so
+    /// no reader publishes a snapshot whose cuts, signers or mesh disagree
+    /// with another's, and none invents `FailClosed` of its own.
+    #[test]
+    fn the_cut_snapshot_has_one_publisher() {
+        let scopes = ["crates", "cli/src", "desktop"];
+        let mut seen = 0;
+        for (rel, text) in tunlion_source_scan::workspace_sources(&scopes) {
+            if rel.contains("/tests/") || rel.ends_with("tests.rs") || rel == "crates/filament-peerloop/src/access_store.rs" {
+                continue;
+            }
+            let code = tunlion_source_scan::production(&text);
+            for forbidden in [
+                "set_cut_snapshot(",
+                "CutSnapshot::FailClosed",
+                "CutSnapshot::Active(",
+                "CutSnapshot::Inactive",
+                "set_snapshots_for_rev(",
+            ] {
+                assert!(!code.contains(forbidden), "{rel} publishes a cut snapshot itself ({forbidden}); use publish_read / publish_unreadable / publish_no_store");
+            }
+            seen += code.matches(".publish_read(").count();
+        }
+        assert!(seen >= 5, "the daemon's readers publish through publish_read ({seen} found)");
+        let this = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        let puts = this.matches("self.put_snapshot(").count();
+        assert_eq!(puts, 3, "put_snapshot is called by set_cut_snapshot, publish_unreadable and publish_no_store only");
+        assert_eq!(this.matches("self.set_snapshots_for_rev(").count(), 1, "only publish_read publishes a read");
+        let refresh = tunlion_source_scan::body_of(&this, "    pub fn refresh_cut_snapshot(", "    }");
+        assert!(refresh.contains("self.publish_read(") && refresh.contains("self.publish_unreadable()") && refresh.contains("self.publish_no_store()"));
+        let admitted = tunlion_source_scan::body_of(&this, "pub fn check_peer_admitted(", "}");
+        assert!(admitted.contains(".refresh_cut_snapshot("), "check_peer_admitted refreshes the snapshot a second way:\n{admitted}");
+    }
+
     /// The cut verdict is a standing with its reason, never a yes-or-no
     /// that reads an unreadable store as a cut: no `is_peer_cut` or
     /// `CutSnapshot::is_cut` anywhere, no bool out of a snapshot, and the
@@ -7954,7 +8007,7 @@ mod tests {
         }
         assert!(!line.contains('\u{2014}') && !line.contains("revoked"), "{line}");
         let cache = SharedAccessStore::new();
-        assert_eq!(cache.refresh_cut_snapshot(&dir.0, Some(&dev), 100), CutSnapshot::FailClosed);
+        assert_eq!(cache.refresh_cut_snapshot(&dir.0, Some(&dev), 100), Some(CutSnapshot::FailClosed));
     }
 
     /// The snapshot holds the owner keys of this mesh (the live owner
@@ -12036,7 +12089,7 @@ mod tests {
         }
 
         let snap = cache.refresh_cut_snapshot(&dir.0, Some(&a_dev), 100);
-        assert!(matches!(snap, CutSnapshot::Active(_)));
+        assert!(matches!(snap, Some(CutSnapshot::Active(_))));
         assert_eq!(cache.peer_standing(&b_dev), PeerStanding::Cut);
         assert_eq!(cache.peer_standing(&a_dev), PeerStanding::Admitted);
 
