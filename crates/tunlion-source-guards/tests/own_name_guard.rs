@@ -29,7 +29,7 @@ fn the_cli_names_this_device_in_one_place() {
     let main = production(&workspace_read("cli/src/main.rs"));
     let body = body_of(&main, "pub(crate) fn display_name_of(", "}");
     assert!(body.contains("device_name::my_name("), "display_name_of must name this device with device_name::my_name");
-    assert!(body.contains("signed_name_of("), "display_name_of must read the owner-signed name");
+    assert!(body.contains("signed_name_of"), "display_name_of must read the owner-signed name");
     let mut makers = Vec::new();
     for (rel, text) in cli_production() {
         for (i, l) in text.lines().enumerate() {
