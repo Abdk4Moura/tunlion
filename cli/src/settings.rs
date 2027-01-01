@@ -78,7 +78,7 @@ pub struct Setting {
 /// What the `name` setting is, in the words `set` and its help show. It says
 /// what happens: on one of the owner's devices the name others list is the
 /// owner-signed one, so a change signs a rename ([`set_own_name`]).
-pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename` does (default: this host's name). TUNLION_NAME sets it only until the owner names this device";
+pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename laptop studio` does for another device (default: this host's name). TUNLION_NAME sets it only until the owner names this device";
 
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
@@ -1335,8 +1335,13 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
 pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
     let s = lookup(key)?;
     if s.key == "name" {
-        if let crate::SignedName::Named(n) = crate::own_signed_name() {
-            bail!("this device's name is {n}, the name the owner signed for it, so there is nothing to reset; rename it with `tunlion set name <new-name>`");
+        match crate::own_signed_name() {
+            crate::SignedName::Named(n) => bail!(
+                "this device's name is {n}, the name the owner signed for it, so there is nothing to reset; rename it with `tunlion set name <new-name>`"
+            ),
+            // The stored name may be the last signed one: never drop it unseen.
+            crate::SignedName::NoAnswer => bail!("{NAME_UNKNOWN_NOW}"),
+            crate::SignedName::Unnamed => {}
         }
     }
     if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
@@ -1614,13 +1619,17 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
             bail!("refusing to reset without --yes (non-interactive)");
         }
     }
+    // This device's name, once the owner signed one (or while the store
+    // cannot say whether it did), is not a default to reset: the stored name
+    // is the last signed one, kept.
+    let keep_name = crate::own_signed_name() != crate::SignedName::Unnamed;
     for s in registry() {
+        if keep_name && s.key == "name" {
+            continue;
+        }
         global_remove(s.store)?;
     }
     let _ = std::fs::remove_file(peer_path());
-    // This device's name, once the owner signed one, is not a default to
-    // reset: the signed read writes it back, so the name never changes here.
-    let _ = crate::own_signed_name();
     eprintln!("{} reset all settings to defaults", ui::paint_when(color, ui::Tone::Ok, ui::glyph_ok()));
     Ok(())
 }
