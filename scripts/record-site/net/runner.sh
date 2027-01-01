@@ -62,6 +62,7 @@ if [ "$ROLE" = exit-box ]; then
     sleep 5
   done
   tunlion status --json > "$RS_OUT/exit-box-status.json" 2>&1 || true
+  grep -iE "route|exit|l3|forward" "$TUNLION_CONFIG_DIR/daemon.log" | tail -200 > "$RS_OUT/exit-box-route.log" 2>/dev/null || true
   tunlion down --yes >/dev/null 2>&1 || true
   exit 0
 fi
@@ -80,15 +81,24 @@ if [ "$ROLE" = laptop ]; then
     tunlion reach exit-box >/dev/null 2>&1 || true
     [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {}).get('allowed') or [])")" ]
   }
-  wait_until 900 "an exit node allowed" allowed || true
+  EXIT_OK=1; wait_until 900 "an exit node allowed" allowed || EXIT_OK=0
   log "exits: $(jq_status "json.dumps(((d.get('l3') or {}).get('exits')))")"
+  # For diagnosis only (sealed with the casts, never published).
+  tunlion status --json > "$RS_OUT/laptop-status.json" 2>&1 || true
+  grep -iE "route|exit|l3" "$TUNLION_CONFIG_DIR/daemon.log" | tail -200 > "$RS_OUT/laptop-route.log" 2>/dev/null || true
   sleep 2
   # A guard: whatever happens in the recording, the exit node is off again
   # within two minutes, so the runner never stays cut off from GitHub.
-  ( sleep 120; tunlion set exit-node none >/dev/null 2>&1 ) &
-  GUARD=$!
-  rec exit
-  kill "$GUARD" 2>/dev/null || true
+  if [ "$EXIT_OK" = 1 ]; then
+    ( sleep 120; tunlion set exit-node none >/dev/null 2>&1 ) &
+    GUARD=$!
+    rec exit
+    kill "$GUARD" 2>/dev/null || true
+  else
+    # Nothing to show: a recording of an exit node that carries nothing is
+    # not published (render_casts reports it missing).
+    log "no exit node is allowed here; the exit recording is skipped"
+  fi
   tunlion set exit-node none >/dev/null 2>&1 || true
   # Tell the owner device the exit recording is over (a file, over tunlion).
   echo done > "$RS_DIR/work/exit-done.txt"
