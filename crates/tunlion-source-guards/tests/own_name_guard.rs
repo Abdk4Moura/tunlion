@@ -14,7 +14,7 @@
 //! - `own_name(` with a configured name (this device's proposal) is called
 //!   only in device_name.rs; `own_name(None, ..)` names another device by its
 //!   key and is not this decision.
-//! - The CLI (`display_name_of`), the core (`own_device_name`,
+//! - The CLI (`display_name`, `own_signed_name`), the core (`own_device_name`,
 //!   `Core::device_name`) and the daemon's own answer name ask `this_device(`.
 //! - No cache: no marker key, and the `name` setting is written only as the
 //!   proposal (setup, `set name` before enrolment, the core's chosen name).
@@ -70,7 +70,9 @@ fn one_function_decides_this_devices_name() {
     assert!(proposals.is_empty(), "name this device with device_name::this_device, not own_name(configured, ..):\n{}", proposals.join("\n"));
 
     let main = production(&workspace_read("cli/src/main.rs"));
-    assert!(body_of(&main, "pub(crate) fn display_name_of(", "}").contains("this_device("), "the CLI's name asks this_device");
+    assert!(body_of(&main, "pub(crate) fn display_name(", "}").contains("this_device()"), "the CLI's name asks this_device");
+    assert!(body_of(&main, "pub(crate) fn this_device(", "}").contains("device_name::this_device("), "the CLI's this_device is the core one");
+    assert!(body_of(&main, "pub(crate) fn own_signed_name(", "}").contains("this_device()"), "`set name` reads the same owner");
     let lib = production(&workspace_read("crates/tunlion-core/src/lib.rs"));
     assert!(body_of(&lib, "    pub(crate) fn own_device_name(", "    }").contains("this_device("), "the core's name asks this_device");
     let enrollment = production(&workspace_read("crates/tunlion-core/src/enrollment.rs"));
