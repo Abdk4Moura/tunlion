@@ -2048,12 +2048,12 @@ fn forget_device(c: &Ctx, name: String) {
     }
     c.say(3, "Working…");
     c.run(wm::forget_argv(&name), move |c, r| match r {
-        Some((0, _)) => {
+        common::DaemonReply::Answered(_) => {
             c.select("this");
             c.say(1, format!("{shown} is forgotten on this device."));
         }
-        Some((_, said)) => c.say(2, format!("{shown} is still here: {}", wm::said_line(&said))),
-        None => c.say(2, format!("Couldn't confirm that {shown} was forgotten; check tunlion devices.")),
+        common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("{shown} is still here: {}", wm::said_line(&said))),
+        common::DaemonReply::NoAnswer(n) => c.say(2, format!("Couldn't confirm that {shown} was forgotten: {n}. Check tunlion devices.")),
     });
 }
 

@@ -773,9 +773,9 @@ fn run_on_rule(c: &Ctx, was: ax::Rule, steps_for: impl Fn(&ax::Rule, u64) -> Vec
     let c2 = c.clone();
     crate::off_thread(
         move || {
-            let read = common::run_json(&["rules", "--json"], super::READ);
-            let listed = read.answered().and_then(ax::rules);
-            let last = match (read.no_answer(), listed.as_deref().and_then(|l| ax::current_rule(l, &was))) {
+            let rules = common::run_json(&["rules", "--json"], super::READ);
+            let listed = rules.answered().and_then(ax::rules);
+            let last = match (rules.no_answer(), listed.as_deref().and_then(|l| ax::current_rule(l, &was))) {
                 (Some(n), _) => common::grants::Outcome::NoAnswer(n),
                 (None, None) => common::grants::Outcome::Refused(RULE_GONE.into()),
                 (None, Some(r)) => {
