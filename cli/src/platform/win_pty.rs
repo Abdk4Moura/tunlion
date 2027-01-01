@@ -927,9 +927,11 @@ pub fn relay(cols: u16, rows: u16, resize: &str, argv: &[String]) -> Result<()> 
     relay_diag("relay done");
     // The relay's own exit code is the shell's: what the daemon's served
     // terminal reports (ssh's exit status).
-    let code = status.map(|s| s.exit_code()).unwrap_or(1);
     let _ = out.flush();
-    std::process::exit(code as i32)
+    match status.map(|s| s.exit_code()).unwrap_or(1) {
+        0 => Ok(()),
+        code => Err(crate::exit_codes::exit_with(i32::try_from(code).unwrap_or(1))),
+    }
 }
 
 #[cfg(all(windows, feature = "test-hooks"))]
