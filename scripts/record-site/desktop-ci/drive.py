@@ -102,6 +102,48 @@ class WindowsPlatform(Platform):
         except Exception:
             return 1.0
 
+    def screen_pts(self):
+        s = self.scale()
+        return self.u32.GetSystemMetrics(0) / s, self.u32.GetSystemMetrics(1) / s
+
+    def prepare_display(self, need_h):
+        """The tallest display mode the runner offers, when the current one
+        is shorter than need_h pixels (the 2x window and its title bar)."""
+        c, w = self.c, self.w
+
+        class DEVMODE(c.Structure):
+            _fields_ = [("dmDeviceName", w.WCHAR * 32), ("dmSpecVersion", w.WORD), ("dmDriverVersion", w.WORD),
+                        ("dmSize", w.WORD), ("dmDriverExtra", w.WORD), ("dmFields", w.DWORD),
+                        ("dmPositionX", w.LONG), ("dmPositionY", w.LONG), ("dmDisplayOrientation", w.DWORD),
+                        ("dmDisplayFixedOutput", w.DWORD), ("dmColor", w.SHORT), ("dmDuplex", w.SHORT),
+                        ("dmYResolution", w.SHORT), ("dmTTOption", w.SHORT), ("dmCollate", w.SHORT),
+                        ("dmFormName", w.WCHAR * 32), ("dmLogPixels", w.WORD), ("dmBitsPerPel", w.DWORD),
+                        ("dmPelsWidth", w.DWORD), ("dmPelsHeight", w.DWORD), ("dmDisplayFlags", w.DWORD),
+                        ("dmDisplayFrequency", w.DWORD), ("dmICMMethod", w.DWORD), ("dmICMIntent", w.DWORD),
+                        ("dmMediaType", w.DWORD), ("dmDitherType", w.DWORD), ("dmReserved1", w.DWORD),
+                        ("dmReserved2", w.DWORD), ("dmPanningWidth", w.DWORD), ("dmPanningHeight", w.DWORD)]
+        modes, i = [], 0
+        while True:
+            d = DEVMODE()
+            d.dmSize = c.sizeof(DEVMODE)
+            if not self.u32.EnumDisplaySettingsW(None, i, c.byref(d)):
+                break
+            modes.append((d.dmPelsWidth, d.dmPelsHeight, d.dmBitsPerPel, d))
+            i += 1
+        sizes = sorted({(m[0], m[1]) for m in modes})
+        log(f"display modes: {sizes}")
+        cur_h = self.u32.GetSystemMetrics(1)
+        if cur_h >= need_h:
+            return f"{self.u32.GetSystemMetrics(0)}x{cur_h}"
+        best = max((m for m in modes if m[2] == 32), key=lambda m: (m[1], m[0]), default=None)
+        if best and best[1] > cur_h:
+            d = best[3]
+            d.dmFields = 0x80000 | 0x100000  # DM_PELSWIDTH | DM_PELSHEIGHT
+            rc = self.u32.ChangeDisplaySettingsW(c.byref(d), 0)
+            log(f"display -> {best[0]}x{best[1]}: {rc}")
+            time.sleep(2)
+        return f"{self.u32.GetSystemMetrics(0)}x{self.u32.GetSystemMetrics(1)}"
+
     def find_window(self, pid):
         found = []
         proto = self.c.WINFUNCTYPE(self.w.BOOL, self.w.HWND, self.w.LPARAM)
@@ -115,10 +157,14 @@ class WindowsPlatform(Platform):
                 found.append((h, n.value))
             return True
         self.u32.EnumWindows(proto(cb), 0)
+        # The app window is titled tunlion and is app-sized (the first
+        # windows a starting process shows are not).
         for h, t in found:
-            if t == "tunlion":
+            r = self.w.RECT()
+            self.u32.GetWindowRect(h, self.c.byref(r))
+            if t == "tunlion" and r.right - r.left > 400 and r.bottom - r.top > 300:
                 return h
-        return found[0][0] if found else None
+        return None
 
     def activate(self, pid, hwnd):
         # Foreground rules: attach to the foreground thread for the switch.
@@ -241,14 +287,57 @@ class MacPlatform(Platform):
         log(f"accessibility trusted: {self.trusted}")
 
     def set_theme(self, theme):
+        # The system appearance, as System Settings sets it (System Events);
+        # the global default too, for a window that reads it at start.
+        dark = "true" if theme == "dark" else "false"
+        r = subprocess.run(["osascript", "-e", 'tell application "System Events" to tell appearance preferences '
+                            f"to set dark mode to {dark}"], capture_output=True, text=True, timeout=60)
+        log(f"appearance {theme}: rc {r.returncode} {r.stderr.strip()}")
         if theme == "dark":
             subprocess.run(["defaults", "write", "-g", "AppleInterfaceStyle", "Dark"], check=False)
         else:
             subprocess.run(["defaults", "delete", "-g", "AppleInterfaceStyle"], capture_output=True)
 
     def scale(self):
+        if getattr(self, "mode_scale", None):
+            return self.mode_scale
         s = self.AppKit.NSScreen.mainScreen()
         return float(s.backingScaleFactor()) if s else 1.0
+
+    def screen_pts(self):
+        Q = self.Q
+        m = Q.CGDisplayCopyDisplayMode(Q.CGMainDisplayID())
+        return float(Q.CGDisplayModeGetWidth(m)), float(Q.CGDisplayModeGetHeight(m))
+
+    def prepare_display(self, need_h):
+        """A HiDPI (2x) display mode tall enough for the window when the
+        runner's display offers one; else the tallest mode."""
+        Q = self.Q
+        did = Q.CGMainDisplayID()
+        modes = Q.CGDisplayCopyAllDisplayModes(did, {Q.kCGDisplayShowDuplicateLowResolutionModes: True}) or []
+        info = []
+        for m in modes:
+            w, h = Q.CGDisplayModeGetWidth(m), Q.CGDisplayModeGetHeight(m)
+            pw, ph = Q.CGDisplayModeGetPixelWidth(m), Q.CGDisplayModeGetPixelHeight(m)
+            info.append((w, h, pw, ph, m))
+        log("display modes (points, pixels): " + ", ".join(sorted({f"{i[0]}x{i[1]}/{i[2]}x{i[3]}" for i in info})))
+        cur = Q.CGDisplayCopyDisplayMode(did)
+        self.mode_scale = Q.CGDisplayModeGetPixelWidth(cur) / max(1, Q.CGDisplayModeGetWidth(cur))
+        hidpi = [i for i in info if i[2] >= 2 * i[0] and i[1] >= HEIGHT + 70]
+        pick = min(hidpi, key=lambda i: i[1]) if hidpi else None
+        if pick is None and Q.CGDisplayModeGetHeight(cur) < need_h:
+            tall = [i for i in info if i[1] > Q.CGDisplayModeGetHeight(cur)]
+            pick = max(tall, key=lambda i: i[1]) if tall else None
+        if pick:
+            err, cfg = Q.CGBeginDisplayConfiguration(None)
+            Q.CGConfigureDisplayWithDisplayMode(cfg, did, pick[4], None)
+            rc = Q.CGCompleteDisplayConfiguration(cfg, Q.kCGConfigureForSession)
+            log(f"display -> {pick[0]}x{pick[1]} points, {pick[2]}x{pick[3]} pixels: {rc}")
+            time.sleep(3)
+            cur = Q.CGDisplayCopyDisplayMode(did)
+            self.mode_scale = Q.CGDisplayModeGetPixelWidth(cur) / max(1, Q.CGDisplayModeGetWidth(cur))
+        w, h = self.screen_pts()
+        return f"{w:g}x{h:g} points at {self.mode_scale:g}x"
 
     def _windows(self, pid):
         Q = self.Q
@@ -288,16 +377,15 @@ class MacPlatform(Platform):
         if win is None:
             return False
         b = self.bounds(pid, wid)
-        title = (b[3] - self.content_points(pid, wid)[1]) if b else 28
-        AX.AXUIElementSetAttributeValue(win, "AXPosition", AX.AXValueCreate(AX.kAXValueCGPointType, (40, 40)))
-        AX.AXUIElementSetAttributeValue(win, "AXSize", AX.AXValueCreate(AX.kAXValueCGSizeType, (w, h + title)))
-        return True
-
-    def content_points(self, pid, wid):
-        """The content's size in points: from the AX tree when it answers,
-        else the window less a standard title bar."""
+        self.content_h = h
+        # Slint keeps the content size it is given; the title bar is added.
+        err, cur = AX.AXUIElementCopyAttributeValue(win, "AXSize", None)
+        AX.AXUIElementSetAttributeValue(win, "AXPosition", AX.AXValueCreate(AX.kAXValueCGPointType, (0, 30)))
+        AX.AXUIElementSetAttributeValue(win, "AXSize", AX.AXValueCreate(AX.kAXValueCGSizeType, (w, h + 32)))
+        time.sleep(1)
         b = self.bounds(pid, wid)
-        return (b[2], b[3] - 28) if b else (0, 0)
+        log(f"window bounds after resize: {b}")
+        return True
 
     def capture(self, pid, wid, path):
         from PIL import Image
@@ -313,8 +401,12 @@ class MacPlatform(Platform):
         b = self.bounds(pid, wid)
         W, H = img_size
         s = W / b[2] if b and b[2] else 1.0
-        ch = round(self.content_h_points * s) if getattr(self, "content_h_points", 0) else H - round(28 * s)
-        return (0, H - ch, W, H)
+        # The title bar is what the window has above the content the driver
+        # asked for; a standard one when that does not add up.
+        title = b[3] - self.content_h if b and getattr(self, "content_h", 0) else 0
+        if not 20 <= title <= 40:
+            title = 32
+        return (0, round(title * s), W, H)
 
     def _walk(self, el, depth=0, out=None):
         AX = self.AX
@@ -405,7 +497,7 @@ class Run:
         log("start: " + " ".join(argv) + f" (SLINT_SCALE_FACTOR={slint_scale})")
         self.proc = subprocess.Popen(argv, env=env, stdout=open(os.path.join(self.out, f"window-{theme}.log"), "w"),
                                      stderr=subprocess.STDOUT)
-        end = time.time() + 30
+        end = time.time() + 90
         self.win = None
         while time.time() < end and self.win is None:
             if self.proc.poll() is not None:
@@ -413,7 +505,7 @@ class Run:
             self.win = self.p.find_window(self.proc.pid)
             time.sleep(0.5)
         if self.win is None:
-            raise RuntimeError("no window within 30 s")
+            raise RuntimeError("no window within 90 s")
         time.sleep(2)
         self.p.activate(self.proc.pid, self.win)
         time.sleep(0.5)
@@ -458,6 +550,11 @@ class Run:
         box = self.p.content_box(self.proc.pid, self.win, size)
         with Image.open(full) as im:
             im.crop(box).save(os.path.join(self.out, f"{name}-{theme}.png"))
+        with Image.open(os.path.join(self.out, f"{name}-{theme}.png")) as im:
+            g = im.convert("L").resize((64, 64))
+            mean = sum(g.getdata()) / 4096
+        if (mean < 110) != (theme == "dark"):
+            self.problems.append(f"{name}-{theme}: the window is not {theme} (mean brightness {mean:.0f})")
         texts = self.p.texts(self.proc.pid)
         with open(os.path.join(self.out, f"tree-{name}-{theme}.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(texts) + "\n")
@@ -520,14 +617,18 @@ def main():
     a = ap.parse_args()
     plat = MacPlatform() if MAC else WindowsPlatform()
     r = Run(a, plat)
-    screen = plat.scale()
     # Aim for 2 device pixels per logical pixel, like the Linux captures. On
     # a 2x screen the window is 2x already; on a 1x screen Slint draws at 2x
     # itself (SLINT_SCALE_FACTOR), so the content is as sharp, and only the
-    # native title bar (which is not published) stays at 1x.
-    slint_scale = 1 if screen >= 2 else 2
+    # native title bar (which is not published) stays at 1x. That needs a
+    # screen 1400 pixels tall and more; where the runner has none, the
+    # window is captured at 1x (920x700) and the manifest says so.
+    display = plat.prepare_display(2 * HEIGHT + 80)
+    screen = plat.scale()
+    sw, sh = plat.screen_pts()
+    slint_scale = 1 if screen >= 2 or sh < 2 * HEIGHT + 80 else 2
     r.px_per_pt = screen * slint_scale
-    info = {"os": "macos" if MAC else "windows", "screen_scale": screen, "slint_scale": slint_scale}
+    info = {"os": "macos" if MAC else "windows", "display": display, "screen_scale": screen, "slint_scale": slint_scale}
     if MAC:
         info["ax_trusted"] = plat.trusted
     log(json.dumps(info))

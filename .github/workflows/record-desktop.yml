@@ -126,9 +126,6 @@ jobs:
           Get-Process tunlion-tray,tunlion-desktop,tunlion-popover -ErrorAction SilentlyContinue | Stop-Process -Force
           "APPBIN=$($pop.DirectoryName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           & "$($pop.DirectoryName)\tunlion.exe" --version
-          # A bigger desktop, so the 2x window fits where it can.
-          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force; 'resolution set' } catch { "resolution unchanged: $_" }
-          Get-CimInstance Win32_VideoController | Select-Object CurrentHorizontalResolution,CurrentVerticalResolution | Format-List
 
       - name: Install (macOS, from the dmg)
         if: steps.want.outputs.go && matrix.os == 'macos'
