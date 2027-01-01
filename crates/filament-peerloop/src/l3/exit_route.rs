@@ -224,6 +224,20 @@ pub fn parse_policy(rules: &str, table: &str) -> PolicyInstalled {
     p
 }
 
+/// The exit table's listing from `ip -4 route show table EXIT_TABLE`: its
+/// output, or empty where the table does not exist yet (iproute2 says so
+/// and fails: a table is created by its first route). Any other failure is
+/// an error. Pure.
+pub fn exit_table_listing(success: bool, stdout: &str, stderr: &str) -> Result<String, String> {
+    if success {
+        Ok(stdout.to_string())
+    } else if stderr.contains("FIB table does not exist") {
+        Ok(String::new())
+    } else {
+        Err(stderr.trim().to_string())
+    }
+}
+
 /// What [`install_plan`] puts in place for `routes`, in [`PolicyInstalled`]'s
 /// terms. Pure.
 pub fn policy_expected(routes: &ExitRoutes) -> PolicyInstalled {
@@ -1263,6 +1277,15 @@ mod tests {
             }
         }
         assert_eq!(steps, 3000 * 40);
+    }
+
+    /// A table that was never created reads as empty, not as a failure: a
+    /// device with no exit route yet must still be able to install one.
+    #[test]
+    fn a_missing_exit_table_is_empty() {
+        assert_eq!(exit_table_listing(false, "", "Error: ipv4: FIB table does not exist.\nDump terminated\n"), Ok(String::new()));
+        assert_eq!(exit_table_listing(true, "throw 10.0.0.0/8\n", ""), Ok("throw 10.0.0.0/8\n".to_string()));
+        assert!(exit_table_listing(false, "", "RTNETLINK answers: Operation not permitted").is_err());
     }
 
     #[test]
