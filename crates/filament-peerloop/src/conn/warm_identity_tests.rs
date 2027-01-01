@@ -9552,7 +9552,13 @@ async fn an_unreadable_store_cuts_nobody_as_revoked() {
     assert!(conn.is_peer_cut(&[7; 32]), "an unreadable store still refuses (fail closed)");
     conn.cut_link("sid-u", Some((&[7; 32], "b")));
     assert!(!conn.links.contains_key("sid-u"), "the link stayed routable");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The drop's last act is the transport's close (`close_dropped_link`,
+    // after its grace): once it has run, a refusal the cut was going to
+    // write has been written (a closer writes before it closes).
+    assert!(
+        closed_within(&t, DROP_CLOSE_GRACE + Duration::from_secs(1)).await,
+        "the refused link was never closed"
+    );
     let sent = t.sent.lock().unwrap().clone();
     assert!(
         sent.iter().all(|v| v["type"] != "link-revoked" && v["code"] != "cert-revoked"),
@@ -14118,14 +14124,16 @@ async fn the_prober_leaves_the_redial_of_a_retired_link_standing() {
 }
 
 /// Arm a direct attempt for `pid` and wait until its candidates are in, so
-/// the next transport-offer is raced at once.
-async fn armed_and_gathered(conn: &mut Conn, pid: &str, secret: &str) {
+/// the next transport-offer is raced at once. The gathering task reports and
+/// then wakes the loop with `Ev::BuildWake` on the main queue (`rx`); each
+/// wake is answered with a pump, as the daemon loop does.
+async fn armed_and_gathered(conn: &mut Conn, rx: &mut mpsc::UnboundedReceiver<Ev>, pid: &str, secret: &str) {
     conn.start_direct(pid, secret).await;
     assert!(conn.direct_pending.contains_key(pid), "no direct attempt was armed");
     tokio::time::timeout(Duration::from_secs(10), async {
         while conn.direct_gathering_for(pid) {
+            while !matches!(rx.recv().await.expect("the main queue closed"), Ev::BuildWake) {}
             conn.pump_builds();
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -14150,7 +14158,7 @@ fn engine_with_listener() -> (filament_transport::TransportContext, Arc<filament
 /// identical claim is the only one and its inbound dial is not refused.
 #[tokio::test]
 async fn a_retired_attempt_withdraws_its_listener_claim_while_its_race_runs() {
-    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+    let (mut conn, _far, mut rx) = test_conn_with_host(Arc::new(TestHost {
         devices: vec![("peer".into(), "pair-secret".into())],
         ..TestHost::default()
     }))
@@ -14160,7 +14168,7 @@ async fn a_retired_attempt_withdraws_its_listener_claim_while_its_race_runs() {
     conn.direct_ok = true;
     let pid = "sid-retired";
     conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-retired" }));
-    armed_and_gathered(&mut conn, pid, "pair-secret").await;
+    armed_and_gathered(&mut conn, &mut rx, pid, "pair-secret").await;
     // The peer's offer: the race starts and holds the claim (a silent
     // candidate keeps it running to its budget).
     conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
@@ -14176,7 +14184,7 @@ async fn a_retired_attempt_withdraws_its_listener_claim_while_its_race_runs() {
 /// racing); the next offer, once the uid is known, races.
 #[tokio::test]
 async fn an_offer_without_the_peers_uid_leaves_the_attempt_raceable() {
-    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+    let (mut conn, _far, mut rx) = test_conn_with_host(Arc::new(TestHost {
         devices: vec![("peer".into(), "pair-secret".into())],
         ..TestHost::default()
     }))
@@ -14184,7 +14192,7 @@ async fn an_offer_without_the_peers_uid_leaves_the_attempt_raceable() {
     conn.direct_ok = true;
     let pid = "sid-no-uid";
     conn.roster.insert(pid.into(), json!({ "id": pid }));
-    armed_and_gathered(&mut conn, pid, "pair-secret").await;
+    armed_and_gathered(&mut conn, &mut rx, pid, "pair-secret").await;
     conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
     let p = &conn.direct_pending[pid];
     assert!(!p.racing, "marked racing with no race");
@@ -14199,7 +14207,7 @@ async fn an_offer_without_the_peers_uid_leaves_the_attempt_raceable() {
 /// peer's new attempt.
 #[tokio::test]
 async fn a_newer_peer_offer_rekeys_the_running_races_claim() {
-    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+    let (mut conn, _far, mut rx) = test_conn_with_host(Arc::new(TestHost {
         devices: vec![("peer".into(), "pair-secret".into())],
         ..TestHost::default()
     }))
@@ -14209,7 +14217,7 @@ async fn a_newer_peer_offer_rekeys_the_running_races_claim() {
     conn.direct_ok = true;
     let pid = "sid-rekey";
     conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-rekey" }));
-    armed_and_gathered(&mut conn, pid, "pair-secret").await;
+    armed_and_gathered(&mut conn, &mut rx, pid, "pair-secret").await;
     let mine = conn.direct_pending[pid].offer_nonce.clone();
     assert_eq!(mine.len(), 32, "this attempt's offer carries a nonce");
     let offer = |n: &str| json!({ "type": "transport-offer", "v": 1, "addrs": ["127.0.0.1:9"], "nonce": n });

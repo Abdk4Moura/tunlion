@@ -98,20 +98,34 @@ fn revokes(d: &Path) -> Vec<String> {
     std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| l.starts_with("revoke ") || l.starts_with("grant ")).map(str::to_string).collect()
 }
 
+thread_local! {
+    static WORKERS: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Advance Slint's mock clock to the window's poll timer; between rounds,
+/// wait for the next worker to report its result (`pop::watch_workers`).
 fn until(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..600 {
+    loop {
+        for _ in 0..20 {
+            if f() {
+                return;
+            }
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        }
         if f() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        let next = WORKERS.with(|w| w.borrow().as_ref().expect("watch_workers first").recv_timeout(std::time::Duration::from_secs(30)));
+        next.unwrap_or_else(|_| panic!("timed out waiting for {what}: no worker finished in 30 s"));
     }
-    panic!("timed out waiting for {what}");
 }
 
 #[test]
 fn end_now_ends_a_code_pairing_and_the_row_goes() {
     i_slint_backend_testing::init_no_event_loop();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pop::watch_workers(tx);
+    WORKERS.with(|w| *w.borrow_mut() = Some(rx));
     let now = now();
     let dir = fake(now);
     let ui = pop::AppWindow::new().unwrap();
