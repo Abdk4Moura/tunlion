@@ -46,13 +46,21 @@ The macOS network helper's split, on Windows.
   account), refused (elevated inside the profile, no service), or missing.
   `kernel_rights`, `l3_blocker`, `ensure_net_admin_for_l3` and
   `KernelTun::open` all read it (`l3::tun::windows::source`).
-- `utun_helper::parse` and `utun_helper::validate` decide every request, for
-  both helpers. The Windows service builds the same `Host` facts from the
-  live address table (`GetUnicastIpAddressTable`), routing table
-  (`GetIpForwardTable2`), the DNS client's search suffixes and NRPT
+- `l3::tun::helper` is the one privileged-helper module both helpers use:
+  `parse` and `validate` decide every request, `install_allow_route` an
+  install-time allowlist entry, `protocol_note` and `refresh` what the
+  person is told about an out-of-date helper, `HELPER_NAME` what it is
+  called, and `install_disclosure` what the install prompt says it does.
+  `utun_helper` and `overlay_svc` hold only their platform's mechanics
+  (`privileged_helper_guard`). The Windows service builds the same `Host`
+  facts from the live address table (`GetUnicastIpAddressTable`), routing
+  table (`GetIpForwardTable2`), the DNS client's search suffixes and NRPT
   namespaces other than ours, and the public-DNS check of each label.
-- `utun_helper::install_allow_route` decides an install-time allowlist entry
-  for both.
+- `packaging/windows-payload.txt` is the one Windows payload manifest: the
+  files every package ships, the files the service copies, the Wintun
+  version and pins. `fetch-wintun.ps1`, `check-windows-payload.ps1` (CLI
+  zip, Inno), `check-wintun.sh` (desktop) and the service (compiled in)
+  read it; `wintun_pin_guard` refuses a pin anywhere else.
 - `overlay_svc::parse_options` / `service_args` / `parse_image_path` are the
   service's command line, written at install and read back for staleness.
 - `mesh::kernel_overlay_how(Windows)` is the one hint; it now names the
@@ -214,12 +222,15 @@ the user's overlay traffic.
 
 ### Tests
 
+- `privileged_helper_guard` and `wintun_pin_guard` (source guards above).
 - `overlay_svc::tests`: the source decision (every row), framing (every
   kind byte, the length bounds), account SIDs (well-known and malformed ones
   refused, no SDDL injection), the pipe's SDDL, options and the command
   line round trip, staleness notes, and a table of requests a same-account
   client may and may not make, plus 20 000 generated lines through the
-  parser and validator.
+  parser and validator; the manifest's pins and service files; the
+  session's own refusals (exit, route removal it did not add); overlap by
+  interface index.
 - `windows-native-overlay.yml` job `windows-overlay-service`: installs the
   service as Administrator for a standard local user created for the run,
   runs that user's daemon unelevated, and asserts `doctor` says KERNEL, the
@@ -246,7 +257,15 @@ box's own tunlion held `tunlion0`):
   while the test daemon was starting and win-test was then removed from the
   owner's mesh, so the doctor KERNEL row, the
   adapter addresses, `ping <device>` and teardown were not observed live.
-  The CI job proves them.
+  The CI job proves them: runs 53126005554 and 53127264864 (the code at
+  093d3e61d) on fresh windows-latest runners
+  passed every check (doctor `overlay KERNEL`; `ping wsvc-a` resolved to
+  `wsvc-a.b.<mesh>` and answered 3/3 from its overlay address; adapter and
+  rules gone after `down`; service and folder gone after uninstall). The
+  first CI runs found two more bugs, both fixed: the daemon identified the
+  server by opening its process, which a standard user may not do for a
+  SYSTEM service (it now reads the pipe's owner), and the offer bypassed the
+  held-sources install path.
 
 ### Not built
 
