@@ -844,8 +844,9 @@ mod tests {
         // signs what it always did, and a stripped or changed reason drops
         // the facts.
         let blocked = Facts { forwards: false, networks: vec![], cannot_forward: Some("userspace".into()) };
-        let b = Announce::from_json(&id.with_facts(id.announce(6, cb), cb, blocked.clone()).to_json()).unwrap();
+        let b = id.with_facts(id.announce(6, cb), cb, blocked.clone());
         assert_eq!(b.verify_facts(cb), blocked);
+        assert_eq!(Facts::from_json(&blocked.to_json()), blocked, "the reason survives the wire");
         let mut stripped = b.clone();
         stripped.facts.cannot_forward = None;
         assert_eq!(stripped.verify_facts(cb), Facts::default());
