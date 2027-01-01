@@ -184,6 +184,13 @@ pub fn bound_now(state: &BoundState, want: &Binding, l3_ready: bool) -> bool {
     l3_ready && state.bindings.get(&want.port) == Some(want)
 }
 
+/// Where this device serves its shared `port` locally: the target `expose`
+/// saved for it, else the port on this host. The front door forwards a
+/// service asked for by name here.
+pub fn local_target(port: u16) -> String {
+    load().into_iter().find(|b| b.port == port).map(|b| b.target).unwrap_or_else(|| format!("127.0.0.1:{port}"))
+}
+
 fn save(bindings: &[Binding]) -> Result<()> {
     let p = expose_path();
     // Atomic replace (SecretFile also creates the directory, owner-only) so a concurrent daemon read never sees a half-written file.
