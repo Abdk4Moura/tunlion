@@ -1090,6 +1090,18 @@ pub(crate) fn offered_touchid_key(
     touchid_key_offerable(&creds, self_dev, &public).then_some(public)
 }
 
+/// Does this device hold an owner key it can sign with now: its owner-device
+/// key file, a live credential held here ([`offered_owner_device_key`]), or
+/// this Mac's Touch ID key with its helper installed and pinned
+/// ([`offered_touchid_key`]). No Windows Hello signer exists yet, and a
+/// security key is held on no device. `owner list --json` gives it as
+/// `owner_key_here`: the app shows Fleet and join keys by it, and never
+/// decides it from the credentials itself.
+pub(crate) fn owner_key_here(config_dir: &Path, ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>) -> bool {
+    offered_owner_device_key(config_dir, ps, self_dev).is_some()
+        || offered_touchid_key(config_dir, ps, self_dev, &OwnerVerifier::tunlion()).is_some()
+}
+
 /// A credential the interactive prompt may sign with, in the order offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptedSigner {
@@ -3268,6 +3280,9 @@ pub(crate) async fn owner_cmd(
                     // here (join-key create --json): the app says before the
                     // click whether its Make a join key can.
                     "touchid_offered": offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &OwnerVerifier::tunlion()).is_some(),
+                    // An owner key this device signs with now: the app's
+                    // Fleet and join keys follow it.
+                    "owner_key_here": owner_key_here(&config_dir, &ps, self_dev.as_ref()),
                     "credentials": creds.iter().map(|c| json!({
                         "kind": cred_kind_name(c.kind),
                         "rank": c.rank,
