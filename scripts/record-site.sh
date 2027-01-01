@@ -9,13 +9,12 @@
 # throwaway tunlion daemon for the cross-network part.
 #
 # Parts (each is scripts/record-site/<part>.sh SHA OUTDIR, run where noted):
-#   term      build-1  terminal sessions on a throwaway local mesh:
-#                      tunlion doctor, the ssh 50-of-50 timing run
 #   net       dovm + runners  an isolated backend (build-1, published through a
-#                      throwaway quick tunnel), the owner device on dovm, and
-#                      workflow record-net.yml: cross-network reach (direct),
-#                      a CI runner joining with an expiring join key, and a
-#                      real exit node (curl before and after)
+#                      throwaway quick tunnel), the owner device on dovm (as
+#                      nobody), and workflow record-net.yml: cross-network
+#                      reach (direct), a CI runner joining with an expiring
+#                      join key, tunlion doctor, the ssh 50-of-50 timing run,
+#                      and a real exit node (curl before and after)
 #   desktop   build-1  the Linux desktop app window (Xvfb, window only)
 #   desktop-ci runners record-desktop.yml: the Windows and macOS desktop app
 #                      windows on fresh runners
@@ -85,7 +84,7 @@ declare -A RC
 run_b1() { # run_b1 PART
   want "$1" || return 0
   echo "== $1 (build-1)"
-  if b1 "RS_WORK=$RS_WORK bash $RS_WORK/scripts/$1.sh $SHA $B1OUT" ; then RC[$1]=ok; else RC[$1]="failed ($?)"; fi
+  if b1 "RS_WORK=$RS_WORK bash $RS_WORK/scripts/$1.sh $SHA $B1OUT" </dev/null; then RC[$1]=ok; else RC[$1]="failed ($?)"; fi
 }
 run_here() { # run_here PART
   want "$1" || return 0
@@ -93,13 +92,20 @@ run_here() { # run_here PART
   if bash "$SELF/record-site/$1.sh" "$SHA" "$B1OUT"; then RC[$1]=ok; else RC[$1]="failed ($?)"; fi
 }
 
-# Runners first (they take longest and need nothing from build-1's display).
-run_here desktop-ci
+# The Windows and macOS runners work on their own while the rest runs.
+DCI_PID=""
+if want desktop-ci; then
+  echo "== desktop-ci (runners, in the background; log /var/tmp/record-site-desktop-ci.log)"
+  bash "$SELF/record-site/desktop-ci.sh" "$SHA" "$B1OUT" > "/var/tmp/record-site-desktop-ci.log" 2>&1 &
+  DCI_PID=$!
+fi
 run_here net
-run_b1 term
 run_b1 desktop
 run_b1 android
 run_b1 browser
+if [ -n "$DCI_PID" ]; then
+  if wait "$DCI_PID"; then RC[desktop-ci]=ok; else RC[desktop-ci]="failed (see /var/tmp/record-site-desktop-ci.log)"; fi
+fi
 
 mkdir -p "$OUT"
 rsync -a --exclude '*.cast' --exclude '*.png' "$RS_B1:$B1OUT/publish/" "$OUT/"

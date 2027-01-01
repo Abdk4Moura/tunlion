@@ -1,0 +1,3 @@
+{"cols":96,"rows":14,"device":"vps","ps1":"vps $ ","title":"vps: tunlion join-keys","steps":[
+ {"type":"cmd","text":"tunlion join-keys","timeout":40,"after":2.5}
+]}

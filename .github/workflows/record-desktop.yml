@@ -1,0 +1,189 @@
+# The Windows and macOS desktop app windows for the marketing site, captured
+# on fresh runners with no person in the loop.
+#
+#   gh workflow run record-desktop.yml --ref ci/record-site -f sha=<commit> [-f os=windows|macos|both]
+#
+# Each job installs the commit's own desktop build (the desktop-weight.yml
+# artifact built from that commit), starts the commit's signaling backend on
+# localhost, makes a throwaway mesh with the app's bundled tunlion (laptop,
+# the owner; studio and nas, its devices; two rules), opens the app window
+# on laptop and captures it, light and dark (scripts/record-site/desktop-ci/).
+# Nothing reaches a real mesh: every device talks to this runner's backend,
+# and the whole mesh dies with the runner.
+#
+# The artifact record-desktop-<os>-<sha> holds the PNGs and shots.json.
+# scripts/record-site/desktop-ci.sh dispatches this, downloads the result
+# and turns it into the site's WebP files.
+name: record-desktop
+on:
+  # A workflow that exists only on a branch cannot be dispatched until
+  # GitHub has seen it run once: a push of this file registers it (its job
+  # is skipped on a push).
+  push:
+    branches: ['ci/record-site*']
+    paths: ['.github/workflows/record-desktop.yml']
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit whose desktop build is captured (full sha)
+        required: true
+      os:
+        description: windows, macos or both
+        required: false
+        default: both
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: record-desktop-${{ inputs.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: windows-latest
+            artifact: Windows
+          - os: macos
+            runner: macos-latest
+            artifact: macOS
+    name: record (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      SHA: ${{ inputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      # Everything the run makes lives here and dies with the runner.
+      RS: ${{ github.workspace }}/rs
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Skip this OS?
+        id: want
+        run: |
+          case "${{ inputs.os }}" in both|"${{ matrix.os }}") echo "go=1" >>"$GITHUB_OUTPUT";; *) echo "not asked for ${{ matrix.os }}";; esac
+
+      # The drivers come from this workflow's own ref; the backend from the
+      # commit being captured.
+      - uses: actions/checkout@v4
+        if: steps.want.outputs.go
+        with:
+          path: driver
+          sparse-checkout: scripts/record-site/desktop-ci
+      - uses: actions/checkout@v4
+        if: steps.want.outputs.go
+        with:
+          ref: ${{ inputs.sha }}
+          path: src
+          sparse-checkout: |
+            backend
+            cli/tests/lib
+
+      - uses: actions/setup-python@v5
+        if: steps.want.outputs.go
+        with:
+          python-version: '3.12'
+
+      - name: Python packages (the backend, and the capture tools)
+        if: steps.want.outputs.go
+        run: |
+          python -m pip install -q -r src/backend/requirements.txt pillow
+          if [ "${{ matrix.os }}" = windows ]; then
+            python -m pip install -q pywinauto
+          else
+            python -m pip install -q pyobjc-framework-Quartz pyobjc-framework-ApplicationServices pyobjc-framework-Cocoa
+          fi
+
+      - name: Download the commit's desktop build
+        if: steps.want.outputs.go
+        run: |
+          # The newest unexpired artifact built from this commit (as fetch.sh does).
+          name="tunlion-desktop-${{ matrix.artifact }}-$SHA"
+          run=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=100 \
+            --jq "[.artifacts[] | select(.expired|not) | select(.workflow_run.head_sha==\"$SHA\")] | sort_by(.created_at) | last | .workflow_run.id // empty")
+          [ -n "$run" ] || { echo "::error::no unexpired artifact $name (run desktop-weight.yml on the commit first)"; exit 1; }
+          echo "artifact $name from run $run"
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D "$RS/pkg"
+          find "$RS/pkg" -maxdepth 3
+
+      - name: Install (Windows, NSIS silent)
+        if: steps.want.outputs.go && matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "$env:RS/pkg" -Recurse -Filter '*-setup.exe' | Select-Object -First 1
+          # /S silent, /NOPATH leaves the PATH alone.
+          Start-Process -Wait -FilePath $exe.FullName -ArgumentList '/S','/NOPATH'
+          $pop = Get-ChildItem "$env:LOCALAPPDATA\tunlion","$env:ProgramFiles\tunlion" -Recurse -Filter 'tunlion-popover.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pop) { Write-Error 'tunlion-popover.exe not found after the install'; exit 1 }
+          # An installed app must not run its own tray against the real server.
+          Get-Process tunlion-tray,tunlion-desktop,tunlion-popover -ErrorAction SilentlyContinue | Stop-Process -Force
+          "APPBIN=$($pop.DirectoryName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          & "$($pop.DirectoryName)\tunlion.exe" --version
+
+      - name: Install (macOS, from the dmg)
+        if: steps.want.outputs.go && matrix.os == 'macos'
+        run: |
+          mkdir -p "$RS/Applications"
+          dmg=$(find "$RS/pkg" -name '*.dmg' | head -1)
+          if [ -n "$dmg" ]; then
+            mnt=$(hdiutil attach -nobrowse -readonly "$dmg" | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
+            cp -R "$mnt/tunlion.app" "$RS/Applications/"
+            hdiutil detach "$mnt" -quiet || true
+          else
+            # The zipped .app loses its exec bits; give them back.
+            cp -R "$(find "$RS/pkg" -name tunlion.app -maxdepth 3 | head -1)" "$RS/Applications/"
+            chmod +x "$RS"/Applications/tunlion.app/Contents/MacOS/* "$RS"/Applications/tunlion.app/Contents/Helpers/*/Contents/MacOS/* || true
+          fi
+          xattr -dr com.apple.quarantine "$RS/Applications/tunlion.app" 2>/dev/null || true
+          echo "APPBIN=$RS/Applications/tunlion.app/Contents/MacOS" >>"$GITHUB_ENV"
+          "$RS/Applications/tunlion.app/Contents/MacOS/tunlion" --version
+          system_profiler SPDisplaysDataType | sed -n '/Displays:/,$p'
+
+      - name: Throwaway mesh (backend, laptop, studio, nas, rules)
+        if: steps.want.outputs.go
+        run: |
+          cli="$APPBIN/tunlion"; [ "${{ matrix.os }}" = windows ] && cli="$APPBIN/tunlion.exe"
+          python driver/scripts/record-site/desktop-ci/mesh.py up --cli "$cli" --backend src/backend --work "$RS/mesh"
+          # The version the shots are of, for the manifest.
+          "$cli" --version > "$RS/version.txt"
+
+      - name: Drive and capture the window
+        if: steps.want.outputs.go
+        run: |
+          mkdir -p "$RS/out"
+          cp "$RS/version.txt" "$RS/out/"
+          python driver/scripts/record-site/desktop-ci/drive.py --bin "$APPBIN" --work "$RS/mesh" --out "$RS/out"
+
+      - name: Logs (on failure)
+        if: failure() && steps.want.outputs.go
+        run: |
+          tail -n 60 "$RS/mesh/backend.log" || true
+          for d in laptop studio nas; do echo "== $d"; tail -n 30 "$RS/mesh/$d/daemon.log" 2>/dev/null || true; done
+          cat "$RS"/out/window-*.log 2>/dev/null | tail -n 60 || true
+
+      - name: End the mesh
+        if: always() && steps.want.outputs.go
+        run: |
+          cli="$APPBIN/tunlion"; [ "${{ matrix.os }}" = windows ] && cli="$APPBIN/tunlion.exe"
+          python driver/scripts/record-site/desktop-ci/mesh.py down --cli "$cli" --work "$RS/mesh" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.want.outputs.go
+        with:
+          name: record-desktop-${{ matrix.os }}-${{ inputs.sha }}
+          # The shots, what they show, and the window logs. Never the mesh
+          # folder: it holds the throwaway recovery phrase and keys.
+          path: |
+            rs/out/*.png
+            rs/out/*.json
+            rs/out/*.txt
+            rs/out/*.log
+          if-no-files-found: warn
+          retention-days: 7
