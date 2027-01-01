@@ -1362,7 +1362,7 @@ async fn bring_up_to_known_in_span(
                 // do NOT replicate the ChannelReady proof here: that MAC is built
                 // from the WebRTC DTLS fingerprints, which a direct QUIC link does
                 // not have, and the acceptor's direct link (`peer: None`) has none
-                // to verify against. (design-l2-direct-ladder.md §NOTE: pre-trust
+                // to verify against. (docs/design/direct-transport.md, the L2 history §NOTE: pre-trust
                 // OR pair-proof, we confirmed pre-trust holds for the L2 acceptor.)
                 // INFO, tunnel established (with its route label). Silent for the
                 // bootstrap pre-flight (internal; the data link reports the route)

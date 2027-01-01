@@ -198,7 +198,7 @@ active: a swept or newly allocated directory turns the warm build back into a
 cold build. Never share one measurement target between active worktrees, and
 record the source commit and binary SHA256 before a run whose output will be
 cited. Merged and abandoned targets are sweepable. The live-target ceiling and
-sweep procedure are in [`../docs/feedback-loop.md`](../docs/feedback-loop.md).
+sweep procedure are in [`../docs/contributing/dev-loop.md`](../docs/contributing/dev-loop.md#fast-feedback-without-weak-evidence).
 
 **Do not quote timing, throughput, resource-use, binary-size, or other
 optimization-sensitive claims from the `measure` profile.** It uses
