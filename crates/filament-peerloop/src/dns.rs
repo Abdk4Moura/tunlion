@@ -477,6 +477,13 @@ impl Zone {
             .collect()
     }
 
+    /// The same names with no bare name withheld. Shadowing decides what the
+    /// host's own tools see; a name a peer sent to this device (a dial, the
+    /// front door's `Host`) means a device or service here.
+    pub fn without_shadows(&self) -> Zone {
+        Zone { shadowed: BTreeSet::new(), ..self.clone() }
+    }
+
     /// This device's own entry, when the zone holds it.
     pub fn own(&self) -> Option<&Entry> {
         self.own.as_ref()
