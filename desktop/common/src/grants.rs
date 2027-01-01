@@ -108,6 +108,19 @@ pub fn for_cap<'a>(all: &'a [Grant], key: &str, cap: &str) -> Option<&'a Grant> 
     of_device(all, key).into_iter().find(|g| g.verb == verb(cap))
 }
 
+/// What End now ends, in words, each once in this order: "files, folders,
+/// shell, services". The CLI never lists a route as a device's own access
+/// here (it is the owner's), so none is said ended.
+pub fn ended_words(grants: &[&Grant]) -> String {
+    let has = |v: &str| grants.iter().any(|g| g.verb == v);
+    [("files", "files"), ("folders", "folders"), ("shell", "shell"), ("connect", "services")]
+        .into_iter()
+        .filter(|(v, _)| has(v))
+        .map(|(_, w)| w)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The steps "Extend 1 hour" runs for these grants: for each the CLI can
 /// extend, a new grant to `device` (the name commands take) ending where the
 /// CLI said, then the old one revoked. Empty: nothing can be extended.
@@ -223,6 +236,13 @@ mod tests {
         assert_eq!(for_cap(&r, SAM, "shell"), None);
         assert_eq!(r[0].access.as_ref().map(|a| a.by_pairing), Some(true));
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
+    }
+
+    #[test]
+    fn end_now_says_what_it_ended() {
+        let r = rows();
+        assert_eq!(ended_words(&of_device(&r, SAM)), "files, folders");
+        assert_eq!(ended_words(&[]), "");
     }
 
     /// A shell as alice is granted again as alice, a connect to a service

@@ -134,7 +134,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     end.invoke_accessible_default_action();
     until("the toast", || ui.get_toast_action() == "Undo");
     assert_eq!(argv(&fake.dir), [format!("revoke {sam_grant} --json")], "one revoke, by name, for a double press");
-    assert_eq!(ui.get_toast().as_str(), "Ended sam's access to this Mac.");
+    assert_eq!(ui.get_toast().as_str(), "Ended sam's access to this Mac (files).", "it says what it ended");
     // The read after the revoke shows it everywhere at once: the sidebar row
     // and the page's line, never the old grant beside the toast.
     let sam_row = ui.get_side().iter().map(|i| i.device).find(|d| d.name == "sam").expect("sam in the sidebar");
