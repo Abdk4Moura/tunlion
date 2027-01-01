@@ -225,6 +225,16 @@ jobs:
           CC: ${{ runner.os != 'Windows' && 'sccache cc' || '' }}
           CXX: ${{ runner.os != 'Windows' && 'sccache c++' || '' }}
 
+      # The loop-stall gates run in their own job (loop-stall-gates) on this binary.
+      - name: Hand the test-hooks binary to the loop-stall job (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-test-hooks-linux
+          path: target/release/tunlion
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Codesign binary (macOS)
         if: runner.os == 'macOS'
         run: codesign --force --sign - target/release/tunlion
@@ -698,48 +708,6 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 6
 
-      # The loop keeps its heartbeat and answers its control socket while three
-      # siblings' WebRTC establishes are held for 12 s each (every direct race
-      # loses): one fallback per turn, never the whole expired batch drained in
-      # one turn. TUNLION_TEST_EXPIRED_DIRECT_BATCH=1 EXPECT=stall reproduces the
-      # old drain with the same script.
-      - name: Loop-stall latency gate (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash cli/tests/loop-stall-gates.sh
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-        timeout-minutes: 6
-
-      # A WebRTC candidate held after it was built while its peer is
-      # invalidated: a sid that left (peerleft, shutdown) gets no link; a
-      # device the owner removed or froze (forget, freeze) is refused as
-      # revoked at its hello and never linked again. The owner keeps answering.
-      - name: Held-build invalidation gate (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          rc=0
-          for action in peerleft shutdown forget freeze; do
-            echo "::group::ACTION=$action"
-            ACTION=$action bash cli/tests/loop-stall-hold-gates.sh || rc=1
-            echo "::endgroup::"
-          done
-          exit $rc
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-        timeout-minutes: 8
-
-      # `devices vouch` between two enrolled devices is refused by the one
-      # reach decision before it announces an introduction.
-      - name: Vouch reach gate (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash cli/tests/loop-stall-lifecycle-gates.sh
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-        timeout-minutes: 4
-
       # The launch line, end to end: `tunlion add --allow shell --expires ...`
       # on a host in a pty, the real web app in Chromium redeems the code and
       # runs a command in the shell; the time limit ends it; a port-only code
@@ -855,6 +823,68 @@ jobs:
   # Security gate: confirm capability_harness is ABSENT in release builds.
   # The test-hooks feature enables signaling-bypass paths; a release binary
   # that accidentally ships test-hooks is a security hole.
+  # The loop-stall gates, on the Linux smoke job's release + test-hooks
+  # binary (no second build), in their own job so the smoke job keeps its
+  # time margin:
+  #   loop-stall-gates.sh  the loop keeps its heartbeat and answers its
+  #     control socket while three siblings' WebRTC establishes are held 12 s
+  #     each: one fallback per turn, never the whole expired batch at once.
+  #   loop-stall-hold-gates.sh  a WebRTC candidate held after it was built
+  #     while its peer is invalidated: a sid that left (peerleft, shutdown)
+  #     gets no link; a device the owner removed or froze (forget, freeze) is
+  #     refused as revoked at its hello and never linked again.
+  #   loop-stall-lifecycle-gates.sh  `devices vouch` between two enrolled
+  #     devices is refused by the one reach decision before it announces an
+  #     introduction.
+  loop-stall-gates:
+    needs: capability-smoke
+    if: ${{ !github.event.pull_request.draft && !cancelled() && needs.capability-smoke.result != 'skipped' }}
+    name: loop-stall gates (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-test-hooks-linux
+          path: ${{ runner.temp }}/bin
+      - name: Make the binary runnable
+        run: chmod +x "$RUNNER_TEMP/bin/tunlion"
+      - name: Loop-stall latency gate
+        run: bash cli/tests/loop-stall-gates.sh
+        env:
+          TUNLION_BIN: ${{ runner.temp }}/bin/tunlion
+        timeout-minutes: 6
+      - name: Held-build invalidation gate
+        if: ${{ !cancelled() }}
+        run: |
+          rc=0
+          for action in peerleft shutdown forget freeze; do
+            echo "::group::ACTION=$action"
+            ACTION=$action bash cli/tests/loop-stall-hold-gates.sh || rc=1
+            echo "::endgroup::"
+          done
+          exit $rc
+        env:
+          TUNLION_BIN: ${{ runner.temp }}/bin/tunlion
+        timeout-minutes: 8
+      - name: Vouch reach gate
+        if: ${{ !cancelled() }}
+        run: bash cli/tests/loop-stall-lifecycle-gates.sh
+        env:
+          TUNLION_BIN: ${{ runner.temp }}/bin/tunlion
+        timeout-minutes: 4
+      - name: Upload failing gate work logs
+        if: failure()
+        uses: ./.github/actions/gate-work-logs
+        with:
+          name: gate-work-loop-stall-${{ github.run_attempt }}
+
   release-no-test-hooks:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
