@@ -2700,9 +2700,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     .iter()
                     .map(|g| Some((common::grants::regrant_args(g, &d.name, g.until?), g.verb.clone(), g.access.as_ref().and_then(|a| a.on.clone()))))
                     .collect();
-                ((d.name.clone(), d.key.clone(), d.shown()), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
+                let what = common::grants::ended_words(&mine);
+                ((d.name.clone(), d.key.clone(), d.shown(), what), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
             };
-            let ((name, key, shown), steps, caps) = plan;
+            let ((name, key, shown, what), steps, caps) = plan;
             if steps.is_empty() {
                 c.say(2, format!("Nothing {shown} holds here is its own to end; `tunlion grants` lists the rules."));
                 return;
@@ -2715,10 +2716,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     match &caps {
                         Some(caps) => {
                             c.st.borrow_mut().undo = Some(Undo { device: name.clone(), key: key.clone(), shown: shown.clone(), caps: caps.clone(), until: now + UNDO_SECS });
-                            c.toast(format!("Ended {shown}'s access to {here}."), "Undo", false);
+                            c.toast(format!("Ended {shown}'s access to {here} ({what})."), "Undo", false);
                             tick_undo(c);
                         }
-                        None => c.toast(format!("Ended {shown}'s access to {here}. No Undo: tunlion did not say when it was to end."), "", false),
+                        None => c.toast(format!("Ended {shown}'s access to {here} ({what}). No Undo: tunlion did not say when it was to end."), "", false),
                     }
                 }
                 common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
@@ -3878,7 +3879,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_page_y(-430.0);
         }
         "samend" => {
-            c.toast("Ended sam's access to this Mac.", "Undo", false);
+            c.toast("Ended sam's access to this Mac (files).", "Undo", false);
             ui.set_toast_count("10 s".into());
         }
         "closed" => c.toast("tunlion is still running in the menu bar. Quit from there.", "", false),
@@ -3895,7 +3896,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "joined" => c.toast("kim is in. kim can ask to send files to this Mac until 15:35.", "End now", true),
         "ended" => {
-            c.toast("Ended kim's access to this Mac.", "Undo", false);
+            c.toast("Ended kim's access to this Mac (files).", "Undo", false);
             ui.set_toast_count("10 s".into());
         }
         _ => {}

@@ -143,6 +143,7 @@ fn end_now_ends_a_code_pairing_and_the_row_goes() {
     // buttons go; nothing said names a key.
     end[0].invoke_accessible_default_action();
     until("the toast", || ui.get_toast().starts_with("Ended device-557a's access"));
+    assert!(ui.get_toast().ends_with("(files)."), "it says what it ended: {}", ui.get_toast());
     assert_eq!(revokes(&dir), [format!("revoke {GRANT} --json")]);
     assert_eq!(ui.get_grant_line(), -1, "End now stayed after the access ended");
     assert!(buttons(&ui, "End device-557a's access now").is_empty(), "the End now button is still drawn");

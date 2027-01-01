@@ -721,7 +721,7 @@ pub(crate) struct AccessHere {
     /// The device whose own access on this device the grant is.
     pub(crate) device: DeviceKey,
     /// What it lets that device do here (files, a shell, connect to a
-    /// service, a route through this device).
+    /// service here; never a route, which is the owner's).
     pub(crate) verb: GrantVerb,
     /// Made under a code pairing (an introduction), else a grant that rests on
     /// membership of the mesh.
@@ -740,10 +740,13 @@ pub(crate) struct AccessHere {
 }
 
 /// The one device a grant is to, when it is on this device or one of its
-/// services: that device's own grant here, whatever its verb.
+/// services: that device's own files, folders, shell or connect here. A route
+/// through this device is not: routes are the owner's, ended with `tunlion
+/// revoke` and owner proof, and this device cannot sign one back (Undo).
 fn own_grant_here(g: &Grant, me: &DeviceKey) -> Option<DeviceKey> {
-    match (&g.from, &g.target) {
-        (Grantee::Device(d), Target::Device(t) | Target::Service(t, _)) if t == me => Some(*d),
+    match (&g.from, &g.verb, &g.target) {
+        (_, GrantVerb::Route(_), _) => None,
+        (Grantee::Device(d), _, Target::Device(t) | Target::Service(t, _)) if t == me => Some(*d),
         _ => None,
     }
 }
@@ -772,7 +775,8 @@ fn regrant_on(g: &Grant, me: &DeviceKey) -> Option<String> {
 /// (`access_store::effective_grant_end`). Every grant that counts, to one
 /// device, on this device or one of its services, is that device's own:
 /// a code pairing's grants, a grant this device signed, one signed with owner
-/// proof, a connect to a service here, a route through here. A grant to a
+/// proof, a connect to a service here. A route through here is the owner's
+/// (owner proof ends it and only owner proof signs it again): None. A grant to a
 /// group, everyone or a mesh (how a join-key member is let in) is not one
 /// device's own, and ending it is not this device's call for one device:
 /// None. Pure over its inputs.
@@ -1695,6 +1699,8 @@ mod tests {
         let alice = tunlion_objects::Accounts::named(vec!["alice"]).unwrap();
         let alice_shell = by_me(Object::Grant(Grant { accounts: Some(alice), intro: None, from: Grantee::Device(member), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(me), until: Some(now + 600) }));
         let web = by_me(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(member), verb: GrantVerb::Connect, target: Target::Service(me, "web".into()), until: None }));
+        // An owner's route through this device for the member: not End now's.
+        let route = by_phrase(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(member), verb: GrantVerb::Route(tunlion_objects::Prefix::new("10.0.0.0".parse().unwrap(), 8).unwrap()), target: Target::Device(me), until: None }));
         // A temporary member, enrolled for 20 minutes: its grants end with
         // that, whatever they name.
         let temp_files = by_me(Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(temp), verb: GrantVerb::Use(Verb::Files), target: Target::Device(me), until: Some(now + 600) }));
@@ -1708,6 +1714,7 @@ mod tests {
             by_phrase(Object::Enrol { device: temp, until: Some(now + 1200), name: None }),
             alice_shell.clone(),
             web.clone(),
+            route.clone(),
             temp_files.clone(),
             temp_shell.clone(),
             everyone.clone(),
@@ -1743,6 +1750,8 @@ mod tests {
         assert_eq!(of(alice_shell.hash()).and_then(|a| a.on), Some(format!("alice@{here}")), "Extend and Undo keep the accounts");
         let svc = of(web.hash()).expect("a connect to a service here is the device's own grant, and End now ends it");
         assert_eq!((svc.on, svc.extends_to), (Some(format!("{here}/web")), None));
+        assert!(rows.iter().any(|r| r.name == route.hash() && r.counts()), "the route grant is held and counts");
+        assert_eq!(of(route.hash()), None, "a route is the owner's: End now leaves it, as Undo could not sign it back");
         assert_eq!(of(temp_files.hash()).and_then(|a| a.extends_to), Some(now + 1200), "Extend says the end the enrolment allows, not an hour");
         assert_eq!(of(temp_shell.hash()).and_then(|a| a.extends_to), None, "it already ends with the enrolment: nothing to extend");
         // What Extend signs for it, the engine holds to that same end.
