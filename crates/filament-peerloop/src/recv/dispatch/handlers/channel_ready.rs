@@ -131,7 +131,7 @@ impl RecvLoop<'_> {
                 crate::identity::resolve_peer_identity(l);
             }
             if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
-                if super::control_links::check_peer_cut(access_cache, &dk) {
+                if super::control_links::check_peer_cut(access_cache, &dk).refuses() {
                     conn.cut_link(&pid, None);
                     return Ok(());
                 }
@@ -400,7 +400,7 @@ impl RecvLoop<'_> {
                             seq: pending.seq,
                             own_device_key: fleet_bind::is_own_device(&pending.pubkey, host.overlay_pubkey().ok()),
                             key_refused: overlay_key_refused(&ports, host.as_ref(), &pending.pubkey),
-                            cut_in_store: super::control_links::check_peer_cut(access_cache, &pending.pubkey),
+                            cut_in_store: super::control_links::check_peer_cut(access_cache, &pending.pubkey).refuses(),
                             route_carries_datagrams: crate::recv::fleet::route_ok(&conn, &pid, pending.relay_datagrams),
                             // The same admission as the live announce
                             // (`announce_store_check`): a route is for an

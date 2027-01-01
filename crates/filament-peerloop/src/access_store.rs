@@ -4906,14 +4906,65 @@ pub enum CutSnapshot {
 }
 
 impl CutSnapshot {
-    pub fn is_cut(&self, peer: &DeviceKey) -> bool {
+    /// What this snapshot says of `peer` ([`PeerStanding`]). The one reading
+    /// of a snapshot: there is no yes-or-no "is it cut", because a store that
+    /// could not be read says neither.
+    pub fn standing(&self, peer: &DeviceKey) -> PeerStanding {
         match self {
-            CutSnapshot::Inactive => false,
-            CutSnapshot::FailClosed => true,
-            CutSnapshot::Active(set) => set.contains(peer),
+            CutSnapshot::Inactive => PeerStanding::Admitted,
+            CutSnapshot::FailClosed => PeerStanding::Unknown,
+            CutSnapshot::Active(set) if set.contains(peer) => PeerStanding::Cut,
+            CutSnapshot::Active(_) => PeerStanding::Admitted,
         }
     }
 }
+
+/// A peer's standing in the published cut snapshot, with its reason. It
+/// replaces a yes-or-no "is the peer cut", which read a store this device
+/// could not read (older state, damage, or busy) as a cut: the owner's Mac
+/// on 0.9.9 state told build-1 "device revoked", refused joiners as
+/// "frozen or removed", and dropped its links as revoked.
+///
+/// - `Cut`: the owner removed or froze the device. Only this is ever told
+///   to a peer as a revocation (`cert_revoked_frame`) or to a joiner as
+///   "frozen or removed".
+/// - `Unknown`: the store was not read just now. Fail closed: the peer is
+///   refused like a cut one (`refuses`), but in words of its own, never as
+///   revoked or removed, and nothing is recorded against its key.
+/// - `Admitted`: neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerStanding {
+    Admitted,
+    Cut,
+    Unknown,
+}
+
+impl PeerStanding {
+    /// Is the peer kept out (fail closed: `Cut` or `Unknown`)? For the
+    /// decision to refuse. What the refusal SAYS is never decided from this:
+    /// match on the standing for that.
+    pub fn refuses(self) -> bool {
+        !matches!(self, PeerStanding::Admitted)
+    }
+}
+
+/// The words a log line says of a standing.
+impl std::fmt::Display for PeerStanding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PeerStanding::Admitted => "admitted by the access store",
+            PeerStanding::Cut => "frozen or removed in access store",
+            PeerStanding::Unknown => "the access store was not read just now",
+        })
+    }
+}
+
+/// What a joiner or a peer refused because this device could not read its
+/// access store just now is told: no revocation, no remedy (a busy store
+/// needs none; state that is truly unreadable is refused with its remedy
+/// before the daemon starts, `state_refusal`).
+pub const STANDING_UNKNOWN: &str =
+    "this device could not read its access store just now, so it admits no device until it can";
 
 pub struct PersistentAccessStore {
     dir: PathBuf,
@@ -5034,7 +5085,7 @@ impl SharedAccessStore {
     /// member too)? Never touches the store or its file lock. Unknown is no.
     pub fn mesh_vouches_now(&self, peer: &DeviceKey) -> bool {
         matches!(self.cut_snapshot(), CutSnapshot::Active(_))
-            && !self.is_peer_cut(peer)
+            && self.peer_standing(peer) == PeerStanding::Admitted
             && self
                 .mesh_members
                 .read()
@@ -5117,12 +5168,13 @@ impl SharedAccessStore {
         }
     }
 
-    /// Lock-free read of the latest published cut set (never hits disk or waits on store locks).
-    pub fn is_peer_cut(&self, peer: &DeviceKey) -> bool {
+    /// Lock-free read of `peer`'s standing in the latest published cut
+    /// snapshot (never hits disk or waits on store locks).
+    pub fn peer_standing(&self, peer: &DeviceKey) -> PeerStanding {
         self.cut_state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_cut(peer)
+            .standing(peer)
     }
 
     /// Lock-free: does `objects` carry at least one object this store does
@@ -7738,6 +7790,66 @@ mod tests {
             let e = PersistentAccessStore::open(&dir.0).err().expect("an unread object does not load");
             assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{kind}: {e}");
         }
+    }
+
+    /// The cut verdict is a standing with its reason, never a yes-or-no
+    /// that reads an unreadable store as a cut: no `is_peer_cut` or
+    /// `CutSnapshot::is_cut` anywhere, no bool out of a snapshot, and the
+    /// revocation frame is built only where the standing is `Cut` (in
+    /// `Conn::cut_link`, after it returns for any other standing) or from a
+    /// cut the store itself computed (`retire_cut_devices` of newly cut
+    /// devices or of a key whose standing is `Cut`, and the sweep's
+    /// `cut_as_revoked`).
+    #[test]
+    fn no_caller_maps_an_unreadable_store_to_a_revocation() {
+        assert_eq!(CutSnapshot::FailClosed.standing(&[1; 32]), PeerStanding::Unknown);
+        assert_eq!(CutSnapshot::Inactive.standing(&[1; 32]), PeerStanding::Admitted);
+        assert_eq!(CutSnapshot::Active([[1u8; 32]].into_iter().collect()).standing(&[1; 32]), PeerStanding::Cut);
+        assert!(PeerStanding::Unknown.refuses() && PeerStanding::Cut.refuses() && !PeerStanding::Admitted.refuses());
+        let sources = tunlion_source_scan::workspace_sources(&["crates/filament-peerloop/src", "cli/src", "crates/tunlion-core/src"]);
+        let frame = ["cert_revoked", "_frame("].concat();
+        let old = ["is_peer", "_cut"].concat();
+        for (rel, text) in &sources {
+            if rel.contains("/tests/") || rel.ends_with("tests.rs") {
+                continue;
+            }
+            let code = tunlion_source_scan::production(text);
+            assert!(!code.contains(&old), "{rel}: a yes-or-no cut verdict is back; ask peer_standing");
+            let calls: Vec<usize> = code.match_indices(&frame).map(|(i, _)| i).filter(|i| !code[..*i].ends_with("fn ")).collect();
+            match rel.as_str() {
+                "crates/filament-peerloop/src/conn.rs" => {
+                    assert_eq!(calls.len(), 1, "{rel}");
+                    let body = tunlion_source_scan::body_of(&code, "pub fn cut_link(", "    }");
+                    let guard = body.find("if standing != PeerStanding::Cut {").expect("cut_link returns for any standing but Cut");
+                    assert!(guard < body.find(&frame).expect("cut_link builds the frame"), "cut_link builds the frame before its standing check");
+                }
+                "crates/filament-peerloop/src/recv/dispatch/phases/store_done.rs" => {
+                    assert_eq!(calls.len(), 2, "{rel}");
+                    let retire: Vec<&str> = code
+                        .match_indices("retire_cut_devices(\n")
+                        .filter(|(i, _)| !code[..*i].ends_with("fn "))
+                        .map(|(i, m)| &code[i + m.len()..])
+                        .collect();
+                    assert!(!retire.is_empty(), "{rel}: no retire_cut_devices call found");
+                    for call in retire {
+                        let arg = call.trim_start().lines().next().unwrap_or("");
+                        assert!(
+                            arg == "&newly_cut_devices," || arg == "&[cert.device_pub],",
+                            "{rel}: retire_cut_devices is handed keys no cut computed: {arg}"
+                        );
+                    }
+                    let one = code.find("&[cert.device_pub],").expect("the proven-hello retire");
+                    let before = &code[..one];
+                    let branch = before.rfind("} else if standing == crate::access_store::PeerStanding::Cut {").expect("the Cut branch");
+                    assert!(before.rfind("if standing == crate::access_store::PeerStanding::Unknown {").is_some_and(|u| u < branch));
+                }
+                "crates/filament-peerloop/src/access_store.rs" => assert!(calls.is_empty() || calls.iter().all(|i| code[..*i].contains("pub fn cut_notice"))),
+                _ => assert!(calls.is_empty(), "{rel}: builds a revocation frame outside the places that hold a real cut"),
+            }
+        }
+        let this = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        let snap = tunlion_source_scan::body_of(&this, "impl CutSnapshot {", "}");
+        assert!(!snap.contains("-> bool"), "CutSnapshot answers a bool again:\n{snap}");
     }
 
     /// State this build cannot read is refused by the one decision, in the
@@ -11925,8 +12037,8 @@ mod tests {
 
         let snap = cache.refresh_cut_snapshot(&dir.0, Some(&a_dev), 100);
         assert!(matches!(snap, CutSnapshot::Active(_)));
-        assert!(cache.is_peer_cut(&b_dev));
-        assert!(!cache.is_peer_cut(&a_dev));
+        assert_eq!(cache.peer_standing(&b_dev), PeerStanding::Cut);
+        assert_eq!(cache.peer_standing(&a_dev), PeerStanding::Admitted);
 
         // Failing closure invalidates the cached handle instead of retaining uncommitted edits.
         let mut stale_gen = sign_phrase(&phrase, Object::Enrol { device: [0x99u8; 32], until: None, name: None });

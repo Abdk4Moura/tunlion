@@ -536,7 +536,7 @@ impl RecvLoop<'_> {
                 peers.push((pid.clone(), dk));
                 // A presence uid that now carries a proved, uncut key is not
                 // the device that was turned away under it.
-                if !access_cache.is_peer_cut(&dk) {
+                if access_cache.peer_standing(&dk) == crate::access_store::PeerStanding::Admitted {
                     if let Some(uid) = l.uid.as_deref() {
                         mesh_backoff.remove(uid);
                     }
@@ -921,7 +921,7 @@ impl RecvLoop<'_> {
                 conn.direct_pending.contains_key(&pid),
                 conn.direct.buffered_offers.contains_key(&pid),
                 link_live,
-                conn.peer_is_cut(&pid),
+                conn.peer_standing_of(&pid).refuses(),
             ) {
                 OwedStep::Wait => {}
                 OwedStep::Drop => {

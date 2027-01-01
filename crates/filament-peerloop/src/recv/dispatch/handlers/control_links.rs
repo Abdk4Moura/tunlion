@@ -151,7 +151,7 @@ impl RecvLoop<'_> {
         let verified = None;
         cut_check_keys(self.conn.link(pid), verified)
             .into_iter()
-            .find(|k| self.reads.access_cache.is_peer_cut(k))
+            .find(|k| self.reads.access_cache.peer_standing(k).refuses())
     }
 
     /// The key access-object gossip with `pid` is scoped by
@@ -529,7 +529,7 @@ impl RecvLoop<'_> {
         pid: &str,
         peer_key: &[u8; 32],
     ) -> bool {
-        if !self.reads.access_cache.is_peer_cut(peer_key) {
+        if !self.reads.access_cache.peer_standing(peer_key).refuses() {
             return false;
         }
         self.conn.cut_link(pid, None);
@@ -815,11 +815,14 @@ impl RecvLoop<'_> {
     }
 }
 
+/// `peer_key`'s standing in the published cut snapshot. A caller refuses on
+/// `.refuses()` and leaves the words to `Conn::cut_link`, which tells a
+/// revocation only for `PeerStanding::Cut`.
 pub(in crate::recv::dispatch) fn check_peer_cut(
     access_cache: &crate::access_store::SharedAccessStore,
     peer_key: &[u8; 32],
-) -> bool {
-    access_cache.is_peer_cut(peer_key)
+) -> crate::access_store::PeerStanding {
+    access_cache.peer_standing(peer_key)
 }
 
 /// Whether a gossip message carries state this peer has not sent before: a

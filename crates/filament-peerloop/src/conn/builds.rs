@@ -874,9 +874,9 @@ impl Conn {
         caller: &'static std::panic::Location<'static>,
         replace: Replace,
     ) -> Result<()> {
-        if info["id"].as_str().is_some_and(|pid| self.peer_is_cut(pid)) {
+        if let Some(standing) = info["id"].as_str().map(|pid| self.peer_standing_of(pid)).filter(|s| s.refuses()) {
             self.log.debug(&format!(
-                "tunlion: not establishing a link to {}: frozen or removed in access store",
+                "tunlion: not establishing a link to {}: {standing}",
                 info["id"].as_str().unwrap_or_default()
             ));
             return Ok(());

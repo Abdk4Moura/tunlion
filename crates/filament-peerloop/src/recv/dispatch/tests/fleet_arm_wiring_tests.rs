@@ -70,21 +70,21 @@ fn every_fleet_redial_decision_consults_the_access_store_cut() {
         "the fleet presence decision ignores the cut state:\n{presence}"
     );
     assert!(
-        src.contains(concat!("conn.peer_is_cut_with(&pid, Some(&v))")),
+        src.contains(concat!("conn.peer_standing_with(&pid, Some(&v))")),
         "fleet presence does not ask the cut store before dialling"
     );
     assert!(
-        src.contains(concat!("let peer_is_cut = conn.peer_is_cut(&from);")),
+        src.contains(concat!("let standing = conn.peer_standing_of(&from);")),
         "transport-offer arming does not ask the cut store"
     );
     let direct = tunlion_source_scan::source!("../../../conn/direct.rs");
     assert!(
-        direct.contains(concat!("if self.peer_is_cut(pid) {")),
+        direct.contains(concat!("let standing = self.peer_standing_of(pid);")),
         "the direct dial gate does not ask the cut store"
     );
     let builds = tunlion_source_scan::source!("../../../conn/builds.rs");
     assert!(
-        builds.contains(concat!("self.peer_is_cut(pid)")),
+        builds.contains(concat!("self.peer_standing_of(pid)")),
         "the establish gate does not ask the cut store"
     );
 }

@@ -728,11 +728,10 @@ impl RecvLoop<'_> {
             }
         } else if ports.identity.is_fleet_channel(v["channel"].as_str().unwrap_or("")) {
             let pid = v["id"].as_str().unwrap_or_default().to_string();
-            if !fleet_presence_allowed(true, conn.peer_is_cut_with(&pid, Some(&v))) {
+            let standing = conn.peer_standing_with(&pid, Some(&v));
+            if !fleet_presence_allowed(true, standing.refuses()) {
                 conn.file_roster_entry(&v);
-                log.debug(&format!(
-                    "fleet presence for {pid} ignored: frozen or removed in access store"
-                ));
+                log.debug(&format!("fleet presence for {pid} ignored: {standing}"));
             } else {
                 // Fleet auto-mesh: a device is present on our fleet meeting
                 // point. We hold NO pair secret for it, so this is the
@@ -945,11 +944,10 @@ impl RecvLoop<'_> {
                 refuse_unrecognized_dial(&sio, &from, log.as_ref()).await;
                 return Ok(Step::NextPass);
             }
-            let peer_is_cut = conn.peer_is_cut(&from);
-            if peer_is_cut {
-                log.debug(&format!(
-                    "transport-offer from {from} ignored: frozen or removed in access store"
-                ));
+            let standing = conn.peer_standing_of(&from);
+            let peer_refused = standing.refuses();
+            if peer_refused {
+                log.debug(&format!("transport-offer from {from} ignored: {standing}"));
                 return Ok(Step::NextPass);
             }
             // Rig hook: hold a dialer's transport-offer for the stuck ladder
@@ -1132,7 +1130,7 @@ impl RecvLoop<'_> {
                             crate::recv::fleet::shaped_link(&conn, &from, &pairings),
                             fleet_pending.contains(&from),
                             same_device_fleet_link,
-                            peer_is_cut,
+                            peer_refused,
                             conn.my_id.as_str(),
                             from.as_str(),
                         );
@@ -1405,7 +1403,7 @@ impl RecvLoop<'_> {
                         crate::identity::resolve_peer_identity(l);
                     }
                     if let Some(dk) = conn.link(&from).and_then(|l| l.swept_key()) {
-                        if super::control_links::check_peer_cut(access_cache, &dk) {
+                        if super::control_links::check_peer_cut(access_cache, &dk).refuses() {
                             conn.cut_link(&from, None);
                             return Ok(Step::NextPass);
                         }

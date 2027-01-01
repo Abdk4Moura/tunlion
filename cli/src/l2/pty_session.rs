@@ -578,7 +578,12 @@ pub async fn spawn_pty_session(
                         scope.withdrawn(&crate::host_impl::CliHost)
                     });
                     let store_cut = idev.as_ref().is_some_and(|dk| {
-                        access_cut.as_ref().is_some_and(|store| store.is_peer_cut(dk))
+                        // Only a real cut ends the shell as revoked: a store
+                        // not read just now is no opinion, like an
+                        // unresolvable grant.
+                        access_cut.as_ref().is_some_and(|store| {
+                            store.peer_standing(dk) == filament_peerloop::access_store::PeerStanding::Cut
+                        })
                     });
                     // The engine's half: a cut in the access store, or a withdrawn grant.
                     let withdrawn = if store_cut {

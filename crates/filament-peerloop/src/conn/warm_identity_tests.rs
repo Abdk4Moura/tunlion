@@ -9549,7 +9549,8 @@ async fn an_unreadable_store_cuts_nobody_as_revoked() {
     conn.set_access_cache(cache);
     let t = refusal_t(false);
     conn.links.insert("sid-u".into(), direct_link("sid-u", "b", "user@b", t.clone()));
-    assert!(conn.is_peer_cut(&[7; 32]), "an unreadable store still refuses (fail closed)");
+    assert_eq!(conn.peer_standing(&[7; 32]), crate::access_store::PeerStanding::Unknown, "an unreadable store is no verdict");
+    assert!(conn.peer_standing(&[7; 32]).refuses(), "an unreadable store still refuses (fail closed)");
     conn.cut_link("sid-u", Some((&[7; 32], "b")));
     assert!(!conn.links.contains_key("sid-u"), "the link stayed routable");
     // The drop's last act is the transport's close (`close_dropped_link`,
@@ -9571,6 +9572,44 @@ async fn an_unreadable_store_cuts_nobody_as_revoked() {
     let src = tunlion_source_scan::source!("../conn.rs");
     let cut = src.split("pub fn cut_link(").nth(1).unwrap().split("\n    }\n").next().unwrap();
     assert!(!cut.contains("UNREADABLE_STATE") && !cut.contains("reset"), "cut_link names a remedy for a busy store");
+}
+
+/// The control: a device the owner cut IS told it was revoked, with its
+/// key recorded; the same call for a key the snapshot does not cut tells
+/// nothing. What the peer is told follows the standing, never the call.
+#[tokio::test]
+async fn only_a_cut_standing_is_told_as_revoked() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let cache = crate::access_store::SharedAccessStore::new();
+    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active([[7u8; 32]].into_iter().collect()));
+    conn.set_access_cache(cache);
+    assert_eq!(conn.peer_standing(&[7; 32]), crate::access_store::PeerStanding::Cut);
+    assert_eq!(conn.peer_standing(&[8; 32]), crate::access_store::PeerStanding::Admitted);
+    let cut = refusal_t(false);
+    conn.links.insert("sid-c".into(), direct_link("sid-c", "b", "user@b", cut.clone()));
+    conn.cut_link("sid-c", Some((&[7; 32], "b")));
+    let mut told = None;
+    for _ in 0..100 {
+        told = cut.sent.lock().unwrap().first().cloned();
+        if told.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let told = told.expect("a cut device was not told why");
+    assert_eq!(told["type"], "link-revoked", "{told}");
+    assert_eq!(told["code"], "cert-revoked", "{told}");
+    assert_eq!(conn.key_refusals.len(), 1, "the cut key was not recorded");
+    let other = refusal_t(false);
+    conn.links.insert("sid-a".into(), direct_link("sid-a", "c", "user@c", other.clone()));
+    conn.cut_link("sid-a", Some((&[8; 32], "c")));
+    assert!(!conn.links.contains_key("sid-a"));
+    assert!(closed_within(&other, DROP_CLOSE_GRACE + Duration::from_secs(1)).await);
+    assert!(
+        other.sent.lock().unwrap().iter().all(|v| v["type"] != "link-revoked"),
+        "a device the store does not cut was told it is revoked"
+    );
+    assert_eq!(conn.key_refusals.len(), 1, "a key the store does not cut was recorded as refused");
 }
 
 /// The cut link's reader ended (its stream's sender dropped) on a dead
@@ -10966,7 +11005,7 @@ async fn a_frozen_peer_is_not_redialled_after_its_link_ends() {
     conn.drop_link("sid-old", DropReason::Refused);
     let presence = json!({ "id": "sid-new", "name": "frozen", "uid": "uid-frozen", "channel": "fleet" });
     conn.roster.insert("sid-new".into(), presence.clone());
-    assert!(conn.peer_is_cut("sid-new"), "the same device's new sid is not known cut");
+    assert_eq!(conn.peer_standing_of("sid-new"), crate::access_store::PeerStanding::Cut, "the same device's new sid is not known cut");
     conn.start_direct_fleet("sid-new", "fleet-rv").await;
     assert!(
         !conn.direct_pending.contains_key("sid-new"),

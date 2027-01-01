@@ -104,7 +104,7 @@ fn a_cut_device_s_withheld_channel_ready_is_never_released() {
     assert!(!proven_hold_registered(&h, "pid-c"));
     assert!(!release_withheld_at_deadline(&h, &w, "pid-c"), "released at the deadline for a cut device");
     let store_done = tunlion_source_scan::source!("../phases/store_done.rs");
-    let cut = store_done.find("if access_cache.is_peer_cut(&cert.device_pub) {").expect("the cut branch");
+    let cut = store_done.find("} else if standing == crate::access_store::PeerStanding::Cut {").expect("the cut branch");
     let ends = &store_done[cut..cut + 400];
     assert!(
         ends.contains("drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid)"),
