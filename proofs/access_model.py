@@ -1516,6 +1516,10 @@ class Engine:
                 continue
             if not (gp.overlaps(p) if MUTANT == "route-prefix-overlap" else p.subnet_of(gp)):
                 continue
+            # an exit grant installs the exit alone (it carries nothing behind
+            # the router): a subnet inside it needs a grant naming it
+            if gp.prefixlen == 0 and p.prefixlen != 0:
+                continue
             best = max(best, self.live_route_rank(g, t, s))
         return best
 

@@ -1737,8 +1737,11 @@ impl<'a> Engine<'a> {
     /// and its filter refuses every routed packet while it lasts (`decide` on
     /// `Ask::Route`).
     pub fn route_prefix_rank(&self, t: &str, s: &str, prefix: Prefix) -> u8 {
+        // An exit grant carries the internet and nothing behind the router
+        // (`exit_excludes`), so it installs the exit alone: a subnet inside
+        // it needs a grant that names that subnet.
         self.live_route_grants_between(t, s)
-            .filter(|(_, p, _)| p.len <= prefix.len && p.contains(prefix.addr))
+            .filter(|(_, p, _)| p.len <= prefix.len && p.contains(prefix.addr) && (!p.is_exit() || prefix.is_exit()))
             .map(|(_, _, rank)| rank)
             .max()
             .unwrap_or(0)

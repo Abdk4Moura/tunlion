@@ -271,3 +271,14 @@ fn an_exit_grant_does_not_carry_private_ranges_or_the_routers_own_networks() {
     assert!(may(&lan, "192.168.1.5"), "a subnet grant that names it");
     assert!(!may(&lan, "192.168.2.5"), "only what it names");
 }
+
+/// An exit grant installs the exit alone: a subnet inside it needs a grant
+/// that names it, as the router carries nothing behind it under an exit.
+#[test]
+fn an_exit_grant_installs_the_exit_not_a_subnet_inside_it() {
+    let objs = with(&[route("0.0.0.0/0", cred("passkey"))]);
+    assert_eq!(rank(&objs, "0.0.0.0/0"), 2);
+    assert_eq!(rank(&objs, "192.168.1.0/24"), 0, "a LAN behind the router");
+    assert_eq!(rank(&objs, "8.8.8.0/24"), 0, "any subnet: the exit carries it already");
+    assert_eq!(rank(&with(&[route("0.0.0.0/0", cred("passkey")), route("192.168.1.0/24", cred("okmac"))]), "192.168.1.0/24"), 1);
+}
