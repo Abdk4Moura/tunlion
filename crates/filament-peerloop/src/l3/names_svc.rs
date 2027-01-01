@@ -552,14 +552,14 @@ impl NameService {
     /// rebuilds only when they changed.
     pub(crate) fn services_changed(self: &Arc<Self>) -> bool {
         let access = (self.access)();
-        let (_, now) = self.services(&access, now_secs());
-        let mut now = now;
-        now.sort();
-        let mut had: Vec<dns::Svc> = self.zone().services().to_vec();
-        had.sort();
+        let (_, mut now) = self.services(&access, now_secs());
+        let zone = self.zone();
         // The zone leaves out a service of a device it does not hold; compare
         // only what it could hold.
-        now.retain(|s| self.zone().holds_device(&s.device));
+        now.retain(|s| zone.holds_device(&s.device));
+        now.sort();
+        let mut had: Vec<dns::Svc> = zone.services().to_vec();
+        had.sort();
         now != had
     }
 
