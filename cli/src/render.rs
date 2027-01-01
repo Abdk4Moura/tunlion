@@ -366,6 +366,36 @@ mod wording {
         format!("network helper installed: {binary}, serving uid {owner} on {socket}")
     }
 
+    pub(super) fn overlay_service_installed(binary: &str, owner: &str, pipe: &str) -> String {
+        format!("overlay service installed: {binary} runs as SYSTEM, serving {owner} on {pipe}")
+    }
+
+    pub(super) fn overlay_service_not_installed(interactive: bool, install_cmd: &str) -> String {
+        format!(
+            "  {} overlay service not installed{}: the overlay stays userspace-only. To add it later: {install_cmd}",
+            crate::ui::paint(crate::ui::Tone::Dim, "·"),
+            if interactive { "" } else { " (non-interactive; pass --yes to ask for the administrator approval)" }
+        )
+    }
+
+    pub(super) fn overlay_service_offer_installed() -> String {
+        format!(
+            "  {} overlay service installed: the daemon gets a kernel overlay",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn overlay_service_offer_failed(err: &anyhow::Error, install_cmd: &str) -> String {
+        format!(
+            "  {} overlay service not installed: {err:#}. The overlay stays userspace-only. To retry: {install_cmd}",
+            crate::ui::paint(crate::ui::Tone::Warn, "!")
+        )
+    }
+
+    pub(super) fn overlay_service_removing(service: &str, dir: &str) -> String {
+        format!("  Removing the overlay service asks for an administrator's approval, then stops and deletes the {service} service and {dir}.")
+    }
+
     pub(super) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) -> String {
         format!("  could not remove the helper's DNS keys: {err:#}")
     }
@@ -939,6 +969,26 @@ pub(crate) fn temp_service_failed(reason_label: &str) {
 
 pub(crate) fn utun_helper_installed(binary: &str, owner: u32, socket: &str) {
     ui::say(&wording::utun_helper_installed(binary, owner, socket));
+}
+
+pub(crate) fn overlay_service_installed(binary: &str, owner: &str, pipe: &str) {
+    ui::say(&wording::overlay_service_installed(binary, owner, pipe));
+}
+
+pub(crate) fn overlay_service_not_installed(interactive: bool, install_cmd: &str) {
+    ui::say(&wording::overlay_service_not_installed(interactive, install_cmd));
+}
+
+pub(crate) fn overlay_service_offer_installed() {
+    ui::say(&wording::overlay_service_offer_installed());
+}
+
+pub(crate) fn overlay_service_offer_failed(err: &anyhow::Error, install_cmd: &str) {
+    ui::say(&wording::overlay_service_offer_failed(err, install_cmd));
+}
+
+pub(crate) fn overlay_service_removing(service: &str, dir: &str) {
+    ui::say(&wording::overlay_service_removing(service, dir));
 }
 
 pub(crate) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) {
