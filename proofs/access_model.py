@@ -226,12 +226,16 @@ Invariants:
               opened through that peer; our addresses only on ports the engine
               allows; never another overlay address; a routed address only under
               that peer's route grant, never the overlay range, our own addresses
-              or the unspecified address
+              or the unspecified address; an exit grant (a /0) never carries
+              a private range (RFC 1918, ULA, link-local) or the router's own
+              networks: only a subnet grant that names them does
   GRANTUNTIL  grant_until names an end exactly when decide allows by a grant or an
               exception, and the same allow holds up to that end (a time-bound
               credential handed out on it never outlives the allow)
   ROUTEPREFIX route_prefix_rank(p) above 0 only when decide allows a route to
-              every routable address in p, unless the router is locked down
+              every routable address in p (for an exit, every one it carries:
+              not the private ranges or the router's own networks), unless the
+              router is locked down
               (the asker cannot know that; the router's filter refuses each
               packet)
   SERVE       a router serves (route_prefixes_on) a prefix only while an
@@ -333,6 +337,17 @@ ROUTE_PREFIXES = ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0
                   "100.64.0.0/10")
 PREFIX_PROBES = ("192.168.1.5", "192.168.1.200", "192.168.7.7", "8.8.8.8", "1.1.1.1", "192.168.1.9",
                  "100.64.0.3", "127.0.0.1", "0.0.0.0")
+
+
+# What an exit grant never carries to (tunlion_access::net::private_prefixes):
+# RFC 1918, IPv6 unique-local and link-local. The router adds its own networks.
+PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "169.254.0.0/16", "fe80::/10")
+
+
+def exit_excludes(t, addr):
+    """An address an exit grant on router t does not carry: a private range
+    or a network t is on."""
+    return any(in_prefix(addr, n) for n in PRIVATE + LAN_NETS.get(t, ()))
 
 
 def own_addr(t, addr):
@@ -1173,7 +1188,10 @@ class Engine:
             return False
         if MUTANT != "route-own-and-overlay" and unroutable(t, arg):
             return False
-        return in_prefix(arg, gverb[len("route:"):])
+        prefix = gverb[len("route:"):]
+        if MUTANT != "exit-carries-private" and ipaddress.ip_network(prefix).prefixlen == 0 and exit_excludes(t, arg):
+            return False
+        return in_prefix(arg, prefix)
 
     def grant_end(self, g, t, s):
         """When grant g on t ends for subject s: its own end, capped by how
@@ -1990,7 +2008,10 @@ def check_route_prefix(e, t, s, prefix):
     # every routed packet while it lasts (LOCKDOWN), so nothing is owed here.
     if e.local.get(t, {}).get("lockdown"):
         return None
+    exit = ipaddress.ip_network(prefix).prefixlen == 0
     for a in PREFIX_PROBES:
+        if exit and exit_excludes(t, a):
+            continue
         if in_prefix(a, prefix) and not unroutable(t, a) and not e.decide(t, s, "route", a)[0]:
             return f"ROUTEPREFIX violated: {s} may install {prefix} via {t} but a route to {a} is refused"
     return None
@@ -2206,6 +2227,15 @@ def fixed_cases():
     e = Engine(objs + [("grant", ("dev", "dvps"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop")], local, 5)
     if e.decide("pop", "dvps", "route", "0.0.0.0")[0] or not e.decide("pop", "dvps", "route", "8.8.8.8")[0]:
         return "FILTER violated: a default route reaches the unspecified address, or nothing at all"
+    # an exit carries the internet, not a private range or the router's own
+    # networks: those only under a subnet grant that names them
+    for a in ("192.168.1.5", "10.9.9.9", "172.17.0.5", "fd00::1"):
+        if e.decide("pop", "dvps", "route", a)[0]:
+            return f"FILTER violated: an exit grant carries {a}, a private range or the router's own network"
+    e = Engine(objs + [("grant", ("dev", "dvps"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop"),
+                       ("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")], local, 5)
+    if not e.decide("pop", "dvps", "route", "192.168.1.5")[0]:
+        return "FILTER violated: a subnet grant that names the router's network does not carry it beside an exit"
     # a grant whose own end passed: refused for want of a grant, and the
     # refusal names when it ended; revoked, it names nothing
     lapsed = ("grant", ("dev", "dvps"), "folders", ("dev", "pop"), 3, "pop")
@@ -5374,6 +5404,7 @@ ENGINE_MUTANTS = [
     # case (repair-live) sees an ignored revoke first
     ("revoke-ignored", "REVOKE|INTRO", "a revoked grant still counts"),
     ("route-own-and-overlay", "FILTER", "a route grant covers an own, overlay or special address"),
+    ("exit-carries-private", "FILTER", "an exit grant carries a private range or the router's own network"),
     ("rank1-removes", "ESCALATE", "a rank-1 key removes a credential"),
     ("ephemeral-forever", "KEYJOIN", "an ephemeral enrolment outlives the device's departure"),
     ("self-left-ignored", "KEYJOIN", "a device that left keeps its key membership in its own view"),
