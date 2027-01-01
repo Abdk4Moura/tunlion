@@ -311,8 +311,9 @@ release build failed and nothing was published under it.
 - Builds say which versions they speak and read, and refuse by version.
   The direct link protocol is one number (now 5: `filament-direct/5`), the
   ALPN and the transport-offer's `"v"` are derived from it, and a device
-  whose offer states another version is refused in one sentence instead of
-  a silent failed handshake. The saved state carries its format (`format`
+  whose offer states another version is not dialed directly: it is refused
+  in one sentence that names the device and both versions, instead of a
+  silent failed handshake, and the two link over WebRTC instead. The saved state carries its format (`format`
   in the access store's local state); a build refuses state a newer one
   wrote, by version. `tunlion --version` ends with
   `tunlion-versions: state <oldest>-<newest> link <n>;`, and `tunlion
