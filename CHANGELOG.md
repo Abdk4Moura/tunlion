@@ -13,6 +13,12 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+### Fixes
+- Linux: on a host whose /etc/resolv.conf is not systemd-resolved's stub file,
+  the daemon no longer says bare device names resolve on this host. It says
+  the full names are registered and bare names are not searched here, as
+  `tunlion status` and `tunlion doctor` already did.
+
 ## [0.9.10] - 2027-01-01
 
 ### Set every device up again
@@ -206,10 +212,6 @@ release build failed and nothing was published under it.
   only.
 
 ### Fixes
-- Linux: on a host whose /etc/resolv.conf is not systemd-resolved's stub file,
-  the daemon no longer says bare device names resolve on this host. It says
-  the full names are registered and bare names are not searched here, as
-  `tunlion status` and `tunlion doctor` already did.
 - macOS: `tunlion up --install --system` no longer installs a root
   LaunchDaemon. That daemon ran as root with root's config directory, a
   different identity from your user service. It now refuses before asking for
