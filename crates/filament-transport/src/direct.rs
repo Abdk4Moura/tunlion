@@ -836,6 +836,7 @@ impl DirectTransport {
         }
         let lane_name = lane.name();
         if kind == KIND_CONTROL {
+            crate::control_limits::control_fits(payload.len())?;
             quic_mark("quic-send-start", lane_name, payload);
         }
         let budget = write_stall_budget(kind);

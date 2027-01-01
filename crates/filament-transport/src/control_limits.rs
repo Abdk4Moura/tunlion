@@ -34,6 +34,23 @@ pub fn raw_control_within_limits(raw: &[u8]) -> bool {
     true
 }
 
+/// Refuse a control message no peer would accept, before it is written: a
+/// receiver refuses one larger than `MAX_CONTROL_BYTES` unread (a direct
+/// link's reader ends the link on it). Every transport's control write asks
+/// this, so a sender learns it in its own words and the link lives; a direct
+/// link used to write it, the peer's reader ended the link
+/// (`control-metadata-too-large`), the link came back and the same message
+/// ended it again, every few seconds. A sender of a larger message splits it
+/// (`authkey_access::split_redeem_ack`, gossip's `chunk_objects`).
+pub fn control_fits(len: usize) -> anyhow::Result<()> {
+    if len > MAX_CONTROL_BYTES {
+        anyhow::bail!(
+            "control message of {len} bytes is larger than the {MAX_CONTROL_BYTES} bytes a peer accepts; split it"
+        );
+    }
+    Ok(())
+}
+
 pub fn decode_control(raw: &[u8]) -> Option<Value> {
     if !raw_control_within_limits(raw) { return None; }
     serde_json::from_slice(raw).ok()

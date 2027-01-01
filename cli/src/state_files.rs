@@ -123,13 +123,26 @@ pub(crate) fn check_file(path: &Path, shape: Shape) -> Result<()> {
     }
 }
 
-/// Check every state file in this config directory.
+/// Check every state file in this config directory, and that this build can
+/// read the access store there.
 pub(crate) fn check_all() -> Result<()> {
     let dir = crate::platform::Paths::config_dir();
     for (name, shape) in FILES {
         check_file(&dir.join(name), shape)?;
     }
-    Ok(())
+    readable_by_this_build(&dir)
+}
+
+/// Ok unless the state at `dir` is state this build cannot read (written by
+/// an older release, or damaged): then the one sentence that says so and
+/// names the fix (`access_store::state_refusal`), exit 9 like a device with
+/// no identity, since none can be read. No command runs on a half-read
+/// identity; `down`, `reset` and `update` are exempt (`state_check_exempt`).
+pub(crate) fn readable_by_this_build(dir: &Path) -> Result<()> {
+    match filament_peerloop::access_store::state_refusal(dir) {
+        None => Ok(()),
+        Some(line) => Err(exit_codes::err(exit_codes::ExitKind::NoIdentity, line)),
+    }
 }
 
 /// Copy the current `path` to its `.bak`, when it exists. Best effort: a
@@ -155,6 +168,36 @@ pub(crate) fn before_write(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// State this build cannot read is refused by the core's one decision,
+    /// in its one sentence: no copy of the words in the CLI, and every
+    /// command that checks state (and doctor's state problems) asks it.
+    #[test]
+    fn unreadable_state_is_the_cores_decision_and_sentence() {
+        let dir = std::env::temp_dir().join(format!("tunlion-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(readable_by_this_build(&dir).is_ok(), "a device not set up is not refused");
+        let _ = std::fs::remove_dir_all(&dir);
+        let words = ["written by an older", " release or is damaged"].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    assert!(!text.contains(&words), "{} copies the unreadable-state sentence", p.display());
+                }
+            }
+        }
+        let this = include_str!("state_files.rs");
+        let check_all = this.split("pub(crate) fn check_all").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(check_all.contains("readable_by_this_build(&dir)"), "check_all skips the state decision");
+        let doctor = include_str!("doctor.rs");
+        assert!(doctor.contains("state_files::readable_by_this_build(dir)"), "doctor skips the state decision");
+    }
 
     #[test]
     fn garbage_is_a_problem_and_valid_or_empty_is_not() {

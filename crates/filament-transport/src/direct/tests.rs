@@ -224,6 +224,39 @@ async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
 /// lane still holds. (Slow-link gate, 1 Mbit/s: exec opens and their acks
 /// waited behind 2 MB of exec output on the one stream the link shared, and
 /// every warm exec placed during the output failed.)
+/// A control larger than any peer accepts is refused by the sender, in its
+/// own words, and the link lives: the peer's reader ends a link on one
+/// (`control-metadata-too-large`), the link came back and the same message
+/// ended it again, every few seconds (the owner's Mac and dovm, 2027-01-01).
+#[tokio::test]
+async fn a_control_no_peer_accepts_is_refused_before_it_is_written() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, mut recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, None);
+        let big = "x".repeat(crate::control_limits::MAX_CONTROL_BYTES);
+        for msg in [
+            serde_json::json!({"type": "exec-open", "pad": big}),
+            serde_json::json!({"type": crate::lane::DECIDING_GOSSIP_TYPE, "pad": big}),
+            serde_json::json!({"type": "obj-gossip-objs", "pad": big}),
+        ] {
+            let e = ours.send_control(&msg).await.expect_err("an oversized control was written");
+            assert!(e.to_string().contains("larger than"), "{e}");
+            let e = ours.send_control_wait(&msg).await.expect_err("an oversized control was written");
+            assert!(e.to_string().contains("larger than"), "{e}");
+        }
+        assert!(!ours.is_dead(), "refusing a message ended the link");
+        ours.send_control(&serde_json::json!({"type": "exec-open"})).await.expect("a control that fits");
+        let mut hdr = [0u8; 5];
+        recv_a.read_exact(&mut hdr).await.expect("the fitting control arrives");
+        assert_eq!(hdr[0], KIND_CONTROL);
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        assert!(len < 64, "the refused message reached the wire first ({len} bytes)");
+    })
+    .await
+    .expect("the test did not finish");
+}
+
 #[tokio::test]
 async fn a_control_frame_is_not_queued_behind_data() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {

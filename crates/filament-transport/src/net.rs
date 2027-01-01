@@ -131,10 +131,11 @@ pub fn ack_stall_is_dead(no_ack: std::time::Duration, silence_ms: Option<u64>) -
 /// never arrived. Waited out, only the transfer's minute-long bounds ended it.
 ///
 /// Four keepalive periods, past `DC_WRITE_STALL`: the peer's own write-stall
-/// latch fires first. Not applied to an idle link: a channel under heavy loss
-/// can go this long between deliveries (SCTP's retransmit backoff) and still
-/// recover, so only a caller that is waiting on the peer acts on it
-/// (`Transport::keepalive_silence_ms`, `Transport::sever`).
+/// latch fires first. The transport never latches itself dead on it: a caller
+/// waiting on the peer acts on it (`Transport::keepalive_silence_ms`,
+/// `Transport::sever`), and the daemon's link verdict reads it to stop calling
+/// a link Up whose heartbeat lane answers while this channel, the one sessions
+/// ride, carries nothing (`session_channel_silent`).
 pub const DC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(20);
 /// The keepalive period (see the keepalive task in `wire_data_channel`).
 const DC_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -144,6 +145,18 @@ const DC_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 /// silence says nothing) is never silent. Pure.
 pub fn peer_silent(keepalive_silence_ms: Option<u64>) -> bool {
     keepalive_silence_ms.is_some_and(|ms| ms >= DC_PEER_SILENT.as_millis() as u64)
+}
+
+/// Whether a message read off a data channel counts as hearing the peer
+/// (`Transport::heard_ms`). Not once its peer connection is marked closed:
+/// from then on the reader hands nothing it reads to the daemon (controls and
+/// frames are dropped), so the peer is heard by nobody, and a channel that
+/// went on reading "heard" kept its link's session channel looking live while
+/// every shell and exec on it waited for answers that were dropped. Silence
+/// is what the liveness verdict reads (`session_channel_silent` in the
+/// daemon's link registry).
+fn heard_counts(closed: &std::sync::atomic::AtomicBool) -> bool {
+    !closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a decoded control is the peer's periodic keepalive. Pure.
@@ -1047,20 +1060,7 @@ impl WriteGate {
     }
 }
 
-/// Refuse a control message no peer would accept, before it is sealed: a
-/// receiver drops one larger than `MAX_CONTROL_BYTES` unread. Smaller ones are
-/// sent; the data channel itself refuses one above the size the peer
-/// advertised, with its own error. A sender of a larger reply splits it
-/// (`authkey_access::split_redeem_ack`).
-fn control_fits(len: usize) -> Result<()> {
-    if len > crate::control_limits::MAX_CONTROL_BYTES {
-        bail!(
-            "control message of {len} bytes is larger than the {} bytes a peer accepts; split it",
-            crate::control_limits::MAX_CONTROL_BYTES
-        );
-    }
-    Ok(())
-}
+use crate::control_limits::control_fits;
 
 /// Write one already sealed message to the channel.
 async fn write_raw(raw: &RawDataChannel, message: Bytes) -> Result<()> {
@@ -3523,7 +3523,7 @@ async fn open_keyed(
                 async move {
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
-                        if matches!(read, Ok((n, _)) if n > 0) {
+                        if matches!(read, Ok((n, _)) if n > 0) && heard_counts(&closed) {
                             // Anything the peer sent, its keepalive included,
                             // proves it is there (Transport::heard_ms).
                             last_heard.store(now_ms(), std::sync::atomic::Ordering::Relaxed);

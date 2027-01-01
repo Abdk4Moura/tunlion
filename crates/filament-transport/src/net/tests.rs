@@ -367,6 +367,23 @@ fn a_slow_association_with_a_live_peer_is_not_dead() {
     assert!(DC_ACK_CEILING > DC_WRITE_STALL && DC_ACK_CEILING > DC_PEER_SILENT);
 }
 
+/// A channel whose peer connection was marked closed drops every control and
+/// frame it reads, so what it reads is not the peer being heard: its silence
+/// grows and the link verdict gives the link up, instead of reading "heard"
+/// while every answer a session waits for is dropped.
+#[test]
+fn a_closed_peer_connection_hears_nothing() {
+    let closed = std::sync::atomic::AtomicBool::new(false);
+    assert!(heard_counts(&closed));
+    closed.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!heard_counts(&closed));
+    // The reader stamps `last_heard` only through this one question.
+    let src = include_str!("../net.rs");
+    let stamps = src.matches("last_heard.store(").count();
+    let gated = src.matches("if n > 0) && heard_counts(&closed)").count();
+    assert_eq!((stamps, gated), (1, 1), "a second place stamps the peer heard");
+}
+
 #[test]
 fn a_silent_keepalive_peer_is_half_open() {
     let bound = DC_PEER_SILENT.as_millis() as u64;
