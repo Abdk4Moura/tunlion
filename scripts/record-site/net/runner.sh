@@ -68,9 +68,11 @@ fi
 # The runner's own sshd, with the owner device's key, for the ssh timing run
 # the owner device records from the other side.
 if ! command -v sshd >/dev/null; then apt-get install -y -qq openssh-server >/dev/null; fi
-install -d -m 700 -o runner -g runner /home/runner/.ssh
-echo "$RS_SSH_PUB" >> /home/runner/.ssh/authorized_keys
-chown runner:runner /home/runner/.ssh/authorized_keys; chmod 600 /home/runner/.ssh/authorized_keys
+# The daemon runs as root, so the device lends root (tunlion ssh's default
+# account here): the key is authorized for root.
+install -d -m 700 /root/.ssh
+echo "$RS_SSH_PUB" >> /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
 systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || /usr/sbin/sshd
 export CI_JOIN_KEY
 
@@ -83,7 +85,9 @@ rec doctor
 rec doctor-vps
 # The owner grants this runner the exit route on exit-box (dovm does it once
 # exit-box is online); the recording starts when the grant has arrived.
-wait_until 900 "exit-box allowed as an exit node" bash -c "tunlion status --json 2>/dev/null | grep -q exit-box" || true
+allowed() { [ -n "$(jq_status "' '.join(((d.get('l3') or {}).get('exits') or {}).get('allowed') or [])")" ]; }
+wait_until 900 "an exit node allowed" allowed || true
+log "exits: $(jq_status "json.dumps(((d.get('l3') or {}).get('exits')))")"
 sleep 2
 rec exit
 tunlion set exit-node none >/dev/null 2>&1 || true

@@ -25,7 +25,7 @@
   "what":"The owner's list of join keys: uses, expiry and the device each one joined.","page":"use-cases/servers-and-ci.html; docs/add-a-device.html","device":"vps (VPS, owner device)",
   "command":"tunlion join-keys","notes":"","max_gap":2.0},
  {"cast":"CASTS/vps-ssh-timing.cast","name":"net-ssh-timing","title":"vps: 50 ssh connections to ci-runner, another network",
-  "what":"The ssh timing run for the Measured strip: 50 fresh ssh connections over tunlion across two networks, each a dot, then the count and p50/p90/max.","page":"index.html (Measured, not claimed); docs/shell-and-ssh.html","device":"vps (VPS) to ci-runner (GitHub Actions runner's own sshd)",
-  "command":"./ssh-timing runner@ci-runner 50 (scripts/record-site/net/ssh-timing: a loop of `tunlion ssh DEVICE true`, timed)",
+  "what":"The ssh timing run for the Measured strip: 50 fresh ssh connections over tunlion across two networks, each a dot, then the count and p50/p90/max.","page":"index.html (Measured, not claimed); docs/shell-and-ssh.html","device":"vps (VPS) to ci-runner (the runner's own sshd, root's authorized key)",
+  "command":"./ssh-timing ci-runner 50 (scripts/record-site/net/ssh-timing: a loop of `tunlion ssh DEVICE true`, timed)",
   "notes":"Played at recorded speed except idle gaps.","max_gap":1.0}
 ]

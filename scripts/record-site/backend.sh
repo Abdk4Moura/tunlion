@@ -34,7 +34,12 @@ WORK=$DIR
 export WORK
 # shellcheck source=/dev/null
 source "$SRC/cli/tests/lib/backend.sh"
-backend_start "$SRC/backend" "$TUNLION_TEST_VENV" "$DIR/backend.log" PORT="$PORT" FIL_ASYNC_MODE=eventlet \
+# A copy of the backend, pinned to loopback (app.py binds 0.0.0.0); only the
+# quick tunnel, when asked for, publishes it.
+rm -rf "$DIR/backend-src"; cp -a "$SRC/backend" "$DIR/backend-src"; rm -rf "$DIR/backend-src/__pycache__"
+sed -i 's/host="0.0.0.0"/host="127.0.0.1"/' "$DIR/backend-src/app.py"
+grep -q 'host="127.0.0.1"' "$DIR/backend-src/app.py" || { echo "could not pin the backend to 127.0.0.1"; exit 1; }
+backend_start "$DIR/backend-src" "$TUNLION_TEST_VENV" "$DIR/backend.log" PORT="$PORT" FIL_ASYNC_MODE=eventlet \
   FIL_SELF_MONKEYPATCH=1 FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25
 echo "$BACKEND_PID" > "$DIR/backend.pid"
 for _ in $(seq 60); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
