@@ -182,23 +182,13 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         let words = ["written by an older", " release or is damaged"].concat();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut stack = vec![src];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&p).unwrap();
-                    assert!(!text.contains(&words), "{} copies the unreadable-state sentence", p.display());
-                }
-            }
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            assert!(!text.contains(&words), "{rel} copies the unreadable-state sentence");
         }
-        let this = include_str!("state_files.rs");
+        let this = tunlion_source_scan::source!("state_files.rs");
         let check_all = this.split("pub(crate) fn check_all").nth(1).unwrap().split("\n}").next().unwrap();
         assert!(check_all.contains("readable_by_this_build(&dir, depth)"), "check_all skips the state decision");
-        let doctor = include_str!("doctor.rs");
+        let doctor = tunlion_source_scan::source!("doctor.rs");
         assert!(doctor.contains("state_files::readable_by_this_build(dir, filament_peerloop::access_store::StateCheck::Verified)"), "doctor skips the state decision");
     }
 

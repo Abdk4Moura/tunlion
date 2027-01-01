@@ -414,35 +414,18 @@ mod tests {
             assert!(!u.why().contains("chip") && !u.why().contains("hardware"), "{u:?}: {}", u.why());
         }
         // One decision: only `readiness` asks for the installed helper.
-        let src = |f: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();
         let needle = ["installed", "_helper()"].concat();
-        for entry in walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
-            let rel = entry.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().to_string_lossy().to_string();
-            let text = src(&rel);
-            let text = text.split("#[cfg(test)]").next().unwrap_or("");
-            let n = text.matches(&needle).count();
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            let n = tunlion_source_scan::production(&text).matches(&needle).count();
             let allowed = match rel.as_str() {
-                "src/touchid.rs" => 1,
-                "src/platform/touchid.rs" => 2,
+                "cli/src/touchid.rs" => 1,
+                "cli/src/platform/touchid.rs" => 2,
                 _ => 0,
             };
             assert!(n <= allowed, "{rel} asks for the Touch ID helper itself; read touchid::readiness");
         }
-        let owner = src("src/owner_proof.rs");
+        let owner = tunlion_source_scan::source!("owner_proof.rs");
         assert!(!owner.contains(&["no Touch ID", " chip"].concat()), "a line claims the chip is missing");
-    }
-
-    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut out = Vec::new();
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                out.extend(walk(&p));
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                out.push(p);
-            }
-        }
-        out
     }
 
     /// Run by the macOS helper workflow: this test binary was built with the

@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(id_exit(&dir.join("missing")).await, None);
         assert!(update_refused(id_exit(&reads).await, id_exit(&cannot).await));
         let _ = std::fs::remove_dir_all(&dir);
-        let src = include_str!("update_cmd.rs");
+        let src = tunlion_source_scan::source!("update_cmd.rs");
         let body = src.split("pub(crate) async fn update_cmd(").nth(1).unwrap();
         let asked = body.find("new_build_refuses_state(").expect("update asks the new build");
         let swapped = body.find("std::fs::rename(&staging, &me)").expect("the swap");
