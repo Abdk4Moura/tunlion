@@ -270,6 +270,15 @@ export function scopeLines(spec) {
 /// Seconds left before the time limit, or null for until-ended. Pure.
 export const secondsLeft = (lifetime, now) => (lifetime === 'UntilEnded' ? null : Math.max(0, lifetime.ExpiresAt - now))
 
+/// The card's time line, from the signed lifetime and nothing else: "for
+/// 30 min more (ends at 16:10)", or "until they end it". `clock(at)` words a
+/// Unix time as the local clock. The one place the browser decides what end
+/// to show. Pure.
+export function untilLine(lifetime, now, clock = (at) => new Date(at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) {
+  const left = secondsLeft(lifetime || 'UntilEnded', now)
+  return left == null ? 'until they end it' : `for ${durationLabel(left)} more (ends at ${clock(lifetime.ExpiresAt)})`
+}
+
 /// "9 min", "1 h 5 min", "40 s". Pure.
 export function durationLabel(secs) {
   if (secs < 60) return `${secs} s`

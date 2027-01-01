@@ -20,7 +20,7 @@ import { randomDeviceName } from '../lib/identity.js'
 import { mintNameplate } from '../lib/words.js'
 import { deviceRowKey, devicesDedupe } from '../lib/devices.js'
 import { oneRowPerDevice } from '../net/app/peerRows.js'
-import { secondsLeft, durationLabel } from '../net/app/temporaryAccess.js'
+import { untilLine } from '../net/app/temporaryAccess.js'
 import { codeFeedback } from './codeFeedback.js'
 import { landingFromStorage, TEMPORARY_KEY } from './landing.js'
 import { telemetryEnabled, setTelemetryEnabled } from '../lib/tel.js'
@@ -76,11 +76,7 @@ function TemporaryAccessCard({ access, peer, onAccept, onDecline, onEnd, onOpenS
     const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
     return () => clearInterval(t)
   }, [access.phase])
-  const left = secondsLeft(access.lifetime || 'UntilEnded', now)
-  const endsAt = access.lifetime && access.lifetime !== 'UntilEnded'
-    ? new Date(access.lifetime.ExpiresAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : null
-  const until = left == null ? 'until they end it' : `for ${durationLabel(left)} more (ends at ${endsAt})`
+  const until = untilLine(access.lifetime, now)
   // The name the other device gave itself: not proven, so shown as such.
   const who = access.name ? `"${access.name}"` : 'the other device'
   const box = { display: 'grid', gap: 10, padding: '14px 16px', borderRadius: 10, border: '1.5px solid ' + T.ink, background: T.soft }

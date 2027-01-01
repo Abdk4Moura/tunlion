@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import {
   sha256, hex, unhex, bindingFrom, bindingJson, temporaryCaps, confirmCanon, sessionValue,
   possessionMessage, canonicalSnapshot, reviewBytes, acceptanceBytes, offerProblem, TemporaryGuest, terminalMustClose, scopeLines, specNarrows,
+  untilLine,
 } from '../temporaryAccess.js'
 import { PakeCeremony, PAKE_VERSION } from '../pakePairing.js'
 
@@ -310,6 +311,23 @@ const hostConfirm = { type: 'pake-confirm', v: PAKE_VERSION, mac: btoa('mac'), m
   const other = await activeGuest()
   await other.g.onControl(await signRev({ ...narrowed, name: 'someone-else' }))
   eq(other.g.view().reason, 'the changed offer is not for this agreement', 'a revision for another agreement ends it')
+}
+
+
+// The card's time line is the signed end, nothing added: an offer made with
+// `--expires 30m` at t reads "for 30 min more", ending at exactly t + 1800.
+{
+  const t = 1_800_000_000
+  const clocks = []
+  const clock = (at) => { clocks.push(at); return 'HH:MM' }
+  eq(untilLine({ ExpiresAt: t + 1800 }, t, clock), 'for 30 min more (ends at HH:MM)', 'the offered 30 minutes, not more')
+  eq(clocks, [t + 1800], 'the end shown is the signed end')
+  eq(untilLine({ ExpiresAt: t + 1800 }, t + 600, clock), 'for 20 min more (ends at HH:MM)', 'counts down to the same end')
+  eq(clocks.at(-1), t + 1800, 'the end does not move as time passes')
+  eq(untilLine('UntilEnded', t, clock), 'until they end it', 'no end')
+  // The card decides nothing itself: it renders untilLine.
+  const card = readFileSync(new URL('../../../ui/Tunlion.jsx', import.meta.url), 'utf8')
+  eq(/ExpiresAt|secondsLeft\(/.test(card), false, 'Tunlion.jsx reads no end of its own; it shows untilLine')
 }
 
 console.log(`temporaryAccess: ${checks} checks pass`)
