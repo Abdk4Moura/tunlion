@@ -170,8 +170,8 @@ pub fn code_outcome(outcome: Option<&str>, name: &str) -> (i32, String) {
         Some("declined") => (3, format!("You said {name} is not one of your devices, so nothing was signed. It is paired with this device: you can send each other files.")),
         Some("browser") => (1, format!("A browser used the code. {name} is paired with this device, but a browser can't be one of your devices.")),
         Some("external") => (2, format!("{name} is paired with this device, but it belongs to another owner, so it is not one of your devices.")),
-        Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If tunlion devices on {name} doesn't list your devices, make a code again.")),
-        _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
+        Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If {name} doesn't list your devices, make a code again.")),
+        _ => (1, format!("They used the code. Devices shows what {name} became.")),
     }
 }
 
