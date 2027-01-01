@@ -1,0 +1,97 @@
+# A leased macOS runner with a real exit node, for iterating on the macOS
+# exit client in minutes instead of full CI runs. Dispatch it on a ci/*
+# branch: the Linux job is the throwaway owner and a forwarding, NATting exit
+# (scripts/macos-utun-helper-linux-peer.sh); the Mac job joins that mesh,
+# installs the network helper from the branch's build, asks the owner for an
+# exit grant, then polls the branch and runs .devloop/mac-cmd.sh whenever it
+# or the head changes, pushing each result to ci/mac-exit-results.
+# Not a merge gate.
+name: macos-exit-devloop
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Lease duration in minutes (max 95)
+        required: true
+        default: "90"
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  PEER_NAME: ci-linux-owner
+  MAC_NAME: mac-utun
+
+jobs:
+  linux-peer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: macos-utun-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-utun-linux-
+      - run: cargo build --locked -p tunlion --bin tunlion
+      - run: bash scripts/macos-utun-helper-linux-peer.sh start "$PWD/target/debug/tunlion" "$RUNNER_TEMP/peer"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-utun-invite-${{ github.run_id }}
+          path: ${{ runner.temp }}/peer/invite/
+          retention-days: 1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/macos-utun-helper-linux-peer.sh wait "$PWD/target/debug/tunlion" "$RUNNER_TEMP/peer"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-exit-devloop-peer-${{ github.run_id }}
+          path: ${{ runner.temp }}/peer/evidence/
+          retention-days: 3
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: macos-utun-mac-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-utun-mac-
+      - run: cargo build --locked -p tunlion --bin tunlion
+      - name: Wait for the invitation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 120); do
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[].name' \
+              | grep -qx "macos-utun-invite-${{ github.run_id }}" && exit 0
+            sleep 15
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-utun-invite-${{ github.run_id }}
+          path: ${{ runner.temp }}/invite
+      - name: Lease
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LEASE_MINUTES: ${{ inputs.minutes }}
+          LEASE_BRANCH: ${{ github.ref_name }}
+        run: bash scripts/macos-exit-devloop.sh "$RUNNER_TEMP/mac" "$RUNNER_TEMP/invite"
