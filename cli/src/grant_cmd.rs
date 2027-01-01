@@ -842,25 +842,14 @@ fn restored(
     (tunlion_objects::Signed::item_name(&Object::Grant(next.clone()), &tunlion_objects::PublicKey::ed25519(*me)) != row.name).then_some(next)
 }
 
-/// Was grant `name` revoked only by this device (as `grants end` revokes),
+/// Was grant `name` ended only by this device (as `grants end` revokes),
 /// never by owner proof? A grant the owner ended is not this device's to
-/// bring back. Pure.
-fn ended_here_only(store: &tunlion_objects::Store, name: &Hash, me: &DeviceKey) -> bool {
+/// bring back. Only revokes that count are asked
+/// (`access_store::counting_revokers`, the engine's rule). Pure.
+fn ended_here_only(store: &tunlion_objects::Store, local: &filament_peerloop::access_store::LocalState, me: &DeviceKey, now: u64, name: &Hash) -> bool {
     let here = tunlion_objects::PublicKey::ed25519(*me);
-    let mut any = false;
-    for (_, s) in store.iter() {
-        match &s.object {
-            Object::Revoke { grant } if grant == name => {
-                if s.signer != here {
-                    return false;
-                }
-                any = true;
-            }
-            Object::Batch { items } if items.iter().any(|i| matches!(&i.object, Object::Revoke { grant } if grant == name)) => return false,
-            _ => {}
-        }
-    }
-    any
+    let counting = filament_peerloop::access_store::counting_revokers(store, Some(me), local, now, name);
+    !counting.is_empty() && counting.iter().all(|k| *k == here)
 }
 
 /// The words for what a set of grants lets a device do here, each once:
@@ -977,7 +966,7 @@ pub(crate) fn restore_change(
     let mut grants = vec![];
     for n in names {
         let row = find_grant(rows, n).map_err(|e| e.to_string())?;
-        if !row.revoked || own_grant_here(&row.grant, me) != Some(*device) || !ended_here_only(store, &row.name, me) {
+        if !row.revoked || own_grant_here(&row.grant, me) != Some(*device) || !ended_here_only(store, local, me, now, &row.name) {
             return Err(format!("{} is not a grant of {name}'s that `grants end` ended here", owner_sign::short(&row.name)));
         }
         match restored(row, store, local, me, *device, queued, now) {
