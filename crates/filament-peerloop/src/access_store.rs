@@ -1831,6 +1831,47 @@ pub fn standings_until(
     (standings, until)
 }
 
+/// Why a key is admitted here now, for the v4 overlay address it may claim
+/// (`l3::v4_owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// An owner device.
+    Owner,
+    /// A current mesh member (a join key), or a device this device's own live
+    /// pair introduces.
+    Other,
+}
+
+/// The admission of each of `keys` now, over one engine: `None` for a key
+/// that is cut, or whose every admission here has ended.
+pub fn admissions(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    keys: &[DeviceKey],
+    clock_now: u64,
+) -> Vec<Option<Admission>> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine_now = now.min(i64::MAX as u64) as i64;
+    let engine = Engine::new(&b.objects, &b.local, &b.world, engine_now);
+    let me = local_device.map(device_id);
+    keys.iter()
+        .map(|k| {
+            let id = device_id(k);
+            if !engine.device_ok(&id) {
+                None
+            } else if engine.owner_enrolled(&id) {
+                Some(Admission::Owner)
+            } else if engine.in_mesh(&id) || me.as_deref().is_some_and(|m| engine.intro_until(m, &id) > engine_now) {
+                Some(Admission::Other)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
 /// a device with a bounded enrolment (`at` at or before now means it has lapsed),
 /// `None` for one enrolled with no end and for a device with no enrolment at all.

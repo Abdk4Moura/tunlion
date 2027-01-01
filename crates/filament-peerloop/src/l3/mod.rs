@@ -145,7 +145,7 @@ pub mod exit_route;
 mod health;
 mod names_svc;
 pub mod resolve1;
-pub(crate) mod v4_owner;
+pub mod v4_owner;
 pub use crate::access_store::mesh_label_of;
 pub use names_svc::{host_domains_now, nrpt_comment, nrpt_comment_is_ours, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
@@ -896,7 +896,7 @@ impl L3 {
         let endpoint_alive = Arc::new(AtomicBool::new(tun.is_some()));
         let endpoint = Arc::new(Endpoint::new(tun));
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
-        let v4_path = names_cache.as_deref().map(|c| c.with_file_name("v4-held.json"));
+        let v4_path = names_cache.as_deref().map(v4_ledger_path);
         let names_svc = Arc::new(names_svc::NameService::new(
             if userspace { None } else { Some(endpoint.name()) },
             access.clone(),
@@ -912,12 +912,17 @@ impl L3 {
             .unwrap_or_default();
         let gate = Arc::new(Gate::new(overlay.clone()));
         let me = identity.as_ref().map(|id| id.pubkey());
-        let v4_ledger = Arc::new(std::sync::Mutex::new(
-            tokio::task::spawn_blocking(move || v4_owner::Ledger::load_blocking(v4_path)).await.unwrap_or_default(),
-        ));
+        let v4_ledger = Arc::new(std::sync::Mutex::new(v4_owner::Ledger::default()));
         {
-            let host = access();
-            let held = held_now(&v4_ledger, me, &host);
+            let (ledger, read_access) = (v4_ledger.clone(), access.clone());
+            let read = tokio::task::spawn_blocking(move || {
+                *ledger.lock().unwrap_or_else(|e| e.into_inner()) = v4_owner::Ledger::load_blocking(v4_path);
+                let host = read_access();
+                let held = held_now_blocking(&ledger, me, &host);
+                (host, held)
+            })
+            .await;
+            let (host, held) = read.unwrap_or_else(|_| (access(), v4_owner::Held::default()));
             gate.refresh(host, gate::interface_addrs(), &overlay);
             apply_v4(held, &routes, &gate, &names_svc, log.as_ref()).await;
         }
@@ -933,7 +938,7 @@ impl L3 {
                     let ledger = ledger.clone();
                     let Ok((host, ifaces, held)) = tokio::task::spawn_blocking(move || {
                         let host = access();
-                        let held = held_now(&ledger, me, &host);
+                        let held = held_now_blocking(&ledger, me, &host);
                         (host, gate::interface_addrs(), held)
                     })
                     .await
@@ -1146,7 +1151,7 @@ impl L3 {
         let (ledger, me) = (self.v4_ledger.clone(), self.identity.as_ref().map(|id| id.pubkey()));
         if let Ok((host, ifaces, held)) = tokio::task::spawn_blocking(move || {
             let host = access();
-            let held = held_now(&ledger, me, &host);
+            let held = held_now_blocking(&ledger, me, &host);
             (host, gate::interface_addrs(), held)
         })
         .await
@@ -1165,7 +1170,7 @@ impl L3 {
             if let Some(k) = verified {
                 ledger.lock().unwrap_or_else(|e| e.into_inner()).saw_blocking(&k);
             }
-            held_now(&ledger, me, &access())
+            held_now_blocking(&ledger, me, &access())
         })
         .await
         {
@@ -2687,27 +2692,54 @@ impl RouteTable {
     }
 }
 
+/// Where the v4 ledger lives: beside the names cache.
+pub fn v4_ledger_path(names_cache: &std::path::Path) -> std::path::PathBuf {
+    names_cache.with_file_name("v4-held.json")
+}
+
 /// Who holds each v4 overlay address, from the ledger and the store
-/// ([`v4_owner::decide`]). Blocking: it reads the store.
-fn held_now(
-    ledger: &std::sync::Mutex<v4_owner::Ledger>,
-    me: Option<[u8; 32]>,
-    host: &HostAccess,
-) -> v4_owner::Held {
-    let ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+/// ([`v4_owner::decide`]), and the ledger's keys that claim nothing now (not
+/// admitted here). With no store, every ledger key claims as a non-owner
+/// device and none is dropped. Reads the store.
+fn held_from(ledger: &v4_owner::Ledger, me: Option<[u8; 32]>, host: &HostAccess) -> (v4_owner::Held, Vec<[u8; 32]>) {
     let claims = match &host.store {
         Some(store) => {
             let (me_key, local, now) = (host.self_key.as_ref(), &host.local, host.now_utc);
             let enrolled = crate::access_store::owner_enrolled_devices(store, me_key, local, now);
-            let standing = |keys: &[[u8; 32]]| -> Vec<Option<v4_owner::Rank>> {
-                let (s, _) = crate::access_store::standings_until(store, me_key, local, keys, now);
-                s.into_iter().map(v4_owner::rank_of).collect()
+            let admitted = |keys: &[[u8; 32]]| -> Vec<Option<v4_owner::Rank>> {
+                crate::access_store::admissions(store, me_key, local, keys, now).into_iter().map(v4_owner::rank_of).collect()
             };
-            v4_owner::claims(me, &ledger, &enrolled, &standing)
+            v4_owner::claims(me, ledger, &enrolled, &admitted)
         }
-        None => v4_owner::claims(me, &ledger, &[], &|keys| vec![Some(v4_owner::Rank::Outside); keys.len()]),
+        None => v4_owner::claims(me, ledger, &[], &|keys| vec![Some(v4_owner::Rank::Outside); keys.len()]),
     };
-    v4_owner::decide(&claims)
+    let gone = v4_owner::unclaimed(ledger, &claims);
+    (v4_owner::decide(&claims), gone)
+}
+
+/// [`held_from`] for the daemon: a key no longer admitted here leaves the
+/// ledger, so it neither keeps an address nor holds a ledger slot.
+fn held_now_blocking(
+    ledger: &std::sync::Mutex<v4_owner::Ledger>,
+    me: Option<[u8; 32]>,
+    host: &HostAccess,
+) -> v4_owner::Held {
+    let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let (held, gone) = held_from(&ledger, me, host);
+    // An empty store is one that could not be read (it fails closed): it
+    // says nothing about who is admitted, so nothing is forgotten on it.
+    if host.store.as_ref().is_some_and(|s| !s.is_empty()) {
+        ledger.forget_blocking(&gone);
+    }
+    held
+}
+
+/// Who holds each v4 overlay address as the daemon decides it, for a command
+/// that shows one (`tunlion addr`): the same ledger (read, never written) and
+/// the same decision.
+pub fn v4_held_blocking(names_cache: &std::path::Path, me: Option<[u8; 32]>, host: &HostAccess) -> v4_owner::Held {
+    let ledger = v4_owner::Ledger::load_blocking(Some(v4_ledger_path(names_cache)));
+    held_from(&ledger, me, host).0
 }
 
 /// Hand who holds each v4 overlay address to everything that reads one: the
@@ -3786,21 +3818,20 @@ mod tests {
         unreachable!()
     }
 
-    /// A key that derives another device's v4 address (ground on purpose)
-    /// never takes it: the first verified key keeps the v4 route, the later
+    /// A key that derives another device's v4 address never takes it: the first verified key keeps the v4 route, the later
     /// one is reached over v6 only, neither name answers `A`, and the later
     /// key cannot send from the shared address.
     #[tokio::test]
     async fn a_later_key_on_a_held_v4_address_never_takes_its_route_or_name() {
         let l3 = test_l3();
-        let ((victim, v6a, v4), (grinder, v6b, v4b)) = colliding();
+        let ((one, v6a, v4), (two, v6b, v4b)) = colliding();
         assert_eq!(v4, v4b);
         let ta: Arc<dyn Transport> = Arc::new(DgramTransport);
         let tb: Arc<dyn Transport> = Arc::new(DgramTransport);
-        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(victim), ta.clone()).await;
+        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(one), ta.clone()).await;
         assert_eq!(l3.routes.lock().await.pid_of_host(&v4).as_deref(), Some("pidA"));
         assert_eq!(l3.addr_v4_of("mac").await, Some(match v4 { IpAddr::V4(a) => a, _ => unreachable!() }));
-        l3.add_peer("pidB", "evil", v6b, Some(v4), Some(grinder), tb.clone()).await;
+        l3.add_peer("pidB", "laptop", v6b, Some(v4), Some(two), tb.clone()).await;
         {
             let map = l3.routes.lock().await;
             let (t, pid) = map.lookup_with_pid(v4).expect("the holder keeps its v4 route");
@@ -3809,17 +3840,17 @@ mod tests {
             assert_eq!(map.pid_of_host(&v6b).as_deref(), Some("pidB"), "the later key keeps its v6 route");
         }
         assert_eq!(l3.addr_v4_of("mac").await, None, "a shared v4 address answers no A");
-        assert_eq!(l3.addr_v4_of("evil").await, None);
+        assert_eq!(l3.addr_v4_of("laptop").await, None);
         assert_eq!(l3.addr_of("mac").await, Some(match v6a { IpAddr::V6(a) => a, _ => unreachable!() }));
         let report = l3.gate.report();
         let withheld = report["v4_withheld"].as_array().unwrap();
         assert_eq!(withheld.len(), 1, "{report}");
-        assert_eq!(withheld[0]["key"], hex::encode(grinder));
-        assert_eq!(withheld[0]["held_by"], hex::encode(victim));
-        // The same two keys seen in the other order: the first still holds.
+        assert_eq!(withheld[0]["key"], hex::encode(two));
+        assert_eq!(withheld[0]["held_by"], hex::encode(one));
+        // The same two keys seen in the other order: the one still holds.
         let l3 = test_l3();
-        l3.add_peer("pidB", "evil", v6b, Some(v4), Some(grinder), tb.clone()).await;
-        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(victim), ta).await;
+        l3.add_peer("pidB", "laptop", v6b, Some(v4), Some(two), tb.clone()).await;
+        l3.add_peer("pidA", "mac", v6a, Some(v4), Some(one), ta).await;
         assert_eq!(l3.routes.lock().await.pid_of_host(&v4).as_deref(), Some("pidB"));
     }
 
