@@ -63,13 +63,30 @@ replaced. A connection keeps the account it started with: a recheck that
 gives another account ends it.
 
 Bounds (every linked peer reaches the server before any decision):
-`LOGIN_GRACE` (30 s) for banner, key exchange and login; at most
-`CONNECTIONS_PER_KEY` (8) connections per peer key; `CHANNELS_PER_CONNECTION`
-(10); `EARLY_INPUT` (32 KiB) held before a command starts; each session and
-forward decided before it is accepted (the sentence is the open's failure
-reason); the served stack counts a connection from its first SYN and resets a
-handshake not done in 30 s; under lockdown a new connection gets a TCP reset
-from the gate.
+`LOGIN_GRACE` (30 s) for banner, key exchange and login: the server drives
+the session itself and drops it at the deadline unless logged in, whatever the
+client sends meanwhile. A source no peer device holds is closed at accept. At
+most `CONNECTIONS_PER_KEY` (8) connections per peer key;
+`CHANNELS_PER_CONNECTION` (10); `EARLY_INPUT` (32 KiB) held before a command
+starts; each session and forward decided before it is accepted (the sentence
+is the open's failure reason). The served stack budgets connections per peer
+device from the first SYN and refuses one over budget with a reset before
+answering (docs/design-overlay-capture.md). Under lockdown no SYN reaches the
+server: a new connection gets a TCP reset from the gate.
+
+A use that is withdrawn (revoked, locked down, its account changed) ends at
+once on the server's side: every channel's process tree or forward ends on the
+connection's withdrawal signal, the DISCONNECT gets `DISCONNECT_FLUSH` (2 s),
+and then the session is dropped, whatever the client does. A refusal says an
+account exists only after the gate let the caller through, so a peer with no
+grant cannot learn which accounts this machine has.
+
+Account lookup (a note): a transient failure of the account database (NSS,
+SSSD, a directory) makes a real account look like none, so the login runs as
+the default account with the notice, never wider than no name, and the next
+recheck ends it when the account is back. On Windows the lookup also resolves
+groups and well-known names and may wait on a domain controller; every such
+answer ends in a refusal, because Windows never switches accounts.
 
 ## Host key (D3)
 
