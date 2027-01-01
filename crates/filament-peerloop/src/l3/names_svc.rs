@@ -532,6 +532,22 @@ impl NameService {
         (Some(own), svcs)
     }
 
+    /// The names as a peer's request means them: the zone with no bare name
+    /// withheld (see [`Zone::without_shadows`]), and this device and the
+    /// services read from the store now, not at the last rebuild.
+    pub(crate) fn zone_for_peers(&self, entries: Option<Vec<Entry>>) -> Zone {
+        let access = (self.access)();
+        let now = now_secs();
+        let (own, services) = self.services(&access, now);
+        let label = access.store.as_deref().and_then(crate::access_store::mesh_label_of);
+        let alias = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
+        let entries = entries.unwrap_or_else(|| self.state.lock().map(|st| st.merged.clone()).unwrap_or_default());
+        Zone::new(label.as_deref(), entries, &BTreeSet::new())
+            .with_local_name(alias.as_deref())
+            .with_own(own)
+            .with_services(services)
+    }
+
     /// The live services as the zone would serve them now, for a caller that
     /// rebuilds only when they changed.
     pub(crate) fn services_changed(self: &Arc<Self>) -> bool {

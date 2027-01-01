@@ -1324,7 +1324,7 @@ impl L3 {
         let gate = self.gate.clone();
         let door = service_door::Door {
             access: self.access.clone(),
-            zone: Arc::new(move || names.zone()),
+            zone: Arc::new(move || names.zone_for_peers(None)),
             me: id.addr(),
             device_at: Arc::new(move |a| gate.device_at(a).map(|(k, _)| k)),
             target,
@@ -1395,7 +1395,6 @@ impl L3 {
     }
 
     async fn device_entry(&self, name: &str) -> Option<dns::Entry> {
-        let zone = self.names_svc.zone();
         let entries: Vec<dns::Entry> = self
             .names
             .lock()
@@ -1405,12 +1404,12 @@ impl L3 {
             .collect();
         let entries = self.names_svc.with_known(entries);
         // A service name means the device that serves it.
-        dns::Zone::new(zone.mesh(), entries, &Default::default())
-            .with_local_name(zone.local_name())
-            .with_own(zone.own().cloned())
-            .with_services(zone.services().to_vec())
-            .resolve(name)
-            .cloned()
+        let names = self.names_svc.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || names.zone_for_peers(Some(entries)).resolve(&name).cloned())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The names served right now (for status and the proxy).
@@ -4400,6 +4399,123 @@ mod peerlink_tests {
         assert_eq!(b.device_at(src), Some((a_key, "alice".to_string())), "the server knows who by the source address");
         assert!(!host_took.is_finished(), "the host's listener never saw it");
         host_took.abort();
+    }
+
+    /// Named services end to end: B shares `web` with A and `admin` with
+    /// nobody. A resolves `web` to B by the one name rule, connects to port
+    /// 80 with no port given, and reaches B's service; `admin` is refused in
+    /// one sentence, and a name B does not share is answered, never hung.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_is_reached_by_name_with_the_port_implied() {
+        use ring::signature::KeyPair;
+        use tunlion_objects::{Object, PublicKey, Signed};
+        let a_id = identity();
+        let (b_id, b_kp) = identity_and_key();
+        let (a_addr, b_addr) = (a_id.addr(), b_id.addr());
+        let (a_key, b_key) = (a_id.pubkey(), b_id.pubkey());
+        assert_eq!(b_kp.public_key().as_ref(), &b_key[..]);
+        // One mesh: A and B both enrolled; B shares `web` with A.
+        let store = {
+            use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Store, Target};
+            use tunlion_owner_proof::phrase::RecoveryPhrase;
+            let v = tunlion_owner_proof::OwnerVerifier::tunlion();
+            let phrase = RecoveryPhrase::generate().unwrap();
+            let sk = phrase.signing_key();
+            let mut store = Store::new(owner_fingerprint(&sk.public_key()));
+            let owner = |obj: Object| Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode();
+            let here = |obj: Object| Signed::sign(obj, PublicKey::ed25519(b_key), |m| b_kp.sign(m).as_ref().to_vec()).encode();
+            let cred = Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None };
+            for o in [
+                owner(Object::Genesis { cred }),
+                owner(Object::Mesh { window: 3600, until: None }),
+                owner(Object::Enrol { device: b_key, until: None, name: Some("bob".into()) }),
+                owner(Object::Enrol { device: a_key, until: None, name: Some("alice".into()) }),
+                here(Object::Publish { service: "web".into(), port: 19120, at: Some(1) }),
+                here(Object::Publish { service: "admin".into(), port: 19121, at: Some(1) }),
+                here(Object::Grant(Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(a_key),
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(b_key, "web".into()),
+                    until: None,
+                })),
+            ] {
+                store.insert(&o, &v).unwrap();
+            }
+            store
+        };
+        let store = Arc::new(store);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let access = |me: [u8; 32], store: Arc<tunlion_objects::Store>| -> Arc<dyn Fn() -> HostAccess + Send + Sync> {
+            Arc::new(move || HostAccess {
+                self_key: Some(me),
+                store: Some(store.clone()),
+                local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
+                now_utc: now,
+            })
+        };
+        let opts = |a| L3Options { access: a, ..L3Options::default() };
+        let a = L3::start_with(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace, opts(access(a_key, store.clone())))
+            .await
+            .unwrap();
+        let b = L3::start_with(&format!("{b_addr}/128"), 1280, Some(b_id), L3Mode::Userspace, opts(access(b_key, store.clone())))
+            .await
+            .unwrap();
+        let (ab, ba) = TestLink::pair();
+        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, Some(b_key), ab).await;
+        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, Some(a_key), ba).await;
+        a.note_link_verdicts(vec![("pid-b".into(), Liveness::Up { rtt_ms: 1 })]);
+        b.note_link_verdicts(vec![("pid-a".into(), Liveness::Up { rtt_ms: 1 })]);
+
+        // B's services, served on this host where `expose` would put them.
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_at = web.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = web.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+                });
+            }
+        });
+        let failed = b.start_service_door(Arc::new(move |port| if port == 19120 { web_at.to_string() } else { "127.0.0.1:9".into() })).await;
+        assert!(failed.is_empty(), "the door serves 80 and 443: {failed:?}");
+        a.refresh_access().await;
+        b.refresh_access().await;
+        a.refresh_names().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while a.addr_of("web.bob").await.is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(a.addr_of("web.bob").await, Some(b_addr), "the service name means its device: {:?}", a.zone());
+
+        let ask = |host: String| {
+            let a = a.clone();
+            async move {
+                let mut c = tokio::time::timeout(std::time::Duration::from_secs(10), a.dial(b_addr, 80))
+                    .await
+                    .expect("dial completes")
+                    .expect("port 80 is reached");
+                c.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                tokio::time::timeout(std::time::Duration::from_secs(10), c.read_to_end(&mut reply))
+                    .await
+                    .expect("answered, never hung")
+                    .unwrap();
+                String::from_utf8_lossy(&reply).to_string()
+            }
+        };
+        let label = crate::access_store::mesh_label_of(&store).unwrap();
+        let got = ask(format!("web.{label}")).await;
+        assert!(got.starts_with("HTTP/1.1 200 OK") && got.ends_with("hello"), "{got}");
+        let got = ask("web".into()).await;
+        assert!(got.ends_with("hello"), "bare name: {got}");
+        let got = ask("admin".into()).await;
+        assert!(got.starts_with("HTTP/1.1 403") && got.ends_with("Admin refused: no grant allows it.\n"), "{got}");
+        let got = ask("plex".into()).await;
+        assert!(got.starts_with("HTTP/1.1 404") && got.ends_with("plex is not a service this device shares with you. You can use: web.\n"), "{got}");
     }
 
     /// The acceptance path for a zero-privilege node: two userspace L3 endpoints

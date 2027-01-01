@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::dns::{self, Lookup, Zone};
+use super::dns::{self, Lookup, Svc, Zone};
 use super::gate::HostAccess;
 use crate::access_gate::{self, Verdict};
 
@@ -181,7 +181,7 @@ pub enum Route {
 /// the engine's verdict for a connect to a named service). A name that means
 /// nothing here is answered with the services the peer may use on this
 /// device. Pure.
-pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&str) -> Verdict) -> Route {
+pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -> Verdict) -> Route {
     let Some(host) = host else {
         return Route::Refuse {
             status: 400,
@@ -190,7 +190,7 @@ pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&str) -
     };
     match zone.lookup(host) {
         Lookup::Service(e, s) if e.v6 == me => {
-            let v = may(&s.name);
+            let v = may(s);
             if v.allowed {
                 Route::Forward { service: s.name.clone(), port: s.port }
             } else {
@@ -235,15 +235,15 @@ fn own_name(zone: &Zone, me: Ipv6Addr) -> String {
 
 /// The names of this device's services the peer may use, as the zone
 /// answers them.
-fn usable(zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&str) -> Verdict) -> Vec<String> {
+fn usable(zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -> Verdict) -> Vec<String> {
     zone.service_names()
         .into_iter()
-        .filter(|(_, e, s)| e.v6 == me && may(&s.name).allowed)
+        .filter(|(_, e, s)| e.v6 == me && may(s).allowed)
         .map(|(n, _, _)| n)
         .collect()
 }
 
-fn first_usable(zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&str) -> Verdict) -> Option<String> {
+fn first_usable(zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -> Verdict) -> Option<String> {
     usable(zone, me, may).into_iter().next()
 }
 
@@ -283,8 +283,11 @@ pub struct Door {
 
 impl Door {
     /// The engine's verdict for `peer` connecting to this device's service
-    /// `name`, now.
-    fn verdict(&self, peer: &[u8; 32], name: &str) -> Verdict {
+    /// `svc`, now: the question a connection to the shared port itself is
+    /// asked (the door relays to the service's local target, as `expose`
+    /// does, so it is a localhost port: its share's grant, or a shell; never
+    /// the LAN rule).
+    fn verdict(&self, peer: &[u8; 32], svc: &Svc) -> Verdict {
         let a = (self.access)();
         let (Some(store), Some(me)) = (a.store.as_deref(), a.self_key.as_ref()) else {
             return Verdict::refused(tunlion_access::Reason::FailClosed);
@@ -294,7 +297,7 @@ impl Door {
             &a.local,
             me,
             peer,
-            &tunlion_access::Ask::Connect(tunlion_access::Service::Named(name.to_string())),
+            &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(svc.port)),
             a.now_utc,
         )
     }
@@ -344,7 +347,7 @@ impl Door {
             _ => None,
         };
         let zone = (self.zone)();
-        let may = |name: &str| self.verdict(&peer, name);
+        let may = |svc: &Svc| self.verdict(&peer, svc);
         let (service, svc_port) = match route(host, &zone, self.me, &may) {
             Route::Forward { service, port } => (service, port),
             Route::Refuse { status, sentence } => {
@@ -396,8 +399,7 @@ impl Door {
     /// use it? The same two decisions [`route`] rests on.
     fn still_serves(&self, peer: &[u8; 32], service: &str, port: u16) -> bool {
         let zone = (self.zone)();
-        zone.services().iter().any(|s| s.device == self.me && s.name == service && s.port == port)
-            && self.verdict(peer, service).allowed
+        zone.services().iter().find(|s| s.device == self.me && s.name == service && s.port == port).is_some_and(|s| self.verdict(peer, s).allowed)
     }
 }
 
@@ -420,9 +422,9 @@ mod tests {
             ])
     }
 
-    fn only(allowed: &'static [&'static str]) -> impl Fn(&str) -> Verdict {
-        move |n: &str| {
-            if allowed.contains(&n) {
+    fn only(allowed: &'static [&'static str]) -> impl Fn(&Svc) -> Verdict {
+        move |s: &Svc| {
+            if allowed.contains(&s.name.as_str()) {
                 Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None, ended_on: None, rule: None }
             } else {
                 Verdict::refused(tunlion_access::Reason::NoGrant)
