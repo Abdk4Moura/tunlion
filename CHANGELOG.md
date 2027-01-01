@@ -78,6 +78,20 @@ release build failed and nothing was published under it.
   keep off the tunnel (100.64.0.0/10, another overlay, or IPv6 ULA while
   IPv6 is captured) is refused with the reason. Refresh the network helper
   once for it: `tunlion up --install` (the helper then allows exit nodes).
+- tunlion keeps its own connections off an exit route by marking its
+  sockets where they are made (Linux: a socket mark and a rule ahead of the
+  exit table; macOS: its sockets are bound to the physical interface while
+  an exit is in use), instead of keeping a list of server addresses. Any
+  link to the exit node will do, WebRTC and relayed included, and links
+  no longer drop the moment an exit comes on. Linux reads the rules and
+  routes that are installed on every pass, so a killed daemon's exit routes
+  are found and removed. The Linux exit is IPv4 only (an IPv6-only exit is
+  refused, and IPv6 keeps its own path). An exit is refused, in one line,
+  where tunlion's own sockets cannot be kept off it (Linux without
+  CAP_NET_ADMIN, macOS without a physical interface).
+- `set exit-node` takes effect in the running daemon at once on macOS and
+  Windows too; before, the daemon kept the previous exit node until it
+  noticed the file.
 - `status` says an exit node is in use only while its routes are
   installed, on every platform (it used to name the chosen one even where
   the route was ignored).
@@ -121,10 +135,9 @@ release build failed and nothing was published under it.
   start could not hand its link over.
 - Every change on the Rules and Groups pages, and End now, reaches the
   person at the window: it asks for owner proof there (your phone, then
-  Touch ID, Windows Hello or the OS password), and on a device that holds an
-  owner key with no such unlock it is signed there. Before, End now on the
-  primary device queued "Waiting for your primary device to confirm" with
-  nothing to confirm it.
+  Touch ID, Windows Hello or the OS password), and queues only where none
+  of them is reachable. Before, End now on the primary device queued
+  "Waiting for your primary device to confirm" with nothing to confirm it.
 - End now and Extend write a device's new access and the end of its old
   access as one change, all of it or none, even across a power loss. Undo
   brings back only what End ended on this device, never a grant the owner
@@ -308,6 +321,7 @@ release build failed and nothing was published under it.
   reported instead of being tried around.
 - Shell requests for another account are checked the same way on every
   platform.
+- Stopping a share always takes effect.
 - Each IPv4 overlay address is used for one device. `status` and `doctor`
   say when a device's IPv4 overlay address is kept by another device.
 - A history report shorter than the chain a device already holds for a peer
