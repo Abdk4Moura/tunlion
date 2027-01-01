@@ -235,10 +235,10 @@ pub(crate) fn service_line(r: &filament_peerloop::services_view::ServiceRow, wid
 }
 
 /// Where this device serves its shared `port` locally: the target `expose`
-/// saved for it, else the port on this host. The front door forwards a
-/// service asked for by name here.
-pub fn local_target(port: u16) -> String {
-    load().into_iter().find(|b| b.port == port).map(|b| b.target).unwrap_or_else(|| format!("127.0.0.1:{port}"))
+/// saved for it. `None`: no binding, so the port is not shared here and the
+/// front door forwards a name for it nowhere.
+pub fn local_target(port: u16) -> Option<String> {
+    load().into_iter().find(|b| b.port == port).map(|b| b.target)
 }
 
 fn save(bindings: &[Binding]) -> Result<()> {
@@ -564,8 +564,8 @@ pub async fn expose_cmd(
         match (PersistentAccessStore::has_files(&dir), crate::overlay::existing_pubkey_bytes()) {
             (true, Some(me)) => match PersistentAccessStore::open_shared(&dir) {
                 Ok(ps) => (
-                    crate::owner_proof::shared_name_of(ps.store(), &me, port),
-                    crate::owner_proof::share_audience(ps.store(), &me, port),
+                    crate::owner_proof::shared_name_of(&ps, &me, port),
+                    crate::owner_proof::share_audience(&ps, &me, port),
                 ),
                 Err(_) => (None, Vec::new()),
             },
@@ -788,9 +788,15 @@ pub(crate) async fn discover() -> Vec<(u16, String)> {
         .map(|(port, process)| Facts { port, process, container: containers.get(&port).cloned(), title: None })
         .filter(worth_offering)
         .collect();
-    let titles = futures_util::future::join_all(
-        candidates.iter().map(|f| crate::platform::listeners::page_title_at(f.port)),
-    )
+    // A title only from a listener that may speak HTTP: nothing else is
+    // sent `GET /`.
+    let titles = futures_util::future::join_all(candidates.iter().map(|f| async move {
+        if filament_peerloop::share_name::looks_http(f) {
+            crate::platform::listeners::page_title_at(f.port).await
+        } else {
+            None
+        }
+    }))
     .await;
     candidates.into_iter().zip(titles).map(|(f, title)| (f.port, suggest(&Facts { title, ..f }))).collect()
 }

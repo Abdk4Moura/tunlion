@@ -1383,9 +1383,13 @@ impl L3 {
     }
 
     /// Open the named-services front door: serve overlay ports 80 and 443
-    /// ([`service_door`]), forwarding each named service to `target(port)`.
+    /// ([`service_door`]), forwarding each named service to `target(port)`,
+    /// the port's `expose` binding (none: not shared here). Peers arrive
+    /// through the overlay capture; a client on this machine opening one of
+    /// its own services arrives through a listener on this device's overlay
+    /// addresses, where the host has nothing of its own on those ports.
     /// Returns why a port could not be served, per port.
-    pub async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> String + Send + Sync>) -> Vec<(u16, String)> {
+    pub async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>) -> Vec<(u16, String)> {
         let Some(id) = self.identity.as_ref() else {
             return vec![(service_door::HTTP_PORT, "this overlay has no identity".into())];
         };
@@ -1395,6 +1399,7 @@ impl L3 {
             access: self.access.clone(),
             zone: Arc::new(move || names.zone_for_peers(None)),
             me: id.addr(),
+            own: self.listen_addrs(),
             device_at: Arc::new(move |a| gate.device_at(a).map(|(k, _)| k)),
             target,
             changed: self.access_changed.subscribe(),
@@ -1407,6 +1412,15 @@ impl L3 {
                     tokio::spawn(door.clone().serve(port, Box::new(l)));
                 }
                 Err(e) => failed.push((port, format!("{e:#}"))),
+            }
+            // This machine's own clients: best effort (a host service on
+            // the port keeps it, and names on this machine then reach that).
+            if self.netstack.is_none() {
+                for addr in self.listen_addrs() {
+                    if let Ok(l) = self.bind_on(addr, port).await {
+                        tokio::spawn(door.clone().serve(port, Box::new(l)));
+                    }
+                }
             }
         }
         failed
@@ -2481,7 +2495,7 @@ impl MeshTunnel for L3 {
     fn device_at(&self, addr: IpAddr) -> Option<([u8; 32], String)> {
         L3::device_at(self, addr)
     }
-    async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> String + Send + Sync>) -> Vec<(u16, String)> {
+    async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>) -> Vec<(u16, String)> {
         L3::start_service_door(self, target).await
     }
     async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String> {
@@ -4702,6 +4716,7 @@ mod peerlink_tests {
         let (a_key, b_key) = (a_id.pubkey(), b_id.pubkey());
         assert_eq!(b_kp.public_key().as_ref(), &b_key[..]);
         // One mesh: A and B both enrolled; B shares `web` with A.
+        let brief_until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 40;
         let store = {
             use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Store, Target};
             use tunlion_owner_proof::phrase::RecoveryPhrase;
@@ -4719,12 +4734,32 @@ mod peerlink_tests {
                 owner(Object::Enrol { device: a_key, until: None, name: Some("alice".into()) }),
                 here(Object::Publish { service: "web".into(), port: 19120, at: Some(1) }),
                 here(Object::Publish { service: "admin".into(), port: 19121, at: Some(1) }),
+                // Granted for a few seconds only: a live connection ends then.
+                here(Object::Publish { service: "brief".into(), port: 19122, at: Some(1) }),
+                // Granted, but with no local half (no `expose` binding).
+                here(Object::Publish { service: "orphan".into(), port: 19123, at: Some(1) }),
                 here(Object::Grant(Grant {
                     accounts: None,
                     intro: None,
                     from: Grantee::Device(a_key),
                     verb: GrantVerb::Connect,
                     target: Target::Service(b_key, "web".into()),
+                    until: None,
+                })),
+                here(Object::Grant(Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(a_key),
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(b_key, "brief".into()),
+                    until: Some(brief_until),
+                })),
+                here(Object::Grant(Grant {
+                    accounts: None,
+                    intro: None,
+                    from: Grantee::Device(a_key),
+                    verb: GrantVerb::Connect,
+                    target: Target::Service(b_key, "orphan".into()),
                     until: None,
                 })),
             ] {
@@ -4767,7 +4802,26 @@ mod peerlink_tests {
                 });
             }
         });
-        let failed = b.start_service_door(Arc::new(move |port| if port == 19120 { web_at.to_string() } else { "127.0.0.1:9".into() })).await;
+        // `brief`: a stream that stays open until the door ends it.
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_at = slow.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = slow.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\npart1").await;
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                });
+            }
+        });
+        let failed = b
+            .start_service_door(Arc::new(move |port| match port {
+                19120 => Some(web_at.to_string()),
+                19122 => Some(slow_at.to_string()),
+                _ => None,
+            }))
+            .await;
         assert!(failed.is_empty(), "the door serves 80 and 443: {failed:?}");
         a.refresh_access().await;
         b.refresh_access().await;
@@ -4802,7 +4856,28 @@ mod peerlink_tests {
         let got = ask("admin".into()).await;
         assert!(got.starts_with("HTTP/1.1 403") && got.ends_with("Admin refused: no grant allows it.\n"), "{got}");
         let got = ask("plex".into()).await;
-        assert!(got.starts_with("HTTP/1.1 404") && got.ends_with("plex is not a service this device shares with you. You can use: web.\n"), "{got}");
+        assert!(got.starts_with("HTTP/1.1 404") && got.ends_with("plex is not a service this device shares with you. You can use: brief, orphan, web.\n"), "{got}");
+        // A port with no local half is never forwarded (not 127.0.0.1:<port>).
+        let got = ask("orphan".into()).await;
+        assert!(got.starts_with("HTTP/1.1 502") && got.ends_with("orphan is not shared here.\n"), "{got}");
+        // A live connection under a grant that ends is ended at that end.
+        let mut c = a.dial(b_addr, 80).await.expect("port 80 is reached");
+        c.write_all(b"GET / HTTP/1.1\r\nHost: brief\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !String::from_utf8_lossy(&got).contains("part1") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(10), c.read(&mut chunk)).await.expect("the stream started").unwrap();
+            assert!(n > 0, "the stream ended before its grant did");
+            got.extend_from_slice(&chunk[..n]);
+        }
+        let left = brief_until.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(left + 10), c.read_to_end(&mut rest))
+            .await
+            .expect("the door ended the stream when its grant ended")
+            .ok();
+        let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(after >= brief_until, "ended only at the grant's end ({after} < {brief_until})");
     }
 
     /// The acceptance path for a zero-privilege node: two userspace L3 endpoints

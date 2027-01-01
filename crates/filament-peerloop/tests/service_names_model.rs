@@ -5,8 +5,9 @@
 //! independently of both.
 //!
 //! The model: a device serves a name when its latest action on that port
-//! published it. A bare name means the one device or service that has it,
-//! and nothing when two do. `<service>.<device>` means that device's service
+//! published it. A bare name means the one device that has it (nothing when
+//! two do); where no device has it, the one service that has it, and
+//! nothing when two do. `<service>.<device>` means that device's service
 //! when one device has that name.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,11 @@ use std::net::Ipv6Addr;
 use filament_peerloop::dns::{Entry, Lookup, Svc, Zone};
 use tunlion_access::{Engine, Local, Object, Revoked, Signer, World, FOREVER};
 
-const DEVICES: [&str; 3] = ["d0", "d1", "d2"];
+/// d0 to d2 are the owner's own devices; x3 is a device that is not (a
+/// paired outsider): it publishes too, and may only ever be reached
+/// qualified, never by a bare name.
+const DEVICES: [&str; 4] = ["d0", "d1", "d2", "x3"];
+const OWNERS: usize = 3;
 /// Device names drawn so that they clash with each other and with services.
 const DEVICE_NAMES: [&str; 3] = ["nas", "pop", "web"];
 const SERVICE_NAMES: [&str; 3] = ["web", "jellyfin", "grafana"];
@@ -59,8 +64,8 @@ fn names_follow_publish_rename_and_stop() {
             Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
             Object::Mesh { until: FOREVER, signer: Signer::credential("phrase") },
         ];
-        for d in DEVICES {
-            objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: Signer::credential("phrase") });
+        for d in &DEVICES[..OWNERS] {
+            objs.push(Object::Enrol { device: (*d).into(), until: FOREVER, signer: Signer::credential("phrase") });
         }
         // The model: per device, per port, the name served.
         let mut model: BTreeMap<(usize, u16), &str> = BTreeMap::new();
@@ -71,7 +76,7 @@ fn names_follow_publish_rename_and_stop() {
         // service shared again after a stop is a new object.
         let mut at: i64 = 0;
         for _ in 0..8 {
-            let d = rng.next(3);
+            let d = rng.next(DEVICES.len());
             let port = PORTS[rng.next(2)];
             let dev = DEVICES[d];
             if let Some(old) = live.remove(&(d, port)) {
@@ -97,30 +102,38 @@ fn names_follow_publish_rename_and_stop() {
         let w = world();
         let e = Engine::new(&objs, &local, &w, 5);
         let got: BTreeSet<(String, String, u16)> = e.services().iter().cloned().collect();
+        for (d, _, _) in &got {
+            assert_eq!(e.owner_enrolled(d), d != "x3", "seed {seed}: who is the owner's");
+        }
         let want: BTreeSet<(String, String, u16)> =
             model.iter().map(|((d, p), n)| (DEVICES[*d].to_string(), n.to_string(), *p)).collect();
         assert_eq!(got, want, "seed {seed}: the engine serves what the model says");
 
         let zone = Zone::new(
             Some("m"),
-            (0..3).map(|i| Entry { name: names[i].into(), v6: v6(i), v4: None }),
+            (0..DEVICES.len()).map(|i| Entry { name: names[i].into(), v6: v6(i), v4: None }),
             &BTreeSet::new(),
         )
         .with_services(got.iter().map(|(d, n, p)| Svc {
             name: n.clone(),
             device: v6(DEVICES.iter().position(|x| x == d).unwrap()),
             port: *p,
+            bare: e.owner_enrolled(d),
         }));
 
         // Bare names.
         for q in SERVICE_NAMES.iter().chain(DEVICE_NAMES.iter()) {
-            let devices: Vec<usize> = (0..3).filter(|i| names[*i] == *q).collect();
-            let svcs: Vec<(usize, u16)> = model.iter().filter(|(_, n)| *n == q).map(|(k, _)| *k).collect();
+            let devices: Vec<usize> = (0..DEVICES.len()).filter(|i| names[*i] == *q).collect();
+            // Only the owner's devices' services are bare names.
+            let svcs: Vec<(usize, u16)> = model.iter().filter(|((d, _), n)| *n == q && *d < OWNERS).map(|(k, _)| *k).collect();
+            // A device name is the device's; services decide a bare name
+            // only where no device has it.
             let expect = match (devices.as_slice(), svcs.as_slice()) {
+                ([d], _) => format!("device {d}"),
+                ([_, _, ..], _) => "ambiguous".to_string(),
                 ([], []) => "unknown".to_string(),
-                ([d], []) => format!("device {d}"),
                 ([], [(d, p)]) => format!("service {d}:{p}"),
-                _ => "ambiguous".to_string(),
+                ([], _) => "ambiguous".to_string(),
             };
             assert_eq!(render(&zone.lookup(q)), expect, "seed {seed}: bare {q}, names {names:?}, model {model:?}");
         }
@@ -128,7 +141,7 @@ fn names_follow_publish_rename_and_stop() {
         for s in SERVICE_NAMES {
             for dn in DEVICE_NAMES {
                 let q = format!("{s}.{dn}.m");
-                let devices: Vec<usize> = (0..3).filter(|i| names[*i] == dn).collect();
+                let devices: Vec<usize> = (0..DEVICES.len()).filter(|i| names[*i] == dn).collect();
                 let expect = match devices.as_slice() {
                     [] => "unknown".to_string(),
                     [d] => match model.iter().find(|((md, _), n)| md == d && **n == s) {
@@ -144,7 +157,7 @@ fn names_follow_publish_rename_and_stop() {
 }
 
 fn render(l: &Lookup<'_>) -> String {
-    let idx = |a: Ipv6Addr| (0..3).find(|i| v6(*i) == a).unwrap();
+    let idx = |a: Ipv6Addr| (0..DEVICES.len()).find(|i| v6(*i) == a).unwrap();
     match l {
         Lookup::Found(e) => format!("device {}", idx(e.v6)),
         Lookup::Service(e, s) => format!("service {}:{}", idx(e.v6), s.port),

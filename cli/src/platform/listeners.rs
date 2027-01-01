@@ -237,14 +237,18 @@ pub(crate) async fn page_title_at(port: u16) -> Option<String> {
 
 /// Everything known about `port`, served locally at `target`.
 pub(crate) async fn facts(port: u16, target: &str) -> Facts {
-    let (listen, containers, title) = tokio::join!(listening(), containers(), page_title(target));
+    let (listen, containers) = tokio::join!(listening(), containers());
     let target_port = target.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(port);
-    Facts {
+    let mut facts = Facts {
         port: target_port,
         process: listen.into_iter().find(|(p, _)| *p == target_port).and_then(|(_, n)| n),
         container: containers.get(&target_port).cloned(),
-        title,
+        title: None,
+    };
+    if filament_peerloop::share_name::looks_http(&facts) {
+        facts.title = page_title(target).await;
     }
+    facts
 }
 
 #[cfg(test)]

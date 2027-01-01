@@ -98,6 +98,26 @@ pub fn worth_offering(facts: &Facts) -> bool {
     !process.is_some_and(|p| HOST_PROCESSES.contains(&p.as_str())) && ![22, 53, 111, 631, 5353].contains(&facts.port)
 }
 
+/// Ports and processes that do not speak HTTP: never sent `GET /` to learn
+/// a title (a database or a broker logs a request it cannot parse as an
+/// attack).
+const NOT_HTTP_PORTS: &[u16] = &[
+    21, 22, 23, 25, 53, 110, 111, 135, 139, 143, 389, 445, 465, 587, 631, 993, 995, 1433, 1521, 1883, 2049, 2181,
+    3306, 3389, 4369, 5353, 5432, 5672, 5900, 6379, 6380, 8883, 9042, 9092, 11211, 25565, 27017, 27018,
+];
+const NOT_HTTP_PROCESSES: &[&str] = &[
+    "redis-server", "redis", "postgres", "postmaster", "mysqld", "mariadbd", "mongod", "memcached", "beam.smp",
+    "epmd", "rabbitmq-server", "mosquitto", "java", "sshd", "smbd", "nfsd", "rpcbind", "named", "dnsmasq",
+    "unbound", "cupsd", "kafka", "zookeeper", "cassandra", "vncserver", "xrdp",
+];
+
+/// May this listener be asked for its page title (`GET /`)? Only one that
+/// is not known to speak something else. Pure.
+pub fn looks_http(facts: &Facts) -> bool {
+    let process = facts.process.as_deref().map(|p| p.trim().trim_end_matches(".exe").to_ascii_lowercase());
+    !NOT_HTTP_PORTS.contains(&facts.port) && !process.is_some_and(|p| NOT_HTTP_PROCESSES.contains(&p.as_str()))
+}
+
 /// A title as a name: its first words, before a separator (`Jellyfin`,
 /// `Grafana - Home` -> `grafana`), at most three words.
 fn title_slug(title: &str) -> Option<String> {
@@ -177,6 +197,13 @@ mod tests {
             let s = suggest(&Facts { title: Some(t.into()), process: Some(t.into()), container: Some(t.into()), ..f(7) });
             assert_eq!(problem(&s), None, "{t:?} -> {s}");
         }
+    }
+
+    #[test]
+    fn only_a_listener_that_may_speak_http_is_asked_for_a_title() {
+        assert!(looks_http(&Facts { process: Some("jellyfin".into()), ..f(8096) }));
+        assert!(!looks_http(&f(6379)), "redis");
+        assert!(!looks_http(&Facts { process: Some("postgres".into()), ..f(15432) }), "by its process too");
     }
 
     #[test]
