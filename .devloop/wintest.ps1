@@ -2,7 +2,10 @@
 # join key arrives encrypted to a key made here, and the login password is set
 # later over tunlion, never through this log.
 $ErrorActionPreference = "Stop"
-$dir = Join-Path $env:RUNNER_TEMP "wintest"; New-Item -ItemType Directory -Force $dir | Out-Null
+$dir = Join-Path $env:RUNNER_TEMP "wintest"
+if (Test-Path (Join-Path $dir "started")) { Write-Host "WINTEST already set up"; exit 0 }
+New-Item -ItemType Directory -Force $dir | Out-Null
+New-Item -ItemType File (Join-Path $dir "started") | Out-Null
 $rsa = [System.Security.Cryptography.RSA]::Create(3072)
 $pub = [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
 Write-Host "WINTEST-PUBKEY $pub"
