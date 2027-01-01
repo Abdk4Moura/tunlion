@@ -1,0 +1,113 @@
+//! The one listing of named services every client renders: `tunlion status`,
+//! `tunlion expose --list`, the desktop's device page, the Android device
+//! page. Each row says what the core decides, in the same words everywhere:
+//! the name the service answers to (`dns::Zone`), its device and port (the
+//! live publishes, `Engine::services`), who may use it (the grants on it),
+//! and whether this device may. Pure over its inputs.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use tunlion_access::{Ask, Service};
+use tunlion_objects::{DeviceKey, GrantVerb, Grantee, Kind, Object, Store, Target};
+
+use crate::access_store::{self, LocalState};
+use crate::dns::{Entry, Svc, Zone};
+
+/// One named service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceRow {
+    /// The name it answers to: bare when that means it alone, else
+    /// `<service>.<device>`. Open it as `http://<name>`.
+    pub name: String,
+    /// The name it was shared under.
+    pub service: String,
+    pub device: String,
+    /// The device's key, hex.
+    pub device_key: String,
+    pub port: u16,
+    /// Shared by this device.
+    pub mine: bool,
+    /// Who may use it, in words (for this device's own services).
+    pub who: Vec<String>,
+    /// Whether this device may use it.
+    pub usable: bool,
+}
+
+/// The words for who may use a service: every member, or each device by
+/// `names` (its key's first 8 hex characters when unnamed). Pure.
+pub const EVERY_MEMBER: &str = "all your devices";
+
+/// Every named service in `store` that `names` can name (the devices this
+/// one knows, by key, with the name it gives each; this device included),
+/// as the zone answers them. Pure.
+pub fn rows(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<DeviceKey, String>, clock_now: u64) -> Vec<ServiceRow> {
+    let services = crate::access_gate::services_in(store, local, me, clock_now);
+    let own_name = names.get(me).cloned().unwrap_or_default();
+    let entries: Vec<Entry> = names
+        .iter()
+        .filter(|(k, _)| *k != me)
+        .map(|(k, n)| Entry { name: n.clone(), v6: filament_overlay::addr_from_pubkey(k), v4: None })
+        .collect();
+    let zone = Zone::new(None, entries, &Default::default())
+        .with_own(Some(Entry { name: own_name, v6: filament_overlay::addr_from_pubkey(me), v4: None }))
+        .with_services(services.iter().map(|(d, n, p)| Svc { name: n.clone(), device: filament_overlay::addr_from_pubkey(d), port: *p }));
+    let by_v6: BTreeMap<std::net::Ipv6Addr, DeviceKey> =
+        names.keys().chain(std::iter::once(me)).map(|k| (filament_overlay::addr_from_pubkey(k), *k)).collect();
+    let may = |dev: &DeviceKey, port: u16| -> bool {
+        if dev == me {
+            return true;
+        }
+        let Some(now) = crate::access_gate::engine_now(clock_now, store, Some(me), local) else { return false };
+        let b = access_store::bridge_store(store, Some(me), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        b.engine(now)
+            .decide(&access_store::device_id(dev), &access_store::device_id(me), &Ask::Connect(Service::Loopback(port)))
+            .0
+    };
+    let mut out: Vec<ServiceRow> = zone
+        .service_names()
+        .into_iter()
+        .filter_map(|(name, e, s)| {
+            let dev = *by_v6.get(&s.device)?;
+            let mine = dev == *me;
+            Some(ServiceRow {
+                name,
+                service: s.name.clone(),
+                device: if mine { names.get(me).cloned().unwrap_or_else(|| "this device".into()) } else { e.name.clone() },
+                device_key: hex::encode(dev),
+                port: s.port,
+                mine,
+                who: if mine { audience(store, me, &s.name, names) } else { Vec::new() },
+                usable: may(&dev, s.port),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| (!a.mine, &a.device, &a.name).cmp(&(!b.mine, &b.device, &b.name)));
+    out
+}
+
+/// Who holds a live connect grant on this device's service `name`, in words.
+fn audience(store: &Store, me: &DeviceKey, name: &str, names: &BTreeMap<DeviceKey, String>) -> Vec<String> {
+    let revoked: std::collections::BTreeSet<_> = store
+        .of_kind(Kind::Revoke)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Revoke { grant } => Some(*grant),
+            _ => None,
+        })
+        .collect();
+    let mut who: Vec<String> = store
+        .of_kind(Kind::Grant)
+        .filter(|(h, _)| !revoked.contains(*h))
+        .filter_map(|(_, s)| match &s.object {
+            Object::Grant(g) if g.verb == GrantVerb::Connect && g.target == Target::Service(*me, name.to_string()) => Some(match &g.from {
+                Grantee::All => EVERY_MEMBER.to_string(),
+                Grantee::Device(d) => names.get(d).cloned().unwrap_or_else(|| hex::encode(&d[..4])),
+                _ => "a group".to_string(),
+            }),
+            _ => None,
+        })
+        .collect();
+    who.sort();
+    who.dedup();
+    who
+}

@@ -434,6 +434,7 @@ pub(crate) async fn status_json() -> (Value, i32) {
                     .then(|| crate::recv_files::inbox_problem(&crate::recv_files::inbox_to_check(true)))
                     .flatten(),
                 "exposed": exposed,
+                "services": expose::services_here(),
                 // The live overlay endpoint, with the inbound gate's drops per
                 // peer and reason under `access` (null fields when not running).
                 "l3": l3,
@@ -605,35 +606,31 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     {
         ui::say(&format!("  {} {problem}", ui::paint(ui::Tone::Warn, "!")));
     }
+    // Named services: what the core lists, then any shared port that is
+    // not served (and why), which is the part that needs attention.
+    let services = expose::services_here();
+    if !services.is_empty() {
+        let width = services.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
+        ui::say(&ui::paint(ui::Tone::Dim, "  services:"));
+        for r in &services {
+            ui::say(&expose::service_line(r, width));
+        }
+    }
     let exposed = expose::load();
     if !exposed.is_empty() {
         let bound = expose::bound_state(h.serving_pid());
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
-        ui::say(&ui::paint(ui::Tone::Dim, "  exposed on the overlay:"));
         for b in exposed {
-            let scope = format!("reachable by {}", expose::reach_text(&b.peers));
-            let is_bound = expose::bound_now(&bound, &b, l3_ready);
-            let state = if is_bound {
-                String::new()
-            } else if !l3_ready {
-                ui::paint(ui::Tone::Warn, "  NOT bound (no live L3 endpoint)")
-            } else {
-                ui::paint(ui::Tone::Warn, "  NOT bound (configured only)")
-            };
-            ui::say(&format!(
-                "    :{} {} {}  ({}){state}",
-                b.port,
-                ui::glyph_arrow(),
-                b.target,
-                scope
-            ));
-            if is_bound {
-                let at = expose::where_text(&bound, b.port);
-                if !at.is_empty() {
-                    ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
-                }
+            if expose::bound_now(&bound, &b, l3_ready) {
+                continue;
             }
+            let why = if !l3_ready { "no live L3 endpoint" } else { "configured only" };
+            ui::say(&format!(
+                "    {} port {} is shared but NOT served ({why})",
+                ui::paint(ui::Tone::Warn, "!"),
+                b.port
+            ));
         }
     }
     if let Some(p) = &proxy {
