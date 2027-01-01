@@ -55,11 +55,6 @@ pub(crate) fn mode(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<
     Ok(Mode::Queue)
 }
 
-/// The mode for this process.
-pub(crate) fn mode_here(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Mode> {
-    mode(!json && interactive_allowed(), yes, auth)
-}
-
 /// The mode for the lost-device actions (`freeze`, `remove`): an unattended
 /// `--json` run with no `--yes` and no proof named is the desktop app asking
 /// the owner to unlock this device's owner key, so it signs there or refuses

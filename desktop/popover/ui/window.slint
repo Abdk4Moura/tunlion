@@ -2217,6 +2217,29 @@ export component AppWindow inherits Window {
                             }
 
                             // Activity.
+                            // A change on these pages is an owner action: while it
+                            // asks the phone (or waits for Touch ID), the ask is
+                            // shown here, with the other ways.
+                            if (root.sel == "rules" || root.sel == "groups") && root.phone-for == "access": PhoneWait {
+                                again-button: false;
+                                state: root.phone-state;
+                                reason: root.phone-reason;
+                                phone: root.phone-name;
+                                number: root.phone-number;
+                                line: root.phone-line;
+                                second: root.phone-second;
+                                ways: root.phone-ways;
+                                running: root.phone-running;
+                                cancel => {
+                                    root.phone-cancel();
+                                }
+                                ask-again => {
+                                    root.phone-again();
+                                }
+                                other-way(w) => {
+                                    root.phone-other(w);
+                                }
+                            }
                             if root.sel == "rules": RulesPage { }
                             if root.sel == "groups": GroupsPage { }
                             // Let someone in: who is joining on the left, what

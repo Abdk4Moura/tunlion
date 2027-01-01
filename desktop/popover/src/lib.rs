@@ -703,7 +703,7 @@ pub fn watch_workers(tx: std::sync::mpsc::Sender<()>) {
 }
 
 #[cfg(feature = "renders")]
-fn worker_done() {
+pub(crate) fn worker_done() {
     if let Some(tx) = WORKER_SIGNAL.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         let _ = tx.send(());
     }

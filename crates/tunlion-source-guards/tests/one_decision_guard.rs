@@ -381,3 +381,26 @@ fn one_reader_hears_the_program_holding_stdin() {
     let own = calls(&path, &["std::io::stdin()", "io::stdin().lock()"]);
     assert!(own.is_empty(), "a second stdin reader on the add and phone-proof path: {own:?}");
 }
+
+/// An owner action reaches the person who asked for it. The desktop runs
+/// owner actions as `--json` with a person at the window, so every owner
+/// action takes the one ceremony that unlocks the owner key there (the phone,
+/// then Touch ID, Windows Hello or the OS password) and queues only where
+/// this device can reach no proof: `Ceremony::begin_owner_unlock` then
+/// `reaching`. End now on the primary device's Rules page once queued
+/// ("Waiting for your primary device to confirm") with nothing to confirm it.
+/// And every change on the Rules and Groups pages runs as the window's owner
+/// proof run, never as a plain command the window waits on.
+#[test]
+fn every_owner_action_reaches_the_person() {
+    let cli = shipped(&["cli/src"]);
+    let queue_only = calls(&cli, &["Ceremony::begin(", "mode_here("]);
+    assert!(queue_only.is_empty(), "an owner action begins a ceremony that queues where a person is at the window: {queue_only:?}");
+    let reaching = calls(&cli, &[".reaching("]);
+    assert!(reaching.iter().any(|h| h.starts_with("cli/src/grant_cmd.rs:")), "grant, revoke, never and the rule actions settle the unlock: {reaching:?}");
+    let pages = shipped(&["desktop/popover/src/access_ui.rs"]);
+    let plain = calls(&pages, &["run_cli_said(", "run_cli(", "run_cmd("]);
+    assert!(plain.is_empty(), "a Rules or Groups change runs as a plain command, not the owner proof run: {plain:?}");
+    let runners = calls(&pages, &["super::start_proof("]);
+    assert!(!runners.is_empty(), "the pages' changes run through the window's owner proof run");
+}

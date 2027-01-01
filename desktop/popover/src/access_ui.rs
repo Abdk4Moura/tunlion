@@ -713,49 +713,36 @@ fn ask_change(c: &Ctx, m: Move) {
     );
 }
 
+/// What a change's steps come to: its outcome and the CLI's own words.
+type StepsDone = Box<dyn Fn(&Ctx, common::grants::Outcome, Option<String>)>;
+
+thread_local! {
+    /// The running change's answer, until its steps end (one at a time).
+    static RUNNING: std::cell::RefCell<Option<StepsDone>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Run steps in order, stopping at the first that did not happen; then read
 /// the rules and groups again and say what happened. One at a time.
 fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
-    {
-        let mut s = c.st.borrow_mut();
-        if s.access.busy {
-            return;
-        }
-        s.access.busy = true;
-        s.access.said = (3, "Working…".into());
-    }
-    redraw(c);
-    let c2 = c.clone();
-    crate::off_thread(
-        move || {
-            let mut last = common::grants::Outcome::Signed;
-            for a in &steps {
-                let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-                last = common::grants::outcome(&common::run_cli_said(&argv, Duration::from_secs(60)));
-                if last != common::grants::Outcome::Signed {
-                    break;
-                }
-            }
-            (last, read())
-        },
-        move |out| {
-            c2.st.borrow_mut().access.busy = false;
-            match out {
-                Some((r, reads)) => {
-                    apply(&mut c2.st.borrow_mut(), reads);
-                    done(&c2, r);
-                }
-                None => c2.st.borrow_mut().access.said = (2, "The change stopped unexpectedly; `tunlion rules` shows what holds.".into()),
-            }
-            redraw(&c2);
-        },
-    );
+    run_owner_steps(c, steps, move |c, r, _| done(c, r));
 }
 
 /// Run one CLI rule action (`grants end-rule|extend-rule RULE`): the CLI
 /// acts on the rule as it lists it at that moment, as one change, and says
 /// what it did; then read the rules and groups again. One at a time.
 fn run_rule_action(c: &Ctx, argv: Vec<String>, done: impl Fn(&Ctx, common::grants::Outcome, Option<String>) + 'static) {
+    run_owner_steps(c, vec![argv], done);
+}
+
+/// THE runner of every change on the Rules and Groups pages. Each is an
+/// owner action: it runs as the window's owner proof run
+/// (`ProofFor::Access`), so the CLI reaches the person at this window (the
+/// phone ask shown here, then Touch ID, Windows Hello or the OS password)
+/// instead of queueing it as if nobody were there.
+fn run_owner_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome, Option<String>) + 'static) {
+    if steps.is_empty() || c.st.borrow().proof.is_some() {
+        return;
+    }
     {
         let mut s = c.st.borrow_mut();
         if s.access.busy {
@@ -765,30 +752,58 @@ fn run_rule_action(c: &Ctx, argv: Vec<String>, done: impl Fn(&Ctx, common::grant
         s.access.said = (3, "Working…".into());
     }
     redraw(c);
+    RUNNING.with(|r| *r.borrow_mut() = Some(Box::new(done)));
+    super::start_proof(c, super::ProofFor::Access { steps }, false);
+    // It could not start (the window already said why): nothing runs.
+    if c.st.borrow().proof.is_none() {
+        RUNNING.with(|r| r.borrow_mut().take());
+        c.st.borrow_mut().access.busy = false;
+        redraw(c);
+    }
+}
+
+/// A step of a change ended (`finish_proof`): the next step, or the read
+/// again and the change's answer.
+pub(super) fn step_done(c: &Ctx, steps: Vec<Vec<String>>, code: Option<i32>, out: String) {
+    let ran: common::Ran = match code {
+        Some(0) => common::DaemonReply::Answered(out),
+        Some(code) => common::DaemonReply::Refused(common::Exited { code, out }),
+        None => common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut),
+    };
+    let outcome = common::grants::outcome(&ran);
+    if outcome == common::grants::Outcome::Signed && steps.len() > 1 {
+        super::start_proof(c, super::ProofFor::Access { steps: steps[1..].to_vec() }, false);
+        if c.st.borrow().proof.is_some() {
+            return;
+        }
+    }
+    let message = match (&outcome, &ran) {
+        (common::grants::Outcome::Signed, common::DaemonReply::Answered(out)) => common::grants::done(out).map(|d| d.message),
+        _ => None,
+    };
     let c2 = c.clone();
-    crate::off_thread(
-        move || {
-            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let ran = common::run_cli_said(&a, Duration::from_secs(60));
-            let outcome = common::grants::outcome(&ran);
-            let message = match (&outcome, &ran) {
-                (common::grants::Outcome::Signed, common::DaemonReply::Answered(out)) => common::grants::done(out).map(|d| d.message),
-                _ => None,
-            };
-            (outcome, message, read())
-        },
-        move |out| {
-            c2.st.borrow_mut().access.busy = false;
-            match out {
-                Some((r, message, reads)) => {
-                    apply(&mut c2.st.borrow_mut(), reads);
-                    done(&c2, r, message);
-                }
-                None => c2.st.borrow_mut().access.said = (2, "The change stopped unexpectedly; `tunlion rules` shows what holds.".into()),
-            }
-            redraw(&c2);
-        },
-    );
+    crate::off_thread(read, move |reads| {
+        c2.st.borrow_mut().access.busy = false;
+        if let Some(reads) = reads {
+            apply(&mut c2.st.borrow_mut(), reads);
+        }
+        if let Some(done) = RUNNING.with(|r| r.borrow_mut().take()) {
+            done(&c2, outcome.clone(), message.clone());
+        }
+        redraw(&c2);
+    });
+}
+
+/// The person chose to approve in a terminal instead: the change is theirs
+/// to finish there.
+pub(super) fn left_to_terminal(c: &Ctx, opened: bool) {
+    RUNNING.with(|r| r.borrow_mut().take());
+    {
+        let mut s = c.st.borrow_mut();
+        s.access.busy = false;
+        s.access.said = if opened { (3, "Approve the change in the terminal that opened.".into()) } else { (2, "No terminal found; pick one in Settings.".into()) };
+    }
+    redraw(c);
 }
 
 fn said(c: &Ctx, r: &common::grants::Outcome, done: String) -> bool {

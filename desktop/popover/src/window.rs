@@ -240,6 +240,10 @@ enum ProofFor {
     /// `name` addresses the device (its key name, where the CLI gives one);
     /// `shown` is the name every line about it says, never a key fragment.
     Cut { action: &'static str, argv: Vec<String>, name: String, shown: String },
+    /// A change on the Rules or Groups page (a rule saved, ended, extended or
+    /// revoked, a group changed, a queued change confirmed): its steps, run
+    /// in order, each one an owner action that reaches the person here.
+    Access { steps: Vec<Vec<String>> },
 }
 
 impl ProofFor {
@@ -249,6 +253,7 @@ impl ProofFor {
             ProofFor::Key { .. } => "key".into(),
             ProofFor::KeyRevoke { .. } => "keyrevoke".into(),
             ProofFor::Cut { name, .. } => format!("cut:{name}"),
+            ProofFor::Access { .. } => "access".into(),
         }
     }
 }
@@ -2225,6 +2230,7 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
         ProofFor::Key { argv, .. } | ProofFor::KeyRevoke { argv, .. } | ProofFor::Cut { argv, .. } => argv.clone(),
+        ProofFor::Access { steps } => steps.first().cloned().unwrap_or_default(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -2255,7 +2261,10 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     }
     let t = Rc::new(slint::Timer::default());
     let (k, c2) = (t.clone(), c.clone());
-    t.start(slint::TimerMode::Repeated, Duration::from_millis(1000), move || {
+    // The run's end is noticed within a quarter second; its ask's state is
+    // read once a second.
+    let tick = std::cell::Cell::new(0u32);
+    t.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
         if c2.ui.upgrade().is_none() {
             drop(c2.st.borrow_mut().proof.take());
             k.stop();
@@ -2266,7 +2275,10 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
         if asked.is_some() {
             c2.st.borrow_mut().phone_ask = asked;
         }
-        read_asks(&c2);
+        tick.set(tick.get() + 1);
+        if tick.get() % 4 == 0 {
+            read_asks(&c2);
+        }
         if let Some(out) = ended {
             let p = c2.st.borrow_mut().proof.take();
             if let Some(p) = p {
@@ -2308,6 +2320,7 @@ fn read_asks(c: &Ctx) {
 fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)) {
     let asked = c.st.borrow().phone_ask.is_some();
     match what {
+        ProofFor::Access { steps } => access_ui::step_done(c, steps, code, said),
         ProofFor::Lock(device) => {
             c.st.borrow_mut().lock_busy = None;
             // `device` is the row's key (the whole name, for argv only); the
@@ -2397,6 +2410,13 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
 /// "Approve in a terminal": the same action, where the CLI offers every way.
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
+        ProofFor::Access { steps } => {
+            let Some(first) = steps.first() else { return };
+            let tl = common::which_cli::command_exe().display().to_string();
+            let args: Vec<&str> = first.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, "", common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            access_ui::left_to_terminal(c, spawn_first(&cmds));
+        }
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
         ProofFor::Cut { action, name, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
@@ -2697,7 +2717,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
-                Some(w @ (ProofFor::Cut { .. } | ProofFor::KeyRevoke { .. })) => start_proof(&c, w, false),
+                Some(w @ (ProofFor::Cut { .. } | ProofFor::KeyRevoke { .. } | ProofFor::Access { .. })) => start_proof(&c, w, false),
                 None => {}
             }
         });

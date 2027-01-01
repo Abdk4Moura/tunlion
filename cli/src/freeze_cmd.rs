@@ -264,13 +264,14 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, &auth)?;
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Unfreeze)?;
     let objects: Vec<Object> =
         freezes_of(ps.store(), &dev).into_iter().map(|(h, _)| Object::Unfreeze { freeze: h }).collect();
+    let c = c.reaching(&config_dir, &ps, &me, &objects);
     c.ask(&Screen {
         entries: vec![
             Entry::Say(format!("Unfreeze {name}? ({})", crate::pending_view::fingerprint(&dev))),

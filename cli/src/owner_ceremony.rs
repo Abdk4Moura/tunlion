@@ -3,7 +3,7 @@
 //!
 //! Request -> consent -> sign -> result, in one place:
 //!
-//! 1. [`Ceremony::begin`] decides how this run goes (a person at the prompt,
+//! 1. [`Ceremony::begin_owner_unlock`] (then [`Ceremony::reaching`]) decides how this run goes (a person at the prompt,
 //!    a passkey challenge, or no one: queue for `pending confirm`) from the
 //!    terminal and the flags, once.
 //! 2. [`Ceremony::ask`] shows the screen and takes the person's choices with
@@ -62,17 +62,26 @@ pub(crate) struct Ceremony {
 }
 
 impl Ceremony {
-    /// How this run goes. Pure over the terminal and the flags
-    /// ([`owner_sign::mode_here`]).
-    pub(crate) fn begin(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
-        Ok(Ceremony { mode: owner_sign::mode_here(json, yes, auth)?, consent_given: true })
-    }
-
     /// [`Ceremony::begin`] for `freeze`, `remove` and `rename`: an unattended --json
     /// run with no --yes and no named proof unlocks the owner key (phone,
     /// then Touch ID / Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {
         Ok(Ceremony { mode: owner_sign::mode_here_unlock(json, yes, auth)?, consent_given: true })
+    }
+
+    /// [`Ceremony::begin_owner_unlock`] with the unlock settled for `objects`:
+    /// an unattended run reaches the owner (the phone, then Touch ID, Windows
+    /// Hello or the OS password) where this device can reach a proof for
+    /// every one of them, and queues where it cannot. The one ceremony every
+    /// owner action takes: the desktop runs them as `--json` with a person at
+    /// the window, and a queue there said "Waiting for your primary device"
+    /// on the primary device itself, with nothing to confirm it.
+    pub(crate) fn reaching(self, config_dir: &std::path::Path, ps: &PersistentAccessStore, me: &DeviceKey, objects: &[Object]) -> Ceremony {
+        if !self.unlocks() {
+            return self;
+        }
+        let reachable = !objects.is_empty() && objects.iter().all(|o| crate::owner_proof::unattended_unlock_reachable(config_dir, ps, me, o));
+        self.queue_without_unlock(reachable)
     }
 
     /// [`Ceremony::begin_owner_unlock`]'s run, queued instead where the

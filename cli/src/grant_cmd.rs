@@ -1234,7 +1234,7 @@ pub(crate) async fn through_the_ceremony(
     // An exit route grant is signed at rank 2 or more only, and its question
     // defaults to no: Enter alone does not route a device's traffic away.
     let rank2 = filament_peerloop::owner_plan::needs_rank2_signer(&objects);
-    let c = Ceremony::begin(json_out, yes, auth)?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, auth)?.reaching(&crate::settings::config_dir(), ps, &me, &objects);
     c.ask(&Screen { entries: say.into_iter().map(Entry::Say).collect(), question: question.into(), default_yes: !rank2 })?;
     match c.finish(ps, &objects, me, auth, json_out, !rank2).await? {
         Outcome::Challenged => Ok(None),

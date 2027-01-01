@@ -443,6 +443,10 @@ pub mod owner_ask {
                 let _ = tx.send((code, said));
                 #[cfg(feature = "renders")]
                 signal_result();
+                // A run ending is a worker finishing, for the window's tests
+                // that wait on workers (`watch_workers`).
+                #[cfg(feature = "renders")]
+                crate::worker_done();
             });
             Ok(ProofRun { child: slot, stdin, asked, rx })
         }
