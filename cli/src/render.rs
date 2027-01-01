@@ -463,12 +463,14 @@ mod wording {
         )
     }
 
+    #[allow(dead_code)] // macOS only
     pub(super) fn stale_system_service_removing(target: &str, plist: &str) -> String {
         format!(
             "  A root system service from an earlier `tunlion up --install --system` runs a second daemon as root. Removing it runs, as root: launchctl bootout {target}, then deletes {plist}."
         )
     }
 
+    #[allow(dead_code)] // macOS only
     pub(super) fn stale_system_service_removed() -> String {
         format!(
             "  {} removed the root system service; the user service is the only daemon",
@@ -1013,16 +1015,19 @@ pub(crate) fn system_tier_not_needed() -> String {
     "On macOS the user service already has the kernel overlay through the network helper, so `tunlion up --install` is all that is needed.".to_string()
 }
 
+#[allow(dead_code)] // macOS only
 pub(crate) fn stale_system_service_removing(target: &str, plist: &str) {
     ui::say(&wording::stale_system_service_removing(target, plist));
 }
 
+#[allow(dead_code)] // macOS only
 pub(crate) fn stale_system_service_removed() {
     ui::say(&wording::stale_system_service_removed());
 }
 
 /// The error when a stale root system service could not be removed: what
 /// to run by hand.
+#[allow(dead_code)] // macOS only
 pub(crate) fn stale_system_service_left(target: &str, plist: &str) -> String {
     format!(
         "a root system service from an earlier `tunlion up --install --system` is still installed and runs a second daemon as root. Remove it: sudo launchctl bootout {target}; sudo rm -f {plist}"
