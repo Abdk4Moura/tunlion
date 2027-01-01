@@ -106,7 +106,8 @@ fn title_slug(title: &str) -> Option<String> {
     let s = slug(&words.join(" "))?;
     // A page that names nothing in particular.
     const BLAND: &[&str] = &["index", "home", "welcome", "login", "sign-in", "untitled", "dashboard", "loading", "redirecting"];
-    (!BLAND.contains(&s.as_str()) && !s.starts_with("index-of") && !s.starts_with("welcome-to-nginx")).then_some(s)
+    const BLAND_START: &[&str] = &["index-of", "directory-listing", "welcome-to-nginx", "error", "not-found", "forbidden"];
+    (!BLAND.contains(&s.as_str()) && !BLAND_START.iter().any(|b| s.starts_with(b))).then_some(s)
 }
 
 /// `Home Assistant` -> `home-assistant`: lower-case, a-z 0-9 and inner
@@ -161,6 +162,8 @@ mod tests {
         assert_eq!(suggest(&Facts { title: Some("Home Assistant".into()), ..f(8080) }), "home-assistant");
         assert_eq!(suggest(&Facts { title: Some("Welcome to nginx!".into()), ..f(8080) }), "port-8080");
         assert_eq!(suggest(&Facts { title: Some("Index of /".into()), ..f(8000) }), "port-8000");
+        assert_eq!(suggest(&Facts { title: Some("Directory listing for /".into()), ..f(8000) }), "port-8000");
+        assert_eq!(suggest(&Facts { title: Some("Error response".into()), ..f(8000) }), "port-8000");
         assert_eq!(
             suggest(&Facts { container: Some("media_jellyfin_1".into()), title: Some("Jellyfin".into()), ..f(8096) }),
             "media-jellyfin-1",
