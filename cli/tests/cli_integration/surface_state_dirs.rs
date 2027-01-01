@@ -18,6 +18,7 @@ const NOT_STATE: &[(&str, &str)] = &[
     ("cli/src/settings.rs", "the extraction target the user named for a settings archive"),
     ("cli/src/skill.rs", "the agent's skills directory, outside the config dir"),
     ("cli/src/platform/utun_helper.rs", "the macOS helper's system install path"),
+    ("cli/src/platform/overlay_service.rs", "the Windows overlay service's Program Files install path"),
     ("crates/tunlion-core/src/host.rs", "a receive inbox the embedder named"),
     ("crates/filament-peerloop/src/host.rs", "a receive inbox (the default HostServices body)"),
     ("crates/filament-peerloop/src/mount/daemon.rs", "the user's mount point"),

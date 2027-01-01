@@ -535,12 +535,12 @@ mod scm {
             Ok(rt) => match rt.block_on(svc::serve(o, || report(SERVICE_RUNNING, NO_ERROR, 0), STOP.notified())) {
                 Ok(()) => NO_ERROR,
                 Err(e) => {
-                    eprintln!("overlay service: {e:#}");
+                    ui::critical(&format!("overlay service: {e:#}"));
                     1
                 }
             },
             Err(e) => {
-                eprintln!("overlay service runtime: {e}");
+                ui::critical(&format!("overlay service runtime: {e}"));
                 1
             }
         };
