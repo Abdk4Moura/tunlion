@@ -2079,9 +2079,10 @@ pub fn network_helper_remove(caps: &crate::UiCapability) -> anyhow::Result<()> {
     }
 }
 
-/// A note when the installed macOS network helper is from another build
-/// than this binary (it is not updated with `tunlion update`). None
-/// elsewhere, or when it is current or absent.
+/// A note when the installed macOS network helper needs a refresh (another
+/// protocol than this binary, which `tunlion update` does not update, or
+/// installed without exit nodes allowed). None elsewhere, or when it is
+/// current or absent.
 pub fn network_helper_note() -> Option<String> {
     #[cfg(target_os = "macos")]
     return utun_helper::stale_note();
@@ -2090,7 +2091,7 @@ pub fn network_helper_note() -> Option<String> {
 }
 
 /// After `tunlion update` replaced the binary: say how to refresh the macOS
-/// network helper, only when it speaks another protocol than this build.
+/// network helper, only when it needs one (`utun_helper::stale_note`).
 pub fn network_helper_after_update() {
     #[cfg(target_os = "macos")]
     if let Some(note) = utun_helper::stale_note() {
