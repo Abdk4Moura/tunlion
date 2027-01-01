@@ -166,7 +166,10 @@ fn plan(exe: &Path, owner: u32) -> Vec<String> {
              serves one session at a time, creates the utun, sets its overlay addresses, and \
              routes only the overlay and private space (10/8, 172.16/12, 192.168/16, 100.64/10, \
              fc00::/7) that no other route already covers. Public prefixes need \
-             --allow-route <prefix> at install. It holds no keys. `tunlion uninstall` removes it."
+             --allow-route <prefix> at install. While this Mac uses an exit node, it also \
+             sends all internet traffic into the utun (0.0.0.0/1 and 128.0.0.0/1) and keeps \
+             the addresses tunlion itself needs on your gateway, until the session ends. \
+             It holds no keys. `tunlion uninstall` removes it."
         ),
         "The kernel overlay is machine-wide, as on Linux: other local users' apps reach the mesh \
          as this device. If this account is deleted, uninstall the helper first, or a new \
