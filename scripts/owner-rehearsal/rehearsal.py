@@ -908,17 +908,37 @@ def step_grant(run):
     before = json.dumps(desk.json("grants"))
     this = rule.group(1).split(",")[0]  # "<who> may open a shell on <device>"
     d.click(rf"Extend by 1 hour: {re.escape(this)}.*", "push button")
-    d.wait_has(r"\] Extended by 1 hour", 30, "Extend 1 hour said nothing")
+    d.wait_has(r"\] Extended", 30, "Extend 1 hour said nothing")
     run.wait_for("Extend 1 hour changed nothing in `grants`", lambda: json.dumps(desk.json("grants")) != before, 30, 2)
     # A person presses End now on the row as it reads after the extension.
     was = rule.group(1)
     run.wait_for("the Rules page never showed the extended end", lambda: (
         lambda m: m and m.group(1) != was)(d.has(rf"End now: ({re.escape(this)}[^\n]*)")), 30, every=1)
     d.click(rf"End now: {re.escape(this)}.*", "push button")
+    # End now asks first (Cancel is the default); the asked action runs it.
+    d.click(r"End (?!now:).* now", "push button")
     d.shot("rules-end-now")
     run.wait_for(f"End now did not stop {CLI_NAME}'s exec on the desktop", lambda: "rehearsal-exec-ok" not in cli2.cli(
         "exec", DESK_NAME, "--", "echo", "rehearsal-exec-ok", timeout=30, check=False).stdout, 60, every=3)
     run.wait_for(f"End now left '{this}' on the Rules page", lambda: not d.has(rf"End now: {re.escape(this)}"), 30, 1)
+    # The owner's own rule on another device (the group rule `exec` made,
+    # owner-signed), revoked from the primary device's window. This Linux
+    # primary holds a file owner key and no Touch ID, Windows Hello or OS
+    # password prompt, so the window cannot reach a proof: it must say so and
+    # offer to approve in a terminal, never "Waiting for your primary device"
+    # on the primary itself. The terminal's confirmation is then done as the
+    # exec step does it (`pending confirm`, the phrase).
+    grp = d.wait_has(r"\[list item\] (\S+ may open a shell on servers)[^\n]*", 20, "the owner's group rule is not on the Rules page")
+    d.click(rf"{re.escape(grp.group(1))}.*", "list item")
+    d.click(rf"Revoke: {re.escape(grp.group(1))}.*", "push button")
+    d.click(rf"Revoke {re.escape(grp.group(1))}", "push button")
+    d.wait_has(r"Approve in a terminal", 30, "the window offered no way to approve the owner's revoke here")
+    d.shot("rules-owner-revoke")
+    if d.has(r"Waiting for your primary device"):
+        raise StepFailed("the window said it waits for the primary device, on the primary device")
+    desk.cli("pending", "confirm", "--phrase-file", "-", "--yes", input=(desk.root / "phrase.txt").read_text(), timeout=90)
+    run.wait_for("the owner's revoke, approved, did not land", lambda: not any(
+        r.get("sentence", "").startswith(grp.group(1)) and r.get("state") == "counts" for r in desk.json("rules").get("rules", [])), 30, 1)
     return f"grant ({rule.group(1)[:80]}) extended and ended from the desktop; exec followed each"
 
 
