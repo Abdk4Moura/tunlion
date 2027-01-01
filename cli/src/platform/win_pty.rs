@@ -66,6 +66,9 @@ impl WinChild {
     pub fn wait(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+    pub fn exit_code(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -107,7 +110,7 @@ mod windows_impl {
         GetCurrentProcess, InitializeProcThreadAttributeList, OpenProcessToken,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
         STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        WaitForSingleObject, GetExitCodeProcess,
     };
 
     struct OwnedHandle(HANDLE);
@@ -392,6 +395,14 @@ mod windows_impl {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
+        }
+        /// Wait for the relay and give its exit code, which is the shell's
+        /// (`relay` exits with it).
+        pub fn exit_code(&mut self) -> Option<u32> {
+            self.wait().ok()?;
+            let mut code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(self.process, &mut code) };
+            (ok != 0).then_some(code)
         }
     }
     impl Drop for WinChild {
@@ -912,9 +923,13 @@ pub fn relay(cols: u16, rows: u16, resize: &str, argv: &[String]) -> Result<()> 
     }
     relay_diag("pseudoconsole loop done");
     let _ = child.kill();
-    let _ = child.wait();
+    let status = child.wait();
     relay_diag("relay done");
-    Ok(())
+    // The relay's own exit code is the shell's: what the daemon's served
+    // terminal reports (ssh's exit status).
+    let code = status.map(|s| s.exit_code()).unwrap_or(1);
+    let _ = out.flush();
+    std::process::exit(code as i32)
 }
 
 #[cfg(all(windows, feature = "test-hooks"))]

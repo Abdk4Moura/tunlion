@@ -2,7 +2,10 @@
 // its own needles never match themselves.
 //! tunlion never touches the system ssh setup: no write under /etc/ssh, no
 //! sshd_config or TrustedUserCAKeys/principals edit, no authorized_keys line,
-//! no sshd reload or restart. Like Tailscale, ssh is the user's own business.
+//! no sshd reload or restart, and no path into a user's own `~/.ssh` at all
+//! (its built-in ssh server needs none: plain ssh asks once, `tunlion ssh`
+//! pins in tunlion's own known_hosts). Like Tailscale, ssh is the user's own
+//! business.
 //!
 //! The guard is a source scan over every Rust source the project ships or
 //! tests with (cli/src, cli/tests, every build.rs, crates/*/src,
@@ -20,13 +23,15 @@ use std::path::{Path, PathBuf};
 const MARKER: &str = "NO-SYSTEM-SSH-SCAN-BEGINS";
 
 /// Text that only appears in code that edits the system ssh setup.
-const NEEDLES: [&str; 6] = [
+const NEEDLES: [&str; 7] = [
     "authorized_keys",
     "sshd_config",
     "TrustedUserCAKeys",
     "AuthorizedPrincipals",
     "cert-authority",
     "/etc/ssh",
+    // A path into a user's ssh directory: `home.join(".ssh")`, "~/.ssh/...".
+    "\".ssh",
 ];
 
 /// Commands that reload or restart sshd. A hit is one of these followed by
@@ -253,6 +258,9 @@ fn no_code_path_writes_the_system_ssh_setup() {
 fn the_scan_catches_a_planted_write() {
     let planted = [
         r#"let p = home.join(".ssh/authorized_keys");"#,
+        // Any path into the user's ssh directory: config, known_hosts.
+        r#"let kh = home.join(".ssh").join("known_hosts");"#,
+        r#"std::fs::OpenOptions::new().append(true).open(dirs.join(".ssh/config"))"#,
         r#"std::fs::write("/etc/ssh/tunlion_ca.pub", key)?;"#,
         r#"const C: &str = "/etc/ssh/sshd_config";"#,
         r#"format!("Match User {u}\n    TrustedUserCAKeys {p}\n")"#,

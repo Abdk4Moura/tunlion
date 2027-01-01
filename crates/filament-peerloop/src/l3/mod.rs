@@ -4173,26 +4173,24 @@ mod tests {
     }
 }
 
+/// An in-process datagram link for overlay tests (two L3s joined).
 #[cfg(test)]
-mod peerlink_tests {
+pub(crate) mod test_link {
     use super::*;
-    use crate::mesh::MeshTunnel;
     use bytes::Bytes;
     use std::any::Any;
-    use std::net::IpAddr;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
 
     /// A datagram-only in-process link. It carries bare IP packets and nothing
     /// else, exactly the surface L3 needs, so the test exercises the real
     /// netstack dial/bind path rather than a mock of it.
-    struct TestLink {
+    pub(crate) struct TestLink {
         tx: mpsc::UnboundedSender<Vec<u8>>,
         rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     }
 
     impl TestLink {
-        fn pair() -> (Arc<TestLink>, Arc<TestLink>) {
+        pub(crate) fn pair() -> (Arc<TestLink>, Arc<TestLink>) {
             let (a_tx, a_rx) = mpsc::unbounded_channel();
             let (b_tx, b_rx) = mpsc::unbounded_channel();
             (
@@ -4230,6 +4228,19 @@ mod peerlink_tests {
             rx.recv().await.map(Bytes::from).ok_or_else(|| anyhow!("test link closed"))
         }
     }
+}
+
+#[cfg(test)]
+mod peerlink_tests {
+    use super::*;
+    use crate::mesh::MeshTunnel;
+    use bytes::Bytes;
+    use std::any::Any;
+    use std::net::IpAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    use super::test_link::TestLink;
 
     fn identity() -> Identity {
         identity_and_key().0

@@ -82,6 +82,11 @@ pty-server = ["dispatch"]
 # sshd status; nothing is written). Off: the peer gets a named
 # `shell-bootstrap-deny`.
 ssh-bootstrap = []
+# The built-in ssh server: tunlion owns port 22 on this device's overlay
+# addresses (captured in the packet path, in front of any sshd), and every
+# login is the shell decision (`shell_gate`, `login_account::resolve`). It
+# spawns through the same exec and PTY paths the native shell uses.
+ssh-server = ["l3", "exec-server", "pty-server", "dep:russh"]
 # Fault-injection hooks the peer-loop paths read. The CLI forwards its own
 # `test-hooks` feature here, so a gate build injects into the moved code too.
 test-hooks = []
@@ -135,6 +140,13 @@ tokio = { version = "1.52.3", features = ["full"] }
 webrtc = "0.17.1"
 # Userspace L3 netstack (zero privilege, no OS device). Only with `l3`.
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"], optional = true }
+# The built-in ssh server on the overlay address (`ssh_server`, feature
+# `ssh-server`). Pinned exactly: it parses bytes from the network before any
+# decision. No default features: the ring backend the workspace already ships
+# (no aws-lc C build), no RSA/DSA/ECDSA/SHA-1/CBC/DH (the host key is the
+# device's Ed25519 key, and OpenSSH 8+ negotiates curve25519 or ML-KEM), and
+# ML-KEM so OpenSSH 10 does not warn that the session is not post-quantum.
+russh = { version = "=0.67.1", default-features = false, features = ["ring", "kex-mlkem"], optional = true }
 
 # The mount server's directory-relative ("*at") calls are POSIX; the non-unix
 # arm is std-only (Windows mounts go through WinFsp). Same version as the CLI.

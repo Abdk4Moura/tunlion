@@ -69,19 +69,46 @@ pub(crate) struct PeerFacts {
 
 /// [`PeerFacts`] for `peer`, read from this device's stores.
 pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
-    use filament_peerloop::access_store::member_keys;
     let member = key_member(peer);
     let key_groups = member.as_ref().map(|m| m.groups.clone());
     let theirs = crate::device_names::cert_named(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
-    let (Some(theirs), Ok(mine)) = (theirs, crate::overlay::overlay_pubkey_bytes()) else {
-        return PeerFacts { in_mesh: false, key_groups };
-    };
-    let in_mesh = crate::access_book::read(|ps| {
-        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
-        members.contains(&mine) && members.contains(&theirs)
-    })
-    .unwrap_or(false);
+    let in_mesh = theirs.is_some_and(|k| in_my_mesh(&k));
     PeerFacts { in_mesh, key_groups }
+}
+
+/// Are this device and the device with key `theirs` both members of this
+/// device's mesh (so an owner-proof grant between them counts)?
+pub(crate) fn in_my_mesh(theirs: &[u8; 32]) -> bool {
+    use filament_peerloop::access_store::member_keys;
+    let Ok(mine) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    crate::access_book::read(|ps| {
+        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
+        members.contains(&mine) && members.contains(theirs)
+    })
+    .unwrap_or(false)
+}
+
+/// The sentence a plain ssh client is shown when THIS device refuses a login
+/// on its built-in ssh server: who (`who`, this device's name for the
+/// peer), as which account, why (the refusal's own words, the ones `tunlion
+/// shell` prints for it), and what would allow it, from the same grant
+/// spelling every remedy uses. One line, no colour: it lands on a plain ssh
+/// client's stderr. `named`: the login asked for `account` by name (else it is
+/// this device's default account, which a grant with no account covers).
+pub(crate) fn ssh_refusal_sentence(r: &Refusal, who: &str, account: &str, named: bool, in_mesh: bool) -> String {
+    let here = crate::display_name();
+    let why = filament_peerloop::refusal::strip_request_suffix(&r.reason);
+    let on = if named { format!("{account}@{here}") } else { here.clone() };
+    let allow = match r.code {
+        Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell if in_mesh => {
+            format!("; to allow it, run with owner proof: {}", grant_shell_cmd(&word(who), &word(&on)))
+        }
+        Code::ShellOff | Code::NotGranted | Code::Revoked | Code::OwnerShell => {
+            format!("; to allow it, run on {here}: {}", grant_shell_cmd(&word(who), &word(&on)))
+        }
+        _ => String::new(),
+    };
+    format!("tunlion: {who} may not log in to {here} as {account}: {why}{allow}")
 }
 
 /// What lets THIS device open a shell on `peer`: for a device of the same

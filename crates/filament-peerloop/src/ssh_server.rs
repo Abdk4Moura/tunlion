@@ -1,0 +1,965 @@
+//! The built-in ssh server on this device's overlay addresses.
+//!
+//! tunlion owns TCP 22 on the overlay addresses: the peers' packets to it
+//! reach the daemon's own TCP stack in the packet path
+//! ([`crate::l3::L3::capture_listen`]), never the host's, so it works with an
+//! sshd listening on `0.0.0.0:22` and leaves that sshd on every other address.
+//!
+//! WHO: a connection's overlay source address is the peer's proven device key
+//! (the gate admits a peer's packets only from its own overlay addresses,
+//! which derive from its key: [`crate::l3::gate::Gate::device_at`]). So the
+//! ssh layer proves nobody itself: every client from a known address gets in
+//! with the `none` method (or any key it offers, for clients that never try
+//! `none`), and an unknown source is refused before any channel.
+//!
+//! WHAT: every session, command, subsystem and forward asks the one ssh
+//! decision, [`admit`]: the shell gate for that key
+//! ([`crate::shell_gate::shell_gate_for_key`], the engine question `tunlion
+//! shell` asks) and the account for the login name
+//! ([`crate::shell::admit::ssh_login_for`] over
+//! [`crate::login_account::resolve`]). A refusal is one sentence on the
+//! client's stderr and a non-zero exit, worded by the host from the same
+//! refusal `tunlion shell` prints, never a silent drop. A live connection is
+//! asked again on the revocation ticker and at lockdown, and ends with the
+//! sentence when the answer turns.
+//!
+//! SERVED: a login shell or a command on a pseudoterminal (pty-req, window
+//! changes, exit codes), a command on pipes (exec: scp, rsync, VS Code), the
+//! sftp subsystem (the system's sftp-server, run as the account), and local
+//! forwarding (`-L`) to this device's loopback only, which a shell reaches
+//! anyway. Refused: remote forwarding (`-R`, said on the session's stderr),
+//! agent forwarding, X11, streamlocal. No banner, no MOTD.
+//!
+//! Nothing is written to `~/.ssh` or `/etc/ssh`: the host key is this
+//! device's own Ed25519 key ([`host_key`]), which every peer already holds,
+//! so `tunlion ssh` pins it with no round trip and plain ssh asks once.
+//!
+//! Spawning is the native shell's: [`crate::shell::exec_server::prepare_exec`]
+//! for commands (argv exact, the account's environment, the same user drop)
+//! and the host's PTY spawn for terminals ([`SshHost::open_terminal`]).
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+use russh::keys::PrivateKey;
+use russh::server::{Auth, ChannelOpenHandle, Msg, Session};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelWriteHalf, Disconnect, MethodKind, MethodSet, Sig};
+use tokio::io::{AsyncWriteExt, AsyncWrite};
+
+use crate::access_store::SharedAccessStore;
+use crate::host::{HostServices, LogSink};
+use crate::l2::mux::TreeSignal;
+use crate::login_account::Login;
+use crate::mesh::MeshTunnel;
+use crate::refusal::{Code, Refusal};
+use crate::shell::exec::{ExecChild, ExecProcess};
+use crate::shell::ShellHost;
+
+/// The port the built-in server owns on the overlay addresses.
+pub const SSH_PORT: u16 = 22;
+
+/// What the host supplies: machine facts and process effects only. Every
+/// decision (who, which account, what is served) is in this module.
+pub trait SshHost: Send + Sync {
+    /// The native exec path's process primitive.
+    fn exec_process(&self) -> Arc<dyn ExecProcess>;
+    /// The shell argv a terminal runs for the user drop `drop_to` (the native
+    /// shell's `PtyBackend::shell_argv`).
+    fn shell_argv(&self, drop_to: &Option<String>) -> Vec<String>;
+    /// This daemon cannot switch to `drop_to` (the native shell's admission
+    /// fact: a switch needs a root daemon and a platform that can).
+    fn user_drop_unavailable(&self, drop_to: &Option<String>) -> bool;
+    /// Start `argv` on a pseudoterminal, or say why not.
+    fn open_terminal(&self, argv: &[String], cols: u16, rows: u16, term: &str) -> Result<Terminal, String>;
+    /// The system's sftp-server program, if this machine has one.
+    fn sftp_server(&self) -> Option<PathBuf>;
+    /// The one sentence a refused client is shown: who (`who`, this device's
+    /// name for `peer`), as which account (`named`: the login asked for it by
+    /// name; else it is the default), why (the refusal's words, the ones
+    /// `tunlion shell` prints), and what would allow it.
+    fn refusal_sentence(&self, refusal: &Refusal, peer: &[u8; 32], who: &str, account: &str, named: bool) -> String;
+    /// The PKCS#8 bytes of this device's own key file (the overlay identity).
+    fn device_key_pkcs8(&self) -> Result<Vec<u8>, String>;
+}
+
+/// A program on a pseudoterminal: its output, its input and its control.
+pub struct Terminal {
+    pub output: Box<dyn std::io::Read + Send>,
+    pub input: Box<dyn std::io::Write + Send>,
+    pub control: Box<dyn TerminalControl>,
+}
+
+/// What the server drives on a running terminal.
+pub trait TerminalControl: Send {
+    fn resize(&mut self, cols: u16, rows: u16);
+    /// Wait for the program to end (its output has ended) and give its exit
+    /// code. Blocking.
+    fn wait(&mut self) -> Option<u32>;
+    /// End the program now and reap it. Blocking.
+    fn end(&mut self);
+}
+
+/// The accounts this machine lends (the `shell-user` setting as the receive
+/// loop holds it, live): read at every login.
+static LEND: RwLock<Option<String>> = RwLock::new(None);
+
+/// The receive loop's `shell-user` now (at start and at every reconfigure).
+pub fn set_lend(shell_user: &Option<String>) {
+    *LEND.write().unwrap_or_else(|p| p.into_inner()) = shell_user.clone();
+}
+
+fn lend() -> Option<String> {
+    LEND.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Everything a connection asks with.
+pub struct Served {
+    pub host: Arc<dyn HostServices>,
+    pub cache: SharedAccessStore,
+    pub ssh: Arc<dyn SshHost>,
+    pub log: Arc<dyn LogSink>,
+}
+
+/// Who is asking: the key behind the connection's overlay source address,
+/// and this device's name for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub key: [u8; 32],
+    pub name: String,
+}
+
+/// May `peer` log in here as `user` (the ssh login name)? THE ssh decision:
+/// a cut device is refused as a live session is ended
+/// ([`crate::liveness::session_end`]), then the engine's shell question
+/// ([`crate::shell_gate::shell_gate_for_key`]), then the account
+/// ([`crate::shell::admit::ssh_login_for`]), then whether this daemon can
+/// switch to it. Reads the store: call off the async threads.
+pub fn admit(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: &Peer,
+    user: &str,
+    shell_user: &Option<String>,
+    drop_unavailable: impl Fn(&Option<String>) -> bool,
+) -> Result<Login, Refusal> {
+    let name = Some(peer.name.clone());
+    if let Some(end) = crate::liveness::session_end(host, Some(&peer.key), None) {
+        let mut r = Refusal::new(end.code, name);
+        r.reason = end.reason;
+        r.ended_at = end.ended_at;
+        return Err(r);
+    }
+    let gate = crate::shell_gate::shell_gate_for_key(host, cache, Some(peer.key), name.clone());
+    if !gate.allowed() {
+        return Err(gate.refusal());
+    }
+    let login = crate::shell::admit::ssh_login_for(&host.daemon_account(), user, &gate, shell_user, &host.machine_label())?;
+    if login.switch && drop_unavailable(&login.drop_to()) {
+        return Err(Refusal::new(Code::UserDropUnavailable, name));
+    }
+    Ok(login)
+}
+
+/// This device's ssh host key: its own Ed25519 key (the overlay identity),
+/// from the key file's PKCS#8 bytes. Refused unless it is exactly the key
+/// `expect` names (the device's public key every peer holds), so the server
+/// can never present a key `tunlion ssh` did not pin. Pure.
+pub fn host_key(pkcs8: &[u8], expect: &[u8; 32]) -> Result<PrivateKey, String> {
+    let seed = ed25519_seed(pkcs8).ok_or("this device's key file is not an Ed25519 PKCS#8 key")?;
+    let pair = Ed25519Keypair::from_seed(&seed);
+    if pair.public.0 != *expect {
+        return Err("this device's key file does not hold its own key".to_string());
+    }
+    PrivateKey::new(KeypairData::Ed25519(pair), "").map_err(|e| e.to_string())
+}
+
+/// The known_hosts key for the built-in server of the device whose key is
+/// `device` (`ssh-ed25519 <base64>`): what `tunlion ssh` pins from the store
+/// with no round trip, because the server's host key IS the device key
+/// ([`host_key`]). Pure.
+pub fn host_key_line(device: &[u8; 32]) -> String {
+    let key = russh::keys::ssh_key::PublicKey::from(russh::keys::ssh_key::public::Ed25519PublicKey(*device));
+    key.to_openssh().unwrap_or_default()
+}
+
+/// The 32-byte seed of an Ed25519 PKCS#8 document (RFC 8410), v1 or v2 (the
+/// form ring writes). Pure.
+fn ed25519_seed(doc: &[u8]) -> Option<[u8; 32]> {
+    // SEQUENCE, version 0 or 1, AlgorithmIdentifier { 1.3.101.112 },
+    // OCTET STRING { OCTET STRING (32) }.
+    const ALG_AND_KEY: [u8; 11] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    if doc.len() < 2 + 3 + ALG_AND_KEY.len() + 32 || doc[0] != 0x30 || usize::from(doc[1]) + 2 != doc.len() {
+        return None;
+    }
+    if doc[2..4] != [0x02, 0x01] || doc[4] > 1 {
+        return None;
+    }
+    let rest = doc.get(5..)?;
+    if !rest.starts_with(&ALG_AND_KEY) {
+        return None;
+    }
+    rest.get(ALG_AND_KEY.len()..ALG_AND_KEY.len() + 32)?.try_into().ok()
+}
+
+/// The server's protocol settings.
+fn config(key: PrivateKey) -> russh::server::Config {
+    let mut c = russh::server::Config::default();
+    c.server_id = russh::SshId::Standard("SSH-2.0-tunlion".into());
+    c.keys = vec![key];
+    // `none` is the proof (the overlay already proved the device); a client
+    // that never tries it may offer a key or answer no prompts.
+    c.methods = MethodSet::from(&[MethodKind::None, MethodKind::PublicKey, MethodKind::KeyboardInteractive][..]);
+    // Nothing is checked at auth time, so nothing to hide in its timing.
+    c.auth_rejection_time = std::time::Duration::ZERO;
+    c.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+    c.max_auth_attempts = 4;
+    // Like sshd: an idle session stays. A client that vanished is found by
+    // keepalives it fails to answer.
+    c.inactivity_timeout = None;
+    c.keepalive_interval = Some(std::time::Duration::from_secs(30));
+    c.keepalive_max = 4;
+    c.max_channels = 64;
+    c
+}
+
+/// A v4 peer arrives from the served stack as an IPv4-mapped IPv6 address.
+fn unmapped(a: IpAddr) -> IpAddr {
+    match a {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(a),
+        v4 => v4,
+    }
+}
+
+/// Serve ssh on this device's overlay addresses until the overlay goes (or
+/// the caller drops this future). `Err` says why it could not start.
+#[cfg(feature = "mesh")]
+pub async fn serve(tunnel: Arc<dyn MeshTunnel>, served: Arc<Served>) -> Result<(), String> {
+    let expect = served.host.overlay_pubkey()?;
+    let key = host_key(&served.ssh.device_key_pkcs8()?, &expect)?;
+    let listener = tunnel.capture_listen(SSH_PORT).await?;
+    served.log.say(&format!("  ssh on the overlay: port {SSH_PORT}, as this device's grants allow"));
+    let config = Arc::new(config(key));
+    loop {
+        let (stream, src) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("the overlay's served stack ended ({e})"))?;
+        let peer = tunnel.device_at(unmapped(src)).map(|(key, name)| Peer { key, name });
+        let handler = Connection::new(served.clone(), peer);
+        let config = config.clone();
+        tokio::spawn(async move {
+            if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
+                let _ = session.await;
+            }
+        });
+    }
+}
+
+/// One ssh connection.
+struct Connection {
+    served: Arc<Served>,
+    peer: Option<Peer>,
+    user: String,
+    /// The client asked for remote forwarding, which is refused: said on the
+    /// first session's stderr (the global request has no words of its own).
+    remote_forward: Arc<AtomicBool>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(w) = self.watcher.take() {
+            w.abort();
+        }
+    }
+}
+
+/// What a session channel was asked to run.
+enum Start {
+    Shell,
+    Exec(String),
+    Sftp,
+}
+
+/// What every channel task of one connection needs.
+#[derive(Clone)]
+struct Who {
+    served: Arc<Served>,
+    peer: Peer,
+    user: String,
+    remote_forward: Arc<AtomicBool>,
+}
+
+impl Who {
+    /// [`admit`] off the async threads, with the live lend set. A task that
+    /// could not run is a busy store.
+    async fn admit(&self) -> Result<Login, Refusal> {
+        let me = self.clone();
+        crate::sim_rt::run_blocking(move || {
+            let ssh = me.served.ssh.clone();
+            admit(me.served.host.as_ref(), &me.served.cache, &me.peer, &me.user, &lend(), |d| ssh.user_drop_unavailable(d))
+        })
+        .await
+        .unwrap_or_else(|_| Err(Refusal::new(Code::Busy, Some(self.peer.name.clone()))))
+    }
+
+    fn sentence(&self, r: &Refusal) -> String {
+        let (account, named) = crate::shell::admit::ssh_account_asked(&self.served.host.daemon_account(), &self.user, &lend());
+        self.served.ssh.refusal_sentence(r, &self.peer.key, &self.peer.name, &account, named)
+    }
+
+    fn log_refused(&self, what: &str, r: &Refusal) {
+        self.served.log.say(&format!("ssh: {what} refused: {} as {}: {}", self.peer.name, self.user, r.reason));
+    }
+}
+
+impl Connection {
+    fn new(served: Arc<Served>, peer: Option<Peer>) -> Connection {
+        Connection { served, peer, user: String::new(), remote_forward: Arc::new(AtomicBool::new(false)), watcher: None }
+    }
+
+    fn who(&self) -> Option<Who> {
+        Some(Who {
+            served: self.served.clone(),
+            peer: self.peer.clone()?,
+            user: self.user.clone(),
+            remote_forward: self.remote_forward.clone(),
+        })
+    }
+
+    /// In by the overlay's proof, or not at all: a source address no peer
+    /// holds gets no method to try.
+    fn auth(&mut self, user: &str) -> Auth {
+        if self.peer.is_none() {
+            return Auth::Reject { proceed_with_methods: Some(MethodSet::empty()), partial_success: false };
+        }
+        self.user = user.to_string();
+        Auth::Accept
+    }
+}
+
+impl russh::server::Handler for Connection {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        Ok(self.auth(user))
+    }
+
+    async fn auth_publickey_offered(&mut self, user: &str, _offer: russh::server::PublicKeyOffer<'_>) -> Result<Auth, Self::Error> {
+        Ok(self.auth(user))
+    }
+
+    async fn auth_publickey(&mut self, user: &str, _key: russh::server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        Ok(self.auth(user))
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        _response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(self.auth(user))
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(who) = self.who() {
+            self.watcher = Some(tokio::spawn(watch(who, session.handle())));
+        }
+        Ok(())
+    }
+
+    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, _session: &mut Session) -> Result<(), Self::Error> {
+        let Some(who) = self.who() else {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(session_channel(channel, who));
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let Some(who) = self.who() else {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
+        let target = host_to_connect.to_string();
+        tokio::spawn(forward_local(channel, reply, who, target, port_to_connect));
+        Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<Msg>,
+        _socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        Ok(())
+    }
+
+    async fn channel_open_x11(
+        &mut self,
+        _channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _single_connection: bool,
+        _x11_auth_protocol: &str,
+        _x11_auth_cookie: &str,
+        _x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
+    async fn env_request(&mut self, channel: ChannelId, _name: &str, _value: &str, session: &mut Session) -> Result<(), Self::Error> {
+        // The account's own environment, as sshd builds it; nothing the
+        // client sends is passed on.
+        session.channel_failure(channel)
+    }
+
+    async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn exec_request(&mut self, channel: ChannelId, _data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn subsystem_request(&mut self, channel: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
+        if name == "sftp" {
+            session.channel_success(channel)
+        } else {
+            session.channel_failure(channel)
+        }
+    }
+
+    async fn agent_request(&mut self, _channel: ChannelId, _session: &mut Session) -> Result<bool, Self::Error> {
+        // Off: the client's agent never reaches this device.
+        Ok(false)
+    }
+
+    async fn tcpip_forward(&mut self, _address: &str, _port: &mut u32, _session: &mut Session) -> Result<bool, Self::Error> {
+        self.remote_forward.store(true, Ordering::Relaxed);
+        Ok(false)
+    }
+}
+
+/// Why `ssh -R` is refused, said on the first session's stderr.
+pub const REMOTE_FORWARD_REFUSED: &str =
+    "tunlion: remote forwarding (ssh -R) is not offered; to share a port of the machine you type on, run `tunlion expose <port>` there";
+
+/// Ask the decision again while the connection lives: on the revocation
+/// ticker and at once when lockdown begins. A refusal ends the connection
+/// with its sentence (OpenSSH prints a disconnect's words); a busy store is no
+/// answer.
+async fn watch(who: Who, handle: russh::server::Handle) {
+    let mut tick = tokio::time::interval(who.served.host.revoke_recheck_interval());
+    tick.tick().await;
+    let mut served = crate::access_gate::ServedSession::begin();
+    loop {
+        served.tick_or_lockdown(&mut tick).await;
+        match who.admit().await {
+            Err(r) if r.code != Code::Busy => {
+                who.log_refused("session", &r);
+                let _ = handle.disconnect(Disconnect::ByApplication, who.sentence(&r), String::new()).await;
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A channel's end, with a sentence on stderr: written, the exit status, EOF
+/// and close, in the order OpenSSH reads them.
+async fn refuse(tx: &ChannelWriteHalf<Msg>, sentence: &str, status: u32, raw: bool) {
+    let nl = if raw { "\r\n" } else { "\n" };
+    let _ = tx.extended_data_bytes(1, format!("{sentence}{nl}").into_bytes()).await;
+    finish(tx, status).await;
+}
+
+async fn finish(tx: &ChannelWriteHalf<Msg>, status: u32) {
+    let _ = tx.exit_status(status).await;
+    let _ = tx.eof().await;
+    let _ = tx.close().await;
+}
+
+/// One session channel: collect the terminal request, wait for what to run,
+/// ask the decision, run it.
+async fn session_channel(channel: Channel<Msg>, who: Who) {
+    let (mut rx, tx) = channel.split();
+    let mut pty: Option<(String, u16, u16)> = None;
+    let mut early: Vec<u8> = Vec::new();
+    let mut early_eof = false;
+    let start = loop {
+        match rx.wait().await {
+            Some(ChannelMsg::RequestPty { term, col_width, row_height, .. }) => {
+                pty = Some((term, clamp_size(col_width), clamp_size(row_height)));
+            }
+            Some(ChannelMsg::WindowChange { col_width, row_height, .. }) => {
+                if let Some(p) = pty.as_mut() {
+                    p.1 = clamp_size(col_width);
+                    p.2 = clamp_size(row_height);
+                }
+            }
+            Some(ChannelMsg::RequestShell { .. }) => break Start::Shell,
+            Some(ChannelMsg::Exec { command, .. }) => break Start::Exec(String::from_utf8_lossy(&command).into_owned()),
+            Some(ChannelMsg::RequestSubsystem { name, .. }) if name == "sftp" => break Start::Sftp,
+            // Input sent before the command started waits for it (bounded).
+            Some(ChannelMsg::Data { data }) if early.len() + data.len() <= 256 * 1024 => early.extend_from_slice(&data),
+            Some(ChannelMsg::Eof) => early_eof = true,
+            Some(ChannelMsg::Close) | None => return,
+            Some(_) => {}
+        }
+    };
+    let raw = pty.is_some() && !matches!(start, Start::Sftp);
+    if who.remote_forward.swap(false, Ordering::Relaxed) {
+        let nl = if raw { "\r\n" } else { "\n" };
+        let _ = tx.extended_data_bytes(1, format!("{REMOTE_FORWARD_REFUSED}{nl}").into_bytes()).await;
+    }
+    let login = match who.admit().await {
+        Ok(l) => l,
+        Err(r) => {
+            who.log_refused("login", &r);
+            refuse(&tx, &who.sentence(&r), 1, raw).await;
+            return;
+        }
+    };
+    who.served.log.say(&format!("ssh: {} logged in as {}", who.peer.name, login.account));
+    match (start, pty) {
+        (Start::Sftp, _) => match who.served.ssh.sftp_server() {
+            Some(p) => run_exec(rx, tx, &who, &login, vec![p.to_string_lossy().into_owned()], early, early_eof).await,
+            None => {
+                let s = format!("tunlion: {} has no sftp-server, so sftp and scp cannot run there; `scp -O` copies through the shell instead", who.served.host.machine_label());
+                refuse(&tx, &s, 127, false).await;
+            }
+        },
+        (start, Some((term, cols, rows))) => {
+            let cmd = match start {
+                Start::Exec(c) => c,
+                _ => String::new(),
+            };
+            run_terminal(rx, tx, &who, &login, &cmd, (term, cols, rows), early).await
+        }
+        (Start::Shell, None) => {
+            let argv = ShellHost::new(&account_shell(&who, &login)).interactive_args();
+            run_exec(rx, tx, &who, &login, argv, early, early_eof).await
+        }
+        (Start::Exec(cmd), None) => {
+            let argv = ShellHost::new(&account_shell(&who, &login)).exec_cmd_args(&cmd);
+            run_exec(rx, tx, &who, &login, argv, early, early_eof).await
+        }
+    }
+}
+
+/// A terminal size from the wire: a u32 the client chose, capped.
+fn clamp_size(n: u32) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+/// The shell a command runs under for `login`, as sshd picks it: the
+/// account's login shell, else the shell a terminal here runs.
+fn account_shell(who: &Who, login: &Login) -> Vec<String> {
+    let drop = login.drop_to();
+    let process = who.served.ssh.exec_process();
+    match process.user_context(drop.as_deref()).ok().and_then(|u| u.shell).filter(|s| !s.is_empty()) {
+        Some(shell) => vec![shell],
+        None => {
+            // The terminal's argv without its user-drop prefix: the exec path
+            // applies the drop itself.
+            let argv = who.served.ssh.shell_argv(&None);
+            if argv.is_empty() {
+                vec!["/bin/sh".to_string()]
+            } else {
+                argv
+            }
+        }
+    }
+}
+
+/// A channel signal, as the tree signal the exec path delivers.
+fn tree_signal(s: &Sig) -> Option<TreeSignal> {
+    match s {
+        Sig::INT => Some(TreeSignal::Interrupt),
+        Sig::TERM => Some(TreeSignal::Terminate),
+        Sig::HUP => Some(TreeSignal::Hangup),
+        Sig::KILL => Some(TreeSignal::Kill),
+        _ => None,
+    }
+}
+
+/// A command on pipes: spawned by the native exec path, stdout and stderr to
+/// the channel, stdin from it, signals to its process group, its exit code.
+async fn run_exec(
+    mut rx: russh::ChannelReadHalf,
+    tx: ChannelWriteHalf<Msg>,
+    who: &Who,
+    login: &Login,
+    argv: Vec<String>,
+    early: Vec<u8>,
+    early_eof: bool,
+) {
+    let process = who.served.ssh.exec_process();
+    let drop = login.drop_to();
+    let log = who.served.log.clone();
+    let spawned = crate::sim_rt::run_blocking(move || {
+        crate::shell::exec_server::prepare_exec(process.as_ref(), &argv, &[], None, false, drop.as_deref(), log.as_ref())
+            .map_err(|r| r.err)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let mut child: Box<dyn ExecChild> = match spawned {
+        Ok(c) => c,
+        Err(why) => {
+            let s = format!("tunlion: {} could not start it: {why}", who.served.host.machine_label());
+            refuse(&tx, &s, 127, false).await;
+            return;
+        }
+    };
+    let mut stdin = child.take_stdin();
+    if let Some(w) = stdin.as_mut() {
+        if !early.is_empty() && w.write_all(&early).await.is_err() {
+            stdin = None;
+        }
+    }
+    if early_eof {
+        if let Some(mut w) = stdin.take() {
+            let _ = w.shutdown().await;
+        }
+    }
+    let out = pump(child.take_stdout(), tx.make_writer());
+    let err = pump(child.take_stderr(), tx.make_writer_ext(Some(1)));
+    let status = loop {
+        tokio::select! {
+            exit = child.wait() => break exit.ok().and_then(|e| e.wire_code()),
+            msg = rx.wait() => match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    if let Some(w) = stdin.as_mut() {
+                        if w.write_all(&data).await.is_err() {
+                            stdin = None;
+                        }
+                    }
+                }
+                Some(ChannelMsg::Eof) => {
+                    if let Some(mut w) = stdin.take() {
+                        let _ = w.shutdown().await;
+                    }
+                }
+                Some(ChannelMsg::Signal { signal }) => {
+                    if let Some(sig) = tree_signal(&signal) {
+                        child.signal_group(sig);
+                    }
+                }
+                Some(ChannelMsg::Close) | None => {
+                    // The client is gone: the whole tree, by the exec path's ladder.
+                    out.abort();
+                    err.abort();
+                    crate::shell::exec_server::stop_session_tree(child.as_mut(), TreeSignal::Hangup, false, "the ssh client closed", who.served.log.as_ref()).await;
+                    return;
+                }
+                Some(_) => {}
+            },
+        }
+    };
+    // Everything the command wrote, then its status.
+    let _ = out.await;
+    let _ = err.await;
+    finish(&tx, status.map(|c| c as u32).unwrap_or(255)).await;
+}
+
+/// Copy one of a command's outputs to the channel until it ends.
+fn pump(from: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>, mut to: impl AsyncWrite + Unpin + Send + 'static) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Some(mut from) = from {
+            let _ = tokio::io::copy(&mut from, &mut to).await;
+            let _ = to.flush().await;
+        }
+    })
+}
+
+/// A login shell or a command on a pseudoterminal, spawned by the host the
+/// way `tunlion shell` spawns one: its output to the channel, input and
+/// window changes from it, its exit code.
+async fn run_terminal(
+    mut rx: russh::ChannelReadHalf,
+    tx: ChannelWriteHalf<Msg>,
+    who: &Who,
+    login: &Login,
+    cmd: &str,
+    (term, cols, rows): (String, u16, u16),
+    early: Vec<u8>,
+) {
+    let shell = ShellHost::new(&who.served.ssh.shell_argv(&login.drop_to()));
+    let argv = if cmd.is_empty() { shell.interactive_args() } else { shell.exec_cmd_args(cmd) };
+    let ssh = who.served.ssh.clone();
+    let opened = crate::sim_rt::run_blocking(move || ssh.open_terminal(&argv, cols, rows, &term))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let Terminal { mut output, mut input, mut control } = match opened {
+        Ok(t) => t,
+        Err(why) => {
+            let s = format!("tunlion: {} could not start a terminal: {why}", who.served.host.machine_label());
+            refuse(&tx, &s, 127, true).await;
+            return;
+        }
+    };
+    // The terminal's file handles are blocking: one thread reads, one writes.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match output.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(b) = in_rx.recv() {
+            if input.write_all(&b).and_then(|_| input.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    if !early.is_empty() {
+        let _ = in_tx.send(early);
+    }
+    loop {
+        tokio::select! {
+            chunk = out_rx.recv() => match chunk {
+                Some(b) => {
+                    if tx.data_bytes(b).await.is_err() {
+                        break;
+                    }
+                }
+                // The program ended (its terminal closed).
+                None => {
+                    let code = crate::sim_rt::run_blocking(move || control.wait()).await.ok().flatten();
+                    finish(&tx, code.unwrap_or(255)).await;
+                    return;
+                }
+            },
+            msg = rx.wait() => match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    let _ = in_tx.send(data.to_vec());
+                }
+                Some(ChannelMsg::WindowChange { col_width, row_height, .. }) => {
+                    control.resize(clamp_size(col_width), clamp_size(row_height));
+                }
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            },
+        }
+    }
+    // The client is gone before the program: end it.
+    let _ = crate::sim_rt::run_blocking(move || control.end()).await;
+}
+
+/// Local forwarding (`ssh -L`, VS Code's tunnel): to this device's loopback
+/// only, the reach a shell here already has (the engine's loopback rule rests
+/// on shell the same way), for a login the decision admits.
+async fn forward_local(channel: Channel<Msg>, reply: ChannelOpenHandle, who: Who, target: String, port: u32) {
+    let refuse_open = |reason: String| ChannelOpenFailure::Other { code: 1, reason };
+    let Some(addrs) = loopback_targets(&target, port) else {
+        let here = who.served.host.machine_label();
+        reply
+            .reject(refuse_open(format!("tunlion: forwarding reaches only {here}'s own loopback (localhost, 127.0.0.1, ::1), not {target}")))
+            .await;
+        return;
+    };
+    if let Err(r) = who.admit().await {
+        who.log_refused("forward", &r);
+        reply.reject(refuse_open(who.sentence(&r))).await;
+        return;
+    }
+    let mut stream = None;
+    for a in addrs {
+        if let Ok(s) = tokio::net::TcpStream::connect(a).await {
+            stream = Some(s);
+            break;
+        }
+    }
+    let Some(mut tcp) = stream else {
+        reply.reject(ChannelOpenFailure::ConnectFailed).await;
+        return;
+    };
+    reply.accept().await;
+    let mut ch = channel.into_stream();
+    let _ = tokio::io::copy_bidirectional(&mut ch, &mut tcp).await;
+}
+
+/// The loopback addresses a forward to `host:port` may dial, or `None` when
+/// the target is not this device's loopback. Pure.
+pub fn loopback_targets(host: &str, port: u32) -> Option<Vec<std::net::SocketAddr>> {
+    let port = u16::try_from(port).ok().filter(|p| *p != 0)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ips: Vec<IpAddr> = if host.eq_ignore_ascii_case("localhost") {
+        vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)]
+    } else {
+        let ip: IpAddr = host.parse().ok()?;
+        if !ip.is_loopback() {
+            return None;
+        }
+        vec![ip]
+    };
+    Some(ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, port)).collect())
+}
+
+#[cfg(all(test, unix))]
+#[path = "ssh_server_tests.rs"]
+mod e2e;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    /// THE ssh decision has one home: `admit` asks the shell gate for the key
+    /// and the account for the login name, and nothing else in the crate asks
+    /// either for an ssh login. The auth callbacks decide nothing (the overlay
+    /// proved the device; every use asks `admit`), and every way in to a
+    /// process or a socket asks `admit` first.
+    #[test]
+    fn one_function_decides_an_ssh_login() {
+        use tunlion_source_scan::{production, workspace_sources};
+        let body = |text: &str, f: &str| -> String {
+            let start = text.find(f).unwrap_or_else(|| panic!("{f} is gone"));
+            let rest = &text[start..];
+            let end = rest[1..].find("\nfn ").or_else(|| rest[1..].find("\nasync fn ")).or_else(|| rest[1..].find("\npub fn ")).map_or(rest.len(), |e| e + 1);
+            rest[..end].to_string()
+        };
+        let mine = production(tunlion_source_scan::source_static!("ssh_server.rs"));
+        // Only `admit` asks the gate or resolves an ssh account.
+        for call in ["shell_gate_for_key(", "ssh_login_for(", "login_account::resolve("] {
+            let hits = mine.matches(call).count();
+            assert_eq!(hits, if call == "login_account::resolve(" { 0 } else { 1 }, "{call} outside admit");
+            if hits == 1 {
+                assert!(body(&mine, "pub fn admit(").contains(call), "{call} outside admit");
+            }
+        }
+        for (rel, text) in workspace_sources(&["crates", "cli/src"]) {
+            if rel.contains("/tests/") || rel.ends_with("ssh_server.rs") || rel.ends_with("_tests.rs") {
+                continue;
+            }
+            let code = production(&text);
+            let calls = code.matches("ssh_login_for(").count() - code.matches("fn ssh_login_for(").count();
+            assert_eq!(calls, 0, "{rel} decides an ssh login");
+            if !rel.ends_with("shell_gate.rs") {
+                assert!(!code.contains("shell_gate_for_key("), "{rel} asks the key gate");
+            }
+        }
+        // The auth callbacks only take the overlay's word.
+        let auth = &mine[mine.find("    fn auth(&mut self, user: &str)").expect("auth")..];
+        let auth = &auth[..auth.find("\n    }\n").expect("its end")];
+        assert!(!auth.contains("admit") && !auth.contains("gate"), "auth decides nothing: {auth}");
+        // Every way in asks first.
+        let session = body(&mine, "async fn session_channel(");
+        let asked = session.find("who.admit().await").expect("a session asks");
+        for run in ["run_exec(", "run_terminal("] {
+            assert!(session.find(run).is_some_and(|at| at > asked), "{run} before the decision");
+        }
+        let forward = body(&mine, "async fn forward_local(");
+        let asked = forward.find("who.admit().await").expect("a forward asks");
+        assert!(forward.find("TcpStream::connect").is_some_and(|at| at > asked), "a connect before the decision");
+        assert!(body(&mine, "async fn watch(").contains("who.admit().await"), "a live connection is asked again");
+    }
+
+    #[test]
+    fn a_forward_reaches_only_this_devices_loopback() {
+        assert!(loopback_targets("localhost", 8080).is_some_and(|v| v.len() == 2));
+        assert_eq!(loopback_targets("127.0.0.1", 22).unwrap(), vec!["127.0.0.1:22".parse::<std::net::SocketAddr>().unwrap()]);
+        assert_eq!(loopback_targets("127.0.0.53", 53).unwrap(), vec!["127.0.0.53:53".parse::<std::net::SocketAddr>().unwrap()]);
+        assert_eq!(loopback_targets("::1", 443).unwrap(), vec!["[::1]:443".parse::<std::net::SocketAddr>().unwrap()]);
+        assert_eq!(loopback_targets("[::1]", 443).unwrap(), vec!["[::1]:443".parse::<std::net::SocketAddr>().unwrap()]);
+        for bad in ["10.0.0.1", "192.168.1.9", "example.com", "0.0.0.0", "::", "fdf1::1", "localhost.evil", ""] {
+            assert!(loopback_targets(bad, 80).is_none(), "{bad}");
+        }
+        assert!(loopback_targets("127.0.0.1", 0).is_none());
+        assert!(loopback_targets("127.0.0.1", 70000).is_none());
+    }
+
+    #[test]
+    fn the_host_key_is_the_devices_own_key_and_nothing_else() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let public: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let key = host_key(doc.as_ref(), &public).unwrap();
+        assert_eq!(key.public_key().key_data().ed25519().unwrap().0, public, "the ssh host key is the device key");
+        // What the client pins is what the server presents.
+        assert_eq!(host_key_line(&public), key.public_key().to_openssh().unwrap());
+        assert!(host_key_line(&public).starts_with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"));
+        // Another device's key is refused.
+        let other = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        assert!(host_key(other.as_ref(), &public).is_err());
+        // Garbage, truncation and trailing bytes are refused.
+        assert!(host_key(b"not a key", &public).is_err());
+        assert!(host_key(&doc.as_ref()[..40], &public).is_err());
+        let mut long = doc.as_ref().to_vec();
+        long.push(0);
+        assert!(host_key(&long, &public).is_err());
+    }
+
+    #[test]
+    fn a_v4_peer_is_named_by_its_v4_address() {
+        let v4: IpAddr = "198.18.3.4".parse().unwrap();
+        let mapped = IpAddr::V6(std::net::Ipv4Addr::new(198, 18, 3, 4).to_ipv6_mapped());
+        assert_eq!(unmapped(mapped), v4);
+        let v6: IpAddr = "fdf1:1af7:c30d::7".parse().unwrap();
+        assert_eq!(unmapped(v6), v6);
+    }
+
+    #[test]
+    fn signals_map_to_the_exec_paths_tree_signals() {
+        assert_eq!(tree_signal(&Sig::INT), Some(TreeSignal::Interrupt));
+        assert_eq!(tree_signal(&Sig::TERM), Some(TreeSignal::Terminate));
+        assert_eq!(tree_signal(&Sig::HUP), Some(TreeSignal::Hangup));
+        assert_eq!(tree_signal(&Sig::KILL), Some(TreeSignal::Kill));
+        assert_eq!(tree_signal(&Sig::USR1), None);
+    }
+}

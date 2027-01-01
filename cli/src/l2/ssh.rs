@@ -394,6 +394,23 @@ pub(crate) const NO_PROMPT_SSH_OPTS: [&str; 3] = [
 pub(crate) struct SshOutcome {
     pub code: i32,
     pub auth_refused: bool,
+    /// ssh never reached a server that holds the pinned key (refused or
+    /// unanswered connect, another host key): nothing ran.
+    pub never_connected: bool,
+}
+
+/// Whether ssh's stderr says it reached no server holding the key it was
+/// given: the connection failed, or the host presented another key. Pure.
+pub(crate) fn never_connected_in(stderr: &str) -> bool {
+    [
+        "Host key verification failed",
+        "Connection refused",
+        "Connection timed out",
+        "No route to host",
+        "Network is unreachable",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m))
 }
 
 /// Whether ssh's stderr says the server refused authentication. Only the
@@ -413,7 +430,8 @@ pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<Ss
     let mut err = child.stderr.take();
     let watcher = std::thread::spawn(move || {
         let mut refused = false;
-        let Some(err) = err.as_mut() else { return refused };
+        let mut unreached = false;
+        let Some(err) = err.as_mut() else { return (refused, unreached) };
         let mut buf = [0u8; 4096];
         let mut tail: Vec<u8> = Vec::new();
         loop {
@@ -424,7 +442,9 @@ pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<Ss
                     let _ = out.write_all(&buf[..n]);
                     let _ = out.flush();
                     tail.extend_from_slice(&buf[..n]);
-                    refused = refused || auth_refused_in(&String::from_utf8_lossy(&tail));
+                    let said = String::from_utf8_lossy(&tail);
+                    refused = refused || auth_refused_in(&said);
+                    unreached = unreached || never_connected_in(&said);
                     // Keep a short tail so a message split across reads still matches.
                     if tail.len() > 512 {
                         tail.drain(..tail.len() - 256);
@@ -432,11 +452,11 @@ pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<Ss
                 }
             }
         }
-        refused
+        (refused, unreached)
     });
     let status = child.wait()?;
-    let auth_refused = watcher.join().unwrap_or(false);
-    Ok(SshOutcome { code: status.code().unwrap_or(1), auth_refused })
+    let (auth_refused, never_connected) = watcher.join().unwrap_or((false, false));
+    Ok(SshOutcome { code: status.code().unwrap_or(1), auth_refused, never_connected })
 }
 
 /// ssh directly to a stable overlay host (no ProxyCommand), with the user's own
@@ -768,6 +788,17 @@ pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
 pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra: &[String], relay: bool) -> Result<()> {
     let peer = &crate::device_names::DeviceAddr::new(crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names()));
 
+    // The peer's own ssh server on its overlay address: no bootstrap, no key.
+    #[cfg(feature = "ssh-server")]
+    if let Some(outcome) = builtin_ssh(peer, extra)? {
+        // Nothing reached it (an older tunlion, whose overlay port 22 is its
+        // host's): the user's own sshd below.
+        if !(outcome.code == 255 && outcome.never_connected) {
+            return if outcome.code == 0 { Ok(()) } else { Err(crate::exit_codes::exit_with(outcome.code)) };
+        }
+        crate::ui::debug("the peer's overlay port 22 is not tunlion's ssh server; using its own sshd");
+    }
+
     // The bootstrap fetches host keys + sshd status only and installs NOTHING
     // on the peer; ssh authenticates with the user's own keys.
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
@@ -819,6 +850,65 @@ pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra
     } else {
         Err(crate::exit_codes::exit_with(outcome.code))
     }
+}
+
+/// The host alias the built-in server's pin is kept under: by device key, so
+/// a rename never leaves a stale pin, and apart from the user's own sshd's
+/// (`tunlion-<peer>`), which holds other keys.
+#[cfg(feature = "ssh-server")]
+fn builtin_host_alias(device: &[u8; 32]) -> String {
+    format!("tunlion-key-{}", hex::encode(&device[..16]))
+}
+
+/// The options every ssh to a built-in server gets: the pin from the store,
+/// checked strictly, never a prompt (the server asks for no key or password:
+/// the overlay already proved this device).
+#[cfg(feature = "ssh-server")]
+fn builtin_ssh_opts(alias: &str) -> Vec<String> {
+    let kh = crate::sshkeys::known_hosts_path();
+    [
+        format!("HostKeyAlias={alias}"),
+        format!("UserKnownHostsFile={}", kh.display()),
+        "GlobalKnownHostsFile=/dev/null".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
+        "BatchMode=yes".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "ServerAliveCountMax=4".to_string(),
+    ]
+    .into_iter()
+    .flat_map(|o| ["-o".to_string(), o])
+    .collect()
+}
+
+/// `tunlion ssh` to the peer's built-in ssh server, on every platform with a
+/// kernel overlay: its overlay address and its host key both derive from its
+/// device key, which this device holds, so there is no round trip before ssh
+/// starts. `None` when this machine's sockets do not reach the overlay, or no
+/// device here goes by that name; the caller then takes the user's own sshd.
+#[cfg(feature = "ssh-server")]
+fn builtin_ssh(peer: &crate::device_names::DeviceAddr, extra: &[String]) -> Result<Option<SshOutcome>> {
+    if !crate::l3_state::system_sockets_reach(&crate::l3_state::read_file_for(crate::daemon_alive())) {
+        return Ok(None);
+    }
+    let known = crate::device_names::known_devices();
+    let Some(key) = crate::device_names::key_named(&known, &crate::device_names::given_names_here(), peer.address_form()) else {
+        return Ok(None);
+    };
+    let alias = builtin_host_alias(&key);
+    crate::sshkeys::pin_host_keys(&alias, &[filament_peerloop::ssh_server::host_key_line(&key)])?;
+    let addr = filament_overlay::addr_from_pubkey(&key);
+    // `account@device` names the account; else ssh's own (the server takes
+    // a name it does not lend as the default).
+    let account = std::env::var("TUNLION_SSH_USER").ok().filter(|a| !a.is_empty()).or_else(crate::login_target::requested);
+    let dest = match account {
+        Some(a) => format!("{a}@{addr}"),
+        None => addr.to_string(),
+    };
+    let mut cmd = crate::platform::command("ssh");
+    cmd.args(builtin_ssh_opts(&alias));
+    push_ssh_args(&mut cmd, &dest, extra);
+    status_watching_auth(&mut cmd).map(Some)
 }
 
 /// ssh exit 255 is ssh's own connect/session failure (no sshd reachable, timed

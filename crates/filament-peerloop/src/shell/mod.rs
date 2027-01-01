@@ -68,13 +68,18 @@ impl ShellHost {
         }
     }
 
-    /// True when the argv is the `--shell-user` drop built by `shell_argv`.
-    fn is_user_drop(&self) -> bool {
-        self.argv.len() >= 3
-            && Path::new(&self.argv[0])
-                .file_name()
-                .and_then(|n| n.to_str())
-                == Some("runuser")
+    /// The `--shell-user` drop `shell_argv` built, if the argv is one: the
+    /// platform's login switch (`runuser -l -- <user>`, or `su -l <user>`
+    /// where there is no runuser).
+    fn user_drop(&self) -> Option<&'static str> {
+        if self.argv.len() < 3 {
+            return None;
+        }
+        match Path::new(&self.argv[0]).file_name().and_then(|n| n.to_str()) {
+            Some("runuser") => Some("runuser"),
+            Some("su") => Some("su"),
+            _ => None,
+        }
     }
 
     /// Args for spawning an INTERACTIVE login shell (PTY session).
@@ -97,11 +102,21 @@ impl ShellHost {
         // here would yield `runuser -c <cmd>`, and runuser with no user named
         // defaults to root: the one-shot command would run as root while the
         // operator asked for <user>. Keep the whole drop prefix instead.
-        if self.is_user_drop() {
-            let mut args = self.argv.clone();
-            let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
-            args.splice(at..at, ["-c".to_string(), cmd.to_string()]);
-            return args;
+        match self.user_drop() {
+            // runuser takes the command before `--` (after it, a second name).
+            Some("runuser") => {
+                let mut args = self.argv.clone();
+                let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+                args.splice(at..at, ["-c".to_string(), cmd.to_string()]);
+                return args;
+            }
+            // su hands the words after the account to its login shell.
+            Some(_) => {
+                let mut args = self.argv.clone();
+                args.extend(["-c".to_string(), cmd.to_string()]);
+                return args;
+            }
+            None => {}
         }
         let mut args = vec![self.argv[0].clone()];
         match self.kind {
@@ -170,6 +185,15 @@ mod tests {
             vec!["runuser", "-l", "-c", "id -un", "--", "nobody"]
         );
         assert_eq!(sh.interactive_args(), vec!["runuser", "-l", "--", "nobody"]);
+    }
+
+    // macOS has no runuser: `su -l <user>` and the command after the account,
+    // never as root.
+    #[test]
+    fn shell_host_exec_keeps_the_su_drop() {
+        let sh = ShellHost::new(&["su".into(), "-l".into(), "nobody".into()]);
+        assert_eq!(sh.exec_cmd_args("id -un"), vec!["su", "-l", "nobody", "-c", "id -un"]);
+        assert_eq!(sh.interactive_args(), vec!["su", "-l", "nobody"]);
     }
 }
 

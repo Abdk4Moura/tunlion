@@ -143,6 +143,8 @@ pub mod session;
 pub mod shell;
 pub mod login_account;
 pub mod shell_gate;
+#[cfg(feature = "ssh-server")]
+pub mod ssh_server;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sim_rt;

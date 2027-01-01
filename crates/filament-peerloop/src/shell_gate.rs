@@ -69,11 +69,27 @@ pub fn shell_gate(conn: &Conn, pid: &str) -> ShellGate {
             Some(peer_user != own_user)
         })
         .unwrap_or(false);
+    let mut gate = shell_gate_for_key(conn.host.as_ref(), conn.access_cache(), device_pub, device);
+    gate.stale_cert = stale_cert;
+    gate.shown = shown;
+    gate
+}
+
+/// The shell decision for a device known only by its key (the built-in ssh
+/// server knows the peer by the overlay address its packets came from, which
+/// derives from its key): the same engine question [`shell_gate`] asks for a
+/// link. `device` is this device's name for it, display only.
+pub fn shell_gate_for_key(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    device_pub: Option<[u8; 32]>,
+    device: Option<String>,
+) -> ShellGate {
     // The decision and the accounts it covers, over one store snapshot and
     // one translation of it for the engine: this runs on the daemon's loop
     // for every shell-class open.
-    let (verdict, cover) = access_gate::shell_decision_for(conn.host.as_ref(), conn.access_cache(), device_pub);
-    ShellGate { device, shown, device_pub, verdict, cover, stale_cert }
+    let (verdict, cover) = access_gate::shell_decision_for(host, cache, device_pub);
+    ShellGate { device, shown: None, device_pub, verdict, cover, stale_cert: false }
 }
 
 /// The authenticated scope of one terminal: the device key its link
