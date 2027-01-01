@@ -298,15 +298,21 @@ mod wording {
 
     pub(super) fn relay_cause_line(peer: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
         let (ip, port) = (cause.addr.ip(), cause.addr.port());
-        if cause.on_interface {
-            format!(
-                "{peer} has a public address ({ip}) but did not answer direct connections on UDP {port}, so the link uses the relay. {peer} may be blocking incoming UDP: open UDP port {port} there (for example: sudo ufw allow {port}/udp)."
-            )
+        let heard = if cause.on_interface {
+            format!("{peer} has a public address ({ip}) but did not answer direct connections on UDP {port}, so the link uses the relay.")
         } else {
-            format!(
-                "{peer} did not answer direct connections at its public address {ip} on UDP {port}, so the link uses the relay. A NAT or firewall in front of {peer} may be dropping incoming UDP; if you manage it, let UDP port {port} through to {peer}."
-            )
-        }
+            format!("{peer} did not answer direct connections at its public address {ip} on UDP {port}, so the link uses the relay.")
+        };
+        let advice = match (cause.port_fixed, cause.on_interface) {
+            (true, true) => format!("{peer} may be blocking incoming UDP: open UDP port {port} in its firewall."),
+            (true, false) => format!(
+                "A NAT or firewall in front of {peer} may be dropping incoming UDP; if you manage it, let UDP port {port} through to {peer}."
+            ),
+            (false, _) => format!(
+                "That port is not {peer}'s fixed direct port (it may be in use there by another program), so no firewall rule covers it; `tunlion doctor` on {peer} says which port it uses."
+            ),
+        };
+        format!("{heard} {advice}")
     }
 
     pub(super) fn roaming_pin_rejected(retries: Option<u64>) -> String {
@@ -1139,18 +1145,23 @@ mod relay_cause_tests {
     use filament_peerloop::relay_cause::RelayCause;
 
     /// The sentence names the device, its public address and the one UDP
-    /// port to open there; behind a NAT it does not tell anyone to open a
-    /// port on the device itself. No em dash in user text.
+    /// port to open there, with no one OS's firewall tool; behind a NAT it
+    /// does not tell anyone to open a port on the device itself; a port that
+    /// is not the peer's fixed one is never offered as a rule to add. No em
+    /// dash in user text.
     #[test]
     fn the_relay_cause_names_the_port_to_open() {
-        let fw = RelayCause { addr: "46.62.187.220:47822".parse().unwrap(), on_interface: true };
+        let fw = RelayCause { addr: "46.62.187.220:47822".parse().unwrap(), on_interface: true, port_fixed: true };
         let line = super::relay_cause_line("build-1", &fw);
         assert!(line.contains("build-1 has a public address (46.62.187.220)"), "{line}");
-        assert!(line.contains("open UDP port 47822 there") && line.contains("ufw allow 47822/udp"), "{line}");
-        let nat = RelayCause { addr: "102.89.84.102:47822".parse().unwrap(), on_interface: false };
+        assert!(line.contains("open UDP port 47822 in its firewall") && !line.contains("ufw"), "{line}");
+        let nat = RelayCause { addr: "102.89.84.102:47822".parse().unwrap(), on_interface: false, port_fixed: true };
         let line2 = super::relay_cause_line("mac", &nat);
         assert!(line2.contains("NAT or firewall in front of mac") && !line2.contains("ufw"), "{line2}");
-        for l in [line, line2] {
+        let random = RelayCause { addr: "46.62.187.220:39001".parse().unwrap(), on_interface: true, port_fixed: false };
+        let line3 = super::relay_cause_line("build-1", &random);
+        assert!(!line3.contains("open UDP port") && line3.contains("not build-1's fixed direct port"), "{line3}");
+        for l in [line, line2, line3] {
             assert!(!l.contains('\u{2014}') && !l.contains('\u{2013}'), "{l}");
         }
     }

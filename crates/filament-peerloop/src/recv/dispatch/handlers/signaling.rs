@@ -908,6 +908,7 @@ impl RecvLoop<'_> {
             let srflx = data["srflx"].as_str().map(String::from);
             // #237: peer's server-asserted candidate (see the send-side handler).
             let peer_server_public = data["server_public"].as_str().map(String::from);
+            conn.note_offer_port(&from, &data);
             // If we're on the code path and this peer hasn't authenticated yet,
             // buffer the transport-offer until PAKE completes. Otherwise
             // on_transport_offer would find no DirectPending (no secret) and

@@ -43,13 +43,16 @@ release build failed and nothing was published under it.
 - Direct connections use one UDP port per device, 47822 by default (setting
   `direct-port`: `auto` or 1-65535, applied when the daemon restarts; the
   desktop app lists it under Settings, Advanced). A host behind a firewall
-  opens that one port (`sudo ufw allow 47822/udp`) and devices reach it
-  directly instead of through the relay; before, every direct attempt took
+  opens that one port for UDP (on Linux with ufw: `sudo ufw allow 47822/udp`)
+  and devices reach it directly instead of through the relay; before, every direct attempt took
   a new random port no rule could name. If another program holds the port,
   the daemon uses a random one and its log and `tunlion doctor` say so.
   When a link falls back to the relay although the other device has a
   public address that never answered, the log and `tunlion reach` say that
-  it may be blocking incoming UDP and which port to open there.
+  it may be blocking incoming UDP and which port to open there. The direct
+  link protocol is now `filament-direct/4` (its auth tags name both devices);
+  a device on an older build links to it only through the relay until both
+  are updated.
 - `tunlion devices`, `devices --json` and `requests --json` no longer take
   seconds to minutes on a mesh with a long access history or many devices:
   they read and verify the access store once per listing instead of once

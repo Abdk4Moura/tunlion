@@ -7,34 +7,45 @@
 //! always landed on a port no rule could name.
 //!
 //! One socket serves many attempts, so an inbound connection is matched to
-//! its attempt here instead of by the port it arrived on: each attempt
-//! registers the key its pair secret derives ([`DirectListener::expect`]),
-//! and the listener reads the dialer's tag (the dialer writes first, see
-//! `handshake::authenticate`), finds the one registered key that produced
-//! it, answers with the acceptor's tag and hands the connection to that
-//! attempt's race. The wire is unchanged: a dialer cannot tell this from an
-//! acceptor that knew its key in advance.
+//! its attempt here instead of by the port it arrived on. Each attempt
+//! registers its pair secret's key and the two devices of the link
+//! ([`DirectListener::expect`]: this end's uid and the peer's). The dialer's
+//! tag is bound to both uids (`handshake::auth_tag_bound`), so the one
+//! registered attempt it verifies against IS the attempt for that device: a
+//! sibling's dial under the shared fleet secret cannot verify as another
+//! sibling's, whatever order the attempts started in. A tag that verifies
+//! against no attempt, or against more than one, is closed.
 //!
-//! When two registered attempts hold the same key (two fleet siblings dialed
-//! at once, both under the fleet secret), the one whose peer dialed from a
-//! candidate address it advertised gets it; if that does not single one out,
-//! the connection is refused rather than handed to an attempt that may be
-//! for another device. The other direction of the race still runs.
+//! Every inbound connection holds one of a bounded number of slots while it
+//! authenticates, at most [`MAX_PER_SOURCE`] per source address, and must
+//! send its tag within [`TAG_BUDGET`] of its handshake, so handshakes that
+//! never send a tag cannot keep everyone else out.
+//!
+//! When the listener's endpoint ends (its accept loop returns), [`live`]
+//! notices and binds a new one, so later attempts never get a dead socket.
 
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use quinn::{Endpoint, RecvStream, SendStream};
 
+use super::handshake::LinkIds;
 use super::port::{self, DirectPort};
 
-/// How long an inbound connection has to finish its handshake and send its
-/// tag before it is dropped.
-const ACCEPT_AUTH_BUDGET: Duration = Duration::from_secs(10);
+/// How long an inbound connection has to complete its QUIC handshake.
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+/// How long, after its handshake, an inbound connection has to send its tag:
+/// the dialer writes it in its first flight on the connection, so a round
+/// trip and a retransmit are plenty.
+pub(crate) const TAG_BUDGET: Duration = Duration::from_secs(2);
 /// Inbound connections authenticating at once; more are refused.
 const MAX_INFLIGHT_ACCEPTS: usize = 32;
+/// Of those, at most this many from one source address.
+pub(crate) const MAX_PER_SOURCE: usize = 4;
 
 /// An inbound connection the listener authenticated for an attempt: the auth
 /// stream is already past both tags.
@@ -47,7 +58,9 @@ pub(crate) struct Accepted {
 struct Waiter {
     id: u64,
     tkey: [u8; 32],
-    peer_ips: Vec<IpAddr>,
+    /// This end's uid and the peer's, once known.
+    me: String,
+    peer: Option<String>,
     tx: tokio::sync::oneshot::Sender<Accepted>,
 }
 
@@ -63,6 +76,7 @@ pub struct DirectListener {
     ep: Endpoint,
     port: DirectPort,
     waiters: Arc<Mutex<Waiters>>,
+    alive: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -72,8 +86,8 @@ impl Drop for DirectListener {
     }
 }
 
-/// An attempt's claim on the listener's next inbound connection under its
-/// key. Dropping it withdraws the claim.
+/// An attempt's claim on the listener's inbound connection from its peer.
+/// Dropping it withdraws the claim.
 pub struct Expect {
     id: u64,
     listener: Arc<DirectListener>,
@@ -93,12 +107,14 @@ impl Expect {
         &self.listener
     }
 
-    /// The addresses the peer advertised (its candidates), once its offer is
-    /// in: they single out this attempt when another holds the same key.
-    pub fn set_peer_ips(&self, ips: Vec<IpAddr>) {
+    /// Name the link's two devices (this end's uid, the peer's), when the
+    /// peer's was not known at the claim: until then nothing verifies
+    /// against this claim.
+    pub fn expect_peer(&self, me: &str, peer: &str) {
         let mut w = self.listener.waiters.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(x) = w.list.iter_mut().find(|x| x.id == self.id) {
-            x.peer_ips = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+            x.me = me.to_string();
+            x.peer = Some(peer.to_string());
         }
     }
 
@@ -121,8 +137,9 @@ impl DirectListener {
         })
         .context("bind the direct listener")?;
         let waiters = Arc::new(Mutex::new(Waiters::default()));
-        let task = tokio::spawn(accept_loop(ep.clone(), waiters.clone()));
-        Ok(Arc::new(DirectListener { ep, port, waiters, task }))
+        let alive = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(accept_loop(ep.clone(), waiters.clone(), alive.clone()));
+        Ok(Arc::new(DirectListener { ep, port, waiters, alive, task }))
     }
 
     /// The port asked for and the port held.
@@ -135,13 +152,26 @@ impl DirectListener {
         &self.ep
     }
 
-    /// Claim the next inbound connection authenticated under `secret`'s key.
-    pub fn expect(self: &Arc<Self>, secret: &str) -> Expect {
+    /// Whether its accept loop still runs (its endpoint has not ended).
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Claim the inbound connection authenticated under `secret`'s key from
+    /// device `peer` to this device `me` (uids; `peer` may be named later,
+    /// [`Expect::expect_peer`]).
+    pub fn expect(self: &Arc<Self>, secret: &str, me: &str, peer: Option<&str>) -> Expect {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut w = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
         w.next += 1;
         let id = w.next;
-        w.list.push(Waiter { id, tkey: super::transport_key(secret), peer_ips: Vec::new(), tx });
+        w.list.push(Waiter {
+            id,
+            tkey: super::transport_key(secret),
+            me: me.to_string(),
+            peer: peer.map(str::to_string),
+            tx,
+        });
         drop(w);
         Expect { id, listener: self.clone(), rx: Some(rx) }
     }
@@ -159,7 +189,7 @@ pub fn start(context: &crate::TransportContext) -> Result<Option<DirectPort>> {
     if context.direct_backend().is_some() {
         return Ok(None);
     }
-    if let Some(l) = context.direct_listener() {
+    if let Some(l) = live(context) {
         return Ok(Some(l.port()));
     }
     let wanted = port::wanted(context.setting(port::SETTING, None).as_deref());
@@ -169,71 +199,167 @@ pub fn start(context: &crate::TransportContext) -> Result<Option<DirectPort>> {
     Ok(Some(p))
 }
 
-/// Which registered attempt an inbound connection is for: among the keys
-/// whose dialer tag matches `tag`, the only one, else the only one whose peer
-/// advertised `remote`; `None` when no key matches or the match is not
-/// unique. Every key is tried, so the time taken does not say which matched.
-/// Pure.
-fn pick(keys: &[([u8; 32], &[IpAddr])], km: &[u8; 32], tag: &[u8; 32], remote: IpAddr) -> Option<usize> {
-    let remote = remote.to_canonical();
+/// The engine's running direct listener, or `None` when it runs none. A
+/// listener whose endpoint ended is replaced here by a fresh one on the
+/// port it asked for (an ephemeral one while the old socket is still held),
+/// said once in the log; if that bind fails too, `None`, and attempts bind
+/// their own ports until a later call binds again.
+pub fn live(context: &crate::TransportContext) -> Option<Arc<DirectListener>> {
+    let l = context.direct_listener()?;
+    if l.is_alive() {
+        return Some(l);
+    }
+    let wanted = l.port().wanted;
+    drop(l);
+    match DirectListener::bind(wanted) {
+        Ok(fresh) => {
+            crate::hooks::say(&format!(
+                "tunlion: the direct listener stopped; direct connections now use UDP {}",
+                fresh.port().port
+            ));
+            context.set_direct_listener(fresh.clone());
+            Some(fresh)
+        }
+        Err(e) => {
+            crate::hooks::debug(&format!("tunlion: the direct listener stopped and could not be bound again: {e:#}"));
+            None
+        }
+    }
+}
+
+/// Whether `port` (an attempt's advertised port) is this engine's fixed
+/// direct port: its live listener's, not a fallback. What a transport-offer
+/// says as `port_fixed`.
+pub fn port_fixed(context: &crate::TransportContext, port: u16) -> bool {
+    context.direct_listener().is_some_and(|l| l.is_alive() && !l.port().fell_back() && l.port().port == port)
+}
+
+/// One registered attempt as [`pick`] sees it: its key, and the link's two
+/// devices when the peer's is known.
+struct Claim<'a> {
+    tkey: &'a [u8; 32],
+    me: &'a str,
+    peer: Option<&'a str>,
+}
+
+/// Which registered attempt an inbound connection is for: the one whose key
+/// and pair of devices produced the dialer's `tag` (the dialer being the
+/// attempt's peer, the acceptor this end). `None` when none did, or more
+/// than one (two live attempts to one device under one secret), never a
+/// guess. Every claim is tried, so the time taken does not say which
+/// matched. Pure.
+fn pick(claims: &[Claim<'_>], km: &[u8; 32], tag: &[u8; 32]) -> Option<usize> {
     let mut hits = Vec::new();
-    for (i, (tkey, _)) in keys.iter().enumerate() {
-        if super::ct_eq(&super::auth_tag(tkey, km, "dialer"), tag) {
+    for (i, c) in claims.iter().enumerate() {
+        let Some(peer) = c.peer else { continue };
+        let ids = LinkIds { dialer: peer, acceptor: c.me };
+        if super::ct_eq(&super::auth_tag_bound(c.tkey, km, "dialer", ids), tag) {
             hits.push(i);
         }
     }
     match hits.as_slice() {
         [one] => Some(*one),
-        [] => None,
-        many => {
-            let from_peer: Vec<usize> = many.iter().copied().filter(|i| keys[*i].1.contains(&remote)).collect();
-            (from_peer.len() == 1).then(|| from_peer[0])
+        _ => None,
+    }
+}
+
+/// A slot of the per-source count, given back when the connection is done.
+struct SourceSlot {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl SourceSlot {
+    fn take(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<SourceSlot> {
+        let mut m = counts.lock().unwrap_or_else(|p| p.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_PER_SOURCE {
+            return None;
+        }
+        *n += 1;
+        Some(SourceSlot { counts: counts.clone(), ip })
+    }
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        let mut m = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
         }
     }
 }
 
-async fn accept_loop(ep: Endpoint, waiters: Arc<Mutex<Waiters>>) {
+async fn accept_loop(ep: Endpoint, waiters: Arc<Mutex<Waiters>>, alive: Arc<AtomicBool>) {
     let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ACCEPTS));
+    let sources: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
     while let Some(incoming) = ep.accept().await {
+        let Some(slot) = SourceSlot::take(&sources, incoming.remote_address().ip().to_canonical()) else {
+            incoming.refuse();
+            continue;
+        };
         let Ok(permit) = inflight.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
         };
         let waiters = waiters.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let r = tokio::time::timeout(ACCEPT_AUTH_BUDGET, async {
-                let conn = incoming.await.map_err(|e| super::handshake_error(e, "direct listener handshake"))?;
+            let _held = (permit, slot);
+            let r = async {
+                let conn = tokio::time::timeout(HANDSHAKE_BUDGET, incoming)
+                    .await
+                    .map_err(|_| anyhow!("no QUIC handshake in time"))?
+                    .map_err(|e| super::handshake_error(e, "direct listener handshake"))?;
                 hand_over(conn, &waiters).await
-            })
+            }
             .await;
-            match r {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => crate::hooks::trace(&format!("tunlion: direct listener: {e:#}")),
-                Err(_) => crate::hooks::trace("tunlion: direct listener: an inbound connection did not authenticate in time"),
+            if let Err(e) = r {
+                crate::hooks::trace(&format!("tunlion: direct listener: {e:#}"));
             }
         });
     }
+    // The endpoint ended: `live` binds a new listener for the next attempt.
+    alive.store(false, Ordering::Release);
+    crate::hooks::debug("tunlion: the direct listener's endpoint ended");
 }
 
-/// Read the dialer's tag, find its attempt, answer, and hand the connection
-/// over; close it when no attempt claims it.
+/// Read the dialer's tag (within [`TAG_BUDGET`]), find its attempt, answer,
+/// and hand the connection over; close it when no attempt claims it.
 async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>) -> Result<()> {
     let km = super::keying_material(&conn)?;
-    let (mut send, mut recv) = conn.accept_bi().await.context("accept auth stream")?;
-    let mut tag = [0u8; 32];
-    recv.read_exact(&mut tag).await.context("read auth tag")?;
-    let remote: SocketAddr = conn.remote_address();
+    let read = async {
+        let (send, mut recv) = conn.accept_bi().await.context("accept auth stream")?;
+        let mut tag = [0u8; 32];
+        recv.read_exact(&mut tag).await.context("read auth tag")?;
+        Ok::<_, anyhow::Error>((send, recv, tag))
+    };
+    let (mut send, recv, tag) = match tokio::time::timeout(TAG_BUDGET, read).await {
+        Ok(r) => r?,
+        Err(_) => {
+            conn.close(quinn::VarInt::from_u32(0x4e41), b"no tag");
+            return Err(anyhow!("an inbound connection from {} sent no tag in time", conn.remote_address()));
+        }
+    };
     let waiter = {
         let mut w = waiters.lock().unwrap_or_else(|p| p.into_inner());
-        let keys: Vec<([u8; 32], &[IpAddr])> = w.list.iter().map(|x| (x.tkey, x.peer_ips.as_slice())).collect();
-        pick(&keys, &km, &tag, remote.ip()).map(|i| w.list.remove(i))
+        let claims: Vec<Claim<'_>> =
+            w.list.iter().map(|x| Claim { tkey: &x.tkey, me: &x.me, peer: x.peer.as_deref() }).collect();
+        let hit = pick(&claims, &km, &tag);
+        drop(claims);
+        hit.map(|i| w.list.remove(i))
     };
     let Some(waiter) = waiter else {
         conn.close(quinn::VarInt::from_u32(0x4e41), b"no attempt");
-        return Err(anyhow!("DIRECT-AUTH-FAIL: no direct attempt here matches the dialer from {remote}"));
+        return Err(anyhow!("DIRECT-AUTH-FAIL: no direct attempt here matches the dialer from {}", conn.remote_address()));
     };
-    send.write_all(&super::auth_tag(&waiter.tkey, &km, "acceptor")).await.context("write auth tag")?;
+    let Some(peer) = waiter.peer.as_deref() else {
+        return Err(anyhow!("a claim without its peer was picked"));
+    };
+    let ids = LinkIds { dialer: peer, acceptor: &waiter.me };
+    send.write_all(&super::auth_tag_bound(&waiter.tkey, &km, "acceptor", ids)).await.context("write auth tag")?;
     if let Err(back) = waiter.tx.send(Accepted { conn, send, recv }) {
         back.conn.close(quinn::VarInt::from_u32(0x4e41), b"attempt ended");
     }
@@ -263,15 +389,52 @@ mod tests {
         )
     }
 
-    fn local_port(a: &super::super::AttemptEndpoint) -> u16 {
+    fn real(a: &super::super::AttemptEndpoint) -> Endpoint {
         #[cfg(not(feature = "sim"))]
-        let ep = &a.endpoint;
+        let ep = a.endpoint.clone();
         #[cfg(feature = "sim")]
         let ep = match &a.endpoint {
-            super::super::BoundEndpoint::Real(ep) => ep,
+            super::super::BoundEndpoint::Real(ep) => ep.clone(),
             super::super::BoundEndpoint::Sim { .. } => panic!("no sim backend here"),
         };
-        ep.local_addr().unwrap().port()
+        ep
+    }
+
+    fn attempt(ctx: &crate::TransportContext, secret: &str, me: &str, peer: &str) -> super::super::AttemptEndpoint {
+        super::super::bind_endpoint_with_context(ctx, secret, me, Some(peer)).unwrap()
+    }
+
+    /// One end of a signaled race, as a daemon runs it (`race_connect_legs`).
+    #[allow(clippy::too_many_arguments)]
+    async fn race(
+        ctx: crate::TransportContext,
+        a: super::super::AttemptEndpoint,
+        cands: Vec<String>,
+        secret: &'static str,
+        me: &'static str,
+        them: &'static str,
+    ) -> Option<(super::super::UnreadTransport, &'static str)> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        super::super::race_connect_legs(
+            &ctx,
+            a.endpoint,
+            a.inbound,
+            cands,
+            secret,
+            format!("sid-{them}"),
+            crate::net::AttemptId::next(),
+            format!("uid-{me}"),
+            format!("uid-{them}"),
+            format!("sid-{me}"),
+            tx,
+            "direct-quic",
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            super::super::RefusalSlot::default(),
+            Vec::new(),
+        )
+        .await
     }
 
     /// The guard: while the setting names a port, a daemon's direct attempts
@@ -283,10 +446,11 @@ mod tests {
         let held = start(&ctx).expect("the listener starts").expect("a real engine");
         assert_eq!(held, DirectPort { port: want, wanted: want });
         assert_eq!(start(&ctx).unwrap(), Some(held), "a second start keeps the running listener");
+        assert!(port_fixed(&ctx, want));
         for i in 0..3 {
-            let a = super::super::bind_endpoint_with_context(&ctx, &format!("secret-{i}")).unwrap();
+            let a = attempt(&ctx, &format!("secret-{i}"), "uid-me", "uid-peer");
             assert_eq!(a.port, want, "attempt {i} advertises the fixed port");
-            assert_eq!(local_port(&a), want, "attempt {i} dials and listens on the fixed port");
+            assert_eq!(real(&a).local_addr().unwrap().port(), want, "attempt {i} dials and listens on the fixed port");
             assert!(a.inbound.is_some(), "attempt {i} is reached through the listener");
         }
     }
@@ -295,14 +459,16 @@ mod tests {
     #[tokio::test]
     async fn a_one_shot_attempt_binds_its_own_port() {
         let ctx = crate::TransportContext::default();
-        let a = super::super::bind_endpoint_with_context(&ctx, "s").unwrap();
+        let a = attempt(&ctx, "s", "uid-me", "uid-peer");
         assert!(a.inbound.is_none());
-        assert_eq!(local_port(&a), a.port);
+        assert_eq!(real(&a).local_addr().unwrap().port(), a.port);
         assert_ne!(a.port, 0);
+        assert!(!port_fixed(&ctx, a.port));
     }
 
     /// A port another program holds: the listener takes an ephemeral port,
-    /// the daemon still starts, and the note says which.
+    /// the daemon still starts, the note says which, and offers do not call
+    /// the random port fixed.
     #[tokio::test]
     async fn a_taken_port_falls_back_and_the_daemon_still_starts() {
         let holder = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -313,13 +479,14 @@ mod tests {
         assert_eq!(held.wanted, taken);
         assert_ne!(held.port, 0);
         assert!(port::fallback_note(&held).unwrap().contains(&format!("UDP {taken}")));
-        let a = super::super::bind_endpoint_with_context(&ctx, "s").unwrap();
+        let a = attempt(&ctx, "s", "uid-me", "uid-peer");
         assert_eq!(a.port, held.port, "attempts advertise the port really held");
+        assert!(!port_fixed(&ctx, a.port), "a fallback port is not called fixed");
     }
 
     /// Two daemons, each on its fixed port, race each other: each end's
-    /// dial arrives on the other's listener, is matched to its attempt by the
-    /// pair secret, and both ends get the link.
+    /// dial arrives on the other's listener, is matched to its attempt, and
+    /// both ends get the link.
     #[tokio::test]
     async fn two_daemons_link_through_their_listeners() {
         let run = async {
@@ -328,47 +495,136 @@ mod tests {
             start(&ca).unwrap();
             start(&cb).unwrap();
             let secret = "pair-secret-for-the-listener-test";
-            let aa = super::super::bind_endpoint_with_context(&ca, secret).unwrap();
-            let ab = super::super::bind_endpoint_with_context(&cb, secret).unwrap();
+            let aa = attempt(&ca, secret, "uid-a", "uid-b");
+            let ab = attempt(&cb, secret, "uid-b", "uid-a");
             // Another attempt on A's listener under another key: not taken.
-            let _other = super::super::bind_endpoint_with_context(&ca, "another-secret").unwrap();
-            let (ta, _ra) = tokio::sync::mpsc::unbounded_channel();
-            let (tb, _rb) = tokio::sync::mpsc::unbounded_channel();
-            let race = |ctx: crate::TransportContext, a: super::super::AttemptEndpoint, peer: u16, me: &'static str, them: &'static str, tx| async move {
-                super::super::race_connect_legs(
-                    &ctx,
-                    a.endpoint,
-                    a.inbound,
-                    vec![format!("127.0.0.1:{peer}")],
-                    secret,
-                    format!("pid-{them}"),
-                    crate::net::AttemptId::next(),
-                    format!("uid-{me}"),
-                    format!("uid-{them}"),
-                    format!("id-{me}"),
-                    tx,
-                    "direct-quic",
-                    None,
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(false)),
-                    super::super::RefusalSlot::default(),
-                    Vec::new(),
-                )
-                .await
-            };
-            let (wa, wb) = tokio::join!(race(ca.clone(), aa, pb, "a", "b", ta), race(cb.clone(), ab, pa, "b", "a", tb));
+            let _other = attempt(&ca, "another-secret", "uid-a", "uid-c");
+            let (wa, wb) = tokio::join!(
+                race(ca.clone(), aa, vec![format!("127.0.0.1:{pb}")], secret, "a", "b"),
+                race(cb.clone(), ab, vec![format!("127.0.0.1:{pa}")], secret, "b", "a"),
+            );
             let (wa, wb) = (wa.expect("A linked"), wb.expect("B linked"));
-            assert_eq!(wa.1, "direct-quic");
-            assert_eq!(wb.1, "direct-quic");
-            // Both ends picked the same connection: A's far end is B's port.
-            let ra = wa.0.transport().remote_addr().expect("A's remote");
-            let rb = wb.0.transport().remote_addr().expect("B's remote");
-            assert_eq!(ra.port(), pb, "A's link is to B's fixed port");
-            assert_eq!(rb.port(), pa, "B's link is to A's fixed port");
-            // The listeners stay open for the next link.
-            assert_eq!(ca.direct_listener().unwrap().endpoint().local_addr().unwrap().port(), pa);
+            assert_eq!((wa.1, wb.1), ("direct-quic", "direct-quic"));
+            assert_eq!(wa.0.transport().remote_addr().expect("A's remote").port(), pb, "A's link is to B's fixed port");
+            assert_eq!(wb.0.transport().remote_addr().expect("B's remote").port(), pa, "B's link is to A's fixed port");
+            assert_eq!(ca.direct_listener().unwrap().endpoint().local_addr().unwrap().port(), pa, "the listener stays open");
         };
         tokio::time::timeout(Duration::from_secs(60), run).await.expect("two daemons linked within 60s");
+    }
+
+    /// Review finding 1: siblings A and B share the fleet secret and one NAT
+    /// (one source address). The VPS has an attempt for A only; B dials it
+    /// first. B's connection must never be handed to A's attempt: the tags
+    /// name both devices, so B's verifies against no attempt here.
+    #[tokio::test]
+    async fn a_siblings_dial_is_never_handed_to_another_siblings_attempt() {
+        let run = async {
+            let pv = free_port();
+            let (vps, cb) = (context_with_port(pv), context_with_port(free_port()));
+            start(&vps).unwrap();
+            start(&cb).unwrap();
+            let fleet = "the-fleet-rendezvous-secret";
+            // The VPS's attempt for A: A has not dialed, so it only accepts.
+            let for_a = attempt(&vps, fleet, "uid-vps", "uid-a");
+            let from_b = attempt(&cb, fleet, "uid-b", "uid-vps");
+            let (at_vps, at_b) = tokio::join!(
+                race(vps.clone(), for_a, Vec::new(), fleet, "vps", "a"),
+                race(cb.clone(), from_b, vec![format!("127.0.0.1:{pv}")], fleet, "b", "vps"),
+            );
+            assert!(at_vps.is_none(), "B's dial was installed as the VPS's link to A");
+            assert!(at_b.is_none(), "B linked to an attempt that was never for it");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("both races end within 60s");
+    }
+
+    /// A claim whose key matches but whose devices do not, or two claims
+    /// that both match, take nothing.
+    #[test]
+    fn only_the_one_claim_for_that_device_pair_matches() {
+        let key = super::super::transport_key("fleet");
+        let km = [7u8; 32];
+        let from_b = super::super::auth_tag_bound(&key, &km, "dialer", LinkIds { dialer: "uid-b", acceptor: "uid-vps" });
+        let claim = |peer: &'static str| Claim { tkey: &key, me: "uid-vps", peer: Some(peer) };
+        assert_eq!(pick(&[claim("uid-a")], &km, &from_b), None, "A's claim never takes B's dial");
+        assert_eq!(pick(&[claim("uid-a"), claim("uid-b")], &km, &from_b), Some(1));
+        assert_eq!(pick(&[claim("uid-b"), claim("uid-b")], &km, &from_b), None, "two live claims: refused, not guessed");
+        let unnamed = Claim { tkey: &key, me: "uid-vps", peer: None };
+        assert_eq!(pick(&[unnamed], &km, &from_b), None, "a claim with no peer named yet takes nothing");
+        let unbound = super::super::auth_tag(&key, &km, "dialer");
+        assert_eq!(pick(&[claim("uid-b")], &km, &unbound), None, "an unbound tag (filament-direct/3) never matches");
+        let reflected = super::super::auth_tag_bound(&key, &km, "acceptor", LinkIds { dialer: "uid-b", acceptor: "uid-vps" });
+        assert_eq!(pick(&[claim("uid-b")], &km, &reflected), None, "an acceptor's tag is never taken for a dialer's");
+    }
+
+    /// Review finding 2: handshakes that never send a tag hold at most
+    /// `MAX_PER_SOURCE` slots per source, so a dial from another source
+    /// still gets in at once; and each is dropped after `TAG_BUDGET`.
+    #[tokio::test]
+    async fn tagless_handshakes_from_one_source_do_not_lock_out_the_rest() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            // A flood of handshakes from 127.0.0.1 that never send a tag.
+            let mut flood = Vec::new();
+            let mut held = Vec::new();
+            for _ in 0..MAX_INFLIGHT_ACCEPTS {
+                let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+                ep.set_default_client_config(super::super::client_config().unwrap());
+                let connecting = ep.connect(target, "filament-direct").unwrap();
+                if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_millis(1500), connecting).await {
+                    held.push(c);
+                }
+                flood.push(ep);
+            }
+            assert!(held.len() <= MAX_PER_SOURCE, "{} tagless handshakes from one source were let in", held.len());
+            // A legitimate dial from another source address authenticates now.
+            let me = attempt(&vps, "pair", "uid-vps", "uid-peer");
+            let mut ep = Endpoint::client("127.0.0.2:0".parse().unwrap()).expect("127.0.0.2 is loopback on Linux");
+            ep.set_default_client_config(super::super::client_config().unwrap());
+            let t0 = std::time::Instant::now();
+            let conn = ep.connect(target, "filament-direct").unwrap().await.expect("handshake with the listener");
+            let key = super::super::transport_key("pair");
+            let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps" };
+            super::super::authenticate_bound(&conn, &key, true, Some(ids)).await.expect("the legitimate dial is answered");
+            assert!(t0.elapsed() < TAG_BUDGET, "it waited for the flood's tag budget: {:?}", t0.elapsed());
+            drop(me);
+            drop(held);
+            drop(flood);
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// Review finding 3: when the listener's endpoint ends, the next attempt
+    /// gets a fresh live listener, not the dead one, and links through it.
+    #[tokio::test]
+    async fn a_dead_listener_is_replaced_for_the_next_attempt() {
+        let run = async {
+            let (pa, pb) = (free_port(), free_port());
+            let (ca, cb) = (context_with_port(pa), context_with_port(pb));
+            start(&ca).unwrap();
+            start(&cb).unwrap();
+            let dead = ca.direct_listener().unwrap();
+            dead.endpoint().close(0u32.into(), b"test: the socket died");
+            while dead.is_alive() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(dead);
+            let secret = "pair-after-the-listener-died";
+            let aa = attempt(&ca, secret, "uid-a", "uid-b");
+            let fresh = ca.direct_listener().unwrap();
+            assert!(fresh.is_alive(), "the attempt got a live listener");
+            let pa2 = aa.port;
+            assert_eq!(fresh.port().port, pa2);
+            let ab = attempt(&cb, secret, "uid-b", "uid-a");
+            let (wa, wb) = tokio::join!(
+                race(ca.clone(), aa, vec![format!("127.0.0.1:{pb}")], secret, "a", "b"),
+                race(cb.clone(), ab, vec![format!("127.0.0.1:{pa2}")], secret, "b", "a"),
+            );
+            assert!(wa.is_some() && wb.is_some(), "the two daemons link through the new listener");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
     }
 
     /// An inbound connection that no attempt claims is closed, not parked.
@@ -377,7 +633,7 @@ mod tests {
         let want = free_port();
         let ctx = context_with_port(want);
         start(&ctx).unwrap();
-        let _mine = super::super::bind_endpoint_with_context(&ctx, "mine").unwrap();
+        let _mine = attempt(&ctx, "mine", "uid-me", "uid-peer");
         let (dial, _) = super::super::bind_endpoint().unwrap();
         let conn = tokio::time::timeout(BOUND, async {
             dial.connect(format!("127.0.0.1:{want}").parse().unwrap(), "filament-direct").unwrap().await
@@ -386,40 +642,10 @@ mod tests {
         .expect("handshake in time")
         .expect("QUIC handshake with the listener");
         let tkey = super::super::transport_key("not-mine");
-        let r = tokio::time::timeout(BOUND, super::super::authenticate(&conn, &tkey, true)).await.expect("auth ends in time");
+        let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-me" };
+        let r = tokio::time::timeout(BOUND, super::super::authenticate_bound(&conn, &tkey, true, Some(ids)))
+            .await
+            .expect("auth ends in time");
         assert!(r.is_err(), "a stranger's key is never answered");
-    }
-
-    fn km() -> [u8; 32] {
-        [7; 32]
-    }
-
-    #[test]
-    fn the_one_matching_key_gets_the_connection() {
-        let a = super::super::transport_key("secret-a");
-        let b = super::super::transport_key("secret-b");
-        let tag = super::super::auth_tag(&b, &km(), "dialer");
-        let none: &[IpAddr] = &[];
-        let keys = [(a, none), (b, none)];
-        assert_eq!(pick(&keys, &km(), &tag, "203.0.113.9".parse().unwrap()), Some(1));
-        let stranger = super::super::auth_tag(&super::super::transport_key("other"), &km(), "dialer");
-        assert_eq!(pick(&keys, &km(), &stranger, "203.0.113.9".parse().unwrap()), None);
-        // An acceptor's tag is never taken for a dialer's.
-        let reflected = super::super::auth_tag(&b, &km(), "acceptor");
-        assert_eq!(pick(&keys, &km(), &reflected, "203.0.113.9".parse().unwrap()), None);
-    }
-
-    #[test]
-    fn a_shared_key_goes_only_to_the_attempt_whose_peer_dialed() {
-        let fleet = super::super::transport_key("fleet-rv");
-        let tag = super::super::auth_tag(&fleet, &km(), "dialer");
-        let a: Vec<IpAddr> = vec!["198.51.100.1".parse().unwrap()];
-        let b: Vec<IpAddr> = vec!["198.51.100.2".parse().unwrap()];
-        let keys = [(fleet, a.as_slice()), (fleet, b.as_slice())];
-        assert_eq!(pick(&keys, &km(), &tag, "198.51.100.2".parse().unwrap()), Some(1));
-        // A v4-mapped source is the same address.
-        assert_eq!(pick(&keys, &km(), &tag, "::ffff:198.51.100.1".parse().unwrap()), Some(0));
-        // Neither peer advertised it: refused, never a guess.
-        assert_eq!(pick(&keys, &km(), &tag, "198.51.100.3".parse().unwrap()), None);
     }
 }
