@@ -2287,24 +2287,26 @@ pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     )
 }
 
-/// The live (unrevoked) connect grants on this device's share `svc`.
-fn live_share_grants(store: &Store, target: &Target) -> (Vec<(Hash, Grant)>, BTreeSet<Hash>) {
-    let revoked: BTreeSet<Hash> = store
-        .of_kind(Kind::Revoke)
-        .filter_map(|(_, s)| match &s.object {
-            Object::Revoke { grant } => Some(*grant),
-            _ => None,
-        })
-        .collect();
-    let live = store
-        .of_kind(Kind::Grant)
-        .filter_map(|(h, s)| match &s.object {
-            Object::Grant(g) if g.verb == GrantVerb::Connect && &g.target == target && !revoked.contains(h) => {
-                Some((*h, g.clone()))
-            }
-            _ => None,
-        })
-        .collect();
+/// The connect grants on this device's share `target` that count now, and
+/// the names of those a counting revoke ended (a grant made again must not
+/// carry one of those names). Whether a revoke counts is the engine's rule
+/// (`access_store::grant_rows`): its signer must be the grant's signer, the
+/// target device or owner proof. A revoke anyone else signed changes nothing,
+/// here as in every decision.
+fn live_share_grants(ps: &PersistentAccessStore, self_dev: &[u8; 32], target: &Target) -> (Vec<(Hash, Grant)>, BTreeSet<Hash>) {
+    let rows = filament_peerloop::access_store::grant_rows(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs());
+    let mut live = Vec::new();
+    let mut revoked = BTreeSet::new();
+    for r in rows {
+        if r.grant.verb != GrantVerb::Connect || &r.grant.target != target {
+            continue;
+        }
+        if r.revoked {
+            revoked.insert(r.name);
+        } else {
+            live.push((r.name, r.grant));
+        }
+    }
     (live, revoked)
 }
 
@@ -2323,7 +2325,7 @@ pub(crate) fn share_port_in_store(
     let self_pk = PublicKey::ed25519(self_dev);
     let svc = format!("port-{port}");
     let target = Target::Service(self_dev, svc.clone());
-    let (live, revoked) = live_share_grants(ps.store(), &target);
+    let (live, revoked) = live_share_grants(ps, &self_dev, &target);
     let mut n = 0usize;
     record_signed_object(ps, &self_pk, &sign_device, Object::Publish { service: svc, port }, &mut n)?;
     for (h, g) in &live {
@@ -2381,7 +2383,7 @@ pub(crate) fn unshare_port_in_store(
 ) -> Result<usize> {
     let self_pk = PublicKey::ed25519(self_dev);
     let target = Target::Service(self_dev, format!("port-{port}"));
-    let (live, _) = live_share_grants(ps.store(), &target);
+    let (live, _) = live_share_grants(ps, &self_dev, &target);
     let mut n = 0usize;
     for (h, _) in &live {
         record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
@@ -6223,6 +6225,52 @@ mod tests {
         share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
         assert!(reach(&ps, alice), "exposing again after unexpose shares again");
         assert!(!reach(&ps, bob));
+    }
+
+    /// A revoke signed by a device with no say over a grant counts nowhere:
+    /// the grantee revoking its own grant does not stop `unexpose` from
+    /// ending it (the engine's rule for whose revoke counts, here too).
+    #[test]
+    fn a_revoke_by_the_grantee_does_not_stop_unexpose() {
+        let dir = TempDir::new("share-foreign-revoke");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let owner_pk = phrase.signing_key().public_key();
+        let (self_kp, self_dev) = gen_ed();
+        let (alice_kp, alice) = gen_ed();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&owner_pk)).unwrap();
+        let genesis = Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: owner_pk.clone(), label: "phrase".into(), held_on: None },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [self_dev, alice] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None })).unwrap();
+        }
+        ps.record_heard(100).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        ps.update_local_settings(|ls| ls.explicit_only = Some(true)).unwrap();
+        let sign = |m: &[u8]| self_kp.sign(m).as_ref().to_vec();
+        let reach = |ps: &PersistentAccessStore| {
+            let me = device_id(&self_dev);
+            let listening = [(me.clone(), tunlion_access::Ports::Any)].into_iter().collect();
+            let b = bridge_store(ps.store(), Some(&self_dev), ps.local_state(), listening, BTreeMap::new(), Vec::new(), 100);
+            let eng = Engine::new(&b.objects, &b.local, &b.world, 100);
+            eng.decide(&me, &device_id(&alice), &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(9090))).0
+        };
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &[Grantee::Device(alice)]).unwrap();
+        assert!(reach(&ps));
+        // Alice signs a revoke of her own grant: it counts for nothing.
+        let grant = ps
+            .store()
+            .of_kind(Kind::Grant)
+            .find_map(|(h, s)| matches!(&s.object, Object::Grant(g) if g.from == Grantee::Device(alice)).then_some(*h))
+            .unwrap();
+        let by_alice = Signed::sign(Object::Revoke { grant }, PublicKey::ed25519(alice), |m| alice_kp.sign(m).as_ref().to_vec());
+        ps.insert_signed(&by_alice).unwrap();
+        assert!(reach(&ps), "a grantee's revoke does not end the grant");
+        assert_eq!(unshare_port_in_store(&mut ps, self_dev, sign, 9090).unwrap(), 1, "unexpose still revokes it");
+        assert!(!reach(&ps), "and the share ends");
     }
 
 }
