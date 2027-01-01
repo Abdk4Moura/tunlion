@@ -507,10 +507,17 @@ mod imp {
             if s.write_all(&line).await.is_err() || s.flush().await.is_err() {
                 return StreamOpen::NoPath("the daemon closed the socket".into());
             }
-            let reply = match tokio::time::timeout(std::time::Duration::from_secs(25), read_line(&mut s, 64 * 1024)).await {
+            let mut reply = match tokio::time::timeout(std::time::Duration::from_secs(25), read_line(&mut s, 64 * 1024)).await {
                 Ok(Ok(r)) => r,
                 _ => return StreamOpen::NoPath("the daemon did not answer".into()),
             };
+            // Held for a link in flight: the answer follows within its bound.
+            while crate::is_held(&reply) {
+                reply = match read_line(&mut s, 64 * 1024).await {
+                    Ok(r) => r,
+                    Err(_) => return StreamOpen::NoPath("the daemon did not answer".into()),
+                };
+            }
             let Ok(v) = serde_json::from_str::<Value>(&reply) else {
                 return StreamOpen::NoPath("the daemon's answer was not understood".into());
             };
@@ -546,10 +553,15 @@ mod imp {
             s.flush().await.ok()?;
             // Bound the wait: the daemon relays the peer's ack, which can take a beat,
             // but a hung/denying peer must not stall ssh. On timeout, fall back to cold.
-            let reply = tokio::time::timeout(std::time::Duration::from_secs(15), read_line(&mut s, 8192))
+            // A `held` line means the daemon waits on a link in flight; its
+            // answer follows within that link's bound (as for exec).
+            let mut reply = tokio::time::timeout(std::time::Duration::from_secs(15), read_line(&mut s, 8192))
                 .await
                 .ok()?
                 .ok()?;
+            while crate::is_held(&reply) {
+                reply = read_line(&mut s, 8192).await.ok()?;
+            }
             let v: Value = serde_json::from_str(&reply).ok()?;
             // A grant, or the acceptor's refusal relayed whole: both are answers.
             (v["ok"].as_bool() == Some(true) || v["denied"].as_bool() == Some(true)).then_some(v)

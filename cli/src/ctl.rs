@@ -418,7 +418,7 @@ mod imp {
                     Some("open") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
                         let Some(rport) = v["rport"].as_u64().and_then(|n| u16::try_from(n).ok()) else { return };
-                        ReqKind::Open { peer, rport }
+                        ReqKind::Open { peer, rport, hold_until: None }
                     }
                     Some("dial") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
@@ -445,7 +445,7 @@ mod imp {
                         if !open.is_object() || open["type"].as_str().is_none() || open.to_string().len() > 64 * 1024 {
                             return;
                         }
-                        ReqKind::Stream { peer, open }
+                        ReqKind::Stream { peer, open, hold_until: None }
                     }
                     Some("resize") => {
                         let Some(session) = v["session"].as_str().map(str::to_string) else { return };
@@ -515,7 +515,7 @@ mod imp {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
                         let ssh_port = v["ssh_port"].as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or(22);
                         let account = v["as"].as_str().filter(|a| tunlion_objects::account_name_ok(a)).map(str::to_string);
-                        ReqKind::Bootstrap { peer, ssh_port, account }
+                        ReqKind::Bootstrap { peer, ssh_port, account, hold_until: None }
                     }
                     Some("ping") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
@@ -698,7 +698,7 @@ mod imp {
 
             let req = rx.recv().await.expect("request reached the loop");
             match &req.kind {
-                ReqKind::Open { peer, rport } => {
+                ReqKind::Open { peer, rport, .. } => {
                     assert_eq!(peer, "homebox");
                     assert_eq!(*rport, 22);
                 }

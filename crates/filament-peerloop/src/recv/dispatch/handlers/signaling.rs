@@ -123,6 +123,17 @@ impl RecvLoop<'_> {
                 }
             }
         }
+        // The devices the digest lists online have their links started here,
+        // except the owner's other devices, whose link their `known-peer`
+        // starts (fleet arm): presence waits on those until each has one.
+        let fleet = ports.identity.fleet_channel();
+        let awaits = channel_peers
+            .iter()
+            .filter(|p| !host.is_self_uid(&conn.my_uid, p["uid"].as_str()))
+            .filter(|p| fleet.is_some() && p["channel"].as_str() == fleet.as_deref())
+            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .collect();
+        conn.note_presence_heard(awaits);
         Ok(())
     }
 

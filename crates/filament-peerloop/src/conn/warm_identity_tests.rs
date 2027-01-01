@@ -857,6 +857,32 @@ async fn a_warm_exec_for_a_link_in_flight_is_held_until_it_is_ready() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A starting daemon answers no request "no link" before it knows who is
+/// online: until the first digest is heard, and then until each of the
+/// owner's devices it listed has a link here, every device's link is in
+/// flight; once settled, a device with no link is a miss again. Right after
+/// a daemon start ssh and exec said "the daemon holds no link" (2027-01-01).
+#[tokio::test]
+async fn a_starting_daemon_holds_a_request_until_presence_settles() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let now = Instant::now();
+    let kn = crate::device_ref::DeviceRef::for_key(&[0x5b; 32], None).key_name;
+    assert!(link_in_flight(&conn, &kn, now).is_none(), "a command that never waits on presence: nothing in flight");
+    conn.await_first_presence(now);
+    assert!(link_in_flight(&conn, &kn, now).is_some(), "nothing heard yet: in flight");
+    conn.note_presence_heard(vec!["sid-sibling".to_string()]);
+    assert!(link_in_flight(&conn, &kn, now).is_some(), "the digest listed a sibling with no link yet: in flight");
+    // The sibling's link appears: presence settles (said once, at the next
+    // look), and what is in flight from here is links, not presence.
+    conn.links.insert("sid-sibling".to_string(), direct_link("sid-sibling", "test-b", "test-b", FakeQuic::flowing()));
+    let _ = link_in_flight(&conn, &kn, now);
+    conn.links.remove("sid-sibling");
+    assert!(link_in_flight(&conn, &kn, now).is_none(), "settled once every listed sibling had a link: a missing link is a miss");
+    conn.await_first_presence(now);
+    let late = now + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(1);
+    assert!(link_in_flight(&conn, &kn, late).is_none(), "the window ran out: settled");
+}
+
 /// The daemon, handed a warm exec while its link to the peer is in flight
 /// (key proven, caps not here), neither answers nor drops it: it holds it. The
 /// client sees nothing yet; the link's caps arriving (a link event, no timer)

@@ -141,6 +141,16 @@ pub fn is_ready(state: &Value) -> bool {
     state["state"].as_str() == Some("ready")
 }
 
+/// Does a socket of the operating system (its resolver, a TCP connect) reach
+/// the overlay in this state? Only a live KERNEL endpoint: the TUN carries the
+/// overlay prefix and the daemon's responder answers device names. A
+/// userspace netstack or no endpoint reaches nothing there, and asking the
+/// system resolver for a device name then only waits on the upstream DNS (10 s
+/// on a host with search domains, every `tunlion ssh`). Pure.
+pub fn system_sockets_reach(state: &Value) -> bool {
+    is_ready(state) && state["mode"].as_str() == Some("kernel")
+}
+
 /// The one-line text warning for a non-ready state, or `None` when ready.
 /// Pure so `addr`'s honesty is testable without a daemon.
 pub fn not_ready_note(state: &Value) -> Option<String> {
@@ -220,6 +230,18 @@ pub fn native_notes(state: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a live kernel endpoint is reached by the system's sockets: no
+    /// daemon, a starting one and a userspace netstack are not, so `tunlion
+    /// ssh` never asks the system resolver for a device name there.
+    #[test]
+    fn only_a_ready_kernel_endpoint_is_reached_by_system_sockets() {
+        let v = |s: L3Status| serde_json::to_value(s).unwrap();
+        assert!(system_sockets_reach(&v(L3Status::ready("kernel"))));
+        assert!(!system_sockets_reach(&v(L3Status::ready("userspace"))));
+        assert!(!system_sockets_reach(&v(L3Status::starting("kernel"))));
+        assert!(!system_sockets_reach(&no_daemon()));
+    }
 
     /// Windows reads the L3 state from the daemon's record, never over a
     /// control socket. A recorded v4Problem must reach `addr`/`status`.

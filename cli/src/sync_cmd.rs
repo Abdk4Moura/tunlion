@@ -443,7 +443,7 @@ async fn sync_inner(
     };
     // A member is reached over the link its own daemon holds, by the one member
     // stream every stream verb uses (`member_stream`); only a pairing is dialled.
-    let member = crate::device_names::is_key_member_only(peer.address_form());
+    let member = !l2::dials_cold_to(peer);
     let (t, mut rx, mux, sid, mut pipe): (
         Arc<dyn Transport>,
         Option<mpsc::UnboundedReceiver<Ev>>,

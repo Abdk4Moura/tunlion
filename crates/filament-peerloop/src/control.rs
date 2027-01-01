@@ -28,7 +28,14 @@ pub use tunlion_client::ControlStream;
 #[derive(Clone)]
 pub enum ReqKind {
     /// Open one raw L2 stream to `peer`'s localhost:`rport` (nc/ssh/forward).
-    Open { peer: String, rport: u16 },
+    Open {
+        peer: String,
+        rport: u16,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it). See [`ReqKind::holdable`].
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Dial `peer`'s OVERLAY address:`port` over L3 (reaches an `expose`d overlay
     /// service; the daemon resolves the peer to its verified overlay addr). The
     /// proxy device path uses this as a FALLBACK after the L2 `Open`.
@@ -118,7 +125,14 @@ pub enum ReqKind {
     /// `{"control": {...}}`, a frame to send once the ack is in) and bridges
     /// the raw bytes both ways. A member has no cold dial: this is how it is
     /// reached.
-    Stream { peer: String, open: serde_json::Value },
+    Stream {
+        peer: String,
+        open: serde_json::Value,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it). See [`ReqKind::holdable`].
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Run the ssh `shell-bootstrap` over the daemon's warm link instead of a
     /// fresh cold establish: return `peer`'s ssh host keys + login. Nothing is
     /// installed on the peer. The reply is deferred (it awaits the
@@ -126,7 +140,15 @@ pub enum ReqKind {
     /// than answering inline. `ssh_port` is the port `tunlion ssh` will dial
     /// on the peer's loopback, so the peer can report whether an sshd is
     /// actually listening there (else ssh would fail blindly).
-    Bootstrap { peer: String, ssh_port: u16, account: Option<String> },
+    Bootstrap {
+        peer: String,
+        ssh_port: u16,
+        account: Option<String>,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it). See [`ReqKind::holdable`].
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Report the daemon's live link to `peer` for `tunlion ping`: route,
     /// remote address, RTT, verified name. Answered INLINE (synchronous): all
     /// the facts are local to the daemon (quinn's RTT/addr, the link table), so
@@ -215,12 +237,20 @@ pub enum ReqKind {
 impl ReqKind {
     /// A warm request the daemon holds while the link to its peer is still in
     /// flight: the peer it is for and its hold deadline. One decision for
-    /// every verb that rides a warm link and has sent nothing yet.
+    /// every verb that rides a warm link and has sent nothing yet: shell
+    /// (`Pty`), exec, send, the ssh bootstrap, the raw stream of nc, ssh's
+    /// data link and forward (`Open`), and a member's stream (`Stream`,
+    /// mount). ssh once missed here where exec was held: right after a
+    /// daemon start a member's ssh said "the daemon holds no link" while an
+    /// exec in the same second waited for the link and ran.
     pub fn holdable(&mut self) -> Option<(&str, &mut Option<filament_transport::clock::Instant>)> {
         match self {
             ReqKind::Pty { peer, hold_until, .. }
             | ReqKind::Exec { peer, hold_until, .. }
-            | ReqKind::SendLink { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
+            | ReqKind::SendLink { peer, hold_until, .. }
+            | ReqKind::Open { peer, hold_until, .. }
+            | ReqKind::Stream { peer, hold_until, .. }
+            | ReqKind::Bootstrap { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
             _ => None,
         }
     }

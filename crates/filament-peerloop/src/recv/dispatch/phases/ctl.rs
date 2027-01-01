@@ -720,6 +720,10 @@ impl RecvLoop<'_> {
             let _view = conn.scope_store_view(Some(view));
             if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
                 broker_fleet_rendezvous(&conn, &fleet_verified, log.as_ref(), name, req).await;
+            } else if matches!(&req.kind, ReqKind::Bootstrap { .. }) {
+                // A bootstrap held for its link: served by the handler a new
+                // one meets (it defers its reply to the peer's ack).
+                ports.daemon.warm_bootstrap(&conn, &tx, req).await;
             } else {
                 ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
             }

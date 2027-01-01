@@ -177,6 +177,19 @@
       ]
     },
     {
+      "path": "cli/tests/ssh-reliability-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "env TUNLION_BIN=target/release/tunlion TUNLION_TEST_VENV=python3 VARIANT=direct bash cli/tests/ssh-reliability-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
       "path": "runner/sim/relay_upgrade_test.sh",
       "disposition": "required",
       "entrypoint": "FILJOB_BIN=target/release/tunlion TUNLION_REQUIRE_TURN=1 bash runner/sim/relay_upgrade_test.sh",
