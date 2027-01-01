@@ -556,30 +556,20 @@ pub async fn expose_cmd(
     if peers.iter().all(|p| p.trim().is_empty()) && !interactive && existing.is_none() {
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers()));
     }
-    // A share lives in the access store: with none, refuse before saying or
-    // saving anything.
-    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
-    let me = id.public_key_bytes();
-    let current = crate::owner_proof::shared_name_of(ps.store(), &me, port);
-    let audience = crate::owner_proof::share_audience(&ps, &me, port);
-    // The name: as typed; else the one it is shared under; else the one the
-    // port suggests (Enter accepts it at a terminal).
-    let name = match (name, current.filter(|c| !c.starts_with("port-"))) {
-        (Some(n), _) => filament_peerloop::dns::canonical(&n),
-        (None, Some(c)) => c,
-        (None, None) => {
-            let suggested = filament_peerloop::share_name::suggest(&crate::platform::listeners::facts(port, &target).await);
-            if interactive {
-                match ask_name(&suggested)? {
-                    Some(n) => n,
-                    None => {
-                        ui::say(&ui::paint(ui::Tone::Dim, "  Nothing was published."));
-                        return Err(crate::policy::cancelled());
-                    }
-                }
-            } else {
-                suggested
-            }
+    // What this port is shared as now, read from the store when there is one
+    // (with none, the share is refused at the write below, as before).
+    let (current, audience) = {
+        use filament_peerloop::access_store::PersistentAccessStore;
+        let dir = crate::settings::config_dir();
+        match (PersistentAccessStore::has_files(&dir), crate::overlay::existing_pubkey_bytes()) {
+            (true, Some(me)) => match PersistentAccessStore::open_shared(&dir) {
+                Ok(ps) => (
+                    crate::owner_proof::shared_name_of(ps.store(), &me, port),
+                    crate::owner_proof::share_audience(&ps, &me, port),
+                ),
+                Err(_) => (None, Vec::new()),
+            },
+            _ => (None, Vec::new()),
         }
     };
     let reachers = reachers();
@@ -605,6 +595,30 @@ pub async fn expose_cmd(
     } else {
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
+    // The name: as typed; else the one it is shared under; else the one the
+    // port suggests (Enter accepts it at a terminal).
+    let name = match (name, current.filter(|c| !c.starts_with("port-"))) {
+        (Some(n), _) => filament_peerloop::dns::canonical(&n),
+        (None, Some(c)) => c,
+        (None, None) => {
+            let suggested = filament_peerloop::share_name::suggest(&crate::platform::listeners::facts(port, &target).await);
+            if interactive {
+                match ask_name(&suggested)? {
+                    Some(n) => n,
+                    None => {
+                        ui::say(&ui::paint(ui::Tone::Dim, "  Nothing was published."));
+                        return Err(crate::policy::cancelled());
+                    }
+                }
+            } else {
+                suggested
+            }
+        }
+    };
+    // A share lives in the access store: with none, refuse before saying or
+    // saving anything.
+    let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
+    let me = id.public_key_bytes();
     ui::say(&format!("  Publishing {target} as {name} (port {port}), reachable by {}.", reach_text(&Some(peers.clone()))));
     let peers = Some(peers);
 
