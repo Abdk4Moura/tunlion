@@ -696,12 +696,14 @@ async fn mesh_target(host: &str, dport: u16) -> Option<(String, u16)> {
     // The store and the device records are files: read off the runtime.
     let h = host.to_string();
     if let Ok(Some(at)) = tokio::task::spawn_blocking(move || crate::expose::service_target(&h, dport)).await {
-        // A bare name is ours only while it resolves nowhere else on this
-        // host: the rule the stub and `mesh_peer_for` apply, so a host that
-        // really has the name keeps it.
-        match device_label(host, &crate::l3::mesh_names()) {
-            Some((label, true)) if !resolves_only_to_us(&label).await => {}
-            _ => return Some(at),
+        // A name under none of our domains (`jellyfin`, `wiki.corp`) is ours
+        // only while it resolves nowhere else on this host: the rule the
+        // stub and `mesh_peer_for` apply, so a host that really has the name
+        // keeps it. Under a mesh domain it is ours.
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let under_ours = crate::l3::mesh_names().iter().any(|m| h.ends_with(&format!(".{m}")));
+        if under_ours || resolves_only_to_us(&h).await {
+            return Some(at);
         }
     }
     mesh_peer_for(host).await.map(|peer| (peer, dport))

@@ -116,3 +116,37 @@ fn one_table_suggests_a_name() {
         );
     }
 }
+
+/// Every store-change path re-reads the access inputs through
+/// `L3::refresh_access`; that is where live door connections are told to
+/// re-decide and the names are rebuilt. A rebase once moved the signal into
+/// a function only peer arrivals reach, and revokes stopped ending live
+/// connections.
+#[test]
+fn a_store_change_tells_the_door_and_the_names() {
+    let l3 = production(&workspace_read("crates/filament-peerloop/src/l3/mod.rs"));
+    let refresh = l3.split("pub async fn refresh_access(&self)").nth(1).expect("L3::refresh_access").split("\n    }\n").next().unwrap();
+    assert!(refresh.contains("self.access_inputs_changed().await"), "refresh_access no longer signals the door and the names");
+    let signal = l3.split("async fn access_inputs_changed(&self)").nth(1).expect("access_inputs_changed").split("\n    }\n").next().unwrap();
+    assert!(signal.contains("access_changed.send_modify") && signal.contains("services_changed()"));
+    assert_eq!(l3.matches("access_changed.send_modify").count(), 1, "one place signals a change");
+}
+
+/// An outsider's view asks which service grants count once per view
+/// (`service_grants`), never per publish: one engine per object made every
+/// outsider gossip message quadratic in the store.
+#[test]
+fn an_outsiders_view_decides_grants_once() {
+    let st = production(&workspace_read("crates/filament-peerloop/src/access_store.rs"));
+    let body = st.split("fn publish_visible_to_outsider(").nth(1).expect("publish_visible_to_outsider").split("\n}\n").next().unwrap();
+    assert!(!body.contains("grant_rows(") && !body.contains("Engine::new"), "a publish's visibility builds an engine");
+}
+
+/// The proxy applies the host's shadow rule to every name under none of our
+/// domains, bare or dotted, before taking it for a service.
+#[test]
+fn the_proxy_shadow_checks_a_name_outside_our_domains() {
+    let p = production(&workspace_read("cli/src/l2/proxy.rs"));
+    let body = p.split("async fn mesh_target(").nth(1).expect("mesh_target").split("\n}\n").next().unwrap();
+    assert!(body.contains("under_ours || resolves_only_to_us(&h)"), "a service name outside our domains skips the shadow rule");
+}

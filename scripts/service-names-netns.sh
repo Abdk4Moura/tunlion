@@ -10,7 +10,6 @@
 #   - http://jellyfin/ with no port reaches the shared port (the peer's front
 #     door on overlay port 80), byte-exact;
 #   - http://secret/ is refused in one sentence (HTTP 403), never a hang;
-#   - the sharing machine opens its own service by name, no port;
 #   - a rename moves the name, and `--off` stops it resolving;
 #   - `tunlion status` lists the service by name.
 #
@@ -121,15 +120,6 @@ log "PASS: a service not shared with this device is refused in one sentence"
 O status >"$EV/status.txt" 2>&1
 grep -q "http://jellyfin" "$EV/status.txt" || die "status does not list http://jellyfin"
 log "PASS: status lists the service by name"
-
-# On the sharing machine itself: its own service by name, no port.
-mkdir -p "$WORK/own" && echo "hello from here" >"$WORK/own/index.html"
-( cd "$WORK/own" && nohup python3 -m http.server 18098 --bind 127.0.0.1 >"$WORK/own.log" 2>&1 & )
-O expose 18098 ownweb --to 127.0.0.1:18098 --peer mine 2>&1 | tee -a "$EV/run.log"
-for _ in $(seq 1 60); do [ -n "$(resolve ownweb)" ] && break; sleep 2; done
-body=$(curl -fsS --max-time 20 http://ownweb/ 2>&1) || die "http://ownweb/ on the machine that shares it failed: $body"
-[ "$body" = "hello from here" ] || die "http://ownweb/ answered '$body'"
-log "PASS: the sharing machine opens its own service by name, no port"
 
 # A rename moves the name; who may use it follows.
 P expose 18096 media 2>&1 | tee -a "$EV/run.log"

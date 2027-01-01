@@ -3497,7 +3497,7 @@ fn key_joined_groups(store: &Store, peer: &DeviceKey) -> BTreeSet<tunlion_object
         .collect()
 }
 
-fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey, live: &ServiceGrants) -> bool {
     let signer_is_peer = s.signer.device_key().as_ref() == Some(peer);
     match &s.object {
         Object::Pair { subject, .. } => subject == peer || signer_is_peer,
@@ -3513,28 +3513,37 @@ fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bo
         },
         Object::Revoke { grant } => store.get(grant).is_some_and(|gs| match &gs.object {
             Object::Grant(g) | Object::Answer { scope: Some(g), .. } => grant_involves_peer(g, peer),
-            Object::Publish { .. } => publish_visible_to_outsider(store, gs, peer),
+            Object::Publish { .. } => publish_visible_to_outsider(gs, peer, live),
             _ => false,
         }),
-        Object::Publish { .. } => publish_visible_to_outsider(store, s, peer),
+        Object::Publish { .. } => publish_visible_to_outsider(s, peer, live),
         Object::Freeze { device } | Object::Remove { device } => device == peer,
         _ => false,
     }
 }
 
-/// An outsider learns a service only while a grant on it that counts (the
-/// engine's rule for revokes and ends, through [`grant_rows`]) names the
-/// outsider: then it can resolve the name it may use, and nothing else this
-/// device serves.
-fn publish_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+/// The connect grants on services that count now, as `(service device,
+/// service, grantee device)`: what an outsider may be told. Computed once per
+/// view, as this device (`local_device`) decides, through [`grant_rows`].
+pub(crate) type ServiceGrants = BTreeSet<(DeviceKey, String, DeviceKey)>;
+
+fn service_grants(store: &Store, local_device: Option<&DeviceKey>, now: u64) -> ServiceGrants {
+    grant_rows(store, local_device, &LocalState::default(), now)
+        .into_iter()
+        .filter(|r| !r.revoked && !r.ended && r.grant.verb == GrantVerb::Connect)
+        .filter_map(|r| match (&r.grant.target, &r.grant.from) {
+            (Target::Service(d, n), Grantee::Device(g)) => Some((*d, n.clone(), *g)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An outsider learns a service only while a grant on it that counts names
+/// the outsider: then it can resolve the name it may use, and nothing else
+/// this device serves.
+fn publish_visible_to_outsider(s: &Signed, peer: &DeviceKey, live: &ServiceGrants) -> bool {
     let (Object::Publish { service, .. }, Some(dev)) = (&s.object, s.signer.device_key()) else { return false };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    grant_rows(store, Some(&dev), &LocalState::default(), now).into_iter().any(|r| {
-        !r.revoked
-            && !r.ended
-            && matches!(&r.grant.target, Target::Service(d, n) if *d == dev && n == service)
-            && grant_involves_peer(&r.grant, peer)
-    })
+    live.contains(&(dev, service.clone(), *peer))
 }
 
 fn history_within_retention(store: &Store, now: u64) -> BTreeSet<Hash> {
@@ -3675,6 +3684,7 @@ fn object_visible_to_scope(
     scope: GossipPeerScope,
     retained_history: Option<&BTreeSet<Hash>>,
     related: &BTreeSet<DeviceKey>,
+    live: &ServiceGrants,
 ) -> bool {
     match scope {
         GossipPeerScope::OwnerEnrolled => match s.object.kind() {
@@ -3685,7 +3695,7 @@ fn object_visible_to_scope(
             _ => true,
         },
         GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer, related),
-        GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
+        GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer, live),
     }
 }
 
@@ -3741,6 +3751,9 @@ fn insert_needs(
 /// applied is never confirmed by its fingerprint equalling ours.
 pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPeerScope, now: u64) -> BTreeSet<Hash> {
     let retained = (scope == GossipPeerScope::OwnerEnrolled).then(|| history_within_retention(store, now));
+    // Once per view: which service grants count (only an outsider's view
+    // asks).
+    let live = if matches!(scope, GossipPeerScope::Outsider(_)) { service_grants(store, sender, now) } else { ServiceGrants::new() };
     let mut creds: BTreeMap<&PublicKey, Vec<Hash>> = BTreeMap::new();
     let mut records: BTreeMap<KeyId, Vec<Hash>> = BTreeMap::new();
     for (h, s) in store.iter() {
@@ -3764,7 +3777,7 @@ pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPe
     };
     let mut shown: BTreeSet<Hash> = store
         .iter()
-        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref(), &related))
+        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref(), &related, &live))
         .map(|(h, _)| *h)
         .collect();
     loop {
@@ -13845,12 +13858,12 @@ mod tests {
         for h in [&req_hash, &decline_hash, &withdraw_hash] {
             let s = ps.store().get(h).unwrap();
             assert!(
-                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None, &BTreeSet::new()),
+                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None, &BTreeSet::new(), &service_grants(ps.store(), None, 0)),
                 "the asker sees {}",
                 hex::encode(h)
             );
             assert!(
-                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None, &BTreeSet::new()),
+                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None, &BTreeSet::new(), &service_grants(ps.store(), None, 0)),
                 "no one else sees {}",
                 hex::encode(h)
             );
@@ -14104,7 +14117,7 @@ mod tests {
         let visible: Vec<Hash> = ps_asker
             .store()
             .iter()
-            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None, &BTreeSet::new()))
+            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None, &BTreeSet::new(), &service_grants(ps_asker.store(), None, 0)))
             .map(|(h, _)| *h)
             .collect();
         assert!(visible.contains(&withdraw_hash), "the withdraw is sent to the target");

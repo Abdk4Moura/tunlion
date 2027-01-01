@@ -224,7 +224,12 @@ pub const NOT_SHARED: &str = "That is not a service this device shares with you.
 /// own devices (`owners`) is told why and what it can use instead; any other
 /// device gets [`NOT_SHARED`] for everything it may not use. Pure.
 pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, owners: bool, may: &dyn Fn(&Svc) -> Verdict) -> Route {
-    let neutral = || Route::Refuse { status: 404, sentence: NOT_SHARED.to_string() };
+    // Every neutral answer costs one decision too, as a refusal of a service
+    // here does: how long the answer takes tells no more than its words.
+    let neutral = || {
+        let _ = may(&Svc { name: String::new(), device: me, port: 0, bare: false });
+        Route::Refuse { status: 404, sentence: NOT_SHARED.to_string() }
+    };
     let Some(host) = host else {
         if !owners {
             return neutral();
@@ -242,7 +247,7 @@ pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, owners: bool, may: &
             } else if owners {
                 Route::Refuse { status: 403, sentence: sentence(&v.text(&s.name)) }
             } else {
-                neutral()
+                Route::Refuse { status: 404, sentence: NOT_SHARED.to_string() }
             }
         }
         _ if !owners => neutral(),
@@ -315,26 +320,15 @@ pub fn http_refusal(status: u16, sentence: &str) -> Vec<u8> {
 
 // ------------------------------------------------------------------ serving --
 
-/// Who a connection to the door came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Caller {
-    /// This device itself (a client here opening one of its own services).
-    Here,
-    /// A peer device, by its key.
-    Peer([u8; 32]),
-}
-
-/// Who `src` is: this device when it is one of its own overlay addresses,
-/// else the peer `device_at` names. `None`: unknown, refused. Pure.
-pub fn caller(src: IpAddr, own: &[IpAddr], device_at: &dyn Fn(IpAddr) -> Option<[u8; 32]>) -> Option<Caller> {
+/// Who a connection to the door came from: the peer `device_at` names by
+/// its overlay source (the capture admits a peer's packets only from its own
+/// addresses). `None`: unknown, refused. Pure.
+pub fn caller(src: IpAddr, device_at: &dyn Fn(IpAddr) -> Option<[u8; 32]>) -> Option<[u8; 32]> {
     let src = match src {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
     };
-    if own.contains(&src) {
-        return Some(Caller::Here);
-    }
-    device_at(src).map(Caller::Peer)
+    device_at(src)
 }
 
 /// When to re-decide a live connection: at the end the verdict it rests on
@@ -352,9 +346,6 @@ pub struct Door {
     pub access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     pub zone: Arc<dyn Fn() -> Zone + Send + Sync>,
     pub me: Ipv6Addr,
-    /// Every overlay address of this device (a connection from one is this
-    /// device's own).
-    pub own: Vec<IpAddr>,
     pub device_at: Arc<dyn Fn(IpAddr) -> Option<[u8; 32]> + Send + Sync>,
     /// The local target a shared port is served at (`host:port`): the
     /// `expose` binding, the local half of a share. `None`: not shared here,
@@ -374,11 +365,8 @@ impl Door {
     /// `svc`, now: the question a connection to the shared port itself is
     /// asked (the door relays to the service's local target, as `expose`
     /// does, so it is a localhost port: its share's grant, or a shell; never
-    /// the LAN rule). This device itself reaches its own services.
-    fn verdict(&self, caller: Caller, svc: &Svc) -> Verdict {
-        let Caller::Peer(peer) = caller else {
-            return Verdict { allowed: true, reason: tunlion_access::Reason::Grant, until: None, ended: None, ended_on: None, rule: None };
-        };
+    /// the LAN rule).
+    fn verdict(&self, peer: [u8; 32], svc: &Svc) -> Verdict {
         let a = (self.access)();
         let (Some(store), Some(me)) = (a.store.as_deref(), a.self_key.as_ref()) else {
             return Verdict::refused(tunlion_access::Reason::FailClosed);
@@ -393,10 +381,9 @@ impl Door {
         )
     }
 
-    /// Is `caller` one of the owner's own devices (told why a name is
-    /// refused), or this device?
-    fn owners(&self, caller: Caller) -> bool {
-        let Caller::Peer(peer) = caller else { return true };
+    /// Is `peer` one of the owner's own devices (told why a name is
+    /// refused)?
+    fn owners(&self, peer: [u8; 32]) -> bool {
         let a = (self.access)();
         match (a.store.as_deref(), a.self_key.as_ref()) {
             (Some(store), Some(me)) => crate::access_store::is_owner_enrolled(store, Some(me), &a.local, &peer, a.now_utc),
@@ -426,19 +413,13 @@ impl Door {
 
     async fn one(self, port: u16, mut stream: Box<dyn crate::mesh::MeshStream>, src: IpAddr) {
         let tls = port == TLS_PORT;
-        let Some(who) = caller(src, &self.own, &*self.device_at) else {
+        let Some(who) = caller(src, &*self.device_at) else {
             if !tls {
                 let _ = stream.write_all(&http_refusal(404, NOT_SHARED)).await;
             }
             return;
         };
-        let _slot = match who {
-            Caller::Peer(peer) => match self.held.take(peer) {
-                Some(slot) => Some(slot),
-                None => return,
-            },
-            Caller::Here => None,
-        };
+        let Some(_slot) = self.held.take(who) else { return };
         let mut buf = Vec::with_capacity(2048);
         let head = tokio::time::timeout(HEAD_WITHIN, async {
             let mut chunk = [0u8; 2048];
@@ -539,7 +520,7 @@ impl Door {
     /// Does this device still serve `service` on `port`, and may `caller`
     /// still use it? The same two decisions [`route`] rests on; the allowing
     /// verdict, or `None`.
-    fn still_serves(&self, caller: Caller, service: &str, port: u16) -> Option<Verdict> {
+    fn still_serves(&self, caller: [u8; 32], service: &str, port: u16) -> Option<Verdict> {
         let zone = (self.zone)();
         let s = zone.services().iter().find(|s| s.device == self.me && s.name == service && s.port == port)?.clone();
         Some(self.verdict(caller, &s)).filter(|v| v.allowed)
@@ -678,21 +659,30 @@ mod tests {
             assert_eq!(route(host, &z, v6(1), false, &only(&[])), neutral, "{host:?}");
         }
         assert!(matches!(route(Some("jellyfin"), &z, v6(1), false, &only(&["jellyfin"])), Route::Forward { .. }), "what it may use is served");
+        // One decision for every answer: a name that is nothing here costs
+        // what a refused service here costs.
+        for host in [Some("jellyfin"), Some("plex"), Some("notes"), None] {
+            let asked = std::cell::Cell::new(0);
+            let may = |s: &Svc| {
+                asked.set(asked.get() + 1);
+                only(&[])(s)
+            };
+            let _ = route(host, &z, v6(1), false, &may);
+            assert_eq!(asked.get(), 1, "{host:?}");
+        }
         let r = String::from_utf8(http_refusal(404, NOT_SHARED)).unwrap();
         assert!(r.contains("X-Content-Type-Options: nosniff\r\n"));
     }
 
-    /// A connection from this device's own address is this device's; any
-    /// other is the peer its address proves, or nobody.
+    /// A connection is the peer its overlay source proves, or nobody.
     #[test]
-    fn the_caller_is_this_device_or_the_peer_its_address_proves() {
-        let own = [IpAddr::V6(v6(1)), IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))];
+    fn the_caller_is_the_peer_its_address_proves() {
         let at = |a: IpAddr| (a == IpAddr::V6(v6(2))).then_some([2u8; 32]);
-        assert_eq!(caller(IpAddr::V6(v6(1)), &own, &at), Some(Caller::Here));
-        let mapped = std::net::Ipv4Addr::new(198, 18, 0, 1).to_ipv6_mapped();
-        assert_eq!(caller(IpAddr::V6(mapped), &own, &at), Some(Caller::Here), "a v4 address arrives mapped");
-        assert_eq!(caller(IpAddr::V6(v6(2)), &own, &at), Some(Caller::Peer([2; 32])));
-        assert_eq!(caller(IpAddr::V6(v6(3)), &own, &at), None);
+        assert_eq!(caller(IpAddr::V6(v6(2)), &at), Some([2; 32]));
+        assert_eq!(caller(IpAddr::V6(v6(3)), &at), None);
+        let at4 = |a: IpAddr| (a == IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2))).then_some([2u8; 32]);
+        let mapped = std::net::Ipv4Addr::new(198, 18, 0, 2).to_ipv6_mapped();
+        assert_eq!(caller(IpAddr::V6(mapped), &at4), Some([2; 32]), "a v4 source arrives mapped");
     }
 
     /// A connection resting on a grant that ends is re-decided at that end.

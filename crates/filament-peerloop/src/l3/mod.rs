@@ -1133,6 +1133,24 @@ impl L3 {
             self.gate.refresh(host, ifaces, &overlay);
             apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
         }
+        self.access_inputs_changed().await;
+    }
+
+    /// The access inputs were read again (a store change, here or by
+    /// gossip): live door connections re-decide, and a publish, rename or
+    /// stop rebuilds the names served now rather than at their next tick.
+    /// Every store-change path reaches it through [`L3::refresh_access`].
+    async fn access_inputs_changed(&self) {
+        self.access_changed.send_modify(|n| *n = n.wrapping_add(1));
+        let names = self.names_svc.clone();
+        if let Ok(true) = tokio::task::spawn_blocking({
+            let names = names.clone();
+            move || names.services_changed()
+        })
+        .await
+        {
+            names.rebuild_soon();
+        }
     }
 
     /// `verified` (when given) claims its v4 address from now on; who holds
@@ -1149,18 +1167,6 @@ impl L3 {
         .await
         {
             apply_v4(held, &self.routes, &self.gate, &self.names_svc, self.log.as_ref()).await;
-        }
-        self.access_changed.send_modify(|n| *n = n.wrapping_add(1));
-        // A publish, rename or stop (here or arriving by gossip) changes the
-        // names served: rebuild the zone now rather than at its next tick.
-        let names = self.names_svc.clone();
-        if let Ok(true) = tokio::task::spawn_blocking({
-            let names = names.clone();
-            move || names.services_changed()
-        })
-        .await
-        {
-            names.rebuild_soon();
         }
     }
 
@@ -1316,9 +1322,9 @@ impl L3 {
     /// Open the named-services front door: serve overlay ports 80 and 443
     /// ([`service_door`]), forwarding each named service to `target(port)`,
     /// the port's `expose` binding (none: not shared here). Peers arrive
-    /// through the overlay capture; a client on this machine opening one of
-    /// its own services arrives through a listener on this device's overlay
-    /// addresses, where the host has nothing of its own on those ports.
+    /// through the overlay capture. No socket is held on the host's own
+    /// overlay addresses: a web server of the host's binding the wildcard
+    /// 80/443 must always be able to start.
     /// Returns why a port could not be served, per port.
     pub async fn start_service_door(&self, target: Arc<dyn Fn(u16) -> Option<String> + Send + Sync>) -> Vec<(u16, String)> {
         let Some(id) = self.identity.as_ref() else {
@@ -1330,7 +1336,6 @@ impl L3 {
             access: self.access.clone(),
             zone: Arc::new(move || names.zone_for_peers(None)),
             me: id.addr(),
-            own: self.listen_addrs(),
             device_at: Arc::new(move |a| gate.device_at(a).map(|(k, _)| k)),
             target,
             changed: self.access_changed.subscribe(),
@@ -1343,15 +1348,6 @@ impl L3 {
                     tokio::spawn(door.clone().serve(port, Box::new(l)));
                 }
                 Err(e) => failed.push((port, format!("{e:#}"))),
-            }
-            // This machine's own clients: best effort (a host service on
-            // the port keeps it, and names on this machine then reach that).
-            if self.netstack.is_none() {
-                for addr in self.listen_addrs() {
-                    if let Ok(l) = self.bind_on(addr, port).await {
-                        tokio::spawn(door.clone().serve(port, Box::new(l)));
-                    }
-                }
             }
         }
         failed
@@ -4430,6 +4426,18 @@ mod peerlink_tests {
         let (a_key, b_key) = (a_id.pubkey(), b_id.pubkey());
         assert_eq!(b_kp.public_key().as_ref(), &b_key[..]);
         // One mesh: A and B both enrolled; B shares `web` with A.
+        let sign_b = |obj: tunlion_objects::Object| {
+            tunlion_objects::Signed::sign(obj, tunlion_objects::PublicKey::ed25519(b_key), |m| b_kp.sign(m).as_ref().to_vec()).encode()
+        };
+        let held_grant = sign_b(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+            accounts: None,
+            intro: None,
+            from: tunlion_objects::Grantee::Device(a_key),
+            verb: tunlion_objects::GrantVerb::Connect,
+            target: tunlion_objects::Target::Service(b_key, "held".into()),
+            until: None,
+        }));
+        let held_name = tunlion_objects::Signed::decode(&held_grant).unwrap().hash();
         let brief_until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 40;
         let store = {
             use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Store, Target};
@@ -4452,6 +4460,9 @@ mod peerlink_tests {
                 here(Object::Publish { service: "brief".into(), port: 19122, at: Some(1) }),
                 // Granted, but with no local half (no `expose` binding).
                 here(Object::Publish { service: "orphan".into(), port: 19123, at: Some(1) }),
+                // Granted until the grant's signer revokes it mid-stream.
+                here(Object::Publish { service: "held".into(), port: 19124, at: Some(1) }),
+                held_grant.clone(),
                 here(Object::Grant(Grant {
                     accounts: None,
                     intro: None,
@@ -4481,24 +4492,27 @@ mod peerlink_tests {
             }
             store
         };
-        let store = Arc::new(store);
-        let access = |me: [u8; 32], store: Arc<tunlion_objects::Store>| -> Arc<dyn Fn() -> HostAccess + Send + Sync> {
+        // The store each side reads, swapped whole when a change lands (as
+        // the daemon's reader is).
+        let live = Arc::new(std::sync::Mutex::new(Arc::new(store)));
+        let store = live.lock().unwrap().clone();
+        let access = |me: [u8; 32], live: Arc<std::sync::Mutex<Arc<tunlion_objects::Store>>>| -> Arc<dyn Fn() -> HostAccess + Send + Sync> {
             // The access inputs read the clock each time, as the daemon's do.
             Arc::new(move || {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
                 HostAccess {
                     self_key: Some(me),
-                    store: Some(store.clone()),
+                    store: Some(live.lock().unwrap().clone()),
                     local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
                     now_utc: now,
                 }
             })
         };
         let opts = |a| L3Options { access: a, ..L3Options::default() };
-        let a = L3::start_with(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace, opts(access(a_key, store.clone())))
+        let a = L3::start_with(&format!("{a_addr}/128"), 1280, Some(a_id), L3Mode::Userspace, opts(access(a_key, live.clone())))
             .await
             .unwrap();
-        let b = L3::start_with(&format!("{b_addr}/128"), 1280, Some(b_id), L3Mode::Userspace, opts(access(b_key, store.clone())))
+        let b = L3::start_with(&format!("{b_addr}/128"), 1280, Some(b_id), L3Mode::Userspace, opts(access(b_key, live.clone())))
             .await
             .unwrap();
         let (ab, ba) = TestLink::pair();
@@ -4535,7 +4549,7 @@ mod peerlink_tests {
         let failed = b
             .start_service_door(Arc::new(move |port| match port {
                 19120 => Some(web_at.to_string()),
-                19122 => Some(slow_at.to_string()),
+                19122 | 19124 => Some(slow_at.to_string()),
                 _ => None,
             }))
             .await;
@@ -4573,7 +4587,7 @@ mod peerlink_tests {
         let got = ask("admin".into()).await;
         assert!(got.starts_with("HTTP/1.1 403") && got.ends_with("Admin refused: no grant allows it.\n"), "{got}");
         let got = ask("plex".into()).await;
-        assert!(got.starts_with("HTTP/1.1 404") && got.ends_with("plex is not a service this device shares with you. You can use: brief, orphan, web.\n"), "{got}");
+        assert!(got.starts_with("HTTP/1.1 404") && got.ends_with("plex is not a service this device shares with you. You can use: brief, held, orphan, web.\n"), "{got}");
         // A port with no local half is never forwarded (not 127.0.0.1:<port>).
         let got = ask("orphan".into()).await;
         assert!(got.starts_with("HTTP/1.1 502") && got.ends_with("orphan is not shared here.\n"), "{got}");
@@ -4595,7 +4609,29 @@ mod peerlink_tests {
             .ok();
         let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         assert!(after >= brief_until, "ended only at the grant's end ({after} < {brief_until})");
-    }
+            // A revoke by the grant's signer, applied as every store change is
+        // (`refresh_access`), ends a live connection: within 8 s.
+        let mut c = a.dial(b_addr, 80).await.expect("port 80 is reached");
+        c.write_all(b"GET / HTTP/1.1\r\nHost: held\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("part1") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(10), c.read(&mut chunk)).await.expect("the stream started").unwrap();
+            assert!(n > 0, "the stream ended before the revoke");
+            got.extend_from_slice(&chunk[..n]);
+        }
+        {
+            let v = tunlion_owner_proof::OwnerVerifier::tunlion();
+            let mut next = (**live.lock().unwrap()).clone();
+            next.insert(&sign_b(tunlion_objects::Object::Revoke { grant: held_name }), &v).unwrap();
+            *live.lock().unwrap() = Arc::new(next);
+        }
+        b.refresh_access().await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(8), c.read_to_end(&mut rest))
+            .await
+            .expect("a revoke applied with refresh_access ends the live door connection within 8 s")
+            .ok();
+}
 
     /// The acceptance path for a zero-privilege node: two userspace L3 endpoints
     /// (no TUN), a real smoltcp listener bound on B's overlay address, and a
