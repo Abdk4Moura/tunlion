@@ -818,7 +818,7 @@ async fn serve_mesh_connect(
                 }
                 // No warm link for the loopback open, no answer, or out of
                 // time: the overlay dial below is the other way.
-                Ok(crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_)) | Err(_) => {}
+                Ok(crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_)) | Err(_) => {}
             }
         }
         let l3 = match tokio::time::timeout_at(deadline, crate::ctl::try_dial_reason(&dial_name, dport)).await {

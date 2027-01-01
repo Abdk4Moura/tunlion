@@ -139,19 +139,19 @@ async fn run_warm_exec(
     // cannot fit is not a path, and falling back beats evicting somebody else's
     // stream.
     if mux.live_streams().await + 2 > crate::l2::MAX_STREAMS_PER_LINK {
-        req.reject("no warm path: too many streams on that link")
+        req.reject_miss("no warm path: too many streams on that link")
             .await;
         return;
     }
     let sid = mux.alloc_sid();
     let Some(mut out_pipe) = mux.register_stream(sid).await else {
-        req.reject("no warm path: exec sid already in use").await;
+        req.reject_miss("no warm path: exec sid already in use").await;
         return;
     };
     let err_sid = mux.alloc_sid();
     let Some(mut err_pipe) = mux.register_stream(err_sid).await else {
         mux.drop_stream(sid).await;
-        req.reject("no warm path: exec stderr sid already in use")
+        req.reject_miss("no warm path: exec stderr sid already in use")
             .await;
         return;
     };
@@ -218,7 +218,7 @@ async fn run_warm_exec(
             log.debug(&format!(
                 "warm-exec to '{peer}': the peer already uses sid {sid:#x}; cold fallback"
             ));
-            req.reject(&format!("no warm path: the peer already uses sid {sid:#x} on this link"))
+            req.reject_miss(&format!("no warm path: the peer already uses sid {sid:#x} on this link"))
                 .await;
             return;
         }

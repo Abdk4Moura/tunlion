@@ -145,7 +145,7 @@ mod imp {
         client().try_resize(session, cols, rows).await
     }
 
-    pub async fn try_bootstrap(peer: &str, ssh_port: u16, account: Option<&str>) -> DaemonReply<Value> {
+    pub async fn try_bootstrap(peer: &str, ssh_port: u16, account: Option<&str>) -> DaemonReply<Value, DaemonNo> {
         client().try_bootstrap(peer, ssh_port, account).await
     }
 
@@ -823,11 +823,11 @@ mod imp {
             let p = path.clone();
             let client = tokio::spawn(async move { try_open_at(&p, "nope", 22).await });
             let req = rx.recv().await.unwrap();
-            req.reject("no warm link").await;
+            req.reject_miss("no warm link").await;
             let res = client.await.unwrap();
             assert!(
-                matches!(res, DaemonReply::Refused(DaemonNo::Daemon(ref w)) if w == "no warm link"),
-                "a reject is the daemon's own no, with its words, so the caller falls back"
+                matches!(res, DaemonReply::Refused(DaemonNo::NoLink(ref w)) if w == "no warm link"),
+                "a miss is typed as one, with its words, so the caller falls back"
             );
             server.abort();
             let _ = std::fs::remove_dir_all(&dir);

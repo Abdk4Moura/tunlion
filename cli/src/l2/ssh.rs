@@ -238,34 +238,63 @@ async fn bootstrap_key(
 ) -> Result<BootstrapInfo> {
     if !relay {
         let reply = crate::ctl::try_bootstrap(peer.address_form(), ssh_port, crate::login_target::requested().as_deref()).await;
-        // What the daemon said when it did not relay the peer's verdict: its
-        // own no, or why it gave no answer (none when nothing runs: the
-        // member's error below finds that itself).
-        let said = match &reply {
-            crate::ctl::DaemonReply::Answered(v) => match warm_bootstrap_answer(peer, v) {
-                Some(answer) => {
-                    if answer.is_ok() {
-                        crate::ui::trace(&format!(
-                            "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
-                            peer = peer.address_form()
-                        ));
-                    }
-                    return answer;
+        if let crate::ctl::DaemonReply::Answered(v) = &reply {
+            if let Some(answer) = warm_bootstrap_answer(peer, v) {
+                if answer.is_ok() {
+                    crate::ui::trace(&format!(
+                        "tunlion: reusing warm link to '{peer}' for ssh bootstrap (no establish)",
+                        peer = peer.address_form()
+                    ));
                 }
-                None => None,
-            },
-            crate::ctl::DaemonReply::Refused(said) => Some(said.clone()),
-            crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning | crate::ctl::NoAnswer::NotUsed) => None,
-            crate::ctl::DaemonReply::NoAnswer(why) => Some(why.sentence().to_string()),
-        };
-        // A member has no cold path: what the daemon said is the answer, as
-        // for exec. A paired device is dialed cold below.
-        if !crate::l2::dials_cold_to(peer) {
-            let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
-            return Err(crate::exit_codes::err(kind, text));
+                return answer;
+            }
+        }
+        match warm_bootstrap_next(&reply) {
+            // A member has no cold path: what the daemon said is the answer,
+            // as for exec. A paired device is dialed cold below, only on a miss.
+            BootstrapNext::Cold(said) | BootstrapNext::Stop(said, _) if !crate::l2::dials_cold_to(peer) => {
+                let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
+                return Err(crate::exit_codes::err(kind, text));
+            }
+            BootstrapNext::Cold(_) => {}
+            BootstrapNext::Stop(said, kind) => {
+                let said = said.unwrap_or_default();
+                return Err(crate::exit_codes::err(
+                    kind,
+                    format!("could not ask {} for its ssh host keys: this device's daemon said: {said}", peer.shown()),
+                ));
+            }
         }
     }
     shell_bootstrap(server, peer, relay, ssh_port).await
+}
+
+/// What a warm bootstrap that did not carry the peer's verdict leaves to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BootstrapNext {
+    /// The daemon holds no usable link (its typed miss) or none runs: a
+    /// paired device is dialed cold. The daemon's words, when it said any.
+    Cold(Option<String>),
+    /// Any other answer is final: the daemon's own no, a refusal, or a
+    /// daemon that runs and gave no answer. Its words and the exit kind.
+    Stop(Option<String>, crate::exit_codes::ExitKind),
+}
+
+/// [`BootstrapNext`] for `reply`, when it was not the peer's verdict. Only
+/// the daemon's miss, or no daemon at all, falls back cold: a cold dial
+/// after the daemon's own no asked again what it had answered. Pure.
+fn warm_bootstrap_next(reply: &crate::ctl::DaemonReply<serde_json::Value, crate::ctl::DaemonNo>) -> BootstrapNext {
+    use crate::ctl::{DaemonNo, DaemonReply, NoAnswer};
+    use crate::exit_codes::ExitKind;
+    match reply {
+        DaemonReply::Refused(DaemonNo::NoLink(words)) => BootstrapNext::Cold(Some(words.clone())),
+        DaemonReply::NoAnswer(NoAnswer::NotRunning | NoAnswer::NotUsed) => BootstrapNext::Cold(None),
+        // An answered reply here carried no verdict (neither ok nor denied).
+        DaemonReply::Answered(_) => BootstrapNext::Stop(Some("an answer with no verdict".into()), ExitKind::Unreachable),
+        DaemonReply::Refused(DaemonNo::Peer(said)) => BootstrapNext::Stop(Some(said.reason.clone()), ExitKind::Denied),
+        DaemonReply::Refused(DaemonNo::Daemon(words)) => BootstrapNext::Stop(Some(words.clone()), ExitKind::Unreachable),
+        DaemonReply::NoAnswer(why) => BootstrapNext::Stop(Some(why.sentence().to_string()), ExitKind::Unreachable),
+    }
 }
 
 /// The key the bootstrap cache keeps a peer's answer under: the peer, or
@@ -931,6 +960,35 @@ mod warm_bootstrap_answer_tests {
 
     use super::*;
     use serde_json::json;
+
+    /// Only the daemon's typed miss, or no daemon, sends ssh to a cold
+    /// bootstrap; the daemon's own no, a refusal and a silent daemon are the
+    /// answer. Before, any refusal or no-answer fell back cold.
+    #[test]
+    fn only_a_miss_falls_back_to_a_cold_bootstrap() {
+        use crate::ctl::{DaemonNo, DaemonReply, NoAnswer};
+        use crate::exit_codes::ExitKind;
+        let reply = |v: serde_json::Value| -> DaemonReply<serde_json::Value, DaemonNo> {
+            DaemonReply::Refused(tunlion_client::DaemonNo::NoLink(v["err"].as_str().unwrap().into()))
+        };
+        assert_eq!(
+            warm_bootstrap_next(&reply(json!({"err": "no warm link to that peer"}))),
+            BootstrapNext::Cold(Some("no warm link to that peer".into()))
+        );
+        assert_eq!(warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::NotRunning)), BootstrapNext::Cold(None));
+        assert_eq!(
+            warm_bootstrap_next(&DaemonReply::Refused(DaemonNo::Daemon("unknown peer".into()))),
+            BootstrapNext::Stop(Some("unknown peer".into()), ExitKind::Unreachable)
+        );
+        assert_eq!(
+            warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::TimedOut)),
+            BootstrapNext::Stop(Some(NoAnswer::TimedOut.sentence().into()), ExitKind::Unreachable)
+        );
+        assert_eq!(
+            warm_bootstrap_next(&DaemonReply::NoAnswer(NoAnswer::HeldTooLong)),
+            BootstrapNext::Stop(Some(NoAnswer::HeldTooLong.sentence().into()), ExitKind::Unreachable)
+        );
+    }
 
     /// The acceptor's refusal, relayed by this device's daemon, is the answer:
     /// it reads exactly as it does on the cold path and never falls back to a

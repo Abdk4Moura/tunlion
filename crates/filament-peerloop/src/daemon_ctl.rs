@@ -97,7 +97,7 @@ pub async fn handle_warm_ping(conn: &Conn, req: control::Req) {
     };
     let peer = peer.clone();
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
-        req.reject("no warm link").await;
+        req.reject_miss("no warm link").await;
         return;
     };
     // WARM-HOLD: ping succeeded, mark peer as warm (note: we can't call
@@ -493,7 +493,7 @@ pub async fn handle_warm_bootstrap(
     .await
     .is_err()
     {
-        req.reject("warm link send failed").await;
+        req.reject_miss("warm link send failed").await;
         return;
     }
     let deadline = filament_transport::clock::Instant::now() + Duration::from_secs(12);
@@ -793,13 +793,13 @@ pub async fn handle_warm_open(
                 log.debug(&format!(
                     "tunlion: warm open to '{peer}':{rport} not possible on this link ({why}); keeping the link"
                 ));
-                req.reject(&format!("no warm path: {why}")).await;
+                req.reject_miss(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmOpen::Dead(e) => {
                 log.debug(&format!(
                     "tunlion: warm link to '{peer}' is a zombie ({e}); dropping + establishing fresh"
                 ));
-                req.reject("warm link unresponsive; establishing fresh")
+                req.reject_miss("warm link unresponsive; establishing fresh")
                     .await;
             }
         }
@@ -846,12 +846,12 @@ pub async fn handle_warm_stream(
                 req.reject_refused(&reason).await;
             }
             crate::l2::MemberOpen::Unavailable(why) => {
-                req.reject(&format!("no warm path: {why}")).await;
+                req.reject_miss(&format!("no warm path: {why}")).await;
             }
             crate::l2::MemberOpen::Dead(e) => {
                 log.debug(&format!("tunlion: warm link to '{peer}' did not deliver ({e}); dropping it"));
                 let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
-                req.reject("warm link unresponsive").await;
+                req.reject_miss("warm link unresponsive").await;
             }
         }
     });
@@ -1085,7 +1085,7 @@ pub async fn handle_warm_pty(
                 log.debug(&format!(
                     "tunlion: warm pty to '{peer}' not possible on this link ({why}); keeping the link"
                 ));
-                req.reject(&format!("no warm path: {why}")).await;
+                req.reject_miss(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmPtyVerdict::LinkDead => {
                 // The link died under the open (or never answered). A
@@ -1105,7 +1105,7 @@ pub async fn handle_warm_pty(
                     log.debug(&format!(
                         "tunlion: warm pty link to '{peer}' died; hold ran out, establishing fresh"
                     ));
-                    req.reject("warm link unresponsive; establishing fresh")
+                    req.reject_miss("warm link unresponsive; establishing fresh")
                         .await;
                 }
             }

@@ -1961,7 +1961,7 @@ pub fn last_close_of(conn: &Conn, peer: &str, now: Instant) -> Option<String> {
 pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what: &str, no_path: &str) {
     let now = Instant::now();
     let Some((peer, hold_until)) = req.kind.holdable() else {
-        req.reject(no_path).await;
+        req.reject_miss(no_path).await;
         return;
     };
     let peer = peer.to_string();
@@ -1989,8 +1989,8 @@ pub async fn hold_or_answer_miss(conn: &Conn, mut req: crate::control::Req, what
         }
     }
     match last_close_of(conn, &peer, now) {
-        Some(why) => req.reject(&format!("{no_path} (its link closed: {why})")).await,
-        None => req.reject(no_path).await,
+        Some(why) => req.reject_miss(&format!("{no_path} (its link closed: {why})")).await,
+        None => req.reject_miss(no_path).await,
     }
 }
 

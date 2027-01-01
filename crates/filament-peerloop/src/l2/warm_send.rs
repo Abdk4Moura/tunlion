@@ -451,7 +451,7 @@ mod imp {
             return;
         };
         let Some(link) = conn.link(&pid) else {
-            req.reject("no warm path: no live link to that peer").await;
+            req.reject_miss("no warm path: no live link to that peer").await;
             return;
         };
         // A device whose key proves itself (a browser) is sent to only on a
@@ -470,7 +470,7 @@ mod imp {
         // relay) is the one that reaches the device, and a second build from
         // the CLI only races the daemon's own: `any` takes it.
         if (!link.direct && !any) || !carries(&t) {
-            req.reject("no warm path: the held link is not a live direct link")
+            req.reject_miss("no warm path: the held link is not a live direct link")
                 .await;
             return;
         }
