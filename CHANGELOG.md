@@ -217,10 +217,10 @@ release build failed and nothing was published under it.
   from the wrong place; code running as your account can get around it, as
   it can read the owner key file. A program started in such a session and
   used later at the device itself (tmux, screen) is not refused.
-- A change queued on the primary device itself, where no unattended
-  unlock reaches its owner key (a Linux primary), is confirmed there: the
-  CLI says to run `tunlion pending confirm`, `--json` carries it as
-  `confirm_here`, and the desktop window offers Approve in a terminal
+- On a primary device whose owner key no prompt can reach (a Linux
+  primary), a queued owner action is confirmed there: the CLI says to run
+  `tunlion pending confirm`, the queued `--json` answer carries it as
+  `confirm_here`, and the desktop window offers "Approve in a terminal"
   instead of waiting for the primary.
 
 ### Fixes
@@ -247,8 +247,8 @@ release build failed and nothing was published under it.
   both ends could stay silent.
 - `remove` no longer lists a linked device among those that get the change
   later.
-- A removal plan and `grants restore` read revocations the same way as the
-  access engine does.
+- Removal plans and Undo count a revoke only from someone with a say over
+  the grant.
 - A refused stranger is backed off instead of redialled on every refusal.
 - Local discovery offers and dials only addresses on shared networks, never
   a docker, veth, VM or overlay address that repeats across hosts.
@@ -413,6 +413,13 @@ release build failed and nothing was published under it.
   device's state before installing, instead of running the new build.
   A new CI job runs two daemons of different builds (the PR head against the
   last release and the previous commit) through pairing, exec and a send.
+
+### Known issues
+- Pairing a phone from the desktop window can fail to show the phone; pair
+  from the phone's code screen or the CLI (`tunlion add`) until the next
+  release.
+- A device that joined with a group join key may not be offered as an exit
+  node; devices added as your own devices work.
 
 ## [0.9.9] - 2026-12-27
 
