@@ -14068,3 +14068,36 @@ async fn an_offer_without_the_peers_uid_leaves_the_attempt_raceable() {
     conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
     assert!(conn.direct_pending[pid].racing, "the re-emitted offer did not race once the uid was known");
 }
+
+/// Last review M3: a newer offer from the peer (its retry, another nonce)
+/// while this end's race runs re-keys the race's listener claim to the
+/// peer's new attempt.
+#[tokio::test]
+async fn a_newer_peer_offer_rekeys_the_running_races_claim() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    let (ctx, _listener) = engine_with_listener();
+    conn.transport_context = ctx;
+    conn.direct_ok = true;
+    let pid = "sid-rekey";
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-rekey" }));
+    armed_and_gathered(&mut conn, pid, "pair-secret").await;
+    let mine = conn.direct_pending[pid].offer_nonce.clone();
+    assert_eq!(mine.len(), 32, "this attempt's offer carries a nonce");
+    let offer = |n: &str| json!({ "type": "transport-offer", "v": 1, "addrs": ["127.0.0.1:9"], "nonce": n });
+    let (c, s, p, _) = conn.wire_offer(pid, &offer("peer-1"));
+    conn.on_transport_offer(pid, c, s, p);
+    let attempt = conn.direct_pending[pid].attempt;
+    assert!(conn.direct_pending[pid].racing);
+    assert_eq!(conn.direct.claims[&attempt].handle.expected_nonces(), Some((mine.clone(), "peer-1".to_string())));
+    let (c, s, p, _) = conn.wire_offer(pid, &offer("peer-2"));
+    conn.on_transport_offer(pid, c, s, p);
+    assert_eq!(
+        conn.direct.claims[&attempt].handle.expected_nonces(),
+        Some((mine, "peer-2".to_string())),
+        "the running race still expects the peer's older attempt"
+    );
+}

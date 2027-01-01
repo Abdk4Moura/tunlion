@@ -897,18 +897,9 @@ impl RecvLoop<'_> {
         // rung-1: a relayed transport-offer carries the peer's direct
         // candidates, start the simultaneous-open + auth race.
         if data["type"].as_str() == Some("transport-offer") {
-            let cands: Vec<String> = data["addrs"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let srflx = data["srflx"].as_str().map(String::from);
-            // #237: peer's server-asserted candidate (see the send-side handler).
-            let peer_server_public = data["server_public"].as_str().map(String::from);
-            conn.note_offer(&from, &data);
+            // #237: `peer_server_public` is the peer's server-asserted
+            // candidate (see the send-side handler).
+            let (cands, srflx, peer_server_public, _) = conn.wire_offer(&from, &data);
             // If we're on the code path and this peer hasn't authenticated yet,
             // buffer the transport-offer until PAKE completes. Otherwise
             // on_transport_offer would find no DirectPending (no secret) and

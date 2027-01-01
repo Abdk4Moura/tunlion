@@ -71,6 +71,10 @@ struct Waiter {
     peer: Option<String>,
     /// (this attempt's nonce, the peer's offer's), when both carry one.
     nonces: Option<(String, String)>,
+    /// The inbound connection (its `stable_id`) this claim is being answered
+    /// for: no other connection matches it until that one takes it or lets
+    /// go (`hand_over`).
+    reserved: Option<usize>,
     tx: tokio::sync::oneshot::Sender<Accepted>,
 }
 
@@ -90,6 +94,38 @@ impl Waiter {
 struct Waiters {
     next: u64,
     list: Vec<Waiter>,
+}
+
+impl Waiters {
+    /// The one claim whose key, devices and attempts produced the dialer's
+    /// `tag`, reserved for connection `conn` (a claim reserved for another
+    /// matches nothing): its id and this end's answer to write.
+    fn reserve(&mut self, km: &[u8; 32], tag: &[u8; 32], conn: usize) -> Option<(u64, [u8; 32])> {
+        let claims: Vec<Claim<'_>> = self
+            .list
+            .iter()
+            .map(|x| Claim { tkey: &x.tkey, ids: if x.reserved.is_some() { None } else { x.ids() } })
+            .collect();
+        let hit = pick(&claims, km, tag)?;
+        drop(claims);
+        let x = &mut self.list[hit];
+        let answer = super::auth_tag_bound(&x.tkey, km, "acceptor", x.ids()?);
+        x.reserved = Some(conn);
+        Some((x.id, answer))
+    }
+
+    /// Give claim `id` back, when `conn` holds it.
+    fn release(&mut self, id: u64, conn: usize) {
+        if let Some(x) = self.list.iter_mut().find(|x| x.id == id && x.reserved == Some(conn)) {
+            x.reserved = None;
+        }
+    }
+
+    /// Take claim `id`, when `conn` holds it (it may have been withdrawn).
+    fn take(&mut self, id: u64, conn: usize) -> Option<Waiter> {
+        let i = self.list.iter().position(|x| x.id == id && x.reserved == Some(conn))?;
+        Some(self.list.remove(i))
+    }
 }
 
 /// The daemon's direct listener. Dropping it stops its accept loop; links
@@ -150,6 +186,23 @@ impl ClaimHandle {
         }
     }
 
+    /// Name the link's devices and attempts anew (`Expect::expect_peer`):
+    /// the peer sent a newer offer while this attempt's race runs, with
+    /// another nonce. No-op once the claim is gone.
+    pub fn rekey(&self, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
+        if let Some(l) = self.listener.upgrade() {
+            name_peer(&l, self.id, me, peer, nonces);
+        }
+    }
+
+    /// The attempt nonces the claim expects (this attempt's, the peer's),
+    /// when it is registered and binds them. Diagnostics and tests.
+    pub fn expected_nonces(&self) -> Option<(String, String)> {
+        let l = self.listener.upgrade()?;
+        let w = l.waiters.lock().unwrap_or_else(|p| p.into_inner());
+        w.list.iter().find(|x| x.id == self.id)?.nonces.clone()
+    }
+
     /// Whether the claim is still registered (not taken, dropped or withdrawn).
     pub fn is_registered(&self) -> bool {
         self.listener.upgrade().is_some_and(|l| {
@@ -173,14 +226,21 @@ impl Expect {
     /// both offers carried one, the two attempts' nonces (this attempt's, the
     /// peer's): until the peer is named nothing verifies against this claim.
     pub fn expect_peer(&self, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
-        let mut w = self.listener.waiters.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(x) = w.list.iter_mut().find(|x| x.id == self.id) {
-            x.me = me.to_string();
-            x.peer = Some(peer.to_string());
-            x.nonces = nonces.map(|(m, p)| (m.to_string(), p.to_string()));
+        name_peer(&self.listener, self.id, me, peer, nonces);
+    }
+
+    /// [`Expect::expect_peer`], unless the claim already names its peer: the
+    /// race names it only when the caller did not (a daemon names it, and
+    /// re-keys it, before and while its race runs; the race must not undo a
+    /// re-key it never saw).
+    pub fn expect_peer_if_unnamed(&self, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
+        let named = {
+            let w = self.listener.waiters.lock().unwrap_or_else(|p| p.into_inner());
+            w.list.iter().find(|x| x.id == self.id).is_some_and(|x| x.peer.is_some())
+        };
+        if !named {
+            self.expect_peer(me, peer, nonces);
         }
-        drop(w);
-        self.listener.changed.notify_waiters();
     }
 
     /// The inbound connection matched to this attempt. Pends forever once
@@ -242,12 +302,26 @@ impl DirectListener {
             me: me.to_string(),
             peer: peer.map(str::to_string),
             nonces: None,
+            reserved: None,
             tx,
         });
         drop(w);
         self.changed.notify_waiters();
         Expect { id, listener: self.clone(), rx: Some(rx) }
     }
+}
+
+/// Set claim `id`'s devices and attempt nonces, and wake the parked
+/// connections to look again.
+fn name_peer(l: &DirectListener, id: u64, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
+    let mut w = l.waiters.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(x) = w.list.iter_mut().find(|x| x.id == id) {
+        x.me = me.to_string();
+        x.peer = Some(peer.to_string());
+        x.nonces = nonces.map(|(m, p)| (m.to_string(), p.to_string()));
+    }
+    drop(w);
+    l.changed.notify_waiters();
 }
 
 /// Start this engine's direct listener on the port the `direct-port` setting
@@ -436,15 +510,16 @@ async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>, changed: &
             return Err(anyhow!("an inbound connection from {} sent no tag in time", conn.remote_address()));
         }
     };
-    // The claim that matches, looked at but not taken: (its id, this end's
-    // answer to write).
-    let find = || {
-        let w = waiters.lock().unwrap_or_else(|p| p.into_inner());
-        let claims: Vec<Claim<'_>> = w.list.iter().map(|x| Claim { tkey: &x.tkey, ids: x.ids() }).collect();
-        let hit = pick(&claims, &km, &tag)?;
-        let x = &w.list[hit];
-        let answer = super::auth_tag_bound(&x.tkey, &km, "acceptor", x.ids()?);
-        Some((x.id, answer))
+    // The claim that matches, reserved for this connection under the lock
+    // (a parallel dial to the same claim then matches nothing), but not yet
+    // taken: (its id, this end's answer to write).
+    let me = conn.stable_id();
+    let find = || waiters.lock().unwrap_or_else(|p| p.into_inner()).reserve(&km, &tag, me);
+    // Give a reserved claim back (the answer could not be written, or the
+    // connection closed) and wake the parked ones.
+    let release = |id: u64| {
+        waiters.lock().unwrap_or_else(|p| p.into_inner()).release(id, me);
+        changed.notify_waiters();
     };
     let parked_until = tokio::time::Instant::now() + PARK_BUDGET;
     let (id, answer) = loop {
@@ -467,13 +542,17 @@ async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>, changed: &
             }
         }
     };
-    send.write_all(&answer).await.context("write auth tag")?;
-    // Answered: now take the claim, if it is still there (it may have been
-    // withdrawn or taken while the answer was written).
-    let waiter = {
-        let mut w = waiters.lock().unwrap_or_else(|p| p.into_inner());
-        w.list.iter().position(|x| x.id == id).map(|i| w.list.remove(i))
+    let written = tokio::select! {
+        r = send.write_all(&answer) => r.map_err(anyhow::Error::from),
+        _ = conn.closed() => Err(anyhow!("the connection closed")),
     };
+    if let Err(e) = written {
+        release(id);
+        return Err(e.context("write auth tag"));
+    }
+    // Answered: now take the claim, if it is still there (it may have been
+    // withdrawn while the answer was written).
+    let waiter = waiters.lock().unwrap_or_else(|p| p.into_inner()).take(id, me);
     let Some(waiter) = waiter else {
         conn.close(quinn::VarInt::from_u32(0x4e41), b"attempt ended");
         return Err(anyhow!("the attempt for {} ended while it was answered", conn.remote_address()));
@@ -971,6 +1050,89 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
         }
+    }
+
+    /// Last review H2: two dials racing for one claim (a device dialing over
+    /// two of its addresses at once): exactly one is answered, the other is
+    /// never told it authenticated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_parallel_dials_for_one_claim_get_one_answer() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            // Both dials arrive before the peer is named, park, and wake
+            // together when it is: the two look for the one claim at once.
+            let mut claim = vps.direct_listener().unwrap().expect("pair", "uid-vps", None);
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            let (e1, e2) = (client_at("127.0.0.1"), client_at("127.0.0.1"));
+            let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: None };
+            let name_then_take = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                claim.expect_peer("uid-vps", "uid-peer", None);
+                tokio::time::timeout(BOUND, claim.accepted()).await
+            };
+            let (a, b, got) = tokio::join!(dial_with(&e1, target, "pair", ids), dial_with(&e2, target, "pair", ids), name_then_take);
+            assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1, "both dials were answered");
+            let _got = got.expect("in time").expect("the claim got one");
+            let won = a.or(b).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(won.close_reason().is_none(), "the answered dial was torn down");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// Last review H2, the rule itself: a claim reserved for one connection
+    /// matches no other until that one lets it go, and only the holder takes
+    /// it.
+    #[test]
+    fn a_reserved_claim_matches_no_other_connection() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut w = Waiters::default();
+        w.list.push(Waiter {
+            id: 1,
+            tkey: super::super::transport_key("pair"),
+            me: "uid-vps".into(),
+            peer: Some("uid-peer".into()),
+            nonces: None,
+            reserved: None,
+            tx,
+        });
+        let km = [3u8; 32];
+        let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: None };
+        let tag = super::super::auth_tag_bound(&super::super::transport_key("pair"), &km, "dialer", ids);
+        let (id, _) = w.reserve(&km, &tag, 10).expect("the first dial reserves it");
+        assert!(w.reserve(&km, &tag, 11).is_none(), "a parallel dial matched a reserved claim");
+        assert!(w.take(id, 11).is_none(), "a connection took a claim it does not hold");
+        w.release(id, 10);
+        assert!(w.reserve(&km, &tag, 11).is_some(), "a released claim is free again");
+        assert!(w.take(id, 11).is_some());
+        assert!(w.list.is_empty());
+    }
+
+    /// Last review M3: a claim re-keyed to the peer's newer attempt matches
+    /// a dial from that attempt and no longer one from the older.
+    #[tokio::test]
+    async fn a_rekeyed_claim_matches_the_newer_attempt() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let mut claim = vps.direct_listener().unwrap().expect("pair", "uid-vps", None);
+            claim.expect_peer("uid-vps", "uid-peer", Some(("vps-n", "peer-1")));
+            let h = claim.handle();
+            h.rekey("uid-vps", "uid-peer", Some(("vps-n", "peer-2")));
+            assert_eq!(h.expected_nonces(), Some(("vps-n".to_string(), "peer-2".to_string())));
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            let ep = client_at("127.0.0.1");
+            let older = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: Some(("peer-1", "vps-n")) };
+            assert!(dial_with(&ep, target, "pair", older).await.is_err(), "the older attempt was answered");
+            let newer = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: Some(("peer-2", "vps-n")) };
+            let (dialed, got) = tokio::join!(dial_with(&ep, target, "pair", newer), tokio::time::timeout(BOUND, claim.accepted()));
+            dialed.expect("the newer attempt is answered");
+            got.expect("in time").expect("the claim got it");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
     }
 
     /// An inbound connection that no attempt claims is closed, not parked.

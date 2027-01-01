@@ -97,7 +97,7 @@ pub struct DirectRaceState {
     pub peer_offers: HashMap<String, PeerOffer>,
     /// Each racing attempt's claim on the daemon's direct listener, so
     /// `retire_attempt` can withdraw it while the race still runs.
-    pub claims: HashMap<net::AttemptId, direct::listener::ClaimHandle>,
+    pub claims: HashMap<net::AttemptId, RaceClaim>,
 }
 
 impl Default for DirectRaceState {
@@ -157,6 +157,14 @@ impl PeerOffer {
             data["nonce"] = json!(n);
         }
     }
+}
+
+/// A racing attempt's claim on the direct listener, and the peer offer's
+/// nonce it was keyed with (`on_transport_offer` re-keys it when a newer
+/// offer of the peer's carries another).
+pub struct RaceClaim {
+    pub handle: direct::listener::ClaimHandle,
+    pub peer_nonce: Option<String>,
 }
 
 /// A fresh attempt nonce for this end's transport-offer: 16 random bytes,
@@ -1105,7 +1113,7 @@ impl Conn {
         // a successor to the same peer registers an identical claim, and two
         // identical claims match nothing (`listener::pick`).
         if let Some(claim) = self.direct.claims.remove(&attempt) {
-            claim.withdraw();
+            claim.handle.withdraw();
         }
         let retired = RetiredAttempt::new(pid);
         let drained = retired.drained.clone();
@@ -1982,21 +1990,35 @@ impl Conn {
 
     /// Keep `attempt`'s claim on the direct listener withdrawable. Claims that
     /// already went (taken, or dropped with their race) are swept here.
-    fn note_claim(&mut self, attempt: net::AttemptId, claim: direct::listener::ClaimHandle) {
-        self.direct.claims.retain(|_, c| c.is_registered());
+    fn note_claim(&mut self, attempt: net::AttemptId, claim: RaceClaim) {
+        self.direct.claims.retain(|_, c| c.handle.is_registered());
         self.direct.claims.insert(attempt, claim);
     }
 
-    /// A transport-offer from `pid` arrived: remember what it said beyond
-    /// its candidates (`PeerOffer`). Every place that reads a transport-offer
-    /// calls this before `on_transport_offer`.
-    pub fn note_offer(&mut self, pid: &str, offer: &Value) {
+    /// THE reading of a transport-offer that arrived on the wire from `pid`:
+    /// what it says beyond its candidates (`PeerOffer`: its attempt nonce,
+    /// whether its port is fixed) is recorded here, and its candidates come
+    /// back for `on_transport_offer` or `buffer_offer`. Every handler that
+    /// receives one reads it through this (a source guard holds it), so no
+    /// caller can race the offer with the nonce left unrecorded, which made
+    /// the two ends bind different tags.
+    pub fn wire_offer(&mut self, pid: &str, data: &Value) -> BufferedOffer {
         const MAX_PEERS: usize = 256;
         let m = &mut self.direct.peer_offers;
         if m.len() >= MAX_PEERS && !m.contains_key(pid) {
             m.clear();
         }
-        m.insert(pid.to_string(), PeerOffer::of(offer));
+        m.insert(pid.to_string(), PeerOffer::of(data));
+        let cands: Vec<String> = data["addrs"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        (
+            cands,
+            data["srflx"].as_str().map(String::from),
+            data["server_public"].as_str().map(String::from),
+            data["ch"].as_str().map(String::from),
+        )
     }
 
     /// A gathering task finished (`gather_and_offer`): hand its rung-2 socket
@@ -2092,6 +2114,17 @@ impl Conn {
         // first one did not (trickle).
         p.peer_relay.note(peer_relay_cand(&peer_cands));
         if p.racing {
+            // A newer offer of the peer's (its retry) while this race runs:
+            // re-key the claim to the peer's new attempt, or the two ends bind
+            // different nonces and cannot meet until this race times out.
+            let latest = self.direct.peer_offers.get(pid).and_then(|o| o.nonce.clone());
+            if let (Some(peer_uid), Some(rc)) = (peer_uid.as_deref(), self.direct.claims.get_mut(&p.attempt)) {
+                if rc.peer_nonce != latest {
+                    let n = race_nonces(&p.offer_nonce, latest.as_deref());
+                    rc.handle.rekey(&self.my_uid, peer_uid, n.as_ref().map(|(m, q)| (m.as_str(), q.as_str())));
+                    rc.peer_nonce = latest;
+                }
+            }
             return;
         }
         // Without the peer's uid there is no role election and no claim on the
@@ -2105,8 +2138,9 @@ impl Conn {
         let Some(direct::AttemptEndpoint { endpoint: ep, inbound, .. }) = p.endpoint.take() else { return };
         // The claim on the listener, withdrawable if this attempt is retired
         // while its race still runs (`retire_attempt`).
-        let claim = inbound.as_ref().map(|e| e.handle());
-        let nonces = race_nonces(&p.offer_nonce, self.direct.peer_offers.get(pid).and_then(|o| o.nonce.as_deref()));
+        let peer_nonce = self.direct.peer_offers.get(pid).and_then(|o| o.nonce.clone());
+        let claim = inbound.as_ref().map(|e| RaceClaim { handle: e.handle(), peer_nonce: peer_nonce.clone() });
+        let nonces = race_nonces(&p.offer_nonce, peer_nonce.as_deref());
         // #237: record what the peer advertised on the server's say-so, BEFORE the
         // race consumes the endpoint. The claim is WIRE DATA and untrusted:
         // it only becomes a fact when the race dials that exact address (the
@@ -2156,6 +2190,9 @@ impl Conn {
         let tx = self.tx.clone();
         let pid_s = pid.to_string();
         if let Some(claim) = claim {
+            // Named here, before the race task runs, so a re-key from a newer
+            // offer (above) is never undone by the race naming it late.
+            claim.handle.rekey(&self.my_uid, &peer_uid, nonces.as_ref().map(|(m, q)| (m.as_str(), q.as_str())));
             self.note_claim(attempt, claim);
         }
         let my_uid = self.my_uid.clone();
