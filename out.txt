@@ -1,34 +1,43 @@
-   3 helper
-   2 utun_helper8HelperOpE4recvBY_
-   2 helpers
-   1 utun_helperNtB8_12HelperClient10spawn_withNCNCNvNtB8_5shell6client00E0Be_
-   1 utun_helperNtB7_13HelperSession4opens0_0Bd_
-   1 utun_helperNtB2Q_12HelperClient10spawn_withNCNCNvNtB2Q_5shell6client00E0uEs_00EuEB2W_
-   1 utun_helperNtB2P_13HelperSession4opens0_0uEs_00EuEB2V_
-   1 utun_helperNtB2j_12HelperClient10spawn_withNCNCNvNtB2j_5shell6client00E0uEs_00EINtNtNtB9_3ops8function6FnOnceuE9call_onceB2p_
-   1 utun_helperNtB2i_13HelperSession4opens0_0uEs_00EINtNtNtB9_3ops8function6FnOnceuE9call_onceB2o_
-   1 utun_helperNtB1g_12HelperClient10spawn_withNCNCNvNtB1g_5shell6client00E0uEB1m_
-   1 utun_helperNtB1f_13HelperSession4opens0_0uEB1l_
-   1 utun_helperNtB1c_12HelperClient10spawn_withNCNCNvNtB1c_5shell6client00E0uEs_0INtNtNtCsfPyaJjaLHKj_4core3ops8function6FnOnceuE9call_once6vtableB1i_
-   1 utun_helperNtB1b_13HelperSession4opens0_0uEs_0INtNtNtCsfPyaJjaLHKj_4core3ops8function6FnOnceuE9call_once6vtableB1h_
-   1 utun_helperNtB19_12HelperClient10spawn_withNCNCNvNtB19_5shell6client00E0uEs_00B1f_
-   1 utun_helperNtB18_13HelperSession4opens0_0uEs_00B1e_
-   1 utun_helperNtB17_12HelperClient10spawn_withNCNCNvNtB17_5shell6client00E0uEs_0B1d_
-   1 utun_helperNtB16_13HelperSession4opens0_0uEs_0B1c_
-   1 utun_helper8HelperOpE4recvs_0uEs_0uEB3A_
-   1 utun_helper8HelperOpE4recvs_0uEs_0B1I_
-   1 utun_helper8HelperOpE4recvs_0uEB1G_
-   1 utun_helper8HelperOpE4recvs_0B16_
-   1 utun_helper8HelperOpE4recvB14_
-   1 utun_helper5shell13watch_servingNCNCNvMs9_Ba_NtBa_2L310start_with0s7_0E0Cs4zt5XjBxZMA_7tunlion
-   1 utun_helper5shell13watch_servingNCNCNvMs9_B2S_NtB2S_2L310start_with0s7_0E0uEs_00EuECs4zt5XjBxZMA_7tunlion
-   1 utun_helper5shell13watch_servingNCNCNvMs9_B2l_NtB2l_2L310start_with0s7_0E0uEs_00EINtNtNtB9_3ops8function6FnOnceuE9call_onceCs4zt5XjBxZMA_7tunlion
-   1 utun_helper5shell13watch_servingNCNCNvMs9_B1i_NtB1i_2L310start_with0s7_0E0uECs4zt5XjBxZMA_7tunlion
-   1 utun_helper5shell13watch_servingNCNCNvMs9_B1e_NtB1e_2L310start_with0s7_0E0uEs_0INtNtNtCsfPyaJjaLHKj_4core3ops8function6FnOnceuE9call_once6vtableCs4zt5XjBxZMA_7tunlion
-   1 utun_helper5shell13watch_servingNCNCNvMs9_B1b_NtB1b_2L310start_with0s7_0E0uEs_00Cs4zt5XjBxZMA_7tunlion
-   1 utun_helper5shell13watch_servingNCNCNvMs9_B19_NtB19_2L310start_with0s7_0E0uEs_0Cs4zt5XjBxZMA_7tunlion
-   1 utun_helper13read_line_maxNtNtNtNtNtCsiQAwIXzT94P_3std2os4unix3net6stream10UnixStreamEB8_
----helper log
-network helper: serving uid 501 on /var/run/autumated.tunlion.utun-helper.sock, allowlist [], exit nodes allowed
-refused a connection from uid Some(0)
----daemon exit lines
+
+[1m[33mwarning[0m: `tunlion` (bin "tunlion") generated 376 warnings (run `cargo fix --bin "tunlion" -p tunlion` to apply 167 suggestions)
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 2m 29s
+tunlion: open-file limit 10240 kept (hard unlimited)
+  ✓ stopped (pid 8023)
+tunlion: open-file limit 10240 kept (hard unlimited)
+  ✓ daemon detached and serving (pid 21271, pidfile at /Users/runner/work/_temp/mac/config/up.pid) - output: /Users/runner/work/_temp/mac/config/daemon.log
+✓ exit-node: none → ci-linux-owner (global)
+  applied to the running daemon
+{'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+2027-01-01T16:55:51Z link verdict Proving -> Up (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=a1f9eb605cd81301f325 route=webrtc gen=1 age=0s
+2027-01-01T17:03:10Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:10Z   exit pass: started
+2027-01-01T17:03:10Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:11Z link verdict new -> Proving (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=none route=webrtc gen=1 age=1s
+2027-01-01T17:03:11Z link verdict Proving -> Up (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=a1f9eb605cd81301f325 route=webrtc gen=1 age=1s
+2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:11Z   exit pass: started
+2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:11Z   exit pass: started
+2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:11Z   exit pass: started
+2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:11Z   exit pass: started
+2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:11Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:11Z   exit pass: started
+2027-01-01T17:03:11Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:25Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:25Z   exit pass: started
+2027-01-01T17:03:25Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:40Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:40Z   exit pass: started
+2027-01-01T17:03:40Z   exit pass: bypass ready true, physical None, plan Idle
+2027-01-01T17:03:55Z   exit pass: chosen None, 0 live default route(s)
+2027-01-01T17:03:55Z   exit pass: started
+2027-01-01T17:03:55Z   exit pass: bypass ready true, physical None, plan Idle
+13.105.117.210 (exit 20.80.254.222)
+✓ exit-node: ci-linux-owner → none (global)
+  applied to the running daemon
