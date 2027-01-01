@@ -955,6 +955,45 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
 /// they still read FLEET in the text. Each row's `membership.by` is the text
 /// row's tier through `device_view::membership_by`, whichever record it came
 /// from.
+/// An access store on disk that does not open gives no verdict: `devices`
+/// lists none of its records as if they were outside (a removed device came
+/// back as "other people" or "paired" when the store could not be read).
+#[test]
+fn an_unread_access_store_lists_no_record_as_if_outside() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let _cfg = scratch_config_dir("devices-unread-store");
+    let dir = crate::settings::config_dir();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    let records = json!([{ LABEL_FIELD: "win-test", "deviceKey": hex::encode([0x61; 32]), "secret": "a".repeat(64) }]);
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+    assert_eq!(crate::device_view::device_entries(None).len(), 1, "read, the record is listed");
+    std::fs::write(dir.join("access").join("objects.log"), b"not an object log").unwrap();
+    let rows = crate::device_view::device_entries(None);
+    assert!(rows.is_empty(), "listed as if outside on a store nobody could read: {:?}", rows.iter().map(|r| (&r.name, r.tier)).collect::<Vec<_>>());
+}
+
 #[test]
 fn devices_json_membership_is_the_text_tier_for_an_enrolled_device_with_a_pairing_record() {
     use filament_peerloop::access_store::PersistentAccessStore;

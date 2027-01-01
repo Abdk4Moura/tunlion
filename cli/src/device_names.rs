@@ -84,19 +84,32 @@ pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
 /// What the owner's signed objects say `key` is to this mesh ([`Standing`]):
 /// the one membership answer every surface reads (the listing's `state`, the
 /// refusal an initiator prints before it dials). `Outside` when this device
-/// holds no access store: it has no opinion.
-pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
+/// holds no access store: it has no opinion. `None` when it holds one that
+/// did not open: no verdict, so a listing never reads it as outside
+/// (`device_listing::section_facts` lists nothing on it).
+pub(crate) fn standing_read_here(key: &[u8; 32]) -> Option<filament_peerloop::access_store::Standing> {
     use filament_peerloop::access_store::{standing_of, PersistentAccessStore, Standing};
     if let Some(view) = crate::daemon_view::get() {
-        return view.standing(key);
+        return Some(view.standing(key));
+    }
+    if !PersistentAccessStore::exists(&crate::settings::config_dir()) {
+        return Some(Standing::Outside);
     }
     let now = crate::identity::now_secs();
     let me = crate::overlay::existing_pubkey_bytes();
     let read = |ps: &PersistentAccessStore| standing_of(ps.store(), me.as_ref(), ps.local_state(), key, now);
     if let Some(got) = crate::listing_snapshot::with_active_access(read) {
-        return got.unwrap_or(Standing::Outside);
+        return got;
     }
-    crate::access_book::read_active(read).unwrap_or(Standing::Outside)
+    crate::access_book::read_active(read)
+}
+
+/// [`standing_read_here`] for a refusal or a state word: an access store
+/// that did not open says nothing (`Outside`), as the state gate refuses
+/// such a store before any command runs. A listing reads
+/// [`standing_read_here`], never this.
+pub(crate) fn standing_here(key: &[u8; 32]) -> filament_peerloop::access_store::Standing {
+    standing_read_here(key).unwrap_or(filament_peerloop::access_store::Standing::Outside)
 }
 
 /// Is the device `key` one of this device's own owner's devices: enrolled with

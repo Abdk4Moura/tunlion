@@ -542,7 +542,7 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
         None,
         &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
         &|_: &[u8; 32]| false,
-        &|_: &[u8; 32]| Standing::Outside,
+        &|_: &[u8; 32]| Some(Standing::Outside),
         &|_: &[u8; 32]| None,
         now,
         &ProfileFacts::reduced(),
@@ -559,7 +559,8 @@ fn project_with(
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
     // What the owner's signed objects say this device is to the mesh: a cut
     // one (frozen, or removed for good) the list says so.
-    standing: &dyn Fn(&[u8; 32]) -> Standing,
+    // None: the access store exists and could not be read (no verdict).
+    standing: &dyn Fn(&[u8; 32]) -> Option<Standing>,
     // When the engine ends this owner device's Enrol (None: no end, or none).
     enrol_end: &dyn Fn(&[u8; 32]) -> Option<u64>,
     now: u64,
@@ -570,11 +571,15 @@ fn project_with(
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CoreError::Config("device record has no name".into()))?;
     let cert = filament_peerloop::recv::store::record_cert(&record);
-    let key = cert.as_ref().map(|cert| cert.device_pub).or(member_key);
+    // The key the record is about, read as every list reads it
+    // (`device_listing::listed_key`): its stored key, its certificate's, else
+    // the member key it is known by.
+    let key = filament_peerloop::device_listing::listed_key(record, member_key);
     let key_blocked = key
         .as_ref()
         .is_some_and(|key| store.device_cert_revoked(key, filament_peerloop::access_store::now_utc_secs()));
-    let standing = key.as_ref().map_or(Standing::Outside, |key| standing(key));
+    let standing_read = standing;
+    let standing = key.as_ref().map_or(Some(Standing::Outside), |key| standing_read(key)).unwrap_or(Standing::Outside);
     let cut_word = standing.word();
     let engine_cut = cut_word.is_some();
     // The record's facts, read once (`device_verdict`), and composed with the
@@ -583,18 +588,18 @@ fn project_with(
     let facts = RecordFacts::from_record(record, cert.as_ref().map(|c| c.expires), key_blocked, engine_cut, enrol_until, now);
     let revoked = facts.revoked || facts.engine_cut;
     let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };
-    // THE section, the one the CLI lists it under (`device_section`, the
-    // file both include): whose device this is, is the access store's answer
-    // (a frozen owner device is still the owner's); a removed one is not
-    // listed. A member by its key alone is certified by that key.
-    let section = crate::device_section::section_of(&crate::device_section::SectionFacts {
-        owner_device: key.as_ref().is_some_and(enrolled),
-        removed: standing.listed_apart(),
-        ephemeral: filament_peerloop::recv::store::record_is_temporary(record),
-        invited_as_person: record["invitedAs"].as_str() == Some("person"),
-        certified: cert.is_some() || member_key.is_some(),
-        holds_identity: owner.is_some(),
-    });
+    // THE section, the one the CLI lists it under: the one rule over the one
+    // reading of its facts (`device_listing::section_facts`). Whose device
+    // this is, is the access store's answer (a frozen owner device is still
+    // the owner's); a removed one, or one whose standing was not read, is
+    // not listed; a member key is not a certificate.
+    let section = crate::device_section::section_of(&filament_peerloop::device_listing::section_facts(
+        record,
+        member_key,
+        owner.is_some(),
+        standing_read,
+        enrolled,
+    ));
     let relationship = match section {
         Some(crate::device_section::Section::Fleet) => DeviceRelationship::Fleet,
         Some(crate::device_section::Section::Ephemeral) => DeviceRelationship::Temporary,
@@ -827,14 +832,11 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// No store, no device key, or an unreadable store: nothing is held.
 fn engine_access(
     dir: &std::path::Path,
-) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Standing, impl Fn(&[u8; 32]) -> Option<u64>) {
+) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Option<Standing>, impl Fn(&[u8; 32]) -> Option<u64>) {
     use filament_peerloop::access_store::PersistentAccessStore;
     use std::sync::Arc;
-    let opened = Arc::new(
-        PersistentAccessStore::has_files(dir)
-            .then(|| PersistentAccessStore::open_shared(dir).ok())
-            .flatten(),
-    );
+    let has_store = PersistentAccessStore::has_files(dir);
+    let opened = Arc::new(has_store.then(|| PersistentAccessStore::open_shared(dir).ok()).flatten());
     // Read the key only when there is a store to ask: inspection must never
     // create this device's identity.
     let self_key = opened
@@ -877,12 +879,18 @@ fn engine_access(
             filament_id::now_secs(),
         )
     };
+    // A store on disk that did not open gives no verdict (None): nothing is
+    // listed as if it were outside. No store: no opinion (Outside).
+    let unread = has_store && opened.is_none();
     let cut = move |subject: &[u8; 32]| {
+        if unread {
+            return None;
+        }
         let (Some(ps), Some(me)) = (opened_for_cut.as_ref().as_ref(), self_for_cut.as_ref()) else {
-            return Standing::Outside;
+            return Some(Standing::Outside);
         };
         // The one standing answer; its word is the cause a client shows.
-        filament_peerloop::access_store::standing_of(ps.store(), Some(me), ps.local_state(), subject, filament_id::now_secs())
+        Some(filament_peerloop::access_store::standing_of(ps.store(), Some(me), ps.local_state(), subject, filament_id::now_secs()))
     };
     let enrol_end = move |subject: &[u8; 32]| {
         let (Some(ps), Some(me)) = (opened_for_end.as_ref().as_ref(), self_key.as_ref()) else {
@@ -971,7 +979,7 @@ mod tests {
             None,
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &move |_: &[u8; 32]| enrolled,
-            &|_: &[u8; 32]| Standing::Outside,
+            &|_: &[u8; 32]| Some(Standing::Outside),
             &|_: &[u8; 32]| None,
             3,
             &ProfileFacts::reduced(),
@@ -1049,7 +1057,7 @@ mod tests {
                 Verdict::refused(tunlion_access::Reason::NoGrant)
             }
         };
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| Standing::Outside, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| Some(Standing::Outside), &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -1077,7 +1085,7 @@ mod tests {
             None,
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &|_: &[u8; 32]| false,
-            &|_: &[u8; 32]| Standing::Outside,
+            &|_: &[u8; 32]| Some(Standing::Outside),
             &|_: &[u8; 32]| None,
             10,
             &ProfileFacts::reduced(),
@@ -1120,7 +1128,7 @@ mod tests {
                 None,
                 &move |_: &[u8; 32], _: &str| Verdict::refused(reason),
                 &|_: &[u8; 32]| false,
-                &|_: &[u8; 32]| Standing::Outside,
+                &|_: &[u8; 32]| Some(Standing::Outside),
                 &|_: &[u8; 32]| None,
                 10,
                 &serving,
@@ -1336,6 +1344,31 @@ mod tests {
         assert!(core.devices().unwrap().is_empty(), "a removed device is listed");
         assert!(core.device_policy("build-1").is_err(), "a removed device has a page");
         drop(dir);
+    }
+
+    /// The phone reads a record as the CLI does (`device_listing`): a removed
+    /// device's record with no certificate, only its stored key, is not
+    /// listed (it was filed under Needs review, with Forget); and a store on
+    /// disk that does not open lists nothing as if it were outside.
+    #[test]
+    fn a_certless_removed_record_and_an_unread_store_list_nothing() {
+        let (dir, core, mut ps, by_owner, legacy) = cut_fixture(false);
+        ps.insert_signed(&by_owner(tunlion_objects::Object::Remove { device: legacy })).unwrap();
+        drop(ps);
+        // A record left by another writer: its stored key, no certificate.
+        filament_peerloop::recv::store::write_devices_json(
+            dir.path(),
+            json!([{"label": "win-test", "secret": "s", "deviceKey": hex::encode(legacy)}]).to_string(),
+        )
+        .unwrap();
+        assert!(core.devices().unwrap().is_empty(), "a removed device's certless record is listed");
+        // The store is on disk and does not open: no verdict, nothing listed.
+        let (dir, core, ps, _, _) = cut_fixture(false);
+        drop(ps);
+        let log = dir.path().join("access").join("objects.log");
+        assert!(log.exists(), "the fixture's object log is at {}", log.display());
+        std::fs::write(&log, b"not an object log").unwrap();
+        assert!(core.devices().map(|l| l.is_empty()).unwrap_or(true), "a device was listed on a store nobody could read");
     }
 
     /// A frozen device of the owner's stays one of the owner's (never Paired),

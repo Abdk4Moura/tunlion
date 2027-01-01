@@ -1317,6 +1317,33 @@ mod sibling_mesh_standing {
         }
     }
 
+    /// A removed device's record does not come back: neither a write that
+    /// adds one to devices.json (a pairing, an index entry) nor the record a
+    /// proof it makes would leave (checked before the write). Another
+    /// device's record is written as ever.
+    #[test]
+    fn a_removed_devices_record_is_never_written_again() {
+        let j = joined("removed-rewrite");
+        remove_sibling(&j);
+        assert!(names(&j.store).is_empty(), "the Remove forgot the record");
+        let sib_cert = DeviceCert::certify_with(&j.owner, j.sib, now_secs(), 3600).unwrap();
+        j.store
+            .with_devices_mut(|arr| {
+                arr.push(json!({"label": "sib", "deviceCert": sib_cert.to_json(), "caps": []}));
+                arr.push(json!({"label": "sib-paired", "secret": "s", "deviceKey": hex::encode(j.sib)}));
+                arr.push(json!({"label": "other", "secret": "o", "deviceKey": hex::encode([3u8; 32])}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(names(&j.store), vec!["other"], "a removed device's record was written again");
+        assert!(j.store.store_provisional_identity("peer-sid", &sib_cert).is_err(), "a removed device's proof leaves a record");
+        assert!(j.store.load_provisional_identity("peer-sid").is_none());
+        let other = DeviceCert::certify_with(&j.owner, [3u8; 32], now_secs(), 3600).unwrap();
+        j.store.store_provisional_identity("peer-other", &other).unwrap();
+        assert!(j.store.load_provisional_identity("peer-other").is_some());
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
     fn remove_sibling(j: &Joined) {
         let mut ps = crate::access_store::PersistentAccessStore::open(&j.root).unwrap();
         ps.insert_signed(&sign(&j.phrase, Object::Remove { device: j.sib })).unwrap();

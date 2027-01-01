@@ -98,6 +98,9 @@ pub struct SectionFacts {
     pub owner_device: bool,
     /// The owner removed it (`Standing::listed_apart`).
     pub removed: bool,
+    /// Its standing could not be read (the access store exists and did not
+    /// open): no verdict, so it is not listed as if it were outside.
+    pub standing_unknown: bool,
     /// Its record is a runner's (a CI lease, a borrowed box).
     pub ephemeral: bool,
     /// The owner invited it as a person (`add --for person`).
@@ -110,11 +113,11 @@ pub struct SectionFacts {
 }
 
 /// THE section of a listed device; None for one that is not listed (the
-/// owner removed it). A certificate naming the owner says who signed it, not
+/// owner removed it, or its standing could not be read). A certificate naming the owner says who signed it, not
 /// whose device it is: only `owner_device` files under Fleet, and a person
 /// the owner invited is someone else's whatever it holds. Pure.
 pub fn section_of(f: &SectionFacts) -> Option<Section> {
-    if f.removed {
+    if f.removed || f.standing_unknown {
         return None;
     }
     Some(if f.ephemeral {
@@ -254,6 +257,7 @@ mod tests {
         for (was, f, section) in kinds {
             assert_eq!(section_of(&f), Some(section), "{was}");
             assert_eq!(section_of(&SectionFacts { removed: true, ..f }), None, "{was}: a removed device is listed");
+            assert_eq!(section_of(&SectionFacts { standing_unknown: true, ..f }), None, "{was}: listed on a standing nobody read");
         }
         for s in SECTIONS {
             assert_eq!(Section::from_word(s.word()), Some(s));

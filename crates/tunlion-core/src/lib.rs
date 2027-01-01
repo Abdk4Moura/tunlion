@@ -40,8 +40,7 @@ mod phone_net;
 mod let_in;
 // The section and the Details rows of a listed device: the file the CLI
 // lists by, so the phone and the CLI cannot file a device apart.
-#[path = "../../../cli/src/device_section.rs"]
-pub(crate) mod device_section;
+pub(crate) use filament_peerloop::device_section;
 // The command line's approval lengths, the one file the desktop reads too.
 #[path = "../../../cli/src/api_types.rs"]
 mod api_types;

@@ -620,6 +620,12 @@ pub fn sweep_stale_provisional(dir: &Path, now: u64) -> usize {
 
 /// The device key a record is bound to, from the record's one stored key. The
 /// only reader of that field: every other module asks the store.
+/// The device key a record is about: its stored key, else its
+/// certificate's device key. Pure.
+pub fn record_bound_key(record: &Value) -> Option<[u8; 32]> {
+    record_key(record).or_else(|| record_cert(record).map(|c| c.device_pub))
+}
+
 pub fn record_key(record: &Value) -> Option<[u8; 32]> {
     hex::decode(record["deviceKey"].as_str()?).ok()?.try_into().ok()
 }
