@@ -44,6 +44,10 @@ const REACH_SECS: u64 = 10;
 /// `--request` waits up to 2 minutes for the answer, so the command gets
 /// more than that before it is called unconfirmed.
 const ASK: Duration = Duration::from_secs(150);
+/// A change that may ask for owner proof (a rename, this device's name) waits
+/// on a person: the phone, then Touch ID. The verb gets that long before it
+/// is called unconfirmed.
+const OWNER_PROOF: Duration = Duration::from_secs(150);
 /// A fresh read that moved a card holds presses this long, so a click aimed
 /// at the old row never answers the new one (the popover's rule).
 const GUARD: Duration = Duration::from_millis(500);
@@ -1318,7 +1322,9 @@ impl Ctx {
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let r = common::run_cli_said(&a, limit);
-                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None, access: false }))
+                // `me` too: a change can be this device's name, and the
+                // window shows the name the CLI answers after it.
+                (r, read(Want { me: true, settings: true, fleet: false, grants: false, view: None, access: false }))
             },
             move |out| {
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1696,7 +1702,7 @@ fn rename_device(c: &Ctx, new: String) {
     }
     let old_shown = c.st.borrow().device(&old).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(&old));
     c.say(3, format!("Renaming {old_shown}…"));
-    c.run(argv, move |c, r| match r {
+    c.run_for(argv, OWNER_PROOF, move |c, r| match r {
         Some((0, _)) => {
             c.say(1, format!("Renamed {old_shown} to {new}."));
             c.select(&new);
@@ -3053,7 +3059,7 @@ fn change(c: &Ctx, key: String, args: Vec<String>) {
     }
     ui.set_busy_key(key.clone().into());
     c.say(3, format!("Saving {key}…"));
-    c.run(args, move |c, r| {
+    c.run_for(args, OWNER_PROOF, move |c, r| {
         if let Some(ui) = c.ui.upgrade() {
             ui.set_busy_key("".into());
         }

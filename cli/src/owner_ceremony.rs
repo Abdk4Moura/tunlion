@@ -68,7 +68,7 @@ impl Ceremony {
         Ok(Ceremony { mode: owner_sign::mode_here(json, yes, auth)?, consent_given: true })
     }
 
-    /// [`Ceremony::begin`] for `freeze` and `remove`: an unattended --json
+    /// [`Ceremony::begin`] for `freeze`, `remove` and `rename`: an unattended --json
     /// run with no --yes and no named proof unlocks the owner key (phone,
     /// then Touch ID / Windows Hello / the OS password) instead of queueing.
     pub(crate) fn begin_owner_unlock(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Ceremony> {

@@ -75,6 +75,11 @@ pub struct Setting {
     pub help: &'static str,
 }
 
+/// What the `name` setting is, in the words `set` and its help show. It says
+/// what happens: on one of the owner's devices the name others list is the
+/// owner-signed one, so a change signs a rename ([`set_own_name`]).
+pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename` does (default: this host's name)";
+
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
 const EXPLICIT_ONLY_VALS: &[&str] = &["auto", "on", "off"];
@@ -91,7 +96,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_NAME"),
             daemon: true,
-            help: "Display name other devices see (default: your platform username@hostname)",
+            help: NAME_HELP,
         },
         Setting {
             key: "server",
@@ -587,6 +592,8 @@ pub enum Origin {
     Peer(String),
     Global,
     Default,
+    /// This device's name as the owner signed it: not stored here.
+    Signed,
 }
 
 impl Origin {
@@ -596,6 +603,7 @@ impl Origin {
             Origin::Peer(d) => format!("peer:{d}"),
             Origin::Global => "config".into(),
             Origin::Default => "default".into(),
+            Origin::Signed => "owner-signed".into(),
         }
     }
 }
@@ -611,6 +619,13 @@ pub(crate) fn effective_default(s: &Setting) -> String {
 /// Resolve the effective value of a setting and where it came from.
 /// `peer` is consulted only for `GlobalOrPeer` settings.
 pub fn resolve(s: &Setting, peer: Option<&str>) -> (String, Origin) {
+    // This device's name is the one maker's (`display_name`): once the owner
+    // signed one, that is the name, whatever is stored here.
+    if s.key == "name" {
+        if let Some(signed) = crate::own_signed_name() {
+            return (signed, Origin::Signed);
+        }
+    }
     resolve_at(&config_dir(), s, peer)
 }
 
@@ -1358,6 +1373,17 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
 /// key was named, so `tunlion set relay --reset` (the help's own example)
 /// wiped the drop dir, the server and every per-device override too.
 #[allow(clippy::too_many_arguments)]
+/// `set name NEW`: this device's name, the one decision for every writer (the
+/// setting, the desktop's settings page and rename sheet, `devices rename`
+/// of this device). On one of the owner's devices the name others list is
+/// the owner-signed one, so the change is the signed rename of this device
+/// (`freeze_cmd::rename_self`, owner proof like every owner action); `None`:
+/// no signed name yet, the setting is the name setup and join will propose.
+pub(crate) async fn set_own_name(new: &str, json_out: bool, yes: bool) -> Option<Result<()>> {
+    crate::own_signed_name()?;
+    Some(crate::freeze_cmd::rename_self(new.to_string(), json_out, yes).await)
+}
+
 pub async fn run_set(
     key: Option<&str>,
     value: Option<&str>,
@@ -1443,6 +1469,13 @@ pub async fn run_set(
                     bail!("{no}");
                 }
                 return crate::lockdown_off::run(json_out).await;
+            }
+            // This device's name, once the owner signed one, changes by the
+            // owner's signed rename: the name every other device lists.
+            if s.key == "name" && !dry_run {
+                if let Some(done) = set_own_name(&new, json_out, yes).await {
+                    return done;
+                }
             }
             let strength_note = if s.key == "prefer" && hard { " (hard)" } else { "" };
             for p in peers {
@@ -1530,7 +1563,7 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     let mut changes: Vec<String> = Vec::new();
     for s in registry() {
         let (cur, origin) = resolve(s, None);
-        if !matches!(origin, Origin::Default) {
+        if !matches!(origin, Origin::Default | Origin::Signed) {
             changes.push(format!("  {} {} {} {}", s.key, cur, ui::glyph_arrow(), effective_default(s)));
         }
     }
@@ -1723,12 +1756,7 @@ fn readout(json_out: bool) -> Result<()> {
         let (v, o) = resolve(s, None);
         let is_default = v.is_empty();
         let val = if is_default { "(none)".into() } else { v };
-        let where_ = match o {
-            Origin::Default => "default".into(),
-            Origin::Global => "config".into(),
-            Origin::Env(v) => format!("env:{v}"),
-            Origin::Peer(d) => format!("peer:{d}"),
-        };
+        let where_ = o.label();
         let help = setting_help_line(s);
         rows.push((s.key.into(), val, where_, help, is_default, false, String::new()));
 

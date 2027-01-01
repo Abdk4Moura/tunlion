@@ -1700,7 +1700,7 @@ fn a_renamed_paired_device_still_receives_a_send() {
     let phrase = access_root(&bin, &h.b_dir);
     let renamed = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", &h.b_dir)
-        .args(["devices", "rename", "test-a", "renamed-a"])
+        .args(["devices", "rename", "test-a", "renamed-a", "--yes"])
         .output()
         .expect("rename");
     let out = format!("exit {:?}\n{}{}", renamed.status.code(), String::from_utf8_lossy(&renamed.stdout), String::from_utf8_lossy(&renamed.stderr));
