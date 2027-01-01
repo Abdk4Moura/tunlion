@@ -2414,15 +2414,22 @@ async fn digest_absence_prunes_the_roster_after_two_digests() {
         "sid-here".into(),
         json!({ "id": "sid-here", "name": "user@y", "channel": "c2" }),
     );
+    // A build in flight toward a sid that leaves the digest ends with it
+    // (Conn::sid_left), as one toward a sid the server reports gone does.
+    conn.builds.builds.insert("sid-ch".into(), build_state(5));
+    conn.builds.current_intent.insert("sid-ch".into(), 5);
     let channel_present: HashSet<String> = ["sid-here".to_string()].into();
     let room_present: HashSet<String> = HashSet::new();
     assert!(conn.prune_roster_absent(&channel_present, &room_present).is_empty());
     assert_eq!(conn.roster.len(), 3, "one absent digest is not enough (hysteresis)");
+    assert!(conn.builds.builds.contains_key("sid-ch"), "one absent digest ended the build");
     let mut gone = conn.prune_roster_absent(&channel_present, &room_present);
     gone.sort();
     assert_eq!(gone, vec!["sid-ch".to_string(), "sid-room".to_string()]);
     assert!(conn.roster.contains_key("sid-here"));
     assert!(conn.digest.roster_absent.is_empty());
+    assert!(!conn.builds.builds.contains_key("sid-ch"), "the build toward a sid that left was kept");
+    assert!(conn.intent_retired("sid-ch", 5), "its candidate would still install at apply");
 }
 
 // --- digest reconcile liveness (PR512) --------------------------------

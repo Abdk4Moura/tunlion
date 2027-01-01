@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end vouch (introduce_cmd) over an off-loop build. The command knows
-# both devices, opens/uses verified links, and must not rely on a caller tick.
+# `devices vouch` between two of the owner's enrolled devices, with real
+# stores. A vouch travels over the introducer's pairing with each side, and
+# whether it has one is the one reach decision (device_names::reach_of). An
+# owner reaches its enrolled devices over the fleet mesh, not by a pairing, so
+# the vouch is refused, before anything is said about introducing them.
+# It once printed "bravo and charlie are both your devices ... This adds a
+# direct pairing" and then failed "'bravo' is not a known device": the
+# decision read the certificate store and the delivery read the pairings.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -17,43 +23,27 @@ KNOWN_RED_ALLOW=()
 for n in alpha bravo charlie; do mkdir -p "$WORK/home-$n" "$WORK/$n-drop"; done
 export HOME="$WORK/home-alpha"
 
-up_node() {
-  local n="$1"
-  env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" \
-    TUNLION_L2=1 TUNLION_LOG=debug \
-    "$BIN" --server "$SERVER" up --dir "$WORK/$n-drop" >"$WORK/up-$n.log" 2>&1 &
-  FIX_PIDS+=($!)
-}
-
 start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo
 enroll_delegate charlie
-for n in bravo charlie; do up_node "$n"; done
 
-joined=0
-for _ in $(seq 1 240); do
-  if [ "$(grep -l "joined the mesh" "$WORK"/up-*.log 2>/dev/null | wc -l)" -ge 2 ]; then joined=1; break; fi
-  sleep 0.5
-done
-[ "$joined" = 1 ] || fixture_die "fleet links did not form for vouch"
-
-# Enrollment needs the owner daemon; the vouch command must be the only process
-# using the owner identity, or the daemon and CLI glare on the same channels.
-pid=$(pgrep -f "$WORK/Adrop" | head -1)
-[ -n "$pid" ] && kill -TERM "$pid"
-for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
-
-out=$(fs_bounded 90 env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" \
+out=$(fs_bounded 30 env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" \
   "$BIN" --server "$SERVER" devices vouch bravo charlie -y --no-interactive 2>&1)
 state=$(fs_state)
-echo "$out" | tail -8
-[ "$state" = ok ] && ok "vouch completed through the off-loop links" \
-  || bad "vouch did not complete (state=$state)"
+echo "$out" | tail -4
+rc=$(fs_rc)
+[ "$state" = err ] && [ "$rc" = 4 ] && ok "the vouch ended with a refusal (exit 4, denied), not a hang" \
+  || bad "the vouch did not end with a refusal (state=$state exit=$rc)"
 case "$out" in
-  *"vouched to"*) ok "vouch reported delivery to both devices" ;;
-  *) bad "vouch produced no delivery line" ;;
+  *"both your devices"*) bad "the vouch announced an introduction it cannot deliver" ;;
+  *"holds no pairing"*) ok "the vouch is refused before it introduces anything: no pairing to deliver over" ;;
+  *) bad "the vouch gave another answer" ;;
+esac
+case "$out" in
+  *"not a known device"*) bad "a device the owner enrolled was called unknown" ;;
+  *) ok "both enrolled devices were known" ;;
 esac
 
 declare_known_red_summary

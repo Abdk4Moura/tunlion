@@ -1,5 +1,5 @@
 {
- "total": 553,
+ "total": 552,
  "files": {
   ".github/workflows/android.yml": 4,
   ".github/workflows/ci-dogfood.yml": 3,
@@ -70,7 +70,6 @@
   "cli/tests/loop-stall-exit-gates.sh": 2,
   "cli/tests/loop-stall-gates.sh": 3,
   "cli/tests/loop-stall-hold-gates.sh": 2,
-  "cli/tests/loop-stall-lifecycle-gates.sh": 1,
   "cli/tests/membership-gates.sh": 1,
   "cli/tests/mount-gates.sh": 5,
   "cli/tests/mount-revoke-gates.sh": 2,

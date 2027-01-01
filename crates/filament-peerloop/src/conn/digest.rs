@@ -170,13 +170,8 @@ impl Conn {
             }
         }
         for pid in &gone {
-            self.roster.remove(pid);
-            self.direct.webrtc_only.remove(pid);
             self.digest.roster_absent.remove(pid);
-            if self.links.contains_key(pid) {
-                self.builds.departed.insert(pid.clone());
-            }
-            self.log.debug(&format!("roster: forgot {pid} (absent from two digests)"));
+            self.sid_left(pid, "absent from two digests");
         }
         let roster = &self.roster;
         self.digest.roster_absent.retain(|pid, _| roster.contains_key(pid));

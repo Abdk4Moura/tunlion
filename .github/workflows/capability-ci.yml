@@ -711,6 +711,35 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 6
 
+      # A WebRTC candidate held after it was built while its peer is
+      # invalidated: a sid that left (peerleft, shutdown) gets no link; a
+      # device the owner removed or froze (forget, freeze) is refused as
+      # revoked at its hello and never linked again. The owner keeps answering.
+      - name: Held-build invalidation gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rc=0
+          for action in peerleft shutdown forget freeze; do
+            echo "::group::ACTION=$action"
+            ACTION=$action bash cli/tests/loop-stall-hold-gates.sh || rc=1
+            echo "::endgroup::"
+          done
+          exit $rc
+        env:
+          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+        timeout-minutes: 8
+
+      # `devices vouch` between two enrolled devices is refused by the one
+      # reach decision before it announces an introduction.
+      - name: Vouch reach gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash cli/tests/loop-stall-lifecycle-gates.sh
+        env:
+          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+        timeout-minutes: 4
+
       # The launch line, end to end: `tunlion add --allow shell --expires ...`
       # on a host in a pty, the real web app in Chromium redeems the code and
       # runs a command in the shell; the time limit ends it; a port-only code
