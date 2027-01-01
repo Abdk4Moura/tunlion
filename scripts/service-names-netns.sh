@@ -102,7 +102,9 @@ P expose --list 2>&1 | tee -a "$EV/run.log"
 
 resolve() { getent ahostsv6 "$1" | awk '{print $1}' | sort -u | tr '\n' ' '; }
 got=""
-for _ in $(seq 1 60); do got=$(resolve jellyfin); [ -n "$got" ] && break; sleep 2; done
+# Until the peer's own address is in the answer: the host's resolver may
+# still hold a negative answer from before the name existed, for one family.
+for _ in $(seq 1 60); do got=$(resolve jellyfin); case "$got" in *"$PEER_V6"*) break;; esac; sleep 2; done
 log "getent jellyfin -> $got"
 case "$got" in *"$PEER_V6"*) ;; *) die "the service name jellyfin resolved to '$got', not the peer $PEER_V6";; esac
 log "PASS: the bare service name resolves through systemd-resolved"
@@ -132,7 +134,7 @@ log "PASS: the sharing machine opens its own service by name, no port"
 # A rename moves the name; who may use it follows.
 P expose 18096 media 2>&1 | tee -a "$EV/run.log"
 got=""
-for _ in $(seq 1 60); do got=$(resolve media); [ -n "$got" ] && break; sleep 2; done
+for _ in $(seq 1 60); do got=$(resolve media); case "$got" in *"$PEER_V6"*) break;; esac; sleep 2; done
 case "$got" in *"$PEER_V6"*) ;; *) die "after the rename, media resolved to '$got'";; esac
 body=$(curl -fsS --max-time 20 http://media/ 2>&1) || die "http://media/ after the rename failed: $body"
 [ "$body" = "hello from jellyfin" ] || die "http://media/ answered '$body'"
