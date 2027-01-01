@@ -1682,6 +1682,10 @@ impl Conn {
             self.log.debug(&format!("direct: not dialling {pid}: {standing}"));
             return;
         }
+        if let super::Pace::NotBefore(at) = self.may_build(pid) {
+            self.note_build_paced(pid, "a direct dial", at);
+            return;
+        }
         // Browser peers announced `direct:false` before their SDP. There is no
         // QUIC stack on the other end, so arming the ladder would buy nothing
         // and cost the whole DIRECT_BUDGET before WebRTC is offered. CLI peers

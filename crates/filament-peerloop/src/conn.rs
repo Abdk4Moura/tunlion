@@ -18,7 +18,7 @@
 //!
 //! Whole decisions left the file in slice 3 and are re-exported below:
 //! the warm-hold machine, link_dead_for / link_has_live_for / direct_permitted /
-//! ice_fallback_allowed, stuck_backoff / schedule_retry, the adoption matcher, and
+//! ice_fallback_allowed, schedule_retry, the adoption matcher, and
 //! the petname rule. Every call site here and in the command modules is unchanged.
 //!
 //! BACK-EDGES -- what a future peer-loop carve still owes. The terminal and the
@@ -46,6 +46,8 @@ mod builds;
 mod digest;
 mod direct;
 mod heartbeat;
+mod pacing;
+pub use pacing::Pace;
 mod path_prober;
 pub(crate) use heartbeat::VerdictBoard;
 mod promote;
@@ -101,7 +103,7 @@ pub use crate::{
     AdoptSource, CodeAuthorityRefusal, CodeSession, CodeTransport, LinkPetname, WarmHold,
     active_binding_matches, code_authority_check, direct_permitted,
     ice_fallback_allowed, link_carries_for, link_dead_for, link_has_live_for, link_petname, match_adoption_source,
-    peer_targetable, schedule_retry, stuck_backoff,
+    peer_targetable, schedule_retry,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -1275,6 +1277,8 @@ pub struct Conn {
     pass_gap: heartbeat::PassGap,
     /// The verdicts as the loop last said them, for sessions detached from it.
     pub(crate) verdict_board: heartbeat::VerdictBoard,
+    /// When a link to each peer may be built again ([`Conn::may_build`]).
+    pacing: pacing::BuildPacing,
     /// Moves whenever a link's verdict changes or a link leaves: what the
     /// overlay route ([`Conn::l3_route_link`]) is derived again on.
     link_epoch: u64,
@@ -2424,6 +2428,7 @@ impl Conn {
             heartbeat: crate::link_manager::liveness::Registry::default(),
             pass_gap: heartbeat::PassGap::default(),
             verdict_board: VerdictBoard::default(),
+            pacing: pacing::BuildPacing::default(),
             link_epoch: 0,
             held_execs: std::sync::Arc::new(std::sync::Mutex::new(HeldExecs::default())),
             recently_dropped: std::sync::Mutex::new(Vec::new()),
@@ -3837,6 +3842,11 @@ impl Conn {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
+        // And where a link that never proved is counted against the next
+        // build of its peer (`Conn::may_build`).
+        if let Some(generation) = self.links.get(pid).map(|l| l.generation) {
+            self.note_build_unproven(pid, generation);
+        }
         self.lan_hello_answered.remove(pid);
         self.lan_dialed.remove(pid);
         // A drop invalidates the build that produced the dying link, never a

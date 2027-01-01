@@ -155,7 +155,7 @@ pub use adoption::{
 };
 pub use liveness::{RevokeRecheck, direct_permitted, ice_fallback_allowed, link_carries_for, link_dead_for, link_has_live_for};
 pub use petname::{LinkPetname, link_petname};
-pub use retry::{schedule_retry, stuck_backoff};
+pub use retry::schedule_retry;
 pub use warm::{WarmBackoff, WarmHold};
 
 #[cfg(test)]

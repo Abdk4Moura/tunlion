@@ -5,7 +5,7 @@ use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is
 use super::{
     Conn, DirectAuthDomain, DropReason, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
     close_dropped_link,
-    ev_weight, ice_fallback_allowed, schedule_retry, stuck_backoff,
+    ev_weight, ice_fallback_allowed, schedule_retry,
 };
 use crate::host::Tone;
 use crate::sim_rt::{SimHashMap, SimHashSet};
@@ -712,6 +712,14 @@ impl Conn {
                  its intent was revoked and no fresh binding authorized it"
             ));
             return Ok(None);
+        }
+        // The ladder's rung asked when it was scheduled (`on_stuck`), and
+        // runs when the decision said it may.
+        if replace != Replace::StuckAttempt {
+            if let super::Pace::NotBefore(at) = self.may_build(&peer_id) {
+                self.note_build_paced(&peer_id, "a WebRTC build", at);
+                return Ok(None);
+            }
         }
         // A first establish yields to a direct attempt: the attempt owns the
         // peer and builds WebRTC itself when it runs out. The retry ladder's
@@ -2299,7 +2307,13 @@ impl Conn {
         // sleeping here froze every control request, peer exec and signaling
         // event for the whole ladder (measured: ctl latency up to 4008ms against
         // 7-10ms normal, the loop frozen ~30% of the time with 2-3 ladders).
-        let backoff = stuck_backoff(attempts);
+        // The attempt that went stuck ended unproven: the next rung starts
+        // when the one pacing decision allows (`Conn::may_build`).
+        self.note_build_unproven(pid, generation);
+        let backoff = match self.may_build(pid) {
+            super::Pace::Now => Duration::ZERO,
+            super::Pace::NotBefore(at) => at.saturating_duration_since(Instant::now()),
+        };
         // The next rung has to earn its rebuild with fresh SDP from the peer.
         self.builds.sdp_heard.remove(pid);
         if attempts == 1 {

@@ -369,6 +369,11 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
                 }
             }
         }
+        if let crate::conn::Pace::NotBefore(at) = conn.may_build(&pid) {
+            conn.note_build_paced(&pid, "a LAN link", at);
+            transport.transport().force_close();
+            return;
+        }
         log.debug(&format!(
             "lan: {} {name} at {remote} ({pid})",
             if dialer { "linked to" } else { "accepted" }
