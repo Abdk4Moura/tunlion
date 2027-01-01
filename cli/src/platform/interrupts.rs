@@ -37,9 +37,9 @@ impl Drop for InterruptCatch {
     }
 }
 
-/// Whether stdin is a pipe (or a socket) on every OS, Windows included (the
-/// older `stdin_is_pipe` says no there): a parent holds it open, and its
-/// closing is a Cancel. A terminal, a file or the null device is not.
+/// Whether stdin is a pipe (or a socket) on every OS, Windows included: a
+/// parent holds it open, and its closing is a Cancel. A terminal, a file or
+/// the null device is not.
 pub(crate) fn stdin_is_held_pipe() -> bool {
     #[cfg(unix)]
     {

@@ -30,7 +30,8 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 pub(crate) use filament_peerloop::pair_host::{
-    default_device_ceiling, own_device_question, AnswerStep, EnrolOfferInputs, OfferStep,
+    ask_channel, confirm_answer, confirm_event, default_device_ceiling, own_device_question, person_here, AnswerStep,
+    AskChannel, AskFacts, EnrolOfferInputs, OfferStep,
 };
 
 /// Store an owner-signed enrolment received over the pairing ceremony.
@@ -159,6 +160,59 @@ pub(crate) static FOR_PROGRAM: std::sync::atomic::AtomicBool = std::sync::atomic
 
 static STDIN_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STDIN_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The program holding stdin said a person answers there (`PERSON_HERE`).
+static PERSON_ON_STDIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The program's answers (`{"answer":"yes"|"no"}` lines), in order; the
+/// sender lives in the stdin reader, so its end ends every wait.
+static STDIN_ANSWERS: std::sync::Mutex<Option<std::sync::mpsc::Receiver<bool>>> = std::sync::Mutex::new(None);
+
+/// Read the stdin a program holds (`add --via code --json`), once: its end
+/// (the window closed, crashed or was killed) withdraws the code, so no code
+/// outlives the screen that shows it; `PERSON_HERE` says a person answers
+/// there; answer lines go to [`ask_program`]. The only reader of that stdin
+/// in a pairing.
+fn watch_program_stdin() {
+    if !crate::platform::stdin_is_held_pipe() || STDIN_WATCHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    *STDIN_ANSWERS.lock().unwrap_or_else(|p| p.into_inner()) = Some(rx);
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if person_here(&line) {
+                PERSON_ON_STDIN.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if let Some(yes) = confirm_answer(&line) {
+                let _ = tx.send(yes);
+            }
+        }
+        STDIN_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Where this run asks "is this one of your devices?": the one decision
+/// ([`ask_channel`]) over this process's terminal, `--json` and the program
+/// holding its stdin.
+fn ask_channel_here() -> AskChannel {
+    ask_channel(AskFacts {
+        app_screen: false,
+        json: crate::exit_codes::json_mode(),
+        terminal: interactive_allowed(),
+        program_has_person: PERSON_ON_STDIN.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// Ask the program's person: the `confirm` event on stdout, then the first
+/// answer line on stdin given after it. A stdin that ends first is a no.
+fn ask_program(name: &str, key: &[u8; 32]) -> bool {
+    let guard = STDIN_ANSWERS.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(rx) = guard.as_ref() else { return false };
+    // Only an answer to this question counts: drop any sent before it.
+    while rx.try_recv().is_ok() {}
+    ui::json_event(&confirm_event(name, key));
+    rx.recv().unwrap_or(false)
+}
 
 /// The `--json` result word for how a code pairing ended, for the program
 /// that showed the code: `member` (certified here, or already this owner's),
@@ -693,7 +747,10 @@ fn seal_mesh_enrol_grant(
     ) {
         auth.owner_device = true;
     }
-    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, verifier };
+    // A yes given in a program's window (the desktop) proves the owner the
+    // way a program can; a terminal's yes, the terminal's way.
+    let by_program = ask_channel_here() == AskChannel::Program;
+    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, by_program, verifier };
     let enrol_obj = match sign {
         true => {
             let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
@@ -720,12 +777,14 @@ fn seal_mesh_enrol_grant(
     )
 }
 
-/// The terminal's way to prove the owner for the one enrolment: the ceremony's
+/// The CLI's way to prove the owner for the one enrolment: the ceremony's
 /// own signer (owner-device key, Touch ID or passkey), then the counter it moved.
 struct TerminalEnrolSigner<'a> {
     config_dir: &'a std::path::Path,
     auth: crate::cli_def::OwnerAuthArgs,
     confirmed: bool,
+    /// The person said yes in a program's window (`AskChannel::Program`).
+    by_program: bool,
     verifier: tunlion_owner_proof::OwnerVerifier,
 }
 
@@ -735,14 +794,18 @@ impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
         ps: &mut filament_peerloop::access_store::PersistentAccessStore,
         enrol: tunlion_objects::Object,
     ) -> anyhow::Result<()> {
-        let (signed, counter_update) = crate::owner_ceremony::sign_blocking(
-            self.config_dir,
-            ps,
-            enrol,
-            &self.auth,
-            crate::owner_ceremony::Proof { confirmed: self.confirmed, owner_key: true, touchid: true },
-            &self.verifier,
-        )?;
+        let (signed, counter_update) = if self.by_program && self.confirmed {
+            crate::owner_ceremony::sign_after_program_yes(self.config_dir, ps, enrol, &self.auth, &self.verifier)?
+        } else {
+            crate::owner_ceremony::sign_blocking(
+                self.config_dir,
+                ps,
+                enrol,
+                &self.auth,
+                crate::owner_ceremony::Proof { confirmed: self.confirmed, owner_key: true, touchid: true },
+                &self.verifier,
+            )?
+        };
         crate::owner_proof::persist_counter_update(self.config_dir, counter_update)?;
         ps.insert_signed(&signed)?;
         // The Enrol is in the store, written by this process and not by the
@@ -2389,14 +2452,8 @@ async fn pair_with_purpose(
                 // The program showing the code holds our stdin: its end
                 // (the window closed, crashed or was killed) withdraws the
                 // code, so no code outlives the screen that shows it.
-                if for_program && crate::platform::stdin_is_pipe() && !STDIN_WATCHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::spawn(|| {
-                        use std::io::Read;
-                        let mut sink = [0u8; 256];
-                        let mut stdin = std::io::stdin();
-                        while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
-                        STDIN_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
-                    });
+                if for_program {
+                    watch_program_stdin();
                 }
                 ui::clipboard(&full);
                 ui::say("");
@@ -2421,7 +2478,7 @@ async fn pair_with_purpose(
                         petname.as_deref(),
                         internal && owner_authority_here(),
                         FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
-                        owner_authority_here() && interactive_allowed(),
+                        owner_authority_here() && ask_channel_here().can_ask(),
                         &caps,
                     ));
                     ui::say("  On the other device: tunlion join");
@@ -2693,7 +2750,7 @@ async fn pair_with_purpose(
                         operator_said_person: FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
                         offer_opened: opened.is_some(),
                         peer_can_hold: data["hold"].as_bool() == Some(true),
-                        can_ask: interactive_allowed() && !crate::exit_codes::json_mode(),
+                        can_ask: ask_channel_here().can_ask(),
                         already_asked: issued_mesh_enrol.is_some(),
                         key_expected: opened.is_some_and(|d| expect_keys.contains(&d)),
                         already_enrolled: opened.is_some_and(|d| authority_here && device_enrolled_here(&d)),
@@ -2748,7 +2805,12 @@ async fn pair_with_purpose(
                             // question runs off the event loop so the link stays
                             // serviced while it is on screen.
                             sio.emit("signal", json!({ "to": from, "data": hold })).await.ok();
-                            own_prompt = Some(tokio::task::spawn_blocking(move || ask_is_own_device(&who, &dpub)));
+                            let channel = ask_channel_here();
+                            own_prompt = Some(tokio::task::spawn_blocking(move || match channel {
+                                AskChannel::Terminal => ask_is_own_device(&who, &dpub),
+                                AskChannel::Program => ask_program(&who, &dpub),
+                                AskChannel::AppScreen | AskChannel::Nobody => false,
+                            }));
                         }
                         // Refused, or not ours to decide. ALWAYS answer an offer,
                         // even to refuse it: silence makes the other side wait
@@ -2761,7 +2823,7 @@ async fn pair_with_purpose(
                             }
                             // `add --for device` with no person at a terminal: say whose
                             // key this was, so the script can name it and run again.
-                            if let (Some(dpub), true) = (opened, internal && authority_here && !interactive_allowed()) {
+                            if let (Some(dpub), true) = (opened, internal && authority_here && !ask_channel_here().can_ask()) {
                                 ui::say(&format!(
                                     "  a device offered {} and nothing was signed (no person here): run again with --expect-key {} to queue it for `tunlion pending confirm`",
                                     crate::pending_view::fingerprint_long(&dpub),

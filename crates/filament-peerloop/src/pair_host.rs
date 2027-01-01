@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tunlion_objects::Object;
 
 use crate::access_store::PersistentAccessStore;
+pub use crate::own_confirm::{ANSWER_NO, ANSWER_YES, CONFIRM_EVENT, PERSON_HERE};
 
 /// Signs and records the one `Enrol` a yes buys. The person's consent has
 /// already been given on the screen that asked; an implementation proves the
@@ -333,12 +334,113 @@ impl OwnDeviceHost {
 /// key (compared with the joining device's own screen), and what yes does. Pure.
 pub fn own_device_question(name: &str, key: &[u8; 32]) -> Vec<String> {
     vec![
-        format!("{name} asks to be one of your devices."),
+        own_device_ask(name),
         format!("  name:  {name}"),
         format!("  key:   {}", crate::owner_words::fingerprint_long(key)),
         format!("  full:  {}", hex::encode(key)),
-        "Compare this name and key with the joining device's screen. Yes signs it in with your owner key; a code only proves someone typed it, not whose device it is.".to_string(),
+        OWN_DEVICE_COMPARE.to_string(),
     ]
+}
+
+/// The question's first line. Pure.
+pub fn own_device_ask(name: &str) -> String {
+    format!("{name} asks to be one of your devices.")
+}
+
+/// What the person does before answering, and what yes does.
+pub const OWN_DEVICE_COMPARE: &str = "Compare this name and key with the joining device's screen. Yes signs it in with your owner key; a code only proves someone typed it, not whose device it is.";
+
+/// Where the owner device puts "is this one of your devices?" to the person
+/// at it. A question has no other way out: whichever channel asks, the owner
+/// key signs only on that person's yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskChannel {
+    /// `add` at a terminal: the prompt, answered on the keyboard.
+    Terminal,
+    /// `add --json` run by a program that holds its stdin and said a person
+    /// answers there (the desktop app): a `confirm` event line
+    /// ([`confirm_event`]) on stdout, answered by one `{"answer":"yes"|"no"}`
+    /// line on stdin ([`confirm_answer`]).
+    Program,
+    /// The app hosting the ceremony itself (the phone's core): its screen
+    /// shows the question and the app hands back the answer.
+    AppScreen,
+    /// Nobody can be asked (a script, `</dev/null`, `--json` with no program
+    /// holding stdin): nothing is signed.
+    Nobody,
+}
+
+impl AskChannel {
+    pub fn can_ask(self) -> bool {
+        self != AskChannel::Nobody
+    }
+}
+
+/// The facts the channel rests on, named so a test can state each rule.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AskFacts {
+    /// An app's own screen hosts the ceremony (the phone's core).
+    pub app_screen: bool,
+    /// The output is for a program (`--json`).
+    pub json: bool,
+    /// A terminal person may be prompted: stdin is a terminal and neither
+    /// `--no-interactive`, `--json` nor `TUNLION_NONINTERACTIVE` said no.
+    pub terminal: bool,
+    /// The program holding this command's stdin as a pipe said a person
+    /// answers there ([`PERSON_HERE`], the desktop app's Make a code). A pipe
+    /// alone is not a person: a script or a test harness holds one too.
+    pub program_has_person: bool,
+}
+
+/// The one rule for whether, and where, `add` asks the person at the owner
+/// device. `--json` never prompts on a terminal: it asks the program that
+/// holds its stdin, or nobody. Pure.
+pub fn ask_channel(f: AskFacts) -> AskChannel {
+    if f.app_screen {
+        AskChannel::AppScreen
+    } else if f.json {
+        if f.program_has_person { AskChannel::Program } else { AskChannel::Nobody }
+    } else if f.terminal {
+        AskChannel::Terminal
+    } else {
+        AskChannel::Nobody
+    }
+}
+
+/// The `--json` event that asks the program's person: the same name and key
+/// the terminal prompt shows ([`own_device_question`], also in `lines`). Pure.
+pub fn confirm_event(name: &str, key: &[u8; 32]) -> Value {
+    json!({
+        "event": CONFIRM_EVENT,
+        "name": name,
+        "key": crate::owner_words::fingerprint_long(key),
+        "full": hex::encode(key),
+        "ask": own_device_ask(name),
+        "compare": OWN_DEVICE_COMPARE,
+        "lines": own_device_question(name, key),
+    })
+}
+
+/// Is this stdin line the program's [`PERSON_HERE`]? Pure.
+pub fn person_here(line: &str) -> bool {
+    same_line(line, PERSON_HERE)
+}
+
+/// `line` is the JSON of `wire` (spacing aside).
+fn same_line(line: &str, wire: &str) -> bool {
+    serde_json::from_str::<Value>(line.trim()).is_ok_and(|v| serde_json::from_str::<Value>(wire).is_ok_and(|w| v == w))
+}
+
+/// The program's answer to a [`confirm_event`], from one stdin line:
+/// [`ANSWER_YES`] or [`ANSWER_NO`]. Anything else is not an answer. Pure.
+pub fn confirm_answer(line: &str) -> Option<bool> {
+    if same_line(line, ANSWER_YES) {
+        Some(true)
+    } else if same_line(line, ANSWER_NO) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 
@@ -417,6 +519,65 @@ mod tests {
         let OfferStep::Decline { frame, proof_failed } = first else { panic!("{first:?}") };
         assert!(proof_failed);
         assert_eq!(h.on_offer("peer", host_inputs(), None, "Laptop"), OfferStep::Replay(frame));
+    }
+
+    /// Where the question goes: a terminal prompt, a JSON event for the
+    /// program holding stdin, the app's screen, or nobody.
+    #[test]
+    fn the_question_goes_to_the_one_channel_a_person_is_on() {
+        let f = AskFacts::default;
+        // A terminal, not --json: the prompt.
+        assert_eq!(ask_channel(AskFacts { terminal: true, ..f() }), AskChannel::Terminal);
+        // --json never prompts on a terminal: a program holding stdin that said
+        // a person is at it is asked with an event; else (a script, a harness
+        // holding a pipe) nobody is.
+        assert_eq!(ask_channel(AskFacts { json: true, program_has_person: true, ..f() }), AskChannel::Program);
+        assert_eq!(ask_channel(AskFacts { json: true, terminal: true, program_has_person: true, ..f() }), AskChannel::Program);
+        assert_eq!(ask_channel(AskFacts { json: true, ..f() }), AskChannel::Nobody);
+        assert_eq!(ask_channel(AskFacts { json: true, terminal: true, ..f() }), AskChannel::Nobody);
+        // No terminal, no --json (a script, </dev/null): nobody, whatever holds stdin.
+        assert_eq!(ask_channel(f()), AskChannel::Nobody);
+        assert_eq!(ask_channel(AskFacts { program_has_person: true, ..f() }), AskChannel::Nobody);
+        // The phone's core: its screen.
+        assert_eq!(ask_channel(AskFacts { app_screen: true, ..f() }), AskChannel::AppScreen);
+        // Only Nobody cannot ask, and then an own-device offer signs nothing.
+        for c in [AskChannel::Terminal, AskChannel::Program, AskChannel::AppScreen] {
+            assert!(c.can_ask());
+            assert_eq!(
+                enrol_offer_decision(EnrolOfferInputs { operator_said_own: true, can_ask: c.can_ask(), ..base() }),
+                EnrolOfferDecision::Ask
+            );
+        }
+        assert!(!AskChannel::Nobody.can_ask());
+        assert_eq!(
+            enrol_offer_decision(EnrolOfferInputs { operator_said_own: true, can_ask: AskChannel::Nobody.can_ask(), ..base() }),
+            EnrolOfferDecision::Decline
+        );
+    }
+
+    /// The event carries what the terminal shows; only a plain yes or no on
+    /// stdin is an answer.
+    #[test]
+    fn the_program_sees_the_terminal_question_and_answers_yes_or_no() {
+        let key = [7u8; 32];
+        let e = confirm_event("pixel", &key);
+        assert_eq!(e["event"], "confirm");
+        assert_eq!(e["name"], "pixel");
+        assert_eq!(e["key"], crate::owner_words::fingerprint_long(&key));
+        assert_eq!(e["full"], hex::encode(key));
+        assert_eq!(e["lines"], json!(own_device_question("pixel", &key)));
+        let lines = own_device_question("pixel", &key);
+        assert_eq!((e["ask"].as_str(), e["compare"].as_str()), (Some(lines[0].as_str()), lines.last().map(String::as_str)));
+        assert_eq!(confirm_answer(r#"{"answer":"yes"}"#), Some(true));
+        assert_eq!(confirm_answer(" {\"answer\":\"no\"}\n"), Some(false));
+        for not in ["yes", "y", "", r#"{"answer":true}"#, r#"{"answer":"YES"}"#, r#"{"answer":"maybe"}"#, "next-proof"] {
+            assert_eq!(confirm_answer(not), None, "{not:?}");
+        }
+        assert!(person_here(PERSON_HERE) && person_here(" {\"person\":\"here\"}\n"));
+        assert_eq!(confirm_answer(PERSON_HERE), None, "saying a person is here answers nothing");
+        for not in ["", "here", r#"{"person":"gone"}"#, r#"{"answer":"yes"}"#, "next-proof"] {
+            assert!(!person_here(not), "{not:?}");
+        }
     }
 
     fn base() -> EnrolOfferInputs {

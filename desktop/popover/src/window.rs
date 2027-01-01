@@ -185,10 +185,21 @@ pub struct State {
 struct CodeJob {
     child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _stdin: Option<std::process::ChildStdin>,
+    /// Held for the command's life; the person's answer to its question
+    /// goes down it (`wm::answer_line`).
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl CodeJob {
+    /// Tell the command the person's answer to "is this one of your
+    /// devices?". A command already gone hears nothing and signs nothing.
+    fn answer(&mut self, yes: bool) {
+        use std::io::Write;
+        if let Some(i) = self.stdin.as_mut() {
+            let _ = writeln!(i, "{}", wm::answer_line(yes)).and_then(|()| i.flush());
+        }
+    }
+
     fn stop(&self) {
         self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(c) = self.child.lock().unwrap().as_mut() {
@@ -207,6 +218,10 @@ impl Drop for CodeJob {
 /// What Make a code's reader thread hands the window.
 enum CodeMsg {
     Code(String),
+    /// The device that used the code asks to be one of yours.
+    Confirm(wm::OwnConfirm),
+    /// After the yes, the owner key is asked for on the phone: its number.
+    PhoneNumber(u8),
     End { exit: Option<i32>, result: Option<Value>, cancelled: bool },
 }
 
@@ -1489,7 +1504,7 @@ const PATH_FORMS: [&str; 4] = ["make", "key", "sheet", "asks"];
 /// Is `sheet` one of Let someone in's page states (not a sheet over the
 /// window)?
 fn letin_state(sheet: &str) -> bool {
-    matches!(sheet, "make" | "making" | "mcode" | "mdone" | "key" | "keymaking" | "keyshow" | "sheet" | "asks")
+    matches!(sheet, "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "key" | "keymaking" | "keyshow" | "sheet" | "asks")
 }
 
 /// Open Let someone in on `path` (0 my own new device, 1 a join key, 2
@@ -1585,8 +1600,13 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
         let _ = child.wait();
         return done(2, "No code was made: no output from tunlion.".into());
     };
-    let stdin = child.stdin.take();
-    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), _stdin: stdin };
+    let mut stdin = child.stdin.take();
+    // A person is here: the command may ask them (its `confirm` event).
+    if let Some(i) = stdin.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(i, "{}", wm::PERSON_HERE).and_then(|()| i.flush());
+    }
+    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), stdin };
     let (slot, cancelled) = (job.child.clone(), job.cancelled.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1597,8 +1617,15 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
                 wm::CodeLine::Code(code) => {
                     let _ = tx.send(CodeMsg::Code(code));
                 }
+                wm::CodeLine::Confirm(q) => {
+                    let _ = tx.send(CodeMsg::Confirm(q));
+                }
                 wm::CodeLine::Result(v) => result = Some(v),
-                wm::CodeLine::Other => {}
+                wm::CodeLine::Other => {
+                    if let Some(asked) = bridge::owner_ask::asked_event(&line) {
+                        let _ = tx.send(CodeMsg::PhoneNumber(asked.number));
+                    }
+                }
             }
         }
         // Its output ended; wait for it to exit without taking it from the
@@ -1652,6 +1679,8 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
                 }
+                Ok(CodeMsg::Confirm(q)) => show_confirm(&ui, &q),
+                Ok(CodeMsg::PhoneNumber(n)) => ui.set_confirm_number(i32::from(n)),
                 Ok(CodeMsg::End { exit, result, cancelled }) => {
                     k.stop();
                     drop(c2.st.borrow_mut().code.take());
@@ -1681,6 +1710,32 @@ fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
         }
     });
     crate::keep(t);
+}
+
+/// "Is this one of your devices?": the CLI's question on the code's page,
+/// answered with Yes or No ([`answer_own`]).
+fn show_confirm(ui: &AppWindow, q: &wm::OwnConfirm) {
+    ui.set_confirm_ask(q.ask.as_str().into());
+    ui.set_confirm_name(q.name.as_str().into());
+    ui.set_confirm_key(q.key.as_str().into());
+    ui.set_confirm_compare(q.compare.as_str().into());
+    ui.set_confirm_number(0);
+    ui.set_confirm_yes(false);
+    ui.set_sheet("mconfirm".into());
+}
+
+/// The person's answer: to the command, once; then the owner key's proof
+/// (yes) or the pairing's end (no) shows while it finishes.
+fn answer_own(c: &Ctx, yes: bool) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    if ui.get_sheet() != "mconfirm" {
+        return;
+    }
+    if c.st.borrow_mut().code.as_mut().map(|j| j.answer(yes)).is_none() {
+        return;
+    }
+    ui.set_confirm_yes(yes);
+    ui.set_sheet("msign".into());
 }
 
 /// I have a code: `tunlion join CODE`, then a fresh read.
@@ -2922,6 +2977,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         let c = c.clone();
         // A code being made ends (the sheet then says "Code cancelled");
         // any other sheet just closes.
+        ui.on_confirm_own(move |yes| answer_own(&c, yes));
+    }
+    {
+        let c = c.clone();
         ui.on_cancel_code(move || {
             let running = c.st.borrow().code.as_ref().map(CodeJob::stop).is_some();
             if !running && let Some(ui) = c.ui.upgrade() {
@@ -3410,6 +3469,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/make", false),
     ("C/making", false),
     ("C/mcode", false),
+    ("C/mconfirm", false),
+    ("C/msign", false),
     ("C/mdone", false),
     ("C/cancelled", false),
     ("A/join", false),
@@ -3907,7 +3968,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         ui.set_code_qr(qr_image(&wm::code_link(&ui.get_sheet_code())));
     }
     let path = match key {
-        "letin" | "make" | "making" | "mcode" | "mdone" | "cancelled" => Some(0),
+        "letin" | "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "cancelled" => Some(0),
         "key" | "keynone" | "keymaking" | "keyshow" | "keyshown" | "keyopen" => Some(1),
         "sheet" | "shell" | "code" | "codedone" | "nothing" => Some(2),
         "asks" => Some(3),
@@ -3962,12 +4023,28 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         // My own new device (`add --for device --via code --json`), live:
         // the form, the CLI working, the code it printed, and how it ended.
-        "make" | "making" | "mcode" | "mdone" | "cancelled" => {
+        "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "cancelled" => {
             ui.set_make_name("phone".into());
             match key {
                 "make" => {}
                 "making" => ui.set_sheet("making".into()),
                 "mcode" => ui.set_sheet("mcode".into()),
+                // The device that used the code asks to be one of yours, in
+                // the CLI's words; then the owner key is asked for (here on
+                // the phone, with its number).
+                "mconfirm" | "msign" => {
+                    let q = serde_json::json!({"event": "confirm", "ask": "phone asks to be one of your devices.", "name": "phone",
+                        "key": "key 81eb 37bf 5045 2ec5",
+                        "compare": "Compare this name and key with the joining device's screen. Yes signs it in with your owner key; a code only proves someone typed it, not whose device it is."});
+                    if let wm::CodeLine::Confirm(q) = wm::code_line(&q.to_string()) {
+                        show_confirm(ui, &q);
+                    }
+                    if key == "msign" {
+                        ui.set_confirm_yes(true);
+                        ui.set_confirm_number(42);
+                        ui.set_sheet("msign".into());
+                    }
+                }
                 _ => {
                     let member = serde_json::json!({"ok": true, "verb": "add", "outcome": "member"});
                     let (tone, line) = if key == "mdone" { wm::code_end(Some(0), Some(&member), false, true, "phone") } else { wm::code_end(None, None, true, true, "phone") };

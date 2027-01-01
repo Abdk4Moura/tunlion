@@ -285,3 +285,58 @@ fn only_access_here_decides_a_devices_own_access_here() {
     let window: Vec<&String> = grants.iter().filter(|h| h.starts_with("desktop/popover/src/window.rs:")).collect();
     assert_eq!(window.len(), 1, "the window asks for a grant only in Undo: {window:?}");
 }
+
+/// Whether, and where, the owner device asks "is this one of your devices?"
+/// is decided once: `pair_host::ask_channel` (a terminal prompt, a `confirm`
+/// event for the program holding stdin, the app's screen, or nobody). Every
+/// `EnrolOfferInputs` takes its `can_ask` from that channel; the CLI asks it
+/// only in `ask_channel_here`, the phone's core only in `owner_join.rs`, and
+/// the `--json` event and its answer line are spelled only in `pair_host.rs`.
+#[test]
+fn only_ask_channel_decides_whether_add_asks_a_person() {
+    let files = shipped(&["cli/src", "crates/tunlion-core/src", "crates/filament-peerloop/src"]);
+    let defs = calls(&files, &["fn ask_channel("]);
+    assert_eq!(defs.len(), 1, "one function decides where add asks: {defs:?}");
+    assert!(defs[0].starts_with("crates/filament-peerloop/src/pair_host.rs:"), "{defs:?}");
+    let asks = calls(&files, &["ask_channel(AskFacts"]);
+    let allowed = |h: &String| h.starts_with("cli/src/pair_cmd.rs:") || h.starts_with("crates/tunlion-core/src/owner_join.rs:");
+    assert!(asks.len() == 2 && asks.iter().all(allowed), "ask_channel is asked only by the CLI's ask_channel_here and the phone's core: {asks:?}");
+    let copies = unchannelled_can_ask(&files);
+    assert!(copies.is_empty(), "an own-device offer decides whether a person is asked without ask_channel: {copies:?}");
+    // The CLI's pairing spells neither the event nor the answer line: it
+    // calls pair_host's one writer and readers.
+    let cli = shipped(&["cli/src/pair_cmd.rs"]);
+    for needle in ["\"confirm\"", "\"answer\"", "\"person\""] {
+        let hits = calls(&cli, &[needle]);
+        assert!(hits.is_empty(), "{needle} is spelled outside pair_host.rs: {hits:?}");
+    }
+}
+
+/// Every `can_ask:` field of an `EnrolOfferInputs` that is not taken from an
+/// `AskChannel` (`.can_ask()`), as `file:line`.
+fn unchannelled_can_ask(files: &[(String, String)]) -> Vec<String> {
+    let mut hits = vec![];
+    for (f, text) in files {
+        for (i, l) in text.lines().enumerate() {
+            let code = l.split("//").next().unwrap_or_default().trim_start();
+            if code.starts_with("can_ask:") && !code.contains(".can_ask()") {
+                hits.push(format!("{f}:{}", i + 1));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn the_ask_guard_sees_a_can_ask_decided_in_place() {
+    for copy in [
+        "can_ask: true,",
+        "can_ask: interactive_allowed() && !crate::exit_codes::json_mode(),",
+        "can_ask: json && piped,",
+    ] {
+        let hits = unchannelled_can_ask(&[("cli/src/x.rs".into(), format!("let i = EnrolOfferInputs {{\n    {copy}\n}};\n"))]);
+        assert_eq!(hits.len(), 1, "{copy}");
+    }
+    let ok = "    can_ask: ask_channel_here().can_ask(),\n";
+    assert!(unchannelled_can_ask(&[("cli/src/x.rs".into(), ok.into())]).is_empty());
+}

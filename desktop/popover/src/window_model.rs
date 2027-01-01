@@ -2162,10 +2162,30 @@ pub fn code_end_gets(tone: i32, line: String, gets: &str) -> String {
 pub enum CodeLine {
     /// The code to show.
     Code(String),
+    /// A device that used the code asks to be one of yours: the person
+    /// here compares it with that device's screen and answers.
+    Confirm(OwnConfirm),
     /// A JSON line with no `event`: the result.
     Result(Value),
     Other,
 }
+
+/// What `add --json`'s question says, in the CLI's words (the terminal
+/// prompt's): who asks, the device's name, its key as the grouped
+/// fingerprint (never the raw key: no window draws one), and what to
+/// compare before answering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnConfirm {
+    pub ask: String,
+    pub name: String,
+    pub key: String,
+    pub compare: String,
+}
+
+/// [`PERSON_HERE`] is the window's first line on `add --json`'s stdin (a
+/// person is here to answer; without it the CLI asks nobody), and
+/// [`answer_line`] its answer.
+pub use tunlion_desktop_common::own_confirm::{answer_line, PERSON_HERE};
 
 /// Read one stdout line of `add --json`. Pure.
 pub fn code_line(line: &str) -> CodeLine {
@@ -2174,6 +2194,14 @@ pub fn code_line(line: &str) -> CodeLine {
             Some(c) => CodeLine::Code(c.to_string()),
             None => CodeLine::Other,
         },
+        Ok(v) if v["event"] == tunlion_desktop_common::own_confirm::CONFIRM_EVENT => {
+            let field = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            match (field("ask"), field("name"), field("key"), field("compare")) {
+                (Some(ask), Some(name), Some(key), Some(compare)) => CodeLine::Confirm(OwnConfirm { ask, name, key, compare }),
+                // A question the window cannot show in full is not answered.
+                _ => CodeLine::Other,
+            }
+        }
         Ok(v) if v.is_object() && v.get("event").is_none() => CodeLine::Result(v),
         _ => CodeLine::Other,
     }
@@ -3525,6 +3553,26 @@ mod tests {
         assert_eq!(code_line(r#"{"event":"code","code":""}"#), CodeLine::Other);
         assert_eq!(code_line(r#"{"event":"progress"}"#), CodeLine::Other);
         assert_eq!(code_line("not json"), CodeLine::Other);
+        // The question, in the CLI's words; one missing part and it is not shown.
+        let q = json!({"event": "confirm", "ask": "pixel asks to be one of your devices.", "name": "pixel",
+            "key": "amber-otter-9 …", "full": "ab".repeat(32), "compare": "Compare this name and key.", "lines": []});
+        assert_eq!(
+            code_line(&q.to_string()),
+            CodeLine::Confirm(OwnConfirm {
+                ask: "pixel asks to be one of your devices.".into(),
+                name: "pixel".into(),
+                key: "amber-otter-9 …".into(),
+                compare: "Compare this name and key.".into(),
+            })
+        );
+        for k in ["ask", "name", "key", "compare"] {
+            let mut part = q.clone();
+            part[k] = json!("");
+            assert_eq!(code_line(&part.to_string()), CodeLine::Other, "{k}");
+        }
+        assert_eq!(answer_line(true), r#"{"answer":"yes"}"#);
+        assert_eq!(answer_line(false), r#"{"answer":"no"}"#);
+        assert_eq!(PERSON_HERE, r#"{"person":"here"}"#);
         assert!(matches!(code_line(r#"{"ok":true}"#), CodeLine::Result(_)));
     }
 

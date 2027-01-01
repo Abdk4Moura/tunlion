@@ -28,6 +28,10 @@ pub mod request_words;
 /// "Let someone in": the preview and the command, shared with the phone.
 #[path = "../../../cli/src/let_in.rs"]
 pub mod let_in;
+/// "Is this one of your devices?" between `add --json` and the window: the
+/// lines the CLI reads, from the one file the CLI compiles.
+#[path = "../../../crates/filament-peerloop/src/own_confirm.rs"]
+pub mod own_confirm;
 /// The one version order, from the one shared file.
 pub mod version_order {
     pub use crate::api_types::Version;
