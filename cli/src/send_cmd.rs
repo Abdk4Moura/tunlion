@@ -4452,7 +4452,7 @@ struct SendSpan(Option<crate::diag::Attempt>);
 impl Drop for SendSpan {
     fn drop(&mut self) {
         if let Some(a) = self.0.as_mut().filter(|a| !a.finished()) {
-            a.fail("send ended before a channel to the device opened");
+            a.fail(crate::diag::FailCode::SendEnded);
         }
     }
 }

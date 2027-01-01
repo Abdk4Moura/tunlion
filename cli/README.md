@@ -164,8 +164,9 @@ update`; and, when you name a mesh (`tunlion set mesh-name`), your system's
 DNS resolvers, plus Cloudflare (1.1.1.1) and Quad9 (9.9.9.9) if those drop
 the query, to check the name is not a real top-level domain. Connection
 diagnostics (timings and failure reasons, no names or contents) are sent to
-the signaling server unless you turn them off (`tunlion set telemetry off`;
-setup asks, default yes). [PRIVACY.md](../PRIVACY.md) says what the hosted
+the signaling server unless you turn them off (`tunlion set telemetry off`
+or the desktop app's Settings). `tunlion setup` at a terminal asks, default
+yes; join, pairing codes and setup without a terminal do not ask. [PRIVACY.md](../PRIVACY.md) says what the hosted
 servers see and keep.
 
 ## Build from source

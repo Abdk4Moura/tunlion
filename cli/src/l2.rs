@@ -1529,7 +1529,7 @@ async fn bring_up_to_known_in_span(
                         p.mark_closed();
                         tokio::spawn(async move { p.close().await });
                         let why = format!("the link was refused: {why}");
-                        diag.fail(&why);
+                        diag.fail(crate::diag::FailCode::LinkRefused);
                         return Err(anyhow!(why));
                     }
                     let p = peer.take().unwrap();
@@ -1542,7 +1542,7 @@ async fn bring_up_to_known_in_span(
             _ => {}
         }
     }
-    diag.fail("signaling ended before a data channel came up");
+    diag.fail(crate::diag::FailCode::SignalingEnded);
     Err(anyhow!("signaling ended before a data channel came up"))
 }
 

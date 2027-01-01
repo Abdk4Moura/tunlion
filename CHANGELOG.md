@@ -240,10 +240,17 @@ release build failed and nothing was published under it.
   that cannot be chosen is listed with the reason.
 
 ### Telemetry and STUN
-- Connection diagnostics are on by default, in the CLI and the browser app,
-  the same way the Google STUN server is. They leave the machine only while
-  `telemetry` is on (`tunlion set telemetry off` turns them off); the local
+- Connection diagnostics are on by default, in the CLI, the desktop app and
+  the browser app, the same way the Google STUN server is. `tunlion setup`
+  at a terminal asks (default yes); join, pairing codes and setup without a
+  terminal do not ask. Turn them off with `tunlion set telemetry off`, the
+  desktop app's Settings, or the browser's Devices toggle. The local
   diagnostics log is kept.
+- An existing install that never stored `telemetry` starts sending
+  diagnostics after this upgrade unless you turn them off.
+- A failed connection's diagnostic reason is a fixed code (`link-refused`,
+  `signaling-ended`, `send-ended`), never the error's words, so a refusal
+  that names a device does not reach the report.
 - The STUN list is your setting (`stun`, default
   `stun:stun.l.google.com:19302`; `none` turns STUN off and keeps the
   relays). The server no longer hands out a STUN server, only relays.
