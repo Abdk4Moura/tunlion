@@ -4807,18 +4807,47 @@ and this build cannot read it: run `tunlion down`, then `tunlion reset`, then `t
 /// showed known devices and "names start after setup", it cut its own
 /// devices as "device revoked" and it dropped the others every 3 s.
 ///
-/// Cheap and lock-free, because every command asks it: the files are read
-/// once and each object is decoded, never verified (verifying the whole log
-/// costs 0.7 s on build-1). A torn last frame is what an append in progress
-/// or a crash leaves, and every open recovers it, so it is not a refusal.
-/// A store it cannot take the lock on is busy, never unreadable: nothing
-/// here takes one. A file it is not allowed to read is not this decision's
-/// to answer (the reader that needs it says so).
-pub fn state_refusal(config_dir: &Path) -> Option<&'static str> {
+/// `depth` says how far it looks ([`StateCheck`]). `Format` is cheap and
+/// lock-free, because every command asks it: the files are read once and
+/// each object is decoded, never verified (verifying the whole log costs
+/// 0.2 s for 5k objects, release build, on build-1). A torn last frame is what
+/// an append in progress or a crash leaves, and every open recovers it, so it
+/// is not a refusal. A file it is not allowed to read is not this decision's
+/// to answer (the reader that needs it says so). `Verified` is that, then
+/// the full open every store reader makes (each signature verified, the
+/// genesis and mesh an active store needs, the root and log generation
+/// parsed): what the daemon asks before it serves, since a store whose
+/// objects decode but do not verify would otherwise start a daemon that
+/// refuses every link forever. Either way a store another program holds
+/// locked is busy, never unreadable, so nothing tells a person to reset a
+/// healthy identity.
+pub fn state_refusal(config_dir: &Path, depth: StateCheck) -> Option<&'static str> {
     if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
         return None;
     }
-    (!store_format_readable_blocking(&config_dir.join(ACCESS_DIR))).then_some(UNREADABLE_STATE)
+    if !store_format_readable_blocking(&config_dir.join(ACCESS_DIR)) {
+        return Some(UNREADABLE_STATE);
+    }
+    match depth {
+        StateCheck::Format => None,
+        StateCheck::Verified => match PersistentAccessStore::open(config_dir) {
+            Ok(_) => None,
+            Err(e) if is_busy(&e) => None,
+            Err(_) => Some(UNREADABLE_STATE),
+        },
+    }
+}
+
+/// How far [`state_refusal`] looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateCheck {
+    /// Every object decodes and the local state parses: cheap, for every
+    /// command.
+    Format,
+    /// And the store opens as every reader opens it, each signature
+    /// verified: for the daemon before it serves, and `id`, which `update`
+    /// asks of the build it is about to install.
+    Verified,
 }
 
 /// [`state_refusal`]'s reading of the store directory `dir`. Pure over the
@@ -7697,7 +7726,13 @@ mod tests {
     fn state_this_build_cannot_read_is_refused_in_one_sentence() {
         use tunlion_objects::cbor::{encode, Value as C};
         let dir = TempDir::new("state-refusal");
-        assert_eq!(state_refusal(&dir.0), None, "a device not set up is not refused");
+        let both = |dir: &Path| {
+            let f = state_refusal(dir, StateCheck::Format);
+            let v = state_refusal(dir, StateCheck::Verified);
+            assert!(f.is_none() || v.is_some(), "the verified check passed what the format check refused");
+            (f, v)
+        };
+        assert_eq!(both(&dir.0), (None, None), "a device not set up is not refused");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let (_, dev) = gen_ed25519();
@@ -7713,12 +7748,12 @@ mod tests {
             }
             ps.mark_setup_complete_and_activate(&dev).unwrap();
         }
-        assert_eq!(state_refusal(&dir.0), None, "a store this build reads is not refused");
+        assert_eq!(both(&dir.0), (None, None), "a store this build reads is not refused");
         // A store another process holds (the daemon mid-write) is busy, never
         // unreadable: the reset advice would wipe a healthy identity.
         {
             let _held = AccessLock::acquire(&dir.0.join(ACCESS_DIR).join(LOCK_FILE)).unwrap();
-            assert_eq!(state_refusal(&dir.0), None, "a busy store read as unreadable");
+            assert_eq!(state_refusal(&dir.0, StateCheck::Format), None, "a busy store read as unreadable");
         }
         let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
         let good = fs::read(&log).unwrap();
@@ -7728,15 +7763,38 @@ mod tests {
         torn.extend(200u32.to_be_bytes());
         torn.extend([1u8; 10]);
         fs::write(&log, &torn).unwrap();
-        assert_eq!(state_refusal(&dir.0), None, "a torn tail read as unreadable");
+        assert_eq!(both(&dir.0), (None, None), "a torn tail read as unreadable");
         fs::write(&log, &good).unwrap();
         // Local state this build cannot parse.
         let local = dir.0.join(ACCESS_DIR).join(LOCAL_FILE);
         let kept = fs::read(&local).unwrap();
         fs::write(&local, b"{not json").unwrap();
-        assert_eq!(state_refusal(&dir.0), Some(UNREADABLE_STATE));
+        assert_eq!(both(&dir.0), (Some(UNREADABLE_STATE), Some(UNREADABLE_STATE)));
         fs::write(&local, &kept).unwrap();
-        assert_eq!(state_refusal(&dir.0), None);
+        assert_eq!(both(&dir.0), (None, None));
+        // An object that decodes but does not verify (one bit of its
+        // signature): the format check passes it, the verified check, the
+        // daemon's, refuses it. Started on it, the daemon refused every link
+        // forever as a store it "could not read just now".
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        fs::write(&log, &bad).unwrap();
+        assert_eq!(both(&dir.0), (None, Some(UNREADABLE_STATE)), "a bad signature");
+        fs::write(&log, &good).unwrap();
+        assert_eq!(both(&dir.0), (None, None));
+        // An active store with no genesis or mesh.
+        let bare = TempDir::new("state-refusal-bare");
+        fs::create_dir_all(bare.0.join(ACCESS_DIR)).unwrap();
+        fs::write(bare.0.join(ACCESS_DIR).join(ACTIVE_MARKER), b"1\n").unwrap();
+        assert!(PersistentAccessStore::exists(&bare.0), "fixture: an active store");
+        assert_eq!(both(&bare.0), (None, Some(UNREADABLE_STATE)), "active without genesis");
+        // The daemon asks the verified check before it serves, so neither
+        // store above starts one.
+        let recv = include_str!("recv/dispatch.rs");
+        let body = recv.split("async fn recv_run(").nth(1).unwrap();
+        let asked = body.find("crate::access_store::StateCheck::Verified").expect("the daemon's start asks the verified check");
+        assert!(asked < body.find("let opened_flow").unwrap(), "the check comes after the daemon started serving");
         // An object an older release wrote, in a shape this build has not.
         let sk = phrase.signing_key();
         let mut env = vec![
@@ -7753,7 +7811,8 @@ mod tests {
         with.extend((raw.len() as u32).to_be_bytes());
         with.extend(&raw);
         fs::write(&log, &with).unwrap();
-        let line = state_refusal(&dir.0).expect("state this build cannot read is refused");
+        let line = state_refusal(&dir.0, StateCheck::Format).expect("state this build cannot read is refused");
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), Some(line));
         assert_eq!(line, UNREADABLE_STATE);
         for fix in ["`tunlion down`", "`tunlion reset`", "`tunlion setup`", "`tunlion join"] {
             assert!(line.contains(fix), "the sentence names {fix}: {line}");

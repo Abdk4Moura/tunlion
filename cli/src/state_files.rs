@@ -124,13 +124,14 @@ pub(crate) fn check_file(path: &Path, shape: Shape) -> Result<()> {
 }
 
 /// Check every state file in this config directory, and that this build can
-/// read the access store there.
-pub(crate) fn check_all() -> Result<()> {
+/// read the access store there, as far as `depth` looks
+/// (`access_store::StateCheck`: the dispatch's `state_check_depth`).
+pub(crate) fn check_all(depth: filament_peerloop::access_store::StateCheck) -> Result<()> {
     let dir = crate::platform::Paths::config_dir();
     for (name, shape) in FILES {
         check_file(&dir.join(name), shape)?;
     }
-    readable_by_this_build(&dir)
+    readable_by_this_build(&dir, depth)
 }
 
 /// Ok unless the state at `dir` is state this build cannot read (written by
@@ -138,8 +139,8 @@ pub(crate) fn check_all() -> Result<()> {
 /// names the fix (`access_store::state_refusal`), exit 9 like a device with
 /// no identity, since none can be read. No command runs on a half-read
 /// identity; `down`, `reset` and `update` are exempt (`state_check_exempt`).
-pub(crate) fn readable_by_this_build(dir: &Path) -> Result<()> {
-    match filament_peerloop::access_store::state_refusal(dir) {
+pub(crate) fn readable_by_this_build(dir: &Path, depth: filament_peerloop::access_store::StateCheck) -> Result<()> {
+    match filament_peerloop::access_store::state_refusal(dir, depth) {
         None => Ok(()),
         Some(line) => Err(exit_codes::err(exit_codes::ExitKind::NoIdentity, line)),
     }
@@ -176,7 +177,9 @@ mod tests {
     fn unreadable_state_is_the_cores_decision_and_sentence() {
         let dir = std::env::temp_dir().join(format!("tunlion-unreadable-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(readable_by_this_build(&dir).is_ok(), "a device not set up is not refused");
+        for depth in [filament_peerloop::access_store::StateCheck::Format, filament_peerloop::access_store::StateCheck::Verified] {
+            assert!(readable_by_this_build(&dir, depth).is_ok(), "a device not set up is not refused");
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let words = ["written by an older", " release or is damaged"].concat();
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -194,9 +197,9 @@ mod tests {
         }
         let this = include_str!("state_files.rs");
         let check_all = this.split("pub(crate) fn check_all").nth(1).unwrap().split("\n}").next().unwrap();
-        assert!(check_all.contains("readable_by_this_build(&dir)"), "check_all skips the state decision");
+        assert!(check_all.contains("readable_by_this_build(&dir, depth)"), "check_all skips the state decision");
         let doctor = include_str!("doctor.rs");
-        assert!(doctor.contains("state_files::readable_by_this_build(dir)"), "doctor skips the state decision");
+        assert!(doctor.contains("state_files::readable_by_this_build(dir, filament_peerloop::access_store::StateCheck::Verified)"), "doctor skips the state decision");
     }
 
     #[test]
