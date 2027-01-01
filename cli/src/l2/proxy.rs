@@ -348,8 +348,8 @@ async fn handle_socks(
         return Ok(());
     }
 
-    match mesh_peer_for(&host).await {
-        Some(peer) => {
+    match mesh_target(&host, dport).await {
+        Some((peer, dport)) => {
             serve_mesh_connect(sock, ProxyProto::Socks, &peer, dport, server, relay, cold).await
         }
         None => {
@@ -438,8 +438,8 @@ async fn handle_http(
             (host_port.to_string(), 80)
         };
 
-        match mesh_peer_for(&host).await {
-            Some(peer) => {
+        match mesh_target(&host, dport).await {
+            Some((peer, dport)) => {
                 serve_mesh_connect(sock, ProxyProto::Http, &peer, dport, server, relay, cold).await
             }
             None => {
@@ -687,6 +687,16 @@ pub(crate) fn bare_name_is_ours(resolved: &[std::net::IpAddr]) -> bool {
         std::net::IpAddr::V6(a) => filament_overlay::prefix_contains_v6(a),
         std::net::IpAddr::V4(a) => filament_overlay::prefix_contains_v4(a),
     })
+}
+
+/// Where a proxied `host:port` goes on the mesh: a named service's device
+/// and port (`http://jellyfin` reaches its shared port), else a device and
+/// the port asked. `None`: not ours, dial it directly.
+async fn mesh_target(host: &str, dport: u16) -> Option<(String, u16)> {
+    if let Some(at) = crate::expose::service_target(host, dport) {
+        return Some(at);
+    }
+    mesh_peer_for(host).await.map(|peer| (peer, dport))
 }
 
 /// Which device a proxied host means, or `None` to dial it directly. A

@@ -29,8 +29,7 @@ use super::gate::HostAccess;
 use crate::access_gate::{self, Verdict};
 
 /// The ports the door serves: plain HTTP and TLS.
-pub const HTTP_PORT: u16 = 80;
-pub const TLS_PORT: u16 = 443;
+pub use crate::services_view::{HTTP_PORT, TLS_PORT};
 
 /// The most a request head (or a ClientHello) may take before it names its
 /// service. Browsers send a few hundred bytes to a few KiB.
@@ -192,7 +191,7 @@ pub fn route(host: Option<&str>, zone: &Zone, me: Ipv6Addr, may: &dyn Fn(&Svc) -
         Lookup::Service(e, s) if e.v6 == me => {
             let v = may(s);
             if v.allowed {
-                Route::Forward { service: s.name.clone(), port: s.port }
+                Route::Forward { service: s.name.clone(), port: crate::services_view::implied_port(HTTP_PORT, s) }
             } else {
                 Route::Refuse { status: 403, sentence: sentence(&v.text(&s.name)) }
             }

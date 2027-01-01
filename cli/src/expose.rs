@@ -197,6 +197,28 @@ pub(crate) fn services_here() -> Vec<filament_peerloop::services_view::ServiceRo
     filament_peerloop::services_view::rows(ps.store(), ps.local_state(), &me, &names, crate::identity::now_secs())
 }
 
+/// Where a connection to `host:port` goes when `host` names a service of
+/// another device: that device's name and the port the name implies
+/// (`services_view::implied_port`). `None`: not a service name, or one of
+/// this device's own.
+pub(crate) fn service_target(host: &str, port: u16) -> Option<(String, u16)> {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::dns::Lookup;
+    let config_dir = crate::settings::config_dir();
+    let (Ok(me), Ok(ps)) = (crate::overlay::overlay_pubkey_bytes(), PersistentAccessStore::open_shared(&config_dir)) else {
+        return None;
+    };
+    let names: std::collections::BTreeMap<[u8; 32], String> =
+        crate::device_names::known_devices().into_iter().filter_map(|k| Some((k.key?, k.name))).collect();
+    let zone = filament_peerloop::services_view::zone(ps.store(), ps.local_state(), &me, &names, crate::identity::now_secs());
+    match zone.lookup(host) {
+        Lookup::Service(e, s) if e.v6 != filament_overlay::addr_from_pubkey(&me) => {
+            Some((e.name.clone(), filament_peerloop::services_view::implied_port(port, s)))
+        }
+        _ => None,
+    }
+}
+
 /// One service as a line, `tunlion doctor` style: the name to open, where it
 /// is, and who may use it (or whether you may). Pure.
 pub(crate) fn service_line(r: &filament_peerloop::services_view::ServiceRow, width: usize) -> String {
