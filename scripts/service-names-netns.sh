@@ -89,6 +89,13 @@ for _ in $(seq 1 60); do grep -q peer <<<"$(O devices 2>/dev/null)" && break; sl
 grep -q peer <<<"$(O devices 2>&1 | tee -a "$EV/run.log")" || die "the owner does not list the peer"
 for _ in $(seq 1 45); do grep -q 'fdf1:1af7:c30d::53' <<<"$(resolvectl dns tunlion0 2>/dev/null)" && break; sleep 2; done
 resolvectl status tunlion0 2>&1 | tee -a "$EV/run.log"
+# Bare names reach the system resolver only when the host's lookups go through
+# systemd-resolved with its search list (doctor's names row). The job makes
+# that so; tunlion's own verdict is the check, so a host outside it fails here
+# in one line rather than as a name that never resolves.
+wide=$(O status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); n=d.get("names") or (d.get("data") or {}).get("names") or {}; print(n.get("system_wide"))')
+[ "$wide" = True ] || { O doctor 2>&1 | grep -i names | tee -a "$EV/run.log"; die "tunlion says device names are not system-wide on this host (system_wide=$wide), so a bare name cannot resolve through it"; }
+log "tunlion says names are system-wide here"
 
 # The peer's two web servers, on its own localhost.
 mkdir -p "$WORK/www" && echo "hello from jellyfin" >"$WORK/www/index.html"
