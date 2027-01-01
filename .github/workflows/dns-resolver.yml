@@ -49,3 +49,34 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.target_cache_1.outputs.cache-primary-key }}
+
+  # Named services between two daemons through the real systemd-resolved:
+  # resolve by name, reach with the port implied, refused without a grant,
+  # rename and stop (scripts/service-names-netns.sh).
+  services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: dns-resolver-${{ hashFiles('Cargo.lock') }}
+          restore-keys: dns-resolver-
+      - name: Backend dependencies
+        run: python3 -m pip install -r backend/requirements.txt
+      - name: Build
+        run: cargo build --locked -p tunlion --bin tunlion
+      - name: Named services through systemd-resolved
+        run: scripts/service-names-netns.sh target/debug/tunlion backend services-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: service-names-evidence
+          path: services-evidence
