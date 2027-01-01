@@ -3590,10 +3590,13 @@ export component AppWindow inherits Window {
                                         root.stop-service(sv.port);
                                     }
                                 }
-                                if root.here-found.length > 0: Text {
-                                    text: root.here-found.length == 1 ? "Found 1 thing you could share" : "Found " + root.here-found.length + " things you could share";
-                                    font-size: TypeSize.body;
-                                    color: Theme.sub;
+                                if root.here-found.length > 0: VerticalLayout {
+                                    padding-top: Space.s12;
+                                    Text {
+                                        text: root.here-found.length == 1 ? "Found 1 thing you could share" : "Found " + root.here-found.length + " things you could share";
+                                        font-size: TypeSize.body;
+                                        color: Theme.sub;
+                                    }
                                 }
                                 for sv in root.here-found: ServiceRowView {
                                     svc: sv;

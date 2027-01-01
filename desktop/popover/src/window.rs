@@ -3630,6 +3630,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/sendwait", true),
     ("A/sendauto", true),
     ("A/this", false),
+    // A device's named services (status --json `services`).
+    ("A/services", false),
     ("A/thiswhy", false),
     ("A/pinned", false),
     ("A/stopped", false),
@@ -4032,6 +4034,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "offline" | "offlinewhy" | "offlinenever" => sel(&c, "old-laptop", true),
         "jane" | "janeend" => sel(&c, "jane", false),
+        "services" => sel(&c, "nas", false),
         "sam" | "samend" => sel(&c, "sam", false),
         "this" | "join" => sel(&c, "this", false),
         // Send files opened: the devices by name and the rule behind it.
