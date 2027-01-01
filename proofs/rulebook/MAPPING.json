@@ -3,8 +3,8 @@
   "owners": {
     "cli": "fresh-mesh",
     "crates": "fresh-mesh",
-    "android": "claude-build-1-93b02bd8 (work/android-one-interface)",
-    "desktop": "claude-build-1-48118d50 (work/desktop-one-interface)",
+    "android": "android app (work/android-one-interface)",
+    "desktop": "desktop app (work/desktop-one-interface)",
     "frontend": "parked (browser)",
     "backend": "parked (signaling backend)"
   },

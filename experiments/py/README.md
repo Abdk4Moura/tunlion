@@ -28,7 +28,7 @@ oracle to diff against the Rust.
 ## Setup
 
 ```bash
-VENV=/root/.claude/jobs/330c2366/tmp/venv      # has socketio/flask/eventlet
+VENV=.venv                                      # any venv with socketio/flask/eventlet
 $VENV/bin/pip install -r requirements.txt       # adds websocket-client, spake2, requests
 ```
 
@@ -45,7 +45,7 @@ long-poll. Note: `welcome` is the **response to `join`**, not to bare connect.
 
 ```bash
 cd backend && PORT=8099 FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
-  /root/.claude/jobs/330c2366/tmp/venv/bin/python app.py
+  "$VENV/bin/python" app.py
 ```
 
 ## Interop, one command

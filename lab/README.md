@@ -140,13 +140,13 @@ sudo lab/lab down two-nodes                  # robust teardown
 sudo lab/lab down --all --purge-logs         # tear down everything + sweep strays
 ```
 
-Add `--json` to any command for machine-readable output (the `/lab` Claude skill
+Add `--json` to any command for machine-readable output (the `/lab` agent skill
 relies on this). Run the same topology with `--link pipe|udp|wg|tunlion` to
 compare carriers side by side.
 
 You can drive the lab three ways: the **`lab` CLI** (`lab/lab`), the
-**`/lab` Claude skill** (`lab/skill/SKILL.md`, installed to
-`~/.claude/skills/lab/`), or the Python engine directly
+**`/lab` agent skill** (`lab/skill/SKILL.md`, installed into
+your agent's skills directory), or the Python engine directly
 (`PYTHONPATH=lab python3 -m labkit.cli ...`).
 
 ---
@@ -280,7 +280,7 @@ lab/
   probe/               ping / iperf3 / curl / counters
   topologies/          two-nodes.yml, wg-pair.yml, filament-l3.yml
   resources/           topology schema, primitives reference, safety runbook
-  skill/               the /lab Claude skill (SKILL.md)
+  skill/               the /lab agent skill (SKILL.md)
   tests/               test_unit.py, test_e2e.sh
   .state/              per-lab ledgers + logs (runtime; git-ignored)
 ```

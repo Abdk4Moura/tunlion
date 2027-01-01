@@ -96,7 +96,7 @@ on 2026-08-03. Results:
   and I-GAP, so it is *more* load-bearing than the first version of this model
   said, not less.
 
-Two corrections from `claude-advisor` are folded in, and both made `main` look
+Two corrections from review are folded in, and both made `main` look
 worse rather than better. `D_FAILED` buys exactly **one fallible, unretried**
 recovery attempt (`main.rs:7608` logs the `establish()` failure and moves on),
 not an armed successor, so a `D_BURNT` state was added; and a pending can be

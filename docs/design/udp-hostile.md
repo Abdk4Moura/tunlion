@@ -1,7 +1,7 @@
 # Design: detect and survive UDP-hostile networks
 
-Status: DESIGN (pre-implementation). Owner: tunlion core. Reviewers: claude-advisor
-(security), then a coding agent implements per the phasing below with a live rig gate.
+Status: DESIGN (pre-implementation). Owner: tunlion core. A security review comes
+first, then implementation per the phasing below with a live rig gate.
 
 ## 1. Problem and the current reality
 

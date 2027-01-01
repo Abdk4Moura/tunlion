@@ -43,11 +43,11 @@ header of `cli/tests/lib/fixture.sh` (see "Preconditions and refusal").
 
 - `cli/tests/mount-gates.sh` remains diagnostic: its measured result is 6
   PASS / 2 FAIL because mount mutations return EIO. Issue #318 remains open;
-  owner `pi-director` and issue link are unchanged. The expiry is extended to
+  the issue link is unchanged. The expiry is extended to
   2026-11-18 as a review date, not a coverage claim.
 - `cli/tests/reach-until-direct-gates.sh` has behavioral assertions but is not
-  wired into CI. Issue #316 remains open; owner `claude-advisor` and issue link
-  are unchanged. The expiry is extended to 2026-11-18 as a review date, not a
+  wired into CI. Issue #316 remains open; the issue link
+  is unchanged. The expiry is extended to 2026-11-18 as a review date, not a
   coverage claim.
 
 ## Retired artifacts

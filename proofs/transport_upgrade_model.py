@@ -69,7 +69,7 @@ readings fit the evidence and they are not distinguished here:
 
 Both produce a transfer that never completes, which is what this model needs.
 They imply very different fixes, so the model must not be read as asserting A.
-The discriminator (claude-advisor's): did the sender ever ATTEMPT to send file
+The discriminator (from review): did the sender ever ATTEMPT to send file
 data on the retained link? Attempted-and-stalled is A; never-attempted is B.
 
 CONFIRMED FALSE, by artifact, not by fit. Gate 0 derives ctrl_carries=False from
@@ -728,7 +728,7 @@ if __name__ == '__main__':
     # ---------------------------------------------- deleted-transition guard
     # The expiry above tracks ONE derived parameter. The model's TRANSITIONS are
     # a second staleness axis, and this file previously said so and left it
-    # unwatched. claude-advisor's point: a transition deleted because the CODE
+    # unwatched. A reviewer's point: a transition deleted because the CODE
     # made it unreachable rests on a fact about the code, and that fact is as
     # readable from the tree as `fn rearm_channel_ready` was.
     #
