@@ -54,11 +54,14 @@ out += ["## Caption notes for the site", "",
         "- Every device in these recordings belongs to a throwaway mesh made for the run, on a signaling",
         "  backend started for the run and stopped after it. No code, key or address shown still works.",
         "- Public IP addresses in the terminal recordings were rewritten after recording to documentation",
-        "  addresses (RFC 5737: 203.0.113.x and 198.51.100.x; IPv6: 2001:db8::). Nothing else in the",
-        "  output was edited; where idle waits were shortened, the entry says so." if rewritten else
+        "  addresses (RFC 5737: 203.0.113.x and 198.51.100.x; IPv6: 2001:db8::), and the run's throwaway",
+        "  signaling name (a trycloudflare.com address) is shown as signal.example.net. Nothing else in",
+        "  the output was edited; where idle waits were shortened, the entry says so." if rewritten else
         "- No public IP address appeared, so none was rewritten.",
         "- Join keys were read from CI secrets and never shown; where a token could reach the screen it",
         "  is blanked.",
+        "- Entries whose notes say \"demo mode\" show the Android debug build's fixed sample mesh, not a",
+        "  live one; their captions must say so (a sample screen), or they should wait for a real capture.",
         ""]
 open(os.path.join(d, "MANIFEST.md"), "w").write("\n".join(out))
 missing = [e["file"] for e in entries if not e["present"]]
