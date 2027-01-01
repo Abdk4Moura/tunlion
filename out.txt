@@ -1,86 +1,65 @@
-Fri Jan  1 16:58:57 UTC 2027
-  ✓ up (pid 8023)
-  ✗ link to ci-linux-owner refused: 'ci-linux-owner' runs direct link protocol 5 (filament-direct/5) and this device runs protocol 5 (filament-direct/5), so they cannot link directly; update both devices to the same tunlion
-  overlay: kernel
-  exit node: none (granted: ci-linux-owner; `tunlion set exit-node` picks one)
-  2 known devices
-  local names: <device>, <device>.fjokese4bu, <device>.cimesh25691 (system-wide)
-runner            8023  15.1  1.0 435589968  73456   ??  S<s   4:55PM   0:14.12 /Users/runner/work/tunlion/tunlion/target/debug/tunlion up
-root              8012   0.0  0.2 435515760  17952   ??  Ss    4:55PM   0:00.14 /Library/PrivilegedHelperTools/autumated.tunlion.utun-helper utun-helper serve --owner-uid 501 --protocol 6 --allow-exit
--rw-------  1 runner  staff  688341 Jan  1 16:58 /Users/runner/work/_temp/mac/config/daemon.log
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=162 transport_idle=Some(162)
-2027-01-01T16:58:57Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=571 transport_idle=Some(571)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=166 transport_idle=Some(166)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=573 transport_idle=Some(573)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=169 transport_idle=Some(169)
-2027-01-01T16:58:57Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=576 transport_idle=Some(576)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=171 transport_idle=Some(171)
-2027-01-01T16:58:57Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=578 transport_idle=Some(578)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=173 transport_idle=Some(173)
-2027-01-01T16:58:57Z tunlion: ADOPT peer=5nZhycw0MfWqRZtsAIJe source=Contact want_active=true
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=623 transport_idle=Some(623)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=218 transport_idle=Some(218)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=624 transport_idle=Some(624)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=219 transport_idle=Some(219)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=626 transport_idle=Some(626)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=221 transport_idle=Some(221)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=628 transport_idle=Some(628)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=223 transport_idle=Some(223)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=631 transport_idle=Some(631)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=226 transport_idle=Some(226)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=696 transport_idle=Some(696)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=291 transport_idle=Some(291)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=700 transport_idle=Some(700)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=295 transport_idle=Some(295)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=741 transport_idle=Some(741)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=336 transport_idle=Some(336)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=744 transport_idle=Some(744)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=340 transport_idle=Some(340)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=791 transport_idle=Some(791)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=386 transport_idle=Some(386)
-2027-01-01T16:58:57Z fleet: arming direct for linked sibling 5nZhycw0MfWqRZtsAIJe's transport-offer (answer)
-2027-01-01T16:58:57Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=803 transport_idle=Some(803)
-2027-01-01T16:58:57Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=398 transport_idle=Some(398)
-2027-01-01T16:58:57Z replaying buffered transport-offer from 5nZhycw0MfWqRZtsAIJe
-2027-01-01T16:58:57Z tunlion: relay permission for 127.0.0.1: CreatePermission: refused 403
-2027-01-01T16:58:57Z tunlion: relay permission for 10.1.0.144: CreatePermission: refused 403
-2027-01-01T16:58:57Z tunlion: relay permission for 10.231.0.1: CreatePermission: refused 403
-total 1640
-drwx------  35 runner  staff    1120 Jan  1 16:58 .
-drwxr-xr-x   9 runner  staff     288 Jan  1 16:58 ..
-drwx------   6 runner  staff     192 Jan  1 16:58 access
--rw-------   1 runner  staff      15 Jan  1 16:58 config
--rw-------   1 runner  staff      25 Jan  1 16:58 config.bak
-srw-------   1 runner  staff       0 Jan  1 16:55 control.sock
--rw-------   1 runner  staff  688341 Jan  1 16:58 daemon.log
--rw-------   1 runner  staff       8 Jan  1 16:55 device.id
--rw-------   1 runner  staff      17 Jan  1 16:55 devices.format
--rw-------   1 runner  staff     809 Jan  1 16:58 devices.json
--rw-------   1 runner  staff     688 Jan  1 16:55 devices.json.bak
--rw-------   1 runner  staff       0 Jan  1 16:55 devices.json.lock
--rw-------   1 runner  staff       5 Jan  1 16:55 down.marker
--rw-------   1 runner  staff      76 Jan  1 16:55 expose-bound.json
--rw-------   1 runner  staff      64 Jan  1 16:55 fleet.rv
--rw-------   1 runner  staff      67 Jan  1 16:58 l3-state.json
--rw-------   1 runner  staff     511 Jan  1 16:56 lan-peers.json
--rw-------   1 runner  staff       5 Jan  1 16:55 lan-port
--rw-------   1 runner  staff    1968 Jan  1 16:58 lan-state.json
--rw-------   1 runner  staff      64 Jan  1 16:55 lan.key
--rw-------   1 runner  staff      73 Jan  1 16:58 names-checked.json
--rw-------   1 runner  staff     144 Jan  1 16:55 names-known.json
--rw-------   1 runner  staff      10 Jan  1 16:55 overlay.announce-seq
--rw-------   1 runner  staff      83 Jan  1 16:55 overlay.ed25519
--rw-------   1 runner  staff     453 Jan  1 16:55 provisional_peer-5nZhycw0MfWqRZtsAIJe.json
--rw-------   1 runner  staff     453 Jan  1 16:55 provisional_peer-Qu8liNm1UJL0jiw3AIJi.json
--rw-------   1 runner  staff      43 Jan  1 16:55 proxy.json
--rw-------   1 runner  staff      64 Jan  1 16:55 proxy.token
-srw-rw-rw-   1 runner  staff       0 Jan  1 16:55 read.sock
--rw-------   1 runner  staff      61 Jan  1 16:55 signaling-dns.json
--rw-------   1 runner  staff      56 Jan  1 16:55 up.exe
--rw-------   1 runner  staff      42 Jan  1 16:55 up.inbox
--rw-------   1 runner  staff       5 Jan  1 16:55 up.lock
--rw-------   1 runner  staff       5 Jan  1 16:55 up.pid
--rw-------   1 runner  staff     226 Jan  1 16:55 up.version
+Fri Jan  1 16:59:21 UTC 2027
+2027-01-01T16:59:20Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=3562 transport_idle=Some(3562)
+2027-01-01T16:59:21Z [STALL] pid=5nZhycw0MfWqRZtsAIJe in_flight=false transport_up=true flowed=true idle_ms=4236 transport_idle=Some(4236)
+2027-01-01T16:59:21Z [STALL] pid=Qu8liNm1UJL0jiw3AIJi in_flight=false transport_up=true flowed=true idle_ms=3823 transport_idle=Some(3823)
+  16     +     70 _RNvNvMs0_NtNtNtCsiQAwIXzT94P_3std3sys6thread4unixNtB7_6Thread3new12thread_start  (in tunlion) + 452  [0x106186304]
+  10     +       70 _RNSNvYNCINvNtNtCsiQAwIXzT94P_3std6thread9lifecycle15spawn_uncheckedNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB1b_7Spawner12spawn_thread0uEs_0INtNtNtCsfPyaJjaLHKj_4core3ops8function6FnOnceuE9call_once6vtableB1h_  (in tunlion) + 24  [0x105fbde08]
+  10     +         70 _RNCINvNtNtCsiQAwIXzT94P_3std6thread9lifecycle15spawn_uncheckedNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB16_7Spawner12spawn_thread0uEs_0B1c_  (in tunlion) + 184  [0x105fe6140]
+  10     +           70 __rust_try  (in tunlion) + 32  [0x105fef86c]
+  10     +             70 _RINvNvNtCsiQAwIXzT94P_3std9panicking12catch_unwind7do_callINtNtNtCsfPyaJjaLHKj_4core5panic11unwind_safe16AssertUnwindSafeNCNCINvNtNtB6_6thread9lifecycle15spawn_uncheckedNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB2P_7Spawner12spawn_thread0uEs_00EuEB2V_  (in tunlion) + 48  [0x105fa13bc]
+  10     +               70 _RNvXsm_NtNtCsfPyaJjaLHKj_4core5panic11unwind_safeINtB5_16AssertUnwindSafeNCNCINvNtNtCsiQAwIXzT94P_3std6thread9lifecycle15spawn_uncheckedNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB2i_7Spawner12spawn_thread0uEs_00EINtNtNtB9_3ops8function6FnOnceuE9call_onceB2o_  (in tunlion) + 44  [0x105fe499c]
+  10     +                 70 _RNCNCINvNtNtCsiQAwIXzT94P_3std6thread9lifecycle15spawn_uncheckedNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB18_7Spawner12spawn_thread0uEs_00B1e_  (in tunlion) + 116  [0x105fe63e8]
+  10     +                   70 _RINvNtNtCsiQAwIXzT94P_3std3sys9backtrace28___rust_begin_short_backtraceNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB1f_7Spawner12spawn_thread0uEB1l_  (in tunlion) + 16  [0x105fbdc04]
+  10     +                     70 _RNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB7_7Spawner12spawn_thread0Bd_  (in tunlion) + 144  [0x105f963c8]
+   4     +           70 __rust_try  (in tunlion) + 32  [0x103e8766c]
+   3     +                       70 _RNvMs5_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB5_5Inner3run  (in tunlion) + 396  [0x105f98dec]
+   3     +                         70 _RNvMs0_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB5_4Task3run  (in tunlion) + 28  [0x105f971ac]
+   3     +                           70 _RNvMsc_NtNtCsbPHCN3Wbvfq_5tokio7runtime4taskINtB5_11UnownedTaskNtNtNtB7_8blocking8schedule16BlockingScheduleE3runB9_  (in tunlion) + 64  [0x105fa7640]
+   3     +                             70 _RNvMs_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task3rawNtB4_7RawTask4poll  (in tunlion) + 52  [0x105fae908]
+   3     +                               70 _RINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task3raw4pollINtNtNtB6_8blocking4task12BlockingTaskNCNvMNtNtNtB6_9scheduler12multi_thread6workerNtB1v_6Launch6launch0ENtNtBT_8schedule16BlockingScheduleEB8_  (in tunlion) + 36  [0x105fac494]
+   3     +                                 70 _RNvMs0_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harnessINtB5_7HarnessINtNtNtB9_8blocking4task12BlockingTaskNCNvMNtNtNtB9_9scheduler12multi_thread6workerNtB1L_6Launch6launch0ENtNtB19_8schedule16BlockingScheduleE4pollBb_  (in tunlion) + 28  [0x105f5dffc]
+   3     +                                   70 _RNvMs0_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harnessINtB5_7HarnessINtNtNtB9_8blocking4task12BlockingTaskNCNvMNtNtNtB9_9scheduler12multi_thread6workerNtB1L_6Launch6launch0ENtNtB19_8schedule16BlockingScheduleE10poll_innerBb_  (in tunlion) + 172  [0x105f5dd4c]
+   3     +                                     70 _RINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harness11poll_futureINtNtNtB6_8blocking4task12BlockingTaskNCNvMNtNtNtB6_9scheduler12multi_thread6workerNtB1H_6Launch6launch0ENtNtB15_8schedule16BlockingScheduleEB8_  (in tunlion) + 96  [0x105f54938]
+   3     +                                       70 _RINvNtCsiQAwIXzT94P_3std5panic12catch_unwindINtNtNtCsfPyaJjaLHKj_4core5panic11unwind_safe16AssertUnwindSafeNCINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harness11poll_futureINtNtNtB1Q_8blocking4task12BlockingTaskNCNvMNtNtNtB1Q_9scheduler12multi_thread6workerNtB3s_6Launch6launch0ENtNtB2P_8schedule16BlockingScheduleE0EINtNtNtBN_4task4poll4PolluEEB1S_  (in tunlion) + 88  [0x105fd3b8c]
+   3     +                                         70 __rust_try  (in tunlion) + 32  [0x105fdb3cc]
+   3     +                                           70 _RINvNvNtCsiQAwIXzT94P_3std9panicking12catch_unwind7do_callINtNtNtCsfPyaJjaLHKj_4core5panic11unwind_safe16AssertUnwindSafeNCINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harness11poll_futureINtNtNtB24_8blocking4task12BlockingTaskNCNvMNtNtNtB24_9scheduler12multi_thread6workerNtB3G_6Launch6launch0ENtNtB33_8schedule16BlockingScheduleE0EINtNtNtB11_4task4poll4PolluEEB26_  (in tunlion) + 56  [0x105fa0d10]
+   3     +                                             70 _RNvXsm_NtNtCsfPyaJjaLHKj_4core5panic11unwind_safeINtB5_16AssertUnwindSafeNCINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harness11poll_futureINtNtNtB1i_8blocking4task12BlockingTaskNCNvMNtNtNtB1i_9scheduler12multi_thread6workerNtB2U_6Launch6launch0ENtNtB2h_8schedule16BlockingScheduleE0EINtNtNtB9_3ops8function6FnOnceuE9call_onceB1k_  (in tunlion) + 44  [0x105fe44f8]
+   3     +                                               70 _RNCINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task7harness11poll_futureINtNtNtB8_8blocking4task12BlockingTaskNCNvMNtNtNtB8_9scheduler12multi_thread6workerNtB1J_6Launch6launch0ENtNtB17_8schedule16BlockingScheduleE0Ba_  (in tunlion) + 64  [0x105f56b40]
+   3     +                                                 70 _RNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task4coreINtB5_4CoreINtNtNtB9_8blocking4task12BlockingTaskNCNvMNtNtNtB9_9scheduler12multi_thread6workerNtB1F_6Launch6launch0ENtNtB13_8schedule16BlockingScheduleE4pollBb_  (in tunlion) + 72  [0x105f6e100]
+   3     +                                                   70 _RNCNvMs4_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime4task4coreINtB7_4CoreINtNtNtBb_8blocking4task12BlockingTaskNCNvMNtNtNtBb_9scheduler12multi_thread6workerNtB1H_6Launch6launch0ENtNtB15_8schedule16BlockingScheduleE4poll0Bd_  (in tunlion) + 192  [0x105f64ae0]
+   3     +                                                     70 _RNvXs0_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4taskINtB5_12BlockingTaskNCNvMNtNtNtB9_9scheduler12multi_thread6workerNtB1g_6Launch6launch0ENtNtNtCsfPyaJjaLHKj_4core6future6future6Future4pollBb_  (in tunlion) + 136  [0x105f9ab98]
+   3     +                                                       70 _RNCNvMNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6workerNtB4_6Launch6launch0Bc_  (in tunlion) + 24  [0x105ff21e8]
+   3     +                                                         70 _RNvNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6worker3run  (in tunlion) + 600  [0x105ff8440]
+   3     +                                                           70 _RINvNtNtNtCsbPHCN3Wbvfq_5tokio7runtime7context7runtime13enter_runtimeNCNvNtNtNtB6_9scheduler12multi_thread6worker3run0uEB8_  (in tunlion) + 176  [0x105fad014]
+   3     +                                                             70 _RNCNvNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6worker3run0Bb_  (in tunlion) + 248  [0x105ff2f60]
+   3     +                                                               70 _RINvNtNtCsbPHCN3Wbvfq_5tokio7runtime7context13set_scheduleruNCNCNvNtNtNtB4_9scheduler12multi_thread6worker3run00EB6_  (in tunlion) + 68  [0x105fc978c]
+   3     +                                                                 70 _RINvMs2_NtNtCsiQAwIXzT94P_3std6thread5localINtB6_8LocalKeyNtNtNtCsbPHCN3Wbvfq_5tokio7runtime7context7ContextE4withNCINvBW_13set_scheduleruNCNCNvNtNtNtBY_9scheduler12multi_thread6worker3run00E0uEB10_  (in tunlion) + 24  [0x105f7c074]
+   3     +                                                                   70 _RINvMs2_NtNtCsiQAwIXzT94P_3std6thread5localINtB6_8LocalKeyNtNtNtCsbPHCN3Wbvfq_5tokio7runtime7context7ContextE8try_withNCINvBW_13set_scheduleruNCNCNvNtNtNtBY_9scheduler12multi_thread6worker3run00E0uEB10_  (in tunlion) + 168  [0x105f7c3a8]
+   3     +                                                                     70 _RNCINvNtNtCsbPHCN3Wbvfq_5tokio7runtime7context13set_scheduleruNCNCNvNtNtNtB6_9scheduler12multi_thread6worker3run00E0B8_  (in tunlion) + 40  [0x105fc9ed4]
+   3     +                                                                       70 _RINvMNtNtNtCsbPHCN3Wbvfq_5tokio7runtime7context6scopedINtB3_6ScopedNtNtB7_9scheduler7ContextE3setNCNCNvNtNtB15_12multi_thread6worker3run00uEB9_  (in tunlion) + 148  [0x105f8ed0c]
+   3     +                                                                         70 _RNCNCNvNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6worker3run00Bd_  (in tunlion) + 104  [0x105ff2114]
+   2     +           70 __rust_try  (in tunlion) + 32  [0x103576c10]
+   2     +                       70 _RNvMs5_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB5_5Inner3run  (in tunlion) + 536  [0x105f98e78]
+   2     +                       69 _RNvMs5_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB5_5Inner3run  (in tunlion) + 536  [0x105f98e78]
+   2     +                       1 _RNvMs5_NtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4poolNtB5_5Inner3run  (in tunlion) + 412  [0x105f98dfc]
+   2     +                       ! 69 _RINvMs5_NtNtNtCsbPHCN3Wbvfq_5tokio4loom3std11parking_lotNtB6_7Condvar12wait_timeoutNtNtNtNtBc_7runtime8blocking4pool6SharedEBc_  (in tunlion) + 48  [0x105fd1a30]
+   2     +                       !   69 _RINvMs_NtCs26aqCqHJmDC_11parking_lot7condvarNtB5_7Condvar8wait_forNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4pool6SharedEB1a_  (in tunlion) + 108  [0x105fc9124]
+   2     +                       !     68 _RNvMs_NtCs26aqCqHJmDC_11parking_lot7condvarNtB4_7Condvar19wait_until_internal  (in tunlion) + 160  [0x106133028]
+   2     +                         70 _RINvMs5_NtNtNtCsbPHCN3Wbvfq_5tokio4loom3std11parking_lotNtB6_7Condvar12wait_timeoutNtNtNtNtBc_7runtime8blocking4pool6SharedEBc_  (in tunlion) + 48  [0x105fd1a30]
+   2     +                         1 _RNvMNtNtNtCsbPHCN3Wbvfq_5tokio4loom3std11parking_lotINtB2_5MutexNtNtNtNtB8_7runtime8blocking4pool6SharedE4lockB8_  (in tunlion) + 32  [0x105fd6860]
+   2     +                           70 _RINvMs_NtCs26aqCqHJmDC_11parking_lot7condvarNtB5_7Condvar8wait_forNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4pool6SharedEB1a_  (in tunlion) + 108  [0x105fc9124]
+   2     +                           1 _RNvMs2_NtCscVkq5hUy5uj_8lock_api5mutexINtB5_5MutexNtNtCs26aqCqHJmDC_11parking_lot9raw_mutex8RawMutexNtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime8blocking4pool6SharedE4lockB1I_  (in tunlion) + 28  [0x105fd9cbc]
+   2     +                             70 _RNvMs_NtCs26aqCqHJmDC_11parking_lot7condvarNtB4_7Condvar19wait_until_internal  (in tunlion) + 160  [0x106133028]
+   2     +                             1 _RNvXNtCs26aqCqHJmDC_11parking_lot9raw_mutexNtB2_8RawMutexNtNtCscVkq5hUy5uj_8lock_api5mutex8RawMutex4lockCsbPHCN3Wbvfq_5tokio  (in tunlion) + 112  [0x105ff97b8]
+   2     +                               70 _RINvNtCs0IeBFUJPZM2_16parking_lot_core11parking_lot4parkNCNvMs_NtCs26aqCqHJmDC_11parking_lot7condvarNtBZ_7Condvar19wait_until_internal0NCBU_s_0NCBU_s0_0EB11_  (in tunlion) + 296  [0x10612cf7c]
+   2     +                               1 _RNvMs1_NtCs26aqCqHJmDC_11parking_lot9raw_mutexNtB5_8RawMutex9lock_slow  (in tunlion) + 176  [0x10623bcd0]
+   2     +                                 70 _RNCINvNtCs0IeBFUJPZM2_16parking_lot_core11parking_lot4parkNCNvMs_NtCs26aqCqHJmDC_11parking_lot7condvarNtB11_7Condvar19wait_until_internal0NCBW_s_0NCBW_s0_0E0B13_  (in tunlion) + 620  [0x10612efcc]
+   2     +                                 1 _RNvMNtCs0IeBFUJPZM2_16parking_lot_core8spinwaitNtB2_8SpinWait4spinCs26aqCqHJmDC_11parking_lot  (in tunlion) + 120  [0x106132080]
+   2     +                                   70 _RNvXNtNtCs0IeBFUJPZM2_16parking_lot_core13thread_parker3impNtB2_12ThreadParkerNtB4_13ThreadParkerT10park_untilCs26aqCqHJmDC_11parking_lot  (in tunlion) + 468  [0x106133de8]
+   2     +                                   1 _RNvNtNtCs0IeBFUJPZM2_16parking_lot_core13thread_parker3imp12thread_yieldCs26aqCqHJmDC_11parking_lot  (in tunlion) + 12  [0x10613338c]
+   2     +                                     70 _pthread_cond_wait  (in libsystem_pthread.dylib) + 980  [0x18ed81128]
+   2     +                                       70 __psynch_cvwait  (in libsystem_kernel.dylib) + 8  [0x18ed4050c]
+   2     +                                                                           65 _RNvMs_NtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6workerNtB4_7Context3run  (in tunlion) + 1664  [0x105ff7200]
+   2     +                                                                           ! 65 _RNvMs_NtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6workerNtB4_7Context4park  (in tunlion) + 904  [0x105ff76c0]
+   2     +                                                                           ! 2 _RNvMs_NtNtNtNtCsbPHCN3Wbvfq_5tokio7runtime9scheduler12multi_thread6workerNtB4_7Context8run_task  (in tunlion) + 968  [0x105ff7d40]
+sort: Broken pipe
