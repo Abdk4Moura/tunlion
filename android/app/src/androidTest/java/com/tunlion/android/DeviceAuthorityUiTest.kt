@@ -273,8 +273,11 @@ class DeviceAuthorityUiTest {
             actions = listOf(CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, "Remote receiver authorization is not observed")))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("Stored laptop").performClick()
-        // The core gave no Details rows here: no fold, and nothing says unknown.
-        compose.onNodeWithText("Details").assertDoesNotExist()
+        // The core's one Details row for a paired peer is how it joined
+        // (`SnapshotCore` answers `policyOf`, as the core does); the fold shows
+        // it and nothing that says unknown.
+        compose.onNodeWithText("Details").performScrollTo().performClick()
+        compose.onNodeWithText("Paired with a code").performScrollTo().assertExists()
         compose.onNodeWithText("UNKNOWN").assertDoesNotExist()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
         compose.onNodeWithText("Not reached yet").assertExists()
