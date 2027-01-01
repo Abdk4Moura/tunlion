@@ -12,7 +12,16 @@
 ;   tray's "Add tunlion to the command line" runs it too): the folder is an
 ;   argument, never spliced into a command, %VAR% entries are kept, and
 ;   "C:\x\" and "C:\x" are one entry.
-; Both are removed on uninstall.
+; - The overlay service (tunlion-overlay): the kernel overlay for this
+;   standard user (every app reaches devices by name), after ONE
+;   administrator approval (UAC). The install itself stays per user; only
+;   `tunlion.exe overlay-service install` elevates, and it copies tunlion.exe
+;   and wintun.dll to %ProgramFiles%\tunlion and runs the service from there,
+;   never from this folder. A fresh interactive install asks first (Yes
+;   preselected); a silent one skips it. An update (/UPDATE) refreshes an
+;   installed service only when its binary differs (one approval), and
+;   never installs one that was not there.
+; All are removed on uninstall (the service with one approval).
 
 !include "FileFunc.nsh"
 
@@ -36,9 +45,30 @@
     nsExec::Exec '"powershell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\user-path.ps1" add "$INSTDIR"'
     Pop $0
   tl_path_done:
+
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  IfErrors tl_svc_fresh
+  nsExec::Exec '"sc.exe" query tunlion-overlay'
+  Pop $0
+  StrCmp $0 "0" tl_svc_install tl_svc_done
+  tl_svc_fresh:
+  IfSilent tl_svc_done
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON1 "Give tunlion the kernel overlay?$\r$\n$\r$\nEvery app on this PC then reaches your devices by name (ping, a browser, Remote Desktop). Windows asks once for an administrator's approval to install the tunlion overlay service, which runs from Program Files and holds no keys." /SD IDNO IDNO tl_svc_done
+  tl_svc_install:
+    nsExec::Exec '"$INSTDIR\tunlion.exe" overlay-service install'
+    Pop $0
+  tl_svc_done:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; The overlay service, with one approval, while tunlion.exe is still here.
+  nsExec::Exec '"sc.exe" query tunlion-overlay'
+  Pop $0
+  StrCmp $0 "0" 0 tl_svc_gone
+    nsExec::Exec '"$INSTDIR\tunlion.exe" overlay-service uninstall'
+    Pop $0
+  tl_svc_gone:
   ; Off the user PATH, while user-path.ps1 is still installed.
   nsExec::Exec '"powershell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\user-path.ps1" remove "$INSTDIR"'
   Pop $0
