@@ -840,6 +840,14 @@ private fun DeviceDetails(
         SecondaryButton("Check connection", enabled = !busy, icon = Icons.Outlined.NetworkCheck) { checking = true }
     }
     GlancePanel(device, facts, lastLink)
+    val servicesContext = androidx.compose.ui.platform.LocalContext.current
+    facts?.let { f ->
+        ServicesPanel(f.services) { url ->
+            try {
+                servicesContext.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+            } catch (_: android.content.ActivityNotFoundException) { }
+        }
+    }
     facts?.let { AddressesPanel(it) }
     if (checking) ReachSheet(core, device, onLink = { lastLink = it }, onDismiss = { checking = false })
     // The facts a person uses, folded by default (the window's "Details"

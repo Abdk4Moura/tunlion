@@ -480,7 +480,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             session.deviceFacts(name)?.let { f ->
                 CoreDeviceFacts(meshIpv4 = f.meshIpv4, meshIpv6 = f.meshIpv6, meshName = f.meshName, os = f.os,
                     lastSeen = f.lastSeen?.toLong(), deviceKeyShort = f.deviceKeyShort,
-                    deviceKeyFull = f.deviceKey)
+                    deviceKeyFull = f.deviceKey,
+                    services = f.services.map { s -> CoreService(s.name, s.said, s.port.toInt(), s.usable) })
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { null }

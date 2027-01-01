@@ -178,6 +178,20 @@ Write-Host $ping
 $pinged = (($ping -match [regex]::Escape($v4)) -or ($ping -match [regex]::Escape($v6))) -and ($ping -match '(?i)reply from')
 $null = Check 'ping-device-answers-over-the-overlay' $pinged $ping
 
+# A named service: a port shared under a name resolves system-wide, bare,
+# to this device (the NRPT rule and the adapter suffix carry it like a
+# device name).
+$share = As-User @('expose', '18080', 'winsvc', '--to', '127.0.0.1:18080', '--peer', 'mine') 120
+Write-Host $share.out
+$svcResolved = $null
+$deadline = (Get-Date).AddSeconds(90)
+do {
+  Clear-DnsClientCache
+  $svcResolved = Resolve-DnsName -Name 'winsvc' -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress }
+  if (-not $svcResolved) { Start-Sleep -Seconds 2 }
+} while (-not $svcResolved -and (Get-Date) -lt $deadline)
+$null = Check 'service-name-resolves-system-wide' (($svcResolved.IPAddress -contains $v4) -or ($svcResolved.IPAddress -contains $v6)) ($svcResolved | Select-Object Name, IPAddress)
+
 # ---- 4. stop: the service removes what it set
 $down = As-User @('down', '-y') 90
 $gone = $false

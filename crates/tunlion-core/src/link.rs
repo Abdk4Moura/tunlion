@@ -47,6 +47,50 @@ pub struct DeviceFacts {
     pub device_key: Option<String>,
     /// The key as the listing writes it: groups of four, the first eight characters.
     pub device_key_short: Option<String>,
+    /// The named services on the device, as the core lists them
+    /// (`services_view::rows`): open one as `http://<name>`.
+    pub services: Vec<DeviceService>,
+}
+
+/// One named service on a device, in the core's words.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceService {
+    /// The name to open it by: `http://<name>`, no port.
+    pub name: String,
+    /// Where it is and who may use it, in the words every client shows.
+    pub said: String,
+    pub port: u16,
+    /// This phone may use it.
+    pub usable: bool,
+}
+
+/// The named services on the device with key `key` (hex), read from the
+/// access store here. Empty with no store.
+fn services_of(dir: &std::path::Path, key: Option<&str>) -> Vec<DeviceService> {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let Some(key) = key else { return Vec::new() };
+    if !PersistentAccessStore::has_files(dir) {
+        return Vec::new();
+    }
+    let Ok(ps) = PersistentAccessStore::open_shared(dir) else { return Vec::new() };
+    let Some(me) = crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
+        .and_then(|k| k.public_key_bytes().ok())
+    else {
+        return Vec::new();
+    };
+    let now = filament_id::now_secs();
+    let name = crate::access_rules::namer(dir, &ps, &me, now);
+    let names: std::collections::BTreeMap<[u8; 32], String> = filament_peerloop::access_store::member_keys(ps.store(), Some(&me), ps.local_state(), now)
+        .into_iter()
+        .chain(std::iter::once(me))
+        .chain(filament_peerloop::access_store::parse_device_id(key))
+        .map(|k| (k, name(&k)))
+        .collect();
+    filament_peerloop::services_view::rows(ps.store(), ps.local_state(), &me, &names, now)
+        .into_iter()
+        .filter(|r| r.device_key.eq_ignore_ascii_case(key))
+        .map(|r| DeviceService { name: r.name, said: r.said, port: r.port, usable: r.usable })
+        .collect()
 }
 
 /// How long the engine has to answer a `Ping`: the bound `tunlion reach` puts
@@ -83,6 +127,7 @@ impl Core {
             os: None,
             last_seen: (last_seen > 0).then_some(last_seen),
             device_key_short: key.as_ref().map(|k| k.chars().take(8).collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")),
+            services: services_of(&self.dir, key.as_deref()),
             device_key: key,
         }))
     }
@@ -415,6 +460,7 @@ mod tests {
                 last_seen: Some(1_700_000_000),
                 device_key: Some(hex::encode([9u8; 32])),
                 device_key_short: Some("0909 0909".into()),
+                services: vec![],
             })
         );
         // A paired device that never announced an address and has no
@@ -429,6 +475,7 @@ mod tests {
                 last_seen: None,
                 device_key: None,
                 device_key_short: None,
+                services: vec![],
             })
         );
         assert_eq!(core.device_facts("ghost").unwrap(), None);
