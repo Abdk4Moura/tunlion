@@ -4349,6 +4349,10 @@ impl Conn {
         // A direct attempt in flight toward it ends here, with no WebRTC
         // fallback: the fallback could only build toward a sid that left.
         let _ = self.take_direct_pending(pid);
+        // So does a WebRTC build toward it, including one already built and
+        // not yet applied: retiring its intent makes apply discard the
+        // candidate instead of installing a link to a sid that left.
+        self.cancel_build(pid);
         // An attempt toward it is still standing: its retry ladder ends at the
         // next rung instead of rebuilding toward a sid that left.
         if self.links.contains_key(pid) {

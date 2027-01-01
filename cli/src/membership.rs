@@ -192,51 +192,100 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
 /// What `devices vouch a b` may do. Pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VouchDecision {
-    /// Both are your own certified devices: introduce them (a plain pairing
-    /// secret, nothing more; their certificates are what make them yours).
+    /// Both are your own enrolled devices and this device is paired with
+    /// each: introduce them (a plain pairing secret, nothing more; their
+    /// enrolment is what makes them yours).
     Introduce,
+    /// No device answers to that name here.
+    Unknown(String),
     /// One side is someone else's device, or only paired: its person must
     /// agree on that device, so the introduction is refused and the code
     /// pairing that does need their OK is named.
     NeedsConsent(String),
+    /// One side is your enrolled device, but this device reaches it other
+    /// than by a pairing ([`crate::device_names::reach_of`]): the new secret
+    /// is delivered over this device's pairing with each side, so there is
+    /// nothing to deliver it over.
+    NoPairing(String),
 }
 
-/// One side of a vouch as this device's store sees it: its name, and whether
-/// it is enrolled with owner proof in this device's mesh.
+/// One side of a vouch as this device's stores see it: the name it was
+/// given, whether a device answers to it, whether that device is enrolled
+/// with owner proof in this device's mesh, and whether this device reaches
+/// it by a pairing (the one reach decision).
 pub(crate) struct VouchSide {
     pub(crate) name: String,
+    pub(crate) known: bool,
     pub(crate) enrolled: bool,
+    pub(crate) paired: bool,
 }
 
 /// The rule. A vouch is one hop of trust the OTHER device never agreed to,
 /// so it is only made between devices enrolled with owner proof in this
 /// device's mesh; anything else goes through a code its person types, which
-/// can only create a pairing. Pure.
-pub(crate) fn vouch_decision(a: Option<&VouchSide>, b: Option<&VouchSide>) -> VouchDecision {
-    for f in [a, b].into_iter().flatten() {
+/// can only create a pairing. And it travels over this device's pairing with
+/// each side, so both must be reached by one. Pure.
+pub(crate) fn vouch_decision(a: &VouchSide, b: &VouchSide) -> VouchDecision {
+    for f in [a, b] {
+        if !f.known {
+            return VouchDecision::Unknown(f.name.clone());
+        }
+    }
+    for f in [a, b] {
         if !f.enrolled {
             return VouchDecision::NeedsConsent(f.name.clone());
+        }
+    }
+    for f in [a, b] {
+        if !f.paired {
+            return VouchDecision::NoPairing(f.name.clone());
         }
     }
     VouchDecision::Introduce
 }
 
-/// The vouch side for a known device name, or `None` when the name is not
-/// known here.
-fn vouch_side(name: &str) -> Option<VouchSide> {
-    let key = crate::device_names::cert_named(name).map(|c| c.device_pub)?;
+/// The vouch side for a device name, read through the one name step
+/// ([`crate::device_names::key_named`]) and the one reach decision
+/// ([`crate::device_names::reach_of`]).
+fn vouch_side(name: &str) -> VouchSide {
+    let key = crate::device_names::key_named(
+        &crate::device_names::known_devices(),
+        &crate::device_names::given_names_here(),
+        name,
+    );
+    let reach = crate::device_names::reach_of(name);
     let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let enrolled = crate::access_book::read_active(|ps| {
-        filament_peerloop::access_store::is_owner_enrolled(
-            ps.store(),
-            me.as_ref(),
-            ps.local_state(),
-            &key,
-            crate::capability::now_secs(),
-        )
-    })
-    .unwrap_or(false);
-    Some(VouchSide { name: name.to_string(), enrolled })
+    let enrolled = key.is_some_and(|key| {
+        crate::access_book::read_active(|ps| {
+            filament_peerloop::access_store::is_owner_enrolled(
+                ps.store(),
+                me.as_ref(),
+                ps.local_state(),
+                &key,
+                crate::capability::now_secs(),
+            )
+        })
+        .unwrap_or(false)
+    });
+    VouchSide {
+        name: name.to_string(),
+        known: key.is_some() || reach != crate::device_names::Reach::Unknown,
+        enrolled,
+        paired: reach == crate::device_names::Reach::Paired,
+    }
+}
+
+/// The refusal for [`VouchDecision::Unknown`]. Pure.
+pub(crate) fn vouch_unknown_msg(who: &str) -> String {
+    format!("'{who}' is not a known device (see: tunlion devices)")
+}
+
+/// The refusal for [`VouchDecision::NoPairing`]. Pure.
+pub(crate) fn vouch_no_pairing_msg(who: &str) -> String {
+    format!(
+        "{who} is your device, but this device holds no pairing with it, so nothing was introduced: a vouch delivers the new secret over this device's pairing with each side.\n  \
+         Your devices already connect to each other through the fleet mesh without one."
+    )
 }
 
 /// The refusal for [`VouchDecision::NeedsConsent`], with the steps. Pure.
@@ -262,12 +311,18 @@ pub(crate) fn vouch_introduce_msg(a: &str, b: &str) -> String {
 }
 
 pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -> Result<()> {
-    match vouch_decision(vouch_side(a).as_ref(), vouch_side(b).as_ref()) {
+    match vouch_decision(&vouch_side(a), &vouch_side(b)) {
+        VouchDecision::Unknown(who) => {
+            return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::UnknownDevice, vouch_unknown_msg(&who)));
+        }
         VouchDecision::NeedsConsent(who) => {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::Denied,
                 vouch_needs_consent_msg(&who, a, b),
             ));
+        }
+        VouchDecision::NoPairing(who) => {
+            return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Denied, vouch_no_pairing_msg(&who)));
         }
         VouchDecision::Introduce => {
             crate::render::line(&ui::paint(
@@ -276,10 +331,11 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
             ));
         }
     }
-    let find = |n: &str| crate::device_names::pairing_of(n);
-    let (a_name, a_sec) =
-        find(a).ok_or_else(|| anyhow!("'{a}' is not a known device (see: tunlion devices)"))?;
-    let (b_name, b_sec) = find(b).ok_or_else(|| anyhow!("'{b}' is not a known device"))?;
+    // Both sides are reached by a pairing (the decision above read it through
+    // reach_of, which reads pairing_of): these are the records it found.
+    let find = |n: &str| crate::device_names::pairing_of(n).ok_or_else(|| anyhow!("the pairing with '{n}' went away while the vouch began"));
+    let (a_name, a_sec) = find(a)?;
+    let (b_name, b_sec) = find(b)?;
 
     let my_uid = mk_uid("s");
     let transport_context = crate::transport_context::for_root(&crate::settings::config_dir())?;
@@ -558,10 +614,10 @@ pub(crate) async fn introduce_cmd(server: &str, a: &str, b: &str, relay: bool) -
 
 #[cfg(test)]
 mod depart_tests {
-    use super::{vouch_decision, vouch_introduce_msg, vouch_needs_consent_msg, VouchDecision};
+    use super::{vouch_decision, vouch_introduce_msg, vouch_needs_consent_msg, vouch_no_pairing_msg, VouchDecision};
 
     fn f(name: &str, enrolled: bool) -> super::VouchSide {
-        super::VouchSide { name: name.into(), enrolled }
+        super::VouchSide { name: name.into(), known: true, enrolled, paired: true }
     }
 
     /// Security: vouch cannot bring a third party into the owner's devices or
@@ -570,12 +626,20 @@ mod depart_tests {
     fn vouch_is_only_between_your_own_enrolled_devices() {
         let mine = f("laptop", true);
         let desk = f("desk", true);
-        assert_eq!(vouch_decision(Some(&mine), Some(&desk)), VouchDecision::Introduce);
+        assert_eq!(vouch_decision(&mine, &desk), VouchDecision::Introduce);
         let carol = f("carol", false);
-        assert_eq!(vouch_decision(Some(&mine), Some(&carol)), VouchDecision::NeedsConsent("carol".into()));
-        assert_eq!(vouch_decision(Some(&carol), Some(&mine)), VouchDecision::NeedsConsent("carol".into()));
-        // An unknown name decides nothing here (the lookup below says so).
-        assert_eq!(vouch_decision(None, Some(&mine)), VouchDecision::Introduce);
+        assert_eq!(vouch_decision(&mine, &carol), VouchDecision::NeedsConsent("carol".into()));
+        assert_eq!(vouch_decision(&carol, &mine), VouchDecision::NeedsConsent("carol".into()));
+        // An unknown name is refused before anything is said about it.
+        let ghost = super::VouchSide { name: "ghost".into(), known: false, enrolled: false, paired: false };
+        assert_eq!(vouch_decision(&ghost, &mine), VouchDecision::Unknown("ghost".into()));
+        // Two of your devices this device reaches other than by a pairing
+        // (the fleet, or a member's daemon link): refused before the
+        // introduction line, never after it.
+        let fleet = super::VouchSide { name: "studio".into(), known: true, enrolled: true, paired: false };
+        assert_eq!(vouch_decision(&mine, &fleet), VouchDecision::NoPairing("studio".into()));
+        assert_eq!(vouch_decision(&carol, &fleet), VouchDecision::NeedsConsent("carol".into()), "consent is asked first");
+        assert!(vouch_no_pairing_msg("studio").contains("holds no pairing with it"));
         let msg = vouch_introduce_msg("laptop", "desk");
         assert!(msg.contains("already connect through the fleet mesh"), "{msg}");
         assert!(msg.contains("certificates stay what makes them yours"), "{msg}");

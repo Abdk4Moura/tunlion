@@ -5324,6 +5324,49 @@ async fn an_up_incumbent_survives_a_released_candidate() {
     assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
 }
 
+/// A candidate built toward a sid that then left is never installed: the
+/// departure retires the build's intent, and the candidate that completes
+/// afterwards (held, as in cli/tests/loop-stall-hold-gates.sh) is discarded at
+/// apply.
+#[tokio::test]
+async fn a_candidate_built_before_its_sid_left_is_not_installed() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-left-while-built";
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "peer" }));
+    conn.builds.builds.insert(pid.to_string(), build_state(42));
+    conn.builds.current_intent.insert(pid.to_string(), 42);
+    let peer = net::Peer::connect(
+        pid.to_string(),
+        conn.my_uid.clone(),
+        true,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        conn.tx.clone(),
+        42,
+    )
+    .await
+    .expect("build a local candidate");
+    assert!(conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" })));
+    let source = peer.source();
+    conn.apply_built_peer(BuiltPeer {
+        peer_id: pid.to_string(),
+        generation: 42,
+        source,
+        peer,
+        info: json!({ "id": pid, "name": "peer" }),
+        name: "peer".to_string(),
+        uid: None,
+        carried_secret: None,
+        active_on_apply: false,
+        replace: Replace::NeverLive,
+        caller: std::panic::Location::caller(),
+        prior_generation: None,
+    });
+    assert!(!conn.links.contains_key(pid), "a link was installed to a sid that left");
+    assert!(conn.builds.builds.is_empty(), "the departed sid's build held its slot");
+}
+
 /// Cancelling a build releases the slot and the captured binding without
 /// touching a serving link.
 #[tokio::test]
