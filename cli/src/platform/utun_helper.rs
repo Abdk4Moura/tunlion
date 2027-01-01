@@ -117,12 +117,24 @@ fn protocol_note(installed: Option<u32>) -> Option<String> {
     }
 }
 
-/// When the installed helper speaks another protocol: what to tell the person.
+/// What to tell the person about an installed helper's plist: its protocol
+/// ([`protocol_note`]), else a refresh when it was installed without exit
+/// nodes allowed (a hand-run install, or a protocol 5 build before the
+/// opt-in), which `up --install` then reinstalls with them. Pure.
+fn plist_note(plist_text: Option<&str>) -> Option<String> {
+    protocol_note(plist_text.and_then(protocol_in)).or_else(|| {
+        (!plist_text.is_some_and(|t| t.contains("<string>--allow-exit</string>"))).then(|| {
+            "the network helper was installed without exit nodes allowed; refresh it: tunlion up --install".to_string()
+        })
+    })
+}
+
+/// When the installed helper needs a refresh: what to tell the person.
 pub(crate) fn stale_note() -> Option<String> {
     if !installed() {
         return None;
     }
-    protocol_note(std::fs::read_to_string(PLIST).ok().as_deref().and_then(protocol_in))
+    plist_note(std::fs::read_to_string(PLIST).ok().as_deref())
 }
 
 /// The LaunchDaemon. Pure, so the exact text is tested.
@@ -156,8 +168,9 @@ pub(crate) fn plist(owner: u32, protocol: u32, allow: &[Prefix], exits: bool) ->
 }
 
 /// The command a person (or CI) runs to install it by hand.
+/// With exit nodes allowed, as `up --install` installs it ([`plan`] says so).
 fn install_command(exe: &Path, owner: u32) -> String {
-    format!("sudo {} utun-helper install --owner-uid {owner}", exe.display())
+    format!("sudo {} utun-helper install --owner-uid {owner} --allow-exit", exe.display())
 }
 
 /// Exactly what installing does, for the prompt and for non-interactive runs.
@@ -179,7 +192,7 @@ fn plan(exe: &Path, owner: u32) -> Vec<String> {
              --allow-route <prefix> at install. It is installed with exit nodes allowed \
              (--allow-exit): while this Mac uses an exit node its owner granted, the helper \
              sends all internet traffic into the utun (0.0.0.0/1 and 128.0.0.0/1, and the \
-             IPv6 halves when the exit serves IPv6) and keeps the addresses tunlion itself \
+             IPv6 halves when the exit serves IPv6) and keeps the addresses the daemon itself \
              needs on your gateway, until the session ends. It holds no keys. `tunlion uninstall` removes it."
         ),
         "The kernel overlay is machine-wide, as on Linux: other local users' apps reach the mesh \
@@ -422,6 +435,19 @@ mod tests {
         assert!(options(&["--owner-uid", "501", "--build", "0.9.4+abc"]).is_err());
     }
 
+    /// A current-protocol helper installed without `--allow-exit` is stale,
+    /// so `up --install` reinstalls it rather than saying it is installed
+    /// while the helper refuses every exit with "refresh it".
+    #[test]
+    fn a_helper_without_exit_nodes_asks_for_a_refresh() {
+        assert_eq!(plist_note(Some(&plist(501, PROTOCOL, &[], true))), None);
+        let without = plist_note(Some(&plist(501, PROTOCOL, &[], false))).expect("stale without exits");
+        assert!(without.contains("without exit nodes") && without.contains("tunlion up --install"), "{without}");
+        let older = plist_note(Some(&plist(501, PROTOCOL - 1, &[], false))).unwrap();
+        assert!(older.contains(&format!("protocol {}", PROTOCOL - 1)), "the protocol note comes first: {older}");
+        assert!(plist_note(None).is_some(), "an unreadable plist asks for a refresh");
+    }
+
     #[test]
     fn the_plist_runs_the_root_copy_for_one_uid() {
         let allow = [p("203.0.113.0/24")];
@@ -475,6 +501,11 @@ mod tests {
         for needle in [BINARY, PLIST, SOCKET, "codesign --sign -", "launchctl bootstrap system", "uid 501 only", "--allow-exit", "all internet traffic"] {
             assert!(plan.contains(needle), "{needle} missing from:\n{plan}");
         }
-        assert!(plan.contains("sudo /opt/tunlion utun-helper install --owner-uid 501"), "{plan}");
+        assert!(plan.contains("sudo /opt/tunlion utun-helper install --owner-uid 501 --allow-exit"), "{plan}");
+        // The printed command installs what `up --install` does: its options
+        // parse to exit nodes allowed.
+        let cmd = install_command(Path::new("/opt/tunlion"), 501);
+        let words: Vec<&str> = cmd.split(' ').skip(4).collect();
+        assert!(options(&words).unwrap().exits, "{cmd}");
     }
 }
