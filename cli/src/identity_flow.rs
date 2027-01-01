@@ -86,7 +86,7 @@ pub(crate) fn link_died_error(peer: &crate::device_names::DeviceAddr, detail: &s
 /// and every other look leave a fresh directory empty.
 pub(crate) fn local_device_cert() -> Option<identity::DeviceCert> {
     let key = crate::overlay::existing_pubkey_bytes()?;
-    crate::devices_store::store().local_device_cert(Some(&key), &crate::display_name_of(Some(&key)))
+    crate::devices_store::store().local_device_cert(Some(&key), &crate::display_name())
 }
 
 /// Restores the pre-U1 precondition for scripts that want to fail fast: with

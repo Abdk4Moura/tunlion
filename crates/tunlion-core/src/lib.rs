@@ -1322,13 +1322,18 @@ impl Core {
         Ok((event_rx, generation))
     }
 
-    /// This device's name from the one maker: the configured name, else a name
-    /// derived from the device's key (the core has no host name to ask), never a
-    /// bare constant two devices would share.
+    /// This device's name, from its one owner (`device_name::this_device`):
+    /// the name the owner signed for it, else the proposed one, else a name
+    /// derived from the device's key (the core has no host name to ask), never
+    /// a bare constant two devices would share.
     pub(crate) fn own_device_name(dir: &std::path::Path) -> String {
-        let configured = CoreSettings::load(dir).ok().and_then(|s| s.get("name"));
-        let key = filament_peerloop::recv::store::OverlayKey::in_dir(dir).existing_public_key_bytes();
-        filament_peerloop::device_name::own_name(configured.as_deref(), "", key.as_ref())
+        Core::this_device(dir).name("")
+    }
+
+    /// What this device's name is made of: the signed name and the proposal
+    /// in this config directory's `config` file.
+    pub(crate) fn this_device(dir: &std::path::Path) -> filament_peerloop::device_name::ThisDevice {
+        filament_peerloop::device_name::this_device(dir, DeviceStore::open(dir).device_name())
     }
 
     /// The explicit-root host/identity/store/transport composition for one

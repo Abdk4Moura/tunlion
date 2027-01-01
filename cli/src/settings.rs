@@ -621,10 +621,9 @@ pub(crate) fn effective_default(s: &Setting) -> String {
 pub fn resolve(s: &Setting, peer: Option<&str>) -> (String, Origin) {
     // This device's name is the one maker's (`display_name`): once the owner
     // signed one, that is the name, whatever is stored here.
-    // A store that does not answer leaves the stored name, which is the last
-    // signed name this device read (`signed_name_read` keeps it in step).
+    // Asked of the one owner: the signed name, else the proposal below.
     if s.key == "name" {
-        if let crate::SignedName::Named(signed) = crate::own_signed_name() {
+        if let filament_peerloop::device_name::SignedName::Named(signed) = crate::own_signed_name() {
             return (signed, Origin::Signed);
         }
     }
@@ -1336,12 +1335,12 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
     let s = lookup(key)?;
     if s.key == "name" {
         match crate::own_signed_name() {
-            crate::SignedName::Named(n) => bail!(
+            filament_peerloop::device_name::SignedName::Named(n) => bail!(
                 "this device's name is {n}, the name the owner signed for it, so there is nothing to reset; rename it with `tunlion set name <new-name>`"
             ),
-            // The stored name may be the last signed one: never drop it unseen.
-            crate::SignedName::NoAnswer => bail!("{NAME_UNKNOWN_NOW}"),
-            crate::SignedName::Unnamed => {}
+            // The setting is only the proposal: clearing it is the same
+            // whether or not the store answered.
+            filament_peerloop::device_name::SignedName::NoAnswer | filament_peerloop::device_name::SignedName::Unnamed => {}
         }
     }
     if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
@@ -1393,9 +1392,9 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
 /// no signed name yet, the setting is the name setup and join will propose.
 pub(crate) async fn set_own_name(new: &str, json_out: bool, yes: bool) -> Option<Result<()>> {
     match crate::own_signed_name() {
-        crate::SignedName::Unnamed => None,
-        crate::SignedName::NoAnswer => Some(Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Other, NAME_UNKNOWN_NOW))),
-        crate::SignedName::Named(_) => Some(crate::freeze_cmd::rename_self(new.to_string(), json_out, yes).await),
+        filament_peerloop::device_name::SignedName::Unnamed => None,
+        filament_peerloop::device_name::SignedName::NoAnswer => Some(Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Other, NAME_UNKNOWN_NOW))),
+        filament_peerloop::device_name::SignedName::Named(_) => Some(crate::freeze_cmd::rename_self(new.to_string(), json_out, yes).await),
     }
 }
 
@@ -1619,14 +1618,9 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
             bail!("refusing to reset without --yes (non-interactive)");
         }
     }
-    // This device's name, once the owner signed one (or while the store
-    // cannot say whether it did), is not a default to reset: the stored name
-    // is the last signed one, kept.
-    let keep_name = crate::own_signed_name() != crate::SignedName::Unnamed;
+    // The `name` setting is only a proposal: a signed name is not a
+    // setting and no reset touches it.
     for s in registry() {
-        if keep_name && s.key == "name" {
-            continue;
-        }
         global_remove(s.store)?;
     }
     let _ = std::fs::remove_file(peer_path());

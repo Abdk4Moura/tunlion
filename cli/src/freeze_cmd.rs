@@ -202,8 +202,9 @@ pub(crate) async fn rename_self(new_name: String, json_out: bool, yes: bool) -> 
 /// phone then Touch ID, as `freeze` and `remove` do; where neither is here
 /// (an owner key held only in a file) it queues for `pending confirm`, which
 /// signs at the terminal ([`owner_sign::unlock_or_queue`]). `--yes` queues,
-/// as [`owner_sign::mode`] says for every owner action. A signed rename of
-/// this device is also this device's `name` setting, so the two never part.
+/// as [`owner_sign::mode`] says for every owner action. The signed rename is
+/// this device's name from then on (`device_name::this_device`); no setting
+/// copies it.
 async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     if let Some(why) = not_the_owner_says(&config_dir) {
@@ -248,10 +249,6 @@ async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs
             Err(owner_sign::queued_exit())
         }
         Outcome::Signed(signed) => {
-            if dev == me {
-                crate::config_set("name", &to)?;
-                crate::config_set(crate::SIGNED_NAME_MARK, &to)?;
-            }
             if json_out {
                 ui::json_out(&json!({ "ok": true, "action": "rename", "device": device_id(&dev), "name": to, "hash": hash_id(&signed.hash()) }));
             } else {

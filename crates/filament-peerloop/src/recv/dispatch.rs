@@ -1046,22 +1046,19 @@ async fn recv_run(
                                 ));
                             }
                             // This machine answers to its own name too, from
-                            // the one maker (device_name::my_name): the name
-                            // the owner signed for it, else its own name. Read
-                            // once here, at start, before the loop runs.
+                            // its one owner (device_name::this_device): the
+                            // name the owner signed for it, else its own
+                            // name. Read once here, at start, before the loop
+                            // runs.
                             if let Some((v6, v4_addr)) = m.identity_addrs() {
                                 let key = host.device_pubkey_bytes();
-                                let signed = key.and_then(|k| {
-                                    let ps = crate::access_store::PersistentAccessStore::open_shared(&host.config_dir()).ok()?;
-                                    crate::access_store::owner_given_names(ps.store(), Some(&k), ps.local_state(), host.now_secs())
-                                        .remove(&k)
-                                });
-                                let my_name = sanitize_host(&crate::device_name::my_name(
-                                    signed.as_deref(),
-                                    ports.env.config_name.as_deref(),
-                                    &host.hostname(),
-                                    key.as_ref(),
-                                ));
+                                let me = crate::device_name::this_device_at(
+                                    &host.config_dir(),
+                                    ports.env.config_name.clone(),
+                                    key,
+                                    host.now_secs(),
+                                );
+                                let my_name = sanitize_host(&me.name(&host.hostname()));
                                 // A name the mesh cannot serve takes the key suffix.
                                 let my_name = match key {
                                     Some(k) => crate::access_store::servable_name(&my_name, &k),

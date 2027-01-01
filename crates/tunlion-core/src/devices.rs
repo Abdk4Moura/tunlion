@@ -336,18 +336,6 @@ impl Core {
     }
 }
 
-/// The name the owner signed for this device, when there is one.
-pub(crate) fn signed_name_of_self(dir: &std::path::Path) -> Option<String> {
-    use filament_peerloop::access_store::{owner_given_names, PersistentAccessStore};
-    if !PersistentAccessStore::has_files(dir) {
-        return None;
-    }
-    let ps = PersistentAccessStore::open_shared(dir).ok()?;
-    let me = crate::host::existing_device_key(filament_peerloop::recv::store::OverlayKey::in_dir(dir).path())
-        .and_then(|k| k.public_key_bytes().ok())?;
-    owner_given_names(ps.store(), Some(&me), ps.local_state(), filament_id::now_secs()).get(&me).cloned()
-}
-
 /// Devices of one kind: how many, and how many are live now. `online` is None
 /// when presence is unknown (no engine answered): unknown, never zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
@@ -1244,8 +1232,12 @@ mod tests {
         assert!(list.iter().all(|d| d.device_key.is_some()));
         let policy = core.device_policy("dovm").unwrap();
         assert_eq!(policy.device_key.as_deref(), Some(hex::encode(dovm).as_str()));
-        // The device goes by the name its owner signed, not a local one.
+        // The device goes by the name its owner signed, not a local one, in
+        // every answer the core gives: the listing's, and the name it sends,
+        // joins and redeems under (`own_device_name`), even over a proposal.
+        DeviceStore::open(dir.path()).set_device_name("my-phone").unwrap();
         assert_eq!(core.device_name().as_deref(), Some("pixel"));
+        assert_eq!(Core::own_device_name(dir.path()), "pixel", "the core named itself apart from the signed name");
         // One count, from the same list: no engine runs, so presence is unknown, not zero.
         let counts = core.device_counts().unwrap();
         assert_eq!((counts.total, counts.online), (2, None));
