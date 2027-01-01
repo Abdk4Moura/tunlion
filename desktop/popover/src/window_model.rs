@@ -1009,25 +1009,41 @@ pub fn reach_rtt(v: Option<&Value>) -> Option<u64> {
     v["data"]["rtt_ms"].as_u64().or_else(|| v["data"]["connect_ms"].as_u64())
 }
 
-/// A device's facts, folded under Details: how it joined, its groups, its
-/// address, its version. No raw keys (design section 2).
-pub fn facts(d: &Device, groups: &str, now: u64) -> Vec<(String, String)> {
+/// A device's facts, folded under Details: the one decision of which rows
+/// appear. Only facts that are known and apply to this device: how it
+/// joined, its groups, and a state other than active. A tier this window
+/// does not know leaves the Joined row out rather than guessing or saying
+/// "unknown"; nothing is listed as unsupported. No raw keys (design section
+/// 2); the addresses are on the page, copyable. Pure.
+pub fn facts(d: &Device, groups: &str) -> Vec<(String, String)> {
     let mut f = vec![];
     let joined = match d.tier.as_str() {
-        "FLEET" | "MESH" => "Your device",
-        "EPHEMERAL" => "Your device, for a while (ends when it leaves)",
-        "KEY" => "Your device, through a join key",
-        "NEEDS REVIEW" => "Paired, not yet one of your devices",
-        _ => "Connected with a code",
+        "FLEET" | "MESH" => Some("Your device"),
+        "EPHEMERAL" => Some("Your device, for a while (ends when it leaves)"),
+        "KEY" => Some("Your device, through a join key"),
+        "NEEDS REVIEW" => Some("Paired, not yet one of your devices"),
+        "PAIRED" | "EXTERNAL" => Some("Connected with a code"),
+        _ => None,
     };
-    f.push(("Joined".into(), joined.into()));
+    if let Some(j) = joined {
+        f.push(("Joined".into(), j.into()));
+    }
     if !groups.is_empty() {
         f.push(("Groups".into(), groups.into()));
     }
-    if d.state != "active" && !d.state.is_empty() {
-        f.push(("State".into(), d.state.clone()));
+    // The CLI's standing words (`device_access_json`), said as a person reads them.
+    let state = match d.state.as_str() {
+        "" | "active" => None,
+        "revoked" => Some("Cut off"),
+        "expired" => Some("Its access ended"),
+        "lapsed" => Some("Its access lapsed"),
+        "frozen" => Some("Frozen"),
+        "removed" => Some("Removed from your mesh"),
+        _ => None,
+    };
+    if let Some(s) = state {
+        f.push(("State".into(), s.into()));
     }
-    let _ = now;
     f
 }
 
@@ -2535,11 +2551,36 @@ mod tests {
     #[test]
     fn facts_carry_no_raw_keys_and_say_how_it_joined() {
         let d = devs();
-        let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), "home", 10_000);
+        let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), "home");
         assert_eq!(f[0], ("Joined".to_string(), "Your device".to_string()));
         assert!(f.iter().all(|(l, _)| l != "Address"), "addresses are on the page, copyable");
         assert_eq!(addresses(d.iter().find(|x| x.name == "studio").unwrap()), [("Name on your mesh".to_string(), "studio.lion".to_string()), ("Address".to_string(), "fd00::1".to_string())]);
         assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
+    }
+
+    #[test]
+    fn details_list_only_known_facts() {
+        // Every tier and state the CLI sends, plus ones this window does not know.
+        let tiers = ["FLEET", "MESH", "EPHEMERAL", "KEY", "NEEDS REVIEW", "PAIRED", "EXTERNAL", "", "SOMETHING NEW"];
+        let states = ["active", "", "revoked", "expired", "lapsed", "frozen", "removed", "unknown", "n/a"];
+        let banned = ["unknown", "unsupported", "n/a", "not available", "unavailable", "none"];
+        for tier in tiers {
+            for state in states {
+                for groups in ["", "ci"] {
+                    let d = devices(&json!({"data": {"devices": [{"name": "x", "tier": tier, "state": state}]}})).remove(0);
+                    for (label, value) in facts(&d, groups) {
+                        let text = format!("{label} {value}").to_lowercase();
+                        assert!(!value.trim().is_empty(), "{tier}/{state}: empty {label}");
+                        for b in banned {
+                            assert!(!text.contains(b), "{tier}/{state}: '{label}: {value}' says '{b}'");
+                        }
+                    }
+                }
+            }
+        }
+        let by = |tier: &str, state: &str| facts(&devices(&json!({"data": {"devices": [{"name": "x", "tier": tier, "state": state}]}})).remove(0), "");
+        assert!(by("SOMETHING NEW", "active").is_empty(), "an unknown tier is left out, not guessed");
+        assert_eq!(by("PAIRED", "revoked"), [("Joined".to_string(), "Connected with a code".to_string()), ("State".to_string(), "Cut off".to_string())]);
     }
 
     #[test]
@@ -2840,7 +2881,7 @@ mod tests {
             plain_of("a device name", &d.shown());
             plain_of("a status line", &status_line(d, now));
             plain_of("a short status", &short_status(d, now));
-            for (k, v) in facts(d, "ci", now).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
+            for (k, v) in facts(d, "ci").iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
                 if !["Address", "Mesh", "Name on your mesh"].contains(&k.as_str()) {
                     plain_of(&format!("the fact {k}"), v);
                 }

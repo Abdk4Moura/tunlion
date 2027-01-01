@@ -46,7 +46,6 @@ class DevicePolicyFfiTest {
         assertEquals(CoreAccessState.BLOCKED, mapAccessState(AccessState.BLOCKED))
         assertEquals(CoreAccessState.UNSUPPORTED, mapAccessState(AccessState.UNSUPPORTED))
         assertEquals(CoreAccessState.UNKNOWN, mapAccessState(AccessState.UNKNOWN))
-        assertEquals("Pending", accessStateChip(mapAccessState(AccessState.PENDING)))
     }
 
     @Test fun theMergedCoreReportsTheInvitationSurfaceItCarries() {

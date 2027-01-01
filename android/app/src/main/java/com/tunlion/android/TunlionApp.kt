@@ -842,9 +842,13 @@ private fun DeviceDetails(
     GlancePanel(device, facts, lastLink)
     facts?.let { AddressesPanel(it) }
     if (checking) ReachSheet(core, device, onLink = { lastLink = it }, onDismiss = { checking = false })
-    // Everything technical sits behind Details, folded by default (the window's "Details" row).
+    // The facts a person uses, folded by default (the window's "Details" row):
+    // deviceDetailRows decides which appear; nothing unknown or unsupported is listed.
+    val policy = (policyResult as? CoreDevicePolicyResult.Loaded)?.policy
+    val detailRows = deviceDetailRows(device, policy)
+    val revocable = revocableActions(policy)
     var detailsOpen by rememberSaveable(device.name) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().panel()) {
+    if (detailRows.isNotEmpty() || revocable.isNotEmpty()) Column(Modifier.fillMaxWidth().panel()) {
     Row(Modifier.fillMaxWidth().clickable { detailsOpen = !detailsOpen }.padding(horizontal = 16.dp, vertical = 14.dp)
         .semantics { stateDescription = if (detailsOpen) "shown" else "hidden" },
         verticalAlignment = Alignment.CenterVertically) {
@@ -855,55 +859,16 @@ private fun DeviceDetails(
     AnimatedVisibility(detailsOpen, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
         exit = shrinkVertically() + fadeOut()) {
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-    SecondaryText(linkText(device.link).replaceFirstChar { it.titlecase() })
-    DetailRow("Relationship", relationshipLabel(device.relationship))
-    device.expiry?.let { DetailRow("Expiry recorded by core", it) }
-    if (device.revoked) SecondaryText("Revoked on this receiver. This does not acknowledge remote removal or termination of every active session.")
-    Eyebrow("Access facts")
-    SecondaryText(device.plainLine)
-    SecondaryText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.")
-    when (val result = policyResult) {
-        null -> SecondaryText("Reading this device's local policy from the shared core…")
-        is CoreDevicePolicyResult.Failed -> {
-            Eyebrow("The core could not read the policy")
-            Text(result.failure.message, color = tl.bad)
+    detailRows.forEach { (label, value) -> DetailRow(label, value) }
+    // No device key here: a key is never shown in full to a person. The
+    // short labelled form (and copy-full) lives in Addresses and keys.
+    if (revocable.isNotEmpty()) Eyebrow("Revoke")
+    revocable.forEach { kind ->
+        Row(Modifier.fillMaxWidth().testTag("revoke-$kind").padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(actionShortLabel(kind), fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            SecondaryButton("Revoke", enabled = !busy, modifier = Modifier.wrapContentWidth()) { pendingRevoke = kind }
         }
-        is CoreDevicePolicyResult.Loaded -> {
-            val policy = result.policy
-            DetailRow("Admitted", enrollmentSummary(policy.enrollment))
-            if (policy.enrollment.ceiling.isNotEmpty())
-                SecondaryText("The admission ceiling bounds every action below. It is not a claim that the device is reachable now.")
-            DetailRow("Local policy delivery", deliverySummary(policy.delivery))
-            // No device key here: a key is never shown in full to a person. The
-            // short labelled form (and copy-full) lives in Addresses and keys.
-            policy.expires?.let { DetailRow("Core policy expiry", instantText(it)) }
-            val actions = policy.actions
-            actionGroup("Effective", actions.filter { it.state == CoreAccessState.AVAILABLE }, emptyNote = EFFECTIVE_GROUP_NOTE)
-            actionGroup("Pending", actions.filter { it.state == CoreAccessState.PENDING }, groupNote = PENDING_GROUP_NOTE)
-            actionGroup("Blocked", actions.filter { it.state == CoreAccessState.BLOCKED })
-            actionGroup("Unknown", actions.filter { it.state == CoreAccessState.UNKNOWN })
-            actionGroup("Unavailable", actions.filter { it.state == CoreAccessState.UNSUPPORTED })
-            SecondaryText("Only actions reported by the shared core appear here, with the stored fact each one comes from. Pending is a local record, not confirmed access.")
-            Eyebrow("Revoke a capability")
-            SecondaryText("Revoking one capability records a single deny on this phone. If the access comes from the invitation ceiling, the core refuses and this screen says so instead of reporting success.")
-            val revocable = actions.filter { it.source != CorePolicySource.PROFILE }
-            if (revocable.isEmpty()) SecondaryText("This build's profile serves none of these actions, so there is no capability to revoke here.")
-            revocable.forEach { action ->
-                Row(Modifier.fillMaxWidth().testTag("revoke-${action.kind}").padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        // The compact name: the access rows above carry the full action sentence.
-                        Text(actionShortLabel(action.kind), fontWeight = FontWeight.Medium)
-                        SecondaryText(accessStateChip(action.state) + " · " + policySourceLabel(action.source).lowercase())
-                    }
-                    SecondaryButton("Revoke", enabled = !busy, modifier = Modifier.wrapContentWidth()) { pendingRevoke = action.kind }
-                }
-            }
-        }
-    }
-    if (ownerActions == null) {
-        SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
-        SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
     }
     }
     }
@@ -975,47 +940,6 @@ private fun RemovalConfirmDialog(mode: CoreRemovalMode, name: String, busy: Bool
             else "This phone keeps the record and marks the device revoked. The device is refused when it next checks in. An active session is not ended by this call.",
         confirmLabel = if (forget) "Forget" else "Cut off", destructive = true, busy = busy,
         onConfirm = onConfirm, onDismiss = onDismiss)
-}
-
-@Composable
-private fun actionGroup(title: String, actions: List<CoreActionPolicy>, emptyNote: String? = null, groupNote: String? = null) {
-    if (actions.isEmpty()) { emptyNote?.let { SecondaryText(it) }; return }
-    Eyebrow(title)
-    actions.forEach { ActionPolicyRow(it) }
-    // A group explanation belongs under the rows it explains. The empty-state
-    // line above is a different thing and only appears when nothing is listed.
-    groupNote?.let { SecondaryText(it) }
-}
-
-@Composable
-private fun ActionPolicyRow(action: CoreActionPolicy) {
-    Column(Modifier.fillMaxWidth().testTag("policy-${action.kind}").padding(vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(actionLabel(action.kind), style = TlType.body.copy(fontWeight = FontWeight.Medium), color = LocalTl.current.ink, modifier = Modifier.weight(1f))
-            StateChip(action.state)
-        }
-        SecondaryText(policySourceLabel(action.source))
-        // The core's reason is the authority. Shown verbatim, never re-worded.
-        Text(action.reason, style = TlType.small, color = LocalTl.current.sub)
-    }
-}
-
-/** A state word in the doctor's manner: lowercase-looking, coloured by meaning, no fill (C2). */
-@Composable
-private fun StateChip(state: CoreAccessState) {
-    val tl = LocalTl.current
-    val tone = when (state) {
-        CoreAccessState.AVAILABLE -> tl.ok
-        CoreAccessState.PENDING -> tl.warnText
-        CoreAccessState.BLOCKED -> tl.bad
-        else -> tl.sub
-    }
-    Text(accessStateChip(state), color = tone, style = TlType.small.copy(fontWeight = FontWeight.SemiBold),
-        modifier = Modifier.border(1.dp, tone.copy(alpha = 0.45f), Radii.badge)
-            .padding(horizontal = 6.dp, vertical = 1.dp)
-            .semantics { contentDescription = "Access ${accessStateChip(state)}" })
 }
 
 @Composable

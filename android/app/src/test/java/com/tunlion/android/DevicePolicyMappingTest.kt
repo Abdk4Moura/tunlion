@@ -11,18 +11,6 @@ import uniffi.tunlion_core.AccessState
  */
 class DevicePolicyMappingTest {
 
-    @Test fun pendingIsItsOwnStateAndIsNeverEffective() {
-        assertEquals("Pending", accessStateChip(CoreAccessState.PENDING))
-        assertEquals("pending", accessStateLabel(CoreAccessState.PENDING))
-        assertNotEquals("Available", accessStateChip(CoreAccessState.PENDING))
-        // Every state has its own chip word: a pending row cannot borrow
-        // "Available" by falling through a default branch.
-        assertEquals(
-            CoreAccessState.values().size,
-            CoreAccessState.values().map { accessStateChip(it) }.toSet().size,
-        )
-    }
-
     @Test fun everyNativeAccessStateMapsOneToOne() {
         assertEquals(CoreAccessState.AVAILABLE, mapAccessState(AccessState.AVAILABLE))
         assertEquals(CoreAccessState.PENDING, mapAccessState(AccessState.PENDING))
@@ -33,56 +21,89 @@ class DevicePolicyMappingTest {
             AccessState.values().map { mapAccessState(it) }.toSet().size)
     }
 
-    @Test fun actionRowsKeepOrderSourceAndTheCoreReasonVerbatim() {
-        val policy = CoreDevicePolicy(
-            name = "guest",
-            deviceKey = "ab".repeat(32),
-            relationship = CoreRelationship.PAIRED,
-            expires = 1_900_000_000L,
-            revoked = true,
-            enrollment = CoreEnrollment(CoreEnrollmentKind.DELEGATED, listOf("shell", "transfer"), null),
-            delivery = CoreDelivery(CoreDeliveryKind.PENDING, null),
-            actions = listOf(
-                CoreActionPolicy(CoreActionKind.SEND, CoreAccessState.UNKNOWN, CorePolicySource.LINK_FACTS,
-                    "Remote receiver authorization and reachability are not observed"),
-                CoreActionPolicy(CoreActionKind.RECEIVE_INBOX, CoreAccessState.BLOCKED, CorePolicySource.ENROLLMENT_CEILING,
-                    "The enrollment ceiling for this device does not include transfer"),
-                CoreActionPolicy(CoreActionKind.TERMINAL, CoreAccessState.PENDING, CorePolicySource.GRANT_STORE,
-                    "Granted on this phone; the peer has not acknowledged delivery"),
-                CoreActionPolicy(CoreActionKind.FOLDER, CoreAccessState.UNSUPPORTED, CorePolicySource.PROFILE,
-                    "This core profile does not serve folder mounts"),
-            ),
-        )
-        assertEquals(
-            "Send: unknown · Receive inbox: blocked · Terminal: pending · Folders: unsupported",
-            actionPolicySummary(policy.actions),
-        )
-        // The stable order the core documents: Send, ReceiveInbox, Terminal, Folder.
-        assertEquals(
-            listOf(CoreActionKind.SEND, CoreActionKind.RECEIVE_INBOX, CoreActionKind.TERMINAL, CoreActionKind.FOLDER),
-            policy.actions.map { it.kind },
-        )
-        assertEquals("Needs authenticated link facts", policySourceLabel(policy.actions[0].source))
-        assertEquals("From the invitation ceiling", policySourceLabel(policy.actions[1].source))
-        assertEquals("From a capability recorded on this phone", policySourceLabel(policy.actions[2].source))
-        assertEquals("From this core profile", policySourceLabel(policy.actions[3].source))
-        // Reasons are the core's own sentences, unchanged.
-        assertEquals("Granted on this phone; the peer has not acknowledged delivery", policy.actions[2].reason)
-        assertEquals("This core profile does not serve folder mounts", policy.actions[3].reason)
-        assertEquals("Admitted by an invitation · ceiling: shell, transfer", enrollmentSummary(policy.enrollment))
-        assertEquals("Waiting for delivery to the device", deliverySummary(policy.delivery))
-        assertEquals("Paired device", relationshipLabel(policy.relationship))
-        assertTrue(policy.revoked)
-        assertEquals(1_900_000_000L, policy.expires)
-        assertEquals("2030-03-17T17:46:40Z", instantText(policy.expires!!))
+    private val at = { t: Long -> "t$t" }
+
+    private fun policy(
+        actions: List<CoreActionPolicy>,
+        enrollment: CoreEnrollment = CoreEnrollment(CoreEnrollmentKind.PAIRED, emptyList(), null),
+        delivery: CoreDelivery = CoreDelivery(CoreDeliveryKind.NOT_TRACKED, null),
+        relationship: CoreRelationship = CoreRelationship.PAIRED,
+        expires: Long? = null,
+        revoked: Boolean = false,
+    ) = CoreDevicePolicy("guest", "ab".repeat(32), relationship, expires, revoked, enrollment, delivery, actions)
+
+    private fun device(relationship: CoreRelationship = CoreRelationship.PAIRED, actions: List<CoreAction> = emptyList(),
+        revoked: Boolean = false, expiry: String? = null) =
+        CoreDevice("id", "guest", null, null, "", false, false, relationship = relationship,
+            actions = actions, revoked = revoked, expiry = expiry)
+
+    /** Every shape the core can hand over, including the ones that carry nothing known. */
+    private fun everyShape(): List<Pair<CoreDevice, CoreDevicePolicy?>> {
+        val out = mutableListOf<Pair<CoreDevice, CoreDevicePolicy?>>()
+        for (rel in CoreRelationship.values()) for (state in CoreAccessState.values()) {
+            val acts = CoreActionKind.values().map { CoreAction(it, state, "core reason") }
+            out += device(rel, acts) to null
+            out += device(rel, acts, revoked = true, expiry = "") to null
+            for (kind in CoreEnrollmentKind.values()) for (dk in CoreDeliveryKind.values()) for (src in CorePolicySource.values()) {
+                val reason = if (kind == CoreEnrollmentKind.UNSUPPORTED) "principalKind 'guest-link' is not understood by this core version" else null
+                out += device(rel, acts) to policy(
+                    CoreActionKind.values().map { CoreActionPolicy(it, state, src, "This core profile does not serve folder mounts") },
+                    CoreEnrollment(kind, emptyList(), reason), CoreDelivery(dk, null), rel)
+            }
+        }
+        return out
     }
 
-    @Test fun anUnsupportedAdmissionShapeShowsTheCoreReasonInstead() {
-        val enrollment = CoreEnrollment(CoreEnrollmentKind.UNSUPPORTED, emptyList(),
-            "principalKind 'guest-link' is not understood by this core version")
-        assertEquals("principalKind 'guest-link' is not understood by this core version", enrollmentSummary(enrollment))
-        assertEquals("Not tracked by this build; no delivery acknowledgment is recorded",
-            deliverySummary(CoreDelivery(CoreDeliveryKind.NOT_TRACKED, null)))
+    @Test fun noDetailRowSaysUnknownOrUnsupported() {
+        val banned = listOf("unknown", "unsupported", "n/a", "not available", "unavailable", "not known",
+            "not recorded", "not tracked", "not understood", "not observed", "none")
+        for ((d, p) in everyShape()) {
+            for ((label, value) in deviceDetailRows(d, p, at)) {
+                val text = "$label $value".lowercase()
+                banned.forEach { assertFalse("'$label: $value' for $d / $p says '$it'", text.contains(it)) }
+                assertTrue("an empty value is left out, not shown: $label", value.isNotBlank())
+            }
+        }
+    }
+
+    @Test fun actionsTheDeviceCannotUseAreLeftOut() {
+        val rows = deviceDetailRows(device(), policy(listOf(
+            CoreActionPolicy(CoreActionKind.SEND, CoreAccessState.UNKNOWN, CorePolicySource.LINK_FACTS, "not observed"),
+            CoreActionPolicy(CoreActionKind.RECEIVE_INBOX, CoreAccessState.BLOCKED, CorePolicySource.ENROLLMENT_CEILING, "no"),
+            CoreActionPolicy(CoreActionKind.TERMINAL, CoreAccessState.PENDING, CorePolicySource.GRANT_STORE, "on its way"),
+            CoreActionPolicy(CoreActionKind.FOLDER, CoreAccessState.UNSUPPORTED, CorePolicySource.PROFILE, "not served"),
+        ), delivery = CoreDelivery(CoreDeliveryKind.PENDING, null)), at)
+        assertEquals(listOf("Joined" to "Paired with a code", "On its way to it" to "Terminal"), rows)
+        // Only what works or is on its way can be revoked; a profile action is not ours to revoke.
+        assertEquals(listOf(CoreActionKind.TERMINAL), revocableActions(policy(listOf(
+            CoreActionPolicy(CoreActionKind.SEND, CoreAccessState.AVAILABLE, CorePolicySource.PROFILE, ""),
+            CoreActionPolicy(CoreActionKind.TERMINAL, CoreAccessState.PENDING, CorePolicySource.GRANT_STORE, ""),
+            CoreActionPolicy(CoreActionKind.FOLDER, CoreAccessState.UNSUPPORTED, CorePolicySource.GRANT_STORE, ""),
+            CoreActionPolicy(CoreActionKind.RECEIVE_INBOX, CoreAccessState.UNKNOWN, CorePolicySource.RECORD, ""),
+        ))))
+        assertEquals(emptyList<CoreActionKind>(), revocableActions(null))
+    }
+
+    @Test fun theRowsAPersonUsesInOrder() {
+        val rows = deviceDetailRows(device(), policy(emptyList(),
+            enrollment = CoreEnrollment(CoreEnrollmentKind.DELEGATED, listOf("shell", "transfer"), null),
+            delivery = CoreDelivery(CoreDeliveryKind.DELIVERED, 5L), expires = 9L, revoked = true), at)
+        assertEquals(listOf(
+            "Joined" to "With an invitation",
+            "Invitation allows" to "shell, transfer",
+            "Last change" to "Delivered t5",
+            "Access ends" to "t9",
+            "State" to "Cut off on this phone",
+        ), rows)
+        // Nothing known at all: no rows, so the fold is not drawn.
+        assertEquals(emptyList<Pair<String, String>>(), deviceDetailRows(device(CoreRelationship.UNKNOWN), null, at))
+        // Without a policy the snapshot's own facts still count.
+        assertEquals(listOf("Joined" to "Your device", "Access ends" to "in 2 hours", "State" to "Cut off on this phone"),
+            deviceDetailRows(device(CoreRelationship.FLEET, revoked = true, expiry = "in 2 hours"), null, at))
+        // An admission shape the core cannot read falls back to the relationship, not its reason.
+        assertEquals(listOf("Joined" to "For a while (temporary access)"), deviceDetailRows(device(),
+            policy(emptyList(), CoreEnrollment(CoreEnrollmentKind.UNSUPPORTED, emptyList(), "not understood"),
+                relationship = CoreRelationship.TEMPORARY), at))
     }
 
     @Test fun forgetReceiptNamesExactlyWhatTheLocalStoresDid() {
@@ -177,15 +198,5 @@ class DevicePolicyMappingTest {
         ))
         assertTrue(revoked.applied)
         assertEquals("Revoked.", revoked.title)
-    }
-
-    @Test fun theDeviceListSummaryKeepsEveryActionState() {
-        val summary = actionSummary(listOf(
-            CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, ""),
-            CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.PENDING, ""),
-            CoreAction(CoreActionKind.TERMINAL, CoreAccessState.BLOCKED, ""),
-            CoreAction(CoreActionKind.FOLDER, CoreAccessState.UNSUPPORTED, ""),
-        ))
-        assertEquals("Send: unknown · Receive inbox: pending · Terminal: blocked · Folders: unsupported", summary)
     }
 }

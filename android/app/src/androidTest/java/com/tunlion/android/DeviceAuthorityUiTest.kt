@@ -274,12 +274,10 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("No action is confirmed effective by this snapshot.").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("UNKNOWN").assertExists()
-        // The action row is tagged: the same label also appears in the revoke
-        // list, and a text-only selector would be ambiguous.
-        compose.onNodeWithTag("policy-SEND").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Send files to this device").assertExists()
+        // Details lists what is known; an action nobody knows about is left out, not tagged.
+        compose.onNodeWithText("Paired with a code").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("UNKNOWN").assertDoesNotExist()
+        compose.onNodeWithText("Unknown", substring = true, ignoreCase = true).assertDoesNotExist()
         compose.onNodeWithText("Send a file").assertDoesNotExist()
         compose.onNodeWithText("Not reached yet").assertExists()
         // The app makes no send decision of its own: with the core's answer "unknown" there is no
@@ -326,11 +324,13 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("frozen").assertExists()
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.").performScrollTo().assertExists()
-        compose.onNodeWithText("PENDING").performScrollTo().assertExists()
-        compose.onNodeWithText("BLOCKED").performScrollTo().assertExists()
-        compose.onNodeWithText("UNKNOWN").performScrollTo().assertExists()
-        compose.onNodeWithText("UNAVAILABLE").performScrollTo().assertExists()
+        // Only facts that apply: how it joined, what is on its way, that it is cut off.
+        compose.onNodeWithText("Paired with a code").performScrollTo().assertExists()
+        compose.onNode(hasText("Folders") and hasAnySibling(hasText("On its way to it"))).performScrollTo().assertExists()
+        compose.onNodeWithText("Cut off on this phone").performScrollTo().assertExists()
+        listOf("BLOCKED", "UNKNOWN", "UNAVAILABLE", "Unsupported", "Unknown").forEach {
+            compose.onAllNodesWithText(it, substring = true).assertCountEquals(0)
+        }
         // The removal actions are wired to the core now: both are offered.
         compose.onNodeWithText("Cut this device off…").performScrollTo().assertIsEnabled()
         compose.onNodeWithText("Forget this device…").performScrollTo().assertIsEnabled()
@@ -354,17 +354,12 @@ class DeviceAuthorityUiTest {
         open(DeviceCore(deviceStatus(peer), mapOf("Stored laptop" to policy)))
         compose.onNodeWithText("Stored laptop").performScrollTo().performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("PENDING").performScrollTo().assertExists()
-        compose.onNodeWithText("Waiting for delivery: a grant or invitation ceiling is recorded on this phone, but delivery and live access are not confirmed. Pending is never working access.").performScrollTo().assertExists()
-        // The core's reason is the authority and is shown verbatim.
-        // The page also states it up front, so the details row is picked by its tag.
-        compose.onNode(hasText("Granted on this phone; the peer has not acknowledged delivery") and hasAnyAncestor(hasTestTag("policy-SEND")))
-            .performScrollTo().assertExists()
-        compose.onNodeWithText("From a capability recorded on this phone").performScrollTo().assertExists()
-        // Pending is exactly one chip, and it is not the effective chip.
-        compose.onAllNodesWithText("Pending").assertCountEquals(1)
+        // A pending grant reads as on its way, never as working.
+        compose.onNodeWithText("On its way to it").performScrollTo().assertExists()
+        // The core's reason is the authority and is shown verbatim, up front.
+        compose.onAllNodesWithText("Granted on this phone; the peer has not acknowledged delivery").onFirst().assertExists()
+        compose.onNodeWithTag("revoke-SEND").performScrollTo().assertExists()
         compose.onNodeWithText("Available").assertDoesNotExist()
-        compose.onNodeWithText("EFFECTIVE").assertDoesNotExist()
         // A pending send is not a working send: no send button and no "try" button; the page says
         // only the core's reason (asserted above).
         compose.onNodeWithText("Send a file").assertDoesNotExist()
@@ -424,8 +419,7 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         // Home's row names the device only; what works with it is on its page (the redesign).
         compose.onNodeWithText("Stored laptop").performClick()
-        compose.onNodeWithText("Details").performScrollTo().performClick()
-        compose.onNodeWithText("EFFECTIVE").performScrollTo().assertExists()
+        compose.onNodeWithText("You can send files to it.").assertExists()
         compose.onNodeWithText("Send a file").assertExists()
         compose.onNodeWithText("Try sending a file").assertDoesNotExist()
     }

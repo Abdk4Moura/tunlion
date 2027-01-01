@@ -6,31 +6,6 @@ package com.tunlion.android
  * removal/capability notices only restate the receipt the core returned.
  */
 
-/** Lowercase label used in compact summaries. */
-internal fun accessStateLabel(state: CoreAccessState) = when (state) {
-    CoreAccessState.AVAILABLE -> "available"
-    CoreAccessState.PENDING -> "pending"
-    CoreAccessState.BLOCKED -> "blocked"
-    CoreAccessState.UNSUPPORTED -> "unsupported"
-    CoreAccessState.UNKNOWN -> "unknown"
-}
-
-/** Standalone chip label. `Pending` is its own word so it can never read as available. */
-internal fun accessStateChip(state: CoreAccessState) = when (state) {
-    CoreAccessState.AVAILABLE -> "Available"
-    CoreAccessState.PENDING -> "Pending"
-    CoreAccessState.BLOCKED -> "Blocked"
-    CoreAccessState.UNSUPPORTED -> "Unsupported"
-    CoreAccessState.UNKNOWN -> "Unknown"
-}
-
-
-internal const val PENDING_GROUP_NOTE =
-    "Waiting for delivery: a grant or invitation ceiling is recorded on this phone, but delivery and live access are not confirmed. Pending is never working access."
-
-internal const val EFFECTIVE_GROUP_NOTE =
-    "No action is confirmed effective by this snapshot."
-
 internal fun actionShortLabel(kind: CoreActionKind) = when (kind) {
     CoreActionKind.SEND -> "Send"
     CoreActionKind.RECEIVE_INBOX -> "Receive inbox"
@@ -38,64 +13,64 @@ internal fun actionShortLabel(kind: CoreActionKind) = when (kind) {
     CoreActionKind.FOLDER -> "Folders"
 }
 
-internal fun actionLabel(kind: CoreActionKind) = when (kind) {
-    CoreActionKind.SEND -> "Send files to this device"
-    CoreActionKind.RECEIVE_INBOX -> "This device sending to this phone's inbox"
-    CoreActionKind.TERMINAL -> "This phone serving a terminal"
-    CoreActionKind.FOLDER -> "This phone exposing folders"
-}
+/**
+ * How a device came to be here, in a person's words; null when neither the
+ * admission record nor the relationship says (the row is then left out).
+ */
+internal fun joinedWords(enrollment: CoreEnrollment?, relationship: CoreRelationship): String? =
+    when (enrollment?.kind) {
+        CoreEnrollmentKind.OWNER_DEVICE -> "Your device"
+        CoreEnrollmentKind.DELEGATED -> "With an invitation"
+        CoreEnrollmentKind.TEMPORARY -> "For a while (temporary access)"
+        CoreEnrollmentKind.PAIRED -> "Paired with a code"
+        CoreEnrollmentKind.NOT_RECORDED, CoreEnrollmentKind.UNSUPPORTED, null -> when (relationship) {
+            CoreRelationship.FLEET -> "Your device"
+            CoreRelationship.PAIRED -> "Paired with a code"
+            CoreRelationship.TEMPORARY -> "For a while (temporary access)"
+            CoreRelationship.UNKNOWN -> null
+        }
+    }
 
-internal fun relationshipLabel(relationship: CoreRelationship) = when (relationship) {
-    CoreRelationship.PAIRED -> "Paired device"
-    CoreRelationship.FLEET -> "Fleet device"
-    CoreRelationship.TEMPORARY -> "Temporary worker"
-    CoreRelationship.UNKNOWN -> "Relationship unknown"
-}
-
-/** State summary for the device list: every action, in the core's stable order. */
-internal fun actionSummary(actions: List<CoreAction>): String =
-    actions.joinToString(" · ") { "${actionShortLabel(it.kind)}: ${accessStateLabel(it.state)}" }
-
-internal fun actionPolicySummary(actions: List<CoreActionPolicy>): String =
-    actions.joinToString(" · ") { "${actionShortLabel(it.kind)}: ${accessStateLabel(it.state)}" }
-
-/** The stored fact that produced an action's state. */
-internal fun policySourceLabel(source: CorePolicySource) = when (source) {
-    CorePolicySource.RECORD -> "From the stored device record"
-    CorePolicySource.GRANT_STORE -> "From a capability recorded on this phone"
-    CorePolicySource.ENROLLMENT_CEILING -> "From the invitation ceiling"
-    CorePolicySource.DENIED -> "From an explicit deny on this phone"
-    CorePolicySource.PROFILE -> "From this core profile"
-    CorePolicySource.LINK_FACTS -> "Needs authenticated link facts"
-    CorePolicySource.KEY_BLOCK -> "From a key block on this phone"
-}
-
-internal fun enrollmentKindLabel(kind: CoreEnrollmentKind) = when (kind) {
-    CoreEnrollmentKind.NOT_RECORDED -> "Not recorded"
-    CoreEnrollmentKind.OWNER_DEVICE -> "This owner's device"
-    CoreEnrollmentKind.DELEGATED -> "Admitted by an invitation"
-    CoreEnrollmentKind.TEMPORARY -> "Temporary access"
-    CoreEnrollmentKind.PAIRED -> "Paired device"
-    CoreEnrollmentKind.UNSUPPORTED -> "Admission shape not understood"
+/**
+ * The one decision of which rows a device's folded Details show. Only facts
+ * that are known and apply to this device: an action this device or this app
+ * cannot do is left out (never listed as unsupported), and a value nobody knows
+ * is left out (never printed as unknown). An absence is said only when it is
+ * the fact a person needs (cut off, a change still on its way). `policy` is
+ * the core's per-device policy when it could be read, else null.
+ */
+internal fun deviceDetailRows(
+    device: CoreDevice,
+    policy: CoreDevicePolicy?,
+    whenText: (Long) -> String = { whenWords(it) },
+): List<Pair<String, String>> {
+    val rows = mutableListOf<Pair<String, String>>()
+    joinedWords(policy?.enrollment, policy?.relationship ?: device.relationship)?.let { rows += "Joined" to it }
+    policy?.enrollment?.ceiling?.takeIf { it.isNotEmpty() }?.let { rows += "Invitation allows" to it.joinToString(", ") }
+    val pending = policy?.actions?.filter { it.state == CoreAccessState.PENDING }?.map { it.kind }
+        ?: device.actions.filter { it.state == CoreAccessState.PENDING }.map { it.kind }
+    if (pending.isNotEmpty()) rows += "On its way to it" to pending.joinToString(", ") { actionShortLabel(it) }
+    when (policy?.delivery?.kind) {
+        CoreDeliveryKind.PENDING -> if (pending.isEmpty()) rows += "Last change" to "On its way to it"
+        CoreDeliveryKind.DELIVERED -> rows += "Last change" to (policy.delivery.at?.let { "Delivered " + whenText(it) } ?: "Delivered")
+        CoreDeliveryKind.NOT_TRACKED, null -> Unit
+    }
+    val ends = policy?.expires?.let(whenText) ?: device.expiry?.takeIf { it.isNotBlank() }
+    ends?.let { rows += "Access ends" to it }
+    if (policy?.revoked ?: device.revoked) rows += "State" to "Cut off on this phone"
+    return rows
 }
 
 /**
- * One line for the admission fact. An `Unsupported` shape shows the core's own
- * reason instead of guessing what the record meant.
+ * The capabilities Details offers to revoke: the ones that work or are on
+ * their way, from a grant or the invitation (the core answers for the
+ * ceiling). One this device cannot use is not offered.
  */
-internal fun enrollmentSummary(enrollment: CoreEnrollment): String {
-    enrollment.reason?.let { return it }
-    if (enrollment.kind == CoreEnrollmentKind.NOT_RECORDED) return enrollmentKindLabel(enrollment.kind)
-    val ceiling = if (enrollment.ceiling.isEmpty()) "" else " · ceiling: ${enrollment.ceiling.joinToString(", ")}"
-    return enrollmentKindLabel(enrollment.kind) + ceiling
-}
-
-/** Whether a local policy change has reached the peer. */
-internal fun deliverySummary(delivery: CoreDelivery): String = when (delivery.kind) {
-    CoreDeliveryKind.NOT_TRACKED -> "Not tracked by this build; no delivery acknowledgment is recorded"
-    CoreDeliveryKind.PENDING -> "Waiting for delivery to the device"
-    CoreDeliveryKind.DELIVERED -> delivery.at?.let { "Delivered at ${instantText(it)}" } ?: "Delivered"
-}
+internal fun revocableActions(policy: CoreDevicePolicy?): List<CoreActionKind> =
+    policy?.actions.orEmpty()
+        .filter { it.source != CorePolicySource.PROFILE }
+        .filter { it.state == CoreAccessState.AVAILABLE || it.state == CoreAccessState.PENDING }
+        .map { it.kind }
 
 internal fun instantText(seconds: Long) = java.time.Instant.ofEpochSecond(seconds).toString()
 
