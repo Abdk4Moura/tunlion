@@ -777,6 +777,14 @@ pub(crate) async fn discover() -> Vec<(u16, String)> {
 /// the suggestion accepted with Enter).
 async fn print_list(ui_caps: &crate::UiCapability, list_only: bool) -> Result<()> {
     let services = services_here();
+    if ui_caps.json {
+        // What a window renders: the same rows, and what could be shared
+        // with the name each would be offered under.
+        let found: Vec<serde_json::Value> =
+            discover().await.into_iter().map(|(port, name)| serde_json::json!({"port": port, "name": name})).collect();
+        println!("{}", serde_json::json!({"services": services, "found": found}));
+        return Ok(());
+    }
     if !services.is_empty() {
         let width = services.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
         ui::say("  services");
