@@ -96,8 +96,10 @@ fn buttons(ui: &pop::AppWindow, label: &str) -> Vec<ElementHandle> {
     ElementHandle::find_by_accessible_label(ui, label).filter(|e| e.accessible_role() == Some(AccessibleRole::Button)).collect()
 }
 
+/// The access changes the window asked the CLI for.
 fn revokes(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| !l.starts_with("grants --json") && !l.starts_with("devices") && !l.starts_with("requests") && !l.starts_with("status")).map(str::to_string).collect()
+    let change = |l: &&str| ["grants end ", "grants extend ", "grants restore ", "grant ", "revoke "].iter().any(|p| l.starts_with(p));
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(change).map(str::to_string).collect()
 }
 
 thread_local! {

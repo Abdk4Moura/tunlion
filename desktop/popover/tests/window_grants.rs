@@ -59,7 +59,8 @@ fn until(what: &str, f: impl Fn() -> bool) {
 
 /// The changes the window asked the CLI for (every line but the reads).
 fn argv(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| !l.starts_with("grants --json") && !l.starts_with("devices") && !l.starts_with("requests") && !l.starts_with("status")).map(str::to_string).collect()
+    let change = |l: &&str| ["grants end ", "grants extend ", "grants restore ", "grant ", "revoke "].iter().any(|p| l.starts_with(p));
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(change).map(str::to_string).collect()
 }
 
 const SAM: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
