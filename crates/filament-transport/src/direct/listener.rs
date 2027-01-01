@@ -16,10 +16,14 @@
 //! sibling's, whatever order the attempts started in. A tag that verifies
 //! against no attempt, or against more than one, is closed.
 //!
-//! Every inbound connection holds one of a bounded number of slots while it
-//! authenticates, at most [`MAX_PER_SOURCE`] per source address, and must
-//! send its tag within [`TAG_BUDGET`] of its handshake, so handshakes that
-//! never send a tag cannot keep everyone else out.
+//! An Initial from an address QUIC has not validated is answered with a
+//! Retry (one round trip) and takes no slot, so spoofed source addresses
+//! cannot fill them. Every validated inbound connection holds one of a
+//! bounded number of slots while it authenticates, at most
+//! [`MAX_PER_SOURCE`] per source address, and must send its tag within
+//! [`TAG_BUDGET`] of its handshake, so handshakes that never send a tag
+//! cannot keep everyone else out. A tag that arrives before its attempt has
+//! named the peer waits up to [`PARK_BUDGET`] for the claim to change.
 //!
 //! When the listener's endpoint ends (its accept loop returns), [`live`]
 //! notices and binds a new one, so later attempts never get a dead socket.
@@ -46,6 +50,10 @@ pub(crate) const TAG_BUDGET: Duration = Duration::from_secs(2);
 const MAX_INFLIGHT_ACCEPTS: usize = 32;
 /// Of those, at most this many from one source address.
 pub(crate) const MAX_PER_SOURCE: usize = 4;
+/// How long a tagged connection that no claim matches yet waits for the
+/// claims to change (an attempt naming its peer, a new attempt) before it
+/// is closed: the peer's dial can beat its own offer to this end.
+pub(crate) const PARK_BUDGET: Duration = Duration::from_secs(2);
 
 /// An inbound connection the listener authenticated for an attempt: the auth
 /// stream is already past both tags.
@@ -76,6 +84,9 @@ pub struct DirectListener {
     ep: Endpoint,
     port: DirectPort,
     waiters: Arc<Mutex<Waiters>>,
+    /// Woken whenever a claim is added or names its peer, so a parked
+    /// inbound connection looks again (`hand_over`).
+    changed: Arc<tokio::sync::Notify>,
     alive: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -101,10 +112,42 @@ impl Drop for Expect {
     }
 }
 
+/// A handle that withdraws an [`Expect`]'s claim while the race holding the
+/// `Expect` is still running: a retired attempt must not keep a claim that
+/// is identical to its successor's, or neither ever matches (`pick` refuses
+/// two). Holds the listener weakly: a dead listener is not kept alive by it.
+#[derive(Clone)]
+pub struct ClaimHandle {
+    id: u64,
+    listener: std::sync::Weak<DirectListener>,
+}
+
+impl ClaimHandle {
+    /// Withdraw the claim now. Idempotent.
+    pub fn withdraw(&self) {
+        if let Some(l) = self.listener.upgrade() {
+            let mut w = l.waiters.lock().unwrap_or_else(|p| p.into_inner());
+            w.list.retain(|x| x.id != self.id);
+        }
+    }
+
+    /// Whether the claim is still registered (not taken, dropped or withdrawn).
+    pub fn is_registered(&self) -> bool {
+        self.listener.upgrade().is_some_and(|l| {
+            l.waiters.lock().unwrap_or_else(|p| p.into_inner()).list.iter().any(|x| x.id == self.id)
+        })
+    }
+}
+
 impl Expect {
     /// The listener this claim is on.
     pub fn listener(&self) -> &Arc<DirectListener> {
         &self.listener
+    }
+
+    /// A handle that can withdraw this claim from elsewhere.
+    pub fn handle(&self) -> ClaimHandle {
+        ClaimHandle { id: self.id, listener: Arc::downgrade(&self.listener) }
     }
 
     /// Name the link's two devices (this end's uid, the peer's), when the
@@ -116,6 +159,8 @@ impl Expect {
             x.me = me.to_string();
             x.peer = Some(peer.to_string());
         }
+        drop(w);
+        self.listener.changed.notify_waiters();
     }
 
     /// The inbound connection matched to this attempt. Pends forever once
@@ -137,9 +182,10 @@ impl DirectListener {
         })
         .context("bind the direct listener")?;
         let waiters = Arc::new(Mutex::new(Waiters::default()));
+        let changed = Arc::new(tokio::sync::Notify::new());
         let alive = Arc::new(AtomicBool::new(true));
-        let task = tokio::spawn(accept_loop(ep.clone(), waiters.clone(), alive.clone()));
-        Ok(Arc::new(DirectListener { ep, port, waiters, alive, task }))
+        let task = tokio::spawn(accept_loop(ep.clone(), waiters.clone(), changed.clone(), alive.clone()));
+        Ok(Arc::new(DirectListener { ep, port, waiters, changed, alive, task }))
     }
 
     /// The port asked for and the port held.
@@ -150,6 +196,11 @@ impl DirectListener {
     /// The endpoint every direct attempt of this daemon dials from.
     pub fn endpoint(&self) -> &Endpoint {
         &self.ep
+    }
+
+    /// How many claims are registered now (diagnostics and tests).
+    pub fn claims(&self) -> usize {
+        self.waiters.lock().unwrap_or_else(|p| p.into_inner()).list.len()
     }
 
     /// Whether its accept loop still runs (its endpoint has not ended).
@@ -173,6 +224,7 @@ impl DirectListener {
             tx,
         });
         drop(w);
+        self.changed.notify_waiters();
         Expect { id, listener: self.clone(), rx: Some(rx) }
     }
 }
@@ -293,10 +345,25 @@ impl Drop for SourceSlot {
     }
 }
 
-async fn accept_loop(ep: Endpoint, waiters: Arc<Mutex<Waiters>>, alive: Arc<AtomicBool>) {
+async fn accept_loop(
+    ep: Endpoint,
+    waiters: Arc<Mutex<Waiters>>,
+    changed: Arc<tokio::sync::Notify>,
+    alive: Arc<AtomicBool>,
+) {
     let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ACCEPTS));
     let sources: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
     while let Some(incoming) = ep.accept().await {
+        // An address QUIC has not validated may be spoofed: a Retry makes it
+        // prove it receives at that address before it may take a slot.
+        if !incoming.remote_address_validated() {
+            if incoming.may_retry() {
+                let _ = incoming.retry();
+            } else {
+                incoming.refuse();
+            }
+            continue;
+        }
         let Some(slot) = SourceSlot::take(&sources, incoming.remote_address().ip().to_canonical()) else {
             incoming.refuse();
             continue;
@@ -306,6 +373,7 @@ async fn accept_loop(ep: Endpoint, waiters: Arc<Mutex<Waiters>>, alive: Arc<Atom
             continue;
         };
         let waiters = waiters.clone();
+        let changed = changed.clone();
         tokio::spawn(async move {
             let _held = (permit, slot);
             let r = async {
@@ -313,7 +381,7 @@ async fn accept_loop(ep: Endpoint, waiters: Arc<Mutex<Waiters>>, alive: Arc<Atom
                     .await
                     .map_err(|_| anyhow!("no QUIC handshake in time"))?
                     .map_err(|e| super::handshake_error(e, "direct listener handshake"))?;
-                hand_over(conn, &waiters).await
+                hand_over(conn, &waiters, &changed).await
             }
             .await;
             if let Err(e) = r {
@@ -327,8 +395,10 @@ async fn accept_loop(ep: Endpoint, waiters: Arc<Mutex<Waiters>>, alive: Arc<Atom
 }
 
 /// Read the dialer's tag (within [`TAG_BUDGET`]), find its attempt, answer,
-/// and hand the connection over; close it when no attempt claims it.
-async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>) -> Result<()> {
+/// and hand the connection over. When no claim matches yet, wait up to
+/// [`PARK_BUDGET`] for the claims to change and look again; close it when
+/// none does.
+async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>, changed: &tokio::sync::Notify) -> Result<()> {
     let km = super::keying_material(&conn)?;
     let read = async {
         let (send, mut recv) = conn.accept_bi().await.context("accept auth stream")?;
@@ -343,7 +413,7 @@ async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>) -> Result<
             return Err(anyhow!("an inbound connection from {} sent no tag in time", conn.remote_address()));
         }
     };
-    let waiter = {
+    let take = || {
         let mut w = waiters.lock().unwrap_or_else(|p| p.into_inner());
         let claims: Vec<Claim<'_>> =
             w.list.iter().map(|x| Claim { tkey: &x.tkey, me: &x.me, peer: x.peer.as_deref() }).collect();
@@ -351,9 +421,19 @@ async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>) -> Result<
         drop(claims);
         hit.map(|i| w.list.remove(i))
     };
-    let Some(waiter) = waiter else {
-        conn.close(quinn::VarInt::from_u32(0x4e41), b"no attempt");
-        return Err(anyhow!("DIRECT-AUTH-FAIL: no direct attempt here matches the dialer from {}", conn.remote_address()));
+    let parked_until = tokio::time::Instant::now() + PARK_BUDGET;
+    let waiter = loop {
+        // Armed before the look, so a change between the two is not missed.
+        let next = changed.notified();
+        tokio::pin!(next);
+        next.as_mut().enable();
+        if let Some(w) = take() {
+            break w;
+        }
+        if tokio::time::timeout_at(parked_until, next).await.is_err() {
+            conn.close(quinn::VarInt::from_u32(0x4e41), b"no attempt");
+            return Err(anyhow!("DIRECT-AUTH-FAIL: no direct attempt here matches the dialer from {}", conn.remote_address()));
+        }
     };
     let Some(peer) = waiter.peer.as_deref() else {
         return Err(anyhow!("a claim without its peer was picked"));
@@ -623,6 +703,121 @@ mod tests {
                 race(cb.clone(), ab, vec![format!("127.0.0.1:{pa2}")], secret, "b", "a"),
             );
             assert!(wa.is_some() && wb.is_some(), "the two daemons link through the new listener");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// A client endpoint bound at `ip` that trusts any certificate.
+    fn client_at(ip: &str) -> Endpoint {
+        let mut ep = Endpoint::client(format!("{ip}:0").parse().unwrap()).expect("loopback address");
+        ep.set_default_client_config(super::super::client_config().unwrap());
+        ep
+    }
+
+    /// Dial `target` as device `peer` to device `me` under `secret`, and
+    /// authenticate as the dialer.
+    async fn dial_as(ep: &Endpoint, target: std::net::SocketAddr, secret: &str, peer: &str, me: &str) -> Result<()> {
+        let conn = ep.connect(target, "filament-direct")?.await?;
+        let key = super::super::transport_key(secret);
+        super::super::authenticate_bound(&conn, &key, true, Some(LinkIds { dialer: peer, acceptor: me })).await?;
+        Ok(())
+    }
+
+    /// Second review finding 2: Initials from spoofed source addresses (here
+    /// replayed from 80 loopback addresses that never answer) get a Retry and
+    /// take no slot, so a real dial right after them is answered at once.
+    #[tokio::test]
+    async fn spoofed_initials_take_no_slot() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            // Capture 80 real Initials (each its own connection ID): more than
+            // the accept slots, since not every replay becomes a connection.
+            let trap = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let trap_addr = trap.local_addr().unwrap();
+            let mut initials = Vec::new();
+            let mut clients = Vec::new();
+            for _ in 0..80 {
+                let ep = client_at("127.0.0.1");
+                let _pending = ep.connect(trap_addr, "filament-direct").unwrap();
+                let mut buf = vec![0u8; 2048];
+                let (n, _) = tokio::time::timeout(BOUND, trap.recv_from(&mut buf)).await.expect("an Initial").unwrap();
+                buf.truncate(n);
+                initials.push(buf);
+                clients.push((ep, _pending));
+            }
+            // Replay each from another source address that never answers.
+            let mut spoofers = Vec::new();
+            for (i, initial) in initials.iter().enumerate() {
+                let s = tokio::net::UdpSocket::bind(format!("127.0.0.{}:0", i + 2)).await.expect("127/8 is loopback on Linux");
+                s.send_to(initial, target).await.unwrap();
+                spoofers.push(s);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _claim = vps.direct_listener().unwrap().expect("pair", "uid-vps", Some("uid-peer"));
+            let t0 = std::time::Instant::now();
+            let ep = client_at("127.0.0.1");
+            tokio::time::timeout(Duration::from_secs(3), dial_as(&ep, target, "pair", "uid-peer", "uid-vps"))
+                .await
+                .expect("the real dial was shut out by spoofed Initials")
+                .expect("the real dial is answered");
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            drop((clients, spoofers));
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// Second review finding 3: a withdrawn claim no longer stands beside an
+    /// identical successor, which then gets the dial.
+    #[tokio::test]
+    async fn a_withdrawn_claim_leaves_its_successor_alone() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let l = vps.direct_listener().unwrap();
+            let old = l.expect("pair", "uid-vps", Some("uid-peer"));
+            let mut new = l.expect("pair", "uid-vps", Some("uid-peer"));
+            let h = old.handle();
+            assert!(h.is_registered());
+            h.withdraw();
+            assert!(!h.is_registered(), "the withdrawn claim is gone");
+            assert_eq!(l.claims(), 1);
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            let ep = client_at("127.0.0.1");
+            let (dialed, got) = tokio::join!(
+                dial_as(&ep, target, "pair", "uid-peer", "uid-vps"),
+                tokio::time::timeout(BOUND, new.accepted()),
+            );
+            dialed.expect("the dial is answered");
+            got.expect("in time").expect("the successor got the connection");
+            drop(old);
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// Second review finding 4: a dial that arrives before its attempt named
+    /// the peer waits for the claim to name it instead of being closed.
+    #[tokio::test]
+    async fn a_dial_before_the_peer_is_named_waits_for_it() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let mut claim = vps.direct_listener().unwrap().expect("pair", "uid-vps", None);
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            let ep = client_at("127.0.0.1");
+            let dial = dial_as(&ep, target, "pair", "uid-peer", "uid-vps");
+            let name_later = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                claim.expect_peer("uid-vps", "uid-peer");
+                tokio::time::timeout(BOUND, claim.accepted()).await
+            };
+            let (dialed, got) = tokio::join!(dial, name_later);
+            dialed.expect("the early dial is answered once the peer is named");
+            got.expect("in time").expect("the attempt got the early dial");
         };
         tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
     }

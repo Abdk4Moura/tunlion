@@ -470,7 +470,7 @@ fn print_warm_verdict(peer: &DeviceAddr, v: &Value) {
     let route = v["route"].as_str().unwrap_or("?");
     if is_relay(route) {
         let cause = serde_json::from_value::<filament_peerloop::relay_cause::RelayCause>(v["relay_cause"].clone()).ok();
-        crate::render::ping_relay_warn(&peer.shown(), cause.as_ref());
+        crate::render::ping_relay_warn(peer, cause.as_ref());
     }
     crate::render::dim_indented(&warm_verdict_line(&peer.shown(), is_relay(route), Carrier::of(v)));
 }

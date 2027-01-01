@@ -95,6 +95,9 @@ pub struct DirectRaceState {
     /// Whether each peer's latest transport-offer said its port is its fixed
     /// direct port (`relay_cause::offer_port_fixed`), by pid.
     pub peer_port_fixed: HashMap<String, bool>,
+    /// Each racing attempt's claim on the daemon's direct listener, so
+    /// `retire_attempt` can withdraw it while the race still runs.
+    pub claims: HashMap<net::AttemptId, direct::listener::ClaimHandle>,
 }
 
 impl Default for DirectRaceState {
@@ -110,7 +113,18 @@ impl Default for DirectRaceState {
             direct_gathered: Arc::new(std::sync::Mutex::new(Vec::new())),
             relay_causes: Default::default(),
             peer_port_fixed: HashMap::new(),
+            claims: HashMap::new(),
         }
+    }
+}
+
+/// The address a relay-cause sentence names the device by: the pairing's
+/// name (what a verb addresses it by), or for a fleet binding, whose name is
+/// the fleet label and names no device, the name the roster gives it. Pure.
+fn relay_cause_address(binding: &str, roster_name: Option<&str>) -> String {
+    match roster_name {
+        Some(n) if is_fleet_binding(binding) => n.to_string(),
+        _ => binding.to_string(),
     }
 }
 
@@ -1023,6 +1037,12 @@ impl Conn {
         if self.direct.retired_attempts.contains_key(&attempt) {
             return;
         }
+        // Its claim on the direct listener goes now, not when its race ends:
+        // a successor to the same peer registers an identical claim, and two
+        // identical claims match nothing (`listener::pick`).
+        if let Some(claim) = self.direct.claims.remove(&attempt) {
+            claim.withdraw();
+        }
         let retired = RetiredAttempt::new(pid);
         let drained = retired.drained.clone();
         self.direct.retired_attempts.insert(attempt, retired);
@@ -1892,6 +1912,13 @@ impl Conn {
         }));
     }
 
+    /// Keep `attempt`'s claim on the direct listener withdrawable. Claims that
+    /// already went (taken, or dropped with their race) are swept here.
+    fn note_claim(&mut self, attempt: net::AttemptId, claim: direct::listener::ClaimHandle) {
+        self.direct.claims.retain(|_, c| c.is_registered());
+        self.direct.claims.insert(attempt, claim);
+    }
+
     /// A transport-offer from `pid` arrived: remember whether it said its port
     /// is the peer's fixed direct port. Every place that reads a
     /// transport-offer calls this before `on_transport_offer`.
@@ -1985,6 +2012,11 @@ impl Conn {
             return;
         }
         let probe_standby = self.probe_winner_is_standby(pid);
+        let peer_uid = self
+            .roster
+            .get(pid)
+            .and_then(|info| info["uid"].as_str())
+            .map(str::to_owned);
         let Some(p) = self.direct_pending.get_mut(pid) else {
             return;
         };
@@ -1994,7 +2026,18 @@ impl Conn {
         if p.racing {
             return;
         }
+        // Without the peer's uid there is no role election and no claim on the
+        // listener. Decided BEFORE the endpoint is taken and the attempt marked
+        // racing: a later offer (a re-emit) races once the roster has it,
+        // instead of finding a pending that is "racing" with no race.
+        let Some(peer_uid) = peer_uid else {
+            eprintln!("direct role election deferred for {pid}: no peer UID");
+            return;
+        };
         let Some(direct::AttemptEndpoint { endpoint: ep, inbound, .. }) = p.endpoint.take() else { return };
+        // The claim on the listener, withdrawable if this attempt is retired
+        // while its race still runs (`retire_attempt`).
+        let claim = inbound.as_ref().map(|e| e.handle());
         // #237: record what the peer advertised on the server's say-so, BEFORE the
         // race consumes the endpoint. The claim is WIRE DATA and untrusted:
         // it only becomes a fact when the race dials that exact address (the
@@ -2020,14 +2063,8 @@ impl Conn {
         // never clobbered. A cold pending posts DirectReady as before.
         let is_probe = p.probe;
         let attempt = p.attempt;
-        // The device as the roster names it: a fleet binding's own name is
-        // the fleet label, which names no device.
-        let name_for_cause = self
-            .roster
-            .get(pid)
-            .and_then(|i| i["name"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| p.secret.0.clone());
+        let name_for_cause =
+            relay_cause_address(&p.secret.0, self.roster.get(pid).and_then(|i| i["name"].as_str()));
         // A post-PAKE promotion's winner must not clobber the serving WebRTC
         // link either: it is a standby for the make-before-break handoff, and
         // every loop that promotes routes this event to the same stash.
@@ -2048,15 +2085,9 @@ impl Conn {
             .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
         let tx = self.tx.clone();
         let pid_s = pid.to_string();
-        let peer_uid = self
-            .roster
-            .get(pid)
-            .and_then(|info| info["uid"].as_str())
-            .map(str::to_owned);
-        let Some(peer_uid) = peer_uid else {
-            eprintln!("direct role election deferred for {pid}: no peer UID");
-            return;
-        };
+        if let Some(claim) = claim {
+            self.note_claim(attempt, claim);
+        }
         let my_uid = self.my_uid.clone();
         let my_id = self.my_id.clone();
         let mk = move |pid: String, t: Arc<dyn Transport>, route: &'static str| {
@@ -2934,8 +2965,8 @@ impl Conn {
                     .get(&pid)
                     .copied()
                     .filter(|_| p.server_public_dialed.load(Ordering::Relaxed));
-                let shown = info["name"].as_str().unwrap_or(&p.secret.0);
-                let line = attributed.map(|c| self.host.relay_cause_line(shown, &c)).filter(|l| !l.is_empty());
+                let address = relay_cause_address(&p.secret.0, info["name"].as_str());
+                let line = attributed.map(|c| self.host.relay_cause_line(&address, &c)).filter(|l| !l.is_empty());
                 match line {
                     Some(line) => self.log.say(&line),
                     None => {
@@ -2998,5 +3029,18 @@ mod live_link_blocks_direct_tests {
         assert!(live_link_blocks_direct(DirectIntent::Normal, true, false));
         assert!(!live_link_blocks_direct(DirectIntent::Probe, true, true));
         assert!(!live_link_blocks_direct(DirectIntent::Promote, true, true));
+    }
+}
+
+#[cfg(test)]
+mod relay_cause_address_tests {
+    /// A pairing is named by its own name; a fleet binding by the name the
+    /// roster gives the device, since the fleet label names no device.
+    #[test]
+    fn a_fleet_binding_is_named_by_the_roster() {
+        let fleet = crate::limits::FLEET_LINK_NAME;
+        assert_eq!(super::relay_cause_address("studio", Some("other")), "studio");
+        assert_eq!(super::relay_cause_address(fleet, Some("build-1")), "build-1");
+        assert_eq!(super::relay_cause_address(fleet, None), fleet);
     }
 }

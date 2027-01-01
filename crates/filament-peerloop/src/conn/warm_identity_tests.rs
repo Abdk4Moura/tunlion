@@ -13952,3 +13952,80 @@ async fn the_prober_leaves_the_redial_of_a_retired_link_standing() {
         "the prober of a retired link stays armed"
     );
 }
+
+/// Arm a direct attempt for `pid` and wait until its candidates are in, so
+/// the next transport-offer is raced at once.
+async fn armed_and_gathered(conn: &mut Conn, pid: &str, secret: &str) {
+    conn.start_direct(pid, secret).await;
+    assert!(conn.direct_pending.contains_key(pid), "no direct attempt was armed");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while conn.direct_gathering_for(pid) {
+            conn.pump_builds();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("candidate gathering never reported back");
+}
+
+/// An engine running a direct listener on a free port.
+fn engine_with_listener() -> (filament_transport::TransportContext, Arc<filament_transport::direct::listener::DirectListener>) {
+    let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    let ctx = filament_transport::TransportContext::new(
+        None,
+        move |k: &str, _: Option<&str>| (k == filament_transport::direct::port::SETTING).then(|| port.to_string()),
+        |_: Option<&str>| String::new(),
+    );
+    filament_transport::direct::listener::start(&ctx).expect("the listener starts");
+    let l = ctx.direct_listener().expect("a listener");
+    (ctx, l)
+}
+
+/// Second review finding 3: retiring an attempt withdraws its claim on the
+/// direct listener at once, while its race still runs, so a successor's
+/// identical claim is the only one and its inbound dial is not refused.
+#[tokio::test]
+async fn a_retired_attempt_withdraws_its_listener_claim_while_its_race_runs() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    let (ctx, listener) = engine_with_listener();
+    conn.transport_context = ctx;
+    conn.direct_ok = true;
+    let pid = "sid-retired";
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-retired" }));
+    armed_and_gathered(&mut conn, pid, "pair-secret").await;
+    // The peer's offer: the race starts and holds the claim (a silent
+    // candidate keeps it running to its budget).
+    conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
+    assert!(conn.direct_pending[pid].racing, "the race did not start");
+    assert_eq!(listener.claims(), 1, "the racing attempt holds one claim");
+    let mut p = conn.direct_pending.remove(pid).unwrap();
+    conn.retire_attempt(pid, p.attempt, p.race_task.take());
+    assert_eq!(listener.claims(), 0, "the retired attempt's claim outlived it while its race ran");
+}
+
+/// Second review finding 5: an offer that arrives before the roster has the
+/// peer's uid leaves the attempt raceable (endpoint kept, not marked
+/// racing); the next offer, once the uid is known, races.
+#[tokio::test]
+async fn an_offer_without_the_peers_uid_leaves_the_attempt_raceable() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost {
+        devices: vec![("peer".into(), "pair-secret".into())],
+        ..TestHost::default()
+    }))
+    .await;
+    conn.direct_ok = true;
+    let pid = "sid-no-uid";
+    conn.roster.insert(pid.into(), json!({ "id": pid }));
+    armed_and_gathered(&mut conn, pid, "pair-secret").await;
+    conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
+    let p = &conn.direct_pending[pid];
+    assert!(!p.racing, "marked racing with no race");
+    assert!(p.endpoint.is_some(), "the endpoint was taken with no race to use it");
+    conn.roster.insert(pid.into(), json!({ "id": pid, "uid": "uid-now-known" }));
+    conn.on_transport_offer(pid, vec!["127.0.0.1:9".into()], None, None);
+    assert!(conn.direct_pending[pid].racing, "the re-emitted offer did not race once the uid was known");
+}
