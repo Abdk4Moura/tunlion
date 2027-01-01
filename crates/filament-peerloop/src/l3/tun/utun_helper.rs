@@ -2598,18 +2598,21 @@ ff00::/8                                ::1                                     
         drop(b);
     }
 
-    /// `exit` requests parse strictly and validate to exactly public host
-    /// pins, the private ranges, the split halves, off and check, after open.
+    /// `exit` requests parse strictly and validate to exactly the private
+    /// ranges as pins, the split halves, off and check, after open. No host
+    /// pin: tunlion's own sockets are bound, not listed.
     #[test]
     fn exit_requests_are_strict() {
         let (own, addrs, subnets) = (vec![a(ME6)], vec![a(ME6)], Vec::new());
         let h = host(&own, &addrs, &subnets);
-        for ok in ["exit pin 162.35.114.254/32", "exit pin 2606:4700::1/128", "exit pin 10.0.0.0/8", "exit unpin 192.168.0.0/16", "exit on 4", "exit on 6", "exit on 46", "exit off", "exit check"] {
+        for ok in ["exit pin 10.0.0.0/8", "exit pin 172.16.0.0/12", "exit unpin 192.168.0.0/16", "exit on 4", "exit on 6", "exit on 46", "exit off", "exit check"] {
             let req = parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(validate(&req, true, &h), Ok(()), "{ok}");
             assert_eq!(validate(&req, false, &h), Err("open first".into()), "{ok}");
         }
         for refused in [
+            "exit pin 162.35.114.254/32",
+            "exit pin 2606:4700::1/128",
             "exit pin 192.168.0.5/32",
             "exit pin 10.9.0.0/16",
             "exit pin 8.8.0.0/16",
@@ -2626,7 +2629,7 @@ ff00::/8                                ::1                                     
             let err = validate(&parse(refused).unwrap(), true, &closed).unwrap_err();
             assert!(err.contains("not allowed") && err.contains("tunlion up --install"), "{refused}: {err}");
         }
-        for still in ["exit off", "exit check", "exit unpin 162.35.114.254/32"] {
+        for still in ["exit off", "exit check", "exit unpin 10.0.0.0/8"] {
             assert_eq!(validate(&parse(still).unwrap(), true, &closed), Ok(()), "{still}: taking down is always allowed");
         }
         for bad in ["exit on", "exit on 5", "exit pin 1.2.3.4/24", "exit pin 1.2.3.4", "exit", "exit off now", "exit via 1.2.3.4/32 192.168.0.1"] {

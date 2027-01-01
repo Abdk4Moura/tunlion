@@ -268,7 +268,9 @@ fn resolve_host_port(hostport: &str) -> Option<SocketAddr> {
 /// connected) so STUN, the punch, and quinn all share one NAT mapping.
 pub fn bind_punch_socket() -> Result<UdpSocket> {
     let s = UdpSocket::bind("0.0.0.0:0").context("bind punch socket")?;
-    filament_transport::underlay::bind_underlay(&s);
+    // Marked (and, with an exit on, bound) for its STUN phase; the direct
+    // endpoint it becomes registers it for the rest of its life.
+    let _ = filament_transport::underlay::bind_underlay(&s);
     Ok(s)
 }
 

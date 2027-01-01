@@ -178,6 +178,9 @@ impl RecvLoop<'_> {
         if conn.tick_upgrade_prober().await {
             if let Some(m) = l3.as_ref() {
                 m.check_overlay();
+                // A new network: the exit routes are read back and tunlion's
+                // own sockets move to the new physical interface now.
+                m.reconcile_routes().await;
             }
         }
     }

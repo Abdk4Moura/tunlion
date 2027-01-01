@@ -651,7 +651,7 @@ async fn connect(up: &Upstream) -> std::io::Result<Box<dyn ByteStream>> {
         }
     }
     let tcp = tcp.ok_or(last)?;
-    let _ = tcp.set_nodelay(true);
+    let _ = tcp.get_ref().set_nodelay(true);
     match up.kind {
         StreamKind::Tcp => Ok(Box::new(tcp)),
         StreamKind::Tls => {
@@ -664,12 +664,10 @@ async fn connect(up: &Upstream) -> std::io::Result<Box<dyn ByteStream>> {
     }
 }
 
-async fn dial(a: SocketAddr) -> std::io::Result<TcpStream> {
-    let sock = if a.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
-    // Before connect, so the window is sized from the start.
-    let _ = sock.set_send_buffer_size(STREAM_SNDBUF);
-    crate::underlay::bind_underlay(&sock);
-    sock.connect(a).await
+/// An underlay socket ([`crate::underlay::connect_tcp`]), the send window
+/// sized before connect so it is sized from the start.
+async fn dial(a: SocketAddr) -> std::io::Result<crate::underlay::Marked<TcpStream>> {
+    crate::underlay::connect_tcp(a, Some(STREAM_SNDBUF)).await
 }
 
 /// Client -> server: STUN goes as is (always a multiple of four); ChannelData

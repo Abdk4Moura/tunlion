@@ -472,10 +472,9 @@ impl Backend for super::L3 {
         self.start_reader().await;
         self.kernel_subnets.lock().await.clear();
         // Exit routes that belonged to the old endpoint's helper session went
-        // with it (macOS): none is installed now, so the reconcile installs
-        // afresh rather than believing the old ones still stand.
+        // with it (macOS): the next pass reads that back; the last decision
+        // goes too, so their going is not reported as a correction.
         if super::exit_route::Capture::here().ends_with_endpoint() {
-            *self.exit_route_state.lock().await = None;
             *self.split_decided.lock().await = None;
         }
         self.sync_kernel_subnets().await;

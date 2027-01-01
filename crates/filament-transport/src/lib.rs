@@ -35,4 +35,6 @@ pub mod live;
 pub mod net;
 pub mod relay;
 pub mod turn_bridge;
-pub mod underlay;
+/// The underlay marking, from the signaling crate (the lowest one that opens
+/// an underlay socket).
+pub use filament_signal::underlay;
