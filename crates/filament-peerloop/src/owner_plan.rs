@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Kind, Object, Store, Target};
+use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Kind, Object, Store, Target};
 
 use crate::access_store::{
     added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, GrantRow, PersistentAccessStore,
@@ -38,16 +38,13 @@ pub fn keepable(o: &Object) -> bool {
 }
 
 /// Whether an item was already undone, so removal never offers it: a freeze
-/// an unfreeze names, a grant a revoke names, or a revoke or an unfreeze
-/// whose object the store does not hold. Pure.
-pub fn undone(store: &Store, it: &AddedItem) -> bool {
-    let names_it = |want: Kind| {
+/// an unfreeze names, a grant a counting revoke ended (`revoked`, from
+/// `access_store::grant_rows`: the engine's rule for whose revoke counts), or
+/// a revoke or an unfreeze whose object the store does not hold. Pure.
+pub fn undone(store: &Store, it: &AddedItem, revoked: &BTreeSet<Hash>) -> bool {
+    let unfrozen = || {
         store.iter().any(|(_, s)| {
-            let hit = |o: &Object| match (o, want) {
-                (Object::Unfreeze { freeze }, Kind::Unfreeze) => *freeze == it.name,
-                (Object::Revoke { grant }, Kind::Revoke) => *grant == it.name,
-                _ => false,
-            };
+            let hit = |o: &Object| matches!(o, Object::Unfreeze { freeze } if *freeze == it.name);
             match &s.object {
                 Object::Batch { items } => items.iter().any(|i| hit(&i.object)),
                 o => hit(o),
@@ -55,8 +52,8 @@ pub fn undone(store: &Store, it: &AddedItem) -> bool {
         })
     };
     match &it.object {
-        Object::Freeze { .. } => names_it(Kind::Unfreeze),
-        Object::Grant(_) => names_it(Kind::Revoke),
+        Object::Freeze { .. } => unfrozen(),
+        Object::Grant(_) => revoked.contains(&it.name),
         Object::Revoke { grant: h } | Object::Unfreeze { freeze: h } => store.named(h).is_none(),
         _ => false,
     }
@@ -176,8 +173,13 @@ pub fn removal_items(
     device: &DeviceKey,
     keep: &[String],
 ) -> Vec<PlanItem> {
+    let revoked: BTreeSet<Hash> = crate::access_store::grant_rows(ps.store(), Some(me), ps.local_state(), now_utc_secs())
+        .into_iter()
+        .filter(|r| r.revoked)
+        .map(|r| r.name)
+        .collect();
     let items: Vec<AddedItem> =
-        added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it)).collect();
+        added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it, &revoked)).collect();
     let protected = protected_devices(ps, me);
     let keeps = plan_keep(&items, keep, device, &protected);
     items

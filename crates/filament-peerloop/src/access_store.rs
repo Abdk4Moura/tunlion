@@ -2366,6 +2366,33 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
         .collect()
 }
 
+/// The signers of the revokes naming grant `name` that count, by the
+/// engine's rule (the grant's signer, its target device or owner proof): a
+/// revoke anyone else signed names it and changes nothing. Pure.
+pub fn counting_revokers(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64, name: &Hash) -> Vec<PublicKey> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds = credential_keys(store);
+    let Some(grant) = resolve_grant(store, name, &creds) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (_, s) in store.iter() {
+        let objects: Vec<&Object> = match &s.object {
+            Object::Batch { items } => items.iter().map(|i| &i.object).collect(),
+            o => vec![o],
+        };
+        for o in objects {
+            if matches!(o, Object::Revoke { grant: g } if g == name)
+                && signer_for(&s.signer, Kind::Revoke, &creds).is_some_and(|sg| engine.revoke_counts(&grant, &sg))
+                && !out.contains(&s.signer)
+            {
+                out.push(s.signer.clone());
+            }
+        }
+    }
+    out
+}
+
 /// When `grant`, signed by `signer`, ends for the one device it is to, as
 /// the engine caps it (the device's membership or enrolment, the pairing it
 /// rests on, the mesh): the end a decision applies, not the end it names.
@@ -7966,6 +7993,51 @@ mod tests {
     /// dev-c to dev-c-r1 and then to dev-c-r2 within one second; both were
     /// dated that second and the tie went by hash, so every device, the owner
     /// included, kept dev-c-r1 (mesh-matrix fuzz, netns/root seed 1061).
+    /// A revoke signed by the grantee of an owner grant counts for nothing:
+    /// the grant is not revoked, it names no counting revoker, and a removal
+    /// plan still offers it. The owner's own revoke counts.
+    #[test]
+    fn a_grantees_revoke_of_an_owner_grant_counts_for_nothing() {
+        let dir = TempDir::new("grantee-revoke");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (srv_kp, srv) = gen_ed25519();
+        let (c_kp, c) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: srv, until: None, name: Some("srv".into()) },
+            Object::Enrol { device: c, until: None, name: Some("dev-c".into()) },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let grant = Object::Grant(Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(c),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        });
+        let signed = sign_phrase(&phrase, grant.clone());
+        let name = signed.hash();
+        ps.insert_signed(&signed).unwrap();
+        ps.insert_signed(&sign_ed(&c_kp, Object::Revoke { grant: name })).unwrap();
+        let _ = &srv_kp;
+        let now = 100;
+        let row = |ps: &PersistentAccessStore| grant_rows(ps.store(), Some(&srv), ps.local_state(), now).into_iter().find(|r| r.name == name).unwrap();
+        assert!(!row(&ps).revoked, "the grantee's revoke does not end the owner's grant");
+        assert!(counting_revokers(ps.store(), Some(&srv), ps.local_state(), now, &name).is_empty());
+        let item = AddedItem { name, object: grant, signer: phrase_pk.clone() };
+        let revoked: BTreeSet<Hash> = grant_rows(ps.store(), Some(&srv), ps.local_state(), now).into_iter().filter(|r| r.revoked).map(|r| r.name).collect();
+        assert!(!crate::owner_plan::undone(ps.store(), &item, &revoked), "a removal still offers the grant");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Revoke { grant: name })).unwrap();
+        assert!(row(&ps).revoked);
+        assert_eq!(counting_revokers(ps.store(), Some(&srv), ps.local_state(), now, &name), vec![phrase_pk]);
+    }
+
     #[test]
     fn a_rename_signed_after_another_holds_within_one_second() {
         let dir = TempDir::new("rename-same-second");
