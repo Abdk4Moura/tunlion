@@ -17,8 +17,26 @@
 //! route add|del <prefix>        ->  ok
 //! dns set <label> [<local name>] ->  ok
 //! dns clear                     ->  ok
+//! exit pin|unpin <prefix>       ->  ok
+//! exit on 4|6|46                ->  ok
+//! exit off                      ->  ok
+//! exit check                    ->  ok
 //! anything refused              ->  err <why>
 //! ```
+//!
+//! `exit` carries this device's traffic to its exit node
+//! (`crate::l3::exit_route::exit_plan` decides which routes; the daemon sends
+//! `exit_route::helper_lines`). `exit pin` keeps one public host address
+//! (`exit_route::pinnable`) or one private IPv4 range
+//! (`exit_route::PRIVATE_V4`) on the ordinary path: a route through the
+//! gateway of the system default route, which the HELPER reads itself
+//! (`route -n get default`), never one the request names. `exit on` adds
+//! the two halves of the default route of each family
+//! (`exit_route::split_halves`) on this connection's utun. `exit off`
+//! removes both; `exit check` moves the pins to a new default gateway (a
+//! new network, sleep and wake). All of it is the connection's, removed when
+//! it ends; the pins are also recorded in [`EXIT_PINS`] so a helper killed
+//! outright removes them when launchd starts it again.
 //!
 //! `dns set <label> [<alias>]` points the system resolver at the device-name
 //! responder ([`crate::l3::dns::RESPONDER_V6`], on this connection's utun) for
@@ -82,8 +100,14 @@ pub fn launchd_sockets(owner: u32) -> String {
 /// does not know (its parser is strict), so a newer request fails closed
 /// there; the daemon then registers the label alone. 4: launchd holds the
 /// socket (the plist's `Sockets`), so it exists and listens whenever the job
-/// is loaded and a client never races the helper's start.
-pub const PROTOCOL: u32 = 4;
+/// is loaded and a client never races the helper's start. 5: `exit` (split
+/// default routes to an exit node, and host routes around them).
+pub const PROTOCOL: u32 = 5;
+
+/// Where the helper records the exit pins it installed, so a helper that was
+/// killed before it could remove them removes them at its next start. In
+/// /var/run, so a reboot (which clears the routes too) clears it.
+pub const EXIT_PINS: &str = "/var/run/autumated.tunlion.utun-helper.exit-pins";
 
 /// The helper's reply reason for a request form it does not know. Every
 /// protocol so far has sent exactly this, so a newer request to an older
@@ -201,6 +225,134 @@ pub enum Request {
     Route { add: bool, net: Prefix },
     /// `Some`: route the domains to the responder; `None`: withdraw them.
     Dns(Option<DnsDomains>),
+    Exit(ExitRequest),
+}
+
+/// One `exit` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitRequest {
+    /// Keep this prefix on the ordinary path, through the default gateway.
+    Pin(Prefix),
+    Unpin(Prefix),
+    /// The split default routes of these families on this connection's utun.
+    On { v4: bool, v6: bool },
+    /// Remove the split routes and every pin.
+    Off,
+    /// Re-pin to the current default gateway if it changed.
+    Check,
+}
+
+/// How a pin leaves: through the default route's gateway, or straight out of
+/// its interface when that route names none. Read from the system, never
+/// from a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gateway {
+    Via(String),
+    Interface(String),
+}
+
+impl Gateway {
+    /// The `route` arguments naming it.
+    fn route_args(&self) -> Vec<String> {
+        match self {
+            Gateway::Via(g) => vec![g.clone()],
+            Gateway::Interface(i) => vec!["-interface".into(), i.clone()],
+        }
+    }
+
+    /// Does it leave through `dev`?
+    pub fn through(&self, dev: &str) -> bool {
+        matches!(self, Gateway::Interface(i) if i == dev)
+    }
+}
+
+/// One installed exit pin: the prefix and the gateway it was pinned to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub net: Prefix,
+    pub gw: Gateway,
+}
+
+/// The default route `route -n get [-inet6] default` prints: its gateway
+/// (with any `%scope`), or its interface when the gateway is a link. `None`
+/// when there is no default route. Pure.
+pub fn parse_route_get(text: &str) -> Option<Gateway> {
+    let field = |k: &str| {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix(k))
+            .filter_map(|v| v.trim_start().strip_prefix(':'))
+            .map(|v| v.trim().to_string())
+            .find(|v| !v.is_empty())
+    };
+    let iface = field("interface");
+    match field("gateway") {
+        Some(g) if g.split('%').next().is_some_and(|a| a.parse::<IpAddr>().is_ok()) => Some(Gateway::Via(g)),
+        _ => iface.map(Gateway::Interface),
+    }
+}
+
+/// The `/sbin/route` arguments that add or delete one pin. Pure.
+pub fn pin_route_args(add: bool, pin: &Pin) -> Vec<String> {
+    let host = pin.net.len == if pin.net.addr.is_ipv4() { 32 } else { 128 };
+    let mut args: Vec<String> = vec![
+        "-q".into(),
+        "-n".into(),
+        if add { "add" } else { "delete" }.into(),
+        if pin.net.addr.is_ipv4() { "-inet" } else { "-inet6" }.into(),
+    ];
+    if host {
+        args.extend(["-host".to_string(), pin.net.addr.to_string()]);
+    } else {
+        args.extend(["-net".to_string(), pin.net.to_string()]);
+    }
+    args.extend(pin.gw.route_args());
+    args
+}
+
+/// The pins that must move because the default gateway of their family is
+/// now another one: (the old pin, the new). A family with no default route
+/// now keeps its pins. Pure.
+pub fn repins(pins: &[Pin], gw4: Option<&Gateway>, gw6: Option<&Gateway>) -> Vec<(Pin, Pin)> {
+    pins.iter()
+        .filter_map(|p| {
+            let now = if p.net.addr.is_ipv4() { gw4 } else { gw6 }?;
+            (*now != p.gw).then(|| (p.clone(), Pin { net: p.net, gw: now.clone() }))
+        })
+        .collect()
+}
+
+/// [`EXIT_PINS`]' text: one pin a line. Pure.
+pub fn pins_record(pins: &[Pin]) -> String {
+    pins.iter()
+        .map(|p| match &p.gw {
+            Gateway::Via(g) => format!("{} via {g}\n", p.net),
+            Gateway::Interface(i) => format!("{} interface {i}\n", p.net),
+        })
+        .collect()
+}
+
+/// [`pins_record`] read back; a line that does not parse is skipped. Pure.
+pub fn parse_pins_record(text: &str) -> Vec<Pin> {
+    text.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let [net, kind, gw] = w[..] else { return None };
+            let net: Prefix = net.parse().ok()?;
+            let gw = match kind {
+                "via" => Gateway::Via(gw.to_string()),
+                "interface" => Gateway::Interface(gw.to_string()),
+                _ => return None,
+            };
+            Some(Pin { net, gw })
+        })
+        .collect()
+}
+
+/// May `net` be pinned? A public host address, or exactly one of the private
+/// IPv4 ranges an exit route leaves local. Pure.
+pub fn exit_pin_allowed(net: Prefix) -> bool {
+    let host = net.len == if net.addr.is_ipv4() { 32 } else { 128 };
+    (host && crate::l3::exit_route::pinnable(net.addr)) || crate::l3::exit_route::PRIVATE_V4.contains(&net.to_string().as_str())
 }
 
 /// Parse one request line (without its newline). Strict: exact token count,
@@ -238,6 +390,21 @@ pub fn parse(line: &str) -> Result<Request, String> {
         }
         ["dns", "set", rest @ ..] if !rest.is_empty() => Ok(Request::Dns(Some(DnsDomains::new(rest)?))),
         ["dns", "clear"] => Ok(Request::Dns(None)),
+        ["exit", verb @ ("pin" | "unpin"), cidr] => {
+            let net: Prefix = cidr.parse()?;
+            if masked(net) != net.addr {
+                return Err(format!("{cidr} has host bits set"));
+            }
+            Ok(Request::Exit(if *verb == "pin" { ExitRequest::Pin(net) } else { ExitRequest::Unpin(net) }))
+        }
+        ["exit", "on", fam] => match *fam {
+            "4" => Ok(Request::Exit(ExitRequest::On { v4: true, v6: false })),
+            "6" => Ok(Request::Exit(ExitRequest::On { v4: false, v6: true })),
+            "46" => Ok(Request::Exit(ExitRequest::On { v4: true, v6: true })),
+            f => Err(format!("exit on takes 4, 6 or 46, not {f}")),
+        },
+        ["exit", "off"] => Ok(Request::Exit(ExitRequest::Off)),
+        ["exit", "check"] => Ok(Request::Exit(ExitRequest::Check)),
         _ => Err(UNKNOWN_REQUEST.into()),
     }
 }
@@ -291,6 +458,8 @@ pub struct Host<'a> {
     pub routes: &'a [(Prefix, String)],
     /// Addresses this connection put on its own utun.
     pub own: &'a [IpAddr],
+    /// Exit pins this connection installed (through the default gateway).
+    pub own_pins: &'a [Prefix],
     /// This connection's utun, once open.
     pub own_if: Option<&'a str>,
     /// Public prefixes the installer allowed (root-owned, from the plist).
@@ -316,7 +485,7 @@ impl Host<'_> {
         }
         self.routes
             .iter()
-            .filter(|(r, dev)| r.len > 0 && Some(dev.as_str()) != self.own_if)
+            .filter(|(r, dev)| r.len > 0 && Some(dev.as_str()) != self.own_if && !self.own_pins.contains(r))
             .filter(|(r, _)| !(r.len == if r.addr.is_ipv4() { 32 } else { 128 } && mine(&r.addr)))
             .find(|(r, _)| overlaps(net, *r))
             .map(|(r, dev)| format!("the existing route {}/{} via {dev}", masked(*r), r.len))
@@ -442,6 +611,12 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
                 return Err(format!("{net} overlaps {other}"));
             }
         }
+        Request::Exit(ExitRequest::Pin(net) | ExitRequest::Unpin(net)) => {
+            if !exit_pin_allowed(net) {
+                return Err(format!("{net} is neither a public host address nor a private range an exit route leaves local"));
+            }
+        }
+        Request::Exit(_) => {}
         Request::Dns(None) => {}
         Request::Dns(Some(domains)) => {
             for (label, upstream) in domains.labels().iter().zip(host.upstream) {
@@ -582,6 +757,8 @@ pub struct Lease {
     pub name: String,
     pub addrs: Vec<IpAddr>,
     pub routes: Vec<Prefix>,
+    /// Exit pins: routes through the default gateway, not on the utun.
+    pub pins: Vec<Pin>,
 }
 
 /// The helper's single owner of every utun it creates. A lease belongs to the
@@ -626,7 +803,7 @@ impl Ownership {
         if let Some(old) = self.retired.iter().find(|l| l.addrs.contains(&addr)) {
             return Err(format!("the previous utun {} holding {addr} was not removed", old.name));
         }
-        self.live = Some(Lease { conn, name: name.to_string(), addrs: vec![addr], routes: Vec::new() });
+        self.live = Some(Lease { conn, name: name.to_string(), addrs: vec![addr], routes: Vec::new(), pins: Vec::new() });
         Ok(())
     }
 
@@ -662,6 +839,26 @@ impl Ownership {
             return Err(format!("{net} was not added by this connection"));
         }
         Ok(())
+    }
+
+    pub fn add_pin(&mut self, conn: u64, pin: Pin) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        l.pins.retain(|p| p.net != pin.net);
+        l.pins.push(pin);
+        Ok(())
+    }
+
+    /// Stop owning the pin on `net`; the pin, if this connection had one.
+    pub fn take_pin(&mut self, conn: u64, net: Prefix) -> Result<Option<Pin>, String> {
+        let l = self.owner(conn)?;
+        let at = l.pins.iter().position(|p| p.net == net);
+        Ok(at.map(|i| l.pins.remove(i)))
+    }
+
+    /// Every pin the helper still owns, live and retired: what [`EXIT_PINS`]
+    /// records.
+    pub fn all_pins(&self) -> Vec<Pin> {
+        self.live.iter().chain(&self.retired).flat_map(|l| l.pins.clone()).collect()
     }
 
     /// The connection ended: its lease stops being live and is returned for
@@ -701,6 +898,7 @@ trait LeaseHost {
     fn remove_addr(&mut self, dev: &str, addr: IpAddr) -> Result<(), String>;
     fn remove_route(&mut self, dev: &str, net: Prefix) -> Result<(), String>;
     fn destroy(&mut self, dev: &str) -> Result<(), String>;
+    fn remove_pin(&mut self, pin: &Pin) -> Result<(), String>;
 }
 
 /// An address the kernel puts on a utun by itself: IPv6 link-local and
@@ -715,6 +913,20 @@ fn kernel_managed_addr(addr: IpAddr) -> bool {
 /// interface alive and make `destroy` fail; that is best effort once its state
 /// is gone, while real removal or verification failures are returned.
 fn cleanup_lease(host: &mut impl LeaseHost, lease: &Lease, live: Option<&Lease>) -> Result<(), String> {
+    let utun = cleanup_utun(host, lease, live);
+    // The exit pins after the utun's routes: with the split routes gone first,
+    // nothing is captured while the pins go. A pin left behind routes one
+    // address the ordinary way, so it is logged, never a reason to keep the
+    // lease (which would block the next `open`).
+    for pin in &lease.pins {
+        if let Err(e) = host.remove_pin(pin) {
+            eprintln!("could not remove the exit pin {}: {e}", pin.net);
+        }
+    }
+    utun
+}
+
+fn cleanup_utun(host: &mut impl LeaseHost, lease: &Lease, live: Option<&Lease>) -> Result<(), String> {
     if live.is_some_and(|l| l.name == lease.name) {
         return Err(format!("retired utun {} is now owned by a live connection", lease.name));
     }
@@ -1103,6 +1315,8 @@ mod shell {
         }
         // A key left by a helper that did not get to clean up (a crash).
         let _ = scutil(&dns_script(None));
+        // And the exit pins such a helper recorded.
+        clear_recorded_pins();
         // `launchctl bootout` (uninstall) sends SIGTERM: remove both keys
         // then, from a thread of its own (no work in a signal handler).
         // SIGTERM is blocked here, before any other thread exists, so every
@@ -1122,6 +1336,7 @@ mod shell {
                         eprintln!("could not remove {} on helper exit: {e}", lease.name);
                     }
                 }
+                let _ = std::fs::remove_file(EXIT_PINS);
                 std::process::exit(0);
             });
         }
@@ -1203,6 +1418,9 @@ mod shell {
                     Ok(()) => ownership().retired_done(&lease.name),
                     Err(e) => eprintln!("could not remove {} after its connection ended: {e}", lease.name),
                 }
+                if !lease.pins.is_empty() {
+                    record_pins();
+                }
             }
             // Dropping the helper's copy closes the descriptor; the interface
             // is already gone when removal succeeded.
@@ -1242,6 +1460,165 @@ mod shell {
 
         fn destroy(&mut self, dev: &str) -> Result<(), String> {
             super::super::macos::destroy_utun(dev).map_err(|e| format!("{e:#}"))
+        }
+
+        fn remove_pin(&mut self, pin: &Pin) -> Result<(), String> {
+            route_pin(false, pin).map(|_| ()).map_err(|e| format!("{e:#}"))
+        }
+    }
+
+    /// Add or delete one exit pin. `Ok(false)`: the add found the route
+    /// already there (someone else's, so not ours to own or remove), or the
+    /// delete found it gone.
+    fn route_pin(add: bool, pin: &Pin) -> Result<bool> {
+        let args = pin_route_args(add, pin);
+        let out = crate::l3::command("/sbin/route").args(&args).output().context("exec route")?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let benign = if add { err.contains("File exists") } else { err.contains("not in table") || err.contains("No such process") };
+        if benign {
+            return Ok(false);
+        }
+        bail!("route {}: {}", args.join(" "), err.trim())
+    }
+
+    /// The system default route's gateway for one family, read now.
+    fn default_gateway(v6: bool) -> Result<Option<Gateway>> {
+        let mut c = crate::l3::command("/sbin/route");
+        c.args(["-n", "get"]);
+        if v6 {
+            c.arg("-inet6");
+        }
+        let out = c.arg("default").output().context("exec route get")?;
+        // No default route: `route get` fails ("not in table").
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_route_get(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// Write every pin the helper owns to [`EXIT_PINS`] (none: remove it).
+    fn record_pins() {
+        let pins = ownership().all_pins();
+        let r = if pins.is_empty() {
+            std::fs::remove_file(EXIT_PINS).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        } else {
+            std::fs::write(EXIT_PINS, pins_record(&pins))
+        };
+        if let Err(e) = r {
+            eprintln!("could not record the exit pins in {EXIT_PINS}: {e}");
+        }
+    }
+
+    /// Remove the pins a helper that did not get to clean up recorded.
+    fn clear_recorded_pins() {
+        let Ok(text) = std::fs::read_to_string(EXIT_PINS) else { return };
+        for pin in parse_pins_record(&text) {
+            if let Err(e) = route_pin(false, &pin) {
+                eprintln!("could not remove the recorded exit pin {}: {e:#}", pin.net);
+            }
+        }
+        let _ = std::fs::remove_file(EXIT_PINS);
+    }
+
+    /// Carry out one validated `exit` request for connection `conn` on its
+    /// utun `name`.
+    fn exit_request(conn: u64, name: &str, x: ExitRequest) -> Result<(), String> {
+        let e = |e: anyhow::Error| format!("{e:#}");
+        match x {
+            ExitRequest::Pin(net) => {
+                let gw = default_gateway(net.addr.is_ipv6())
+                    .map_err(e)?
+                    .ok_or_else(|| format!("no default route to keep {net} on"))?;
+                if gw.through(name) {
+                    return Err(format!("the default route leaves through {name} itself"));
+                }
+                let pin = Pin { net, gw };
+                let ours = ownership().live_for(conn).is_some_and(|l| l.pins.contains(&pin));
+                // Added now, or already ours: owned. Already there and not
+                // ours: someone else's route keeps it local; leave it be.
+                if route_pin(true, &pin).map_err(e)? || ours {
+                    ownership().add_pin(conn, pin)?;
+                    record_pins();
+                }
+                Ok(())
+            }
+            ExitRequest::Unpin(net) => {
+                let taken = ownership().take_pin(conn, net)?;
+                if let Some(pin) = taken {
+                    record_pins();
+                    route_pin(false, &pin).map_err(e)?;
+                }
+                Ok(())
+            }
+            ExitRequest::On { v4, v6 } => {
+                for half in crate::l3::exit_route::split_halves(v4, v6) {
+                    let net: Prefix = half.parse()?;
+                    super::super::macos::route(true, &half, name).map_err(e)?;
+                    if !routes_here(net, name) {
+                        return Err(format!("{half} is not routed to {name} after `route add` (another VPN holds it, or {name} has no address of that family)"));
+                    }
+                    ownership().add_route(conn, net)?;
+                }
+                Ok(())
+            }
+            ExitRequest::Off => {
+                // The split routes first: nothing is captured while the pins go.
+                let mut failed = Vec::new();
+                for half in crate::l3::exit_route::split_halves(true, true) {
+                    let net: Prefix = half.parse()?;
+                    if ownership().live_for(conn).is_some_and(|l| l.routes.contains(&net)) {
+                        match super::super::macos::route(false, &half, name) {
+                            Ok(()) => ownership().del_route(conn, net)?,
+                            Err(err) => failed.push(format!("{half}: {err:#}")),
+                        }
+                    }
+                }
+                let pins = ownership().live_for(conn).map(|l| l.pins.clone()).unwrap_or_default();
+                for pin in pins {
+                    match route_pin(false, &pin) {
+                        Ok(_) => {
+                            ownership().take_pin(conn, pin.net)?;
+                        }
+                        Err(err) => failed.push(format!("{}: {err:#}", pin.net)),
+                    }
+                }
+                record_pins();
+                if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+            }
+            ExitRequest::Check => {
+                let pins = ownership().live_for(conn).map(|l| l.pins.clone()).unwrap_or_default();
+                if pins.is_empty() {
+                    return Ok(());
+                }
+                // A new network (or a wake on another one): the pins move to
+                // its gateway.
+                let (gw4, gw6) = (default_gateway(false).map_err(e)?, default_gateway(true).map_err(e)?);
+                let moves = repins(&pins, gw4.as_ref(), gw6.as_ref());
+                for (old, new) in &moves {
+                    if new.gw.through(name) {
+                        continue;
+                    }
+                    let _ = route_pin(false, old);
+                    ownership().take_pin(conn, old.net)?;
+                    if route_pin(true, new).map_err(e)? {
+                        ownership().add_pin(conn, new.clone())?;
+                    }
+                }
+                if !moves.is_empty() {
+                    record_pins();
+                }
+                // A pin the system dropped (its interface went down and came
+                // back on the same gateway) goes back.
+                let table = routing_table().map_err(e)?;
+                let pins = ownership().live_for(conn).map(|l| l.pins.clone()).unwrap_or_default();
+                for pin in pins.iter().filter(|p| !table.iter().any(|(r, dev)| *r == p.net && dev != name)) {
+                    route_pin(true, pin).map_err(e)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1365,12 +1742,13 @@ mod shell {
             }
             _ => (Vec::new(), [unknown; 2]),
         };
-        let (own, own_if, opened) = {
+        let (own, own_if, own_pins, opened) = {
             let o = ownership();
             let lease = o.live();
             (
                 lease.map(|l| l.addrs.clone()).unwrap_or_default(),
                 lease.map(|l| l.name.clone()),
+                lease.map(|l| l.pins.iter().map(|p| p.net).collect::<Vec<_>>()).unwrap_or_default(),
                 o.live_for(st.conn).is_some(),
             )
         };
@@ -1379,6 +1757,7 @@ mod shell {
             subnets: &subnets,
             routes: &routes,
             own: &own,
+            own_pins: &own_pins,
             own_if: own_if.as_deref(),
             allow: st.allow,
             resolver_domains: &resolver_domains,
@@ -1425,6 +1804,11 @@ mod shell {
             }
             Request::Dns(domains) => {
                 scutil(&dns_script(domains)).map_err(e)?;
+                Ok(None)
+            }
+            Request::Exit(x) => {
+                let name = ownership().live_for(st.conn).expect("validated").name.clone();
+                exit_request(st.conn, &name, x)?;
                 Ok(None)
             }
         }
@@ -1747,6 +2131,7 @@ ff00::/8                                ::1                                     
             subnets,
             routes,
             own,
+            own_pins: &[],
             own_if: Some("utun4"),
             allow: &[],
             resolver_domains: &[],
@@ -2179,6 +2564,12 @@ ff00::/8                                ::1                                     
             Ok(())
         }
 
+        fn remove_pin(&mut self, pin: &Pin) -> Result<(), String> {
+            self.ops.push(format!("remove-pin {}", pin.net));
+            self.routes.retain(|(r, _)| *r != pin.net);
+            Ok(())
+        }
+
         fn destroy(&mut self, dev: &str) -> Result<(), String> {
             self.ops.push(format!("destroy {dev}"));
             if let Some(e) = &self.fail_destroy {
@@ -2195,6 +2586,7 @@ ff00::/8                                ::1                                     
             name: name.to_string(),
             addrs: vec![a(ME6), a(ME4)],
             routes: vec![p("fdf1:1af7:c30d::/48"), p("198.18.0.0/15")],
+            pins: Vec::new(),
         }
     }
 
@@ -2402,5 +2794,121 @@ ff00::/8                                ::1                                     
         );
         drop(owned);
         drop(b);
+    }
+
+    /// `exit` requests parse strictly and validate to exactly public host
+    /// pins, the private ranges, the split halves, off and check, after open.
+    #[test]
+    fn exit_requests_are_strict() {
+        let (own, addrs, subnets) = (vec![a(ME6)], vec![a(ME6)], Vec::new());
+        let h = host(&own, &addrs, &subnets);
+        for ok in ["exit pin 162.35.114.254/32", "exit pin 2606:4700::1/128", "exit pin 10.0.0.0/8", "exit unpin 192.168.0.0/16", "exit on 4", "exit on 6", "exit on 46", "exit off", "exit check"] {
+            let req = parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(validate(&req, true, &h), Ok(()), "{ok}");
+            assert_eq!(validate(&req, false, &h), Err("open first".into()), "{ok}");
+        }
+        for refused in [
+            "exit pin 192.168.0.5/32",
+            "exit pin 10.9.0.0/16",
+            "exit pin 8.8.0.0/16",
+            "exit pin 198.18.0.5/32",
+            "exit pin 127.0.0.1/32",
+            "exit pin fdf1:1af7:c30d::1/128",
+            "exit pin 0.0.0.0/1",
+        ] {
+            let req = parse(refused).unwrap();
+            assert!(validate(&req, true, &h).is_err(), "{refused}");
+        }
+        for bad in ["exit on", "exit on 5", "exit pin 1.2.3.4/24", "exit pin 1.2.3.4", "exit", "exit off now", "exit via 1.2.3.4/32 192.168.0.1"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The gateway is read from `route get default`, never from a request:
+    /// an address (with its scope), or the interface when the route is a link.
+    #[test]
+    fn the_default_gateway_is_read_from_route_get() {
+        let v4 = "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.168.0.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n";
+        assert_eq!(parse_route_get(v4), Some(Gateway::Via("192.168.0.1".into())));
+        let v6 = "   route to: ::\ndestination: default\n    gateway: fe80::1%en0\n  interface: en0\n";
+        assert_eq!(parse_route_get(v6), Some(Gateway::Via("fe80::1%en0".into())));
+        let link = "   route to: default\ndestination: default\n  interface: ppp0\n";
+        assert_eq!(parse_route_get(link), Some(Gateway::Interface("ppp0".into())));
+        assert_eq!(parse_route_get("route: writing to routing socket: not in table\n"), None);
+    }
+
+    #[test]
+    fn pin_routes_name_the_host_or_the_range_and_the_gateway() {
+        let host = Pin { net: p("162.35.114.254/32"), gw: Gateway::Via("192.168.0.1".into()) };
+        assert_eq!(pin_route_args(true, &host), ["-q", "-n", "add", "-inet", "-host", "162.35.114.254", "192.168.0.1"]);
+        let range = Pin { net: p("10.0.0.0/8"), gw: Gateway::Interface("en0".into()) };
+        assert_eq!(pin_route_args(false, &range), ["-q", "-n", "delete", "-inet", "-net", "10.0.0.0/8", "-interface", "en0"]);
+        let v6 = Pin { net: p("2606:4700::1/128"), gw: Gateway::Via("fe80::1%en0".into()) };
+        assert_eq!(pin_route_args(true, &v6)[3..6], ["-inet6", "-host", "2606:4700::1"]);
+    }
+
+    /// A new network (or a wake on another one) moves every pin of that
+    /// family to the new gateway; no default route keeps them as they are.
+    #[test]
+    fn pins_move_to_a_new_gateway() {
+        let old = Gateway::Via("192.168.0.1".into());
+        let new = Gateway::Via("10.0.0.1".into());
+        let pins = vec![
+            Pin { net: p("162.35.114.254/32"), gw: old.clone() },
+            Pin { net: p("2606:4700::1/128"), gw: Gateway::Via("fe80::1%en0".into()) },
+        ];
+        assert!(repins(&pins, Some(&old), None).is_empty());
+        let moved = repins(&pins, Some(&new), None);
+        assert_eq!(moved, vec![(pins[0].clone(), Pin { net: pins[0].net, gw: new.clone() })]);
+        assert!(repins(&pins, None, None).is_empty(), "offline: nothing to move to");
+        let record = pins_record(&pins);
+        assert_eq!(parse_pins_record(&record), pins, "{record}");
+        assert_eq!(parse_pins_record("garbage\n1.2.3.4/32 via\n"), Vec::new());
+    }
+
+    /// A connection that ends takes its exit with it: the split routes on its
+    /// utun, then the pins through the gateway, whatever else happens.
+    #[test]
+    fn a_retired_lease_removes_its_exit_routes_then_its_pins() {
+        let pin = Pin { net: p("162.35.114.254/32"), gw: Gateway::Via("192.168.0.1".into()) };
+        let mut lease = owned_lease("utun4");
+        lease.routes.extend([p("0.0.0.0/1"), p("128.0.0.0/1")]);
+        lease.pins.push(pin.clone());
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4)])].into(),
+            routes: vec![
+                (p("fdf1:1af7:c30d::/48"), "utun4".into()),
+                (p("198.18.0.0/15"), "utun4".into()),
+                (p("0.0.0.0/1"), "utun4".into()),
+                (p("128.0.0.0/1"), "utun4".into()),
+                (pin.net, "en0".into()),
+            ],
+            ..MockHost::default()
+        };
+        assert_eq!(cleanup_lease(&mut host, &lease, None), Ok(()));
+        assert!(host.routes.is_empty(), "{:?}", host.routes);
+        let pin_at = host.ops.iter().position(|o| o.starts_with("remove-pin")).expect("the pin goes");
+        let half_at = host.ops.iter().position(|o| o.ends_with("0.0.0.0/1")).expect("the half goes");
+        assert!(half_at < pin_at, "{:?}", host.ops);
+        // Even when the utun is already gone.
+        let mut gone = MockHost { routes: vec![(pin.net, "en0".into())], ..MockHost::default() };
+        assert_eq!(cleanup_lease(&mut gone, &lease, None), Ok(()));
+        assert!(gone.routes.is_empty());
+    }
+
+    /// The connection's own pins are not "another route": a granted subnet
+    /// inside a pinned private range still goes on the utun.
+    #[test]
+    fn own_pins_do_not_block_a_subnet_route() {
+        let (own, addrs, subnets) = (vec![a(ME6)], vec![a(ME6)], Vec::new());
+        let mut routes = parse_routes(NETSTAT).unwrap();
+        routes.push((p("172.16.0.0/12"), "en0".into()));
+        let req = parse("route add 172.20.0.0/16").unwrap();
+        let pinned = [p("172.16.0.0/12")];
+        let base = host(&own, &addrs, &subnets);
+        let foreign = Host { routes: &routes, ..host(&own, &addrs, &subnets) };
+        assert!(validate(&req, true, &foreign).is_err(), "someone else's 172.16/12");
+        let mine = Host { routes: &routes, own_pins: &pinned, ..base };
+        assert_eq!(validate(&req, true, &mine), Ok(()));
     }
 }

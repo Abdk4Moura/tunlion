@@ -238,13 +238,13 @@ impl HostServices for CliHost {
         >,
     > {
         // Host facts travel in, rather than the library reading CLI settings:
-        // the signaling addresses to carve out of an
+        // the named underlay (signaling, STUN, TURN) to keep off an
         // exit route, the terminal sink, and the PERSISTED announce sequence.
         // The sequence is opened here, before the receive loop starts, so an
         // announce signed in the loop takes its number from memory.
         let seq = crate::overlay::announce_seq();
         let opts = filament_peerloop::l3::L3Options {
-            signaling_addrs: crate::exit_route::signaling_addrs(),
+            underlay_addrs: Arc::new(crate::exit_route::underlay_addrs),
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
             access: Arc::new(crate::l3::access_inputs),

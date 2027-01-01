@@ -157,12 +157,14 @@ pub struct Served {
     pub facts: filament_overlay::Facts,
 }
 
-/// The routers whose exit route is installed on this device, and the one in
-/// use ([`exit_choice`]).
+/// The routers whose exit route is accepted on this device, the one chosen
+/// ([`exit_choice`]), and the one in use: the chosen one only while its
+/// routes are installed in the routing table (`l3::exit_in_use`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Exits {
     pub allowed: Vec<String>,
     pub chosen: Option<String>,
+    pub in_use: Option<String>,
 }
 
 /// Which exit node this device wants (the `exit-node` setting).
