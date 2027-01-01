@@ -1,11 +1,11 @@
 # L1 PAKE pairing — protocol spec (L1-0 output)
 
-Status: **SPEC / spike-validated. NOT IMPLEMENTED.** This is the reviewable
-design produced by the L1-0 de-risking spike (`spike/`). It closes the
+Status: **implemented.** Pairing by spoken code runs this PAKE in the CLI,
+the browser and Android (`pake/`, `crates/filament-pair`). This document began
+as the reviewable design from the L1-0 de-risking spike (`spike/`). It closes the
 first-pairing server-MITM gap by running a real PAKE over the spoken code
-*before* any DataChannel exists. A follow-up implementation agent builds the
-real pairing change from this; until then the production pairing path is
-unchanged. Crypto-critical: this document is a human-review checkpoint.
+*before* any DataChannel exists. Crypto-critical: this document is a
+human-review checkpoint for any change to the pairing ceremony.
 
 Spike that backs every claim below: `spike/run.sh` (native gates +
 WASM↔native interop). Crate: `spake2 = "=0.4.0"` (RustCrypto/PAKEs).

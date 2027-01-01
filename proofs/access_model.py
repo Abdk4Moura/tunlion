@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Reference model of the tunlion access rules (design, not yet built).
+"""Reference model of the tunlion access rules (built: crates/tunlion-access).
 
-Design: docs/design/access.md. Contract: CONTRACT.md "Access model (design
-for, not yet implemented)". The Rust engine (`tunlion-access`) must reproduce
+Design: docs/design/access.md. Contract: CONTRACT.md "Access model". The Rust engine (`tunlion-access`) must reproduce
 this model's decisions and reasons (proofs/access_vectors.json).
 
 `Engine.decide(t, s, verb, arg)` is the reference decision: it returns

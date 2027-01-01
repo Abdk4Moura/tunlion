@@ -1377,9 +1377,9 @@ the peer's verified device identity, and checks the requested action
 against it (`ceiling_covers_action`). Anything outside the ceiling needs
 an explicit grant exactly as before.
 
-## Access model (design for, not yet implemented)
+## Access model
 
-**Status: DESIGN FOR. Nothing below is implemented.** It is normative for the
+**Status: implemented** (`crates/tunlion-access`). It was written as the design for the
 implementation PRs in `docs/design/access.md` (section 19), which also has the
 user flows and formats. The Python reference model `proofs/access_model.py`
 (a required Proof step) states the same rules; the Rust engine must reproduce
