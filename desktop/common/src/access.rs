@@ -518,33 +518,17 @@ pub fn draft_args(d: &Draft, preview: bool) -> Vec<String> {
     a
 }
 
-/// The same grant, ending an hour after its end (or now), for Extend; the
-/// old one is revoked after it.
-pub fn extend_args(r: &Rule, now: u64) -> Vec<Vec<String>> {
-    let d = Draft { never: false, who: r.who.clone(), verb: r.verb.clone(), on: r.on.clone(), until: Some(r.until.unwrap_or(now).max(now) + 3600) };
-    vec![draft_args(&d, false), revoke_args(&r.name)]
+/// `grants end-rule RULE --json`: End now and Revoke. The CLI ends the rule
+/// as it lists it at that moment (the one that replaced it, when Extend
+/// replaced it), as one change.
+pub fn end_rule_args(name: &str) -> Vec<String> {
+    vec!["grants".into(), "end-rule".into(), name.into(), "--json".into()]
 }
 
-/// The rule `was` as the CLI lists it now (`listed`, a `rules --json` read
-/// just before acting): itself while it counts or is queued; once revoked or
-/// ended, the one rule that replaced it (the same who, verb and on, counting
-/// now), as Extend replaces a rule by a new one. None: it is gone, or more
-/// than one rule could be it. The page acts on this, never on the id it drew
-/// from an older read. Pure.
-pub fn current_rule<'a>(listed: &'a [Rule], was: &Rule) -> Option<&'a Rule> {
-    let live = |r: &&Rule| r.state == "counts" || r.state == "queued";
-    if let Some(r) = listed.iter().filter(live).find(|r| r.name == was.name) {
-        return Some(r);
-    }
-    let same: Vec<&Rule> = listed.iter().filter(live).filter(|r| r.never == was.never && r.who == was.who && r.verb == was.verb && r.on == was.on).collect();
-    match same.as_slice() {
-        [one] => Some(one),
-        _ => None,
-    }
-}
-
-pub fn revoke_args(name: &str) -> Vec<String> {
-    vec!["revoke".into(), name.into(), "--json".into()]
+/// `grants extend-rule RULE --json`: Extend 1 hour. The CLI signs the later
+/// rule and revokes the old one as one change, and says the end it gave.
+pub fn extend_rule_args(name: &str) -> Vec<String> {
+    vec!["grants".into(), "extend-rule".into(), name.into(), "--json".into()]
 }
 
 /// A queued rule, confirmed with owner proof or discarded: that one item.
@@ -1244,23 +1228,6 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 mod tests {
     use super::*;
 
-    /// The page acts on the rule the CLI lists now: itself, the one rule that
-    /// replaced it, or nothing.
-    #[test]
-    fn a_rule_is_acted_on_as_the_cli_lists_it_now() {
-        let v = serde_json::from_str(include_str!("../access-contract/rules.json")).unwrap();
-        let all = rules(&v).unwrap();
-        let was = all.iter().find(|r| r.state == "counts").unwrap().clone();
-        assert_eq!(current_rule(&all, &was).map(|r| r.name.as_str()), Some(was.name.as_str()));
-        let mut later = all.clone();
-        later.iter_mut().find(|r| r.name == was.name).unwrap().state = "revoked".into();
-        let mut next = was.clone();
-        next.name = "f".repeat(64);
-        later.push(next);
-        assert_eq!(current_rule(&later, &was).map(|r| r.name.as_str()), Some("f".repeat(64).as_str()), "the replacement, never the revoked id");
-        later.pop();
-        assert_eq!(current_rule(&later, &was), None, "gone: nothing to act on");
-    }
 
     /// The rules' name meets a device row at its key only (any case): a row
     /// whose key name happens to equal the rules' label is another device.
@@ -1335,13 +1302,14 @@ mod tests {
         assert_eq!(group_args("laptops", true, "build-1", true), ["group", "laptops", "add", "build-1", "--preview", "--json"]);
     }
 
+    /// End now, Revoke and Extend on the Rules page are the CLI's actions by
+    /// the rule's name: the CLI picks the rule as it lists it then, and signs
+    /// the change.
     #[test]
-    fn extend_regrants_an_hour_past_the_end_then_revokes_the_old() {
+    fn rule_actions_are_the_clis_by_name() {
         let r = all();
-        let steps = extend_args(&r[3], 1796394900);
-        assert_eq!(steps[0], ["grant", &format!("group:{}", r[3].who.id), "folders", "--on", "dovm", "--until", &(1796407200u64 + 3600).to_string(), "--json"]);
-        assert_eq!(r[3].who.id.len(), 32, "the rule names its group by id");
-        assert_eq!(steps[1], ["revoke", &r[3].name, "--json"]);
+        assert_eq!(end_rule_args(&r[3].name), ["grants", "end-rule", &r[3].name, "--json"]);
+        assert_eq!(extend_rule_args(&r[3].name), ["grants", "extend-rule", &r[3].name, "--json"]);
     }
 
     #[test]

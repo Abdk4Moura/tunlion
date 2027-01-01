@@ -1,7 +1,7 @@
 //! Revoke and End now ask first. Each takes access away, so a press asks
 //! "Revoke <the rule>?" (or "End <the rule> now?") with Cancel as the
 //! default: Cancel, Return and Escape run nothing; only the asked action
-//! runs `revoke NAME`. One component asks for both.
+//! runs the CLI's `grants end-rule NAME`. One component asks for both.
 //!
 //! One test in its own process: the testing platform is installed once.
 #![cfg(unix)]
@@ -27,7 +27,7 @@ case "$1" in
   devices) cat "$d/devices.json" ;;
   requests) cat "$d/requests.json" ;;
   status) cat "$d/status.json" ;;
-  revoke) echo '{"ok":true,"action":"revoke","summary":"s","hash":"h","signed_by":"this device"}' ;;
+  grants) echo '{"ok":true,"action":"revoke","summary":"s","hash":"h","signed_by":"this device"}' ;;
   *) exit 2 ;;
 esac
 "#;
@@ -73,7 +73,7 @@ fn fake() -> PathBuf {
 }
 
 fn revokes(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| l.starts_with("revoke ")).map(str::to_string).collect()
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| l.starts_with("grants end-rule ")).map(str::to_string).collect()
 }
 
 fn find(ui: &pop::AppWindow, label: &str, role: AccessibleRole) -> Option<ElementHandle> {
@@ -131,7 +131,7 @@ fn revoke_and_end_now_ask_first_with_cancel_the_default() {
     btn(&ui, &format!("End now: {}", laptops.spoken)).invoke_accessible_default_action();
     btn(&ui, &format!("End {words} now")).invoke_accessible_default_action();
     until("the end", || g.get_said_kind() == 1);
-    assert_eq!(revokes(&dir), [format!("revoke {} --json", laptops.key)]);
+    assert_eq!(revokes(&dir), [format!("grants end-rule {} --json", laptops.key)]);
     assert_eq!(g.get_said().as_str(), format!("Ended now: {words}."));
     assert!(find(&ui, &ask, AccessibleRole::Groupbox).is_none(), "the question stayed after its answer");
 
@@ -152,7 +152,7 @@ fn revoke_and_end_now_ask_first_with_cancel_the_default() {
     btn(&ui, &format!("Revoke: {}", first.spoken)).invoke_accessible_default_action();
     btn(&ui, &format!("Revoke {words}")).invoke_accessible_default_action();
     until("the revoke", || g.get_said_kind() == 1);
-    assert_eq!(revokes(&dir), [format!("revoke {} --json", first.key)]);
+    assert_eq!(revokes(&dir), [format!("grants end-rule {} --json", first.key)]);
     assert_eq!(g.get_said().as_str(), format!("Revoked: {words}."));
     let _ = std::fs::remove_dir_all(&dir);
 }

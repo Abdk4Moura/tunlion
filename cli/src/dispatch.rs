@@ -2185,6 +2185,9 @@ pub(crate) async fn async_main() -> Result<()> {
             crate::rules_cmd::group_cmd(group, action, devices, preview, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Grants { action: None } => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Grants { action: Some(action @ (crate::cli_def::GrantsAction::EndRule { .. } | crate::cli_def::GrantsAction::ExtendRule { .. })) } => {
+            crate::grant_cmd::rule_cmd(action, ui_caps.json || cli.json, cli.yes).await
+        }
         Cmd::Grants { action: Some(action) } => crate::grant_cmd::access_cmd(action, ui_caps.json || cli.json).await,
         Cmd::Revoke { grant, auth } => {
             crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await

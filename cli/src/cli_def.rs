@@ -1383,6 +1383,29 @@ pub(crate) enum GrantsAction {
         #[arg(long, value_name = "LENGTH", default_value = "1h")]
         by: String,
     },
+    /// End a rule now, by the name `tunlion rules` gives it: the rule as it
+    /// is listed now (the one that replaced it, when `grants extend-rule`
+    /// replaced it), revoked. A rule on this device is ended here; any other
+    /// takes owner proof.
+    EndRule {
+        /// The rule's name, or its first characters
+        #[arg(value_name = "RULE")]
+        rule: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Move a rule's end later, by its name: a new rule with the same who,
+    /// verb and on that ends later, and the old one revoked, as one change.
+    ExtendRule {
+        /// The rule's name, or its first characters
+        #[arg(value_name = "RULE")]
+        rule: String,
+        /// How much later, such as 1h or 30m
+        #[arg(long, value_name = "LENGTH", default_value = "1h")]
+        by: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
     /// Bring back what `grants end` ended: the grants it named, granted again
     /// with the terms they had. Only when `grants end` said it can.
     Restore {
