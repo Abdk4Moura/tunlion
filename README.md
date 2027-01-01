@@ -164,6 +164,13 @@ CLI ─────► direct QUIC ─────────► other CLI (fil
 
 The signaling relay only introduces peers; all traffic is end-to-end encrypted (DTLS in the browser, QUIC between terminals). Self-host everything with `docker compose` using [deploy/README.md](deploy/README.md). Check live hosted signaling and relay status at [status.tunlion.autumated.com](https://status.tunlion.autumated.com).
 
+### Checked, not only tested
+
+The two parts that are easiest to get subtly wrong have a reference model, run in CI on every push ([proof.yml](.github/workflows/proof.yml)):
+
+- **Access rules.** Every allow or deny comes from one engine, `tunlion-access`. [proofs/access_model.py](proofs/access_model.py) is the reference: seeded random scenarios and an exhaustive adversarial search check its invariants, and the Rust engine replays its decisions and reasons from [proofs/access_vectors.json](proofs/access_vectors.json).
+- **Link establishment.** [proofs/establishment_model.py](proofs/establishment_model.py) explores the entire reachable state space of the connection protocol for two and three peers, with and without network faults: no invalid state, no deadlock, and it heals to connected once faults stop. See [proofs/README.md](proofs/README.md).
+
 ## Layout
 
 ```
