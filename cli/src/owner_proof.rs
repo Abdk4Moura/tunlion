@@ -2345,7 +2345,7 @@ pub(crate) fn share_in_store(
     let self_pk = PublicKey::ed25519(self_dev);
     let live_pubs = own_live_publishes(ps.store(), &self_dev);
     if let Some((_, _, other)) = live_pubs.iter().find(|(_, n, p)| *n == name && *p != port) {
-        bail_usage!("This device already shares port {other} as {name}. Pick another name, or rename that one first:  tunlion expose {other} <name>");
+        bail_usage!("This device already shares port {other} as {name}: pick another name for port {port}.");
     }
     let target = Target::Service(self_dev, name.clone());
     let mut n = 0usize;
@@ -6369,7 +6369,7 @@ mod tests {
         }
         // One name per port, one port per name on a device.
         let e = share_in_store(&mut ps, self_dev, sign, 9000, "jellyfin", &alice_only).unwrap_err().to_string();
-        assert_eq!(e, "This device already shares port 8096 as jellyfin. Pick another name, or rename that one first:  tunlion expose 8096 <name>");
+        assert_eq!(e, "This device already shares port 8096 as jellyfin: pick another name for port 9000.");
     }
 
 }

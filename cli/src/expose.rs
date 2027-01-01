@@ -189,7 +189,7 @@ pub fn bound_now(state: &BoundState, want: &Binding, l3_ready: bool) -> bool {
 pub(crate) fn services_here() -> Vec<filament_peerloop::services_view::ServiceRow> {
     use filament_peerloop::access_store::PersistentAccessStore;
     let config_dir = crate::settings::config_dir();
-    let (Ok(me), Ok(ps)) = (crate::overlay::overlay_pubkey_bytes(), PersistentAccessStore::open_shared(&config_dir)) else {
+    let (Ok(me), Ok(ps)) = (crate::overlay::existing_pubkey_bytes().ok_or(()), PersistentAccessStore::open_shared(&config_dir)) else {
         return Vec::new();
     };
     let names: std::collections::BTreeMap<[u8; 32], String> =
@@ -205,7 +205,7 @@ pub(crate) fn service_target(host: &str, port: u16) -> Option<(String, u16)> {
     use filament_peerloop::access_store::PersistentAccessStore;
     use filament_peerloop::dns::Lookup;
     let config_dir = crate::settings::config_dir();
-    let (Ok(me), Ok(ps)) = (crate::overlay::overlay_pubkey_bytes(), PersistentAccessStore::open_shared(&config_dir)) else {
+    let (Ok(me), Ok(ps)) = (crate::overlay::existing_pubkey_bytes().ok_or(()), PersistentAccessStore::open_shared(&config_dir)) else {
         return None;
     };
     let names: std::collections::BTreeMap<[u8; 32], String> =

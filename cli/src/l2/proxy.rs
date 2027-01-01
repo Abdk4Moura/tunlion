@@ -693,7 +693,9 @@ pub(crate) fn bare_name_is_ours(resolved: &[std::net::IpAddr]) -> bool {
 /// and port (`http://jellyfin` reaches its shared port), else a device and
 /// the port asked. `None`: not ours, dial it directly.
 async fn mesh_target(host: &str, dport: u16) -> Option<(String, u16)> {
-    if let Some(at) = crate::expose::service_target(host, dport) {
+    // The store and the device records are files: read off the runtime.
+    let h = host.to_string();
+    if let Ok(Some(at)) = tokio::task::spawn_blocking(move || crate::expose::service_target(&h, dport)).await {
         return Some(at);
     }
     mesh_peer_for(host).await.map(|peer| (peer, dport))
