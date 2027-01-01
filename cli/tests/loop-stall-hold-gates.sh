@@ -109,7 +109,7 @@ case "$ACTION" in
       ok "$ACTION held: no candidate installed after invalidation"
     elif [ -n "$refused" ]; then
       ok "$ACTION held: the candidate's hello was refused as revoked"
-      if tail -n +"$refused" "$WORK/up.log" | grep -q "link opened.*pid=$held_pid"; then
+      if grep -q "link opened.*pid=$held_pid" <<<"$(tail -n +"$refused" "$WORK/up.log")"; then
         bad "a link to $held_pid opened again after the refusal"
       else
         ok "$ACTION held: no link to it opened after the refusal"
