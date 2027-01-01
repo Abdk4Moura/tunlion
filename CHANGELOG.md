@@ -116,6 +116,16 @@ release build failed and nothing was published under it.
   device acts at once and offers Undo.
 - Make a join key says before the click what this device will ask (the
   owner's phone, then Touch ID), and a key that is not made says why.
+- Every change on the Rules and Groups pages, and End now, reaches the
+  person at the window: it asks for owner proof there (your phone, then
+  Touch ID, Windows Hello or the OS password), and on a device that holds an
+  owner key with no such unlock it is signed there. Before, End now on the
+  primary device queued "Waiting for your primary device to confirm" with
+  nothing to confirm it.
+- End now and Extend write a device's new access and the end of its old
+  access as one change, all of it or none, even across a power loss. Undo
+  brings back only what End ended on this device, never a grant the owner
+  ended.
 - An offline device's page says when it was last seen and what is known
   about why. Each line of Who can do what here opens to the devices and
   rules behind it.
@@ -135,6 +145,13 @@ release build failed and nothing was published under it.
   grants, and Let someone in. Home drops the Files row.
 - The phone reads and answers signed requests, including route and exit
   node asks, and keeps its exit node choice across restarts.
+- A phone joins under its device name from Android's settings (else its
+  model), shown first in the name field and editable, on every kind of
+  join. Before, a code join from a phone with no recorded name joined as a
+  key-derived name such as `device-557a`; such a phone now proposes its
+  device name instead.
+- The phone no longer tries to read the kernel's route and neighbour tables
+  every 5 s (Android denies them; each try only logged a denial).
 - The VPN offers and routes only an exit node whose default routes the
   route decision installed. Before, choosing a device with no exit grant
   sent all phone traffic into a tunnel that carried none of it. A device
@@ -222,12 +239,14 @@ release build failed and nothing was published under it.
   rules will enforce (a temporary member's access never outlasts its
   membership). Routes and exit nodes stay the owner's to end with
   `tunlion revoke`.
-- Windows desktop: the installer ships the signed Wintun driver DLL. The
-  kernel overlay needs tunlion running as Administrator from a folder only
-  administrators can change (for now, copied by hand to
-  `C:\Program Files\tunlion`); an elevated tunlion inside the user's profile
-  refuses it and says why, and without it devices are reached through
-  tunlion's own commands. The installer puts tunlion on the command line by default
+- Windows desktop: the kernel overlay runs through the tunlion overlay
+  service, installed once with one administrator approval for the Windows
+  account that installs it. The desktop installer offers it, `tunlion up
+  --install` offers it, and `tunlion uninstall` removes it; the daemon keeps
+  running as you. The installer ships the signed Wintun driver DLL. An
+  elevated tunlion inside the user's profile refuses the overlay and says
+  why, and without the overlay devices are reached through tunlion's own
+  commands. The installer puts tunlion on the command line by default
   (`/NOPATH` opts out, an update keeps the earlier choice) with `tl` beside
   it. The hints no longer send Windows users to `up --install --system`.
 - `tl` comes with the desktop app wherever it puts tunlion on the command
@@ -254,6 +273,30 @@ release build failed and nothing was published under it.
   sign here (`owner_key_here`: a key file here, or this Mac's Touch ID key
   with its helper installed), and the desktop shows Fleet and join keys from
   that answer. A Mac whose owner key is only its Touch ID key now gets them.
+  The CLI, the desktop, the phone and owner requests all ask one question
+  for it, and `owner list --json` adds `own_device_refused`: why `add --for
+  device` would refuse here, or null. The desktop's My own new device shows
+  the code's sentence or that refusal, never a guess.
+- `tunlion devices`, the desktop and the phone list each device under the
+  same section from one reading of its facts. A device the owner removed is
+  not listed at all.
+- `forward` and the SOCKS proxy reach every device `exec` reaches; from a
+  device that joined with a key they said "no known device named" one that
+  `exec` reached.
+- Two devices that joined through keys of different groups reach each other
+  when an owner grant names both; without such a grant, groups stay hidden
+  from each other.
+- Access that ended (End now, a revoke or an expiry) is said in one
+  sentence everywhere (`exec`, `shell`, and a live shell on both ends),
+  naming the device as your devices list shows it, instead of "not granted"
+  with a key and four lines of remedies. Rules, history, requests and the
+  desktop's ask card name devices the same way, and requests stay filed
+  under the asking device's address.
+- `tunlion ssh` dials on its own only when the daemon holds no link to the
+  device (or no daemon runs); a refusal or the daemon's own answer is
+  reported instead of being tried around.
+- Shell requests for another account are checked the same way on every
+  platform.
 - A history report shorter than the chain a device already holds for a peer
   is no longer called tampering; only a contradiction in the chain itself
   is. A real cut still shows as a fork as soon as the device writes again.
