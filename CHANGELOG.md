@@ -74,8 +74,10 @@ release build failed and nothing was published under it.
 - A Mac can use an exit node: all internet traffic goes to it (IPv6 too
   when the exit serves it), while tunlion's own connections, your LAN and
   the private ranges keep the ordinary path. A lost or revoked exit falls
-  back to the ordinary route. Refresh the network helper once for it:
-  `tunlion up --install`.
+  back to the ordinary route. An exit reached at an address the Mac cannot
+  keep off the tunnel (100.64.0.0/10, another overlay, or IPv6 ULA while
+  IPv6 is captured) is refused with the reason. Refresh the network helper
+  once for it: `tunlion up --install` (the helper then allows exit nodes).
 - `status` says an exit node is in use only while its routes are
   installed, on every platform (it used to name the chosen one even where
   the route was ignored).
@@ -204,11 +206,34 @@ release build failed and nothing was published under it.
   1.4 MB).
 
 ### More changes and fixes
+- Groups can be deleted: `tunlion group <g> delete` (`--preview` shows who
+  loses what) and "Delete group" on a group's page in the desktop app. One
+  owner-approved change takes every member out and revokes every rule that
+  names the group, and says which. `@default` and `@all` cannot be deleted,
+  and a group a join key still admits devices into is refused until the key
+  is revoked. `tunlion groups` now lists only groups that something holds
+  (a member, an open join key or a rule), so a group emptied of members and
+  rules is gone.
+- A device's name is the one the owner signed, everywhere: `tunlion set name
+  <name>` (and the desktop's rename) on one of your devices is a signed
+  rename that asks for owner proof, as `tunlion devices rename` does, and
+  every device picks it up. Without a terminal it asks through your phone or
+  Touch ID, or queues for `tunlion pending confirm` when neither is here; a
+  key in a file never signs it unattended. `TUNLION_NAME` names a device only
+  until the owner has named it. The desktop shows a new name at once.
+- `tunlion owner list --json` says whether an owner key on this device can
+  sign here (`owner_key_here`: a key file here, or this Mac's Touch ID key
+  with its helper installed), and the desktop shows Fleet and join keys from
+  that answer. A Mac whose owner key is only its Touch ID key now gets them.
+- A history report shorter than the chain a device already holds for a peer
+  is no longer called tampering; only a contradiction in the chain itself
+  is. A real cut still shows as a fork as soon as the device writes again.
 - State this build cannot read (written by an older release, or damaged)
   is refused in one sentence that names the fix: `up` does not start and
   every command that reads this device's state (all but `down`, `reset`,
-  `update`, `uninstall`, `backup` and the ones that only print help or
-  logs) says "the state on
+  `restart`, `update`, `uninstall`, `backup`, `config`, `demo`, `skill`,
+  `doctor` with no device, and the ones that only print help or logs)
+  says "the state on
   this device was written by an older release or is damaged, and this
   build cannot read it: run `tunlion down`, then `tunlion reset`, then
   `tunlion setup` (or `tunlion join <code>`)" and exits 9. `doctor` lists
@@ -235,7 +260,6 @@ release build failed and nothing was published under it.
   ID chip when it never looked. `--json` names the cause in
   `no_hardware_key` (`no_helper_in_build`, `helper_missing`,
   `helper_not_pinned`, `not_mac`; `no_person` as before).
-
 - Direct connections use one UDP port per device, 47822 by default (setting
   `direct-port`: `auto` or 1-65535, applied when the daemon restarts; the
   desktop app lists it under Settings, Advanced). A host behind a firewall
@@ -249,115 +273,6 @@ release build failed and nothing was published under it.
   link protocol is now `filament-direct/4` (its auth tags name both devices);
   a device on an older build links to it only through the relay until both
   are updated.
-- `tunlion devices`, `devices --json` and `requests --json` no longer take
-  seconds to minutes on a mesh with a long access history or many devices:
-  they read and verify the access store once per listing instead of once
-  per device and capability, and the access engine works out each join
-  key's admissions once per decision snapshot instead of on every lookup.
-  The output is unchanged.
-- `tunlion dashboard` is gone. The desktop app's native window is this
-  device's control panel, tunlion.autumated.com is the browser client, and a
-  headless machine is managed from the owner's window or the CLI.
-  `tunlion add --for device|person --via code --json` runs with no
-  terminal (a program shows the code): it prints the code as one event
-  line, `{"event":"code","code":"..."}`, then a result line whose
-  `outcome` says what the pairing became (`member`, `external`, `paired`,
-  `browser`, `unconfirmed`). When its stdin is a pipe and the pipe closes,
-  the command ends and the code is dead; the server frees its nameplate at
-  the timeout. Temporary access (`add --allow`) keeps its terminal.
-- On macOS, `tunlion owner add-passkey` with no key creates an owner key in
-  the Secure Enclave and adds it as a rank-2 passkey held on that Mac; the
-  recovery phrase approves the addition once. After that, owner actions on
-  that Mac ask `Confirm with Touch ID? [Y/n]` before the owner-device key and
-  the phrase. The key is device-bound, so it is not a recovery method: keep
-  the phrase. A missing helper, a helper that is not the one this build
-  shipped, a cancelled prompt or a signature that does not verify falls back
-  to the same prompts as before.
-
-- tunlion no longer touches the system ssh setup on any device. It never
-  writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`
-  block, no `TrustedUserCAKeys` or principals lines), never adds a line to
-  any `authorized_keys`, and never reloads or restarts sshd. `grant <device>
-  shell`, `up --shell`, `revoke`, `devices forget` and `reset` no longer
-  install or strip ssh keys. `tunlion shell --ssh`, `mount` and `backup` now
-  run your own ssh client with your own keys, agent and `~/.ssh/config`;
-  tunlion only fetches the device's host keys over its own authenticated link
-  and pins them in its own known_hosts. If your key is not authorized on the
-  device, they say so and point at `tunlion shell <device>` or the browser
-  shell, which need no ssh setup. tunlion no longer issues ssh certificates,
-  and the `ssh.cert_ttl` and `sshd-overlay` settings and the `sshd-ca` row
-  of `tunlion doctor` are gone. Lines an earlier build wrote are left in
-  place for now.
-
-- `tunlion forward` is a status view, not a log. At a terminal it draws a
-  small panel that updates in place: whether the far side is reachable
-  (green), being tried (amber, with the attempt and the wait) or refusing
-  (red, with the reason and a Hint row saying what to do), the local and
-  remote address, how long the link has been up, open and total
-  connections, and traffic with its rate. `q` quits, `c` copies the local
-  address. Color only marks the state, and the state is always written out,
-  so it reads the same with `NO_COLOR` or `--color never`. The terminal is
-  never put in raw mode: Ctrl-C, Ctrl-Z and Ctrl-\ work as usual, Ctrl-Z
-  takes the panel down and `fg` puts it back, and a forward started with
-  `&` or sent to the background with `bg` prints plain lines and leaves your
-  prompt alone. It checks the far port once when a link comes up, so
-  "nothing is listening on dvps port 13389" shows before any client
-  connects; it never probes on a timer, so a service that takes one
-  connection (`nc -l`, a debugger waiting for its client) keeps it. Piped
-  or under `-q`, it prints plain lines as before, but a refused port is
-  explained once (again if the reason changes) and then counted, a
-  flapping link is folded into one line per minute, the first connection
-  that gets through says so, and the forward prints its counts when it
-  stops. With a local daemon but no link to the peer yet, it says it is
-  listening rather than ready. The ready line names each address once:
-  "Open localhost:13389 on this Mac to reach dvps's port 13389." The
-  internal `l2: link reader exited ...` line no longer appears in a
-  forward's output (it shows with `-v`); the daemon log keeps it.
-
-- The device list tells the truth about who is reachable. A device with a
-  live link from any process on this one (for example a `tunlion shell`
-  you are typing into) is online, and its last-seen time keeps up with it;
-  before, it read "idle, last seen just now" here and "seen 43m ago" on the
-  other end. A device that is not reachable now is called "offline" with
-  when it was last seen, never "idle" (`devices`, `devices --json` status,
-  the dashboard, the promote/demote picker). Online devices sort first in
-  each group, a capability held twice is named once, and temporary boxes
-  (CI leases) get their own group. The dashboard Overview and the tray count
-  "N of M" of your own devices, with temporary boxes counted apart.
-
-- Asking for shell access is a choice now, and approving it takes one
-  command. A refused `exec` or `shell` no longer files a request on the other
-  device by itself. On a terminal it offers to ask (1 hour, no end, or a
-  custom window such as `3d` or `until fri 18:00`, with the end time shown
-  before anything is sent), then waits up to 2 minutes and connects once the
-  owner approves. Scripts ask with `--request [--for <window>]`; without it a
-  refusal exits 4 and prints the command that asks. The browser terminal
-  offers the same three choices.
-- `tunlion requests approve <id>` with no flags grants what was asked, for
-  the window asked (1 hour when none was named), and says which window it
-  chose. An ask for no end is never granted by a bare approve: a terminal
-  asks to confirm, anything else needs `--for never`. `--allow` and `--for`
-  still override. `tunlion requests` labels each row with the id the
-  commands take, shows the asked window, and drops an ask once a `grant`
-  (or any other route) already covers it. Durations take `2w` and the error
-  for a mistyped one lists the forms that work.
-- The home screen is one scrolling list instead of a short page and a
-  "More..." page. Every list menu scrolls in place (5 rows, fewer on a short
-  terminal), shows how many rows are above and below, and takes PgUp/PgDn;
-  rows past the ninth get a letter key.
-- `tunlion exec` now streams a large output to a slow reader to completion.
-  Piping a big `base64` or `tar` stream into a slower local consumer used to
-  stop partway with "the warm link died" (or "exec stream ended without an
-  exit status" on a fresh link) while the link was healthy. The remote command
-  now runs at the reader's pace. Both ends need this version for the pacing.
-- A one-time code now covers exactly the connection its handshake confirmed,
-  on both the sending and the receiving side. If that connection is rebuilt
-  after the code was confirmed, nothing more is sent or accepted on the code;
-  run the transfer again with a fresh code.
-- Browser transfer admission through the shared policy core is prepared in
-  #675/#677 and is not part of 0.9.4. The browser remains pairwise-only.
-- Invitations through one shared core policy are prepared in #662 and are not
-  part of 0.9.4. The existing CLI invitation policy is unchanged.
 
 ## [0.9.9] - 2026-12-27
 
