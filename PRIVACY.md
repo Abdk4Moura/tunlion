@@ -94,7 +94,7 @@ We do not sell or share data with anyone else, and we do not use advertising or 
   - random connection and session ids;
   - room and channel identifiers;
   - pairing code numbers;
-  - the diagnostic reports described above (from devices that opted in, and from the browser app).
+  - the diagnostic reports described above (from devices and browsers with diagnostics on).
 
   They do not contain IP addresses or device names. The logs are size-capped and rotate automatically, which at current traffic means about two weeks.
 - **Relay logs record errors only.** These entries can include client and peer IP addresses. They are size-capped and rotate in about a week.
@@ -111,7 +111,7 @@ We do not sell or share data with anyone else, and we do not use advertising or 
 
 ## Self-hosting
 
-You can avoid our servers entirely. Run the open-source signaling server and relay yourself (`deploy/` in the repository), then point tunlion at it with `--server https://your.server`, the `TUNLION_SERVER` environment variable, or `tunlion set server https://your.server`. Connection diagnostics, if you opted in, then go to your server, not ours.
+You can avoid our servers entirely. Run the open-source signaling server and relay yourself (`deploy/` in the repository), then point tunlion at it with `--server https://your.server`, the `TUNLION_SERVER` environment variable, or `tunlion set server https://your.server`. Connection diagnostics, while on, then go to your server, not ours.
 
 ## Contact
 
