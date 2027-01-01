@@ -21,6 +21,7 @@
 //! exit on 4|6|46                ->  ok
 //! exit off                      ->  ok
 //! exit check                    ->  ok
+//! exit status                   ->  ok halves=<prefix,..|-> pins=<prefix,..|->
 //! anything refused              ->  err <why>
 //! ```
 //!
@@ -34,7 +35,10 @@
 //! the two halves of the default route of each family
 //! (`exit_route::split_halves`) on this connection's utun. `exit off`
 //! removes both; `exit check` moves the pins to a new default gateway (a
-//! new network, sleep and wake). All of it is the connection's, removed when
+//! new network, sleep and wake); `exit status` answers what this session
+//! has installed as the routing table holds it now ([`exit_status_line`]):
+//! the helper is the one owner of that answer, and the daemon reads it
+//! rather than remembering. All of it is the connection's, removed when
 //! it ends; the pins are also recorded in [`EXIT_PINS`] so a helper killed
 //! outright removes them when launchd starts it again.
 //!
@@ -101,8 +105,10 @@ pub fn launchd_sockets(owner: u32) -> String {
 /// there; the daemon then registers the label alone. 4: launchd holds the
 /// socket (the plist's `Sockets`), so it exists and listens whenever the job
 /// is loaded and a client never races the helper's start. 5: `exit` (split
-/// default routes to an exit node, and host routes around them).
-pub const PROTOCOL: u32 = 5;
+/// default routes to an exit node, and host routes around them). 6: `exit
+/// status` (the installed exit routes, read back), and replies longer than a
+/// request.
+pub const PROTOCOL: u32 = 6;
 
 /// Where the helper records the exit pins it installed, so a helper that was
 /// killed before it could remove them removes them at its next start. In
@@ -240,7 +246,43 @@ pub enum ExitRequest {
     Off,
     /// Re-pin to the current default gateway if it changed.
     Check,
+    /// What this session has installed, as the routing table holds it.
+    Status,
 }
+
+/// What `exit status` answers: the split halves this session's utun
+/// carries and the pins that keep addresses off them, each as the routing
+/// table holds it now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExitStatus {
+    pub halves: Vec<String>,
+    pub pins: Vec<String>,
+}
+
+/// The `exit status` reply's text after `ok `. Pure.
+pub fn exit_status_line(st: &ExitStatus) -> String {
+    let list = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(",") };
+    format!("halves={} pins={}", list(&st.halves), list(&st.pins))
+}
+
+/// [`exit_status_line`] read back; strict. Pure.
+pub fn parse_exit_status(text: &str) -> Result<ExitStatus, String> {
+    let bad = || format!("not an exit status: {text:?}");
+    let (h, p) = text.split_once(' ').ok_or_else(bad)?;
+    let list = |v: &str| -> Result<Vec<String>, String> {
+        if v == "-" {
+            return Ok(Vec::new());
+        }
+        v.split(',').map(|x| x.parse::<Prefix>().map(|p| p.to_string())).collect()
+    };
+    Ok(ExitStatus {
+        halves: list(h.strip_prefix("halves=").ok_or_else(bad)?)?,
+        pins: list(p.strip_prefix("pins=").ok_or_else(bad)?)?,
+    })
+}
+
+/// The longest reply a daemon reads: an `exit status` lists every pin.
+const MAX_REPLY: usize = 16 * 1024;
 
 /// How a pin leaves: through the default route's gateway, or straight out of
 /// its interface when that route names none. Read from the system, never
@@ -297,6 +339,19 @@ pub fn parse_route_get(text: &str) -> Option<Gateway> {
         Some(g) if g.split('%').next().is_some_and(|a| a.parse::<IpAddr>().is_ok()) => Some(Gateway::Via(g)),
         _ => iface.map(Gateway::Interface),
     }
+}
+
+/// The interface `route -n get default` names (the physical one, as the
+/// split halves never answer it: [`parse_route_get`]). Pure.
+pub fn parse_route_interface(text: &str) -> Option<String> {
+    if parse_route_get(text).is_none() {
+        return None;
+    }
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("interface"))
+        .filter_map(|v| v.trim_start().strip_prefix(':'))
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
 }
 
 /// The `/sbin/route` arguments that add or delete one pin. Pure.
@@ -413,6 +468,7 @@ pub fn parse(line: &str) -> Result<Request, String> {
         },
         ["exit", "off"] => Ok(Request::Exit(ExitRequest::Off)),
         ["exit", "check"] => Ok(Request::Exit(ExitRequest::Check)),
+        ["exit", "status"] => Ok(Request::Exit(ExitRequest::Status)),
         _ => Err(UNKNOWN_REQUEST.into()),
     }
 }
@@ -773,6 +829,30 @@ pub struct Lease {
     pub routes: Vec<Prefix>,
     /// Exit pins: routes through the default gateway, not on the utun.
     pub pins: Vec<Pin>,
+    /// Prefixes asked to be pinned that another route already kept local:
+    /// not ours to remove, but reported by `exit status` while they stand.
+    pub covered: Vec<Prefix>,
+}
+
+/// What `exit status` answers for one lease, from the routing table as it
+/// is now: the split halves it added that its utun still carries, and its
+/// pins (and covered prefixes) that a route off its utun still holds. Pure.
+pub fn exit_status_of(lease: &Lease, table: &[(Prefix, String)]) -> ExitStatus {
+    let on = |p: &Prefix, here: bool| table.iter().any(|(r, d)| r == p && (d == &lease.name) == here);
+    let mut pins: Vec<String> =
+        lease.pins.iter().map(|p| p.net).chain(lease.covered.iter().copied()).filter(|p| on(p, false)).map(|p| p.to_string()).collect();
+    pins.sort();
+    pins.dedup();
+    ExitStatus {
+        halves: crate::l3::exit_route::split_halves(true, true)
+            .into_iter()
+            .filter(|h| {
+                let p: Prefix = h.parse().expect("built-in half");
+                lease.routes.contains(&p) && on(&p, true)
+            })
+            .collect(),
+        pins,
+    }
 }
 
 /// The helper's single owner of every utun it creates. A lease belongs to the
@@ -817,7 +897,7 @@ impl Ownership {
         if let Some(old) = self.retired.iter().find(|l| l.addrs.contains(&addr)) {
             return Err(format!("the previous utun {} holding {addr} was not removed", old.name));
         }
-        self.live = Some(Lease { conn, name: name.to_string(), addrs: vec![addr], routes: Vec::new(), pins: Vec::new() });
+        self.live = Some(Lease { conn, name: name.to_string(), addrs: vec![addr], routes: Vec::new(), pins: Vec::new(), covered: Vec::new() });
         Ok(())
     }
 
@@ -859,6 +939,17 @@ impl Ownership {
         let l = self.owner(conn)?;
         l.pins.retain(|p| p.net != pin.net);
         l.pins.push(pin);
+        Ok(())
+    }
+
+    /// `net` was asked to be pinned and another route already holds it
+    /// (`true`), or it is no longer asked (`false`).
+    pub fn cover(&mut self, conn: u64, net: Prefix, on: bool) -> Result<(), String> {
+        let l = self.owner(conn)?;
+        l.covered.retain(|p| *p != net);
+        if on {
+            l.covered.push(net);
+        }
         Ok(())
     }
 
@@ -1043,14 +1134,20 @@ pub(crate) fn owned_fd_cloexec(raw: std::os::fd::RawFd) -> std::io::Result<std::
 /// carry on).
 #[cfg(unix)]
 fn read_line(s: &mut impl std::io::Read) -> Option<Result<String, String>> {
+    read_line_max(s, MAX_LINE)
+}
+
+/// [`read_line`] with its bound: a request's, or a reply's ([`MAX_REPLY`]).
+#[cfg(unix)]
+fn read_line_max(s: &mut impl std::io::Read, max: usize) -> Option<Result<String, String>> {
     let mut line = Vec::new();
     let mut too_long = false;
     let mut b = [0u8; 1];
     loop {
         match s.read(&mut b) {
-            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
+            Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("line longer than {max} bytes"))),
             Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
-            Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
+            Ok(1) if line.len() < max => line.push(b[0]),
             Ok(1) => too_long = true,
             _ => return None,
         }
@@ -1123,7 +1220,7 @@ impl HelperSession {
         let mut incoming = stream.try_clone()?;
         let reader = std::thread::Builder::new().name("utun-helper-session".into()).spawn(move || {
             let _end = end;
-            while let Some(line) = read_line(&mut incoming) {
+            while let Some(line) = read_line_max(&mut incoming, MAX_REPLY) {
                 if tx.send(line).is_err() {
                     return;
                 }
@@ -1132,8 +1229,9 @@ impl HelperSession {
         Ok((Opened { fd, name, session_end: SessionEnd(session_end) }, HelperSession { stream, replies, reader: Some(reader) }))
     }
 
-    /// One `addr` / `route` / `dns` request and the helper's answer to it.
-    pub fn request(&mut self, req: &str) -> anyhow::Result<()> {
+    /// One `addr` / `route` / `dns` / `exit` request and the helper's answer
+    /// to it: the text after `ok` (empty for a bare `ok`), or the refusal.
+    pub fn request(&mut self, req: &str) -> anyhow::Result<String> {
         use std::io::Write;
         self.stream.write_all(format!("{req}\n").as_bytes())?;
         let reply = self
@@ -1142,7 +1240,8 @@ impl HelperSession {
             .map_err(|_| anyhow::anyhow!("the network helper closed the connection"))?
             .map_err(|e| anyhow::anyhow!("the network helper's reply: {e}"))?;
         match reply.as_str() {
-            "ok" => Ok(()),
+            "ok" => Ok(String::new()),
+            r if r.starts_with("ok ") => Ok(r["ok ".len()..].to_string()),
             r => Err(Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
         }
     }
@@ -1233,9 +1332,11 @@ pub enum HelperOp {
         mtu: u32,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Opened>>,
     },
+    /// One request; the reply is the helper's text after `ok` (empty for a
+    /// bare `ok`).
     Request {
         req: String,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<String>>,
     },
 }
 
@@ -1274,6 +1375,7 @@ impl HelperClient {
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker exited"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("utun-helper-client worker dropped reply"))?
+            .map(|_| ())
     }
 
     pub async fn open(&self, cidr: &str, mtu: u32) -> anyhow::Result<Opened> {
@@ -1293,6 +1395,11 @@ impl HelperClient {
     /// A runtime worker is refused (`refuse_on_runtime_worker`) before the
     /// request is sent.
     pub fn request_blocking(&self, req: impl Into<String>) -> anyhow::Result<()> {
+        self.query_blocking(req).map(|_| ())
+    }
+
+    /// Blocking, as [`Self::request_blocking`], answering the reply's text.
+    pub fn query_blocking(&self, req: impl Into<String>) -> anyhow::Result<String> {
         refuse_on_runtime_worker("HelperClient::request_blocking", "request().await");
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -1336,7 +1443,7 @@ fn refuse_on_runtime_worker(what: &str, instead: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub use shell::{apply_dns, client, client_open, client_open_async, client_request, client_request_async, first_answer, serve, watch_serving};
+pub use shell::{apply_dns, client, client_open, client_open_async, client_query, client_request, client_request_async, first_answer, serve, watch_serving};
 
 #[cfg(target_os = "macos")]
 mod shell {
@@ -1582,7 +1689,8 @@ mod shell {
 
     /// Carry out one validated `exit` request for connection `conn` on its
     /// utun `name`.
-    fn exit_request(conn: u64, name: &str, x: ExitRequest) -> Result<(), String> {
+    /// `Ok(Some)`: the reply's text (`exit status`).
+    fn exit_request(conn: u64, name: &str, x: ExitRequest) -> Result<Option<String>, String> {
         let e = |e: anyhow::Error| format!("{e:#}");
         match x {
             ExitRequest::Pin(net) => {
@@ -1599,16 +1707,19 @@ mod shell {
                 if route_pin(true, &pin).map_err(e)? || ours {
                     ownership().add_pin(conn, pin)?;
                     record_pins_blocking();
+                } else {
+                    ownership().cover(conn, net, true)?;
                 }
-                Ok(())
+                Ok(None)
             }
             ExitRequest::Unpin(net) => {
+                ownership().cover(conn, net, false)?;
                 let taken = ownership().take_pin(conn, net)?;
                 if let Some(pin) = taken {
                     record_pins_blocking();
                     route_pin(false, &pin).map_err(e)?;
                 }
-                Ok(())
+                Ok(None)
             }
             ExitRequest::On { v4, v6 } => {
                 for half in crate::l3::exit_route::split_halves(v4, v6) {
@@ -1619,7 +1730,7 @@ mod shell {
                     }
                     ownership().add_route(conn, net)?;
                 }
-                Ok(())
+                Ok(None)
             }
             ExitRequest::Off => {
                 // The split routes first: nothing is captured while the pins go.
@@ -1642,13 +1753,18 @@ mod shell {
                         Err(err) => failed.push(format!("{}: {err:#}", pin.net)),
                     }
                 }
+                if let Some(l) = ownership().live_for(conn).cloned() {
+                    for c in l.covered {
+                        ownership().cover(conn, c, false)?;
+                    }
+                }
                 record_pins_blocking();
-                if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+                if failed.is_empty() { Ok(None) } else { Err(failed.join("; ")) }
             }
             ExitRequest::Check => {
                 let pins = ownership().live_for(conn).map(|l| l.pins.clone()).unwrap_or_default();
                 if pins.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // A new network (or a wake on another one): the pins move to
                 // its gateway.
@@ -1674,7 +1790,12 @@ mod shell {
                 for pin in pins.iter().filter(|p| !table.iter().any(|(r, dev)| *r == p.net && dev != name)) {
                     route_pin(true, pin).map_err(e)?;
                 }
-                Ok(())
+                Ok(None)
+            }
+            ExitRequest::Status => {
+                let table = routing_table().map_err(e)?;
+                let lease = ownership().live_for(conn).cloned().ok_or("open first")?;
+                Ok(Some(exit_status_line(&exit_status_of(&lease, &table))))
             }
         }
     }
@@ -1710,11 +1831,12 @@ mod shell {
         let mut st = Session { conn: ownership().connect(), fd: None, allow, allow_exit };
         while let Some(line) = read_line(&mut s) {
             let reply = match line.clone().and_then(|l| handle(&mut st, &l)) {
-                Ok(Some((fd, name))) => {
+                Ok(Reply::Fd(fd, name)) => {
                     let _ = s.set_read_timeout(None);
                     send_with_fd(&s, format!("ok {name}\n").as_bytes(), fd)
                 }
-                Ok(None) => s.write_all(b"ok\n"),
+                Ok(Reply::Ok) => s.write_all(b"ok\n"),
+                Ok(Reply::Text(t)) => s.write_all(format!("ok {}\n", one_line(&t)).as_bytes()),
                 Err(e) => {
                     eprintln!("refused {line:?}: {e}");
                     // One reply per request, whatever the error says.
@@ -1769,7 +1891,16 @@ mod shell {
 
     /// Validate and carry out one request. `Ok(Some)` is a fresh utun whose
     /// descriptor goes back with the reply.
-    fn handle(st: &mut Session, line: &str) -> Result<Option<(RawFd, String)>, String> {
+    /// What a handled request answers.
+    enum Reply {
+        /// A fresh utun: its descriptor rides the reply.
+        Fd(RawFd, String),
+        Ok,
+        /// `ok <text>` (`exit status`).
+        Text(String),
+    }
+
+    fn handle(st: &mut Session, line: &str) -> Result<Reply, String> {
         let req = parse(line)?;
         if matches!(req, Request::Open { .. }) {
             // A utun whose connection ended is removed before a new one is
@@ -1836,13 +1967,13 @@ mod shell {
                 let raw = fd.as_raw_fd();
                 ownership().open(st.conn, &name, IpAddr::V6(addr))?;
                 st.fd = Some(fd);
-                Ok(Some((raw, name)))
+                Ok(Reply::Fd(raw, name))
             }
             Request::Addr(a) => {
                 let name = ownership().live_for(st.conn).expect("validated").name.clone();
                 super::super::macos::alias(&format!("{a}/32"), &name).map_err(e)?;
                 ownership().add_addr(st.conn, IpAddr::V4(a))?;
-                Ok(None)
+                Ok(Reply::Ok)
             }
             Request::Route { add, net } => {
                 let name = {
@@ -1864,16 +1995,15 @@ mod shell {
                 } else {
                     ownership().del_route(st.conn, net)?;
                 }
-                Ok(None)
+                Ok(Reply::Ok)
             }
             Request::Dns(domains) => {
                 scutil(&dns_script(domains)).map_err(e)?;
-                Ok(None)
+                Ok(Reply::Ok)
             }
             Request::Exit(x) => {
                 let name = ownership().live_for(st.conn).expect("validated").name.clone();
-                exit_request(st.conn, &name, x)?;
-                Ok(None)
+                return Ok(exit_request(st.conn, &name, x)?.map_or(Reply::Ok, Reply::Text));
             }
         }
     }
@@ -1978,7 +2108,7 @@ mod shell {
         Ok(opened)
     }
 
-    fn request_on_worker(session: &mut Option<super::HelperSession>, req: &str) -> Result<()> {
+    fn request_on_worker(session: &mut Option<super::HelperSession>, req: &str) -> Result<String> {
         session
             .as_mut()
             .ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?
@@ -2000,6 +2130,11 @@ mod shell {
         client().request_blocking(req)
     }
 
+    /// One request over the open session, answering the reply's text.
+    pub fn client_query(req: &str) -> Result<String> {
+        client().query_blocking(req)
+    }
+
     /// Async counterpart of [`client_request`] for callers inside a Tokio runtime.
     pub async fn client_request_async(req: &str) -> Result<()> {
         client().request(req).await
@@ -2018,7 +2153,7 @@ mod tests {
     async fn a_blocking_request_is_answered_on_the_blocking_pool() {
         let client = HelperClient::spawn_with(|op| {
             if let HelperOp::Request { reply, .. } = op {
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(String::new()));
             }
         });
         let got = tokio::task::spawn_blocking(move || client.request_blocking("dns clear")).await;
@@ -2093,7 +2228,7 @@ mod tests {
         let (reply, session) = tokio::task::spawn_blocking(move || (session.request("dns clear").map_err(|e| e.to_string()), session))
             .await
             .expect("request task");
-        assert_eq!(reply, Ok(()));
+        assert_eq!(reply, Ok(String::new()));
         assert!(
             tokio::time::timeout(std::time::Duration::ZERO, opened.session_end.ended()).await.is_err(),
             "a live session reads as ended"
@@ -2652,6 +2787,7 @@ ff00::/8                                ::1                                     
             addrs: vec![a(ME6), a(ME4)],
             routes: vec![p("fdf1:1af7:c30d::/48"), p("198.18.0.0/15")],
             pins: Vec::new(),
+            covered: Vec::new(),
         }
     }
 
@@ -3015,5 +3151,41 @@ ff00::/8                                ::1                                     
         assert!(!live.ops.iter().any(|o| o.contains("0.0.0.0/1") || o.starts_with("destroy")), "{:?}", live.ops);
         assert!(split_routes_present(&live.routes));
         assert!(!split_routes_present(&parse_routes(NETSTAT).unwrap()));
+    }
+
+    /// `exit status` reports what the session installed as the table holds
+    /// it now: a half or pin the system dropped is not reported, a covered
+    /// prefix (another route keeps it local) is, and the line round-trips.
+    #[test]
+    fn exit_status_reads_the_table_not_the_record() {
+        let mut lease = owned_lease("utun4");
+        lease.routes.extend([p("0.0.0.0/1"), p("128.0.0.0/1")]);
+        lease.pins = vec![
+            Pin { net: p("162.35.114.254/32"), gw: Gateway::Via("192.168.0.1".into()) },
+            Pin { net: p("104.16.0.1/32"), gw: Gateway::Via("192.168.0.1".into()) },
+        ];
+        lease.covered = vec![p("10.0.0.0/8")];
+        let table: Vec<(Prefix, String)> = vec![
+            (p("0.0.0.0/1"), "utun4".into()),
+            (p("162.35.114.254/32"), "en0".into()),
+            (p("10.0.0.0/8"), "utun3".into()),
+        ];
+        let st = exit_status_of(&lease, &table);
+        assert_eq!(st.halves, vec!["0.0.0.0/1".to_string()], "128.0.0.0/1 was dropped");
+        assert_eq!(st.pins, vec!["10.0.0.0/8".to_string(), "162.35.114.254/32".to_string()]);
+        let line = exit_status_line(&st);
+        assert_eq!(parse_exit_status(&line), Ok(st));
+        assert_eq!(parse_exit_status("halves=- pins=-"), Ok(ExitStatus::default()));
+        assert!(parse_exit_status("halves=0.0.0.0/1").is_err());
+        assert_eq!(parse("exit status"), Ok(Request::Exit(ExitRequest::Status)));
+        assert!(line.len() < MAX_REPLY);
+    }
+
+    #[test]
+    fn the_physical_interface_is_the_default_routes() {
+        let v4 = "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.168.0.1\n  interface: en0\n";
+        assert_eq!(parse_route_interface(v4).as_deref(), Some("en0"));
+        let half = "destination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun6\n";
+        assert_eq!(parse_route_interface(half), None, "a split half is never the physical interface");
     }
 }

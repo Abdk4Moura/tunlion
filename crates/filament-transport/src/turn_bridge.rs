@@ -668,6 +668,7 @@ async fn dial(a: SocketAddr) -> std::io::Result<TcpStream> {
     let sock = if a.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     // Before connect, so the window is sized from the start.
     let _ = sock.set_send_buffer_size(STREAM_SNDBUF);
+    crate::underlay::bind_underlay(&sock);
     sock.connect(a).await
 }
 

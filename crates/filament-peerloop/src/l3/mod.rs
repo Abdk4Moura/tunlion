@@ -555,6 +555,18 @@ pub struct L3 {
     kernel_subnets: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The active exit-route install plan, or a plan awaiting successful teardown.
     exit_route_state: Mutex<Option<ExitRouteState>>,
+    /// The exit node whose routes `exit_route_state` installed (Linux,
+    /// Android): what `status` says is in use there.
+    installed_exit: std::sync::Mutex<Option<String>>,
+    /// macOS: what the last split reconcile decided (the decision, never
+    /// what is installed: the helper answers that, `exit status`).
+    split_decided: Mutex<Option<exit_route::SplitInstalled>>,
+    /// The addresses this device's links use now (direct endpoints, ICE
+    /// pairs, TURN allocations), from the live transports
+    /// (`set_link_underlay`): kept off an exit route.
+    link_underlay: std::sync::Mutex<Vec<IpAddr>>,
+    /// The last correction of the exit routes, as said (said once).
+    exit_corrected: std::sync::Mutex<Option<String>>,
     /// Highest announce sequence ACCEPTED from each peer identity, so a stale
     /// announce cannot roll an address back. Keyed by the announcing PUBKEY,
     /// not by pid: pid is a session artefact, and the signature binds the key.
@@ -622,25 +634,26 @@ enum ExitRouteState<P = ExitRoutePlan> {
 enum ExitRouteChange {
     Unchanged,
     Installed,
-    /// An installed plan moved to another without a gap (new pins first).
-    Amended,
     Withdrawn,
 }
 
-/// The exit node in use: the chosen one exactly while its routes are
-/// installed (`Active`), else none. What `status` reports as `inUse`, so it
-/// can never name an exit whose routes are not in the routing table. Pure.
-fn exit_in_use<P>(state: Option<&ExitRouteState<P>>, chosen: Option<&str>) -> Option<String> {
+/// The exit node in use where routes are not read back (Linux, Android):
+/// the one whose plan was installed, exactly while it is installed
+/// (`Active`) or still to be torn down (`PendingTeardown`: its routes may
+/// stand), never the choice. macOS reads it from the routing table
+/// ([`exit_route::split_pass`]). What `status` reports as `inUse`. Pure.
+fn exit_in_use<P>(state: Option<&ExitRouteState<P>>, installed: Option<&str>) -> Option<String> {
     match state {
-        Some(ExitRouteState::Active(_)) => chosen.map(str::to_string),
-        _ => None,
+        Some(ExitRouteState::Active(_)) | Some(ExitRouteState::PendingTeardown(_)) => installed.map(str::to_string),
+        None => None,
     }
 }
 
 /// How the decided exit routes ([`exit_route::exit_plan`]) reach this
-/// platform's routing table: Linux runs the `ip` plan, macOS sends the
-/// network helper its `exit` requests, Android's VPN interface carries them
-/// itself. Blocking: run on the blocking pool.
+/// platform's routing table where they are not read back: Linux runs the
+/// `ip` plan, Android's VPN interface carries them itself. macOS reconciles
+/// against its routing table instead ([`exit_route::split_pass`]).
+/// Blocking: run on the blocking pool.
 struct ExitRunner {
     capture: exit_route::Capture,
     dev: String,
@@ -651,73 +664,80 @@ impl ExitRunner {
         use exit_route::Capture;
         match self.capture {
             Capture::PolicyTable => policy_route::run_plan(&exit_route::install_plan(&self.dev, r)),
-            Capture::SplitDefault => helper_run(&exit_route::helper_lines(r)),
             Capture::VpnInterface => Ok(()),
-            Capture::Unsupported => Err("using an exit node is not implemented on this platform yet".into()),
+            Capture::SplitDefault | Capture::Unsupported => Err("using an exit node is not implemented on this platform yet".into()),
         }
     }
 
     fn teardown(&self) -> Result<(), String> {
         use exit_route::Capture;
         match self.capture {
-            Capture::PolicyTable => policy_route::run_plan(&exit_route::teardown_plan()),
-            // A helper that does not know `exit` installed none.
-            Capture::SplitDefault => helper_run(&[exit_route::HELPER_OFF.to_string()]).or_else(|e| if e == HELPER_PREDATES_EXIT { Ok(()) } else { Err(e) }),
-            Capture::VpnInterface | Capture::Unsupported => Ok(()),
+            // Until no exit rule is left: a killed daemon's rule, or one
+            // added twice, is as live as ours.
+            Capture::PolicyTable => {
+                let mut r = policy_route::run_plan(&exit_route::teardown_plan());
+                for _ in 0..16 {
+                    if !policy_route::installed() {
+                        break;
+                    }
+                    r = policy_route::run_plan(&exit_route::teardown_plan());
+                }
+                r
+            }
+            Capture::SplitDefault | Capture::VpnInterface | Capture::Unsupported => Ok(()),
         }
     }
 
-    fn amend(&self, old: &ExitRoutePlan, new: &ExitRoutePlan) -> Option<Result<(), String>> {
-        match self.capture {
-            exit_route::Capture::SplitDefault => exit_route::helper_amend(old, new).map(|lines| helper_run(&lines)),
-            _ => None,
+    /// The system is asked, not remembered: an exit rule that stands with
+    /// no plan of ours (a restarted daemon after a killed one) is a plan
+    /// to tear down.
+    fn reconcile(&self, state: &mut Option<ExitRouteState>, desired: Option<ExitRoutePlan>) -> Result<ExitRouteChange, String> {
+        if state.is_none() && self.capture == exit_route::Capture::PolicyTable && policy_route::installed() {
+            *state = Some(ExitRouteState::PendingTeardown(ExitRoutePlan::default()));
         }
-    }
-
-    /// Keep installed routes true to the network: on macOS the pins follow
-    /// the default gateway (a new network, sleep and wake).
-    fn check(&self) -> Result<(), String> {
-        match self.capture {
-            exit_route::Capture::SplitDefault => helper_run(&[exit_route::HELPER_CHECK.to_string()]),
-            _ => Ok(()),
-        }
-    }
-
-    /// Reconcile `state` to `desired`, and check an installed plan that did
-    /// not change (the check's failure, second: the routes stay installed).
-    fn reconcile(&self, state: &mut Option<ExitRouteState>, desired: Option<ExitRoutePlan>) -> (Result<ExitRouteChange, String>, Option<String>) {
-        let change = reconcile_exit_route_state(state, desired, || self.teardown(), |p| self.install(p), |a, b| self.amend(a, b));
-        let checked = match (&change, &*state) {
-            (Ok(ExitRouteChange::Unchanged), Some(ExitRouteState::Active(_))) => self.check().err(),
-            _ => None,
-        };
-        (change, checked)
+        reconcile_exit_route_state(state, desired, || self.teardown(), |p| self.install(p))
     }
 }
 
-/// What an older network helper's refusal of `exit` is reported as.
-const HELPER_PREDATES_EXIT: &str =
-    "the network helper predates exit nodes; refresh it: tunlion up --install";
+/// The macOS network helper session, for [`exit_route::split_pass`]: the
+/// one owner of which exit routes are installed. Blocking: run on the
+/// blocking pool.
+struct HelperSplit;
 
-/// Send the network helper these `exit` requests in order, stopping at the
-/// first refusal.
-fn helper_run(lines: &[String]) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        for line in lines {
-            if let Err(e) = tun::exit_request(line) {
-                if e.downcast_ref::<tun::utun_helper::Refused>().is_some_and(|r| r.unknown_request()) {
-                    return Err(HELPER_PREDATES_EXIT.to_string());
-                }
-                return Err(format!("{e:#}"));
-            }
-        }
-        Ok(())
+/// A helper refusal, typed: an older helper's refusal of the form is
+/// [`exit_route::HelperFault::Predates`] (`Refused::unknown_request`), never
+/// matched from its words.
+#[cfg(target_os = "macos")]
+fn helper_fault(e: anyhow::Error) -> exit_route::HelperFault {
+    if e.downcast_ref::<tun::utun_helper::Refused>().is_some_and(|r| r.unknown_request()) {
+        exit_route::HelperFault::Predates
+    } else {
+        exit_route::HelperFault::Refused(format!("{e:#}"))
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = lines;
-        Err("the network helper is macOS only".to_string())
+}
+
+impl exit_route::SplitHost for HelperSplit {
+    fn request(&mut self, line: &str) -> Result<(), exit_route::HelperFault> {
+        #[cfg(target_os = "macos")]
+        {
+            tun::exit_request(line).map_err(helper_fault)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = line;
+            Err(exit_route::HelperFault::Refused("the network helper is macOS only".into()))
+        }
+    }
+
+    fn status(&mut self) -> Result<tun::utun_helper::ExitStatus, exit_route::HelperFault> {
+        #[cfg(target_os = "macos")]
+        {
+            tun::exit_status().map_err(helper_fault)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(exit_route::HelperFault::Refused("the network helper is macOS only".into()))
+        }
     }
 }
 
@@ -726,6 +746,20 @@ fn helper_run(lines: &[String]) -> Result<(), String> {
 /// refuses rather than silently leaving traffic untunnelled.
 pub mod policy_route {
     use super::command;
+
+    /// Is an exit rule in place now? Read from `ip rule`; false elsewhere.
+    pub fn installed() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let prio = super::exit_route::EXIT_RULE_PRIORITY;
+            return command("ip")
+                .args(["rule", "show", "priority", prio])
+                .output()
+                .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&format!("lookup {}", super::exit_route::EXIT_TABLE)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 
     /// Run one `ip` plan. Every step is attempted even after one fails: a
     /// partly-applied plan whose CARVE-OUTS succeeded is safer than one
@@ -909,6 +943,10 @@ impl L3 {
             identity,
             kernel_subnets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             exit_route_state: Mutex::new(None),
+            installed_exit: std::sync::Mutex::new(None),
+            split_decided: Mutex::new(None),
+            link_underlay: std::sync::Mutex::new(Vec::new()),
+            exit_corrected: std::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
             netstack,
@@ -1655,11 +1693,11 @@ impl L3 {
             }
         }
         {
-            // In use stays only while the same exit is chosen; the reconcile
-            // below says again from the installed routes.
+            // In use is not the choice: only the reconcile below, from what
+            // is installed, changes it.
             let mut exits = self.exits.lock().unwrap_or_else(|e| e.into_inner());
-            let in_use = exits.in_use.take().filter(|u| chosen.as_deref() == Some(u.as_str()));
-            *exits = Exits { allowed, chosen, in_use };
+            exits.allowed = allowed;
+            exits.chosen = chosen;
         }
         self.sync_kernel_subnets().await;
     }
@@ -1766,6 +1804,7 @@ impl L3 {
             .values()
             .filter_map(|(t, _)| t.remote_addr().map(|sa| sa.ip().to_canonical()))
             .collect();
+        out.extend(self.link_underlay.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
         self.refresh_underlay();
         if let Some((_, named)) = self.underlay_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             out.extend(named.iter().copied());
@@ -1788,11 +1827,45 @@ impl L3 {
         *last = why;
     }
 
+    /// The addresses this device's links use now, read from the live
+    /// transports by the receive loop (ICE pairs, direct endpoints, TURN
+    /// allocations). When they change while an exit node is chosen, the
+    /// exit routes are reconciled at once, so a new path is pinned before
+    /// its traffic is captured for long.
+    pub async fn set_link_underlay(&self, mut addrs: Vec<IpAddr>) {
+        addrs.sort();
+        addrs.dedup();
+        let changed = {
+            let mut cur = self.link_underlay.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *cur != addrs;
+            *cur = addrs;
+            changed
+        };
+        if changed && self.exits().chosen.is_some() {
+            self.sync_kernel_subnets().await;
+        }
+    }
+
+    /// Say once what the exit reconcile corrected (nothing again until it
+    /// is something else).
+    fn note_exit_corrected(&self, what: Option<String>) {
+        let mut last = self.exit_corrected.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = &what {
+            if last.as_ref() != Some(w) {
+                self.log.say(&format!("  {} {w}; corrected", self.log.paint(Tone::Warn, self.log.glyph_warn())));
+            }
+        }
+        *last = what;
+    }
+
     /// Install, move or withdraw the exit node's routes as
-    /// [`exit_route::exit_plan`] decides, and record whether they are
-    /// installed (`Exits::in_use`). See `exit_route`.
+    /// [`exit_route::exit_plan`] decides, and record which exit is in use
+    /// (`Exits::in_use`) from what is installed. On macOS every pass reads
+    /// the routing table back and corrects it to the decision
+    /// ([`exit_route::split_pass`]). See `exit_route`.
     async fn sync_exit_route(&self, defaults: &[(IpAddr, u8)]) {
         let capture = exit_route::Capture::here();
+        let chosen = self.exits().chosen;
         let (exit_addrs, relay, underlay) = if defaults.is_empty() {
             (Vec::new(), false, Vec::new())
         } else {
@@ -1803,15 +1876,53 @@ impl L3 {
             capture,
             &exit_route::ExitInputs { defaults, exit_underlay: (!relay).then_some(&exit_addrs[..]), underlay: &underlay },
         );
-        let (desired, refusal) = match plan {
+        let (desired, mut refusal) = match plan {
             exit_route::ExitPlan::Idle => (None, None),
             exit_route::ExitPlan::Refused(why) => (None, Some(why)),
             exit_route::ExitPlan::Install(r) => (Some(r), None),
         };
+        if let (Some(name), None, true) = (&chosen, &refusal, defaults.is_empty()) {
+            refusal = Some(format!("not using the exit node {name}: its link is not up; traffic keeps the ordinary path"));
+        }
+        let kept = underlay.len() + exit_addrs.len();
+        if capture == exit_route::Capture::SplitDefault {
+            let want = desired.map(|routes| exit_route::SplitInstalled { exit: chosen.clone().unwrap_or_default(), routes });
+            let mut last = self.split_decided.lock().await;
+            let taken = last.take();
+            let (after, pass) = match tokio::task::spawn_blocking(move || {
+                let mut l = taken;
+                let p = exit_route::split_pass(&mut HelperSplit, &mut l, want);
+                // While split routes stand, tunlion's new underlay sockets
+                // leave by the physical interface (`bind_underlay`).
+                #[cfg(target_os = "macos")]
+                filament_transport::underlay::set_physical_interface(p.in_use.as_ref().and_then(|_| tun::physical_interface_index()));
+                (l, p)
+            })
+            .await
+            {
+                Ok(done) => done,
+                Err(e) => (None, exit_route::SplitPass { error: Some(format!("exit route task: {e}")), ..Default::default() }),
+            };
+            *last = after;
+            drop(last);
+            let was = std::mem::replace(&mut self.exits.lock().unwrap_or_else(|e| e.into_inner()).in_use, pass.in_use.clone());
+            self.note_exit_corrected(pass.corrected.clone());
+            if pass.in_use.is_some() && was.is_none() {
+                self.log.say(&format!(
+                    "  {} exit route active: internet traffic via {}, except {kept} address(es) kept on the ordinary path",
+                    self.log.paint(Tone::Ok, self.log.glyph_ok()),
+                    pass.in_use.as_deref().unwrap_or("the exit node"),
+                ));
+            } else if pass.in_use.is_none() && was.is_some() {
+                self.log.say("  exit route withdrawn; traffic uses the ordinary path again");
+            }
+            self.note_exit_refusal(pass.error.map(|e| format!("not using the exit node: {e}")).or(refusal));
+            return;
+        }
         let runner = ExitRunner { capture, dev: ifname().to_string() };
         let mut state = self.exit_route_state.lock().await;
         let taken = state.take();
-        let (after, (result, checked)) = match tokio::task::spawn_blocking(move || {
+        let (after, result) = match tokio::task::spawn_blocking(move || {
             let mut st = taken;
             let r = runner.reconcile(&mut st, desired);
             (st, r)
@@ -1820,20 +1931,23 @@ impl L3 {
         {
             Ok(done) => done,
             // The routes are in an unknown state: tear down on the next pass.
-            Err(e) => (Some(ExitRouteState::PendingTeardown(ExitRoutePlan::default())), (Err(format!("exit route task: {e}")), None)),
+            Err(e) => (Some(ExitRouteState::PendingTeardown(ExitRoutePlan::default())), Err(format!("exit route task: {e}"))),
         };
-        if let Some(e) = checked {
-            self.log.debug(&format!("  could not check the exit route: {e}"));
-        }
         *state = after;
         let in_use = {
-            let mut exits = self.exits.lock().unwrap_or_else(|e| e.into_inner());
-            exits.in_use = exit_in_use(state.as_ref(), exits.chosen.as_deref());
-            exits.in_use.clone()
+            let mut installed = self.installed_exit.lock().unwrap_or_else(|e| e.into_inner());
+            match (&result, state.as_ref()) {
+                (Ok(ExitRouteChange::Installed), _) => *installed = chosen.clone(),
+                (_, None) => *installed = None,
+                _ => {}
+            }
+            let in_use = exit_in_use(state.as_ref(), installed.as_deref());
+            self.exits.lock().unwrap_or_else(|e| e.into_inner()).in_use = in_use.clone();
+            in_use
         };
         drop(state);
         match result {
-            Ok(ExitRouteChange::Unchanged) | Ok(ExitRouteChange::Amended) => self.note_exit_refusal(refusal),
+            Ok(ExitRouteChange::Unchanged) => self.note_exit_refusal(refusal),
             Ok(ExitRouteChange::Withdrawn) => {
                 self.note_exit_refusal(refusal);
                 self.log.say("  exit route withdrawn; traffic uses the ordinary path again");
@@ -1841,10 +1955,9 @@ impl L3 {
             Ok(ExitRouteChange::Installed) => {
                 self.note_exit_refusal(None);
                 self.log.say(&format!(
-                    "  {} exit route active: internet traffic via {}, except {} address(es) kept on the ordinary path",
+                    "  {} exit route active: internet traffic via {}, except {kept} address(es) kept on the ordinary path",
                     self.log.paint(Tone::Ok, self.log.glyph_ok()),
                     in_use.as_deref().unwrap_or("the exit node"),
-                    underlay.len() + exit_addrs.len()
                 ));
             }
             // Nothing installed (or a failed teardown to retry): traffic keeps
@@ -2062,6 +2175,9 @@ impl MeshTunnel for L3 {
     }
     fn exits(&self) -> Exits {
         L3::exits(self)
+    }
+    async fn set_link_underlay(&self, addrs: Vec<IpAddr>) {
+        L3::set_link_underlay(self, addrs).await
     }
     fn make_announce(&self, cb: &[u8]) -> Option<Announce> {
         L3::make_announce(self, cb)
@@ -2585,21 +2701,16 @@ where
 /// always completed before installing a changed plan. If teardown fails, retain
 /// the old plan as pending and retry it on the next reconciliation, even when
 /// that next reconciliation desires a different plan.
-///
-/// `amend` moves an Active plan to a changed one in place when the platform
-/// can (`Some`); an amend that fails falls back to the teardown and install.
-fn reconcile_exit_route_state<P, T, I, A>(
+fn reconcile_exit_route_state<P, T, I>(
     state: &mut Option<ExitRouteState<P>>,
     desired: Option<P>,
     mut teardown: T,
     mut install: I,
-    mut amend: A,
 ) -> Result<ExitRouteChange, String>
 where
     P: PartialEq,
     T: FnMut() -> Result<(), String>,
     I: FnMut(&P) -> Result<(), String>,
-    A: FnMut(&P, &P) -> Option<Result<(), String>>,
 {
     if state.is_none() && desired.is_none() {
         return Ok(ExitRouteChange::Unchanged);
@@ -2609,10 +2720,6 @@ where
     {
         if active == desired_plan {
             return Ok(ExitRouteChange::Unchanged);
-        }
-        if let Some(Ok(())) = amend(active, desired_plan) {
-            *state = desired.map(ExitRouteState::Active);
-            return Ok(ExitRouteChange::Amended);
         }
     }
 
@@ -2712,7 +2819,6 @@ mod route_reconcile_tests {
                 Err("simulated teardown failure".to_string())
             },
             |_| panic!("no installation expected"),
-            |_: &Vec<Vec<String>>, _: &Vec<Vec<String>>| None,
         );
         assert!(result.is_err());
         assert!(matches!(state.as_ref(), Some(ExitRouteState::PendingTeardown(_))));
@@ -2725,7 +2831,6 @@ mod route_reconcile_tests {
                 Ok(())
             },
             |_| panic!("no installation expected"),
-            |_: &Vec<Vec<String>>, _: &Vec<Vec<String>>| None,
         );
         assert_eq!(result, Ok(ExitRouteChange::Withdrawn));
         assert_eq!(teardown_calls, 2);
@@ -2750,7 +2855,6 @@ mod route_reconcile_tests {
                 Err("simulated teardown failure".to_string())
             },
             |_| panic!("B must not install while A may still be active"),
-            |_, _| None,
         );
         assert!(result.is_err());
         assert_eq!(*os_plan.borrow(), Some(plan_a.clone()));
@@ -2768,7 +2872,6 @@ mod route_reconcile_tests {
                 *os_plan.borrow_mut() = Some(plan.clone());
                 Ok(())
             },
-            |_, _| None,
         );
         assert_eq!(result, Ok(ExitRouteChange::Installed));
         assert_eq!(
@@ -2783,54 +2886,23 @@ mod route_reconcile_tests {
             Some(plan_b),
             || panic!("stable plan must not teardown"),
             |_| panic!("stable plan must not reinstall"),
-            |_, _| panic!("stable plan must not amend"),
         );
         assert_eq!(result, Ok(ExitRouteChange::Unchanged));
         assert_eq!(teardown_calls, 2);
     }
 
-    /// A platform that can move an installed plan in place (macOS: new pins
-    /// first) does so with no teardown; one whose amend fails falls back to
-    /// the teardown and install, never leaving the old plan half moved.
-    #[test]
-    fn an_amendable_change_moves_in_place_and_a_failed_amend_reinstalls() {
-        let (a, b, c) = (vec!["A".to_string()], vec!["B".to_string()], vec!["C".to_string()]);
-        let mut state = Some(ExitRouteState::Active(a));
-        let result = reconcile_exit_route_state(
-            &mut state,
-            Some(b.clone()),
-            || panic!("an amend tears nothing down"),
-            |_| panic!("an amend installs nothing afresh"),
-            |_, _| Some(Ok(())),
-        );
-        assert_eq!(result, Ok(ExitRouteChange::Amended));
-        assert_eq!(state, Some(ExitRouteState::Active(b)));
-        let mut torn = 0;
-        let result = reconcile_exit_route_state(
-            &mut state,
-            Some(c.clone()),
-            || {
-                torn += 1;
-                Ok(())
-            },
-            |_| Ok(()),
-            |_, _| Some(Err("refused".to_string())),
-        );
-        assert_eq!(result, Ok(ExitRouteChange::Installed));
-        assert_eq!((torn, state), (1, Some(ExitRouteState::Active(c))));
-    }
-
-    /// THE guard on `status`'s `inUse`: an exit is in use exactly while its
-    /// plan is installed. Chosen but refused, failed, pending teardown or
-    /// never installed is not in use, on every platform.
+    /// THE guard on `status`'s `inUse` where routes are not read back: an
+    /// exit is in use exactly while the plan installed for it is in place
+    /// (or still to come down), named by what was installed, never by the
+    /// choice: choosing none while routes stand still says they stand.
     #[test]
     fn an_exit_is_in_use_only_while_its_routes_are_installed() {
         use super::exit_in_use;
         let plan = vec!["P".to_string()];
-        for chosen in [None, Some("dovm")] {
-            assert_eq!(exit_in_use::<Vec<String>>(None, chosen), None);
-            assert_eq!(exit_in_use(Some(&ExitRouteState::PendingTeardown(plan.clone())), chosen), None);
-            assert_eq!(exit_in_use(Some(&ExitRouteState::Active(plan.clone())), chosen), chosen.map(str::to_string));
+        for installed in [None, Some("dovm")] {
+            assert_eq!(exit_in_use::<Vec<String>>(None, installed), None);
+            assert_eq!(exit_in_use(Some(&ExitRouteState::PendingTeardown(plan.clone())), installed), installed.map(str::to_string));
+            assert_eq!(exit_in_use(Some(&ExitRouteState::Active(plan.clone())), installed), installed.map(str::to_string));
         }
     }
 }
@@ -3262,6 +3334,10 @@ mod tests {
             identity: None,
             kernel_subnets: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             exit_route_state: tokio::sync::Mutex::new(None),
+            installed_exit: std::sync::Mutex::new(None),
+            split_decided: tokio::sync::Mutex::new(None),
+            link_underlay: std::sync::Mutex::new(Vec::new()),
+            exit_corrected: std::sync::Mutex::new(None),
             seen_seq: Mutex::new(HashMap::new()),
             names: tokio::sync::Mutex::new(HashMap::new()),
             netstack,
@@ -3869,7 +3945,7 @@ mod tests {
                     started_worker.store(true, Ordering::Release);
                     std::thread::sleep(Duration::from_secs(5));
                 }
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(String::new()));
             }
         }));
 
