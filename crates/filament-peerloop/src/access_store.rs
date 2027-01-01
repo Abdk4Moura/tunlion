@@ -9784,7 +9784,7 @@ mod tests {
     /// against the held one (the rule that raised the false alarm) fails here.
     #[test]
     fn a_reported_head_is_judged_in_one_place() {
-        let src = include_str!("access_store.rs");
+        let src = tunlion_source_scan::source!("access_store.rs");
         let src = &src[..src.find(concat!("// ---- Tests ", "---")).expect("tests marker")];
         let callers = src.matches(concat!("reported_head_", "contradicts(")).count();
         assert_eq!(callers, 2, "the definition and its one caller");
